@@ -72,6 +72,31 @@ pub(super) fn decide<'f>(
     rest.iter().map(|(at, j)| (*at, j, d.verdict(j))).collect()
 }
 
+/// What lifts one out-of-scope finding of an entry: the allowance field
+/// that admits its item, given the rule that names it.
+type Admit<'a> = Box<dyn Fn(&BindRule, &Item) -> Option<&'static str> + 'a>;
+
+/// The allowance field of `t` that admits `item` (named by `rule`) on entry
+/// `j`, as the tenant decider lifts it (image pin included), without the
+/// baseline; `None` when none does. What a report's item status reads.
+pub(super) fn field_for(
+    t: &TenantRole,
+    images: &BTreeMap<String, ImageFacts>,
+    j: &Judged,
+    rule: &BindRule,
+    item: &Item,
+    fs: &dyn HostFs,
+) -> Option<&'static str> {
+    let none = Baseline::empty();
+    Tenant {
+        role: t,
+        baseline: &none,
+        images,
+        fs,
+    }
+    .field_for(j, rule, item)
+}
+
 struct Tenant<'a> {
     role: &'a TenantRole,
     baseline: &'a Baseline,
@@ -137,12 +162,8 @@ impl Tenant<'_> {
 
     fn verdict(&self, j: &Judged) -> Verdict {
         let fields = self.fields(j.service.as_deref());
-        let admitted = match j.origin() {
-            Origin::Bind { hp, resolved } => self.bind(j, &fields, hp, resolved.as_ref()),
-            Origin::Content | Origin::Fixed | Origin::UnverifiedProxy => {
-                self.walk(j, j.trail(), |_, item| fields.admits(item))
-            }
-        }?;
+        let (trail, admit) = self.admitter(j, &fields);
+        let admitted = self.walk(j, trail, admit)?;
         // Only what the allowance itself admits is held to its image pin.
         if admitted.starts_with("allowance:") {
             self.image_gate(j, &fields)?;
@@ -150,19 +171,46 @@ impl Tenant<'_> {
         Ok(admitted)
     }
 
+    /// The allowance field that admits `item` (named by `rule`) on entry
+    /// `j`, as [`Self::verdict`] would lift it, image pin included; `None`
+    /// when no field does. For the report's item statuses: the baseline is
+    /// not consulted.
+    fn field_for(&self, j: &Judged, rule: &BindRule, item: &Item) -> Option<&'static str> {
+        let fields = self.fields(j.service.as_deref());
+        let field = {
+            let (_, admit) = self.admitter(j, &fields);
+            admit(rule, item)?
+        };
+        self.image_gate(j, &fields).ok()?;
+        Some(field)
+    }
+
+    /// The trail `j` is walked by and what lifts each out-of-scope finding
+    /// on it: for a host path, the wide trail for a mount the allowance
+    /// admits by `binds` with `secret_mounts` set, and what admits the path;
+    /// for anything else, its trail and the field that admits the item.
+    fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> (&'s [Class], Admit<'s>) {
+        match j.origin() {
+            Origin::Bind { hp, resolved } => self.bind(j, fields, hp, resolved.as_ref()),
+            Origin::Content | Origin::Fixed | Origin::UnverifiedProxy => {
+                (j.trail(), Box::new(|_, item| fields.admits(item)))
+            }
+        }
+    }
+
     /// A host path: its trail (the wide one for a mount the allowance admits
     /// by `binds` with `secret_mounts` set), each out-of-scope finding lifted
     /// by the baseline or by what admits the path.
-    fn bind(
-        &self,
-        j: &Judged,
-        fields: &Fields<'_>,
-        hp: &HostPath,
-        resolved: Option<&(NormPath, NormPath)>,
-    ) -> Verdict {
+    fn bind<'s>(
+        &'s self,
+        j: &'s Judged,
+        fields: &'s Fields<'s>,
+        hp: &'s HostPath,
+        resolved: Option<&'s (NormPath, NormPath)>,
+    ) -> (&'s [Class], Admit<'s>) {
         let Some((lex, real)) = resolved else {
             // Phase A ended the path: nothing resolved to admit.
-            return self.walk(j, j.trail(), |_, _| None);
+            return (j.trail(), Box::new(|_, _| None));
         };
         let path = fields.admits_path(hp, lex, real, self.fs);
         let mount = hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.service.is_some();
@@ -176,7 +224,7 @@ impl Tenant<'_> {
             && is_docker_state_path(lex)
             && is_docker_state_path(real)
             && fields.has_class(BindClassName::DockerState);
-        self.walk(j, trail, |rule, item| match (rule, item) {
+        let admit: Admit<'s> = Box::new(move |rule, item| match (rule, item) {
             (BindRule::Floor(FloorRule::DockerSystem), Item::Bind { .. }) => {
                 state.then_some("bind_classes")
             }
@@ -190,7 +238,8 @@ impl Tenant<'_> {
             }
             (_, Item::Bind { .. }) if state => Some("bind_classes"),
             _ => path,
-        })
+        });
+        (trail, admit)
     }
 
     /// Walk `trail`: `Keep` and `Strict` refuse; an `OutOfScope` finding is

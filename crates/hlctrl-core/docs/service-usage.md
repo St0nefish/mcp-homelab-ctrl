@@ -361,7 +361,8 @@ name, judged here.
   that has passed, unless held; roll back within that window. A write's snapshot takes no
   TTL from the caller; `homelab_snapshot_create` with `ttl` (e.g. `30d`) stamps its own.
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
-  parse plus `docker compose config` on the node. `*.yml`/`*.yaml`, `*.json` and `*.toml`
+  parse plus `docker compose config` on the node, with every profile the project declares
+  enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`
   are syntax-checked by name. A failure is `validation_failed` and the file is
   unchanged. A brand-new first compose file is checked as YAML only; the render and
   bind checks happen at its first `up`.

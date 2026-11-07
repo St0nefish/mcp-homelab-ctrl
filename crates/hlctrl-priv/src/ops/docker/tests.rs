@@ -114,7 +114,9 @@ compose)
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
   *" config --hash "*) cat "$T/fx/hashes.out" ;;
-  *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
+  *" config --profiles"*)
+    if [ -e "$T/fx/profiles.sleep" ]; then sleep "$(cat "$T/fx/profiles.sleep")"; fi
+    if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
   *" run --rm "*)
@@ -5357,4 +5359,335 @@ fn a_macvlan_project_network_is_a_network_definition_item() {
         ["network:web_lan:driver=macvlan baseline"]
     );
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+}
+
+// ---------------------------------------------------------------------------
+// The report's render items (`compose.config`) and `compose.baseline_add`
+// ---------------------------------------------------------------------------
+
+impl Fx {
+    /// `compose.config` of project `web` as `role`, with `extra` params.
+    fn report_as(&self, role: &Value, extra: Value) -> Value {
+        let mut params = json!({"project": "web"});
+        for (k, v) in extra.as_object().unwrap() {
+            params[k] = v.clone();
+        }
+        ok(&self.call_as("compose.config", params, role)).clone()
+    }
+
+    fn baseline_add_as(&self, role: &Value, items: Value) -> Value {
+        self.call_as(
+            "compose.baseline_add",
+            json!({"project": "web", "items": items}),
+            role,
+        )
+    }
+}
+
+/// The report's item of `service` whose `kind` is `kind`.
+fn report_item<'v>(rep: &'v Value, service: Option<&str>, kind: &str) -> &'v Value {
+    rep["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|i| i["service"].as_str() == service && i["item"]["kind"] == kind)
+        .unwrap_or_else(|| panic!("no {kind} item of {service:?}: {rep}"))
+}
+
+/// Each status a report gives an item, per role: `new` when nothing admits
+/// it, `in_allowance` when the tenant's allowance does, `in_shared` when only
+/// the request's `report_shared` would, `in_baseline` once an admin run
+/// recorded it; and where the baseline came from.
+#[test]
+fn config_reports_every_item_status() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    let bind = |rep: &Value| report_item(rep, Some("web"), "bind")["status"].clone();
+    let binds = json!({"binds": [{"source": "/etc", "mode": "rw"}]});
+
+    let rep = fx.report_as(&web_tenant(), json!({}));
+    assert_eq!(bind(&rep), "new", "{rep}");
+    assert_eq!(rep["baseline"], "seeded");
+    let item = report_item(&rep, Some("web"), "bind");
+    assert_eq!(
+        item["item"],
+        json!({"kind": "bind", "source": "/etc", "rw": true})
+    );
+    assert_eq!(item["elevated"], false);
+    assert_eq!(item["rule"], "not_allowed");
+    assert_eq!(rep["refusals"][0]["path"], "/etc", "{rep}");
+    assert_eq!(rep["refusals"][0]["item"], item["item"]);
+
+    let rep = fx.report_as(&tenant_holding(&["web"], binds.clone()), json!({}));
+    assert_eq!(bind(&rep), "in_allowance", "{rep}");
+    assert_eq!(rep["refusals"], json!([]));
+
+    let rep = fx.report_as(&admin(), json!({}));
+    assert_eq!(bind(&rep), "new", "{rep}");
+    assert_eq!(rep["refusals"], json!([]));
+    assert_eq!(rep["baseline"], "seeded");
+    let rep = fx.report_as(&admin(), json!({"report_shared": binds}));
+    assert_eq!(bind(&rep), "in_shared", "{rep}");
+    assert!(fx.record().is_none(), "a report writes no record");
+
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    for role in [admin(), web_tenant()] {
+        let rep = fx.report_as(&role, json!({}));
+        assert_eq!(bind(&rep), "in_baseline", "{role}: {rep}");
+        assert_eq!(rep["baseline"], "recorded");
+        assert_eq!(rep["refusals"], json!([]), "{role}");
+    }
+}
+
+/// `report_shared` only marks: a tenant's report still carries the refusal,
+/// its verdict is unchanged, and its run is refused as before.
+#[test]
+fn report_shared_marks_items_and_admits_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    let shared = json!({"report_shared": {"binds": [{"source": "/etc", "mode": "rw"}]}});
+    let rep = fx.report_as(&web_tenant(), shared);
+    assert_eq!(
+        report_item(&rep, Some("web"), "bind")["status"],
+        "in_shared"
+    );
+    assert_eq!(rep["refusals"].as_array().unwrap().len(), 1, "{rep}");
+    let path = rep["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "volume_bind")
+        .unwrap();
+    assert_eq!(path["allowed"], false);
+    assert_eq!(path["rule"], "not_allowed");
+    assert_eq!(err_kind(&fx.up_as(&web_tenant())), "bind_denied");
+}
+
+/// `elevated` is the one definition's: a privileged service's item is
+/// elevated, a plain bind is not; an elevated item a changed definition no
+/// longer pins is `new` again, for the admin too.
+#[test]
+fn config_reports_elevated_items_and_their_pin() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let privileged = json!({"privileged": true, "cap_add": ["NET_ADMIN"]});
+    fx.set_config(web_config(&r, privileged.clone()));
+    let rep = fx.report_as(&admin(), json!({}));
+    let item = report_item(&rep, Some("web"), "privileged");
+    assert_eq!(item["elevated"], true, "{rep}");
+    assert_eq!(item["status"], "new");
+    assert_eq!(report_item(&rep, Some("web"), "cap")["elevated"], false);
+
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let rep = fx.report_as(&admin(), json!({}));
+    assert_eq!(
+        report_item(&rep, Some("web"), "privileged")["status"],
+        "in_baseline"
+    );
+    let mut changed = privileged;
+    changed["user"] = json!("0");
+    fx.set_config(web_config(&r, changed));
+    let rep = fx.report_as(&admin(), json!({}));
+    assert_eq!(
+        report_item(&rep, Some("web"), "privileged")["status"],
+        "new",
+        "{rep}"
+    );
+    assert_eq!(
+        report_item(&rep, Some("web"), "cap")["status"],
+        "in_baseline"
+    );
+}
+
+/// The report renders with every profile the project declares (R8): a
+/// service behind a profile is judged, and its items and refusals reported.
+#[test]
+fn config_reports_the_items_of_a_profiled_service() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.out"), "debug\n").unwrap();
+    std::fs::write(
+        fx.path("fx/config_profiles.json"),
+        json!({"name": "web", "services": {
+            "web": {"image": "nginx"},
+            "dbg": {"image": "x", "profiles": ["debug"],
+                    "volumes": [{"type": "bind", "source": "/etc", "target": "/d"}]},
+        }})
+        .to_string(),
+    )
+    .unwrap();
+    fx.clear_log();
+    let rep = fx.report_as(&web_tenant(), json!({}));
+    let render = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv.ends_with(&strs(&["config", "--format", "json"])))
+        .expect("rendered");
+    assert!(
+        render
+            .argv
+            .windows(2)
+            .any(|w| w == strs(&["--profile", "debug"])),
+        "{:?}",
+        render.argv
+    );
+    let item = report_item(&rep, Some("dbg"), "bind");
+    assert_eq!(item["status"], "new");
+    assert_eq!(rep["refusals"][0]["service"], "dbg", "{rep}");
+}
+
+/// `compose.baseline_add` is the admin's: a tenant is denied before
+/// anything is read, and no record is written.
+#[test]
+fn baseline_add_is_admin_only() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let items = json!([{"service": "web", "item": {"kind": "privileged"}}]);
+    let res = fx.baseline_add_as(&web_tenant(), items);
+    assert_eq!(err_kind(&res), "denied", "{res}");
+    assert_eq!(res["error"]["data"]["rule"], "admin_only");
+    assert!(fx.record().is_none());
+    assert!(fx.runs().is_empty(), "nothing ran for a tenant");
+}
+
+/// The items are capped and each is checked before anything is opened; an
+/// item of a service the project does not define is `not_found`.
+#[test]
+fn baseline_add_caps_and_validates_its_items() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let many: Vec<Value> = (0..=crate::proto::docker_ops::BASELINE_ADD_ITEMS_MAX)
+        .map(|i| json!({"service": "web", "item": {"kind": "cap", "name": format!("C{i}")}}))
+        .collect();
+    for items in [
+        json!([]),
+        Value::Array(many),
+        json!([{"service": "web", "item": {"kind": "bind", "source": "etc", "rw": false}}]),
+        json!([{"service": "web", "item": {"kind": "bind", "source": "/etc//x", "rw": false}}]),
+        json!([{"item": {"kind": "privileged"}}]),
+        json!([{"service": "web", "item": {"kind": "top_level", "path": "x", "value": "1"}}]),
+        json!([{"item": {"kind": "top_level", "path": "x", "value": "{ \"a\": 1 }"}}]),
+        json!([{"service": "web", "item": {"kind": "cap", "name": "A\u{0}"}}]),
+    ] {
+        let res = fx.baseline_add_as(&admin(), items.clone());
+        assert_eq!(err_kind(&res), "schema", "{items}: {res}");
+    }
+    assert!(fx.runs().is_empty(), "nothing ran for a refused request");
+    let res = fx.baseline_add_as(
+        &admin(),
+        json!([{"service": "nope", "item": {"kind": "privileged"}}]),
+    );
+    assert_eq!(err_kind(&res), "not_found", "{res}");
+    assert!(fx.record().is_none());
+}
+
+/// The items are unioned into the record: with none, one is created (origin
+/// `admin_run`); an item already admitted is not added again, a writable
+/// bind replaces the read-only one; an elevated item is pinned by today's
+/// definition, so a tenant's run then keeps it.
+#[test]
+fn baseline_add_unions_items_into_the_record() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    let add = |items: Value| ok(&fx.baseline_add_as(&admin(), items)).clone();
+    let bind =
+        |rw: bool| json!({"service": "web", "item": {"kind": "bind", "source": "/etc", "rw": rw}});
+
+    assert_eq!(
+        add(json!([bind(false)])),
+        json!({"created": true, "added": 1})
+    );
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "admin_run");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": "/etc", "rw": false}])
+    );
+    assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
+
+    assert_eq!(
+        add(json!([bind(true)])),
+        json!({"created": false, "added": 1})
+    );
+    assert_eq!(
+        add(json!([bind(false), bind(true)])),
+        json!({"created": false, "added": 0})
+    );
+    assert_eq!(
+        add(json!([{"service": "web", "item": {"kind": "privileged"}},
+                   {"item": {"kind": "include", "path": "/srv/x.yml"}}])),
+        json!({"created": false, "added": 2})
+    );
+    let rec = fx.record().unwrap();
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": "/etc", "rw": true}, {"kind": "privileged"}])
+    );
+    assert_eq!(
+        rec["project_items"],
+        json!([{"kind": "include", "path": "/srv/x.yml"}])
+    );
+    assert!(
+        rec["services"]["web"]["definition_digest"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("sha256:")),
+        "{rec}"
+    );
+    // The tenant keeps the admin's privileged service, as after an admin run.
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+}
+
+/// `compose.baseline_add` holds the project's lock in EX while it works.
+#[test]
+fn baseline_add_holds_the_project_lock_in_ex() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.sleep"), "1").unwrap();
+    let fx = Arc::new(fx);
+    let bg = fx.clone();
+    let h = thread::spawn(move || {
+        bg.baseline_add_as(
+            &admin(),
+            json!([{"service": "web", "item": {"kind": "privileged"}}]),
+        )
+    });
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let held = loop {
+        let r = fx.call("lock.status", json!({}));
+        let rows = ok(&r).as_array().cloned().unwrap_or_default();
+        if let Some(row) = rows.into_iter().find(|l| l["key"]["name"] == "web") {
+            break row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock was never seen"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(held["key"]["kind"], "project");
+    assert_eq!(held["mode"], "ex");
+    assert_eq!(ok(&h.join().unwrap())["added"], 1);
 }

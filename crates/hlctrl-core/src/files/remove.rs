@@ -284,6 +284,7 @@ pub async fn validate_destination(
     validate_local(kind_for(&to.path), content).map_err(withhold)?;
     validate_compose(runner, to, content)
         .await
+        .map(drop)
         .map_err(withhold)
 }
 

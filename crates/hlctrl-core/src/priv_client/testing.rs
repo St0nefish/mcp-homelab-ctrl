@@ -157,6 +157,42 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `compose.config` with `report` whatever is asked: the dry run
+    /// the approval gate reads (`items`, `refusals`, `baseline`).
+    pub fn with_config_report(
+        &self,
+        report: hlctrl_priv::proto::docker_ops::ConfigReport,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::ComposeConfig;
+        self.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+            // Drain the candidate, as the helper does.
+            if let Some(c) = &p.candidate {
+                ctx.read_input(&c.content)?;
+            }
+            Ok(report.clone())
+        })
+    }
+
+    /// Answer `compose.baseline_add` as the helper does for the admin:
+    /// every item counted as added to an existing record; a tenant `role`
+    /// is `denied` (rule `admin_only`). The calls are recorded.
+    pub fn with_baseline_add(&self) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{BaselineAddResult, ComposeBaselineAdd};
+        use hlctrl_priv::proto::role::Role;
+        self.on::<ComposeBaselineAdd, _>(|p| match p.role {
+            Role::Admin => Ok(BaselineAddResult {
+                created: false,
+                added: p.items.len(),
+            }),
+            Role::Tenant(_) => Err(HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Denied,
+                "compose.baseline_add is the admin's",
+            )
+            .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+            .with("target", p.project.as_str())),
+        })
+    }
+
     /// Answer `docker.container_detail` with a running container that has
     /// `env` (every value whole, none withheld) and no compose labels, for
     /// code that reads a container's env before it acts on it
@@ -820,6 +856,45 @@ mod tests {
         // The policy is cached per host, like a pooled session's.
         h.priv_client("box4", "hlctrl").policy().await.unwrap();
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
+    }
+
+    /// `compose_baseline_add` sends the project, the role and the items; a
+    /// tenant role is `denied` with rule `admin_only`.
+    #[tokio::test]
+    async fn compose_baseline_add_sends_its_items_and_a_tenant_is_denied() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::BaselineAddItem;
+        use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+        let h = FakeHelper::new();
+        h.with_baseline_add();
+        let c = h.priv_client("box4", "hlctrl");
+        let project = ProjectName::parse("web").unwrap();
+        let items = vec![BaselineAddItem {
+            service: Some(ServiceName::parse("web").unwrap()),
+            item: Item::Privileged,
+        }];
+        let r = c
+            .compose_baseline_add(&project, &Role::Admin, items.clone())
+            .await
+            .unwrap();
+        assert_eq!((r.created, r.added), (false, 1));
+        let calls = h.calls_of(Method::ComposeBaselineAdd);
+        assert_eq!(calls[0].params["project"], "web");
+        assert_eq!(calls[0].params["role"], "admin");
+        assert_eq!(
+            calls[0].params["items"],
+            serde_json::json!([{"service": "web", "item": {"kind": "privileged"}}])
+        );
+        let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
+        let err = c
+            .compose_baseline_add(&project, &tenant, items)
+            .await
+            .unwrap_err();
+        match err {
+            crate::HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            other => panic!("expected Denied; got {other:?}"),
+        }
     }
 
     /// The policy is re-validated per call against the digest `meta.hello`

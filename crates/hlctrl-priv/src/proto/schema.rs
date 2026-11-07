@@ -102,7 +102,7 @@ fn op_schema(m: Method) -> Value {
         docker_ops::DockerImagePrune, docker_ops::DockerImageLs, docker_ops::DockerDf,
         docker_ops::ComposeDiscover, docker_ops::ComposeLocate, docker_ops::ComposeConfig,
         docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposeOneshot,
-        docker_ops::ComposePs, docker_ops::ComposeBaseline,
+        docker_ops::ComposePs, docker_ops::ComposeBaseline, docker_ops::ComposeBaselineAdd,
         sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
     }
 }

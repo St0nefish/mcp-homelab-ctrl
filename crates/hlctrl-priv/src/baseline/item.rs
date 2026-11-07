@@ -183,6 +183,133 @@ pub fn elevated(item: &Item) -> bool {
     }
 }
 
+/// The longest string an item may hold.
+pub const ITEM_STRING_MAX: usize = 4096;
+
+/// The most entries an item's list or map may hold.
+pub const ITEM_LIST_MAX: usize = 256;
+
+/// Whether an item belongs to the project rather than to one service.
+pub fn is_project_item(item: &Item) -> bool {
+    matches!(
+        item,
+        Item::Include { .. }
+            | Item::NetworkDef { .. }
+            | Item::VolumeDef { .. }
+            | Item::TopLevel { .. }
+    )
+}
+
+/// Check an item a caller supplies (`compose.baseline_add`) before it is
+/// recorded: a project item has no service and a service item has one;
+/// every string is 1 to [`ITEM_STRING_MAX`] bytes without a control
+/// character; a path is absolute and normal, spelled as the judge spells a
+/// real path ([`NormPath`]); a device is a normal `/dev` path or a name
+/// without `/` at its start; an unknown or top-level key's value is
+/// canonical JSON ([`crate::proto::digest::canonical_json`]); a list or map
+/// holds at most [`ITEM_LIST_MAX`] entries. Fails closed with the reason;
+/// nothing is rewritten.
+///
+/// # Errors
+///
+/// Why the item is refused.
+pub fn validate(service: Option<&str>, item: &Item) -> Result<(), String> {
+    match (service.is_some(), is_project_item(item)) {
+        (true, true) => return Err("a project item takes no service".into()),
+        (false, false) => return Err("a service item needs its service".into()),
+        _ => {}
+    }
+    let text = |what: &str, v: &str| -> Result<(), String> {
+        if v.is_empty() || v.len() > ITEM_STRING_MAX {
+            return Err(format!("{what} must be 1 to {ITEM_STRING_MAX} bytes"));
+        }
+        if v.chars().any(char::is_control) {
+            return Err(format!("{what} holds a control character"));
+        }
+        Ok(())
+    };
+    let path = |what: &str, v: &str| -> Result<(), String> {
+        text(what, v)?;
+        match NormPath::parse(v) {
+            Ok(p) if p.to_string() == v => Ok(()),
+            Ok(_) => Err(format!("{what} {v:?} is not in normal form")),
+            Err(e) => Err(format!("{what} {v:?}: {e}")),
+        }
+    };
+    let json = |what: &str, v: &str| -> Result<(), String> {
+        let parsed: serde_json::Value =
+            serde_json::from_str(v).map_err(|e| format!("{what} is not JSON: {e}"))?;
+        if crate::proto::digest::canonical_json(&parsed) == v {
+            Ok(())
+        } else {
+            Err(format!("{what} is not canonical JSON"))
+        }
+    };
+    let opt = |what: &str, v: &Option<String>| v.as_deref().map_or(Ok(()), |v| text(what, v));
+    match item {
+        Item::Privileged => Ok(()),
+        Item::Bind { source, .. } => path("source", source),
+        Item::BuildContext { path: p }
+        | Item::ForeignSecret { path: p }
+        | Item::Include { path: p } => path("path", p),
+        Item::Device { name } if name.starts_with('/') => path("name", name),
+        Item::ContainerRef { name }
+        | Item::Volume { name, .. }
+        | Item::Network { name }
+        | Item::Cap { name }
+        | Item::Device { name } => text("name", name),
+        Item::GroupAdd { group } => text("group", group),
+        Item::HostNetwork { mode } => text("mode", mode),
+        Item::Namespace { target, .. } => text("target", target),
+        Item::SecurityOpt { opt: o } => text("opt", o),
+        Item::DeviceCgroupRule { rule } => text("rule", rule),
+        Item::Gpu { runtime } => opt("runtime", runtime),
+        Item::Annotation { key } => text("key", key),
+        Item::LogDriver { driver, options } => {
+            opt("driver", driver)?;
+            if options.len() > ITEM_LIST_MAX {
+                return Err(format!("options: at most {ITEM_LIST_MAX} entries"));
+            }
+            options.iter().try_for_each(|o| text("option", o))
+        }
+        Item::Oom { key, value } => {
+            text("key", key)?;
+            opt("value", value)
+        }
+        Item::SocketProxy { repo, .. } => text("repo", repo),
+        Item::UnknownKey { path: p, value } | Item::TopLevel { path: p, value } => {
+            text("path", p)?;
+            text("value", value)?;
+            json("value", value)
+        }
+        Item::NetworkDef { name, driver, opts } => {
+            text("name", name)?;
+            opt("driver", driver)?;
+            if opts.len() > ITEM_LIST_MAX {
+                return Err(format!("opts: at most {ITEM_LIST_MAX} entries"));
+            }
+            opts.iter().try_for_each(|(k, v)| {
+                text("opt key", k)?;
+                // An option may be set to the empty string.
+                if v.is_empty() {
+                    Ok(())
+                } else {
+                    text("opt value", v)
+                }
+            })
+        }
+        Item::VolumeDef {
+            name,
+            driver,
+            fs_type,
+        } => {
+            text("name", name)?;
+            opt("driver", driver)?;
+            opt("type", fs_type)
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -349,6 +476,94 @@ mod tests {
         ];
         for (item, want) in table {
             assert_eq!(elevated(&item), want, "{item:?}");
+        }
+    }
+
+    /// `validate` fails closed on what a caller could smuggle into a record,
+    /// and passes what the judge itself names.
+    #[test]
+    fn validate_refuses_malformed_items() {
+        let ok: &[(Option<&str>, Item)] = &[
+            (Some("web"), Item::Privileged),
+            (
+                Some("web"),
+                Item::Bind {
+                    source: s("/etc"),
+                    rw: true,
+                },
+            ),
+            (
+                Some("web"),
+                Item::Device {
+                    name: s("nvidia.com/gpu=0"),
+                },
+            ),
+            (
+                None,
+                Item::TopLevel {
+                    path: s("x-y"),
+                    value: crate::proto::digest::canonical_json(
+                        &serde_json::json!({"b": 1, "a": [2]}),
+                    ),
+                },
+            ),
+        ];
+        for (svc, item) in ok {
+            assert_eq!(validate(*svc, item), Ok(()), "{item:?}");
+        }
+        let bad: &[(Option<&str>, Item)] = &[
+            (None, Item::Privileged),
+            (
+                Some("web"),
+                Item::Include {
+                    path: s("/srv/x.yml"),
+                },
+            ),
+            (
+                Some("web"),
+                Item::Bind {
+                    source: s("relative"),
+                    rw: false,
+                },
+            ),
+            (
+                Some("web"),
+                Item::Bind {
+                    source: s("/etc/../root"),
+                    rw: false,
+                },
+            ),
+            (
+                Some("web"),
+                Item::Device {
+                    name: s("/dev//sda"),
+                },
+            ),
+            (Some("web"), Item::Cap { name: s("") }),
+            (Some("web"), Item::Cap { name: s("A\nB") }),
+            (
+                Some("web"),
+                Item::Cap {
+                    name: "x".repeat(ITEM_STRING_MAX + 1),
+                },
+            ),
+            (
+                Some("web"),
+                Item::UnknownKey {
+                    path: s("k"),
+                    value: s("{ \"a\": 1 }"),
+                },
+            ),
+            (
+                Some("web"),
+                Item::LogDriver {
+                    driver: None,
+                    options: vec![s("o"); ITEM_LIST_MAX + 1],
+                },
+            ),
+        ];
+        for (svc, item) in bad {
+            assert!(validate(*svc, item).is_err(), "{svc:?} {item:?}");
         }
     }
 

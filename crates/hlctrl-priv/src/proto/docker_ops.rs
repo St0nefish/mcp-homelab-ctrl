@@ -1627,6 +1627,12 @@ pub struct ConfigParams {
     pub candidate: Option<Candidate>,
     /// Who the request is made for.
     pub role: Role,
+    /// The `shared` allowance fields of the server's policy, for the report
+    /// only: an item they would admit is reported `in_shared` rather than
+    /// `new` ([`ItemStatus::InShared`]). They admit nothing: the refusals and
+    /// every verdict are this role's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_shared: Option<super::role::AllowanceFields>,
 }
 
 /// A proposed replacement for one of the project's compose files.
@@ -1640,7 +1646,7 @@ pub struct Candidate {
     pub content: StreamIn,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConfigReport {
     /// Compose rendered the project.
@@ -1650,6 +1656,66 @@ pub struct ConfigReport {
     pub error: Option<String>,
     pub services: Vec<String>,
     pub host_paths: Vec<HostPathReport>,
+    /// Every out-of-scope item of the render (every profile enabled), each
+    /// `(service, item)` once, with its status for this role.
+    #[serde(default)]
+    pub items: Vec<RenderItem>,
+    /// What a run of the project by this role would refuse (every profile
+    /// enabled): the refused entries of `host_paths`, as `bind_denied`
+    /// carries them.
+    #[serde(default)]
+    pub refusals: Vec<BindViolation>,
+    /// Where the baseline the report judged with came from.
+    #[serde(default)]
+    pub baseline: BaselineSource,
+}
+
+/// One out-of-scope item of a `compose.config` render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct RenderItem {
+    /// The service it belongs to; absent for a project item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub item: crate::baseline::item::Item,
+    /// Root equivalent on the host (`baseline::item::elevated`, the one
+    /// definition).
+    pub elevated: bool,
+    /// The rule id that names it (the refusal a tenant gets when nothing
+    /// admits it).
+    pub rule: String,
+    pub status: ItemStatus,
+}
+
+/// What admits a [`RenderItem`] for the role the report is for, the first
+/// that applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// The project's baseline holds it (an elevated item only while its
+    /// definition pin holds).
+    InBaseline,
+    /// A tenant's allowance admits it.
+    InAllowance,
+    /// The request's `report_shared` fields would admit it (reported only).
+    InShared,
+    /// Nothing does.
+    New,
+}
+
+/// The baseline a `compose.config` report judged with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineSource {
+    /// The project's record.
+    Recorded,
+    /// No record: one seeded in memory from the project's containers.
+    Seeded,
+    /// None was read: the pre-check refused before the render.
+    #[default]
+    None,
 }
 
 /// The signal a `kill` sends: a closed set, named without the `SIG` prefix
@@ -2004,6 +2070,53 @@ pub struct BaselineServiceView {
     /// The service built its image when the record was written.
     pub built: bool,
     pub items: Vec<BaselineItemView>,
+}
+
+/// `compose.baseline_add`: add items to a project's baseline record, for
+/// the admin only, under the project's EX lock. What the server sends after
+/// the owner approved a change, so the next run does not ask again.
+pub struct ComposeBaselineAdd;
+
+impl Op for ComposeBaselineAdd {
+    const METHOD: Method = Method::ComposeBaselineAdd;
+    type Params = BaselineAddParams;
+    type Result = BaselineAddResult;
+}
+
+/// The most items one `compose.baseline_add` takes.
+pub const BASELINE_ADD_ITEMS_MAX: usize = 256;
+
+/// `compose.baseline_add`'s request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineAddParams {
+    pub project: ProjectName,
+    /// Who the request is made for: the admin, or it is `denied`.
+    pub role: Role,
+    /// 1 to [`BASELINE_ADD_ITEMS_MAX`] items.
+    pub items: Vec<BaselineAddItem>,
+}
+
+/// One item to add: a service's (`service` set) or a project item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineAddItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceName>,
+    pub item: crate::baseline::item::Item,
+}
+
+/// What `compose.baseline_add` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineAddResult {
+    /// No readable record existed: one was created (seeded from the
+    /// containers, then the items added).
+    pub created: bool,
+    /// How many of the items the record did not already admit.
+    pub added: usize,
 }
 
 /// One baseline item, and whether it is elevated (root equivalent on the

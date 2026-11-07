@@ -42,16 +42,21 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use hlctrl_priv::proto::docker_ops::{
+    BaselineAddItem, BaselineAddParams, BaselineAddResult, ComposeBaselineAdd,
+};
 use hlctrl_priv::proto::frame::{FrameError, LineBuffer, limits};
 use hlctrl_priv::proto::ops::{
     HelloResult, HelperUpdate, HelperUpdateParams, HelperUpdateResult, HelperUpdateStatus,
     HelperUpdateStatusResult, HelperVersion, Holder, LockKey, LockSession, LockSessionParams,
     LockSessionResult, MetaHello, MetaPolicyGet, NoParams, PolicySync,
 };
+use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
     end_notification,
 };
+use hlctrl_priv::proto::types::ProjectName;
 use hlctrl_priv::proto::version::{BUILD_VERSION, OpSchemaMismatch, PROTOCOL, VersionSkew, skew};
 use hlctrl_priv::proto::wire::{Request, RequestId, ServerMessage, decode_server_message};
 use hlctrl_priv::proto::{ErrorKind, HelperError, Method, Op, RELAY_EXIT_UNAVAILABLE};
@@ -1331,6 +1336,31 @@ impl PrivClient {
     /// As [`call`](Self::call).
     pub async fn update_status(&self) -> Result<HelperUpdateStatusResult, HlError> {
         self.call::<HelperUpdateStatus>(&NoParams {}).await
+    }
+
+    /// `compose.baseline_add`: add `items` to `project`'s baseline record on
+    /// the node, so the runs that follow treat them as established (what the
+    /// server sends after the owner approved them). Admin only: the helper
+    /// refuses a tenant `role`.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
+    /// `schema` for an empty, oversized or malformed item list, `not_found`
+    /// for an unknown project or service, `validation_failed` when the
+    /// project does not render, `locked`.
+    pub async fn compose_baseline_add(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+        items: Vec<BaselineAddItem>,
+    ) -> Result<BaselineAddResult, HlError> {
+        self.call::<ComposeBaselineAdd>(&BaselineAddParams {
+            project: project.clone(),
+            role: role.clone(),
+            items,
+        })
+        .await
     }
 }
 

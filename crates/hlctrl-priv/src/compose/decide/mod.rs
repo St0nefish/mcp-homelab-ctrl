@@ -23,7 +23,8 @@ mod tenant;
 use crate::baseline::Baseline;
 use crate::baseline::item::Item;
 use crate::ops::caller::Caller;
-use crate::proto::docker_ops::{BindRule, BindViolation, HostPathReport};
+use crate::proto::docker_ops::{BindRule, BindViolation, HostPathReport, ItemStatus, RenderItem};
+use crate::proto::role::TenantRole;
 
 use super::hostfs::HostFs;
 use super::judge::{Class, Findings, Judged, Origin};
@@ -149,6 +150,73 @@ pub fn decide(
         reports: reports.into_iter().map(|(r, _)| r).collect(),
         refusals,
     }
+}
+
+/// Every out-of-scope item of `findings` (on each entry's trail and its
+/// wide trail, the items a baseline records), each `(service, item)` once,
+/// with what admits it for `caller`, the first that applies:
+///
+/// - `in_baseline`: `baseline` holds it ([`Baseline::admits`]);
+/// - `in_allowance`: a tenant's allowance field lifts it as the tenant
+///   decider would (its image pin included);
+/// - `in_shared`: `shared` (the request's `report_shared` fields, as a
+///   tenant holding only them) would lift it the same way. Reported only:
+///   nothing here admits anything;
+/// - `new`: nothing does.
+///
+/// An item several entries name takes the least admitted status among
+/// them, and the rule of the first.
+pub fn report_items(
+    findings: &[&Findings],
+    caller: &Caller,
+    baseline: &Baseline,
+    shared: Option<&TenantRole>,
+    fs: &dyn HostFs,
+) -> Vec<RenderItem> {
+    let mut out: Vec<RenderItem> = Vec::new();
+    for f in findings {
+        for j in f.ordered() {
+            let trails = std::iter::once(j.trail()).chain(j.wide());
+            for c in trails.flatten() {
+                let Class::OutOfScope {
+                    item,
+                    rule,
+                    elevated,
+                } = c
+                else {
+                    continue;
+                };
+                let service = j.service.as_deref();
+                let lifts =
+                    |t: &TenantRole| tenant::field_for(t, f.images(), j, rule, item, fs).is_some();
+                let status = if baseline.admits(service, item) {
+                    ItemStatus::InBaseline
+                } else if let Caller::Tenant(t) = caller
+                    && lifts(t)
+                {
+                    ItemStatus::InAllowance
+                } else if shared.is_some_and(lifts) {
+                    ItemStatus::InShared
+                } else {
+                    ItemStatus::New
+                };
+                match out
+                    .iter_mut()
+                    .find(|r| r.service.as_deref() == service && r.item == *item)
+                {
+                    Some(r) => r.status = r.status.max(status),
+                    None => out.push(RenderItem {
+                        service: j.service.clone(),
+                        item: item.clone(),
+                        elevated: *elevated,
+                        rule: rule.id(),
+                        status,
+                    }),
+                }
+            }
+        }
+    }
+    out
 }
 
 /// Whether a tenant's allowance names `item` itself for `service` (`None`:

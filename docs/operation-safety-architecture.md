@@ -1045,8 +1045,8 @@ no tool returns `meta.policy_get`'s result.
 
 All mutual exclusion is the helper's `flock`:
 
-- A path mutation inside a project directory, `compose.run`, `compose.build`, and `file.attrs`
-  take EX on the project key; `compose.config` takes SH.
+- A path mutation inside a project directory, `compose.run`, `compose.build`,
+  `compose.baseline_add` and `file.attrs` take EX on the project key; `compose.config` takes SH.
 - Dataset operations take EX or SH on the dataset key and SH on every proper
   ancestor. Rollback and destroy also take EX on every project whose directory
   lives on the dataset (and, for destroy, every descendant), recomputed after the
@@ -1070,7 +1070,7 @@ reads (each `-f` file, `.env`, and the files they `include`, `extend`,
 `env_file` and `label_file`), judged as host paths. `compose.run` and `compose.build` then run the
 full bind check for the verbs that create or start containers (`up`, `rebuild`, `start`,
 `restart`) and for every build;
-`compose.config` runs the same steps and only reports. Any refusal is
+`compose.config` runs the same steps and only reports (§8.8). Any refusal is
 `bind_denied` with the full violation list, and compose is not run. The verb then
 runs on the same real files, under the same project lock.
 
@@ -1566,6 +1566,14 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   allowance that names the item itself admits it anyway, with its own `image`
   pin. Nothing else pins a baseline item: an allowance `image` pin gates only
   what the allowance admits.
+- **An admin approval adds to it.** `compose.baseline_add` (admin only; a
+  tenant is `denied`, rule `admin_only`) unions items into the record under the
+  project's EX lock, so a run after an approved change does not ask again
+  (§8.8). With no record it seeds one from the containers first and records it
+  as `admin_run`; an item the record already admits is skipped, a wider one
+  replaces the narrower; a service gaining an elevated item is pinned by
+  today's definition. At most 256 items per call, each checked before anything
+  is opened.
 - **Reversible and visible.** `compose.config` writes nothing; `compose.baseline`
   reads the record (or a seed preview). Removing the record (as root) makes
   the next tenant run seed again; an admin run rewrites it.
@@ -1573,6 +1581,37 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
 Residual risk: the record is trusted state on the node. Root on the node can
 edit it, as root can edit anything; the helper refuses a record directory that
 is not root-owned or that is reached through a symlink, so no other user can.
+
+### 8.8 The dry run (`compose.config`)
+
+`compose.config` is the judge-only dry run the approval gate reads. It takes
+the project's SH lock, writes nothing and never returns the rendered config.
+
+- **What it renders.** The project with every profile it declares enabled
+  (`config --profiles`, then one render with all of them), so a service behind
+  a profile is judged as the run that enables it would be. With a `candidate`
+  the `-f` files are the helper's private copies, the candidate's content in
+  place of its file. Only the project's own compose files can be candidates:
+  a write to `.env`, an `include`d file, an `env_file` or an `extends` source
+  is not dry-run at write time, and the next run's own check judges it.
+- **How it judges.** The pre-check and the full check as a run makes them,
+  decided for the request's role with the project's baseline: its record, or
+  with none one seeded from the containers in memory, intersected with the
+  render (an elevated item only while its definition pin holds). The admin's
+  verdicts are its own (only `Keep` findings refused); the baseline only sets
+  its items' statuses.
+- **What it reports.** `host_paths` (every entry's verdict); `refusals`, what a
+  run by this role would refuse, as `bind_denied` carries them (each tenant
+  refusal with its `item`); `baseline`: `recorded`, `seeded` or `none` (the
+  pre-check refused before a render); and `items`, every out-of-scope item of
+  the render once per service, each with `elevated` (the one compiled-in
+  definition, `baseline::item::elevated`), the rule that names it and its
+  `status`: `in_baseline`, `in_allowance` (a tenant's allowance admits it),
+  `in_shared` or `new`.
+- **`report_shared`.** The request may carry the server's `shared` allowance
+  fields. They are matched exactly as a tenant allowance is (bind subsumption,
+  modes, classes) and mark an item `in_shared`; they admit nothing, for either
+  role: the refusals and verdicts are unchanged.
 
 ---
 
@@ -1896,7 +1935,7 @@ unless marked unverified.
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
-| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the containers, intersected by tenant runs, elevated items pinned by the service definition; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, whose MCP and CLI surfaces are not built yet). |
+| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the containers, intersected by tenant runs, elevated items pinned by the service definition; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, whose MCP and CLI surfaces are not built yet; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's approval wiring that reads them is not built yet. |
 | Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, with an optional pinned `image` that each tenant run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pin_candidates`). A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |

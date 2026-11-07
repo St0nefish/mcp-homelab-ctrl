@@ -385,6 +385,42 @@ pub fn seed_record(
     r
 }
 
+/// `items` added to `record` (`compose.baseline_add`), each `(service,
+/// item)` (`None`: a project item): the union, as [`covers`] matches. An
+/// item the record already admits is skipped; one that admits recorded
+/// items (a writable bind or volume over the read-only one) replaces them.
+/// A service that gains an elevated item is pinned by `render`'s
+/// definition digest of it, and every service that gains an item records
+/// whether the render builds it. How many items were added.
+pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &Item)]) -> usize {
+    fn union(set: &mut BTreeSet<Item>, item: &Item) -> bool {
+        if set.iter().any(|h| covers(h, item)) {
+            return false;
+        }
+        set.retain(|h| !covers(item, h));
+        set.insert(item.clone());
+        true
+    }
+    let mut added = 0;
+    for (service, item) in items {
+        let Some(s) = service else {
+            added += usize::from(union(&mut record.project_items, item));
+            continue;
+        };
+        let entry = record.services.entry((*s).to_string()).or_default();
+        if !union(&mut entry.items, item) {
+            continue;
+        }
+        added += 1;
+        let svc = render.services.get(*s);
+        entry.built = svc.is_some_and(|v| v.builds);
+        if elevated(item) {
+            entry.definition_digest = svc.map(|v| v.digest.clone());
+        }
+    }
+    added
+}
+
 /// A tenant run's intersection of a record with its render.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Narrowed {

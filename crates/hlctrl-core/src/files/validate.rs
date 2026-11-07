@@ -6,7 +6,10 @@
 //! a node: compose files additionally face `docker compose config` (the
 //! helper's `compose.config`), which catches what a YAML parse cannot.
 
-use hlctrl_priv::proto::docker_ops::{Candidate, ComposeConfig, ConfigParams, ConfigReport};
+use hlctrl_priv::proto::docker_ops::{
+    BaselineSource, BindViolation, Candidate, ComposeConfig, ConfigParams, ConfigReport,
+    ItemStatus, RenderItem,
+};
 use hlctrl_priv::proto::stream::StreamIn;
 pub use hlctrl_validate::{ContentKind, kind_for};
 
@@ -47,19 +50,44 @@ pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<Con
             file,
             content: StreamIn::for_bytes(candidate.as_bytes()),
         }),
+        report_shared: None,
     })
+}
+
+/// What a rendered `compose.config` report says beyond "it renders": the
+/// render's out-of-scope items with their status for the caller, what a run
+/// by the caller would refuse, and where the baseline came from. The
+/// approval gate reads it; this module only passes it on.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RenderCheck {
+    pub items: Vec<RenderItem>,
+    pub refusals: Vec<BindViolation>,
+    pub baseline: BaselineSource,
+}
+
+impl RenderCheck {
+    /// The items nothing admits for the caller (`status: new`).
+    pub fn new_items(&self) -> impl Iterator<Item = &RenderItem> {
+        self.items.iter().filter(|i| i.status == ItemStatus::New)
+    }
 }
 
 /// A `compose.config` report as a verdict: anything but `ok` is
 /// [`HlError::ValidationFailed`] carrying compose's (bounded) stderr or the
-/// bind pre-check's refusal.
+/// bind pre-check's refusal. A rendered report's items and refusals are
+/// returned for the caller to judge ([`RenderCheck`]); they refuse nothing
+/// here.
 ///
 /// # Errors
 ///
 /// As above.
-pub fn check_config_report(report: &ConfigReport) -> Result<()> {
+pub fn check_config_report(report: &ConfigReport) -> Result<RenderCheck> {
     if report.ok {
-        return Ok(());
+        return Ok(RenderCheck {
+            items: report.items.clone(),
+            refusals: report.refusals.clone(),
+            baseline: report.baseline,
+        });
     }
     Err(HlError::ValidationFailed {
         message: report
@@ -72,7 +100,8 @@ pub fn check_config_report(report: &ConfigReport) -> Result<()> {
 /// The compose-specific check a plain YAML parse cannot do, outside any
 /// session: the helper renders `resolved`'s project with `candidate` in place
 /// of the file (`compose.config{candidate}`). A file that is not one of the
-/// project's compose files is not checked here.
+/// project's compose files is not checked here (`None`); otherwise the
+/// render's [`RenderCheck`].
 ///
 /// # Errors
 ///
@@ -82,16 +111,16 @@ pub async fn validate_compose(
     runner: &dyn SshRunner,
     resolved: &ResolvedFile,
     candidate: &str,
-) -> Result<()> {
+) -> Result<Option<RenderCheck>> {
     let Some(params) = compose_candidate(resolved, candidate) else {
-        return Ok(());
+        return Ok(None);
     };
     let mut input = candidate.as_bytes();
     let report = runner
         .priv_client(&resolved.host, &resolved.user)
         .call_streaming::<ComposeConfig>(&params, Some(&mut input), &mut StreamBuffers::default())
         .await?;
-    check_config_report(&report)
+    check_config_report(&report).map(Some)
 }
 
 /// [`validate_compose`] inside `session`, under the project lock: the check
@@ -104,15 +133,15 @@ pub async fn validate_compose_in(
     session: &mut impl HelperCall,
     resolved: &ResolvedFile,
     candidate: &str,
-) -> Result<()> {
+) -> Result<Option<RenderCheck>> {
     let Some(params) = compose_candidate(resolved, candidate) else {
-        return Ok(());
+        return Ok(None);
     };
     let mut input = candidate.as_bytes();
     let report = session
         .call_streaming::<ComposeConfig>(&params, Some(&mut input), &mut StreamBuffers::default())
         .await?;
-    check_config_report(&report)
+    check_config_report(&report).map(Some)
 }
 
 #[cfg(test)]
@@ -139,8 +168,7 @@ mod tests {
         ConfigReport {
             ok,
             error: error.map(str::to_string),
-            services: vec![],
-            host_paths: vec![],
+            ..ConfigReport::default()
         }
     }
 
@@ -184,6 +212,61 @@ mod tests {
         }
     }
 
+    /// A rendered report's items, refusals and baseline source reach the
+    /// caller; they refuse nothing here.
+    #[tokio::test]
+    async fn a_rendered_report_passes_its_items_and_refusals_on() {
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::HostPathKind;
+        let h = testing::canned_helper();
+        let item = RenderItem {
+            service: Some("web".into()),
+            item: Item::Privileged,
+            elevated: true,
+            rule: "capability:privileged".into(),
+            status: ItemStatus::New,
+        };
+        let known = RenderItem {
+            item: Item::Cap {
+                name: "NET_ADMIN".into(),
+            },
+            elevated: false,
+            rule: "capability:cap_add".into(),
+            status: ItemStatus::InBaseline,
+            ..item.clone()
+        };
+        let refusal = BindViolation {
+            service: Some("web".into()),
+            kind: HostPathKind::Capability,
+            path: "privileged".into(),
+            rule: "capability:privileged".into(),
+            item: Some(Item::Privileged),
+        };
+        h.with_config_report(ConfigReport {
+            ok: true,
+            items: vec![item.clone(), known],
+            refusals: vec![refusal.clone()],
+            baseline: BaselineSource::Recorded,
+            ..ConfigReport::default()
+        });
+        let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)
+            .await
+            .unwrap();
+        let check = validate_compose(&h, &r, "services: {}\n")
+            .await
+            .unwrap()
+            .expect("a compose file is rendered");
+        assert_eq!(check.refusals, [refusal]);
+        assert_eq!(check.baseline, BaselineSource::Recorded);
+        assert_eq!(check.new_items().collect::<Vec<_>>(), [&item]);
+        assert_eq!(
+            h.calls_of(Method::ComposeConfig)[0]
+                .params
+                .get("report_shared"),
+            None
+        );
+    }
+
     /// A compose-named file that is not one of the project's `-f` files is
     /// not sent: compose would never read it.
     #[tokio::test]
@@ -196,7 +279,8 @@ mod tests {
         )
         .await
         .unwrap();
-        validate_compose(&h, &r, "services: {}\n").await.unwrap();
+        let check = validate_compose(&h, &r, "services: {}\n").await.unwrap();
+        assert_eq!(check, None);
         assert!(h.calls_of(Method::ComposeConfig).is_empty());
     }
 }

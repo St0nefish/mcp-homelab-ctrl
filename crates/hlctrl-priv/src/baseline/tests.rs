@@ -539,3 +539,45 @@ fn the_view_marks_elevated_items() {
     assert!(items.iter().any(|i| i.item == net("lan") && !i.elevated));
     assert_eq!(r.view(false).updated, None);
 }
+
+/// `add_items` is a union by `covers`: an admitted item is skipped, a wider
+/// one replaces the narrower, a capability spelled another way is the same;
+/// an elevated item pins its service by the render's digest, a plain one
+/// leaves the pin alone.
+#[test]
+fn add_items_unions_by_coverage_and_pins_elevated_items() {
+    let mut r = record(&[bind("/etc", false), cap("NET_ADMIN")], Some("sha256:old"));
+    let rd = render(&[], "sha256:new", false);
+    let ro = bind("/etc", false);
+    let rw = bind("/etc", true);
+    let spelled = cap("cap_net_admin");
+    let n = net("shared");
+    assert_eq!(
+        add_items(&mut r, &rd, &[(Some("web"), &ro), (Some("web"), &spelled)]),
+        0
+    );
+    assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &rw)]), 1);
+    assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &n)]), 1);
+    assert_eq!(
+        r.services["web"].items,
+        set(&[rw.clone(), cap("NET_ADMIN"), n.clone()])
+    );
+    assert_eq!(
+        r.services["web"].definition_digest.as_deref(),
+        Some("sha256:old"),
+        "a plain item leaves the pin"
+    );
+    assert_eq!(
+        add_items(&mut r, &rd, &[(Some("web"), &Item::Privileged)]),
+        1
+    );
+    assert_eq!(
+        r.services["web"].definition_digest.as_deref(),
+        Some("sha256:new")
+    );
+    let inc = Item::Include {
+        path: "/srv/x.yml".into(),
+    };
+    assert_eq!(add_items(&mut r, &rd, &[(None, &inc), (None, &inc)]), 1);
+    assert_eq!(r.project_items, set(&[inc]));
+}

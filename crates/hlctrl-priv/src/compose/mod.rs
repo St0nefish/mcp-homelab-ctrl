@@ -857,8 +857,36 @@ pub fn service_graph(
     rt: &Runtime,
     o: &Opened<'_>,
 ) -> Result<Result<ServiceGraph, String>, HelperError> {
+    let all = match profiles(rt, o, &Files::Real)? {
+        Ok(all) => all,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    let rendered = match render(rt, o, &Files::Real, &all)? {
+        Ok(r) => r,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    let services = parse_service_graph(&rendered)?;
+    Ok(Ok(ServiceGraph {
+        services,
+        profiles: all,
+        rendered,
+    }))
+}
+
+/// Every profile the project declares, read from `files`
+/// (`config --profiles`), in compose's order: compose's own output, never a
+/// caller's. `Err` holds compose's stderr when it refused the project.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for a line that is not a profile name.
+pub fn profiles(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    files: &Files<'_>,
+) -> Result<Result<Vec<ProfileName>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--profiles"]);
+    let c = compose_cmd(program, o, files, false)?.lits(&["config", "--profiles"]);
     let out = docker::capture(&c)?;
     if !out.status().success() {
         return Ok(Err(redacted_stderr(&out)));
@@ -874,16 +902,7 @@ pub fn service_graph(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let rendered = match render(rt, o, &Files::Real, &all)? {
-        Ok(r) => r,
-        Err(stderr) => return Ok(Err(stderr)),
-    };
-    let services = parse_service_graph(&rendered)?;
-    Ok(Ok(ServiceGraph {
-        services,
-        profiles: all,
-        rendered,
-    }))
+    Ok(Ok(all))
 }
 
 /// The `services` of a rendered config, each with its `profiles` and the

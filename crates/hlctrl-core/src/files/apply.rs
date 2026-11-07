@@ -843,8 +843,7 @@ mod tests {
             Ok(ConfigReport {
                 ok: true,
                 error: None,
-                services: vec![],
-                host_paths: vec![],
+                ..ConfigReport::default()
             })
         });
         let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)
@@ -887,8 +886,7 @@ mod tests {
             Ok(ConfigReport {
                 ok: false,
                 error: Some("services.web.image: field required".into()),
-                services: vec![],
-                host_paths: vec![],
+                ..ConfigReport::default()
             })
         });
         let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)

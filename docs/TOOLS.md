@@ -1349,8 +1349,9 @@ Write a file in full, creating it if needed; or create a directory.
 - A grant that gives `owner`, `group` or `mode` must also be allowed
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`. The
   same holds for `homelab_file_edit`.
-- A compose file of the project is validated with `docker compose config`
-  on the node before the lock is taken and again under it. A compose file
+- A compose file of the project is validated with `docker compose config`,
+  every profile the project declares enabled, on the node before the lock
+  is taken and again under it. A compose file
   name in no project (root form) is `denied` (`unvalidated_compose`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
