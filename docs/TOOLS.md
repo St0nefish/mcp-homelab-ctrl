@@ -115,8 +115,9 @@ and disagree resolve to `required`.
   that case is also logged as `completed`. What became of the response stream is the
   `mcp response ended` line, one per MCP HTTP request that passes authentication (a
   connection closed before the response headers exist logs nothing). The line wraps
-  the request body limit, so a request the limit refuses (`413`, or `400` when the body
-  does not arrive) is logged too, and `to_headers_ms` and `elapsed_ms` count the time
+  the request body limit, so a request the limit refuses with `413` is logged too (a body
+  that fails to arrive on a connection that stays open answers `400` and is logged the
+  same way; a client that disconnects mid-body usually logs nothing, as above), and `to_headers_ms` and `elapsed_ms` count the time
   spent reading the body. It has the same
   `session` (an `initialize` takes the new session's id from its answer) and the
   fields `method`, `path`, `status`, `to_headers_ms`, `elapsed_ms`, `bytes` and `ending`:

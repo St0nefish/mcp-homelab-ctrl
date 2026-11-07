@@ -6180,7 +6180,7 @@ fn session_gone_router(router: Router) -> Router {
 
 /// `route` (an MCP route) with every response logged when it ends
 /// ([`mcp_trace::trace`]). It wraps the body limit ([`limit_mcp_route`]), so a
-/// request the limit refuses (413, 400) is logged too and the timings include
+/// request the limit refuses (413) is logged too and the timings include
 /// reading the body.
 fn trace_mcp_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
     route.layer(axum::middleware::from_fn(mcp_trace::trace))

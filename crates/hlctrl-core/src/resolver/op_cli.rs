@@ -305,8 +305,17 @@ impl OpResolver {
 /// directory. Unset, empty and `/` are not usable: Docker gives a uid without
 /// a passwd entry `HOME=/`, which `op` cannot write its config under.
 fn usable_home_or_temp(home: Option<OsString>) -> OsString {
-    home.filter(|h| !h.is_empty() && h != "/")
-        .unwrap_or_else(|| std::env::temp_dir().into_os_string())
+    // Unset, empty, or a spelling of `/` (`/`, `//`, `/.`): what a uid with no
+    // passwd entry gets, and never a writable home.
+    home.filter(|h| {
+        !std::path::Path::new(h).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::CurDir
+            )
+        })
+    })
+    .unwrap_or_else(|| std::env::temp_dir().into_os_string())
 }
 
 /// Map `op`'s stderr onto a typed error.
@@ -523,7 +532,14 @@ mod tests {
     #[test]
     fn an_unusable_server_home_falls_back_to_the_temp_dir() {
         let temp = std::env::temp_dir().into_os_string();
-        for home in [None, Some(OsString::new()), Some(OsString::from("/"))] {
+        for home in [
+            None,
+            Some(OsString::new()),
+            Some(OsString::from("/")),
+            Some(OsString::from("//")),
+            Some(OsString::from("/.")),
+            Some(OsString::from("/./")),
+        ] {
             assert_eq!(usable_home_or_temp(home.clone()), temp, "{home:?}");
         }
         assert_eq!(
