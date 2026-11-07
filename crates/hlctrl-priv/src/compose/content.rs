@@ -52,7 +52,9 @@
 //!
 //! [`volumes`] judges, under the same grant, the named volumes a service
 //! mounts that are not its project's own; [`networks`] the existing networks
-//! it attaches to that are not its project's own or not a plain bridge.
+//! it attaches to that are not its project's own or not a plain bridge,
+//! which the node-level `compose.networks` list also admits, for every
+//! service on the node.
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -67,6 +69,10 @@ use super::image::qualifies;
 
 /// The allow rule of a granted capability.
 pub const GRANTED: &str = "compose_grant";
+
+/// The allow rule of an existing network the node-level `compose.networks`
+/// list admits.
+pub const NODE_NETWORK: &str = "compose_network";
 
 /// One capability a service sets: its `path`, whether the grant covers it,
 /// and the rule that refuses it otherwise.
@@ -371,10 +377,14 @@ pub struct ForeignNetwork {
     pub refusal: Fixed,
 }
 
-/// Judge every [`ForeignNetwork`] against the service's grant: admitted
-/// (`compose_grant`) only when the grant's `networks` names it, under the
-/// grant's `image` pin like any capability. Kind `capability`, `path`
-/// `network:<name>` (with `:<what>` for a driver refusal).
+/// Judge every [`ForeignNetwork`]: admitted (`compose_network`) when the
+/// node-level `compose.networks` list names it, for every service on the
+/// node whatever its grant; else (`compose_grant`) when the service's
+/// grant's `networks` names it, under the grant's `image` pin like any
+/// capability. Either waives the same refusals (`network_driver`,
+/// `other_project_network`, `unowned_network`); neither reaches host
+/// networking, which is never a [`ForeignNetwork`]. Kind `capability`,
+/// `path` `network:<name>` (with `:<what>` for a driver refusal).
 pub fn networks(
     project: &ProjectName,
     compose: &Compose,
@@ -387,8 +397,12 @@ pub fn networks(
         .map(|n| {
             let grant = grant_of(project, compose, &n.service);
             let f = facts.get(&n.service).unwrap_or(&none);
-            let covered = grant.is_some_and(|g| g.networks.contains(&n.name));
-            let (allowed, rule) = verdict(covered, image_gate(grant, f), n.refusal);
+            let (allowed, rule) = if compose.networks().contains(&n.name) {
+                (true, NODE_NETWORK.to_string())
+            } else {
+                let covered = grant.is_some_and(|g| g.networks.contains(&n.name));
+                verdict(covered, image_gate(grant, f), n.refusal)
+            };
             let path = if n.what.is_empty() {
                 format!("network:{}", n.name)
             } else {

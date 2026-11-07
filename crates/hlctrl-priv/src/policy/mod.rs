@@ -121,6 +121,11 @@ pub enum PolicyError {
         field: String,
         rule: &'static str,
     },
+    /// A `compose.networks` entry that is not a docker network name, is
+    /// listed twice, or is one of the reserved names (`host`, `none`,
+    /// `default`).
+    #[error("compose.networks entry {entry:?}: {rule}")]
+    ComposeNetwork { entry: String, rule: &'static str },
     #[error("{what}: {source}")]
     Name {
         what: &'static str,
@@ -437,6 +442,7 @@ impl Bind {
 pub struct Compose {
     grants: BTreeMap<(ProjectName, ServiceName), CapGrant>,
     pull_budget: Option<std::time::Duration>,
+    networks: BTreeSet<String>,
 }
 
 /// The pull budget of a compose operation when the policy sets no
@@ -459,6 +465,13 @@ impl Compose {
     /// applies to a service: there is no project-wide or global grant.
     pub fn grant(&self, project: &ProjectName, service: &ServiceName) -> Option<&CapGrant> {
         self.grants.get(&(project.clone(), service.clone()))
+    }
+
+    /// `compose.networks`: the existing networks, by docker name, every
+    /// service on the node may attach to, admitted as a grant's `networks`
+    /// entry admits one. Never `host`, `none` or `default`.
+    pub fn networks(&self) -> &BTreeSet<String> {
+        &self.networks
     }
 }
 
@@ -578,9 +591,42 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
         }
         grants.insert((project.clone(), service.clone()), g.clone());
     }
+    let mut networks = BTreeSet::new();
+    for network in &compose.networks {
+        let refuse = |rule| PolicyError::ComposeNetwork {
+            entry: network.clone(),
+            rule,
+        };
+        if !crate::proto::types::is_docker_object_name(network) {
+            return Err(refuse(
+                "must be a docker network name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
+                 letter or digit, no wildcard",
+            ));
+        }
+        match network.as_str() {
+            "host" => {
+                return Err(refuse(
+                    "is host networking, not an attachment: grant capability host_network \
+                     to the one service instead",
+                ));
+            }
+            "none" => return Err(refuse("is no networking, which needs no allowance")),
+            "default" => {
+                return Err(refuse(
+                    "is a compose network key, not a docker name: a project's own default \
+                     network is <project>_default and needs no allowance",
+                ));
+            }
+            _ => {}
+        }
+        if !networks.insert(network.clone()) {
+            return Err(refuse("is listed twice"));
+        }
+    }
     Ok(Compose {
         grants,
         pull_budget,
+        networks,
     })
 }
 
@@ -1759,6 +1805,59 @@ pub(crate) mod tests {
         ] {
             let mut v = base();
             v["compose"] = bad.clone();
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
+        }
+    }
+
+    #[test]
+    fn the_node_network_list() {
+        // Absent: empty, and nothing serialized.
+        let p = policy(base()).unwrap();
+        assert!(p.compose().networks().is_empty());
+        let v = serde_json::to_value(p.file()).unwrap();
+        assert!(v.get("compose").is_none());
+        // A list alone is a section: it is kept and serialized.
+        let p = with_compose(
+            serde_json::json!({"networks": ["net-traefik", "net-internet", "bridge"]}),
+        )
+        .unwrap();
+        let got: Vec<&str> = p.compose().networks().iter().map(String::as_str).collect();
+        assert_eq!(got, ["bridge", "net-internet", "net-traefik"]);
+        let v = serde_json::to_value(p.file()).unwrap();
+        assert_eq!(
+            v["compose"]["networks"],
+            serde_json::json!(["net-traefik", "net-internet", "bridge"])
+        );
+        // A bad name, a duplicate and the reserved names fail the load.
+        for (bad, why) in [
+            ("net*", "docker network name"),
+            ("-net", "docker network name"),
+            ("", "docker network name"),
+            ("a b", "docker network name"),
+            ("host", "host_network"),
+            ("none", "no networking"),
+            ("default", "<project>_default"),
+        ] {
+            let e = with_compose(serde_json::json!({"networks": [bad]})).unwrap_err();
+            assert!(
+                matches!(&e, PolicyError::ComposeNetwork { entry, rule } if entry == bad && rule.contains(why)),
+                "{bad}: {e:?}"
+            );
+            assert!(e.to_string().starts_with("compose.networks entry"), "{e}");
+        }
+        let e = with_compose(serde_json::json!({"networks": ["lan", "wan", "lan"]})).unwrap_err();
+        assert!(
+            matches!(&e, PolicyError::ComposeNetwork { entry, rule } if entry == "lan" && *rule == "is listed twice"),
+            "{e:?}"
+        );
+        // Not a list of names.
+        for bad in [
+            serde_json::json!("lan"),
+            serde_json::json!([1]),
+            serde_json::json!({"lan": true}),
+        ] {
+            let mut v = base();
+            v["compose"] = serde_json::json!({"networks": bad});
             assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
         }
     }

@@ -5177,6 +5177,12 @@
                 },
                 "type": "object"
               },
+              "networks": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
               "pull_budget_secs": {
                 "format": "uint64",
                 "minimum": 0,

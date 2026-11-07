@@ -114,6 +114,15 @@ bind:
 #               hand, labelled with another project) or not a plain bridge
 #               (macvlan, ipvlan, a bridge on a named host bridge)
 #
+# networks (beside grants, not in one): existing networks, by docker name,
+# EVERY service on the node may attach to, admitted as if each service's grant
+# listed them in its networks, whatever its grant and image pin: the shared
+# networks nearly every service joins (the reverse proxy's, an internet-access
+# one). Never host networking: host, none and default fail the load (default
+# is a compose key; a project's own default network needs nothing), and
+# network_mode: host still needs the service's host_network grant. A bad name
+# or a duplicate fails the load.
+#
 # pull_budget_secs: the longest, in whole seconds, all the image pulls of one
 # compose operation may take together (they run under the project's lock).
 # Absent, 900 (15 minutes). From 1 to 7200; zero, a negative or fractional
@@ -122,6 +131,7 @@ bind:
 # (ML frameworks).
 compose:
   pull_budget_secs: 1800
+  networks: [net-traefik, net-internet]
   grants:
     media-curator/whisper:
       image: ghcr.io/example/whisper-asr:1.4

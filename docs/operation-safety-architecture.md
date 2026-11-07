@@ -1054,9 +1054,18 @@ would put the container on that segment. One labelled with another compose
 project is `other_project_network`; one with no such label, or an `external`
 one that does not exist, is `unowned_network`. All three are a `capability`
 report with path `network:<name>` (and `:<what>` for a driver refusal),
-admitted only by the attaching service's `compose.grants` entry listing the
-network's docker name in `networks` (§8.6). A network this project's compose
-created, or one it will create, needs nothing.
+admitted by the node policy's `compose.networks` list naming the network's
+docker name, for every service on the node (rule `compose_network`; a shared
+network such as a reverse proxy's or an internet-access one), or by the
+attaching service's `compose.grants` entry listing it in `networks` (§8.6,
+rule `compose_grant`). Both waive the same three refusals and nothing else:
+`host` never reaches this judgement, so neither admits host networking, and
+the list cannot name `host`, `none` or `default` (the load fails; `default`
+is a compose key, a project's own default network being `<project>_default`).
+`bridge`, docker's default bridge, may be listed. The node list does not
+depend on any grant, so a grant's `image` pin does not gate it; the two are a
+union. A network this project's compose created, or one it will create,
+needs nothing.
 
 **Unjudged keys.** The rendered config is read against an explicit list of
 the keys the checks judge or know to set nothing beyond what they see
@@ -1345,7 +1354,9 @@ pin keeps what runs the content the registry served for that tag. A grant's `vol
 service may mount that are not its project's own (§8.5 "Named volumes"),
 admitted under the same `image` pin; its `networks` lists, the same way,
 the existing networks the service may attach to although they are not its
-project's own plain bridges (§8.5 "Networks"). The grants live only in node
+project's own plain bridges (§8.5 "Networks"). The node-level
+`compose.networks` list admits such a network for every service on the node
+at once, outside any grant and its pin. The grants live only in node
 policy, which the controller cannot write; no MCP grant token or tool argument
 carries or widens them. Residual risk: the compose file is writable through the
 file tools, so a compromised controller can change what an already-granted
@@ -1677,7 +1688,7 @@ unless marked unverified.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
-| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that each run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pull_pins`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
+| Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that each run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pull_pins`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists; the node-level `compose.networks` list for networks any service may join); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, with `exec_into_privileged: false`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |

@@ -3532,6 +3532,281 @@ fn existing_networks_are_judged_by_driver_and_owner() {
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
 }
 
+/// The `network:` reports of a `compose.config` call, as `<path> <rule>`,
+/// sorted.
+fn network_reports(r: &Value) -> Vec<String> {
+    let mut got: Vec<String> = ok(r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    got
+}
+
+/// The node-level `compose.networks` list admits an existing network for
+/// every service on the node, waiving what a grant's `networks` entry
+/// waives (`unowned_network`, `other_project_network`, `network_driver`)
+/// whatever the service's grant and its `image` pin (`compose_network`); a
+/// network neither it nor the grant lists is still refused, and a grant's
+/// list adds to it (a union).
+#[test]
+fn the_node_network_list_admits_a_network_for_every_service() {
+    let policy = "compose:\n  networks: [shared, theirs, plug, nowhere]\n  grants:\n    \
+                  web/pinned:\n      image: \"other:1\"\n      networks: [extra]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        ["shared", "theirs", "plug", "extra", "loose"]
+            .map(|n| format!("\"{n}\"\n"))
+            .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            r#"{"name":"shared","driver":"bridge","options":{},"labels":null}"#,
+            r#"{"name":"theirs","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"db"}}"#,
+            r#"{"name":"plug","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#,
+            r#"{"name":"extra","driver":"bridge","options":null,"labels":null}"#,
+            r#"{"name":"loose","driver":"bridge","options":null,"labels":null}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat(),
+    )
+    .unwrap();
+    let ext = |n: &str| json!({"name": n, "external": true});
+    let nets = json!({"shared": null, "theirs": null, "plug": null, "extra": null,
+                      "loose": null, "missing": null});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {
+                "free": {"image": "nginx", "networks": nets},
+                "pinned": {"image": "nginx", "networks": nets}
+            },
+            "networks": {
+                "shared": ext("shared"), "theirs": ext("theirs"), "plug": ext("plug"),
+                "extra": ext("extra"), "loose": ext("loose"), "missing": ext("nowhere")
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut want = Vec::new();
+    // `pinned`'s grant pins another image: its own `networks` entry admits
+    // nothing (`image_mismatch`), the node list still does.
+    for (svc_extra, svc_loose) in [
+        ("unowned_network", "unowned_network"),
+        ("capability:image_mismatch", "unowned_network"),
+    ] {
+        want.extend([
+            format!("network:extra {svc_extra}"),
+            format!("network:loose {svc_loose}"),
+            "network:nowhere compose_network".to_string(),
+            "network:plug:driver=macvlan compose_network".to_string(),
+            "network:shared compose_network".to_string(),
+            "network:theirs compose_network".to_string(),
+        ]);
+    }
+    want.sort();
+    assert_eq!(network_reports(&r), want, "{r}");
+
+    // Without the pin the grant's list and the node's are a union.
+    let policy =
+        "compose:\n  networks: [shared]\n  grants:\n    web/web:\n      networks: [extra]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        "\"shared\"\n\"extra\"\n\"loose\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        ["shared", "extra", "loose"]
+            .map(|n| {
+                format!(r#"{{"name":"{n}","driver":"bridge","options":{{}},"labels":null}}"#) + "\n"
+            })
+            .concat(),
+    )
+    .unwrap();
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx",
+                                 "networks": {"shared": null, "extra": null, "loose": null}}},
+            "networks": {"shared": ext("shared"), "extra": ext("extra"), "loose": ext("loose")}
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:extra compose_grant",
+            "network:loose unowned_network",
+            "network:shared compose_network",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// The node-level `compose.networks` list never reaches host networking:
+/// `network_mode: host` and an attachment to the `host` network stay
+/// `capability:host_network` with a list that names every network the
+/// project uses.
+#[test]
+fn the_node_network_list_does_not_admit_host_networking() {
+    let Some(fx) = Fx::with_policy(true, "compose:\n  networks: [shared]\n") else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {
+                "mode": {"image": "nginx", "network_mode": "host"},
+                "attach": {"image": "nginx", "networks": {"hostnet": null}}
+            },
+            "networks": {"hostnet": {"name": "host", "external": true}}
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["allowed"] == false)
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["service"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "attach capability:host_network",
+            "mode capability:host_network"
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// An ordinary service behind a shared proxy passes the whole check with
+/// no grant at all, only the node-level `compose.networks` list: `traefik.*`
+/// labels, two external networks created by hand (`docker network create`,
+/// no compose label; one on a named host bridge) attached with the usual
+/// per-attachment keys, and the project's own default network.
+#[test]
+fn a_service_on_node_listed_shared_networks_needs_no_grant() {
+    let policy = "compose:\n  networks: [net-traefik, net-internet]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        [
+            "bridge",
+            "host",
+            "none",
+            "web_default",
+            "net-traefik",
+            "net-internet",
+        ]
+        .map(|n| format!("\"{n}\"\n"))
+        .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            r#"{"name":"web_default","driver":"bridge","options":{},"labels":{"com.docker.compose.network":"default","com.docker.compose.project":"web","com.docker.compose.version":"2.29.7"}}"#,
+            r#"{"name":"net-traefik","driver":"bridge","options":{"com.docker.network.bridge.name":"br-traefik"},"labels":{}}"#,
+            r#"{"name":"net-internet","driver":"bridge","options":{"com.docker.network.enable_ipv4":"true"},"labels":null}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat(),
+    )
+    .unwrap();
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {
+                "image": "traefik/whoami:v1.10",
+                "restart": "unless-stopped",
+                "labels": {
+                    "traefik.enable": "true",
+                    "traefik.docker.network": "net-traefik",
+                    "traefik.http.routers.web.rule": "Host(`web.example.org`)",
+                    "traefik.http.routers.web.entrypoints": "websecure",
+                    "traefik.http.routers.web.tls.certresolver": "le",
+                    "traefik.http.services.web.loadbalancer.server.port": "80"
+                },
+                "networks": {
+                    "default": null,
+                    "net-traefik": {"aliases": ["web"], "ipv4_address": "172.30.0.10",
+                                    "priority": 10, "gw_priority": 0},
+                    "net-internet": {"ipv6_address": "fd00::10", "link_local_ips": ["169.254.1.10"],
+                                     "mac_address": "02:42:ac:1e:00:0a", "interface_name": "eth2"}
+                }
+            }},
+            "networks": {
+                "default": {"name": "web_default", "ipam": {}},
+                "net-traefik": {"name": "net-traefik", "external": true},
+                "net-internet": {"name": "net-internet", "external": true}
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let refused: Vec<&Value> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["allowed"] != true)
+        .collect();
+    assert!(refused.is_empty(), "{r}");
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:net-internet compose_network",
+            "network:net-traefik:driver_opts compose_network",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
 /// `start` and `restart` refuse a container compose created from another
 /// config than the one the check judged (`stale_container`), and run nothing;
 /// `up` is not affected, and a container whose hash matches starts. The

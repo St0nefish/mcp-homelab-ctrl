@@ -49,7 +49,11 @@ after that node's helper runs 0.4.0.
       need the service's grant to list them in `compose.grants.<p/s>.volumes`.
 - [ ] Networks that are external or hand-made, belong to another project, are not
       `bridge`, or carry `driver_opts` outside the short allowed list need
-      `compose.grants.<p/s>.networks`.
+      `compose.grants.<p/s>.networks`, or, for a network every service on the
+      node may join (the traefik proxy network, the internet-access network),
+      the node-level list `compose.networks: [net-traefik, net-internet]`
+      (docker names; not `host`, `none` or `default`). Like the rest of this
+      section, commit it only after the node's helper runs 0.4.0.
 - [ ] Off-node logging drivers (syslog, gelf, fluentd, ...), `annotations`, and a
       negative `oom_score_adj` or `oom_kill_disable` need the grant flags
       `logging`, `annotations` and `oom`.

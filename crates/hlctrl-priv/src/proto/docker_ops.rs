@@ -1387,7 +1387,9 @@ pub struct HostPathReport {
     pub allowed: bool,
     /// The rule that allowed (`project_local`, `bind_allow`,
     /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`])
+    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`],
+    /// `compose_network` for an existing network the node-level
+    /// `compose.networks` list admits)
     /// or refused it (§10.3, §10.10).
     pub rule: String,
 }

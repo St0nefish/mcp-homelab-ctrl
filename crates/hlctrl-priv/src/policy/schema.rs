@@ -271,11 +271,17 @@ pub struct ComposeSection {
     /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_budget_secs: Option<u64>,
+    /// Existing networks, by docker name, every service on the node may
+    /// attach to, admitted exactly as a grant's
+    /// [`networks`](CapGrant::networks) entry admits one (a shared proxy or
+    /// egress network). Not `host`, `none` or `default`, else the load fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
 }
 
 impl ComposeSection {
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty() && self.pull_budget_secs.is_none()
+        self.grants.is_empty() && self.pull_budget_secs.is_none() && self.networks.is_empty()
     }
 }
 

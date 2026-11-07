@@ -266,18 +266,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NetworkDriver) => h(
             "capabilities",
-            "Attach to a plain bridge network of this project; another driver or a named host \
-             bridge needs this service's node-policy grant.",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else use a plain bridge of this project or this service's grant `networks`.",
         ),
         B::Fixed(F::OtherProjectNetwork) => h(
             "capabilities",
-            "Use a network of this project; another project's network is admitted only by \
-             this service's node-policy grant, so ask the human admin.",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else use a network of this project or this service's grant `networks`.",
         ),
         B::Fixed(F::UnownedNetwork) => h(
             "capabilities",
-            "Let compose create the network (drop `external` and `name`), or ask the human \
-             admin to grant it in this service's `networks`.",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else let compose create it (drop `external`) or grant it in `networks`.",
         ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,

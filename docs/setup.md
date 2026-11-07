@@ -129,7 +129,9 @@ fs:
 
 All bind, capability, image pull budget, snapshot and update options are documented in
 [`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). Start minimal and widen
-a node's policy only when a refusal tells you to.
+a node's policy only when a refusal tells you to. Shared networks that every service on the
+node joins (a reverse proxy's, an internet-access one) go in the node-level list
+`compose: {networks: [net-traefik, net-internet]}` (docker names), not in per-service grants.
 
 Optional `server.yaml`: absent, built-in defaults apply. It only sets `require_reason` per op
 or project and the Loki URL; unknown keys are parse errors ([`TOOLS.md`](TOOLS.md),
