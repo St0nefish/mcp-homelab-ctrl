@@ -152,6 +152,7 @@ fs:
             )))),
             locker: Locker::new(LockDirs::new(t.join("locks"), t.join("holders"))),
             programs: Arc::new(programs),
+            baseline: crate::baseline::store::BaselineStore::system(),
         };
         Some(Fx { dir, rt })
     }

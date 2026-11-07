@@ -120,6 +120,7 @@ methods! {
     ComposeBuild => "compose.build",
     ComposeOneshot => "compose.oneshot",
     ComposePs => "compose.ps",
+    ComposeBaseline => "compose.baseline",
     // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
@@ -175,7 +176,8 @@ impl Method {
             | Method::ComposeLocate
             | Method::ComposeConfig
             | Method::SanoidGet
-            | Method::ComposePs => false,
+            | Method::ComposePs
+            | Method::ComposeBaseline => false,
             Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
@@ -271,7 +273,8 @@ impl Method {
             | Method::ComposeRun
             | Method::ComposeBuild
             | Method::ComposeOneshot
-            | Method::ComposePs => true,
+            | Method::ComposePs
+            | Method::ComposeBaseline => true,
             Method::MetaHello
             | Method::MetaPolicyGet
             | Method::PolicySync

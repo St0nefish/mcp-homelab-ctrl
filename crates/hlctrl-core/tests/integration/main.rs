@@ -28,5 +28,6 @@ pub mod common {
 
 mod connect_errors;
 mod helper_adversarial;
+mod helper_baseline;
 mod helper_happy;
 mod helper_util;

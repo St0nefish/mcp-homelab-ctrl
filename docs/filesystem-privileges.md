@@ -106,6 +106,27 @@ on both supported platforms. `/run/hlctrl-priv` is also where `compose.config` m
 short-lived candidate copies, which is why it stays root-only. No policy root may lie under
 `/run`.
 
+### 2.3.1 State directory
+
+The same file creates, root 0700, the one directory the helper keeps state in across
+reboots:
+
+```text
+/var/lib/hlctrl-priv
+/var/lib/hlctrl-priv/baseline
+```
+
+`baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
+items an admin run established, which a tenant may keep (the baseline ratchet,
+`docs/decisions/node-privileged-helper.md` §10.11). The helper writes it as root, under the
+project's EX lock, by a temp file renamed over the record. It needs the directory to be
+reached from `/` without a symlink, owned by root and not writable by group or others, and
+refuses every read and write otherwise (`denied`, rule `baseline_dir_untrusted`); it
+creates the directory (and `/var/lib/hlctrl-priv`) at 0700 on its first write when the
+tmpfiles rule has not. It is not on tmpfs and needs no particular filesystem. Nothing else
+reads or writes it; removing a record makes the project's next tenant run seed it again
+from the containers.
+
 ### 2.4 The policy file
 
 `/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases): written by the NixOS module (`services.hlctrl-priv.policy`) or the

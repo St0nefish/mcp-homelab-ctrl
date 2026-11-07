@@ -53,6 +53,25 @@ pub const INSPECT_FORMAT: &str = concat!(
     r#""mounts":{{json .Mounts}},"labels":{{json .Config.Labels}}}"#
 );
 
+/// `docker inspect --type container --format`: what seeding a project's
+/// baseline reads of each of its containers (`baseline::seed`): the mounts,
+/// the networks attached, the compose labels, and the `HostConfig` fields
+/// that hold out-of-scope items. Env and the rest of the config never leave
+/// dockerd. Each field is one docker always renders.
+pub const BASELINE_FORMAT: &str = concat!(
+    r#"{"id":{{json .Id}},"name":{{json .Name}},"#,
+    r#""privileged":{{json .HostConfig.Privileged}},"cap_add":{{json .HostConfig.CapAdd}},"#,
+    r#""network_mode":{{json .HostConfig.NetworkMode}},"pid_mode":{{json .HostConfig.PidMode}},"#,
+    r#""ipc_mode":{{json .HostConfig.IpcMode}},"uts_mode":{{json .HostConfig.UTSMode}},"#,
+    r#""cgroupns_mode":{{json .HostConfig.CgroupnsMode}},"#,
+    r#""userns_mode":{{json .HostConfig.UsernsMode}},"#,
+    r#""security_opt":{{json .HostConfig.SecurityOpt}},"devices":{{json .HostConfig.Devices}},"#,
+    r#""device_cgroup_rules":{{json .HostConfig.DeviceCgroupRules}},"#,
+    r#""log_config":{{json .HostConfig.LogConfig}},"group_add":{{json .HostConfig.GroupAdd}},"#,
+    r#""mounts":{{json .Mounts}},"networks":{{json .NetworkSettings.Networks}},"#,
+    r#""labels":{{json .Config.Labels}}}"#
+);
+
 /// `docker inspect --type container --format`: what `docker.container_detail`
 /// needs, env included. Each field is a whole object docker always renders
 /// (`.State`, `.Mounts`, ...), never a path into one that may be absent:
@@ -540,6 +559,172 @@ pub fn container_inspect_with(
             .filter(|(k, _)| k.starts_with("com.docker.compose."))
             .collect(),
     })
+}
+
+/// One container as seeding a baseline reads it ([`BASELINE_FORMAT`]).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct ContainerBaseline {
+    pub id: String,
+    /// The compose project and service labels; `None` when absent.
+    pub project: Option<String>,
+    pub service: Option<String>,
+    /// A one-off container (`docker compose run`).
+    pub oneoff: bool,
+    pub privileged: bool,
+    pub cap_add: Vec<String>,
+    pub network_mode: String,
+    pub pid_mode: String,
+    pub ipc_mode: String,
+    pub uts_mode: String,
+    pub cgroupns_mode: String,
+    pub userns_mode: String,
+    pub security_opt: Vec<String>,
+    /// Each mapped device's `PathOnHost`.
+    pub devices: Vec<String>,
+    pub device_cgroup_rules: Vec<String>,
+    /// `LogConfig.Type` (empty when docker reports none) and the keys of
+    /// `LogConfig.Config`.
+    pub log_driver: String,
+    pub log_options: Vec<String>,
+    pub group_add: Vec<String>,
+    pub mounts: Vec<BaselineMount>,
+    /// The names of the networks it is attached to.
+    pub networks: Vec<String>,
+}
+
+/// One mount of a [`ContainerBaseline`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct BaselineMount {
+    /// docker's mount type (`bind`, `volume`, `tmpfs`, ...).
+    pub kind: String,
+    pub source: String,
+    /// A volume's name.
+    pub name: String,
+    pub rw: bool,
+}
+
+#[derive(Deserialize)]
+struct BaselineLine {
+    id: String,
+    #[serde(default)]
+    privileged: bool,
+    #[serde(default)]
+    cap_add: Option<Vec<String>>,
+    #[serde(default)]
+    network_mode: String,
+    #[serde(default)]
+    pid_mode: String,
+    #[serde(default)]
+    ipc_mode: String,
+    #[serde(default)]
+    uts_mode: String,
+    #[serde(default)]
+    cgroupns_mode: String,
+    #[serde(default)]
+    userns_mode: String,
+    #[serde(default)]
+    security_opt: Option<Vec<String>>,
+    #[serde(default)]
+    devices: Option<Vec<DeviceLine>>,
+    #[serde(default)]
+    device_cgroup_rules: Option<Vec<String>>,
+    #[serde(default)]
+    log_config: Option<LogConfigLine>,
+    #[serde(default)]
+    group_add: Option<Vec<String>>,
+    #[serde(default)]
+    mounts: Option<Vec<BaselineMountLine>>,
+    #[serde(default)]
+    networks: Option<BTreeMap<String, serde_json::Value>>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct DeviceLine {
+    #[serde(rename = "PathOnHost", default)]
+    path_on_host: String,
+}
+
+#[derive(Deserialize)]
+struct LogConfigLine {
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Config", default)]
+    config: Option<BTreeMap<String, String>>,
+}
+
+#[derive(Deserialize)]
+struct BaselineMountLine {
+    #[serde(rename = "Type", default)]
+    kind: String,
+    #[serde(rename = "Source", default)]
+    source: String,
+    #[serde(rename = "Name", default)]
+    name: String,
+    /// A mount whose `RW` docker does not report counts as writable.
+    #[serde(rename = "RW", default = "crate::policy::schema::default_true")]
+    rw: bool,
+}
+
+/// Parse `docker inspect --format BASELINE_FORMAT` output: one row per
+/// container.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that does not parse.
+pub fn container_baselines(bytes: &[u8]) -> Result<Vec<ContainerBaseline>, ParseError> {
+    let lines: Vec<BaselineLine> = json_lines("docker inspect", bytes)?;
+    Ok(lines
+        .into_iter()
+        .map(|l| {
+            let labels = l.labels.unwrap_or_default();
+            let (log_driver, log_options) = match l.log_config {
+                Some(c) => (c.kind, c.config.unwrap_or_default().into_keys().collect()),
+                None => (String::new(), Vec::new()),
+            };
+            ContainerBaseline {
+                id: l.id,
+                project: labels.get(COMPOSE_PROJECT_LABEL).cloned(),
+                service: labels.get("com.docker.compose.service").cloned(),
+                oneoff: labels
+                    .get("com.docker.compose.oneoff")
+                    .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                privileged: l.privileged,
+                cap_add: l.cap_add.unwrap_or_default(),
+                network_mode: l.network_mode,
+                pid_mode: l.pid_mode,
+                ipc_mode: l.ipc_mode,
+                uts_mode: l.uts_mode,
+                cgroupns_mode: l.cgroupns_mode,
+                userns_mode: l.userns_mode,
+                security_opt: l.security_opt.unwrap_or_default(),
+                devices: l
+                    .devices
+                    .into_iter()
+                    .flatten()
+                    .map(|d| d.path_on_host)
+                    .filter(|p| !p.is_empty())
+                    .collect(),
+                device_cgroup_rules: l.device_cgroup_rules.unwrap_or_default(),
+                log_driver,
+                log_options,
+                group_add: l.group_add.unwrap_or_default(),
+                mounts: l
+                    .mounts
+                    .into_iter()
+                    .flatten()
+                    .map(|m| BaselineMount {
+                        kind: m.kind,
+                        source: m.source,
+                        name: m.name,
+                        rw: m.rw,
+                    })
+                    .collect(),
+                networks: l.networks.unwrap_or_default().into_keys().collect(),
+            }
+        })
+        .collect())
 }
 
 #[derive(Deserialize)]

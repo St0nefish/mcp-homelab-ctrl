@@ -843,6 +843,12 @@ async fn helper_refuses_what_cannot_be_judged_for_every_role() {
 #[serial]
 async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     let client = helper::client();
+    // The admin's one-shots below record these projects' baselines.
+    let _cleanup = [
+        ProjectCleanup("etcbind"),
+        ProjectCleanup("secbind"),
+        ProjectCleanup("oneshot"),
+    ];
     guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     for (project, service) in [
         ("etcbind", "app"),
@@ -928,6 +934,8 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 #[serial]
 async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
     let client = helper::client();
+    // The admin's one-shot below records the project's baseline.
+    let _cleanup = ProjectCleanup("privshot");
     guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     let run = |role: Role| {
         oneshot(

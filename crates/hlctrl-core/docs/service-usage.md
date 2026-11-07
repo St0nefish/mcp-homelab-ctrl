@@ -16,10 +16,11 @@ binds. There are two callers:
 - **Tenant**: a grant token (`hlg_`), working on the projects its grant names. Inside them
   it may do everything. Outside them it is contained: whatever its project reaches beyond
   its own directory, networks and volumes is refused unless the grant's allowance admits
-  it. Its scope is final. Fix the compose file to stay inside the project; where the item
-  is really needed, ask the owner to widen the grant, naming the allowance field the
-  refusal's hint names (`binds`, `networks`, `cap_add`, ...). Do not retry variants of a
-  refused mount and do not look for another route.
+  it or the owner already set it up (the project's **baseline**, see
+  **compose-operations**). Its scope is final. Fix the compose file to stay inside the
+  project; where the item is really needed, ask the owner to widen the grant, naming the
+  allowance field the refusal's hint names (`binds`, `networks`, `cap_add`, ...). Do not
+  retry variants of a refused mount and do not look for another route.
 
 A tenant's allowance is resolved by the server from the grant's own fields and the
 server's `shared` set (`server.yaml`); the owner changes both.
@@ -97,7 +98,8 @@ Everything else is **out of the project's scope**:
 
 - **Admin:** admitted, reported as rule `admin`. Nothing needs to be declared anywhere.
   Only the rules marked *every caller* below refuse an admin.
-- **Tenant:** refused unless the grant's allowance admits the item; an admitted entry
+- **Tenant:** refused unless the grant's allowance admits the item, or the project's
+  baseline holds it (reported `baseline`, see **compose-operations**); an admitted entry
   reports `allowance:<field>` (`allowance:binds`). The violation's `item` names what was
   refused, and its hint names the allowance field that would admit it. The host-path
   fields are `binds` (a source and everything beneath it, mode `ro` or `rw`; `rw` also
@@ -126,6 +128,7 @@ Everything else is **out of the project's scope**:
 | A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | admitted | Refused: use a plain named volume or a bind mount. A `local` volume of type `nfs`/`nfs4` or `cifs`/`smb3` is admitted by `volume_drivers` (`nfs`, `cifs`); nothing admits another driver. |
 | A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | admitted | Refused unless `volumes` lists it (by name, `ro` or `rw`). |
 | An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | admitted | Refused unless `volumes` lists it; or let compose create the volume (drop `external` and `name`). |
+| A network the project defines with a `driver` other than `bridge` (`macvlan`, `ipvlan`, ...) or with `driver_opts` beyond MTU, ICC, masquerade and IPv4/IPv6 enablement (a named host bridge) | `network_driver` (path `network:<name>:driver=<d>` or `network:<name>:driver_opts`, no service) | admitted | Refused unless `network_drivers` names the driver (`macvlan`, `ipvlan`); nothing admits another driver or a named host bridge. Once compose has created it for this project as defined, attaching to it needs nothing more. |
 | A network (`external: true`, or `name:`) that exists with a driver other than `bridge` (`macvlan`, `ipvlan`, ...) or with options beyond MTU, ICC, masquerade and IPv4/IPv6 enablement (a named host bridge) | `network_driver` (path `network:<name>:<what>`) | admitted | Refused unless `networks` lists it, which also admits its driver. The server's `shared` set lists the networks every grant on the node may join (a reverse proxy's, an internet-access one). |
 | A network that is another project's | `other_project_network` (path `network:<name>`) | admitted | Refused unless `networks` (or `shared`) lists it. |
 | An `external: true` network, or an existing network not created by compose (no project label) | `unowned_network` (path `network:<name>`) | admitted | Refused unless `networks` (or `shared`) lists it; or let compose create the network (drop `external` and `name`). |
@@ -153,8 +156,9 @@ is also checked for what it sets that widens the container itself.
 - **Admin:** each of these is admitted (rule `admin`). The two marked *every caller*
   are refused for an admin too.
 - **Tenant:** each is refused unless the grant's allowance names it, in the field the
-  table gives; the allowance applies from its `all` entry and from the service's own
-  entry. An admitted one reports `allowance:<field>`.
+  table gives, or the project's baseline holds it (reported `baseline`, see
+  **compose-operations**); the allowance applies from its `all` entry and from the
+  service's own entry. An admitted one reports `allowance:<field>`.
 
 | You wrote | Rule | Tenant allowance field |
 |---|---|---|
@@ -165,7 +169,7 @@ is also checked for what it sets that widens the container itself.
 | `network_mode`: `service:<name>` naming a service this project does not have, or a chain that loops | `capability:host_network` | none: **refused for every caller**, admin included |
 | `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `capability:host_namespace` | the namespace in `host_namespaces` (`pid`, `ipc`, `uts`, `cgroup`, `userns`) |
 | any `security_opt` entry but `no-new-privileges[:true]`, `seccomp=builtin` and `apparmor=docker-default`: any `label=...`, a seccomp profile file, a named AppArmor profile, anything `unconfined` | `capability:unconfined` | that entry in `security_opt` |
-| a compose key the check does not judge (`provider`, `use_api_socket`, `cgroup_parent`, top-level `models`, `build.privileged`, `build.entitlements`, `build.network: host`, a `build.cache_from`/`cache_to` that is not a registry (`type=local`, `type=gha`, ...) or that repeats a key or sets one beyond `type`, `ref`, `mode` and the compression and manifest options, a network `driver` other than `bridge`, a network `driver_opts` key other than `com.docker.network.driver.mtu`, `com.docker.network.bridge.enable_icc`, `com.docker.network.bridge.enable_ip_masquerade`, `com.docker.network.enable_ipv4` or `com.docker.network.enable_ipv6`, a mount `type: image`, bind `propagation: shared`, ...) | `unjudged_key` | none: refused for a tenant whatever the grant |
+| a compose key the check does not judge (`provider`, `use_api_socket`, `cgroup_parent`, top-level `models`, `build.privileged`, `build.entitlements`, `build.network: host`, a `build.cache_from`/`cache_to` that is not a registry (`type=local`, `type=gha`, ...) or that repeats a key or sets one beyond `type`, `ref`, `mode` and the compression and manifest options, a network `driver` or `driver_opts` value that is not a string, a mount `type: image`, bind `propagation: shared`, ...) | `unjudged_key` | none: refused for a tenant unless the baseline holds it |
 | any `device_cgroup_rules` entry | `capability:device_cgroup_rules` | that rule in `device_cgroup_rules` |
 | a `gpus:` or `deploy.resources.reservations.devices` entry for any device: `gpus: all`, a `count`, no `device_ids`, a driver other than `nvidia`/`cdi`, or `options` | `capability:gpu` | `gpu` |
 | a device named by `device_ids` (no `count`), or a CDI name in `devices:` (`nvidia.com/gpu=0`) | `capability:devices` | that name in `devices`, or `gpu` |
@@ -222,6 +226,7 @@ For a tenant:
 `devices:` entries with an absolute source (`/dev/dri/renderD128`) are host paths, judged
 under **bind-mounts** (`devices`, or the `gpu` class), not here; any other source is a CDI
 name, judged here.
+
 ## secrets
 
 - Secret values are files in `<project>/secrets/`. The directory is mode `0700`; files
@@ -407,6 +412,45 @@ name, judged here.
   cannot be read. Change it on its node directly.
 - For why something is down, look before changing anything.
 
+### The baseline
+
+A project's **baseline** is what the owner set up outside the project's scope: the binds,
+networks, volumes, capabilities and other out-of-scope items each service has, and the
+project's network and volume definitions. The node helper keeps it per project and decides
+a tenant's runs with it.
+
+- **Admin:** every `up`, `rebuild`, `start`, `restart`, build or one-shot of a project
+  records its baseline: what the run's compose files hand each service outside the
+  project, after the check passes and before compose runs. Nothing else is needed; a
+  later admin run replaces it.
+- **Tenant:**
+  - **What the owner set up stays usable.** An item the baseline holds for a service is
+    admitted with no allowance field (reported `baseline`), so editing an unrelated part
+    of the project and running `up` again works.
+  - **A removed item cannot come back.** Each run keeps only what both the baseline and
+    the compose files still have: drop a bind, a network or a capability and run, and it
+    is gone for every later run of yours; a writable mount made read-only stays
+    read-only. Putting it back is refused like any new item, until the owner runs the
+    project again or grants the allowance field. A renamed service starts with nothing.
+    Never remove an item to "test" a change.
+  - **The owner's privileged services are pinned.** For an item that is root on the host
+    (`privileged`, `cap_add` of `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO` or `ALL`, `pid:
+    host`, an unconfining `security_opt`, a writable docker socket, ...), the baseline
+    holds only while the service's definition is unchanged apart from its image tag:
+    changing its `command`, `entrypoint`, `user`, `environment`, mounts or anything else,
+    or building its image, loses the item (refused as `capability:privileged`, ...), and
+    restoring the definition does not bring it back. A new image tag of the same
+    repository is fine. Only an allowance field that names the item admits it then.
+  - **A project the owner never ran through the tools** starts from its running
+    containers: the first run of yours records what they show (mounts, networks,
+    capabilities, namespaces, devices, security options, logging, groups), but not the
+    project's network or volume definitions or keys the check does not judge.
+  - **To see it:** every report and refusal says `baseline` for an item it holds, and the
+    node helper's `compose.baseline` read returns the whole record per service, with each
+    item marked `elevated` when it is root on the host (or, with none recorded yet, what
+    the containers would seed); no tool exposes that read yet. Checking a compose file
+    (`compose.config`) never changes the baseline.
+
 ## discovery
 
 - `homelab_which` resolves a service to its node, project directory and containers.
@@ -431,6 +475,7 @@ document that explains it.
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`docker_system`, `run_secrets`, `snapshot_dir`, `symlink`, ...) and the node's path layout (`block_paths`, `allow_paths`) bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`). | The same, and do not try another route to the same path. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
+| `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
 | `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. | Same. |
 | `stale_read` | The file changed since your read. | Read again, redo the edit. | Same. |
 | `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. | Same. |

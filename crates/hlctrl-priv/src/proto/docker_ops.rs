@@ -1545,8 +1545,9 @@ crate::floor::id_enum! {
         /// other than the one the check judged (its config-hash label differs
         /// from the rendered service's): run `up` to recreate it.
         StaleContainer => "stale_container",
-        /// An existing network a service attaches to whose driver is not
-        /// `bridge`, or whose options are not the harmless bridge ones.
+        /// A network definition (a project item), or an existing network a
+        /// service attaches to, whose driver is not `bridge`, or whose
+        /// options are not the harmless bridge ones.
         NetworkDriver => "network_driver",
         /// An existing network labelled with another compose project.
         OtherProjectNetwork => "other_project_network",
@@ -1929,6 +1930,86 @@ pub struct ComposePsRow {
     pub service: String,
     pub state: String,
     pub image: String,
+}
+
+/// `compose.baseline`: a project's baseline (the out-of-scope items an
+/// admin established, which a tenant may keep), or, when none is recorded,
+/// what seeding it from the project's containers would record now. Reads
+/// only; never writes the record.
+pub struct ComposeBaseline;
+
+impl Op for ComposeBaseline {
+    const METHOD: Method = Method::ComposeBaseline;
+    type Params = BaselineParams;
+    type Result = BaselineView;
+}
+
+/// `compose.baseline`'s request: the project, and who asks (a tenant only
+/// for one of its own projects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// Who wrote a baseline record last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineOrigin {
+    /// An admin run that judged the project: the record is its render.
+    AdminRun,
+    /// Seeded from the project's containers when a tenant first ran it
+    /// (or, in a view with `exists: false`, what seeding would record).
+    Seed,
+    /// A tenant run whose render held less than the record.
+    TenantNarrow,
+}
+
+/// A project's baseline as `compose.baseline` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineView {
+    /// A record exists. `false`: the view is a seed preview, what a tenant's
+    /// first run would seed from the containers before it intersects it
+    /// with its render (no definition digest is taken without a render).
+    pub exists: bool,
+    pub origin: BaselineOrigin,
+    /// When the record was written (RFC 3339, UTC); absent for a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+    /// The project items: network and volume definitions, top-level keys,
+    /// include and extends files.
+    pub project_items: Vec<crate::baseline::item::Item>,
+    /// Per service.
+    pub services: std::collections::BTreeMap<String, BaselineServiceView>,
+}
+
+/// One service's baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineServiceView {
+    /// The service definition's digest without its image tag and digest,
+    /// recorded when the service has an elevated item: a tenant keeps an
+    /// elevated item only while the definition still has this digest and
+    /// the service builds no image, unless its allowance names the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<String>,
+    /// The service built its image when the record was written.
+    pub built: bool,
+    pub items: Vec<BaselineItemView>,
+}
+
+/// One baseline item, and whether it is elevated (root equivalent on the
+/// host, `baseline::item::elevated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineItemView {
+    pub item: crate::baseline::item::Item,
+    pub elevated: bool,
 }
 
 #[cfg(test)]

@@ -255,9 +255,22 @@ pub fn project_containers(project: &str) -> String {
     .to_string()
 }
 
-/// Removes every container of a compose project on the guest when dropped, so
-/// a failed assertion leaves nothing a later case would trip over. Setup
-/// only, never the path under test.
+/// The helper's baseline record of `project` on the guest.
+pub fn baseline_file(project: &str) -> String {
+    format!("/var/lib/hlctrl-priv/baseline/{project}.json")
+}
+
+/// Remove the helper's baseline record of `project` on the guest, so a case
+/// starts as if no run had recorded one. Setup only.
+pub fn clear_baseline(project: &str) {
+    let _ = crate::common::helper::guest_root(&format!("rm -f {}", baseline_file(project)));
+}
+
+/// Removes every container of a compose project on the guest, and the
+/// project's baseline record, when dropped, so a failed assertion leaves
+/// nothing a later case would trip over, and an admin run of the case does
+/// not leave a baseline that admits what a later tenant case expects
+/// refused. Setup only, never the path under test.
 pub struct ProjectCleanup(pub &'static str);
 
 impl Drop for ProjectCleanup {
@@ -266,5 +279,6 @@ impl Drop for ProjectCleanup {
             "docker ps -a -q --filter label=com.docker.compose.project={} | xargs -r docker rm -f",
             self.0
         ));
+        clear_baseline(self.0);
     }
 }

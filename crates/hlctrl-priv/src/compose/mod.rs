@@ -1014,7 +1014,10 @@ pub fn existing_volumes(
 /// Judge the networks the project's services attach to against the networks
 /// docker reports (`existing`, inspected): a missing non-external one is
 /// created by compose, labelled with this project, and needs nothing; a
-/// missing external one is `unowned_network`; an existing one is
+/// missing external one is `unowned_network`; an existing non-external one
+/// labelled with this project whose driver and options are exactly those of
+/// the render's network definition item needs nothing more (the item judges
+/// it); any other existing one is
 /// `network_driver` unless its driver is `bridge` and its options are the
 /// harmless bridge ones ([`keys::NET_DRIVER_OPTS`]), else
 /// `other_project_network` when labelled with another compose project, else
@@ -1039,6 +1042,17 @@ pub fn existing_networks(
             }
             continue;
         };
+        // This project's own network, created as the render defines it: its
+        // definition is judged once as the project item `NetworkDef`
+        // (`extract::network_def_item`), not again per attachment.
+        if let Some((driver, opts)) = &u.def
+            && !u.external
+            && info.compose_project() == Some(project)
+            && info.driver == driver.as_deref().unwrap_or("bridge")
+            && info.options.clone().unwrap_or_default() == *opts
+        {
+            continue;
+        }
         if info.driver != "bridge" {
             out.push(foreign(
                 format!("driver={}", info.driver),

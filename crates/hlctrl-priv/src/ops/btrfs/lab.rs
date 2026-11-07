@@ -82,6 +82,7 @@ fn lab_subvolume_lifecycle() {
             Platform::Debian,
             &[(Program::Btrfs, "/usr/bin/btrfs")],
         )),
+        baseline: crate::baseline::store::BaselineStore::system(),
     };
     let env = BtrfsEnv {
         rt: Arc::new(rt),

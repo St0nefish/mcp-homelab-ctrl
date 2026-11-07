@@ -730,6 +730,9 @@ impl RuntimeFixture {
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),
             locker,
             programs,
+            // No program runs here (`Programs::none`), so no compose op
+            // reaches the store.
+            baseline: hlctrl_priv::baseline::store::BaselineStore::system(),
         });
         Some(Self {
             dir,

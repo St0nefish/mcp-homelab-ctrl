@@ -236,6 +236,17 @@ project privshot 'services:
     privileged: true
 '
 
+# The baseline ratchet (helper_baseline_ratchet): a privileged service binding /etc
+# read-only. The test rewrites its compose file and restores it.
+project ratchet 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    privileged: true
+    volumes:
+      - /etc:/host-etc:ro
+'
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:

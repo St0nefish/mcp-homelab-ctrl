@@ -290,7 +290,13 @@ TimeoutStopSec=15s
 d /run/hlctrl-priv         0700 root root -
 d /run/hlctrl-priv/locks   0700 root root -
 d /run/hlctrl-priv/holders 0700 root root -
+d /var/lib/hlctrl-priv          0700 root root -
+d /var/lib/hlctrl-priv/baseline 0700 root root -
 ```
+
+The `/run` entries are the lock directories (§9.1); `/var/lib/hlctrl-priv/baseline` is the
+persistent baseline store (§10.11), which the helper also creates at 0700 on its first
+write when it is missing.
 
 **No `Requires=`.** An instance outlives the socket: stopping or restarting the socket (an
 Ansible handler, `nixos-rebuild switch`) must not stop an instance, because
@@ -678,7 +684,7 @@ shape see an op schema mismatch.
 
 - **Which ops.** `path.*`, `dir.*`, `file.*` and `secret.*`; `docker.exec`, `docker.logs`,
   `docker.container_inspect` and `docker.container_detail`; `compose.config`, `compose.run`,
-  `compose.build`, `compose.oneshot` and `compose.ps`; the `zfs.*` mutations (with
+  `compose.build`, `compose.oneshot`, `compose.ps` and `compose.baseline`; the `zfs.*` mutations (with
   `zfs.destroy_keys`), the `btrfs.*` mutations (with `btrfs.snapshots` and
   `btrfs.destroy_preflight`, which share their params), `proc.mount_holders` and
   `nfsd.unlock_filesystem`. `Method::takes_role` is that list, as an exhaustive match; a unit
@@ -1939,9 +1945,9 @@ choosing its class. The decider then gives every path its verdict for the reques
   its item (`baseline::item::Item`, tagged by `kind`: a bind's real source and `rw`, a
   capability, a volume, a network, ...) and is refused unless the allowance's `all` entry
   or the service's own entry admits that item, through the field `Fields::admits_path`
-  (host paths) or `Fields::admits` (capabilities, volumes, networks, drivers) names. The
-  project baseline (items an admin established) is not recorded yet, so a tenant's
-  out-of-scope items are admitted by its allowance alone.
+  (host paths) or `Fields::admits` (capabilities, volumes, networks, drivers) names, or
+  the project's baseline holds it (§10.11), reported `baseline`. What the baseline admits
+  is not held to an allowance `image` pin.
 
 **Reports.** Each verdict is `{service?, kind, path, read_only, allowed, rule}`
 (`compose.config`'s `host_paths`), where `path` is the path made absolute against its base.
@@ -2439,6 +2445,91 @@ set §10.6 reads), or `privileged`, a host PID or network namespace, makes the r
 container privileged for §10.6, so a tenant's `docker.exec` into it needs
 `exec_privileged`.
 
+**Network definitions.** A top-level network whose string `driver` is not `bridge`, or
+whose string `driver_opts` hold a key outside the harmless bridge ones
+(`keys::NET_DRIVER_OPTS`), is one project item `NetworkDef{name, driver, opts}` (its docker
+name, the driver, every string option), refused for a tenant as `network_driver` at path
+`network:<name>:driver=<d>` (or `:driver_opts`) unless its allowance's `network_drivers`
+names the driver (`macvlan`, `ipvlan`) or the baseline holds it
+(`extract::network_def_item`). A driver or option that is not a string stays an
+`unjudged_key`. Once docker has the network, created by compose for this project with
+exactly that driver and those options, an attachment to it is not judged again per
+service (`compose::existing_networks`); an existing network that differs is judged as any
+existing network.
+
+### 10.11 The baseline ratchet
+
+A project's **baseline** is the set of out-of-scope items (`baseline::item::Item`) an
+admin established; a tenant keeps them without its allowance naming them (§10.3, reported
+`baseline`). The helper keeps it, because the CLI never goes through the server.
+
+**Store** (`baseline::store`). One record per project, `/var/lib/hlctrl-priv/baseline/
+<project>.json` (`BASELINE_DIR`; `Runtime.baseline` relocates it for tests):
+
+```json
+{"version": 1, "project": "app", "origin": "admin_run|seed|tenant_narrow",
+ "updated": "<rfc3339>", "project_items": [<Item>...],
+ "services": {"web": {"definition_digest": "sha256:<hex>"|null, "built": false, "items": [<Item>...]}}}
+```
+
+- The directory is opened from `/` with `openat2` and `RESOLVE_NO_SYMLINKS`, and must be
+  owned by the helper's uid and not writable by group or others; otherwise every read and
+  write is `denied` (`baseline_dir_untrusted`). A write creates it, and its missing
+  parents, at 0700; a read of a missing one finds no record.
+- A write creates a temp file beside the record (`O_CREAT|O_EXCL|O_NOFOLLOW`, 0600), writes
+  and `fsync`s it, renames it over the record and `fsync`s the directory. It takes an
+  `ExclusiveProjectLock`, which only a lock scope holding the project's key in EX makes
+  (`LockScope::exclusive_project_lock`); a read takes a `ProjectLock` (either mode).
+  `compose.ps`, which takes no lock and never writes, reads the last record written whole.
+- A record of another version, over 1 MiB, not a regular file, naming another project or
+  not parsing is unreadable: a tenant's call is `conflict` with reason
+  `baseline_unreadable`, and an admin run overwrites it. A record over 1 MiB is not
+  written (`limit_exceeded`).
+
+**Lifecycle** (`ops::compose::prepare`, for the runs that judge the render: `compose.run`
+`up`, `rebuild`, `start`, `restart`, `compose.build` and `compose.oneshot`).
+
+- A tenant's record is read first. The pre-check (§10.2 step 1) is decided with its
+  items minus the elevated ones (`Baseline::provisional`), which need the render.
+- **Admin:** after the full check admits the run and before the verb (R11), the record is
+  replaced with the render's items (`baseline::admin_record`): every item of an
+  OutOfScope finding of the pre-check and the full check, per service and per project. A
+  service with an elevated item records its definition digest. A service the render does
+  not hold keeps its entry while the project defines it under some profile, and is dropped
+  otherwise. A verb that then fails still leaves the record.
+- **Tenant:** the record (with none, one seeded from the containers, below) is intersected
+  with the render (`baseline::narrow`), per service and per project: an item stays only
+  where the render names it, a writable bind or volume the render mounts read-only is kept
+  read-only, and a service the project no longer defines (one renamed) loses its entry.
+  The result is written back when it changed (origin `tenant_narrow`) or was seeded
+  (origin `seed`), then the run is decided with it. So a tenant can drop an item but
+  never add one, or get a dropped one back.
+- **Definition pin (R2).** An elevated item (`baseline::item::elevated`) stays only while
+  the service's definition digest (`baseline::definition_digest`: the canonical JSON of
+  the rendered definition with `image` replaced by its repository, so a new tag or a digest
+  pin keeps it, and a change to `command`, `entrypoint`, `user`, `environment` or anything
+  else does not) is the recorded one, and the service builds no image (a `build` section,
+  or an image another service of the project builds). An item the tenant's allowance names
+  itself (`compose::decide::allowance_names`) stays in the record past a failed pin, but
+  then only the allowance admits it, with its `image` pin. The tenant never changes the
+  recorded digest. The baseline is not held to an allowance `image` pin; only this pin
+  applies to it.
+- `compose.config` decides a tenant's report with the record (or a seed) intersected in
+  memory, and writes nothing. The runs that judge no render (`stop`, `down`, ...) and
+  `compose.ps` decide the pre-check with the record's non-elevated items.
+
+**Seed** (`baseline::seed`). With no record, a tenant's run inspects every container
+labelled with the project (one-off containers excepted; `docker inspect` with
+`docker::parse::BASELINE_FORMAT`), grouped by its service label: bind mounts (the source
+canonicalized as the bind check resolves it, and `RW`), volume mounts, attached networks,
+`CapAdd`, `Privileged`, a `NetworkMode`, `PidMode`, `IpcMode`, `UTSMode`, `CgroupnsMode` or
+`UsernsMode` of `host` or `container:` (a container id named by its name), `SecurityOpt`
+but the confining entries, `Devices`, `DeviceCgroupRules`, a non-local `LogConfig` driver
+and its option keys, and `GroupAdd`. An elevated item takes its definition digest from the
+current render, so the first run pins today's definition. Seeding sees only what
+containers show (R7): no project item and no unknown key is seeded; an admin run records
+them.
+
 ## 11. Operation catalogue
 
 ### 11.1 Conventions
@@ -2882,6 +2973,7 @@ container that exits between the two is left out; docker being absent is
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
 | `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target refusal stays on the controller |
+| `compose.baseline` | `project`; `role` | `{exists, origin: admin_run\|seed\|tenant_narrow, updated?, project_items: [Item], services: {<svc>: {definition_digest?, built, items: [{item: Item, elevated}]}}}`. With no record, `exists` is false and the view is a seed preview (origin `seed`, no `updated`, no definition digest) | SH P | - | none yet (the MCP and CLI surfaces come later) | `docker ps -a` and `docker inspect --type container --format BASELINE_FORMAT -- <id>` per container of the project, for a preview only | Read (§10.11). A tenant only for one of its projects (`tenant_scope`); an unreadable record is `conflict` (`baseline_unreadable`) for either role |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,

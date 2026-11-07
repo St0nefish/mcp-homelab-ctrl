@@ -274,8 +274,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NetworkDriver) => h(
             "capabilities",
-            "Use a plain bridge of this project, or ask the owner to list the network in the \
-             grant's `networks` or the server's `shared` set.",
+            "Use a plain bridge, or ask the owner for the driver in `network_drivers` (a \
+             network this project defines) or the network in `networks` or `shared`.",
         ),
         B::Fixed(F::OtherProjectNetwork) => h(
             "capabilities",

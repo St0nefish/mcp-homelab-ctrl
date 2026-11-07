@@ -209,6 +209,44 @@ pub fn inspect(programs: &Programs, id: &ContainerId) -> Result<ContainerInspect
         .map_err(|e| bad_output(&e))
 }
 
+/// `docker inspect --type container --format BASELINE_FORMAT -- <id>`, for
+/// seeding a baseline: `None` when the container is gone (removed since it
+/// was listed).
+///
+/// # Errors
+///
+/// `command_failed`; `internal` for unparsable output.
+pub fn inspect_baseline(
+    programs: &Programs,
+    id: &ContainerId,
+) -> Result<Option<parse::ContainerBaseline>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::BASELINE_FORMAT,
+        ])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    let mut rows = parse::container_baselines(out.stdout_bytes()).map_err(|e| bad_output(&e))?;
+    if rows.len() != 1 {
+        return Err(bad_output(&parse::ParseError {
+            what: "docker inspect",
+            line: rows.len(),
+            detail: "expected exactly one container".into(),
+        }));
+    }
+    Ok(rows.pop())
+}
+
 /// `docker inspect --type container --format DETAIL_FORMAT -- <id>`
 /// (`docker.container_detail`).
 ///

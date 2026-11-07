@@ -241,7 +241,10 @@ unit's `RestrictAddressFamilies` filter, sanoid get/set/remove with the `recursi
 adversarial cases (escapes, a hardlink to `/etc/shadow`, setuid, chown outside
 policy, secrets, forbidden compose binds, the policy file, oversized payloads,
 version skew, a wrong peer uid, and what the `hlctrl` key cannot do over SSH). Each
-refusal is checked against the guest afterwards. `hlctrl privileges --check` is in
+refusal is checked against the guest afterwards. `helper_baseline.rs` runs the baseline
+ratchet on the `ratchet` fixture: an admin run records it, a tenant keeps and narrows it,
+a changed definition loses a privileged item, and a project with no record is seeded from
+a container started over ssh. `hlctrl privileges --check` is in
 the cli suite (`crates/hlctrl-cli/tests/integration/privileges.rs`).
 
 ### Step 5 — Tear down

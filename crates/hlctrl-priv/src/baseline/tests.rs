@@ -1,0 +1,541 @@
+//! The ratchet's pure parts: the intersection, the definition pin, the
+//! admin record, the seed record and what the render's items are.
+
+use super::*;
+use crate::compose::judge::{Judged, Origin};
+use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind};
+use serde_json::json;
+
+fn bind(source: &str, rw: bool) -> Item {
+    Item::Bind {
+        source: source.into(),
+        rw,
+    }
+}
+
+fn net(name: &str) -> Item {
+    Item::Network { name: name.into() }
+}
+
+fn cap(name: &str) -> Item {
+    Item::Cap { name: name.into() }
+}
+
+fn set(items: &[Item]) -> BTreeSet<Item> {
+    items.iter().cloned().collect()
+}
+
+fn none() -> BTreeSet<String> {
+    BTreeSet::new()
+}
+
+/// A render of one service `web` with `items`, definition digest `digest`.
+fn render(items: &[Item], digest: &str, builds: bool) -> Render {
+    Render {
+        project: BTreeSet::new(),
+        services: BTreeMap::from([(
+            "web".to_string(),
+            RenderService {
+                items: set(items),
+                digest: digest.into(),
+                builds,
+            },
+        )]),
+    }
+}
+
+/// A record of `web` holding `items`, pinned by `digest`.
+fn record(items: &[Item], digest: Option<&str>) -> Record {
+    let mut r = Record::new("app", BaselineOrigin::AdminRun);
+    r.services.insert(
+        "web".into(),
+        ServiceRecord {
+            definition_digest: digest.map(str::to_string),
+            built: false,
+            items: set(items),
+        },
+    );
+    r
+}
+
+fn never(_: Option<&str>, _: &Item) -> bool {
+    false
+}
+
+/// Every item of `new` is admitted by an item of `old`: the record only
+/// narrows.
+fn narrows(old: &Record, new: &Record) -> bool {
+    let within =
+        |o: &BTreeSet<Item>, n: &BTreeSet<Item>| n.iter().all(|i| o.iter().any(|h| covers(h, i)));
+    within(&old.project_items, &new.project_items)
+        && new.services.iter().all(|(s, n)| {
+            old.services
+                .get(s)
+                .is_some_and(|o| within(&o.items, &n.items))
+        })
+}
+
+/// The intersection keeps only what both hold, a writable bind the render
+/// mounts read-only stays read-only, and a run of renders never grows the
+/// record back.
+#[test]
+fn the_intersection_only_narrows() {
+    let old = record(
+        &[
+            bind("/srv/a", true),
+            net("lan"),
+            cap("NET_ADMIN"),
+            bind("/srv/b", false),
+        ],
+        None,
+    );
+    let r = render(
+        &[
+            bind("/srv/a", false),
+            net("lan"),
+            net("other"),
+            cap("CAP_NET_ADMIN"),
+        ],
+        "d",
+        false,
+    );
+    let n = narrow(&old, &r, &none(), &never);
+    assert!(n.changed);
+    assert_eq!(
+        n.record.services["web"].items,
+        set(&[bind("/srv/a", false), net("lan"), cap("CAP_NET_ADMIN")])
+    );
+    assert!(narrows(&old, &n.record));
+    assert!(n.baseline.admits(Some("web"), &net("lan")));
+    assert!(!n.baseline.admits(Some("web"), &net("other")));
+    assert!(n.baseline.admits(Some("web"), &cap("net_admin")));
+
+    // Asking for the writable bind (and the dropped one) again gets nothing
+    // back: each later record is within the one before.
+    let mut cur = n.record;
+    for items in [
+        vec![bind("/srv/a", true), bind("/srv/b", false), net("lan")],
+        vec![net("lan")],
+        vec![bind("/srv/a", false), net("lan"), cap("NET_ADMIN")],
+    ] {
+        let n = narrow(&cur, &render(&items, "d", false), &none(), &never);
+        assert!(narrows(&cur, &n.record), "{items:?}");
+        assert!(!n.baseline.admits(Some("web"), &bind("/srv/a", true)));
+        assert!(!n.baseline.admits(Some("web"), &bind("/srv/b", false)));
+        cur = n.record;
+    }
+    assert_eq!(cur.services["web"].items, set(&[net("lan")]));
+}
+
+/// A render that holds everything the record does changes nothing; one
+/// that spells an item differently (a capability without `CAP_`) is written
+/// back as the render spells it.
+#[test]
+fn an_unchanged_render_writes_nothing() {
+    let old = record(&[net("lan"), cap("NET_ADMIN")], None);
+    let n = narrow(
+        &old,
+        &render(&[net("lan"), cap("NET_ADMIN")], "d", false),
+        &none(),
+        &never,
+    );
+    assert!(!n.changed);
+    assert_eq!(n.record, old);
+    let n = narrow(
+        &old,
+        &render(&[net("lan"), cap("cap_net_admin")], "d", false),
+        &none(),
+        &never,
+    );
+    assert!(n.changed);
+    assert!(narrows(&old, &n.record));
+}
+
+/// Project items intersect as a set of their own, and are admitted only as
+/// project items.
+#[test]
+fn project_items_intersect_per_project() {
+    let vlan = Item::NetworkDef {
+        name: "app_lan".into(),
+        driver: Some("macvlan".into()),
+        opts: BTreeMap::from([("parent".to_string(), "eth0".to_string())]),
+    };
+    let inc = Item::Include {
+        path: "/srv/shared.yml".into(),
+    };
+    let mut old = record(&[], None);
+    old.project_items = set(&[vlan.clone(), inc.clone()]);
+    let mut r = render(&[], "d", false);
+    r.project = set(std::slice::from_ref(&vlan));
+    let n = narrow(&old, &r, &none(), &never);
+    assert_eq!(n.record.project_items, set(std::slice::from_ref(&vlan)));
+    assert!(n.baseline.admits(None, &vlan));
+    assert!(!n.baseline.admits(None, &inc));
+    assert!(!n.baseline.admits(Some("web"), &vlan));
+}
+
+/// R2: an elevated item survives only while the service's definition digest
+/// is the recorded one; any other item survives a changed definition.
+#[test]
+fn the_definition_pin_holds_elevated_items_only() {
+    let old = record(&[Item::Privileged, net("lan")], Some("d1"));
+    let same = narrow(
+        &old,
+        &render(&[Item::Privileged, net("lan")], "d1", false),
+        &none(),
+        &never,
+    );
+    assert!(!same.changed);
+    assert!(same.baseline.admits(Some("web"), &Item::Privileged));
+
+    let changed = narrow(
+        &old,
+        &render(&[Item::Privileged, net("lan")], "d2", false),
+        &none(),
+        &never,
+    );
+    assert!(changed.changed);
+    assert!(!changed.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(changed.baseline.admits(Some("web"), &net("lan")));
+    assert_eq!(changed.record.services["web"].items, set(&[net("lan")]));
+    // The recorded digest is the admin's, whatever the tenant renders.
+    assert_eq!(
+        changed.record.services["web"].definition_digest.as_deref(),
+        Some("d1")
+    );
+    // Once dropped it does not come back with the old definition.
+    let back = narrow(
+        &changed.record,
+        &render(&[Item::Privileged, net("lan")], "d1", false),
+        &none(),
+        &never,
+    );
+    assert!(!back.baseline.admits(Some("web"), &Item::Privileged));
+
+    // A record without a digest pins nothing it can hold.
+    let unpinned = record(&[Item::Privileged], None);
+    let n = narrow(
+        &unpinned,
+        &render(&[Item::Privileged], "d1", false),
+        &none(),
+        &never,
+    );
+    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+}
+
+/// An allowance that names the elevated item keeps it in the record past a
+/// changed definition, but only the allowance admits it then: the baseline
+/// does not.
+#[test]
+fn an_allowance_naming_the_item_lifts_the_pin_in_the_record_only() {
+    let old = record(&[Item::Privileged], Some("d1"));
+    let names = |s: Option<&str>, i: &Item| s == Some("web") && *i == Item::Privileged;
+    let n = narrow(
+        &old,
+        &render(&[Item::Privileged], "d2", false),
+        &none(),
+        &names,
+    );
+    assert!(!n.changed);
+    assert_eq!(n.record.services["web"].items, set(&[Item::Privileged]));
+    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+}
+
+/// A service that builds its image never keeps an elevated item from the
+/// baseline, even with the recorded digest.
+#[test]
+fn a_built_service_never_keeps_an_elevated_item() {
+    let old = record(&[Item::Privileged, net("lan")], Some("d1"));
+    let n = narrow(
+        &old,
+        &render(&[Item::Privileged, net("lan")], "d1", true),
+        &none(),
+        &never,
+    );
+    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(n.baseline.admits(Some("web"), &net("lan")));
+    assert_eq!(n.record.services["web"].items, set(&[net("lan")]));
+}
+
+/// A renamed service loses its items: the new name has none, and the old
+/// entry is dropped unless the project still defines that service (behind
+/// a profile this run did not enable).
+#[test]
+fn renaming_a_service_drops_its_items() {
+    let old = record(&[net("lan")], None);
+    let mut r = render(&[net("lan")], "d", false);
+    let svc = r.services.remove("web").unwrap();
+    r.services.insert("web2".into(), svc);
+    let n = narrow(&old, &r, &BTreeSet::from(["web2".to_string()]), &never);
+    assert!(n.changed);
+    assert!(n.record.services.is_empty());
+    assert!(!n.baseline.admits(Some("web2"), &net("lan")));
+
+    let profiled = BTreeSet::from(["web".to_string(), "web2".to_string()]);
+    let n = narrow(&old, &r, &profiled, &never);
+    assert!(!n.changed);
+    assert_eq!(n.record.services["web"].items, set(&[net("lan")]));
+    assert!(!n.baseline.admits(Some("web2"), &net("lan")));
+}
+
+/// The digest ignores the image's tag and digest, and nothing else.
+#[test]
+fn the_definition_digest_ignores_only_the_image_tag_and_digest() {
+    let base = json!({"image": "ghcr.io/x/vpn:1", "privileged": true, "command": ["run"],
+                      "user": "0", "environment": {"A": "1"}});
+    let d = definition_digest(&base);
+    for same in [
+        json!({"image": "ghcr.io/x/vpn:2", "privileged": true, "command": ["run"],
+               "user": "0", "environment": {"A": "1"}}),
+        json!({"image": format!("ghcr.io/x/vpn@sha256:{}", "a".repeat(64)), "privileged": true,
+               "command": ["run"], "user": "0", "environment": {"A": "1"}}),
+        json!({"environment": {"A": "1"}, "user": "0", "command": ["run"], "privileged": true,
+               "image": "GHCR.IO/x/vpn"}),
+    ] {
+        assert_eq!(definition_digest(&same), d, "{same}");
+    }
+    for key in ["command", "entrypoint", "user", "environment", "image"] {
+        let mut other = base.clone();
+        other[key] = match key {
+            "image" => json!("ghcr.io/x/other:1"),
+            "environment" => json!({"A": "2"}),
+            _ => json!(["sh"]),
+        };
+        assert_ne!(definition_digest(&other), d, "{key}");
+    }
+    assert!(d.starts_with("sha256:"));
+}
+
+/// An admin run records the render, pins each service with an elevated
+/// item by its digest, keeps a service it did not render while the project
+/// defines it, and replaces the project items.
+#[test]
+fn an_admin_record_replaces_the_record_with_the_render() {
+    let mut old = record(&[net("old")], None);
+    old.services.insert(
+        "profiled".into(),
+        ServiceRecord {
+            items: set(&[net("p")]),
+            ..ServiceRecord::default()
+        },
+    );
+    old.services.insert(
+        "gone".into(),
+        ServiceRecord {
+            items: set(&[net("g")]),
+            ..ServiceRecord::default()
+        },
+    );
+    old.project_items = set(&[Item::Include {
+        path: "/x.yml".into(),
+    }]);
+    let mut r = render(&[Item::Privileged, net("lan")], "d1", false);
+    r.services.insert(
+        "db".into(),
+        RenderService {
+            items: set(&[net("lan")]),
+            digest: "d2".into(),
+            builds: true,
+        },
+    );
+    r.services.insert(
+        "plain".into(),
+        RenderService {
+            items: BTreeSet::new(),
+            digest: "d3".into(),
+            builds: false,
+        },
+    );
+    let defined: BTreeSet<String> = ["web", "db", "plain", "profiled"]
+        .map(str::to_string)
+        .into();
+    let a = admin_record("app", &r, Some(&old), &defined);
+    assert_eq!(a.origin, BaselineOrigin::AdminRun);
+    assert_eq!(a.version, RECORD_VERSION);
+    assert!(a.project_items.is_empty());
+    assert_eq!(
+        a.services["web"].items,
+        set(&[Item::Privileged, net("lan")])
+    );
+    assert_eq!(a.services["web"].definition_digest.as_deref(), Some("d1"));
+    assert_eq!(a.services["db"].definition_digest, None);
+    assert!(a.services["db"].built);
+    assert!(!a.services.contains_key("plain"));
+    assert_eq!(a.services["profiled"].items, set(&[net("p")]));
+    assert!(!a.services.contains_key("gone"));
+}
+
+/// A seeded record pins each service with an elevated item by the render's
+/// digest; a service the render does not hold gets no digest.
+#[test]
+fn a_seed_record_is_pinned_by_the_current_render() {
+    let seeded = BTreeMap::from([
+        ("web".to_string(), set(&[Item::Privileged, net("lan")])),
+        ("db".to_string(), set(&[net("lan")])),
+        ("off".to_string(), set(&[Item::Privileged])),
+        ("empty".to_string(), BTreeSet::new()),
+    ]);
+    let mut r = render(&[Item::Privileged], "d1", false);
+    r.services.insert("off2".into(), RenderService::default());
+    let s = seed_record("app", seeded, Some(&r));
+    assert_eq!(s.origin, BaselineOrigin::Seed);
+    assert!(s.project_items.is_empty());
+    assert_eq!(s.services["web"].definition_digest.as_deref(), Some("d1"));
+    assert_eq!(s.services["db"].definition_digest, None);
+    assert_eq!(s.services["off"].definition_digest, None);
+    assert!(!s.services.contains_key("empty"));
+    // The first tenant run after seeding keeps today's privileged service.
+    let n = narrow(&s, &r, &none(), &never);
+    assert!(n.baseline.admits(Some("web"), &Item::Privileged));
+}
+
+/// The pre-check's baseline holds every recorded item but the elevated.
+#[test]
+fn the_provisional_baseline_holds_no_elevated_item() {
+    let mut r = record(&[Item::Privileged, bind("/srv/env", false)], Some("d"));
+    r.project_items = set(&[Item::Include {
+        path: "/x.yml".into(),
+    }]);
+    let b = Baseline::provisional(&r);
+    assert!(!b.admits(Some("web"), &Item::Privileged));
+    assert!(b.admits(Some("web"), &bind("/srv/env", false)));
+    assert!(b.admits(
+        None,
+        &Item::Include {
+            path: "/x.yml".into()
+        }
+    ));
+}
+
+/// What one baseline item admits.
+#[test]
+fn covers_matches_the_item_or_a_narrower_mount() {
+    let vol = |rw| Item::Volume {
+        name: "v".into(),
+        rw,
+    };
+    let opt = |o: &str| Item::SecurityOpt { opt: o.into() };
+    for (have, want, ok) in [
+        (bind("/a", true), bind("/a", false), true),
+        (bind("/a", false), bind("/a", true), false),
+        (bind("/a", true), bind("/a/b", true), false),
+        (vol(true), vol(false), true),
+        (vol(false), vol(true), false),
+        (cap("CAP_SYS_ADMIN"), cap("sys_admin"), true),
+        (cap("NET_ADMIN"), cap("NET_RAW"), false),
+        (opt("seccomp=unconfined"), opt("seccomp:unconfined"), true),
+        (opt("label=disable"), opt("label:type:x"), false),
+        (net("a"), net("a"), true),
+        (net("a"), net("b"), false),
+    ] {
+        assert_eq!(covers(&have, &want), ok, "{have:?} {want:?}");
+    }
+}
+
+/// The render's items are every out-of-scope finding on each entry's trail
+/// and wide trail, per service and per project; every rendered service is
+/// listed with its digest, and whether it builds.
+#[test]
+fn a_render_collects_the_out_of_scope_items() {
+    let entry = |service: Option<&str>, trail: Vec<Class>| {
+        Judged::with_trail(
+            service.map(str::to_string),
+            HostPathKind::Capability,
+            "x".into(),
+            false,
+            trail,
+            Some(vec![Class::out_of_scope(net("wide"), Fixed::NotAllowed)]),
+            Origin::Content,
+        )
+    };
+    let f = Findings::new(vec![
+        entry(
+            Some("web"),
+            vec![
+                Class::out_of_scope(Item::Privileged, Fixed::CapPrivileged),
+                Class::InScope("project_local".into()),
+            ],
+        ),
+        entry(
+            None,
+            vec![Class::out_of_scope(
+                Item::Include {
+                    path: "/i.yml".into(),
+                },
+                Fixed::OutsideProject,
+            )],
+        ),
+        entry(Some("db"), vec![Class::Strict(Fixed::Symlink.into())]),
+    ]);
+    let rendered = json!({"services": {
+        "web": {"image": "nginx:1", "privileged": true},
+        "db": {"image": "postgres", "build": {"context": "."}},
+        "idle": {"image": "busybox"}
+    }})
+    .to_string();
+    let facts = BTreeMap::from([(
+        "db".to_string(),
+        ServiceFacts {
+            build: true,
+            ..ServiceFacts::default()
+        },
+    )]);
+    let r = Render::new(&[&f], rendered.as_bytes(), &facts).unwrap();
+    assert_eq!(
+        r.services["web"].items,
+        set(&[Item::Privileged, net("wide")])
+    );
+    assert_eq!(r.services["db"].items, set(&[net("wide")]));
+    assert!(r.services["db"].builds);
+    assert!(r.services["idle"].items.is_empty());
+    assert_eq!(
+        r.services["web"].digest,
+        definition_digest(&json!({"image": "nginx:1", "privileged": true}))
+    );
+    assert_eq!(
+        r.project,
+        set(&[
+            Item::Include {
+                path: "/i.yml".into()
+            },
+            net("wide")
+        ])
+    );
+    assert!(Render::new(&[&f], b"[]", &facts).is_err());
+}
+
+/// The record's serde shape: tagged items, the version, and nothing
+/// unknown.
+#[test]
+fn a_record_reads_back_and_refuses_unknown_members() {
+    let r = record(&[Item::Privileged, net("lan")], Some("sha256:x"));
+    let v = serde_json::to_value(&r).unwrap();
+    assert_eq!(v["version"], 1);
+    assert_eq!(v["origin"], "admin_run");
+    assert_eq!(
+        v["services"]["web"]["items"],
+        json!([{"kind": "network", "name": "lan"}, {"kind": "privileged"}])
+    );
+    assert_eq!(serde_json::from_value::<Record>(v.clone()).unwrap(), r);
+    let mut extra = v;
+    extra["more"] = json!(1);
+    assert!(serde_json::from_value::<Record>(extra).is_err());
+}
+
+/// The view marks elevated items, and a preview carries no time.
+#[test]
+fn the_view_marks_elevated_items() {
+    let r = record(&[Item::Privileged, net("lan")], Some("d"));
+    let v = r.view(true);
+    assert!(v.exists);
+    assert!(v.updated.is_some());
+    let items = &v.services["web"].items;
+    assert_eq!(items.len(), 2);
+    assert!(
+        items
+            .iter()
+            .any(|i| i.item == Item::Privileged && i.elevated)
+    );
+    assert!(items.iter().any(|i| i.item == net("lan") && !i.elevated));
+    assert_eq!(r.view(false).updated, None);
+}

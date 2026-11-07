@@ -58,6 +58,9 @@ pub struct Runtime {
     /// The programs this process resolved (§6.5), for every op that runs
     /// one through `exec`.
     pub programs: Arc<Programs>,
+    /// Where each project's baseline record is kept
+    /// ([`crate::baseline::store`]).
+    pub baseline: crate::baseline::store::BaselineStore,
 }
 
 impl Runtime {
@@ -74,6 +77,7 @@ impl Runtime {
             )),
             locker,
             programs,
+            baseline: crate::baseline::store::BaselineStore::system(),
         }
     }
 

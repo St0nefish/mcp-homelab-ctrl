@@ -1162,9 +1162,29 @@ controller decides:
     node-policy edit.
   - **Tenant** (grant tokens): confined to its projects. What a project
     reaches outside its own directory, secrets, networks and volumes is
-    refused unless the grant's allowance (the grant's fields merged with
-    `server.yaml` `shared`, resolved by the server, §6.1) admits the item,
-    reported `allowance:<field>`; a refusal's violation carries the item.
+    refused unless the project's **baseline** holds the item (reported
+    `baseline`) or the grant's allowance (the grant's fields merged with
+    `server.yaml` `shared`, resolved by the server, §6.1) admits it
+    (reported `allowance:<field>`); a refusal's violation carries the item.
+  - **The baseline ratchet.** The helper keeps each project's baseline on the
+    node (`/var/lib/hlctrl-priv/baseline/<project>.json`, root 0700, written
+    under the project's EX lock), because the CLI never goes through the
+    server. An admin run that judges the project (`up`, `rebuild`, `start`,
+    `restart`, `compose.build`, `compose.oneshot`) replaces it with the
+    render's out-of-scope items, per service and per project, after the check
+    admits the run and before the verb. A tenant's run intersects it with its
+    own render and writes the smaller set back: a tenant can drop an item,
+    never add one or get a dropped one back. With no record, a tenant's first
+    run seeds one from the project's containers (what the owner set up by
+    hand is the status quo), seeing only what containers show: no project
+    item and no unknown key. An elevated item (root equivalent:
+    `privileged`, a root-equivalent capability, `pid: host`, a writable docker
+    socket, ...) is pinned by the service's definition: the tenant keeps it
+    only while the definition, minus the image tag and digest, is the one
+    recorded and the service builds no image, unless its allowance names the
+    item itself. The baseline is not held to an allowance `image` pin; only
+    this definition pin applies to it. `compose.config` writes nothing, and
+    `compose.baseline` reads the record (or a seed preview).
     What the helper cannot vouch for between check and verb (symlinks, remote
     includes, `$` paths, unverified socket proxies) is refused whatever the
     allowance holds. A tenant's vetted socket proxies and allowance-pinned

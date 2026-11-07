@@ -216,7 +216,9 @@ const MOUNT_TMPFS: &[&str] = &["size", "mode"];
 /// [`super::extract::volume_opts`].
 const VOLUME: &[&str] = &["name", "external", "driver", "driver_opts", "labels"];
 
-/// A top-level network. `driver` is judged by value ([`NET_DRIVERS`]).
+/// A top-level network. A string `driver` and string `driver_opts` are
+/// judged as its definition (`extract::network_def_item`), against
+/// [`NET_DRIVERS`] and [`NET_DRIVER_OPTS`].
 const NETWORK: &[&str] = &[
     "name",
     "external",
@@ -231,7 +233,7 @@ const NETWORK: &[&str] = &[
 ];
 /// The network drivers admitted: a bridge on the host. Not `macvlan`,
 /// `ipvlan` (a host interface as parent), `host` or a plugin.
-const NET_DRIVERS: &[&str] = &["bridge"];
+pub const NET_DRIVERS: &[&str] = &["bridge"];
 /// The bridge `driver_opts` admitted: they tune the network docker creates
 /// and nothing else. Not `com.docker.network.bridge.name` (an existing host
 /// bridge, a LAN one included, is reused under that name),
@@ -468,11 +470,18 @@ pub fn unjudged(doc: &Json) -> Vec<Unjudged> {
     for (name, n) in Walk::each(doc.get("networks")) {
         let p = format!("networks.{name}.");
         w.keys(&p, n, NETWORK);
-        w.value(&p, n, "driver", NET_DRIVERS);
+        // A string driver and string `driver_opts` are judged as the
+        // network's definition (`extract::network_def_item`): an
+        // `Item::NetworkDef` when either is not a plain bridge's.
+        match n.get("driver") {
+            None | Some(Json::String(_)) => {}
+            Some(other) if set(other) => w.push(format!("{p}driver:{other}"), other),
+            Some(_) => {}
+        }
         match n.get("driver_opts") {
             Some(Json::Object(m)) => {
                 for (k, v) in m {
-                    if !NET_DRIVER_OPTS.contains(&k.as_str()) && set(v) {
+                    if !v.is_string() && set(v) {
                         w.push(format!("{p}driver_opts.{k}"), v);
                     }
                 }
@@ -656,18 +665,20 @@ mod tests {
         }
     }
 
-    /// A network's `driver_opts` are admitted only from a short list; one
-    /// naming a host bridge, a gateway mode or an extension key is refused.
+    /// A network's string driver and string `driver_opts` are not keys:
+    /// they are judged as its definition (`extract::network_def_item`).
+    /// Anything else there is unjudged.
     #[test]
-    fn network_driver_opts_come_from_a_short_list() {
+    fn network_drivers_and_opts_are_left_to_the_definition() {
         let doc = json!({"services": {"app": {"image": "x"}}, "networks": {
-            "lan": {"driver_opts": {
+            "lan": {"driver": "macvlan", "driver_opts": {
                 "com.docker.network.driver.mtu": "1500",
                 "com.docker.network.bridge.name": "br0",
-                "com.docker.network.bridge.gateway_mode_ipv4": "routed",
-                "x-note": "y"
+                "x-note": "y",
+                "n": 3
             }},
-            "odd": {"driver_opts": "x"}
+            "odd": {"driver_opts": "x"},
+            "num": {"driver": 7}
         }});
         // Map order depends on serde_json's `preserve_order` feature.
         let mut got = keys(doc);
@@ -675,9 +686,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                top("networks.lan.driver_opts.com.docker.network.bridge.gateway_mode_ipv4"),
-                top("networks.lan.driver_opts.com.docker.network.bridge.name"),
-                top("networks.lan.driver_opts.x-note"),
+                top("networks.lan.driver_opts.n"),
+                top("networks.num.driver:7"),
                 top("networks.odd.driver_opts"),
             ]
         );
@@ -745,8 +755,6 @@ mod tests {
         for want in [
             top("models"),
             top("volumes.v.something"),
-            top("networks.lan.driver:macvlan"),
-            top("networks.lan.driver_opts.parent"),
             top("networks.plug.ipam.driver:custom"),
             top("secrets.s.external"),
             top("configs.c.template_driver"),
@@ -767,6 +775,6 @@ mod tests {
         ] {
             assert!(got.contains(&want), "missing {want:?} in {got:#?}");
         }
-        assert_eq!(got.len(), 21, "{got:#?}");
+        assert_eq!(got.len(), 19, "{got:#?}");
     }
 }

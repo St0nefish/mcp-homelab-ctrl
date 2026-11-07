@@ -3826,6 +3826,1402 @@
         "type": "object"
       }
     },
+    "compose.baseline": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "project": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allowance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "all": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "annotations": {
+                                "type": "boolean"
+                              },
+                              "bind_classes": {
+                                "items": {
+                                  "enum": [
+                                    "docker_state",
+                                    "gpu",
+                                    "host_logs",
+                                    "host_metrics"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "binds": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "source": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "source"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "cap_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "device_cgroup_rules": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "devices": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "gpu": {
+                                "type": "boolean"
+                              },
+                              "group_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_namespaces": {
+                                "items": {
+                                  "enum": [
+                                    "cgroup",
+                                    "ipc",
+                                    "pid",
+                                    "userns",
+                                    "uts"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_network": {
+                                "type": "boolean"
+                              },
+                              "image": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "log_drivers": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "network_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "ipvlan",
+                                    "macvlan"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "networks": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "oom": {
+                                "type": "boolean"
+                              },
+                              "privileged": {
+                                "type": "boolean"
+                              },
+                              "secret_mounts": {
+                                "type": "boolean"
+                              },
+                              "security_opt": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "socket_proxy": {
+                                "enum": [
+                                  "none",
+                                  "read",
+                                  "write"
+                                ],
+                                "type": "string"
+                              },
+                              "volume_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "cifs",
+                                    "nfs"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "volumes": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "name"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "services": {
+                            "additionalProperties": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "annotations": {
+                                  "type": "boolean"
+                                },
+                                "bind_classes": {
+                                  "items": {
+                                    "enum": [
+                                      "docker_state",
+                                      "gpu",
+                                      "host_logs",
+                                      "host_metrics"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "binds": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "source": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "source"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "cap_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "device_cgroup_rules": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "devices": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "gpu": {
+                                  "type": "boolean"
+                                },
+                                "group_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_namespaces": {
+                                  "items": {
+                                    "enum": [
+                                      "cgroup",
+                                      "ipc",
+                                      "pid",
+                                      "userns",
+                                      "uts"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_network": {
+                                  "type": "boolean"
+                                },
+                                "image": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "log_drivers": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "network_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "ipvlan",
+                                      "macvlan"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "networks": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "oom": {
+                                  "type": "boolean"
+                                },
+                                "privileged": {
+                                  "type": "boolean"
+                                },
+                                "secret_mounts": {
+                                  "type": "boolean"
+                                },
+                                "security_opt": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "socket_proxy": {
+                                  "enum": [
+                                    "none",
+                                    "read",
+                                    "write"
+                                  ],
+                                  "type": "string"
+                                },
+                                "volume_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "cifs",
+                                      "nfs"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "volumes": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "name": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "name"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "projects": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "projects"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          }
+        },
+        "required": [
+          "project",
+          "role"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "exists": {
+            "type": "boolean"
+          },
+          "origin": {
+            "oneOf": [
+              {
+                "const": "admin_run",
+                "type": "string"
+              },
+              {
+                "const": "seed",
+                "type": "string"
+              },
+              {
+                "const": "tenant_narrow",
+                "type": "string"
+              }
+            ]
+          },
+          "project_items": {
+            "items": {
+              "oneOf": [
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "bind",
+                      "type": "string"
+                    },
+                    "rw": {
+                      "type": "boolean"
+                    },
+                    "source": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "rw",
+                    "source"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "container_ref",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "build_context",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "foreign_secret",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "volume",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "rw": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name",
+                    "rw"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "network",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "privileged",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "cap",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "group": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "group_add",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "group",
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "host_network",
+                      "type": "string"
+                    },
+                    "mode": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "mode"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "namespace",
+                      "type": "string"
+                    },
+                    "namespace": {
+                      "enum": [
+                        "cgroup",
+                        "ipc",
+                        "pid",
+                        "userns",
+                        "uts"
+                      ],
+                      "type": "string"
+                    },
+                    "target": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "namespace",
+                    "target"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "security_opt",
+                      "type": "string"
+                    },
+                    "opt": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "opt"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "device_cgroup_rule",
+                      "type": "string"
+                    },
+                    "rule": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "rule"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "gpu",
+                      "type": "string"
+                    },
+                    "runtime": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "device",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "annotation",
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "driver": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "const": "log_driver",
+                      "type": "string"
+                    },
+                    "options": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    }
+                  },
+                  "required": [
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "key": {
+                      "type": "string"
+                    },
+                    "kind": {
+                      "const": "oom",
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "key",
+                    "kind"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "socket_proxy",
+                      "type": "string"
+                    },
+                    "repo": {
+                      "type": "string"
+                    },
+                    "tier": {
+                      "enum": [
+                        "none",
+                        "read",
+                        "write"
+                      ],
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "repo",
+                    "tier"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "unknown_key",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path",
+                    "value"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "include",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "driver": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "const": "network_def",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "opts": {
+                      "additionalProperties": {
+                        "type": "string"
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "driver": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "kind": {
+                      "const": "volume_def",
+                      "type": "string"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "type": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "name"
+                  ],
+                  "type": "object"
+                },
+                {
+                  "properties": {
+                    "kind": {
+                      "const": "top_level",
+                      "type": "string"
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "value": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "kind",
+                    "path",
+                    "value"
+                  ],
+                  "type": "object"
+                }
+              ]
+            },
+            "type": "array"
+          },
+          "services": {
+            "additionalProperties": {
+              "properties": {
+                "built": {
+                  "type": "boolean"
+                },
+                "definition_digest": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "items": {
+                  "items": {
+                    "properties": {
+                      "elevated": {
+                        "type": "boolean"
+                      },
+                      "item": {
+                        "oneOf": [
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "bind",
+                                "type": "string"
+                              },
+                              "rw": {
+                                "type": "boolean"
+                              },
+                              "source": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "rw",
+                              "source"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "container_ref",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "build_context",
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "path"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "foreign_secret",
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "path"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "volume",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "rw": {
+                                "type": "boolean"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name",
+                              "rw"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "network",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "privileged",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "cap",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "group": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "const": "group_add",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "group",
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "host_network",
+                                "type": "string"
+                              },
+                              "mode": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "mode"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "namespace",
+                                "type": "string"
+                              },
+                              "namespace": {
+                                "enum": [
+                                  "cgroup",
+                                  "ipc",
+                                  "pid",
+                                  "userns",
+                                  "uts"
+                                ],
+                                "type": "string"
+                              },
+                              "target": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "namespace",
+                              "target"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "security_opt",
+                                "type": "string"
+                              },
+                              "opt": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "opt"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "device_cgroup_rule",
+                                "type": "string"
+                              },
+                              "rule": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "rule"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "gpu",
+                                "type": "string"
+                              },
+                              "runtime": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "device",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "key": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "const": "annotation",
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "driver": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "kind": {
+                                "const": "log_driver",
+                                "type": "string"
+                              },
+                              "options": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "required": [
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "key": {
+                                "type": "string"
+                              },
+                              "kind": {
+                                "const": "oom",
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "key",
+                              "kind"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "socket_proxy",
+                                "type": "string"
+                              },
+                              "repo": {
+                                "type": "string"
+                              },
+                              "tier": {
+                                "enum": [
+                                  "none",
+                                  "read",
+                                  "write"
+                                ],
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "repo",
+                              "tier"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "unknown_key",
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "path",
+                              "value"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "include",
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "path"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "driver": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "kind": {
+                                "const": "network_def",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "opts": {
+                                "additionalProperties": {
+                                  "type": "string"
+                                },
+                                "type": "object"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "driver": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "kind": {
+                                "const": "volume_def",
+                                "type": "string"
+                              },
+                              "name": {
+                                "type": "string"
+                              },
+                              "type": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "name"
+                            ],
+                            "type": "object"
+                          },
+                          {
+                            "properties": {
+                              "kind": {
+                                "const": "top_level",
+                                "type": "string"
+                              },
+                              "path": {
+                                "type": "string"
+                              },
+                              "value": {
+                                "type": "string"
+                              }
+                            },
+                            "required": [
+                              "kind",
+                              "path",
+                              "value"
+                            ],
+                            "type": "object"
+                          }
+                        ]
+                      }
+                    },
+                    "required": [
+                      "elevated",
+                      "item"
+                    ],
+                    "type": "object"
+                  },
+                  "type": "array"
+                }
+              },
+              "required": [
+                "built",
+                "items"
+              ],
+              "type": "object"
+            },
+            "type": "object"
+          },
+          "updated": {
+            "type": [
+              "string",
+              "null"
+            ]
+          }
+        },
+        "required": [
+          "exists",
+          "origin",
+          "project_items",
+          "services"
+        ],
+        "type": "object"
+      }
+    },
     "compose.build": {
       "params": {
         "additionalProperties": false,

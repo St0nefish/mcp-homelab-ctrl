@@ -98,13 +98,41 @@ fn never_by_item(rule: &BindRule) -> bool {
     )
 }
 
+/// The allowance fields of `role` that apply to `service`.
+fn fields_of<'a>(role: &'a TenantRole, service: Option<&str>) -> Fields<'a> {
+    let all = &role.allowance().all;
+    let own = service
+        .and_then(|s| ServiceName::parse(s).ok())
+        .and_then(|s| role.allowance().services.get(&s));
+    Fields(std::iter::once(all).chain(own).collect())
+}
+
+/// Whether `role`'s allowance names `item` itself for `service`: the field
+/// that admits it ([`Fields::admits`]), or for a bind a `binds` entry whose
+/// source covers the item's (its real path) in a mode that admits it. What
+/// lifts a baseline elevated item's definition pin (R2).
+pub(super) fn names(role: &TenantRole, service: Option<&str>, item: &Item) -> bool {
+    let fields = fields_of(role, service);
+    match item {
+        Item::Bind { source, rw } => {
+            let wanted = if *rw { Mode::Rw } else { Mode::Ro };
+            NormPath::parse(source).is_ok_and(|p| {
+                fields.any(|a| {
+                    a.binds.iter().any(|b| {
+                        b.mode.admits(wanted)
+                            && NormPath::parse(b.source.as_str())
+                                .is_ok_and(|src| is_at_or_beneath(&p, &src))
+                    })
+                })
+            })
+        }
+        _ => fields.admits(item).is_some(),
+    }
+}
+
 impl Tenant<'_> {
     fn fields(&self, service: Option<&str>) -> Fields<'_> {
-        let all = &self.role.allowance().all;
-        let own = service
-            .and_then(|s| ServiceName::parse(s).ok())
-            .and_then(|s| self.role.allowance().services.get(&s));
-        Fields(std::iter::once(all).chain(own).collect())
+        fields_of(self.role, service)
     }
 
     fn verdict(&self, j: &Judged) -> Verdict {

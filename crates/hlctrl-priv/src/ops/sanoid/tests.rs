@@ -155,6 +155,7 @@ impl Fx {
             )))),
             locker: locker.clone(),
             programs: Arc::new(programs),
+            baseline: crate::baseline::store::BaselineStore::system(),
         });
         let env = Arc::new(SanoidEnv {
             rt,
@@ -440,6 +441,7 @@ fn without_sanoid_installed_set_fails_closed() {
         )))),
         locker: fx.locker.clone(),
         programs: Arc::new(programs),
+        baseline: crate::baseline::store::BaselineStore::system(),
     });
     fx.env = Arc::new(SanoidEnv {
         rt: rt2,

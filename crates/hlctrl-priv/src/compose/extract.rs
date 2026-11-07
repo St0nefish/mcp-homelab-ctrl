@@ -78,6 +78,49 @@ pub struct NamedNetworkUse {
     pub name: String,
     /// The top-level network is `external`: compose never creates it.
     pub external: bool,
+    /// The network's rendered driver and `driver_opts`, when its definition
+    /// is a network definition item ([`network_def_item`]): an existing
+    /// network of this project that has exactly these is the one the item
+    /// judges.
+    pub def: Option<(Option<String>, BTreeMap<String, String>)>,
+}
+
+/// The item a top-level network definition is when its driver or options
+/// are not a plain bridge's: a string `driver` other than
+/// [`super::keys::NET_DRIVERS`], or a string `driver_opts` entry outside
+/// [`super::keys::NET_DRIVER_OPTS`]. `None` for a plain bridge. The item
+/// carries the driver and every string option; what is not a string is an
+/// unjudged key ([`super::keys::unjudged`]). With it, what the refusal path
+/// names (`driver=<d>` or `driver_opts`).
+pub fn network_def_item(name: &str, def: &Json) -> Option<(String, Item)> {
+    let driver = def
+        .get("driver")
+        .and_then(Json::as_str)
+        .filter(|d| !d.is_empty());
+    let opts: BTreeMap<String, String> = def
+        .get("driver_opts")
+        .and_then(Json::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        .collect();
+    let odd_driver = driver.filter(|d| !super::keys::NET_DRIVERS.contains(d));
+    let odd_opts = opts
+        .keys()
+        .any(|k| !super::keys::NET_DRIVER_OPTS.contains(&k.as_str()));
+    let what = match odd_driver {
+        Some(d) => format!("driver={d}"),
+        None if odd_opts => "driver_opts".to_string(),
+        None => return None,
+    };
+    Some((
+        what,
+        Item::NetworkDef {
+            name: name.to_string(),
+            driver: driver.map(str::to_string),
+            opts,
+        },
+    ))
 }
 
 /// An entry of the rendered config that no node-policy entry admits: an
@@ -1027,6 +1070,21 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         }
     }
 
+    // A network definition whose driver or options are not a plain bridge's
+    // is a project item, judged once.
+    for (key, def) in top_networks.into_iter().flatten() {
+        let name = network_name(top_networks, key, project);
+        if let Some((what, item)) = network_def_item(&name, def) {
+            out.refused.push(Refused {
+                service: None,
+                kind: HostPathKind::Capability,
+                path: format!("network:{name}:{what}"),
+                rule: FixedBindRule::NetworkDriver,
+                item,
+            });
+        }
+    }
+
     // Top-level secrets and configs: checked once project-level, then once
     // per service that references them (§10.2 "Service scope").
     let mut refs: BTreeMap<(&str, String), Vec<String>> = BTreeMap::new();
@@ -1090,10 +1148,18 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         for key in attached_networks(def) {
             let name = network_name(top_networks, key, project);
             if name != "host" && name != "none" {
+                let def = top_networks
+                    .and_then(|t| t.get(key))
+                    .and_then(|d| network_def_item(&name, d))
+                    .and_then(|(_, item)| match item {
+                        Item::NetworkDef { driver, opts, .. } => Some((driver, opts)),
+                        _ => None,
+                    });
                 out.named_networks.push(NamedNetworkUse {
                     service: svc.clone(),
                     name,
                     external: network_external(top_networks, key),
+                    def,
                 });
             }
         }
@@ -1960,6 +2026,60 @@ mod tests {
         );
         assert_eq!(r.facts["app"].unjudged_volumes, ["web_disk", "shared"]);
         assert!(kinds(&r).contains(&(Some("app"), k, "/srv/data", false)));
+    }
+
+    /// A network definition whose driver or options are not a plain
+    /// bridge's is one project item, `NetworkDef` with its docker name,
+    /// driver and string options; a plain bridge is none. The attachment
+    /// carries the definition for the existing-network check.
+    #[test]
+    fn a_non_bridge_network_definition_is_a_project_item() {
+        let cfg = json!({
+            "services": {"app": {"image": "x", "networks": ["lan", "plain"]}},
+            "networks": {
+                "lan": {"driver": "macvlan", "driver_opts": {"parent": "eth0"}},
+                "named": {"name": "br-lan", "driver_opts": {"com.docker.network.bridge.name": "br0"}},
+                "plain": {"driver": "bridge", "driver_opts": {"com.docker.network.driver.mtu": "1400"}}
+            }
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let defs: Vec<(Option<&str>, &str, &Item)> = r
+            .refused
+            .iter()
+            .filter(|x| x.rule == FixedBindRule::NetworkDriver)
+            .map(|x| (x.service.as_deref(), x.path.as_str(), &x.item))
+            .collect();
+        let lan = Item::NetworkDef {
+            name: "web_lan".into(),
+            driver: Some("macvlan".into()),
+            opts: BTreeMap::from([("parent".to_string(), "eth0".to_string())]),
+        };
+        let named = Item::NetworkDef {
+            name: "br-lan".into(),
+            driver: None,
+            opts: BTreeMap::from([(
+                "com.docker.network.bridge.name".to_string(),
+                "br0".to_string(),
+            )]),
+        };
+        assert_eq!(
+            defs,
+            [
+                (None, "network:web_lan:driver=macvlan", &lan),
+                (None, "network:br-lan:driver_opts", &named),
+            ]
+        );
+        assert!(
+            r.refused
+                .iter()
+                .all(|x| x.rule != FixedBindRule::UnjudgedKey)
+        );
+        let uses: Vec<(&str, bool)> = r
+            .named_networks
+            .iter()
+            .map(|u| (u.name.as_str(), u.def.is_some()))
+            .collect();
+        assert_eq!(uses, [("web_lan", true), ("web_plain", false)]);
     }
 
     /// An attachment to a network whose docker name is `host` is host

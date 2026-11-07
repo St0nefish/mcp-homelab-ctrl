@@ -231,6 +231,7 @@ fs:
             )))),
             locker: locker.clone(),
             programs: Arc::new(programs),
+            baseline: crate::baseline::store::BaselineStore::system(),
         });
         let env = Arc::new(ZfsEnv {
             rt,

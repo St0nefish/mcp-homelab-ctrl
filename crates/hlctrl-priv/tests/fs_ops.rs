@@ -168,6 +168,7 @@ fs:
             )))),
             locker: locker.clone(),
             programs: Arc::new(Programs::none(Platform::Debian)),
+            baseline: hlctrl_priv::baseline::store::BaselineStore::system(),
         });
         Some(Fx {
             root,

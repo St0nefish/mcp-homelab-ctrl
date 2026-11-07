@@ -20,9 +20,19 @@
 //! the last entry; the `docker ps` parser drops it
 //! (`compose::ends_in_pin_override`), so every reader of the label sees the
 //! real files only.
+//!
+//! The runs that judge a render also keep the project's baseline
+//! ([`crate::baseline`], [`prepare`]): an admin's records it, a tenant's
+//! narrows it (seeding it first when there is none) and is decided with it.
+//! `compose.config` judges with it and writes nothing; `compose.baseline`
+//! reads it.
 
 use super::caller::{Caller, CallerKind};
-use crate::baseline::Baseline;
+use crate::baseline::store::BaselineKey;
+use crate::baseline::{Baseline, Record, Render, admin_record, narrow, seed, seed_record};
+use crate::compose::hostfs::RealHostFs;
+use crate::lock::ExclusiveProjectLock;
+use crate::proto::docker_ops::{BaselineOrigin, BaselineParams, BaselineView, ComposeBaseline};
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -77,6 +87,11 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
         Caller::of(&p.role).require_project(&p.project)?;
         ps(&r, &p)
     });
+    let r = rt.clone();
+    d.register::<ComposeBaseline, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        baseline_view(&r, ctx, &p)
+    });
 }
 
 fn discover(rt: &Runtime, p: &DiscoverParams) -> Result<DiscoverResult, HelperError> {
@@ -120,6 +135,16 @@ fn locate(rt: &Runtime, p: &ProjectParams) -> Result<LocateResult, HelperError> 
     })
 }
 
+/// The token that `scope` holds `o`'s project key in EX.
+fn exclusive<'s>(
+    scope: &'s crate::lock::LockScope,
+    o: &compose::Opened<'_>,
+) -> Result<ExclusiveProjectLock<'s>, HelperError> {
+    scope
+        .exclusive_project_lock(&o.project.dir_name)
+        .ok_or_else(|| HelperError::internal("the project's EX lock is not held"))
+}
+
 /// The base name of the `i`th copy in a candidate directory.
 fn copy_name(i: usize, f: &crate::proto::types::RelPath) -> String {
     format!("{i}-{}", f.file_name())
@@ -144,12 +169,27 @@ fn config(
         None => None,
     };
     let keys = KeySet::project(&o.project.dir_name, LockMode::Sh);
-    let _scope = rt.locker.scope(ctx, &keys)?;
+    let scope = rt.locker.scope(ctx, &keys)?;
 
     let caller = Caller::of(&p.role);
-    let baseline = Baseline::empty();
-    let pre = compose::precheck(&o, candidate.as_ref().map(|(f, b)| (f, b.as_slice())))?
-        .decide(&caller, &baseline);
+    // A report writes no baseline: a tenant's record (or, with none, one
+    // seeded in memory) is intersected with this render for the report only.
+    let key = BaselineKey::of(&o.project);
+    let record = match &caller {
+        Caller::Tenant(_) => {
+            let lock = scope
+                .project_lock(&o.project.dir_name)
+                .ok_or_else(|| HelperError::internal("the project's lock is not held"))?;
+            rt.baseline.read(&lock, &key)?.for_tenant(&o.project.name)?
+        }
+        Caller::Admin => None,
+    };
+    let provisional = record
+        .as_ref()
+        .map_or_else(Baseline::empty, Baseline::provisional);
+    let pre = compose::precheck(&o, candidate.as_ref().map(|(f, b)| (f, b.as_slice())))?;
+    let pre_findings = pre.findings.clone();
+    let pre = pre.decide(&caller, &provisional);
     if pre.refused() {
         return Ok(ConfigReport {
             ok: false,
@@ -197,6 +237,19 @@ fn config(
             let pins = compose::predicted_pins(&compose::pin_candidates(&caller, &facts));
             let (services, findings) =
                 compose::full_check(rt, &o, &rendered, &pre.read_files, &pins)?;
+            let baseline = match &caller {
+                Caller::Admin => Baseline::empty(),
+                Caller::Tenant(t) => {
+                    let render = render_items(&[&pre_findings, &findings], &rendered, &o)?;
+                    let ctx = BaselineCtx {
+                        rt,
+                        o: &o,
+                        key: &key,
+                        defined: None,
+                    };
+                    tenant_baseline(&ctx, t, record, &render, None)?
+                }
+            };
             let mut reports = compose::decide_for(&caller, &baseline, &findings).reports;
             let mut all = pre.reports;
             all.append(&mut reports);
@@ -257,7 +310,7 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
-    let _scope = rt.locker.scope(ctx, &keys)?;
+    let scope = rt.locker.scope(ctx, &keys)?;
 
     let judge = match p.verb {
         // `restart <service>` runs with `--no-deps` (below): it starts the
@@ -269,7 +322,8 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
         _ => Judge::None,
     };
     let caller = Caller::of(&p.role);
-    let prepared = prepare(rt, &caller, &o, p.services.as_deref(), judge)?;
+    let lock = exclusive(&scope, &o)?;
+    let prepared = prepare(rt, &caller, &o, p.services.as_deref(), judge, &lock)?;
     let profiles = prepared.profiles;
     let files = Files::with_pins(prepared.pins.as_ref());
     // A tenant's `start`/`restart` compares the containers of the services
@@ -356,16 +410,18 @@ fn build(
     }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
-    let _scope = rt.locker.scope(ctx, &keys)?;
+    let scope = rt.locker.scope(ctx, &keys)?;
 
     // A build starts no container: the images the helper pins are judged as
     // the run that starts them will pin them, and nothing is pulled.
+    let lock = exclusive(&scope, &o)?;
     let profiles = prepare(
         rt,
         &Caller::of(&p.role),
         &o,
         p.services.as_deref(),
         Judge::Predict,
+        &lock,
     )?
     .profiles;
 
@@ -451,16 +507,18 @@ fn oneshot(
     }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
-    let _scope = rt.locker.scope(ctx, &keys)?;
+    let scope = rt.locker.scope(ctx, &keys)?;
 
     // `run --pull never` runs the image the check judged: the helper's own
     // pull, pinned by digest in the override, has already fetched it.
+    let lock = exclusive(&scope, &o)?;
     let prepared = prepare(
         rt,
         caller,
         &o,
         Some(std::slice::from_ref(&p.service)),
         Judge::Pin(Starts::Named),
+        &lock,
     )?;
     let profiles = prepared.profiles;
     let rendered = prepared
@@ -683,18 +741,42 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 /// `judge` is [`Judge::None`], the bind and content check — for a run that
 /// creates or starts containers ([`Judge::Pin`]) over the config rendered
 /// with the image pins the helper pulled for the services the verb starts.
+///
+/// The project's baseline ([`crate::baseline`]) is kept here, under the EX
+/// lock `lock` proves:
+///
+/// - a tenant's record is read first; the pre-check is decided with what it
+///   admits before the render is judged ([`Baseline::provisional`]);
+/// - after the full check, an admin's record is replaced with the render's
+///   items, once the judge has admitted the run and before the verb runs
+///   (R11), so a verb that then fails still leaves the admin's intent
+///   recorded;
+/// - a tenant's record (seeded from the containers when there is none) is
+///   intersected with the render and written back when it changed, then the
+///   run is decided with it ([`tenant_baseline`]).
 fn prepare(
     rt: &Runtime,
     caller: &Caller,
     o: &compose::Opened<'_>,
     services: Option<&[crate::proto::types::ServiceName]>,
     judge: Judge,
+    lock: &ExclusiveProjectLock<'_>,
 ) -> Result<Prepared, HelperError> {
     let creates = judge != Judge::None;
-    let baseline = Baseline::empty();
-    let read_files = compose::precheck(o, None)?
-        .decide(caller, &baseline)
-        .into_result()?;
+    let key = BaselineKey::of(&o.project);
+    let record = match caller {
+        Caller::Tenant(_) => rt
+            .baseline
+            .read(lock.shared(), &key)?
+            .for_tenant(&o.project.name)?,
+        Caller::Admin => None,
+    };
+    let provisional = record
+        .as_ref()
+        .map_or_else(Baseline::empty, Baseline::provisional);
+    let pre = compose::precheck(o, None)?;
+    let pre_findings = pre.findings.clone();
+    let read_files = pre.decide(caller, &provisional).into_result()?;
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
@@ -750,6 +832,11 @@ fn prepare(
             started: None,
         });
     }
+    // The services the project defines under every profile, when the
+    // lookup rendered them: what a baseline entry of a service this run
+    // does not render is kept for.
+    let defined: Option<BTreeSet<String>> =
+        graph.as_ref().map(|g| g.services.keys().cloned().collect());
     // The bind check judges the config as this run renders it: with the
     // run's profiles, so a profiled service's binds are checked. The
     // lookup's render already is that config when the run enables every
@@ -790,9 +877,31 @@ fn prepare(
     };
     pins.extend(compose::predicted_pins(&predicted));
     let (_, findings) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
+    let render = render_items(&[&pre_findings, &findings], &rendered, o)?;
+    let baseline = match caller {
+        Caller::Admin => Baseline::empty(),
+        Caller::Tenant(t) => {
+            let ctx = BaselineCtx {
+                rt,
+                o,
+                key: &key,
+                defined: defined.as_ref(),
+            };
+            tenant_baseline(&ctx, t, record, &render, Some(lock))?
+        }
+    };
     let decision = compose::decide_for(caller, &baseline, &findings);
     if decision.refused() {
         return Err(bind::denied(decision.refusals));
+    }
+    if caller.kind() == CallerKind::Admin {
+        let ctx = BaselineCtx {
+            rt,
+            o,
+            key: &key,
+            defined: defined.as_ref(),
+        };
+        record_admin_run(&ctx, &render, lock)?;
     }
     Ok(Prepared {
         profiles,
@@ -800,6 +909,108 @@ fn prepare(
         pins: dir,
         started,
     })
+}
+
+/// What keeping a project's baseline needs beside the record and the render.
+struct BaselineCtx<'a, 'r> {
+    rt: &'a Runtime,
+    o: &'a compose::Opened<'r>,
+    key: &'a BaselineKey,
+    /// The services the project defines under every profile, when they are
+    /// known already.
+    defined: Option<&'a BTreeSet<String>>,
+}
+
+impl BaselineCtx<'_, '_> {
+    /// The services the project defines: the render's, and when `record`
+    /// has an entry for a service the render does not hold, every service
+    /// under every profile ([`compose::service_graph`], unless the run
+    /// already rendered it). A project that does not render with every
+    /// profile defines the render's services only.
+    fn defined(
+        &self,
+        record: Option<&Record>,
+        render: &Render,
+    ) -> Result<BTreeSet<String>, HelperError> {
+        let mut out: BTreeSet<String> = render.services.keys().cloned().collect();
+        if !record.is_some_and(|r| r.has_service_outside(render)) {
+            return Ok(out);
+        }
+        match self.defined {
+            Some(d) => out.extend(d.iter().cloned()),
+            None => {
+                if let Ok(g) = compose::service_graph(self.rt, self.o)? {
+                    out.extend(g.services.into_keys());
+                }
+            }
+        }
+        Ok(out)
+    }
+}
+
+/// The out-of-scope items of a judged render ([`Render`]).
+fn render_items(
+    findings: &[&compose::judge::Findings],
+    rendered: &[u8],
+    o: &compose::Opened<'_>,
+) -> Result<Render, HelperError> {
+    let unparsable = |e: String| HelperError::internal(e).with("reason", "unparsable_output");
+    let facts = compose::extract::rendered(rendered, o.project.name.as_str())
+        .map_err(|e| unparsable(e.to_string()))?
+        .facts;
+    Render::new(findings, rendered, &facts).map_err(unparsable)
+}
+
+/// A tenant's baseline for a judged render: its record (with none, one
+/// seeded from the project's containers, [`seed_record`]) intersected with
+/// the render ([`narrow`]); an elevated item survives only while its
+/// definition pin holds or `t`'s allowance names it. With `write`, the
+/// intersection is written back when it changed or was seeded (origin
+/// `seed`, else `tenant_narrow`); without (`compose.config`), nothing is
+/// written.
+fn tenant_baseline(
+    ctx: &BaselineCtx<'_, '_>,
+    t: &crate::proto::role::TenantRole,
+    record: Option<Record>,
+    render: &Render,
+    write: Option<&ExclusiveProjectLock<'_>>,
+) -> Result<Baseline, HelperError> {
+    let project = &ctx.o.project.name;
+    let (old, seeded) = match record {
+        Some(r) => (r, false),
+        None => {
+            let items = seed::from_docker(&ctx.rt.programs, project, &RealHostFs)?;
+            (seed_record(project.as_str(), items, Some(render)), true)
+        }
+    };
+    let defined = ctx.defined(Some(&old), render)?;
+    let n = narrow(&old, render, &defined, &|svc, item| {
+        compose::decide::allowance_names(t, svc, item)
+    });
+    if let Some(lock) = write
+        && (n.changed || seeded)
+    {
+        let mut r = n.record;
+        if !seeded {
+            r.origin = BaselineOrigin::TenantNarrow;
+        }
+        r.updated = crate::lock::now_rfc3339();
+        ctx.rt.baseline.write(lock, ctx.key, &r)?;
+    }
+    Ok(n.baseline)
+}
+
+/// An admin run's record: the render's items replace the record's
+/// ([`admin_record`]). A record this helper cannot read is overwritten.
+fn record_admin_run(
+    ctx: &BaselineCtx<'_, '_>,
+    render: &Render,
+    lock: &ExclusiveProjectLock<'_>,
+) -> Result<(), HelperError> {
+    let old = ctx.rt.baseline.read(lock.shared(), ctx.key)?.for_admin();
+    let defined = ctx.defined(old.as_ref(), render)?;
+    let r = admin_record(ctx.o.project.name.as_str(), render, old.as_ref(), &defined);
+    ctx.rt.baseline.write(lock, ctx.key, &r)
 }
 
 /// `candidates` split into those of the services a run starts (`started`;
@@ -952,16 +1163,56 @@ fn default_profiles(
     out
 }
 
+/// `compose.ps` takes no lock: a tenant's pre-check is decided with the
+/// baseline record as last written whole ([`BaselineStore::read_snapshot`]),
+/// which it never writes back.
+///
+/// [`BaselineStore::read_snapshot`]: crate::baseline::store::BaselineStore::read_snapshot
 fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
     let o = compose::open(rt, &p.project)?;
+    let caller = Caller::of(&p.role);
+    let baseline = match caller.kind() {
+        CallerKind::Tenant => rt
+            .baseline
+            .read_snapshot(&BaselineKey::of(&o.project))?
+            .for_tenant(&o.project.name)?
+            .as_ref()
+            .map_or_else(Baseline::empty, Baseline::provisional),
+        CallerKind::Admin => Baseline::empty(),
+    };
     compose::precheck(&o, None)?
-        .decide(&Caller::of(&p.role), &Baseline::empty())
+        .decide(&caller, &baseline)
         .into_result()?;
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, false)?
         .lits(&["ps", "-a", "--format", "json"]);
     let out = compose::capture_ok(&c)?;
     parse::compose_ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `compose.baseline`: the project's record under its SH lock, or, with
+/// none, a preview of what seeding it from the containers would record (no
+/// definition digest: that needs a render). A record this helper cannot
+/// read is `conflict` (`baseline_unreadable`) for either role.
+fn baseline_view(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &BaselineParams,
+) -> Result<BaselineView, HelperError> {
+    let project = compose::project::locate(&rt.roots, &rt.programs, &p.project)?;
+    let keys = KeySet::project(&project.dir_name, LockMode::Sh);
+    let scope = rt.locker.scope(ctx, &keys)?;
+    let lock = scope
+        .project_lock(&project.dir_name)
+        .ok_or_else(|| HelperError::internal("the project's lock is not held"))?;
+    let key = BaselineKey::of(&project);
+    match rt.baseline.read(&lock, &key)?.for_tenant(&project.name)? {
+        Some(r) => Ok(r.view(true)),
+        None => {
+            let items = seed::from_docker(&rt.programs, &project.name, &RealHostFs)?;
+            Ok(seed_record(project.name.as_str(), items, None).view(false))
+        }
+    }
 }
 
 #[cfg(test)]

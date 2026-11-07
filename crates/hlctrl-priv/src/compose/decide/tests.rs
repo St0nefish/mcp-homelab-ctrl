@@ -327,3 +327,157 @@ fn the_unverified_proxy_note_is_reported_beside_a_refused_mount_only() {
     let f = Findings::new(vec![mount(Class::InScope("project_local".into())), proxy]);
     assert_eq!(verdicts(&f, &tenant(AllowanceFields::default())).len(), 1);
 }
+
+/// `(path, verdict)` per report, decided with `baseline`.
+fn verdicts_with(findings: &Findings, caller: &Caller, baseline: &Baseline) -> Vec<String> {
+    decide(findings, caller, baseline, &RealHostFs)
+        .reports
+        .into_iter()
+        .map(|r| {
+            if r.allowed {
+                format!("{}:ok:{}", r.path, r.rule)
+            } else {
+                format!("{}:{}", r.path, r.rule)
+            }
+        })
+        .collect()
+}
+
+fn web_baseline(items: &[Item]) -> Baseline {
+    Baseline::of(
+        Default::default(),
+        BTreeMap::from([("web".to_string(), items.iter().cloned().collect())]),
+    )
+}
+
+/// A tenant keeps what the baseline holds for the service, reported
+/// `baseline`; it holds nothing for another service, and Strict and Keep
+/// findings stay refused whatever it holds. An admin's verdicts do not read
+/// it.
+#[test]
+fn a_tenant_keeps_what_the_baseline_holds() {
+    let b = web_baseline(&[Item::Network { name: "lan".into() }, Item::Privileged]);
+    let t = tenant(AllowanceFields::default());
+    assert_eq!(
+        verdicts_with(&mixed(), &t, &b),
+        [
+            "io:io",
+            "symlink:symlink",
+            "network:lan:ok:baseline",
+            "privileged:ok:baseline",
+            "local:ok:project_local",
+        ]
+    );
+    let mut other = entry("network:lan", vec![net("lan")]);
+    other.service = Some("db".into());
+    let f = Findings::new(vec![other]);
+    assert_eq!(verdicts_with(&f, &t, &b), ["network:lan:unowned_network"]);
+    assert_eq!(
+        verdicts_with(&mixed(), &admin(), &b),
+        verdicts_with(&mixed(), &admin(), &Baseline::empty())
+    );
+}
+
+/// What the baseline admits is not held to the allowance's `image` pin:
+/// the baseline is the admin's status quo, pinned by its definition only
+/// (R2, applied when the baseline is built). What the allowance admits in
+/// the same entry still is.
+#[test]
+fn a_baseline_item_is_not_held_to_the_allowance_image_pin() {
+    let caller = tenant(AllowanceFields {
+        cap_add: vec![crate::proto::role::CapName::parse("NET_RAW").unwrap()],
+        image: Some(ImageRef::parse("ghcr.io/x/vpn:1").unwrap()),
+        ..AllowanceFields::default()
+    });
+    let images = BTreeMap::from([(
+        "web".to_string(),
+        ImageFacts {
+            named: Some("ghcr.io/x/other:1".into()),
+            build: true,
+            qualifies: false,
+        },
+    )]);
+    let cap = |n: &str| Class::out_of_scope(Item::Cap { name: n.into() }, Fixed::CapAdd);
+    let f = Findings::new(vec![
+        entry(
+            "privileged",
+            vec![Class::out_of_scope(Item::Privileged, Fixed::CapPrivileged)],
+        ),
+        entry("cap_add:NET_RAW", vec![cap("NET_RAW")]),
+        entry("both", vec![net("lan"), cap("NET_RAW")]),
+    ])
+    .with_images(images);
+    let b = web_baseline(&[Item::Privileged, Item::Network { name: "lan".into() }]);
+    assert_eq!(
+        verdicts_with(&f, &caller, &b),
+        [
+            "privileged:ok:baseline",
+            "cap_add:NET_RAW:capability:image_mismatch",
+            "both:capability:image_mismatch",
+        ]
+    );
+}
+
+/// A writable bind in the baseline admits the read-only mount of the same
+/// source, not the other way round.
+#[test]
+fn a_baseline_bind_admits_a_narrower_mount() {
+    let bind = |rw| Item::Bind {
+        source: "/srv/media".into(),
+        rw,
+    };
+    let f = |rw| {
+        Findings::new(vec![entry(
+            "/srv/media",
+            vec![Class::out_of_scope(bind(rw), Fixed::NotAllowed)],
+        )])
+    };
+    let t = tenant(AllowanceFields::default());
+    assert_eq!(
+        verdicts_with(&f(false), &t, &web_baseline(&[bind(true)])),
+        ["/srv/media:ok:baseline"]
+    );
+    assert_eq!(
+        verdicts_with(&f(true), &t, &web_baseline(&[bind(false)])),
+        ["/srv/media:not_allowed"]
+    );
+}
+
+/// The R2 lift: an allowance names an item by the field that admits it, and
+/// a bind by a `binds` entry covering its source in a mode that admits it.
+#[test]
+fn the_allowance_names_an_item_by_its_field() {
+    let role = |all: AllowanceFields| {
+        TenantRole::new(
+            ProjectSet::one(ProjectName::parse("app").unwrap()),
+            Allowance {
+                all,
+                ..Allowance::default()
+            },
+        )
+    };
+    let t = role(AllowanceFields {
+        privileged: true,
+        binds: vec![crate::proto::role::BindGrant {
+            source: crate::proto::role::AbsPath::parse("/run").unwrap(),
+            mode: Mode::Ro,
+        }],
+        ..AllowanceFields::default()
+    });
+    let sock = |rw| Item::Bind {
+        source: "/run/docker.sock".into(),
+        rw,
+    };
+    assert!(allowance_names(&t, Some("web"), &Item::Privileged));
+    assert!(allowance_names(&t, Some("web"), &sock(false)));
+    assert!(!allowance_names(&t, Some("web"), &sock(true)));
+    assert!(!allowance_names(
+        &t,
+        Some("web"),
+        &Item::Cap {
+            name: "SYS_ADMIN".into()
+        }
+    ));
+    let none = role(AllowanceFields::default());
+    assert!(!allowance_names(&none, Some("web"), &Item::Privileged));
+}

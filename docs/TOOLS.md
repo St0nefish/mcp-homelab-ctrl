@@ -475,9 +475,11 @@ and disagree resolve to `required`.
     everything else it is admitted. A grant token (tenant) is refused
     `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
     `socket_proxy_unverified` whatever its allowance holds, and every other
-    rule unless its allowance admits the item. In the helper's verdict
-    report (`compose.config`'s `host_paths`), an admitted out-of-scope entry's
-    rule is `admin` for an admin and `allowance:<field>` for a tenant.
+    rule unless its allowance admits the item or the project's baseline (what
+    an admin run recorded, or the containers seeded) holds it. In the helper's
+    verdict report (`compose.config`'s `host_paths`), an admitted out-of-scope
+    entry's rule is `admin` for an admin, and `allowance:<field>` or
+    `baseline` for a tenant.
     The rules and their fixes per role are `homelab_usage` sections
     `bind-mounts` and `capabilities`;
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
@@ -2472,8 +2474,9 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   is stored, and hashed, as it always was. The server resolves the
   allowance and sends it in the tenant role of every helper request, and the
   node helper judges the tenant's compose content by it (an out-of-scope item
-  the allowance admits reports `allowance:<field>`; one it does not is
-  refused with the item, see Errors, `bind_denied`); node policy holds no
+  the allowance admits reports `allowance:<field>`, one the project's
+  baseline holds `baseline`; any other is refused with the item, see Errors,
+  `bind_denied`); node policy holds no
   per-caller rule. Operator sessions (admin) need no allowance. At startup
   the server logs at `warn` each rule of an active grant that lists
   `docker.exec` or `compose.oneshot` without `exec_privileged`.

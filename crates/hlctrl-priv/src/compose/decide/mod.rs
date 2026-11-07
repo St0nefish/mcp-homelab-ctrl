@@ -151,6 +151,17 @@ pub fn decide(
     }
 }
 
+/// Whether a tenant's allowance names `item` itself for `service` (`None`:
+/// a project item): what lets a baseline elevated item outlive its
+/// definition pin (R2), since the owner then granted it knowingly.
+pub fn allowance_names(
+    t: &crate::proto::role::TenantRole,
+    service: Option<&str>,
+    item: &Item,
+) -> bool {
+    tenant::names(t, service, item)
+}
+
 /// The refusal of an entry a `Keep` finding stands on: the first one on its
 /// trail.
 fn keep_refusal(j: &Judged) -> Refused {

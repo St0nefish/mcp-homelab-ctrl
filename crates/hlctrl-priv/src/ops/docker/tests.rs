@@ -322,6 +322,7 @@ fs:
             }),
             locker: locker.clone(),
             programs,
+            baseline: crate::baseline::store::BaselineStore::at(root.join("baseline")).unwrap(),
         });
         Some(Fx {
             _t: t,
@@ -3313,7 +3314,10 @@ fn start_and_restart_are_refused_on_a_bad_bind() {
             !fx.runs().iter().any(|r| r.argv.contains(&verb.to_string())),
             "{verb} never ran"
         );
-        // The admin's runs.
+    }
+    // The admin's runs (and record the bind in the project's baseline, so
+    // they come after the tenant's).
+    for verb in ["start", "restart"] {
         let res = fx.call_as(
             "compose.run",
             json!({"project": "web", "verb": verb}),
@@ -4105,6 +4109,17 @@ fn a_service_on_allowance_listed_shared_networks_needs_nothing_else() {
         })
         .to_string(),
     );
+    // Without the allowance (and before any run records a baseline) a
+    // tenant is refused both.
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:net-internet unowned_network",
+            "network:net-traefik:driver_opts network_driver",
+        ],
+        "{r}"
+    );
     let holder = tenant_holding(
         &["web"],
         json!({"networks": ["net-traefik", "net-internet"]}),
@@ -4129,13 +4144,14 @@ fn a_service_on_allowance_listed_shared_networks_needs_nothing_else() {
         let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
         assert_eq!(ok(&r)["exit_code"], 0, "{r}");
     }
-    // Without the allowance a tenant is refused both.
+    // The admin's `up` recorded both in the baseline: a tenant without the
+    // allowance now keeps them.
     let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
     assert_eq!(
         network_reports(&r),
         [
-            "network:net-internet unowned_network",
-            "network:net-traefik:driver_opts network_driver",
+            "network:net-internet baseline",
+            "network:net-traefik:driver_opts baseline",
         ],
         "{r}"
     );
@@ -5005,4 +5021,340 @@ fn a_stopped_containers_label_does_not_outrank_a_scanned_project() {
         ok(&located(&fx, "dupe"))["dir"],
         json!({"root": "apps", "rel": "old"})
     );
+}
+
+// ---------------------------------------------------------------------------
+// The baseline ratchet (`baseline`, `compose.baseline`)
+// ---------------------------------------------------------------------------
+
+impl Fx {
+    /// The baseline record of project `web`, if one is written.
+    fn record(&self) -> Option<Value> {
+        let text = std::fs::read_to_string(self.path("baseline/web.json")).ok()?;
+        Some(serde_json::from_str(&text).unwrap())
+    }
+
+    fn up_as(&self, role: &Value) -> Value {
+        self.call_as("compose.run", json!({"project": "web", "verb": "up"}), role)
+    }
+}
+
+/// The rendered config of service `web` with `extra` merged into it.
+fn web_config(root: &str, extra: Value) -> String {
+    let mut v: Value = serde_json::from_str(&config_json(root, "./data")).unwrap();
+    for (k, val) in extra.as_object().unwrap() {
+        v["services"]["web"][k] = val.clone();
+    }
+    v.to_string()
+}
+
+/// An admin `up` records the project's out-of-scope items before the verb
+/// runs; a tenant's `up` that was refused before then passes on the
+/// baseline, and `compose.baseline` shows the record.
+#[test]
+fn an_admin_run_records_the_baseline_a_tenant_then_keeps() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    // The tenant's first run seeded a record from the containers: the
+    // fixture's container names no service, so it holds nothing.
+    let seeded = fx.record().expect("a seeded record");
+    assert_eq!(seeded["origin"], "seed");
+    assert_eq!(seeded["services"], json!({}));
+
+    let res = fx.up_as(&admin());
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "admin_run");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": "/etc", "rw": true}]),
+        "{rec}"
+    );
+    assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
+
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let view =
+        ok(&fx.call_as("compose.baseline", json!({"project": "web"}), &web_tenant())).clone();
+    assert_eq!(view["exists"], true);
+    assert_eq!(view["origin"], "admin_run");
+    assert_eq!(
+        view["services"]["web"]["items"],
+        json!([{"item": {"kind": "bind", "source": "/etc", "rw": true}, "elevated": false}])
+    );
+}
+
+/// A tenant may drop an item: its run narrows the record, and the item never
+/// comes back for a tenant, read-only or writable, until an admin run.
+#[test]
+fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+
+    // Mounted read-only, the writable bind narrows to a read-only one.
+    let mut ro: Value = serde_json::from_str(&config_json(&r, "/etc")).unwrap();
+    ro["services"]["web"]["volumes"][0]["read_only"] = json!(true);
+    fx.set_config(ro.to_string());
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "tenant_narrow");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": "/etc", "rw": false}])
+    );
+    fx.set_config(config_json(&r, "/etc"));
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+
+    // Dropped altogether, it is gone.
+    fx.set_config(config_json(&r, "./data"));
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    assert_eq!(fx.record().unwrap()["services"], json!({}));
+    ro["services"]["web"]["volumes"][0]["read_only"] = json!(true);
+    fx.set_config(ro.to_string());
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    assert_eq!(
+        res["error"]["data"]["violations"][0]["item"],
+        json!({"kind": "bind", "source": "/etc", "rw": false})
+    );
+
+    // An admin run restores it.
+    fx.set_config(config_json(&r, "/etc"));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+}
+
+/// R2: a tenant keeps the admin's privileged service while its definition is
+/// unchanged (a new image tag included), and is refused once it changes
+/// `command`, `entrypoint`, `user` or `environment`; the item does not come
+/// back when the definition is restored. An allowance that names the item
+/// admits it whatever the definition.
+#[test]
+fn a_changed_definition_loses_a_privileged_baseline_item() {
+    for (key, value) in [
+        ("command", json!(["sh", "-c", "id"])),
+        ("entrypoint", json!(["/bin/sh"])),
+        ("user", json!("0")),
+        ("environment", json!({"PW": "other"})),
+    ] {
+        let Some(fx) = Fx::new() else { return };
+        if !fx.locks_ok {
+            return;
+        }
+        let r = fx.root.display().to_string();
+        let privileged = web_config(&r, json!({"privileged": true}));
+        fx.set_config(privileged.clone());
+        assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0, "{key}");
+        let rec = fx.record().unwrap();
+        assert!(
+            rec["services"]["web"]["definition_digest"]
+                .as_str()
+                .is_some_and(|d| d.starts_with("sha256:")),
+            "{rec}"
+        );
+        // A new tag is the same definition.
+        fx.set_config(web_config(
+            &r,
+            json!({"privileged": true, "image": "nginx:1.27"}),
+        ));
+        assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0, "{key}");
+
+        fx.set_config(web_config(&r, json!({"privileged": true, key: value})));
+        let res = fx.up_as(&web_tenant());
+        assert_eq!(err_kind(&res), "bind_denied", "{key}: {res}");
+        assert_eq!(
+            res["error"]["data"]["violations"][0]["rule"], "capability:privileged",
+            "{key}"
+        );
+        let holder = tenant_holding(&["web"], json!({"privileged": true}));
+        assert_eq!(ok(&fx.up_as(&holder))["exit_code"], 0, "{key}");
+
+        fx.set_config(privileged);
+        let res = fx.up_as(&web_tenant());
+        assert_eq!(err_kind(&res), "bind_denied", "{key}: restored: {res}");
+    }
+}
+
+/// A service that builds its image never keeps a privileged item from the
+/// baseline.
+#[test]
+fn a_built_service_keeps_no_privileged_baseline_item() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(web_config(
+        &r,
+        json!({"privileged": true, "build": {"context": format!("{r}/apps/web")}}),
+    ));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(fx.record().unwrap()["services"]["web"]["built"], true);
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+}
+
+/// With no record, a tenant's first run seeds one from the project's
+/// containers: what the owner started by hand is kept, pinned by today's
+/// definition.
+#[test]
+fn a_tenant_run_seeds_the_baseline_from_the_containers() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let row = json!({
+        "id": id('a'), "name": "/web-1", "privileged": true, "cap_add": null,
+        "network_mode": "bridge", "pid_mode": "", "ipc_mode": "private", "uts_mode": "",
+        "cgroupns_mode": "private", "userns_mode": "", "security_opt": null, "devices": null,
+        "device_cgroup_rules": null, "log_config": {"Type": "json-file", "Config": {}},
+        "group_add": null,
+        "mounts": [{"Type": "bind", "Source": "/etc", "Destination": "/data", "RW": true}],
+        "networks": {"bridge": {}},
+        "labels": {"com.docker.compose.project": "web", "com.docker.compose.service": "web"}
+    });
+    std::fs::write(fx.path("fx/inspect.out"), row.to_string() + "\n").unwrap();
+    let mut cfg: Value = serde_json::from_str(&config_json(&r, "/etc")).unwrap();
+    cfg["services"]["web"]["privileged"] = json!(true);
+    fx.set_config(cfg.to_string());
+
+    // `compose.config` judges with the seed and writes nothing.
+    let rep = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
+    let refused: Vec<&Value> = ok(&rep)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["allowed"] != true)
+        .collect();
+    assert!(refused.is_empty(), "{rep}");
+    assert!(fx.record().is_none(), "a report writes no record");
+    let view = fx.call_as("compose.baseline", json!({"project": "web"}), &web_tenant());
+    assert_eq!(ok(&view)["exists"], false);
+    assert_eq!(ok(&view)["origin"], "seed");
+    assert!(fx.record().is_none());
+
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "seed");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": "/etc", "rw": true}, {"kind": "privileged"}]),
+        "the seed is intersected with the render: {rec}"
+    );
+    assert!(rec["services"]["web"]["definition_digest"].is_string());
+}
+
+/// `compose.baseline` is confined to a tenant's projects, and reads an
+/// unreadable record as `baseline_unreadable`; a tenant's run is refused
+/// with it, and an admin run overwrites it.
+#[test]
+fn compose_baseline_is_confined_and_an_unreadable_record_refuses_a_tenant() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let res = fx.call_as(
+        "compose.baseline",
+        json!({"project": "web"}),
+        &tenant(&["db"], false),
+    );
+    assert_eq!(err_kind(&res), "denied", "{res}");
+    assert_eq!(res["error"]["data"]["rule"], "tenant_scope");
+
+    std::fs::DirBuilder::new()
+        .mode(0o700)
+        .create(fx.path("baseline"))
+        .unwrap();
+    std::fs::write(
+        fx.path("baseline/web.json"),
+        r#"{"version":9,"project":"web"}"#,
+    )
+    .unwrap();
+    for (method, params) in [
+        ("compose.baseline", json!({"project": "web"})),
+        ("compose.run", json!({"project": "web", "verb": "up"})),
+        ("compose.config", json!({"project": "web"})),
+    ] {
+        let res = fx.call_as(method, params, &web_tenant());
+        assert_eq!(err_kind(&res), "conflict", "{method}: {res}");
+        assert_eq!(res["error"]["data"]["reason"], "baseline_unreadable");
+    }
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(fx.record().unwrap()["version"], 1);
+}
+
+/// A project network with a macvlan driver is a project item: the
+/// allowance's `network_drivers` admits it, the admin's run records it, and
+/// once docker created it as the render defines it, it is not judged again
+/// per attachment.
+#[test]
+fn a_macvlan_project_network_is_a_network_definition_item() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let mut cfg: Value = serde_json::from_str(&config_json(&r, "./data")).unwrap();
+    cfg["services"]["web"]["networks"] = json!({"lan": null});
+    cfg["networks"] = json!({"lan": {"name": "web_lan", "driver": "macvlan",
+                                     "driver_opts": {"parent": "eth0"}}});
+    fx.set_config(cfg.to_string());
+    let reports = |role: &Value| -> Vec<String> {
+        let rep = fx.call_as("compose.config", json!({"project": "web"}), role);
+        ok(&rep)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["kind"] == "capability")
+            .map(|p| {
+                format!(
+                    "{} {}",
+                    p["path"].as_str().unwrap(),
+                    p["rule"].as_str().unwrap()
+                )
+            })
+            .collect()
+    };
+    assert_eq!(
+        reports(&web_tenant()),
+        ["network:web_lan:driver=macvlan network_driver"]
+    );
+    let drivers = tenant_holding(&["web"], json!({"network_drivers": ["macvlan"]}));
+    assert_eq!(
+        reports(&drivers),
+        ["network:web_lan:driver=macvlan allowance:network_drivers"]
+    );
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(
+        fx.record().unwrap()["project_items"],
+        json!([{"kind": "network_def", "name": "web_lan", "driver": "macvlan",
+                "opts": {"parent": "eth0"}}])
+    );
+    // Docker now has the network, created by compose as defined.
+    std::fs::write(fx.path("fx/network_ls.out"), "\"web_lan\"\n").unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        r#"{"name":"web_lan","driver":"macvlan","options":{"parent":"eth0"},"labels":{"com.docker.compose.project":"web"}}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    assert_eq!(
+        reports(&web_tenant()),
+        ["network:web_lan:driver=macvlan baseline"]
+    );
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
 }
