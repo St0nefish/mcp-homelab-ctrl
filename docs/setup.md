@@ -385,7 +385,11 @@ compose); setting both forms of one variable stops the server.
 server should not read) and give `HL_CONFIG_TOKEN_OP_REF`, `HL_STATE_TOKEN_OP_REF`,
 `HL_CONFIG_WEBHOOK_SECRET_OP_REF`, `HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` as
 `op://vault/item/field` references in place of the files above; the server fetches them once at
-startup ([`TOOLS.md`](TOOLS.md), Startup secrets from 1Password). Rotating a secret is then a
+startup ([`TOOLS.md`](TOOLS.md), Startup secrets from 1Password). The token file follows the rule
+above (owned by `PUID`, mode 0400). The fetched SSH key needs none: the server, already running as
+`PUID`, writes it to `HOMELAB_MCP_SECRET_DIR/hlctrl-mcp-secrets/ssh-identity` (default
+`/dev/shm`, tmpfs) in a 0700 directory as a 0600 file of its own uid, which ssh accepts; `op`
+runs with `HOME=/home/hlctrl-mcp` (Stage 3.1). Rotating a secret is then a
 change in 1Password and a container restart. Know what it costs: the token is itself a standing
 credential that unlocks every secret it can read, so the exposure is consolidated, not removed;
 the server cannot start while 1Password is unreachable; and revoking a service-account token is
@@ -648,8 +652,11 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 - **1Password at startup.** With any `*_OP_REF` variable set, the server needs 1Password reachable
   to start, and `HOMELAB_MCP_SECRET_DIR` (default `/dev/shm`) must be tmpfs when the SSH key is
   fetched. Docker mounts `/dev/shm` as tmpfs by default; where it does not (for example
-  `ipc: none`), point `HOMELAB_MCP_SECRET_DIR` at a tmpfs mount. `op` needs a writable `HOME`
-  (the image's `/root` is).
+  `ipc: none`), point `HOMELAB_MCP_SECRET_DIR` at a tmpfs mount; the server writes the key there
+  itself, as `PUID`, so it needs no chown. `op` needs a writable `HOME`: the entrypoint sets it to
+  `/home/hlctrl-mcp`, which it hands to `PUID:PGID`. Under `user:` the image's own uid has that
+  `HOME` already; another uid has no passwd entry, so `HOME` is `/`, `op` cannot write its config
+  directory and the startup fetch stops the server.
 - **`policy.example.yaml`** is shaped by one deployment: its paths, project names and the
   `dredge:ttl` snapshot property (read by a separate tool, `fs-dredge`) are examples.
 - **`ssh_user`** in `nodes.yaml` is required but does not select the login; `HL_SSH_USER`

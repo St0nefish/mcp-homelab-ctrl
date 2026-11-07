@@ -117,6 +117,14 @@ project checks, then the helper update on every node, then the `hlctrl-mcp` imag
   - [ ] Chown by hand only clones or a known_hosts file mounted outside the
         image's own paths; any `HL_*_REPO` under `/root` must move.
   - [ ] Set `SSH_KNOWN_HOSTS_FILE`; remove any `user:` from the service.
+  - [ ] With `*_OP_REF` startup secrets: the service-account token file is owned
+        by `PUID`, mode 0400, like the other secrets. The fetched SSH key needs
+        nothing (the server writes it to `HOMELAB_MCP_SECRET_DIR`, default
+        `/dev/shm`, as `PUID`, 0600), and `op` runs with
+        `HOME=/home/hlctrl-mcp` (set by the entrypoint), not `/root`. A key a
+        previous root run left in a persistent `HOMELAB_MCP_SECRET_DIR` stops
+        startup (`must be a directory of this user`): remove its
+        `hlctrl-mcp-secrets` directory.
   - [ ] Pull and start, then verify: `/proc/1/status` Uid/Gid, `/healthz`, the
         logs, one node operation, an unchanged known_hosts line count, and the
         grants list.
