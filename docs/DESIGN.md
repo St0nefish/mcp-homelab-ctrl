@@ -175,6 +175,18 @@ On every managed node:
   never reaches an ssh invocation). Callers reach it through
   `SshRunner::priv_client(host, user)`; a runner without a pool answers every
   call with `helper_unavailable`.
+- **The caller's role on every request.** Each op that judges or touches
+  content carries a required `role` in its params: `admin`, or a `tenant`
+  with the projects the call is authorized for and an allowance
+  (`docs/decisions/node-privileged-helper.md` §4.7). The CLI is always
+  `admin`; `hlctrl-mcp` maps an operator principal to `admin` and a grant
+  principal to a tenant confined to the call's own projects (none for a
+  dataset, subvolume or root path outside a project) with an empty allowance,
+  never to `admin` (`Principal::caller_role`, carried on the `Authorized`
+  witness). `hlctrl_core::caller::CallerRole` threads that choice from each
+  edge to every params constructor; a code path that does not know its caller
+  does not compile. The helper decodes the role and does not yet judge on it:
+  both roles get the same behaviour.
 - **Node policy on the controller.** `PrivClient::policy()` fetches the node
   policy with `meta.policy_get`, re-validates it with the helper's own loader,
   and caches it beside the `meta.hello` result for the pooled session; a changed

@@ -41,7 +41,7 @@ use hlctrl_core::error::{HlError, Result, error_chain};
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_priv::proto::docker_ops::{
     ComposePs, ContainerParams, ContainerRef, DockerContainerInspect, DockerImageInspect,
-    ImageInspectParams, ImageRef, ProjectParams,
+    ImageInspectParams, ImageRef, PsParams,
 };
 use hlctrl_priv::proto::types::ProjectName;
 
@@ -238,7 +238,13 @@ pub async fn check_project_with(
     let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
 
     // --- Step 1: list containers ---
-    let rows = client.call::<ComposePs>(&ProjectParams { project }).await?;
+    let role = target.caller.role_for([&project]);
+    let rows = client
+        .call::<ComposePs>(&PsParams {
+            project,
+            role: role.clone(),
+        })
+        .await?;
 
     // --- Steps 2 & 3: per-container digest inspection ---
     let mut checks: Vec<ContainerCheck> = Vec::new();
@@ -289,7 +295,10 @@ pub async fn check_project_with(
         let container_image = match ContainerRef::parse(&row.name) {
             Ok(container) => {
                 match client
-                    .call::<DockerContainerInspect>(&ContainerParams { container })
+                    .call::<DockerContainerInspect>(&ContainerParams {
+                        container,
+                        role: role.clone(),
+                    })
                     .await
                 {
                     Ok(c) => (c.image_id, c.image_ref),
@@ -558,6 +567,7 @@ mod tests {
             "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         )
     }
 
@@ -760,10 +770,13 @@ mod tests {
         );
         let calls = h.calls();
         assert_eq!(calls[0].host, "box4.lan");
-        assert_eq!(calls[0].params, serde_json::json!({"project": "myapp"}));
+        assert_eq!(
+            calls[0].params,
+            serde_json::json!({"role": "admin", "project": "myapp"})
+        );
         assert_eq!(
             calls[1].params,
-            serde_json::json!({"container": "myapp-web-1"})
+            serde_json::json!({"role": "admin", "container": "myapp-web-1"})
         );
         assert_eq!(
             calls[2].params,
@@ -854,6 +867,7 @@ mod tests {
             "box4.lan",
             "deploy",
             "/opt/my project/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
         let h = helper(
             vec![ps_row("c1", "svc", "running", "img:latest")],
@@ -864,7 +878,10 @@ mod tests {
         assert_eq!(result.len(), 1);
         let calls = h.calls();
         assert_eq!(calls[0].method, Method::ComposePs);
-        assert_eq!(calls[0].params, serde_json::json!({"project": "myapp"}));
+        assert_eq!(
+            calls[0].params,
+            serde_json::json!({"role": "admin", "project": "myapp"})
+        );
         assert!(
             calls
                 .iter()
@@ -1113,7 +1130,14 @@ mod tests {
     #[tokio::test]
     async fn a_project_outside_the_grammar_is_refused_before_any_call() {
         let h = helper(vec![], &[], &[]);
-        let t = ComposeTarget::new("box4", "My App", "box4.lan", "deploy", "/p");
+        let t = ComposeTarget::new(
+            "box4",
+            "My App",
+            "box4.lan",
+            "deploy",
+            "/p",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let err = check_project(&h, &t, false).await.unwrap_err();
         assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         assert!(h.calls().is_empty());
@@ -1132,8 +1156,22 @@ mod tests {
                 &[("nginx:latest", "sha256:same")],
             )
         };
-        let t1 = ComposeTarget::new("node1", "myapp", "n1.lan", "deploy", "/opt/app/compose.yml");
-        let t2 = ComposeTarget::new("node2", "myapp", "n2.lan", "deploy", "/opt/app/compose.yml");
+        let t1 = ComposeTarget::new(
+            "node1",
+            "myapp",
+            "n1.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
+        let t2 = ComposeTarget::new(
+            "node2",
+            "myapp",
+            "n2.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let runner: Arc<dyn SshRunner> =
             Arc::new(Nodes::new().up("n1.lan", mk()).up("n2.lan", mk()));
         let results = check_targets(runner, vec![t1, t2], false).await;
@@ -1151,8 +1189,22 @@ mod tests {
     /// are independent, in input order, and the failure keeps its structure.
     #[tokio::test]
     async fn check_targets_mixed_success_and_unreachable() {
-        let t1 = ComposeTarget::new("node1", "myapp", "n1.lan", "deploy", "/opt/app/compose.yml");
-        let t2 = ComposeTarget::new("node2", "myapp", "n2.lan", "deploy", "/opt/app/compose.yml");
+        let t1 = ComposeTarget::new(
+            "node1",
+            "myapp",
+            "n1.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
+        let t2 = ComposeTarget::new(
+            "node2",
+            "myapp",
+            "n2.lan",
+            "deploy",
+            "/opt/app/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let runner: Arc<dyn SshRunner> = Arc::new(
             Nodes::new()
                 .up(

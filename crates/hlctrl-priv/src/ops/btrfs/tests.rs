@@ -366,6 +366,7 @@ fn every_op_is_unavailable_without_btrfs() {
     un(kind_and(snapshot(
         &fx.rt,
         &BtrfsSnapshotParams {
+            role: crate::proto::Role::Admin,
             subvolume: pref("data", "mnt"),
             slug: PreOpSlug::parse("x").unwrap(),
         },
@@ -725,6 +726,7 @@ fn subvolumes_refuses_a_blocked_or_missing_mount() {
 
 fn snap_params(root: &str, rel: &str) -> BtrfsSnapshotParams {
     BtrfsSnapshotParams {
+        role: crate::proto::Role::Admin,
         subvolume: pref(root, rel),
         slug: PreOpSlug::parse("web").unwrap(),
     }
@@ -1039,6 +1041,7 @@ impl Bx {
 
 fn sub(root: &str, rel: &str) -> BtrfsSubvolumeParams {
     BtrfsSubvolumeParams {
+        role: crate::proto::Role::Admin,
         subvolume: pref(root, rel),
     }
 }
@@ -1360,6 +1363,7 @@ fn a_directory_that_is_not_a_subvolume_is_a_conflict() {
 
 fn del(rel: &str, id: u64) -> BtrfsSubvolumeDeleteParams {
     BtrfsSubvolumeDeleteParams {
+        role: crate::proto::Role::Admin,
         subvolume: pref("data", rel),
         subvolume_id: id,
     }
@@ -1503,6 +1507,7 @@ fn snapshots_without_a_snapshots_directory_is_empty() {
 
 fn snap_del(rel: &str) -> BtrfsSnapshotDeleteParams {
     BtrfsSnapshotDeleteParams {
+        role: crate::proto::Role::Admin,
         snapshot: pref("data", rel),
     }
 }

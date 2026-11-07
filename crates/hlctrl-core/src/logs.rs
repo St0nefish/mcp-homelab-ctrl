@@ -54,6 +54,7 @@
 //! ([`ServiceMatch::container`] on [`ServiceMatch::node`]), never the
 //! caller's string; a host selector's node is the inventory's name.
 
+use crate::caller::CallerRole;
 use std::time::SystemTime;
 
 use hlctrl_priv::proto::docker_ops::{ContainerRef, DockerLogs, LogTail, LogsParams, Since};
@@ -452,6 +453,7 @@ pub async fn logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     loki: Option<&Loki>,
     req: &LogsRequest<'_>,
 ) -> Result<LogsResult> {
@@ -466,7 +468,7 @@ pub async fn logs(
                 NameMatch::Fuzzy,
             )
             .await?;
-            read_container_logs(runner, inv, cfg, loki, m, &plan).await
+            read_container_logs(runner, inv, cfg, caller, loki, m, &plan).await
         }
         LogsPlan::Host(plan) => read_host_logs(loki, &plan).await,
     }
@@ -487,25 +489,31 @@ pub async fn read_container_logs(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     loki: Option<&Loki>,
     m: ServiceMatch,
     plan: &ContainerLogs,
 ) -> Result<LogsResult> {
-    read_container_logs_at(runner, inv, cfg, loki, m, plan, SystemTime::now()).await
+    read_container_logs_at(runner, inv, cfg, caller, loki, m, plan, SystemTime::now()).await
 }
 
 /// [`read_container_logs`] with the Loki window placed at `now`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
 async fn read_container_logs_at(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     loki: Option<&Loki>,
     m: ServiceMatch,
     plan: &ContainerLogs,
     now: SystemTime,
 ) -> Result<LogsResult> {
     let (parts, loki_only, auto) = match &plan.route {
-        ContainerRoute::Docker(q) => return logs_of(runner, inv, cfg, m, q.clone()).await,
+        ContainerRoute::Docker(q) => return logs_of(runner, inv, cfg, caller, m, q.clone()).await,
         ContainerRoute::Loki {
             parts,
             loki_only,
@@ -639,6 +647,7 @@ pub async fn logs_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     m: ServiceMatch,
     query: LogsQuery,
 ) -> Result<LogsResult> {
@@ -653,6 +662,7 @@ pub async fn logs_of(
         tail: query.tail,
         since: query.since,
         follow: false,
+        role: caller.role_for_label(&m.project),
     };
     let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
     let mut sink = LineSink::new(tx).with_total_budget(DOCKER_LOGS_MAX_BYTES);
@@ -732,6 +742,7 @@ nodes:
             runner,
             inv,
             cfg,
+            crate::caller::CallerRole::Admin,
             None,
             &LogsRequest {
                 service: Some(service),
@@ -1001,6 +1012,7 @@ nodes:
                 &runner,
                 &inv(INV_ONE_NODE),
                 &test_cfg(),
+                crate::caller::CallerRole::Admin,
                 None,
                 &LogsRequest {
                     service: Some("traefik"),
@@ -1094,7 +1106,16 @@ nodes:
             ("nodeA", "jellyfin")
         );
         assert!(h.calls_of(Method::DockerLogs).is_empty());
-        let out = logs_of(&runner, &inv, &cfg, m, query).await.unwrap();
+        let out = logs_of(
+            &runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            m,
+            query,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.lines, ["x"]);
         assert_eq!(h.calls_of(Method::DockerLogs).len(), 1);
     }
@@ -1231,9 +1252,16 @@ nodes:
             let runner = Nodes::new().up("nodea.host", h.clone());
             let mut req = svc("traefik");
             edit(&mut req);
-            let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-                .await
-                .unwrap_or_else(|e| panic!("{name}: {e:?}"));
+            let out = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                Some(&loki),
+                &req,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("{name}: {e:?}"));
             assert_eq!(out.source, want, "{name}");
             let (docker, loki_reqs) = (h.calls_of(Method::DockerLogs).len(), fake.requests().len());
             match want {
@@ -1261,9 +1289,16 @@ nodes:
         let runner = Nodes::new().up("nodea.host", h.clone());
         let mut req = svc("traefik");
         req.since = Some("10m");
-        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), None, &req)
-            .await
-            .unwrap();
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            None,
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.source, LogsSource::Docker);
         assert_eq!(h.calls_of(Method::DockerLogs).len(), 1);
     }
@@ -1459,6 +1494,7 @@ nodes:
                 &runner,
                 &inv(INV_WITH_DISABLED),
                 &test_cfg(),
+                crate::caller::CallerRole::Admin,
                 Some(&loki),
                 &req,
             )
@@ -1502,9 +1538,16 @@ nodes:
                 ..LogsRequest::default()
             };
             edit(&mut req);
-            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), None, &req)
-                .await
-                .expect_err(name);
+            let err = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                None,
+                &req,
+            )
+            .await
+            .expect_err(name);
             assert!(
                 matches!(err, HlError::LokiUnavailable { .. }),
                 "{name}: {err:?}"
@@ -1541,9 +1584,16 @@ nodes:
         let mut req = svc("myapp");
         req.grep = Some(r#"say "hi""#);
         req.tail = 42;
-        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-            .await
-            .unwrap();
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.source, LogsSource::Loki);
         assert_eq!(out.service.as_deref(), Some("myapp"));
         assert_eq!(out.node, "nodeA");
@@ -1572,9 +1622,16 @@ nodes:
         let runner = Nodes::new().up("nodea.host", h.clone());
         let mut req = svc("traefik");
         req.since = Some("7d");
-        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-            .await
-            .unwrap();
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.source, LogsSource::Loki);
         let r = &fake.requests()[0];
         let start: i128 = r.params["start"].parse().unwrap();
@@ -1598,9 +1655,16 @@ nodes:
         let runner = Nodes::new().up("nodea.host", traefik_helper());
         let mut req = svc("traefik");
         req.source = SourceArg::Loki;
-        let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-            .await
-            .unwrap();
+        let out = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            &req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.lines, ["  first  ", "second ", "third\t"]);
         assert_eq!(out.timestamps.len(), 3);
         assert!(out.timestamps.windows(2).all(|w| w[0] < w[1]));
@@ -1623,6 +1687,7 @@ nodes:
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
+            crate::caller::CallerRole::Admin,
             Some(&loki),
             &host("nodeA", Some("docker")),
         )
@@ -1672,6 +1737,7 @@ nodes:
             &runner,
             &inv(INV_ONE_NODE),
             &test_cfg(),
+            crate::caller::CallerRole::Admin,
             Some(&loki),
             &host("nodeA", Some("sshd")),
         )
@@ -1693,9 +1759,16 @@ nodes:
         let runner = Nodes::new().up("nodea.host", h.clone());
         let mut req = svc("traefik");
         req.grep = Some("error");
-        let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-            .await
-            .unwrap_err();
+        let err = logs(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            &req,
+        )
+        .await
+        .unwrap_err();
         assert!(
             matches!(&err, HlError::Unreachable { node, .. } if node == crate::loki::UNREACHABLE_NODE),
             "{err:?}"
@@ -1727,6 +1800,7 @@ nodes:
                 &runner,
                 &inv(INV_ONE_NODE),
                 &test_cfg(),
+                crate::caller::CallerRole::Admin,
                 Some(&loki),
                 &svc(c),
             )
@@ -1740,9 +1814,16 @@ nodes:
             let runner = Nodes::new().up("nodea.host", h.clone());
             let mut req = svc(c);
             req.grep = Some("x");
-            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-                .await
-                .unwrap_err();
+            let err = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                Some(&loki),
+                &req,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&err, HlError::InvalidInput { message } if message.contains("grep")),
                 "{c}: {err:?}"
@@ -1756,9 +1837,16 @@ nodes:
             let mut req = svc(c);
             req.source = SourceArg::Loki;
             req.grep = Some("x");
-            let out = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-                .await
-                .unwrap();
+            let out = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                Some(&loki),
+                &req,
+            )
+            .await
+            .unwrap();
             assert_eq!(out.source, LogsSource::Loki, "{c}");
             assert_eq!(fake.requests().len(), 1, "{c}");
             assert!(h.calls_of(Method::DockerLogs).is_empty(), "{c}");
@@ -1787,9 +1875,16 @@ nodes:
             let runner = Nodes::new().up("nodea.host", h.clone());
             let mut req = svc(project);
             req.grep = Some("x");
-            let err = logs(&runner, &inv(INV_ONE_NODE), &test_cfg(), Some(&loki), &req)
-                .await
-                .unwrap_err();
+            let err = logs(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                Some(&loki),
+                &req,
+            )
+            .await
+            .unwrap_err();
             assert!(
                 matches!(&err, HlError::InvalidInput { message }
                     if message.contains("grep") && message.contains(container)),
@@ -1803,6 +1898,7 @@ nodes:
                 &runner,
                 &inv(INV_ONE_NODE),
                 &test_cfg(),
+                crate::caller::CallerRole::Admin,
                 Some(&loki),
                 &svc(project),
             )
@@ -1837,9 +1933,18 @@ nodes:
         let m = resolve_logs_container(&runner, &inv, &cfg, "traefik", None, NameMatch::Exact)
             .await
             .unwrap();
-        read_container_logs_at(&runner, &inv, &cfg, Some(&loki), m, &plan, read_now)
-            .await
-            .unwrap();
+        read_container_logs_at(
+            &runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            m,
+            &plan,
+            read_now,
+        )
+        .await
+        .unwrap();
 
         // Host read.
         let LogsPlan::Host(plan) =
@@ -1888,9 +1993,17 @@ nodes:
         .unwrap();
         assert!(fake.requests().is_empty());
         assert!(h.calls_of(Method::DockerLogs).is_empty());
-        read_container_logs(&runner, &inv, &cfg, Some(&loki), m, &plan)
-            .await
-            .unwrap();
+        read_container_logs(
+            &runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            Some(&loki),
+            m,
+            &plan,
+        )
+        .await
+        .unwrap();
         assert_eq!(fake.requests().len(), 1);
         assert_eq!(
             fake.requests()[0].params["query"],

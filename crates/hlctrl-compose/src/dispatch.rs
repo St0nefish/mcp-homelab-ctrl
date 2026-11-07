@@ -109,6 +109,7 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
         )
     };
     Ok(RunParams {
+        role: target.caller.role_for([&project]),
         project,
         verb,
         services,
@@ -186,6 +187,7 @@ pub fn build_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<Option<Bu
         services: run.services,
         no_cache: opts.no_cache,
         pull: opts.pull,
+        role: run.role,
     }))
 }
 
@@ -516,6 +518,7 @@ mod tests {
             "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         )
     }
 
@@ -602,7 +605,14 @@ mod tests {
     #[test]
     fn run_params_project_outside_the_grammar_is_invalid_input() {
         for bad in ["My App", "-x", "a;b", "", "bad\0name"] {
-            let t = ComposeTarget::new("n", bad, "h", "u", "/p");
+            let t = ComposeTarget::new(
+                "n",
+                bad,
+                "h",
+                "u",
+                "/p",
+                hlctrl_core::caller::CallerRole::Admin,
+            );
             let r = run_params(&t, ComposeCmd::Up);
             assert!(
                 matches!(r, Err(HlError::InvalidInput { .. })),
@@ -659,7 +669,7 @@ mod tests {
         assert_eq!(calls[0].host, "box4.lan");
         assert_eq!(
             calls[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild"})
         );
     }
 
@@ -712,7 +722,7 @@ mod tests {
         assert_eq!(r.stage, None);
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild"})
         );
     }
 
@@ -734,14 +744,14 @@ mod tests {
         );
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
-            serde_json::json!({
+            serde_json::json!({"role": "admin",
                 "project": "myapp", "services": ["web"], "no_cache": true, "pull": true
             })
         );
         // The run carries no options: its params are master's shape.
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild", "services": ["web"]})
         );
         assert!(r.success);
         assert_eq!(r.stage, Some(ComposeStage::Up));
@@ -766,7 +776,7 @@ mod tests {
         run(&h, ComposeCmd::Rebuild(opts)).await.0.unwrap();
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
-            serde_json::json!({"project": "myapp", "pull": true})
+            serde_json::json!({"role": "admin", "project": "myapp", "pull": true})
         );
         assert!(
             build_params(&make_target(), ComposeCmd::Up)
@@ -1129,7 +1139,14 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_project_returns_err_without_a_call() {
         let h = helper("", "", 0);
-        let target = ComposeTarget::new("n", "Bad Project", "h", "u", "/p");
+        let target = ComposeTarget::new(
+            "n",
+            "Bad Project",
+            "h",
+            "u",
+            "/p",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let (tx, _rx) = mpsc::channel(64);
         let result = run_compose_streaming(&h, &target, ComposeCmd::Up, tx).await;
         assert!(
@@ -1537,7 +1554,7 @@ mod tests {
         drain(rx).await;
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]})
         );
         assert_eq!(r.containers.len(), 1);
         let c = &r.containers[0];

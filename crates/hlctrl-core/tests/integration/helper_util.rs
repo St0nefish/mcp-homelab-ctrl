@@ -5,12 +5,12 @@
 //! client's typed `call`.
 
 use hlctrl_core::HlError;
-use hlctrl_core::priv_client::proto::Op;
 use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileRead, FileReadResult, FileWrite, FileWriteResult,
 };
 use hlctrl_core::priv_client::proto::stream::StreamIn;
+use hlctrl_core::priv_client::proto::{Method, Op};
 use hlctrl_core::priv_client::{PrivClient, StreamBuffers};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -22,9 +22,25 @@ pub fn params<P: DeserializeOwned>(v: Value) -> P {
     serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("params do not decode ({e}): {v}"))
 }
 
+/// `v` with `"role": "admin"` added when `method` takes a role and `v`
+/// names none: the suite runs as the admin unless a test says otherwise.
+pub fn as_admin(method: Method, mut v: Value) -> Value {
+    if let (true, Some(m)) = (method.takes_role(), v.as_object_mut()) {
+        m.entry("role")
+            .or_insert_with(|| json!(crate::common::helper::admin()));
+    }
+    v
+}
+
+/// Decode `v` into `O`'s params, as the admin unless `v` names a role.
+#[track_caller]
+pub fn params_for<O: Op>(v: Value) -> O::Params {
+    params(as_admin(O::METHOD, v))
+}
+
 /// One call with no streams.
 pub async fn call<O: Op>(client: &PrivClient, v: Value) -> Result<O::Result, HlError> {
-    client.call::<O>(&params::<O::Params>(v)).await
+    client.call::<O>(&params_for::<O>(v)).await
 }
 
 /// One call with `input` as its stream 0 (declared in `v` by the caller) and
@@ -37,7 +53,7 @@ pub async fn call_with_input<O: Op>(
     let mut src: &[u8] = input;
     let mut sink = StreamBuffers::default();
     client
-        .call_streaming::<O>(&params::<O::Params>(v), Some(&mut src), &mut sink)
+        .call_streaming::<O>(&params_for::<O>(v), Some(&mut src), &mut sink)
         .await
 }
 
@@ -84,7 +100,9 @@ pub async fn read_file(
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<FileRead>(
-            &params(json!({"path": {"root": root, "rel": rel}, "max_bytes": 1_048_576})),
+            &params_for::<FileRead>(
+                json!({"path": {"root": root, "rel": rel}, "max_bytes": 1_048_576}),
+            ),
             None,
             &mut sink,
         )
@@ -92,8 +110,13 @@ pub async fn read_file(
     Ok((sink.out, r))
 }
 
-/// A JSON-RPC request line.
+/// A JSON-RPC request line, as the admin unless `params` names a role
+/// ([`as_admin`]).
 pub fn request_line(id: u64, method: &str, params: Value) -> Vec<u8> {
+    let params = match Method::from_wire(method) {
+        Some(m) => as_admin(m, params),
+        None => params,
+    };
     let mut line = serde_json::to_vec(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
     }))
@@ -172,7 +195,7 @@ pub async fn oneshot(
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot>(
-            &params(v),
+            &params_for::<hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot>(v),
             None,
             &mut sink,
         )
@@ -185,7 +208,7 @@ pub async fn oneshot(
 pub async fn exec(client: &PrivClient, v: Value) -> Result<(ExecResult, StreamBuffers), HlError> {
     let mut sink = StreamBuffers::default();
     let r = client
-        .call_streaming::<DockerExec>(&params(v), None, &mut sink)
+        .call_streaming::<DockerExec>(&params_for::<DockerExec>(v), None, &mut sink)
         .await?;
     Ok((r, sink))
 }

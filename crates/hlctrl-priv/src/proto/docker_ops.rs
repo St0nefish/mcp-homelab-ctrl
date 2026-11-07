@@ -16,6 +16,7 @@ use crate::floor::{FloorEffect, FloorRule};
 use super::frame::limits;
 use super::method::Method;
 use super::ops::{NoParams, Op};
+use super::role::Role;
 use super::stream::StreamIn;
 use super::types::{NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
 
@@ -696,6 +697,8 @@ impl Op for DockerContainerInspect {
 #[serde(deny_unknown_fields)]
 pub struct ContainerParams {
     pub container: ContainerRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,6 +936,8 @@ pub struct LogsParams {
     pub since: Option<Since>,
     #[serde(default)]
     pub follow: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// An empty result object, `{}`.
@@ -981,6 +986,8 @@ pub struct ExecParams {
     /// content. At most [`EXEC_SCRUB_ENV_MAX`]. Names only, never values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scrub_env: Vec<ExecScrubEnvName>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// The most names `docker.exec`'s `scrub_env` may carry.
@@ -1601,6 +1608,8 @@ pub struct ConfigParams {
     pub project: ProjectName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<Candidate>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// A proposed replacement for one of the project's compose files.
@@ -1776,6 +1785,8 @@ pub struct RunParams {
     /// 1..=64; refused for `down` and `rmi` (checked by the handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceName>>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `compose.build`: streams 1 and 2, then `{exit_code}`.
@@ -1803,6 +1814,8 @@ pub struct BuildParams {
     /// Build with `--pull`. Absent is false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pull: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1843,6 +1856,8 @@ pub struct OneshotParams {
     /// killed at the byte past it. Absent is [`limits::EXEC_OUTPUT_DEFAULT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<ExecOutputMax>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl OneshotParams {
@@ -1880,8 +1895,18 @@ pub struct ComposePs;
 
 impl Op for ComposePs {
     const METHOD: Method = Method::ComposePs;
-    type Params = ProjectParams;
+    type Params = PsParams;
     type Result = Vec<ComposePsRow>;
+}
+
+/// `compose.ps`'s request: the project, and who asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PsParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -2339,7 +2364,7 @@ mod tests {
     /// `docker.exec`'s.
     #[test]
     fn oneshot_params_are_closed_and_default_like_exec() {
-        let base = json!({"project": "web", "service": "web", "argv": ["id"]});
+        let base = json!({"project": "web", "service": "web", "argv": ["id"], "role": "admin"});
         let p: OneshotParams = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(
             p.timeout(),

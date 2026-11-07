@@ -153,6 +153,7 @@ pub async fn remove_file(
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
         .call::<FileRemove>(&FileRemoveParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             expect,
         })
@@ -179,6 +180,7 @@ pub async fn remove_dir(
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
         .call::<DirRemove>(&DirRemoveParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
         })
         .await?;
@@ -220,6 +222,7 @@ pub async fn create_dir(
     };
     let made = session
         .call::<DirCreate>(&DirCreateParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             owner: attrs.owner,
             group: attrs.group,
@@ -308,6 +311,9 @@ pub async fn rename_file(
     let snapshot = capture_pre_write(&mut session, entry, from).await?;
     let moved = session
         .call::<FileRename>(&FileRenameParams {
+            role: from
+                .caller
+                .role_for(from.project.iter().chain(to.project.iter())),
             from: from.path_ref.clone(),
             to: to.path_ref.clone(),
         })

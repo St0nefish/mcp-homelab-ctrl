@@ -41,6 +41,7 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
         .priv_client(&resolved.host, &resolved.user)
         .call_streaming::<FileRead>(
             &FileReadParams {
+                role: resolved.role(),
                 path: resolved.path_ref.clone(),
                 max_bytes,
             },

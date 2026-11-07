@@ -1246,6 +1246,7 @@ impl ZfsManager {
     async fn holders(&self, conn: &mut Conn, root: &str) -> Result<HolderScan, FsError> {
         let r = conn
             .call::<ProcMountHolders>(&DatasetParams {
+                role: self.role(),
                 dataset: wire_dataset(root)?,
             })
             .await
@@ -1438,6 +1439,7 @@ impl ZfsManager {
             },
             Ok(_) => match conn
                 .call::<ZfsDestroy>(&ZfsDestroyParams {
+                    role: self.role(),
                     dataset: wire_root.clone(),
                     dry_run: true,
                 })
@@ -1544,6 +1546,7 @@ impl ZfsManager {
     async fn lock_keys(&self, root: &DatasetName) -> Result<Vec<LockKey>, FsError> {
         self.client()
             .call::<ZfsDestroyKeys>(&DatasetParams {
+                role: self.role(),
                 dataset: Dataset::from(root.clone()),
             })
             .await
@@ -1644,7 +1647,14 @@ impl ZfsManager {
             guard.permits(Target::Dataset(snapshot.dataset()), Operation::Destroy)?;
             let tag = hlctrl_priv::proto::zfs_ops::HoldTag::parse(&h.tag)
                 .map_err(|e| FsError::Parse(e.to_string()))?;
-            releases.push((h, ZfsReleaseParams { snapshot, tag }));
+            releases.push((
+                h,
+                ZfsReleaseParams {
+                    role: self.role(),
+                    snapshot,
+                    tag,
+                },
+            ));
         }
         // Every export of the hierarchy is withdrawn first: a client cannot
         // re-acquire state before the unmount, and nfsd releases a delegation
@@ -1673,7 +1683,10 @@ impl ZfsManager {
         for (ds, wire) in unshares {
             self.emit_step(&format!("Unsharing {ds}"));
             match conn
-                .call::<ZfsUnshare>(&DatasetParams { dataset: wire })
+                .call::<ZfsUnshare>(&DatasetParams {
+                    role: self.role(),
+                    dataset: wire,
+                })
                 .await
             {
                 Ok(r) => done.push(CompletedStep::UnsharedNfs {
@@ -1713,6 +1726,7 @@ impl ZfsManager {
             self.emit_step(&format!("Releasing nfsd state on {name}"));
             let unlock_outcome = match conn
                 .call::<NfsdUnlockFilesystem>(&DatasetParams {
+                    role: self.role(),
                     dataset: wire_root.clone(),
                 })
                 .await
@@ -1775,7 +1789,10 @@ impl ZfsManager {
         for (ds, wire) in unmounts {
             self.emit_step(&format!("Unmounting {ds}"));
             if let Err(e) = conn
-                .call::<ZfsUnmount>(&DatasetParams { dataset: wire })
+                .call::<ZfsUnmount>(&DatasetParams {
+                    role: self.role(),
+                    dataset: wire,
+                })
                 .await
             {
                 return Err(DestroyError::Unmount {
@@ -1857,6 +1874,7 @@ impl ZfsManager {
         self.emit_step(&format!("Destroying {name} (zfs destroy -r)"));
         if let Err(e) = conn
             .call::<ZfsDestroy>(&ZfsDestroyParams {
+                role: self.role(),
                 dataset: wire_root.clone(),
                 dry_run: false,
             })
@@ -2354,7 +2372,8 @@ mod tests {
     }
 
     fn mgr_on(runner: Arc<dyn SshRunner>) -> ZfsManager {
-        ZfsManager::new(runner, "box4", "deployer").with_guard(guard())
+        ZfsManager::new(runner, "box4", "deployer", crate::caller::CallerRole::Admin)
+            .with_guard(guard())
     }
 
     /// A node, its helper and a manager on it.
@@ -3217,7 +3236,12 @@ mod tests {
     async fn an_unconfigured_guard_refuses_with_zero_calls() {
         let node = Arc::new(Mutex::new(app()));
         let h = serve(&node);
-        let m = ZfsManager::new(Arc::new(h.clone()), "box4", "deployer");
+        let m = ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "deployer",
+            crate::caller::CallerRole::Admin,
+        );
         let e = m
             .destroy_dataset(&ds("pool/app"), &nothing())
             .await

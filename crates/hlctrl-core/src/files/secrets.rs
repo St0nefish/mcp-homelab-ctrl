@@ -16,6 +16,7 @@
 //! listing names its keys, and [`secret_set`] with a key replaces one key's
 //! value at a time.
 
+use crate::caller::CallerRole;
 use futures::future::join_all;
 use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
@@ -25,6 +26,7 @@ use hlctrl_priv::proto::fs_ops::{
     SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
+use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
 use hlctrl_priv::proto::types::{Expect, ProjectName, SecretName, Stat};
 
@@ -401,10 +403,11 @@ pub async fn secret_list(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
 ) -> Result<SecretListResult> {
-    let resolved = resolve_dir(runner, inv, cfg, service, node, None).await?;
+    let resolved = resolve_dir(runner, inv, cfg, caller, service, node, None).await?;
     list_secrets(runner, resolved).await
 }
 
@@ -431,6 +434,7 @@ pub async fn list_secrets(
     let client = runner.priv_client(&resolved.host, &resolved.user);
     let listed = match client
         .call::<DirList>(&DirListParams {
+            role: resolved.role(),
             path: resolved.policy.path_ref_str(&dir)?,
             depth: ListDepth::default(),
             only: ListOnly::Files,
@@ -446,6 +450,7 @@ pub async fn list_secrets(
     // together rather than one after another.
     let client = &client;
     let project = resolved.project()?;
+    let role = &resolved.role();
     let key_lists = join_all(listed.iter().map(|e| async move {
         if !is_env_secret_name(&e.rel) {
             return (None, None);
@@ -454,6 +459,7 @@ pub async fn list_secrets(
             Ok(name) => {
                 client
                     .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+                        role: role.clone(),
                         project: project.clone(),
                         name,
                     })
@@ -576,6 +582,7 @@ pub async fn secret_set(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
     req: SecretWrite<'_>,
@@ -583,7 +590,7 @@ pub async fn secret_set(
     validate_secret_set_target(req.name, req.key)?;
     secret_name(req.name)?;
     let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
-    secret_set_matched(runner, inv, cfg, matched, req).await
+    secret_set_matched(runner, inv, cfg, caller, matched, req).await
 }
 
 /// What [`secret_set`] writes, and from where.
@@ -609,6 +616,7 @@ pub async fn secret_set_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     req: SecretWrite<'_>,
 ) -> Result<SecretWritten> {
@@ -628,6 +636,7 @@ pub async fn secret_set_matched(
         runner,
         inv,
         cfg,
+        caller,
         matched,
         &dir_selector(None),
         Operation::Enumerate,
@@ -661,6 +670,7 @@ pub async fn secret_set_matched(
     // group apply at a create only. A missing `secrets/` is a missing secret.
     let exists = match client
         .call::<PathResolve>(&PathResolveParams {
+            role: resolved.role(),
             path: path_ref.clone(),
         })
         .await
@@ -690,6 +700,7 @@ pub async fn secret_set_matched(
     let snapshot = capture(
         &mut session,
         &entry,
+        resolved.caller,
         &resolved.policy,
         &resolved.service,
         &anchor,
@@ -706,6 +717,7 @@ pub async fn secret_set_matched(
         None => {
             set_whole(
                 &mut session,
+                &resolved.role(),
                 resolved.project()?,
                 &name_wire,
                 exists,
@@ -719,6 +731,7 @@ pub async fn secret_set_matched(
             session
                 .call_streaming::<SecretEnvSet>(
                     &SecretEnvSetParams {
+                        role: resolved.role(),
                         project: resolved.project()?.clone(),
                         name: name_wire.clone(),
                         key: key.clone(),
@@ -742,6 +755,7 @@ pub async fn secret_set_matched(
             let names = crate::files::apply::fix_names(&fix);
             if let Err(error) = session
                 .call::<FileAttrs>(&FileAttrsParams {
+                    role: resolved.role(),
                     path: path_ref,
                     owner: fix.owner,
                     group: fix.group,
@@ -785,6 +799,7 @@ pub async fn secret_set_matched(
 /// replacement presents — and goes no further than this function.
 async fn set_whole(
     session: &mut PrivSession,
+    role: &Role,
     project: &ProjectName,
     name: &SecretName,
     exists: bool,
@@ -792,6 +807,7 @@ async fn set_whole(
     value: &[u8],
 ) -> Result<Option<Stat>> {
     let params = |expect: Expect, attrs: &ProtoAttrs| SecretSetParams {
+        role: role.clone(),
         project: project.clone(),
         name: name.clone(),
         expect,
@@ -840,6 +856,7 @@ async fn refuse_repeated_keys(
 ) -> Result<()> {
     let keys = client
         .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+            role: resolved.role(),
             project: resolved.project()?.clone(),
             name: name.clone(),
         })
@@ -969,6 +986,7 @@ async fn resolve_secret(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     name: &str,
     op: Operation,
@@ -977,6 +995,7 @@ async fn resolve_secret(
         runner,
         inv,
         cfg,
+        caller,
         matched,
         &dir_selector(None),
         Operation::Enumerate,
@@ -1025,6 +1044,7 @@ pub async fn secret_generate_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     req: GenerateRequest<'_>,
 ) -> Result<SecretWritten> {
@@ -1036,12 +1056,20 @@ pub async fn secret_generate_matched(
         holder,
     } = req;
     let name_wire = target.check()?;
-    let (resolved, path) =
-        resolve_secret(runner, inv, cfg, matched, target.name, Operation::Mutate).await?;
+    let (resolved, path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller,
+        matched,
+        target.name,
+        Operation::Mutate,
+    )
+    .await?;
     let entry = node_entry(inv, &resolved.node)?;
     let client = runner.priv_client(&resolved.host, &resolved.user);
     let path_ref = resolved.policy.path_ref_str(&path)?;
-    let exists = secret_exists(&client, &path_ref).await?;
+    let exists = secret_exists(&client, &resolved.role(), &path_ref).await?;
     let mut session = client
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
@@ -1049,6 +1077,7 @@ pub async fn secret_generate_matched(
     let SecretSlot { project, name, key } = target.slot(resolved.project()?, name_wire);
     let put = session
         .call::<SecretGenerate>(&SecretGenerateParams {
+            role: resolved.role(),
             project,
             name,
             key,
@@ -1058,7 +1087,8 @@ pub async fn secret_generate_matched(
         })
         .await
         .map_err(withhold_digests)?;
-    let warnings = restore_secret_mode(&mut session, target, &path_ref, &put).await;
+    let warnings =
+        restore_secret_mode(&mut session, &resolved.role(), target, &path_ref, &put).await;
     drop(session);
     Ok(written(
         &resolved, &entry, target, path, put, snapshot, warnings, None,
@@ -1088,6 +1118,7 @@ pub async fn secret_copy_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     from_matched: ServiceMatch,
     to_matched: ServiceMatch,
     req: CopyRequest<'_>,
@@ -1109,10 +1140,26 @@ pub async fn secret_copy_matched(
             ),
         });
     }
-    let (src, src_path) =
-        resolve_secret(runner, inv, cfg, from_matched, from.name, Operation::Read).await?;
-    let (dst, dst_path) =
-        resolve_secret(runner, inv, cfg, to_matched, to.name, Operation::Mutate).await?;
+    let (src, src_path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller,
+        from_matched,
+        from.name,
+        Operation::Read,
+    )
+    .await?;
+    let (dst, dst_path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller,
+        to_matched,
+        to.name,
+        Operation::Mutate,
+    )
+    .await?;
     if src.project == dst.project && from.name == to.name && from.key == to.key {
         return Err(HlError::InvalidInput {
             message: format!("{dst_path} is both the source and the destination"),
@@ -1121,20 +1168,26 @@ pub async fn secret_copy_matched(
     let entry = node_entry(inv, &dst.node)?;
     let client = runner.priv_client(&dst.host, &dst.user);
     let path_ref = dst.policy.path_ref_str(&dst_path)?;
-    let exists = secret_exists(&client, &path_ref).await?;
+    // The copy reads one project and writes another: a tenant's role names
+    // both ends.
+    let role = dst
+        .caller
+        .role_for(src.project.iter().chain(dst.project.iter()));
+    let exists = secret_exists(&client, &role, &path_ref).await?;
     let mut locks = vec![src.project_lock()?, dst.project_lock()?];
     locks.dedup_by(|a, b| a.name == b.name);
     let mut session = client.session(locks, WRITE_LOCK_WAIT_MS, holder).await?;
     let snapshot = pre_write_snapshot(&mut session, &entry, &dst, &path_ref, exists).await?;
     let put = session
         .call::<SecretCopy>(&SecretCopyParams {
+            role: role.clone(),
             from: from.slot(src.project()?, from_wire),
             to: to.slot(dst.project()?, to_wire),
             replace,
         })
         .await
         .map_err(withhold_digests)?;
-    let warnings = restore_secret_mode(&mut session, to, &path_ref, &put).await;
+    let warnings = restore_secret_mode(&mut session, &role, to, &path_ref, &put).await;
     drop(session);
     let source = SecretSource {
         service: src.service.clone(),
@@ -1163,10 +1216,12 @@ fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry
 /// Whether the secret file exists; a missing `secrets/` is a missing secret.
 async fn secret_exists(
     client: &crate::priv_client::PrivClient,
+    role: &Role,
     path_ref: &hlctrl_priv::proto::types::PathRef,
 ) -> Result<bool> {
     match client
         .call::<PathResolve>(&PathResolveParams {
+            role: role.clone(),
             path: path_ref.clone(),
         })
         .await
@@ -1190,6 +1245,7 @@ async fn pre_write_snapshot(
     capture(
         session,
         entry,
+        resolved.caller,
         &resolved.policy,
         &resolved.service,
         anchor,
@@ -1203,6 +1259,7 @@ async fn pre_write_snapshot(
 /// the value is written.
 async fn restore_secret_mode(
     session: &mut PrivSession,
+    role: &Role,
     target: SecretTarget<'_>,
     path_ref: &hlctrl_priv::proto::types::PathRef,
     put: &SecretPutResult,
@@ -1225,6 +1282,7 @@ async fn restore_secret_mode(
     let names = crate::files::apply::fix_names(&fix);
     match session
         .call::<FileAttrs>(&FileAttrsParams {
+            role: role.clone(),
             path: path_ref.clone(),
             owner: None,
             group: None,
@@ -1711,6 +1769,7 @@ mod env_file_tests {
             &mock,
             &inv,
             &cfg,
+            crate::caller::CallerRole::Admin,
             "myapp",
             Some("box4"),
             SecretWrite {
@@ -2011,6 +2070,7 @@ mod helper_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             testing::matched(),
             SecretWrite {
                 name,
@@ -2226,6 +2286,7 @@ mod generate_copy_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             testing::matched(),
             GenerateRequest {
                 target: SecretTarget { name, key },
@@ -2250,6 +2311,7 @@ mod generate_copy_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             matched("myapp", "box4"),
             matched("seerr", to_node),
             CopyRequest {

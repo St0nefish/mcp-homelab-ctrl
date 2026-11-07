@@ -29,7 +29,7 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, oneshot, params, read_file,
+    GuestContainer, call, call_with_input, content_decl, exec, oneshot, params_for, read_file,
     request_line, sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
 
@@ -503,7 +503,7 @@ async fn helper_refuses_compose_binds() {
         let mut sink = StreamBuffers::default();
         let e = client
             .call_streaming::<ComposeRun>(
-                &params(json!({"project": project, "verb": verb})),
+                &params_for::<ComposeRun>(json!({"project": project, "verb": verb})),
                 None,
                 &mut sink,
             )
@@ -632,7 +632,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     let mut sink = StreamBuffers::default();
     let e = client
         .call_streaming::<ComposeRun>(
-            &params(json!({"project": "bindclass", "verb": "up"})),
+            &params_for::<ComposeRun>(json!({"project": "bindclass", "verb": "up"})),
             None,
             &mut sink,
         )
@@ -671,7 +671,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         let mut sink = StreamBuffers::default();
         let r = client
             .call_streaming::<ComposeRun>(
-                &params(json!({"project": "proxypin", "verb": verb})),
+                &params_for::<ComposeRun>(json!({"project": "proxypin", "verb": verb})),
                 None,
                 &mut sink,
             )
@@ -704,7 +704,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     let mut sink = StreamBuffers::default();
     let e = client
         .call_streaming::<ComposeRun>(
-            &params(json!({"project": "proxylocal", "verb": "up"})),
+            &params_for::<ComposeRun>(json!({"project": "proxylocal", "verb": "up"})),
             None,
             &mut sink,
         )
@@ -778,7 +778,7 @@ async fn helper_judges_compose_capabilities() {
     let mut sink = StreamBuffers::default();
     let e = client
         .call_streaming::<ComposeRun>(
-            &params(json!({"project": "capdeny", "verb": "up"})),
+            &params_for::<ComposeRun>(json!({"project": "capdeny", "verb": "up"})),
             None,
             &mut sink,
         )
@@ -829,7 +829,7 @@ async fn helper_judges_compose_capabilities() {
             let mut sink = StreamBuffers::default();
             let e = client
                 .call_streaming::<ComposeRun>(
-                    &params(json!({"project": "capok", "verb": "restart"})),
+                    &params_for::<ComposeRun>(json!({"project": "capok", "verb": "restart"})),
                     None,
                     &mut sink,
                 )
@@ -848,7 +848,7 @@ async fn helper_judges_compose_capabilities() {
         let mut sink = StreamBuffers::default();
         let r = client
             .call_streaming::<ComposeRun>(
-                &params(json!({"project": "capok", "verb": verb})),
+                &params_for::<ComposeRun>(json!({"project": "capok", "verb": verb})),
                 None,
                 &mut sink,
             )

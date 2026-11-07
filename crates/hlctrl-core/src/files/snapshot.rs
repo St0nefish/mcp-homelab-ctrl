@@ -28,6 +28,7 @@
 //! btrfs node the project directory must be a subvolume: one that is not
 //! fails the capture (`fs`), as the snapshot of it would.
 
+use crate::caller::CallerRole;
 use hlctrl_priv::proto::btrfs_ops::{
     BtrfsSnapshot, BtrfsSnapshotParams, BtrfsSubvolumeShow, BtrfsSubvolumeShowParams,
 };
@@ -83,6 +84,7 @@ pub async fn capture_pre_write(
     capture(
         session,
         entry,
+        resolved.caller,
         &resolved.policy,
         &resolved.service,
         &resolved.snapshot_anchor(),
@@ -100,6 +102,7 @@ pub async fn capture_pre_write(
 pub(crate) async fn capture(
     session: &mut impl HelperCall,
     entry: &NodeEntry,
+    caller: CallerRole,
     policy: &NodePolicy,
     service: &str,
     anchor: &PathRef,
@@ -110,6 +113,8 @@ pub(crate) async fn capture(
         return Ok(None);
     };
     let slug = parse_slug(service)?;
+    // A snapshot is a dataset or subvolume op, in no project.
+    let role = caller.role_outside_projects();
 
     match backend {
         Backend::Zfs => {
@@ -124,6 +129,7 @@ pub(crate) async fn capture(
             };
             let taken = session
                 .call::<ZfsSnapshot>(&ZfsSnapshotParams {
+                    role: role.clone(),
                     dataset,
                     slug,
                     hold: None,
@@ -152,6 +158,7 @@ pub(crate) async fn capture(
             }
             let taken = session
                 .call::<BtrfsSnapshot>(&BtrfsSnapshotParams {
+                    role: role.clone(),
                     subvolume: subvolume.clone(),
                     slug,
                 })
@@ -321,7 +328,7 @@ mod tests {
         // The request carries no retention: the TTL is the helper's policy.
         assert_eq!(
             snap.params,
-            serde_json::json!({"dataset": "pool/app", "slug": "myapp"})
+            serde_json::json!({"role": "admin", "dataset": "pool/app", "slug": "myapp"})
         );
     }
 

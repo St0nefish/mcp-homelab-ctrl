@@ -6,6 +6,7 @@
 //! fragment chosen by the op, every value a validated newtype after the
 //! flag that takes it or after `--`.
 
+use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -33,15 +34,27 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerPs, _>(move |_ctx, p| ps(&r, &p));
     let r = rt.clone();
-    d.register::<DockerContainerInspect, _>(move |_ctx, p| container_inspect(&r, &p));
+    d.register::<DockerContainerInspect, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        container_inspect(&r, &p)
+    });
     let r = rt.clone();
-    d.register::<DockerContainerDetail, _>(move |_ctx, p| container_detail(&r, &p));
+    d.register::<DockerContainerDetail, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        container_detail(&r, &p)
+    });
     let r = rt.clone();
     d.register::<DockerImageInspect, _>(move |_ctx, p| image_inspect(&r, &p));
     let r = rt.clone();
-    d.register::<DockerLogs, _>(move |ctx, p| logs(&r, ctx, &p));
+    d.register::<DockerLogs, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        logs(&r, ctx, &p)
+    });
     let r = rt.clone();
-    d.register::<DockerExec, _>(move |ctx, p| exec(&r, ctx, &p));
+    d.register::<DockerExec, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        exec(&r, ctx, &p)
+    });
     let r = rt.clone();
     d.register::<DockerImagePrune, _>(move |_ctx, p| image_prune(&r, &p));
     let r = rt.clone();

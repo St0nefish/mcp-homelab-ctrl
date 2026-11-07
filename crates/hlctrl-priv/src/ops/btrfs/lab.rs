@@ -32,6 +32,7 @@ fn pref(rel: &str) -> PathRef {
 
 fn sub(rel: &str) -> BtrfsSubvolumeParams {
     BtrfsSubvolumeParams {
+        role: crate::proto::Role::Admin,
         subvolume: pref(rel),
     }
 }
@@ -107,6 +108,7 @@ fn lab_subvolume_lifecycle() {
     let snap = snapshot(
         &env.rt,
         &BtrfsSnapshotParams {
+            role: crate::proto::Role::Admin,
             subvolume: pref(web),
             slug: PreOpSlug::parse("itest").unwrap(),
         },
@@ -136,6 +138,7 @@ fn lab_subvolume_lifecycle() {
     let refused = subvolume_delete(
         &env,
         &BtrfsSubvolumeDeleteParams {
+            role: crate::proto::Role::Admin,
             subvolume: pref(web),
             subvolume_id: pre.subvolume_id,
         },
@@ -148,6 +151,7 @@ fn lab_subvolume_lifecycle() {
     let gone = snapshot_delete(
         &env,
         &BtrfsSnapshotDeleteParams {
+            role: crate::proto::Role::Admin,
             snapshot: snap.snapshot.clone(),
         },
     )
@@ -163,6 +167,7 @@ fn lab_subvolume_lifecycle() {
     subvolume_delete(
         &env,
         &BtrfsSubvolumeDeleteParams {
+            role: crate::proto::Role::Admin,
             subvolume: pref(web),
             subvolume_id: pre.subvolume_id,
         },

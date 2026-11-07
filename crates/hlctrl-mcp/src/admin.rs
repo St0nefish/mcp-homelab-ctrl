@@ -505,8 +505,13 @@ impl HomelabServer {
                         DatasetName::parse(prefix.as_str()).map_err(|e| HlError::InvalidInput {
                             message: format!("dataset prefix '{prefix}': {e}"),
                         })?;
-                    let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user)
-                        .await?;
+                    let mgr = resolve::zfs_manager_for(
+                        entry,
+                        &self.runner,
+                        &self.cfg.deploy_user,
+                        crate::principal::current_caller_role(),
+                    )
+                    .await?;
                     resolve::lookup_dataset(&mgr, node.as_str(), &name).await?;
                 }
                 Target::Path { node, project, .. } => match project {

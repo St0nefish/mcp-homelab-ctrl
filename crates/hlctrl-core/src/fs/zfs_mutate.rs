@@ -13,6 +13,7 @@
 //! Rollback is the one op with a plan: the helper requires the caller to name
 //! every snapshot newer than the target ([`ZfsManager::rollback_to`]).
 
+use crate::caller::CallerRole;
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
@@ -264,6 +265,7 @@ impl CreateRequest {
         group: Option<&str>,
         mode: Option<&str>,
         props: &BTreeMap<String, String>,
+        caller: CallerRole,
     ) -> Result<Self> {
         let dataset = parse_dataset(dataset)?;
         let mountpoint = mountpoint
@@ -276,6 +278,7 @@ impl CreateRequest {
             .collect::<Result<BTreeMap<_, _>>>()?;
         Ok(Self {
             params: ZfsCreateParams {
+                role: caller.role_outside_projects(),
                 dataset: dataset.clone(),
                 mountpoint,
                 owner: attrs.owner,
@@ -329,6 +332,7 @@ impl ZfsManager {
         Self::require_not_pool_root(dataset)?;
         self.client()
             .call::<ZfsSnapshot>(&ZfsSnapshotParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 slug: slug.clone(),
                 hold: hold.cloned(),
@@ -382,6 +386,7 @@ impl ZfsManager {
         let snapshot = self.listed_snapshot(snapshot).await?;
         self.client()
             .call::<ZfsHold>(&ZfsReleaseParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 tag: tag.clone(),
             })
@@ -405,6 +410,7 @@ impl ZfsManager {
         let snapshot = self.listed_snapshot(snapshot).await?;
         self.client()
             .call::<ZfsReleaseHold>(&ZfsReleaseParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 tag: tag.clone(),
             })
@@ -425,6 +431,7 @@ impl ZfsManager {
     ) -> Result<PropChangeResult> {
         self.client()
             .call::<ZfsSet>(&ZfsSetParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 prop,
                 value,
@@ -444,6 +451,7 @@ impl ZfsManager {
     ) -> Result<PropChangeResult> {
         self.client()
             .call::<ZfsInherit>(&ZfsInheritParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 prop,
             })
@@ -459,6 +467,7 @@ impl ZfsManager {
     pub async fn share_dataset(&self, dataset: &Dataset) -> Result<ZfsShareResult> {
         self.client()
             .call::<ZfsShare>(&DatasetParams {
+                role: self.role(),
                 dataset: dataset.clone(),
             })
             .await
@@ -533,6 +542,7 @@ impl ZfsManager {
         }
         client
             .call::<ZfsRollback>(&ZfsRollbackParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 destroy_later: later,
             })
@@ -554,6 +564,7 @@ impl ZfsManager {
         }
         self.client()
             .call::<ZfsDestroySnapshot>(&SnapshotParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
             })
             .await?;
@@ -572,7 +583,12 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
 
     fn manager(h: &FakeHelper) -> ZfsManager {
-        ZfsManager::new(Arc::new(h.clone()), "box4", "hlctrl")
+        ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "hlctrl",
+            crate::caller::CallerRole::Admin,
+        )
     }
 
     fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -616,6 +632,7 @@ mod tests {
             None,
             Some("0750"),
             &props(&[("compression", "zstd"), ("com.example:note", "x")]),
+            crate::caller::CallerRole::Admin,
         )
         .unwrap();
         assert_eq!(ok.dataset.to_string(), "tank/app");
@@ -632,8 +649,16 @@ mod tests {
             ("tank/app", None, None, None, vec![("sharenfs", "rw=*")]),
             ("tank/app", None, None, None, vec![("compression", "bogus")]),
         ] {
-            let e = CreateRequest::parse(dataset, mountpoint, owner, None, mode, &props(&p))
-                .unwrap_err();
+            let e = CreateRequest::parse(
+                dataset,
+                mountpoint,
+                owner,
+                None,
+                mode,
+                &props(&p),
+                crate::caller::CallerRole::Admin,
+            )
+            .unwrap_err();
             assert!(
                 matches!(e, HlError::InvalidInput { .. }),
                 "{dataset} {mountpoint:?} {owner:?} {mode:?} {p:?}: {e:?}"
@@ -702,6 +727,7 @@ mod tests {
             Some("app"),
             Some("0750"),
             &props(&[("compression", "lz4")]),
+            crate::caller::CallerRole::Admin,
         )
         .unwrap();
         let out = manager(&h).create_dataset(&req).await.unwrap();
@@ -712,7 +738,16 @@ mod tests {
     async fn create_denied_and_conflict_keep_their_kinds() {
         let h = FakeHelper::new();
         h.on::<ZfsCreate, _>(|_| Err(HelperError::new(ErrorKind::Denied, "not allowed")));
-        let req = CreateRequest::parse("tank/app", None, None, None, None, &props(&[])).unwrap();
+        let req = CreateRequest::parse(
+            "tank/app",
+            None,
+            None,
+            None,
+            None,
+            &props(&[]),
+            crate::caller::CallerRole::Admin,
+        )
+        .unwrap();
         let e = manager(&h).create_dataset(&req).await.unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
 

@@ -406,7 +406,9 @@ fn req(id: u64, method: &str, params: Value) -> Vec<u8> {
     Request {
         id,
         method: method.into(),
-        params: params.as_object().cloned(),
+        params: crate::proto::role::as_admin(method, params)
+            .as_object()
+            .cloned(),
     }
     .to_line()
 }

@@ -9,6 +9,7 @@ use serde::{Deserialize, Serialize};
 use super::frame::limits;
 use super::method::Method;
 use super::ops::Op;
+use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
 use super::types::{
     Account, Expect, Kind, ModeBits, Mutated, NameError, PathRef, ProjectName, RelPath,
@@ -101,6 +102,8 @@ pub struct PathResolve;
 #[serde(deny_unknown_fields)]
 pub struct PathResolveParams {
     pub path: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -129,6 +132,8 @@ pub struct PathStat;
 #[serde(deny_unknown_fields)]
 pub struct PathStatParams {
     pub path: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for PathStat {
@@ -163,6 +168,8 @@ pub struct DirListParams {
     pub depth: ListDepth,
     #[serde(default)]
     pub only: ListOnly,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// One listing entry. `uid`, `gid`, `owner`, `group`, `mode`, `nlink` and
@@ -235,6 +242,8 @@ pub struct DirCreateParams {
     /// explicit attributes apply to the last only.
     #[serde(default)]
     pub parents: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -261,6 +270,8 @@ pub struct DirRemove;
 #[serde(deny_unknown_fields)]
 pub struct DirRemoveParams {
     pub path: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for DirRemove {
@@ -282,6 +293,8 @@ pub struct FileRead;
 pub struct FileReadParams {
     pub path: PathRef,
     pub max_bytes: MaxBytes,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -316,6 +329,8 @@ pub struct FileWriteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
     pub content: StreamIn,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -352,6 +367,8 @@ pub struct FileAttrsParams {
     pub group: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileAttrs {
@@ -369,6 +386,8 @@ pub struct FileRemove;
 pub struct FileRemoveParams {
     pub path: PathRef,
     pub expect: RemoveExpect,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileRemove {
@@ -386,6 +405,8 @@ pub struct FileRename;
 pub struct FileRenameParams {
     pub from: PathRef,
     pub to: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileRename {
@@ -417,6 +438,8 @@ pub struct SecretSetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
     pub content: StreamIn,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +472,8 @@ pub struct SecretEnvKeysParams {
     pub project: ProjectName,
     /// Must end `.env`.
     pub name: SecretName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +505,8 @@ pub struct SecretEnvSetParams {
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Account>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +599,8 @@ pub struct SecretGenerateParams {
     /// `exists`.
     #[serde(default)]
     pub replace: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for SecretGenerate {
@@ -595,6 +624,8 @@ pub struct SecretCopyParams {
     /// `exists`.
     #[serde(default)]
     pub replace: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for SecretCopy {
@@ -626,18 +657,22 @@ mod tests {
 
     #[test]
     fn dir_list_defaults_and_bounds() {
-        let p: DirListParams = params(json!({"path": {"root": "docker", "rel": "app"}})).unwrap();
+        let p: DirListParams =
+            params(json!({"path": {"root": "docker", "rel": "app"}, "role": "admin"})).unwrap();
         assert_eq!(p.depth.get(), 1);
         assert_eq!(p.only, ListOnly::Any);
         // A newtype's own refusal is `schema`; serde does not name the member
         // for a `try_from` failure, so the message carries what was refused.
-        let e =
-            params::<DirListParams>(json!({"path": {"root": "docker", "rel": "app"}, "depth": 9}))
-                .unwrap_err();
+        let e = params::<DirListParams>(
+            json!({"path": {"root": "docker", "rel": "app"}, "depth": 9, "role": "admin"}),
+        )
+        .unwrap_err();
         assert_eq!(e.kind, crate::proto::ErrorKind::Schema);
         assert!(e.message.contains("invalid depth"), "{e}");
-        let e = params::<DirListParams>(json!({"path": {"root": "docker", "rel": "/app"}}))
-            .unwrap_err();
+        let e = params::<DirListParams>(
+            json!({"path": {"root": "docker", "rel": "/app"}, "role": "admin"}),
+        )
+        .unwrap_err();
         assert!(e.message.contains("invalid rel path"), "{e}");
     }
 
@@ -648,6 +683,7 @@ mod tests {
             "path": {"root": "docker", "rel": "app/x"},
             "expect": {"absent": true},
             "content": decl,
+            "role": "admin",
         }))
         .unwrap();
         assert_eq!(FileWrite::input_stream(&p), Some(&decl));

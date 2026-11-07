@@ -7,6 +7,8 @@
 //! host. Every value a caller adds becomes the helper's own newtype in this
 //! module's `parse_*` functions before anything is sent.
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::Role;
 use std::time::Instant;
 
 use hlctrl_priv::proto::Method;
@@ -325,11 +327,15 @@ pub struct CommandResult {
 /// `exec_into_privileged`, `unreachable`, `helper_unavailable`, ...) as they
 /// are. A run killed at its timeout or output cap is not an error: see
 /// [`CommandResult::timed_out`] and [`CommandResult::truncated`].
+///
+/// `role` is the caller's for the container's compose project, as discovery
+/// reported it ([`crate::caller::CallerRole::role_for_label`]).
 pub async fn docker_exec(
     runner: &dyn SshRunner,
     inv: &Inventory,
     user: &str,
     node: &str,
+    role: Role,
     container: ContainerRef,
     req: ExecRequest,
 ) -> Result<CommandResult> {
@@ -337,7 +343,7 @@ pub async fn docker_exec(
     // The env vars the controller judges secret, by name: the helper scrubs
     // their values (and those of the project's `secrets/`) from the output.
     // A container whose env cannot be read is not run in.
-    let scrub_env = crate::inspect::secret_env_names(&client, &container).await?;
+    let scrub_env = crate::inspect::secret_env_names(&client, &container, &role).await?;
     let params = ExecParams {
         container,
         argv: req.argv,
@@ -347,6 +353,7 @@ pub async fn docker_exec(
         timeout_secs: req.timeout_secs,
         max_output_bytes: req.max_output_bytes,
         scrub_env,
+        role,
     };
     let mut out = StreamBuffers::default();
     let started = Instant::now();
@@ -384,17 +391,23 @@ pub async fn docker_exec(
 /// killed at its timeout or output cap is not an error: see
 /// [`CommandResult::timed_out`], [`CommandResult::truncated`] and
 /// [`CommandResult::container_left`].
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
 pub async fn compose_oneshot(
     runner: &dyn SshRunner,
     inv: &Inventory,
     user: &str,
     node: &str,
+    caller: CallerRole,
     project: ProjectName,
     service: ServiceName,
     req: ExecRequest,
 ) -> Result<CommandResult> {
     let client = node_client(runner, inv, user, node)?;
     let params = OneshotParams {
+        role: caller.role_for([&project]),
         project,
         service,
         argv: req.argv,
@@ -1181,9 +1194,17 @@ mod tests {
             Some(4096),
         )
         .unwrap();
-        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), req)
-            .await
-            .unwrap();
+        let out = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.exit_code, 2);
         assert_eq!(out.stdout, b"a \r\r\n\n\n", "no byte trimmed");
         assert_eq!(out.stderr, b"\twarn ");
@@ -1216,6 +1237,7 @@ mod tests {
             &inv(),
             "hlctrl",
             "box4",
+            crate::priv_client::proto::Role::Admin,
             container(),
             exec_req(&["env"]),
         )
@@ -1239,6 +1261,7 @@ mod tests {
             &inv(),
             "hlctrl",
             "box4",
+            crate::priv_client::proto::Role::Admin,
             container(),
             exec_req(&["env"]),
         )
@@ -1260,9 +1283,17 @@ mod tests {
                 redactions: 0,
             })
         });
-        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
-            .await
-            .unwrap();
+        let out = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            exec_req(&["x"]),
+        )
+        .await
+        .unwrap();
         assert!(out.timed_out && !out.truncated);
         assert_eq!(out.exit_code, 143);
 
@@ -1274,27 +1305,59 @@ mod tests {
                 redactions: 0,
             })
         });
-        let out = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
-            .await
-            .unwrap();
+        let out = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            exec_req(&["x"]),
+        )
+        .await
+        .unwrap();
         assert!(out.truncated && !out.timed_out);
 
         h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::Denied, "privileged")));
-        let e = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
-            .await
-            .unwrap_err();
+        let e = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            exec_req(&["x"]),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
 
         h.on::<DockerExec, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "gone")));
-        let e = docker_exec(&h, &inv(), "hlctrl", "box4", container(), exec_req(&["x"]))
-            .await
-            .unwrap_err();
+        let e = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            exec_req(&["x"]),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
 
         let calls = h.calls().len();
-        let e = docker_exec(&h, &inv(), "hlctrl", "off", container(), exec_req(&["x"]))
-            .await
-            .unwrap_err();
+        let e = docker_exec(
+            &h,
+            &inv(),
+            "hlctrl",
+            "off",
+            crate::priv_client::proto::Role::Admin,
+            container(),
+            exec_req(&["x"]),
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(e, HlError::UnknownNode { .. }), "{e:?}");
         assert_eq!(h.calls().len(), calls, "nothing called for an unknown node");
     }
@@ -1368,9 +1431,18 @@ mod tests {
         )
         .unwrap();
         let service = oneshot_service("migrate").unwrap();
-        let out = compose_oneshot(&h, &inv(), "hlctrl", "box4", project(), service, req)
-            .await
-            .unwrap();
+        let out = compose_oneshot(
+            &h,
+            &inv(),
+            "hlctrl",
+            "box4",
+            crate::caller::CallerRole::Admin,
+            project(),
+            service,
+            req,
+        )
+        .await
+        .unwrap();
         assert_eq!(out.exit_code, 1);
         assert_eq!(out.stdout, b"done \r\r\n", "no byte trimmed");
         assert_eq!(out.stderr, b"\twarn ");
@@ -1433,6 +1505,7 @@ mod tests {
             &inv(),
             "hlctrl",
             "box4",
+            crate::caller::CallerRole::Admin,
             project(),
             oneshot_service("web").unwrap(),
             exec_req(&["id"]),

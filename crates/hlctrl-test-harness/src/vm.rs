@@ -281,7 +281,8 @@ pub fn runner(vm: &VmNode) -> Arc<dyn SshRunner> {
 /// `compose_path` — absolute path to `docker-compose.yml` ON the guest
 ///
 /// The engine connects to `vm.host` as the helper account (`helper_user()`),
-/// not as the login user the raw `ssh()` helpers use for setup.
+/// not as the login user the raw `ssh()` helpers use for setup. It runs as
+/// the admin, as the CLI does.
 pub fn compose_target(vm: &VmNode, node: &str, project: &str, compose_path: &str) -> ComposeTarget {
     ComposeTarget::new(
         node,
@@ -289,5 +290,6 @@ pub fn compose_target(vm: &VmNode, node: &str, project: &str, compose_path: &str
         &vm.host,
         crate::helper::helper_user(),
         compose_path,
+        hlctrl_core::caller::CallerRole::Admin,
     )
 }

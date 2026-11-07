@@ -785,7 +785,10 @@ mod tests {
         );
         let r = pol.path_ref(&path).unwrap();
         let err = c
-            .call::<PathStat>(&PathStatParams { path: r })
+            .call::<PathStat>(&PathStatParams {
+                role: crate::priv_client::proto::Role::Admin,
+                path: r,
+            })
             .await
             .unwrap_err();
         assert!(matches!(err, crate::HlError::NotFound { .. }), "{err:?}");

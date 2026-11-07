@@ -30,6 +30,7 @@
 mod parse;
 mod scan;
 
+use super::caller::Caller;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -118,6 +119,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<BtrfsEnv>) {
     d.register::<BtrfsSubvolumeShow, _>(move |_ctx, p| subvolume_show(&r, &p));
     let r = rt.clone();
     d.register::<BtrfsSnapshot, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
         // Refuse before locking when the op cannot run at all.
         r.programs.get(Program::Btrfs)?;
         let keys = snapshot_keys(&r, &p)?;
@@ -125,11 +127,18 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<BtrfsEnv>) {
         snapshot(&r, &p, unix_now())
     });
     let e = env.clone();
-    d.register::<BtrfsSnapshots, _>(move |_ctx, p| snapshots(&e, &p));
+    d.register::<BtrfsSnapshots, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        snapshots(&e, &p)
+    });
     let e = env.clone();
-    d.register::<BtrfsDestroyPreflight, _>(move |_ctx, p| destroy_preflight(&e, &p));
+    d.register::<BtrfsDestroyPreflight, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        destroy_preflight(&e, &p)
+    });
     let e = env.clone();
     d.register::<BtrfsSubvolumeCreate, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
         e.rt.programs.get(Program::Btrfs)?;
         let keys = check(&e.rt, &p.subvolume, Operation::Mutate)?.mutation_keys();
         let _scope = e.rt.locker.scope(ctx, &keys)?;
@@ -137,6 +146,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<BtrfsEnv>) {
     });
     let e = env.clone();
     d.register::<BtrfsSubvolumeDelete, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
         e.rt.programs.get(Program::Btrfs)?;
         let keys = check(&e.rt, &p.subvolume, Operation::Destroy)?.mutation_keys();
         let _scope = e.rt.locker.scope(ctx, &keys)?;
@@ -144,6 +154,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<BtrfsEnv>) {
     });
     let e = env.clone();
     d.register::<BtrfsSnapshotDelete, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
         e.rt.programs.get(Program::Btrfs)?;
         let keys = snapshot_delete_keys(&e.rt, &p)?;
         let _scope = e.rt.locker.scope(ctx, &keys)?;

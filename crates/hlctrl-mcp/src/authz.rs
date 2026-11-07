@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hlctrl_core::HlError;
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
 };
@@ -114,12 +115,21 @@ use crate::{audit, grants};
 pub(crate) struct Authorized<T> {
     op: &'static str,
     subject: T,
+    /// The role of the principal it was authorized for
+    /// ([`Principal::caller_role`]): what every helper request the action
+    /// makes carries.
+    caller: CallerRole,
 }
 
 impl<T> Authorized<T> {
     /// The op this witness authorizes.
     pub(crate) fn op(&self) -> &'static str {
         self.op
+    }
+
+    /// Who the action runs for.
+    pub(crate) fn caller(&self) -> CallerRole {
+        self.caller
     }
 
     /// Fail unless this witness authorizes `op`: an action takes only the
@@ -568,7 +578,11 @@ impl HomelabServer {
                 }
             }
         }
-        Ok(Authorized { op, subject })
+        Ok(Authorized {
+            op,
+            subject,
+            caller: principal.caller_role(),
+        })
     }
 
     /// The uniform refusal: note the real reason and what the call named or
@@ -1265,7 +1279,8 @@ impl HomelabServer {
         let scope = if permits(principal, op, &project_of(&m)) {
             ComposeScope::Project
         } else if by_container {
-            self.compose_containers(op, &inv, &m, services).await?
+            self.compose_containers(op, &inv, principal.caller_role(), &m, services)
+                .await?
         } else {
             return Err(self.refuse(
                 op,
@@ -1292,6 +1307,7 @@ impl HomelabServer {
         &self,
         op: &'static str,
         inv: &Inventory,
+        caller: CallerRole,
         m: &ServiceMatch,
         services: &[String],
     ) -> Result<ComposeScope, HlError> {
@@ -1302,9 +1318,10 @@ impl HomelabServer {
         let runner = self.runner.as_ref();
         let acting: BTreeSet<String> =
             if matches!(op, "compose.up" | "compose.start" | "compose.rebuild") {
-                let graph = compose_read::service_graph_matched(runner, inv, &self.cfg, m.clone())
-                    .await
-                    .and_then(|g| g.closure(services.iter().map(String::as_str)));
+                let graph =
+                    compose_read::service_graph_matched(runner, inv, &self.cfg, caller, m.clone())
+                        .await
+                        .and_then(|g| g.closure(services.iter().map(String::as_str)));
                 self.fail_closed(op, concerned(), graph)?
             } else {
                 services.iter().cloned().collect()
@@ -1440,6 +1457,7 @@ impl HomelabServer {
                 self.runner.as_ref(),
                 &inv,
                 &self.cfg,
+                principal.caller_role(),
                 matched.clone(),
                 selector,
                 guard_op,
@@ -1490,6 +1508,7 @@ impl HomelabServer {
                 self.runner.as_ref(),
                 &inv,
                 &self.cfg,
+                principal.caller_role(),
                 node,
                 root,
                 selector,
@@ -1744,7 +1763,13 @@ impl HomelabServer {
             node: found.clone(),
         });
         let entry = self.conceal(principal, op, named, entry)?;
-        let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        let mgr = resolve::zfs_manager_for(
+            entry,
+            &self.runner,
+            &self.cfg.deploy_user,
+            principal.caller_role(),
+        )
+        .await?;
         // `verify` false: the caller resolves the name itself (a stale sanoid
         // section outlives its dataset); the name is still pre-checked and
         // authorized.
@@ -1807,8 +1832,13 @@ impl HomelabServer {
             node: found.clone(),
         });
         let entry = self.conceal(principal, op, &named, entry)?;
-        let mgr =
-            btrfs_target::btrfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        let mgr = btrfs_target::btrfs_manager_for(
+            entry,
+            &self.runner,
+            &self.cfg.deploy_user,
+            principal.caller_role(),
+        )
+        .await?;
         Ok((mgr, found))
     }
 
@@ -1963,6 +1993,7 @@ impl HomelabServer {
             &entry.ssh_host,
             &self.cfg.deploy_user,
             &m.compose_path,
+            auth.caller(),
         )
         .with_services(services);
         let (node, key) = (target.node.clone(), target.key.clone());
@@ -2026,6 +2057,7 @@ impl HomelabServer {
             self.runner.as_ref(),
             inv,
             &self.cfg,
+            auth.caller(),
             loki,
             auth.subject.0,
             plan,
@@ -2055,7 +2087,14 @@ impl HomelabServer {
         auth: Authorized<Container>,
     ) -> Result<hlctrl_core::types::InspectResult, HlError> {
         auth.require("container.inspect")?;
-        inspect_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0).await
+        inspect_of(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+        )
+        .await
     }
 
     // ---- exec --------------------------------------------------------------
@@ -2111,6 +2150,7 @@ impl HomelabServer {
             inv,
             &self.cfg.deploy_user,
             &m.node,
+            auth.caller().role_for_label(&m.project),
             container,
             req,
         )
@@ -2158,6 +2198,7 @@ impl HomelabServer {
             inv,
             &self.cfg.deploy_user,
             &m.node,
+            auth.caller(),
             project,
             service,
             req,
@@ -2308,7 +2349,8 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::files::model::SecretListResult, HlError> {
         auth.require("secret.list")?;
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let dir = resolve_dir_matched(runner, inv, &self.cfg, auth.subject.0, None).await?;
+        let dir = resolve_dir_matched(runner, inv, &self.cfg, auth.caller(), auth.subject.0, None)
+            .await?;
         list_secrets(runner, dir).await
     }
 
@@ -2319,7 +2361,15 @@ impl HomelabServer {
         req: SecretWrite<'_>,
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.set")?;
-        secret_set_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+        secret_set_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
     }
 
     pub(crate) async fn secret_generate_of(
@@ -2329,7 +2379,15 @@ impl HomelabServer {
         req: GenerateRequest<'_>,
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.generate")?;
-        secret_generate_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+        secret_generate_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
     }
 
     /// `secret.copy` from `from`'s project to `to`'s: both witnesses must
@@ -2348,6 +2406,7 @@ impl HomelabServer {
             self.runner.as_ref(),
             inv,
             &self.cfg,
+            to.caller(),
             from.subject.0,
             to.subject.0,
             req,
@@ -3275,7 +3334,12 @@ impl HomelabServer {
             // Unlike the write path this does NOT reject an ambiguous match:
             // checking every node a service runs on is a sensible read, and
             // each result carries its own `node`/`key`.
-            crate::build_check_targets(&found.matches, &inv, &self.cfg.deploy_user)?
+            crate::build_check_targets(
+                &found.matches,
+                &inv,
+                &self.cfg.deploy_user,
+                principal.caller_role(),
+            )?
         };
         Ok(hlctrl_compose::checker::check_targets(
             std::sync::Arc::clone(&self.runner),
@@ -3367,6 +3431,7 @@ impl HomelabServer {
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
+            principal.caller_role(),
             Some(&target_node),
             list_depth,
         )

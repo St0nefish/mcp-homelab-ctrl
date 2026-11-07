@@ -374,7 +374,7 @@ capability the helper has.
 - **Request ids** are integers, unique within a connection. Notifications carry no `id`.
 
 ```json
-{"jsonrpc":"2.0","id":1,"method":"path.stat","params":{"path":{"root":"docker","rel":"app/compose.yaml"}}}
+{"jsonrpc":"2.0","id":1,"method":"path.stat","params":{"path":{"root":"docker","rel":"app/compose.yaml"},"role":"admin"}}
 {"jsonrpc":"2.0","id":1,"result":{"kind":"file","size":812,"uid":1000,"gid":1000,"mode":420,"nlink":1,"...":"..."}}
 ```
 
@@ -663,6 +663,60 @@ context, source }`, §12.2). It never re-stringifies it.
   before the first call that needs the check (`PrivClient::policy` fills the cache from the
   `meta.hello` it makes anyway). Every incompatibility is logged as a warning when the hello
   is fetched.
+
+### 4.7 The caller's role
+
+Every op that judges or touches content carries the caller's role as a required `role`
+member of its params, not of the envelope: the envelope admits no other member, and the
+per-op digests (§4.6) cover params, so a client and a helper that disagree on the role's
+shape see an op schema mismatch.
+
+- **Which ops.** `path.*`, `dir.*`, `file.*` and `secret.*`; `docker.exec`, `docker.logs`,
+  `docker.container_inspect` and `docker.container_detail`; `compose.config`, `compose.run`,
+  `compose.build`, `compose.oneshot` and `compose.ps`; the `zfs.*` mutations (with
+  `zfs.destroy_keys`), the `btrfs.*` mutations (with `btrfs.snapshots` and
+  `btrfs.destroy_preflight`, which share their params), `proc.mount_holders` and
+  `nfsd.unlock_filesystem`. `Method::takes_role` is that list, as an exhaustive match; a unit
+  test checks it against the params schemas. Every other op takes no role.
+- **A missing role fails closed.** The member is required, so a request without it is
+  `schema` with `field = "role"`, and nothing runs.
+- **Wire shape.** Externally tagged (`proto::role::Role`), like `ComposeVerb::Kill`:
+
+  ```json
+  "role": "admin"
+  "role": {"tenant": {"projects": ["app"], "allowance": {"all": {"networks": ["net-traefik"]},
+           "services": {"web": {"cap_add": ["NET_ADMIN"]}}, "exec_privileged": false}}}
+  ```
+
+  - `admin`: the owner (operator sessions and the `hlctrl` CLI).
+  - `tenant`: a grant token. `projects` is the set of projects the call itself is
+    authorized for (its project, both ends of a `secret.copy`), 0 to 256 names, no
+    duplicate. It is empty for a call that concerns no project (`zfs.*`, `btrfs.*`, a
+    root-addressed path outside any project); such a tenant is confined to no project.
+    `allowance` is what the tenant may use outside its projects: `all` applies to every
+    service, `services` adds to one service. It is omitted when empty, and every field of
+    it is optional and omitted when empty: `networks`, `volumes` (`{name, mode}`), `binds`
+    (`{source, mode}`, `source` an absolute path in its one normalised spelling), `bind_classes`
+    (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices` (a path under `/dev` or
+    a CDI name), `gpu`, `cap_add` (bare names from the capability list; `ALL` is refused),
+    `group_add`, `privileged`, `host_network`, `host_namespaces` (`pid`, `ipc`, `uts`,
+    `cgroup`, `userns`), `security_opt`, `device_cgroup_rules` (`<a|b|c> <major>:<minor>
+    <rwm>`), `log_drivers`, `socket_proxy` (`none`, `read`, `write`), `volume_drivers`
+    (`nfs`, `cifs`), `network_drivers` (`macvlan`, `ipvlan`), `annotations`, `oom`,
+    `secret_mounts` and `image`. `mode` is `ro` or `rw`; `rw` admits `ro`.
+  - **Validation.** Every member is refused when unknown, at every level. Every value is a
+    validated newtype: no wildcard (`*`, `?`, `[`), no NUL or control character, bounded
+    length; every list and the `services` map hold at most 256 entries. Nothing is
+    sanitized.
+- **Who sets it.** The controller asserts the role and the helper trusts it: whoever holds
+  the controller's SSH key is already root-equivalent on the node. The `hlctrl` CLI is always
+  `admin`. `hlctrl-mcp` maps an operator principal to `admin` and a grant principal to a
+  tenant confined to the call's projects with an empty allowance, never to `admin`.
+  `hlctrl_core::caller::CallerRole` carries that choice from each edge to every request;
+  there is no default.
+- **What the helper does with it.** Each handler converts the role once
+  (`ops::caller::Caller`). No handler decides anything on it yet: every op behaves as it
+  did before the role was added, for both roles.
 
 ## 5. Node policy
 
@@ -2411,6 +2465,8 @@ host PID or network namespace, makes the running container privileged for §10.6
     `/`. Pre-op snapshots match `pre-<PreOpSlug>-<YYYYmmddTHHMMSS>`
     (`PreOpSlug` in `crates/hlctrl-core/src/fs/preop.rs`).
   - `ProjectName`, `ServiceName` and `ContainerRef` are defined in §10.1.
+- **Role.** The ops §4.7 lists take a required `role` beside the params the tables below
+  name; the tables do not repeat it.
 - **Dataset policy.** A read is allowed on any dataset outside the floor; rows for blocked
   datasets are hidden and counted. A mutation requires the dataset to be allowed by
   `fs.allow_datasets` and not blocked by `fs.block_datasets`, and to be outside the floor.
@@ -3401,7 +3457,7 @@ below runs through the real relay channel, as `hlctrl`.
    not root-owned, or a symlink stops the helper from serving.
 8. Oversized payloads: a request line over 2 MiB, a stream over its op limit, a `stream.data`
    chunk over 64 KiB, and a stream whose length or sha256 does not match.
-9. Wrong version: a client with protocol 4 gets a warning, and a call to an unknown op returns
+9. Wrong version: a client one protocol ahead gets a warning, and a call to an unknown op returns
    `unsupported_operation`.
 10. Wrong peer uid: connecting to the socket as another non-root user (added to group
     `hlctrl` for the test) returns `unauthorized`; a user outside group `hlctrl` cannot

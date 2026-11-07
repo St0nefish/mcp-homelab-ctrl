@@ -20,6 +20,7 @@
 //! (`compose::ends_in_pin_override`), so every reader of the label sees the
 //! real files only.
 
+use super::caller::Caller;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -35,7 +36,7 @@ use crate::proto::docker_ops::{
     BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposeOneshot,
     ComposePs, ComposePsRow, ComposeRun, ComposeVerb, ConfigParams, ConfigReport, DiscoverParams,
     DiscoverResult, EXEC_ARGV_MAX, ExitResult, LocateResult, OneshotParams, OneshotResult,
-    ProjectParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
+    ProjectParams, PsParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
@@ -47,15 +48,30 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<ComposeLocate, _>(move |_ctx, p| locate(&r, &p));
     let r = rt.clone();
-    d.register::<ComposeConfig, _>(move |ctx, p| config(&r, ctx, p));
+    d.register::<ComposeConfig, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        config(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<ComposeRun, _>(move |ctx, p| run(&r, ctx, &p));
+    d.register::<ComposeRun, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        run(&r, ctx, &p)
+    });
     let r = rt.clone();
-    d.register::<ComposeBuild, _>(move |ctx, p| build(&r, ctx, &p));
+    d.register::<ComposeBuild, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        build(&r, ctx, &p)
+    });
     let r = rt.clone();
-    d.register::<ComposeOneshot, _>(move |ctx, p| oneshot(&r, ctx, &p));
+    d.register::<ComposeOneshot, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        oneshot(&r, ctx, &p)
+    });
     let r = rt.clone();
-    d.register::<ComposePs, _>(move |_ctx, p| ps(&r, &p));
+    d.register::<ComposePs, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        ps(&r, &p)
+    });
 }
 
 fn discover(rt: &Runtime, p: &DiscoverParams) -> Result<DiscoverResult, HelperError> {
@@ -900,7 +916,7 @@ fn default_profiles(
     out
 }
 
-fn ps(rt: &Runtime, p: &ProjectParams) -> Result<Vec<ComposePsRow>, HelperError> {
+fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
     let o = compose::open(rt, &p.project)?;
     compose::precheck(rt, &o, None)?.into_result()?;
     let program = docker::docker(&rt.programs)?;

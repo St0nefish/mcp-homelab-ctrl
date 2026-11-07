@@ -309,6 +309,7 @@ async fn audit_node(
         .map(|p| async move {
             let name = p.project.as_str().to_string();
             let params = ConfigParams {
+                role: crate::CLI_CALLER.role_for([&p.project]),
                 project: p.project,
                 candidate: None,
             };

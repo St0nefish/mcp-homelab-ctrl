@@ -21,6 +21,7 @@
 //! | `destroy_keys` | none: reports the set `destroy` requires |
 //! | `release`, `unshare`, `unmount` | session only: EX on the target dataset (so on every dataset of a destroy session's tree) and SH on its ancestors |
 
+use super::caller::Caller;
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
@@ -131,6 +132,13 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
             let e = env.clone();
             d.register::<$op, _>(move |ctx, p| $f(&e, ctx, p));
         }};
+        (role $op:ty, $f:expr) => {{
+            let e = env.clone();
+            d.register::<$op, _>(move |ctx, p| {
+                let _caller = Caller::of(&p.role);
+                $f(&e, ctx, p)
+            });
+        }};
     }
     reg!(ZfsPools, pools);
     reg!(ZfsList, list);
@@ -139,20 +147,20 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsDiff, diff);
     reg!(ZfsGet, get);
     reg!(ZfsResolvePath, resolve_path);
-    reg!(ZfsSnapshot, snapshot);
-    reg!(ZfsHold, hold);
-    reg!(ZfsCreate, create);
-    reg!(ZfsSet, set);
-    reg!(ZfsInherit, inherit);
-    reg!(ZfsShare, share);
-    reg!(ZfsRollback, rollback);
-    reg!(ZfsDestroySnapshot, destroy_snapshot);
-    reg!(ZfsReleaseHold, release_hold);
-    reg!(ZfsRelease, release);
-    reg!(ZfsUnshare, unshare);
-    reg!(ZfsUnmount, unmount);
-    reg!(ZfsDestroy, destroy);
-    reg!(ZfsDestroyKeys, destroy_keys);
+    reg!(role ZfsSnapshot, snapshot);
+    reg!(role ZfsHold, hold);
+    reg!(role ZfsCreate, create);
+    reg!(role ZfsSet, set);
+    reg!(role ZfsInherit, inherit);
+    reg!(role ZfsShare, share);
+    reg!(role ZfsRollback, rollback);
+    reg!(role ZfsDestroySnapshot, destroy_snapshot);
+    reg!(role ZfsReleaseHold, release_hold);
+    reg!(role ZfsRelease, release);
+    reg!(role ZfsUnshare, unshare);
+    reg!(role ZfsUnmount, unmount);
+    reg!(role ZfsDestroy, destroy);
+    reg!(role ZfsDestroyKeys, destroy_keys);
 }
 
 // ---------------------------------------------------------------------------

@@ -283,7 +283,12 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
 
     fn manager(h: &FakeHelper) -> ZfsManager {
-        ZfsManager::new(Arc::new(h.clone()), "box4", "hlctrl")
+        ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "hlctrl",
+            crate::caller::CallerRole::Admin,
+        )
     }
 
     fn ds(s: &str) -> Dataset {

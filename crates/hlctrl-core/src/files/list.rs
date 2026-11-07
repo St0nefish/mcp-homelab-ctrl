@@ -38,6 +38,7 @@ pub async fn list_dir(
     let listed = runner
         .priv_client(&resolved.host, &resolved.user)
         .call::<DirList>(&DirListParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             depth,
             only: ListOnly::Any,

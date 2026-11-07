@@ -307,6 +307,7 @@ async fn build_targets_single_service(
         ssh_host,
         &cfg.deploy_user,
         &matched.compose_path,
+        crate::CLI_CALLER,
     );
 
     Ok(vec![target])
@@ -355,6 +356,7 @@ async fn build_targets_for_node(
                 &entry.ssh_host,
                 &cfg.deploy_user,
                 &p.compose_path,
+                crate::CLI_CALLER,
             )
         })
         .collect();
@@ -433,6 +435,7 @@ async fn build_targets_all_nodes(
                         ssh_host,
                         &deploy_user,
                         &p.compose_path,
+                        crate::CLI_CALLER,
                     ));
                 }
             }
@@ -472,8 +475,14 @@ pub async fn fetch_yaml_for_targets(
         .map(|t| {
             let runner = Arc::clone(&runner);
             async move {
-                match fetch_compose_yaml(runner.as_ref(), &t.ssh_host, &t.ssh_user, &t.project)
-                    .await
+                match fetch_compose_yaml(
+                    runner.as_ref(),
+                    &t.ssh_host,
+                    &t.ssh_user,
+                    crate::CLI_CALLER,
+                    &t.project,
+                )
+                .await
                 {
                     Ok(yaml) => (t.key.clone(), yaml),
                     Err(e) => {
@@ -1220,6 +1229,7 @@ nodes:
             "box4.lan",
             "deploy",
             "/docker/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
         let t2 = ComposeTarget::new(
             "box4",
@@ -1227,6 +1237,7 @@ nodes:
             "box4.lan",
             "deploy",
             "/docker/web/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
 
         let map = fetch_yaml_for_targets(Arc::new(h), &[t1, t2]).await;
@@ -1244,6 +1255,7 @@ nodes:
             "box4.lan",
             "deploy",
             "/docker/broken/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
 
         // The helper cannot locate the project — should produce an empty entry.
@@ -1475,6 +1487,7 @@ nodes:
             "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
         let opts = BuildOpts {
             no_cache: true,
@@ -1502,7 +1515,7 @@ nodes:
         );
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
-            serde_json::json!({"project": "myapp", "no_cache": true, "pull": true})
+            serde_json::json!({"project": "myapp", "no_cache": true, "pull": true, "role": "admin"})
         );
 
         let h = FakeHelper::new();

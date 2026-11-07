@@ -223,37 +223,7 @@ fn column(row: &DatasetRow, field: &str, value: Option<u64>) -> Result<u64, FsEr
 impl ZfsExtras for ZfsManager {
     /// `zfs.pools`. No pools is an empty [`PoolList`], not an error.
     async fn list_pools(&self) -> Result<PoolList, FsError> {
-        let r = self
-            .client()
-            .call::<ZfsPools>(&NoParams {})
-            .await
-            .map_err(|e| FsError::zfs_call("Failed to list zpools", e))?;
-        let mut filter = self.guard().enumeration();
-        let mut pools = Vec::new();
-        for p in r.pools {
-            let name = DatasetName::parse(&p.name).map_err(|e| {
-                FsError::Parse(format!(
-                    "unparseable pool name {:?} from zfs.pools: {e}",
-                    p.name
-                ))
-            })?;
-            if !filter.admit(Target::Dataset(&name)) {
-                continue;
-            }
-            pools.push(PoolInfo {
-                name: p.name,
-                size: p.size,
-                alloc: p.alloc,
-                free: p.free,
-                capacity: Some(p.capacity),
-                health: p.health,
-                fragmentation: p.fragmentation,
-            });
-        }
-        Ok(PoolList {
-            entries: pools,
-            hidden: count(r.hidden) + filter.hidden(),
-        })
+        list_pools_with(&self.client(), self.guard()).await
     }
 
     /// `zfs.list` of `root`'s filesystems to `depth`, `report` view. A depth
@@ -479,6 +449,45 @@ impl ZfsExtras for ZfsManager {
     }
 }
 
+/// `zfs.pools`, filtered through `guard`: what [`ZfsManager`]'s
+/// `list_pools` answers, without a manager (a pool lookup knows no caller,
+/// and `zfs.pools` carries no role).
+pub(crate) async fn list_pools_with(
+    client: &crate::priv_client::PrivClient,
+    guard: &crate::fs::guard::PathGuard,
+) -> Result<PoolList, FsError> {
+    let r = client
+        .call::<ZfsPools>(&NoParams {})
+        .await
+        .map_err(|e| FsError::zfs_call("Failed to list zpools", e))?;
+    let mut filter = guard.enumeration();
+    let mut pools = Vec::new();
+    for p in r.pools {
+        let name = DatasetName::parse(&p.name).map_err(|e| {
+            FsError::Parse(format!(
+                "unparseable pool name {:?} from zfs.pools: {e}",
+                p.name
+            ))
+        })?;
+        if !filter.admit(Target::Dataset(&name)) {
+            continue;
+        }
+        pools.push(PoolInfo {
+            name: p.name,
+            size: p.size,
+            alloc: p.alloc,
+            free: p.free,
+            capacity: Some(p.capacity),
+            health: p.health,
+            fragmentation: p.fragmentation,
+        });
+    }
+    Ok(PoolList {
+        entries: pools,
+        hidden: count(r.hidden) + filter.hidden(),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
@@ -521,7 +530,8 @@ mod tests {
             .unwrap()
             .guard()
             .clone();
-        ZfsManager::new(runner, "host", "deploy").with_guard(guard)
+        ZfsManager::new(runner, "host", "deploy", crate::caller::CallerRole::Admin)
+            .with_guard(guard)
     }
 
     fn pool(name: &str) -> Pool {
@@ -970,7 +980,7 @@ mod tests {
     #[tokio::test]
     async fn every_read_of_a_down_node_stays_classifiable_as_unreachable() {
         let (_h, runner) = down();
-        let m = ZfsManager::new(runner, "host", "deploy");
+        let m = ZfsManager::new(runner, "host", "deploy", crate::caller::CallerRole::Admin);
         let errors: Vec<FsError> = vec![
             m.list_pools().await.unwrap_err(),
             m.list_datasets("tank", 1).await.unwrap_err(),

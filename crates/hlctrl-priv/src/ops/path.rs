@@ -1,6 +1,7 @@
 //! `path.resolve`, `path.stat`, `dir.list`, `dir.create`, `dir.remove`
 //! (§11.4).
 
+use super::caller::Caller;
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
@@ -30,15 +31,30 @@ use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<PathResolve, _>(move |_ctx, p| resolve(&r, p));
+    d.register::<PathResolve, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        resolve(&r, p)
+    });
     let r = rt.clone();
-    d.register::<PathStat, _>(move |_ctx, p| stat(&r, p));
+    d.register::<PathStat, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        stat(&r, p)
+    });
     let r = rt.clone();
-    d.register::<DirList, _>(move |_ctx, p| list(&r, p));
+    d.register::<DirList, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        list(&r, p)
+    });
     let r = rt.clone();
-    d.register::<DirCreate, _>(move |ctx, p| create(&r, ctx, p));
+    d.register::<DirCreate, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        create(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<DirRemove, _>(move |ctx, p| remove(&r, ctx, p));
+    d.register::<DirRemove, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        remove(&r, ctx, p)
+    });
 }
 
 /// `path.resolve`: the parent must exist; the target may not.

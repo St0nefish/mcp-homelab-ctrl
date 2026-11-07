@@ -1,0 +1,115 @@
+//! The caller a handler serves: the wire [`Role`] of its params, converted
+//! once per handler.
+//!
+//! A [`Caller`] is only ever built from a decoded request ([`Caller::of`]),
+//! so the only tenant scope a handler can see is the one the controller
+//! asserted. Every handler that takes a `role` converts it here; what each
+//! role is then allowed is decided per op.
+
+use crate::proto::error::HelperError;
+use crate::proto::role::{AllowanceFields, Role, TenantRole};
+use crate::proto::types::{ProjectName, ServiceName};
+
+use super::denied;
+
+/// The rule id a tenant refusal outside its projects carries.
+pub const TENANT_SCOPE: &str = "tenant_scope";
+
+/// Who a handler serves.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Caller {
+    /// The owner, as sysadmin.
+    Admin,
+    /// A grant token, confined to its projects and its allowance.
+    Tenant(Box<TenantRole>),
+}
+
+/// Which kind of caller, without its scope.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerKind {
+    Admin,
+    Tenant,
+}
+
+impl Caller {
+    /// The caller a request's `role` names.
+    pub fn of(role: &Role) -> Self {
+        match role {
+            Role::Admin => Caller::Admin,
+            Role::Tenant(t) => Caller::Tenant(t.clone()),
+        }
+    }
+
+    pub fn kind(&self) -> CallerKind {
+        match self {
+            Caller::Admin => CallerKind::Admin,
+            Caller::Tenant(_) => CallerKind::Tenant,
+        }
+    }
+
+    /// Fail unless this caller may touch `project`: an admin always may, a
+    /// tenant only within its projects (`denied`, rule `tenant_scope`).
+    pub fn require_project(&self, project: &ProjectName) -> Result<(), HelperError> {
+        match self {
+            Caller::Admin => Ok(()),
+            Caller::Tenant(t) if t.projects().contains(project) => Ok(()),
+            Caller::Tenant(_) => Err(denied(
+                TENANT_SCOPE,
+                project.as_str(),
+                format!("project {project} is outside this caller's projects"),
+            )),
+        }
+    }
+
+    /// The allowance fields that apply to `service` for a tenant (`all`,
+    /// then the service's own entry); `None` for an admin, who needs none.
+    pub fn allowance_for(&self, service: &ServiceName) -> Option<Vec<&AllowanceFields>> {
+        match self {
+            Caller::Admin => None,
+            Caller::Tenant(t) => Some(
+                t.allowance()
+                    .fields_for(service)
+                    .into_iter()
+                    .flatten()
+                    .collect(),
+            ),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::proto::ErrorKind;
+    use crate::proto::role::ProjectSet;
+
+    fn p(s: &str) -> ProjectName {
+        ProjectName::parse(s).unwrap()
+    }
+
+    #[test]
+    fn admin_may_touch_any_project() {
+        let c = Caller::of(&Role::Admin);
+        assert_eq!(c.kind(), CallerKind::Admin);
+        assert!(c.require_project(&p("anything")).is_ok());
+        assert!(
+            c.allowance_for(&ServiceName::parse("web").unwrap())
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn tenant_is_confined_to_its_projects() {
+        let c = Caller::of(&Role::tenant(ProjectSet::one(p("app"))));
+        assert_eq!(c.kind(), CallerKind::Tenant);
+        assert!(c.require_project(&p("app")).is_ok());
+        let e = c.require_project(&p("other")).unwrap_err();
+        assert_eq!(e.kind, ErrorKind::Denied);
+        let none = Caller::of(&Role::tenant(ProjectSet::none()));
+        assert!(none.require_project(&p("app")).is_err());
+        let fields = c
+            .allowance_for(&ServiceName::parse("web").unwrap())
+            .unwrap();
+        assert!(fields.iter().all(|f| f.is_empty()));
+    }
+}

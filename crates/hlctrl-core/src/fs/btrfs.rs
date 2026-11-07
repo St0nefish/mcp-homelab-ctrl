@@ -6,6 +6,8 @@
 //! that is a call to the node's helper; the manager builds no command of its
 //! own.
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::Role;
 use std::sync::Arc;
 
 use async_trait::async_trait;
@@ -33,6 +35,8 @@ pub struct BtrfsManager {
     /// Consulted by every enumeration. [`PathGuard::new()`] — the default — is
     /// unconfigured: reads are broad and every mutating operation is refused.
     guard: PathGuard,
+    /// Who this manager's mutations are made for.
+    caller: CallerRole,
 }
 
 impl BtrfsManager {
@@ -40,13 +44,21 @@ impl BtrfsManager {
         runner: Arc<dyn SshRunner>,
         host: impl Into<String>,
         user: impl Into<String>,
+        caller: CallerRole,
     ) -> Self {
         Self {
             runner,
             host: host.into(),
             user: user.into(),
             guard: PathGuard::new(),
+            caller,
         }
+    }
+
+    /// The wire role of this manager's mutations: no subvolume op is
+    /// addressed by project, so a tenant is confined to none.
+    pub(crate) fn role(&self) -> Role {
+        self.caller.role_outside_projects()
     }
 
     /// Install this manager's [`PathGuard`].
@@ -319,8 +331,13 @@ mod tests {
         }
 
         fn mgr_on(h: &FakeHelper) -> BtrfsManager {
-            BtrfsManager::new(Arc::new(h.clone()) as Arc<dyn SshRunner>, "host", "hlctrl")
-                .with_guard(test_guard())
+            BtrfsManager::new(
+                Arc::new(h.clone()) as Arc<dyn SshRunner>,
+                "host",
+                "hlctrl",
+                crate::caller::CallerRole::Admin,
+            )
+            .with_guard(test_guard())
         }
 
         fn denied() -> HelperError {
@@ -706,7 +723,13 @@ mod tests {
                 );
             }
             let down = || {
-                BtrfsManager::new(Arc::new(DownRunner), "host", "hlctrl").with_guard(test_guard())
+                BtrfsManager::new(
+                    Arc::new(DownRunner),
+                    "host",
+                    "hlctrl",
+                    crate::caller::CallerRole::Admin,
+                )
+                .with_guard(test_guard())
             };
             assert_unreachable(
                 down().filesystem_show().await.unwrap_err(),

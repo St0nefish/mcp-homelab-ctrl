@@ -19,6 +19,7 @@ pub mod stream_lines;
 pub mod test_nodes;
 
 // Wave 3 — feature modules
+pub mod caller;
 pub mod changelog;
 pub mod compose_read;
 pub mod discovery;

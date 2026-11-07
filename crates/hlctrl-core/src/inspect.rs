@@ -21,6 +21,8 @@
 //! alone when no rule matches or the container carries no compose project
 //! and working-directory labels.
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::Role;
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::docker_ops::{
@@ -56,11 +58,12 @@ pub async fn inspect(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
 ) -> Result<InspectResult> {
     let m = resolve_logs_container(runner, inv, cfg, service, node, NameMatch::Fuzzy).await?;
-    inspect_of(runner, inv, cfg, m).await
+    inspect_of(runner, inv, cfg, caller, m).await
 }
 
 /// Read the container `m` (from [`resolve_logs_container`]) and mask its
@@ -70,6 +73,7 @@ pub async fn inspect_of(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     m: ServiceMatch,
 ) -> Result<InspectResult> {
     let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
@@ -81,7 +85,10 @@ pub async fn inspect_of(
     })?;
     let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
     let mut detail = client
-        .call::<DockerContainerDetail>(&ContainerParams { container })
+        .call::<DockerContainerDetail>(&ContainerParams {
+            container,
+            role: caller.role_for_label(&m.project),
+        })
         .await?;
     // Only a shown, whole, non-empty value is judged against a rule: the
     // policy is not fetched when there is none.
@@ -142,10 +149,12 @@ fn shown_env_value(var: &EnvVar, spec: &RedactSpec) -> String {
 pub(crate) async fn secret_env_names(
     client: &PrivClient,
     container: &ContainerRef,
+    role: &Role,
 ) -> Result<Vec<ExecScrubEnvName>> {
     let detail = client
         .call::<DockerContainerDetail>(&ContainerParams {
             container: container.clone(),
+            role: role.clone(),
         })
         .await?;
     let judged = detail
@@ -357,9 +366,16 @@ nodes:
             vec![],
         );
         let runner = Nodes::new().up("nodea.host", h.clone());
-        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-            .await
-            .expect("inspect");
+        let r = inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "app",
+            None,
+        )
+        .await
+        .expect("inspect");
         assert_eq!((r.service.as_str(), r.node.as_str()), ("app", "nodeA"));
         assert_eq!(r.detail.name, "app");
         assert_eq!(
@@ -419,9 +435,16 @@ nodes:
                 vec![rule(path)],
             );
             let runner = Nodes::new().up("nodea.host", h);
-            let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-                .await
-                .unwrap();
+            let r = inspect(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                "app",
+                None,
+            )
+            .await
+            .unwrap();
             let shown: Vec<&str> = r.detail.env.iter().map(|e| e.value.as_str()).collect();
             assert_eq!(shown, expect, "{path}");
         }
@@ -437,9 +460,16 @@ nodes:
             Ok(d)
         });
         let runner = Nodes::new().up("nodea.host", h);
-        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-            .await
-            .unwrap();
+        let r = inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "app",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(env_of(&r), [("NOTES", REDACTION_TOKEN)]);
         assert!(r.detail.env[0].truncated);
     }
@@ -459,9 +489,16 @@ nodes:
             Ok(d)
         });
         let runner = Nodes::new().up("nodea.host", h.clone());
-        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-            .await
-            .unwrap();
+        let r = inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "app",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(
             env_of(&r),
             [("PW", ""), ("EMPTY", ""), ("NOTES", REDACTION_TOKEN)]
@@ -496,9 +533,16 @@ nodes:
             Ok(d)
         });
         let runner = Nodes::new().up("nodea.host", h);
-        let r = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-            .await
-            .unwrap();
+        let r = inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "app",
+            None,
+        )
+        .await
+        .unwrap();
         assert_eq!(env_of(&r), [("SITE_NAME", "home")]);
     }
 
@@ -513,7 +557,15 @@ nodes:
             )
         };
         let runner = Nodes::new().up("nodea.host", mk()).up("nodeb.host", mk());
-        let r = inspect(&runner, &inv(INV_TWO_NODES), &test_cfg(), "myapp", None).await;
+        let r = inspect(
+            &runner,
+            &inv(INV_TWO_NODES),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "myapp",
+            None,
+        )
+        .await;
         assert!(matches!(r, Err(HlError::Ambiguous { .. })), "{r:?}");
     }
 
@@ -537,7 +589,9 @@ nodes:
             .unwrap();
         assert_eq!(m.container, "myapp");
         assert!(h.calls_of(Method::DockerContainerDetail).is_empty());
-        inspect_of(&runner, &inv, &cfg, m).await.unwrap();
+        inspect_of(&runner, &inv, &cfg, crate::caller::CallerRole::Admin, m)
+            .await
+            .unwrap();
         assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 1);
     }
 
@@ -547,9 +601,16 @@ nodes:
             let h = helper("app", vec![row("app", "app", "app")], vec![], vec![]);
             h.on::<DockerContainerDetail, _>(move |_| Err(HelperError::new(kind, "refused")));
             let runner = Nodes::new().up("nodea.host", h);
-            let err = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "app", None)
-                .await
-                .unwrap_err();
+            let err = inspect(
+                &runner,
+                &inv(INV_ONE_NODE),
+                &test_cfg(),
+                crate::caller::CallerRole::Admin,
+                "app",
+                None,
+            )
+            .await
+            .unwrap_err();
             let kept = match kind {
                 ErrorKind::NotFound => matches!(err, HlError::NotFound { .. }),
                 _ => matches!(err, HlError::Denied { .. }),
@@ -561,9 +622,16 @@ nodes:
     #[tokio::test]
     async fn an_unreachable_node_is_unreachable() {
         let runner = Nodes::new().down("nodea.host", "refused", "cause");
-        let err = inspect(&runner, &inv(INV_ONE_NODE), &test_cfg(), "svc", None)
-            .await
-            .unwrap_err();
+        let err = inspect(
+            &runner,
+            &inv(INV_ONE_NODE),
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            "svc",
+            None,
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
     }
 

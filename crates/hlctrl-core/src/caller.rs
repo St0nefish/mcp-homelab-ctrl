@@ -1,0 +1,109 @@
+//! Who a controller-side operation runs for: the [`CallerRole`] each ingress
+//! asserts, and the wire [`Role`] it becomes on a helper request.
+//!
+//! The two edges choose it and nothing below them does:
+//!
+//! - the `hlctrl` CLI is always [`CallerRole::Admin`];
+//! - `hlctrl-mcp` maps an operator principal to [`CallerRole::Admin`] and a
+//!   grant principal to [`CallerRole::Tenant`], never to admin.
+//!
+//! Every function that builds the params of a role-carrying op takes a
+//! `CallerRole` (or a value that holds one, such as a resolved file), so a
+//! code path that does not know its caller does not compile. There is no
+//! default.
+//!
+//! A tenant's wire role is confined to the projects the call itself
+//! concerns ([`CallerRole::role_for`]): the call's own project, both ends of
+//! a `secret.copy`, or none at all for an op outside every project
+//! (`zfs.*`, `btrfs.*`, a root-addressed path in no project). Its allowance
+//! is empty: nothing outside those projects is granted.
+
+use hlctrl_priv::proto::role::{ProjectSet, Role};
+use hlctrl_priv::proto::types::ProjectName;
+
+/// The caller an operation runs for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum CallerRole {
+    /// The owner, as sysadmin: the CLI and OAuth operator sessions.
+    Admin,
+    /// A grant token: confined to the projects of the call.
+    Tenant,
+}
+
+impl CallerRole {
+    /// The wire role of a call concerning `projects`: `admin`, or a tenant
+    /// confined to exactly those projects with an empty allowance.
+    pub fn role_for<'a>(&self, projects: impl IntoIterator<Item = &'a ProjectName>) -> Role {
+        match self {
+            CallerRole::Admin => Role::Admin,
+            CallerRole::Tenant => {
+                let mut set: Vec<ProjectName> = Vec::new();
+                for p in projects {
+                    if !set.contains(p) {
+                        set.push(p.clone());
+                    }
+                }
+                // At most two projects reach here (a copy's two ends), far
+                // under the set's bound; an impossible overflow confines the
+                // tenant to nothing rather than widening it.
+                Role::tenant(ProjectSet::try_from(set).unwrap_or_default())
+            }
+        }
+    }
+
+    /// The wire role of a call concerning the compose project a container
+    /// label names (`com.docker.compose.project`, as discovery reports it).
+    /// A label that is not a project name confines a tenant to no project.
+    pub fn role_for_label(&self, project: &str) -> Role {
+        match ProjectName::parse(project) {
+            Ok(p) => self.role_for([&p]),
+            Err(_) => self.role_outside_projects(),
+        }
+    }
+
+    /// The wire role of a call concerning no project.
+    pub fn role_outside_projects(&self) -> Role {
+        self.role_for(None)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+
+    fn p(s: &str) -> ProjectName {
+        ProjectName::parse(s).unwrap()
+    }
+
+    #[test]
+    fn admin_is_admin_whatever_the_projects() {
+        assert_eq!(CallerRole::Admin.role_for([&p("app")]), Role::Admin);
+        assert_eq!(CallerRole::Admin.role_outside_projects(), Role::Admin);
+    }
+
+    #[test]
+    fn a_tenant_is_confined_to_the_calls_projects() {
+        let r = CallerRole::Tenant.role_for([&p("app")]);
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({"tenant": {"projects": ["app"]}})
+        );
+        let both = CallerRole::Tenant.role_for([&p("b"), &p("a"), &p("b")]);
+        assert_eq!(
+            serde_json::to_value(&both).unwrap(),
+            json!({"tenant": {"projects": ["a", "b"]}})
+        );
+        let none = CallerRole::Tenant.role_outside_projects();
+        assert_eq!(
+            serde_json::to_value(&none).unwrap(),
+            json!({"tenant": {"projects": []}})
+        );
+        assert_eq!(
+            CallerRole::Tenant.role_for_label("app"),
+            CallerRole::Tenant.role_for([&p("app")])
+        );
+        assert_eq!(CallerRole::Tenant.role_for_label("Not A Project"), none);
+        assert_eq!(CallerRole::Admin.role_for_label("app"), Role::Admin);
+    }
+}

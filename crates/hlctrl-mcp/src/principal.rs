@@ -24,6 +24,7 @@
 
 use std::sync::Arc;
 
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::discovery::NameMatch;
 
 use axum::extract::{Request, State};
@@ -98,6 +99,16 @@ impl Principal {
         }
     }
 
+    /// The role this caller's helper requests carry: an operator is the
+    /// owner (`admin`); a grant is a tenant, never admin. The one place the
+    /// server maps a principal to a role.
+    pub fn caller_role(&self) -> CallerRole {
+        match self {
+            Principal::Operator { .. } => CallerRole::Admin,
+            Principal::Grant(_) => CallerRole::Tenant,
+        }
+    }
+
     /// Whether this caller holds the OAuth scope `scope`: an operator whose
     /// OAuth access token carries it. A grant principal holds no scope.
     pub fn has_scope(&self, scope: &str) -> bool {
@@ -162,6 +173,13 @@ pub async fn scope<F: std::future::Future>(principal: Principal, fut: F) -> F::O
 /// The principal of the tool call being served; `None` outside [`scope`].
 pub fn current() -> Option<Principal> {
     CURRENT.try_with(Principal::clone).ok()
+}
+
+/// The role of the tool call being served ([`Principal::caller_role`]).
+/// Outside [`scope`] no principal is known, and the answer fails closed: a
+/// tenant, never admin.
+pub fn current_caller_role() -> CallerRole {
+    current().map_or(CallerRole::Tenant, |p| p.caller_role())
 }
 
 /// Every credential candidate a request presents: the token of each

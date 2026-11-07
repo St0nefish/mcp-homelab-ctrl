@@ -215,6 +215,95 @@ impl Method {
             | Method::ComposeOneshot => true,
         }
     }
+
+    /// Whether the op's params carry the caller's `role`
+    /// ([`super::role::Role`]): every op that judges or touches content,
+    /// and the `zfs.*` / `btrfs.*` mutations. Its params then refuse a
+    /// request without one.
+    ///
+    /// The match is exhaustive, with no wildcard arm, so a new op cannot be
+    /// added without deciding which it is. A unit test checks it against
+    /// the params schemas.
+    pub const fn takes_role(self) -> bool {
+        match self {
+            Method::PathResolve
+            | Method::PathStat
+            | Method::DirList
+            | Method::DirCreate
+            | Method::DirRemove
+            | Method::FileRead
+            | Method::FileWrite
+            | Method::FileAttrs
+            | Method::FileRemove
+            | Method::FileRename
+            | Method::SecretSet
+            | Method::SecretEnvKeys
+            | Method::SecretEnvSet
+            | Method::SecretGenerate
+            | Method::SecretCopy
+            | Method::ZfsSnapshot
+            | Method::ZfsHold
+            | Method::ZfsCreate
+            | Method::ZfsSet
+            | Method::ZfsInherit
+            | Method::ZfsShare
+            | Method::ZfsRollback
+            | Method::ZfsDestroySnapshot
+            | Method::ZfsReleaseHold
+            | Method::ZfsRelease
+            | Method::ZfsUnshare
+            | Method::ZfsUnmount
+            | Method::ZfsDestroy
+            | Method::ZfsDestroyKeys
+            | Method::BtrfsSnapshot
+            | Method::BtrfsSnapshots
+            | Method::BtrfsSubvolumeCreate
+            | Method::BtrfsDestroyPreflight
+            | Method::BtrfsSubvolumeDelete
+            | Method::BtrfsSnapshotDelete
+            | Method::ProcMountHolders
+            | Method::NfsdUnlockFilesystem
+            | Method::DockerContainerInspect
+            | Method::DockerContainerDetail
+            | Method::DockerLogs
+            | Method::DockerExec
+            | Method::ComposeConfig
+            | Method::ComposeRun
+            | Method::ComposeBuild
+            | Method::ComposeOneshot
+            | Method::ComposePs => true,
+            Method::MetaHello
+            | Method::MetaPolicyGet
+            | Method::PolicySync
+            | Method::HelperUpdate
+            | Method::HelperUpdateStatus
+            | Method::LockSession
+            | Method::LockStatus
+            | Method::ZfsPools
+            | Method::ZfsList
+            | Method::ZfsSnapshots
+            | Method::ZfsHolds
+            | Method::ZfsDiff
+            | Method::ZfsGet
+            | Method::ZfsResolvePath
+            | Method::BtrfsFilesystems
+            | Method::BtrfsUsage
+            | Method::BtrfsSubvolumes
+            | Method::BtrfsSubvolumeShow
+            | Method::ProcMounts
+            | Method::NfsdClients
+            | Method::DockerPs
+            | Method::DockerImageInspect
+            | Method::DockerImagePrune
+            | Method::DockerImageLs
+            | Method::DockerDf
+            | Method::ComposeDiscover
+            | Method::ComposeLocate
+            | Method::SanoidGet
+            | Method::SanoidSet
+            | Method::SanoidRemove => false,
+        }
+    }
 }
 
 impl fmt::Display for Method {

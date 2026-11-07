@@ -378,7 +378,9 @@ fs:
         let mut line = Request {
             id: 1,
             method: method.into(),
-            params: params.as_object().cloned(),
+            params: crate::proto::role::as_admin(method, params)
+                .as_object()
+                .cloned(),
         }
         .to_line();
         if let Some(bytes) = input {

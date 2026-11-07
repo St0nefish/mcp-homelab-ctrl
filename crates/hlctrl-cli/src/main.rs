@@ -19,6 +19,12 @@ mod node_cmds;
 mod policy_audit;
 mod privileges;
 
+/// Who every command runs for: the `hlctrl` CLI is the owner at a terminal,
+/// so each helper request it makes carries the `admin` role. The one place
+/// the CLI chooses it.
+pub(crate) const CLI_CALLER: hlctrl_core::caller::CallerRole =
+    hlctrl_core::caller::CallerRole::Admin;
+
 use std::io::IsTerminal;
 use std::process;
 use std::sync::Arc;
@@ -830,6 +836,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                crate::CLI_CALLER,
                 loki.as_ref(),
                 &LogsRequest {
                     service: service.as_deref(),
@@ -862,8 +869,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             lines,
         } => {
             let target = build_compose_target(service_block, network, volume, block, lines)?;
-            let result =
-                compose_read(&runner, &inv, &cfg, &service, node.as_deref(), target).await?;
+            let result = compose_read(
+                &runner,
+                &inv,
+                &cfg,
+                crate::CLI_CALLER,
+                &service,
+                node.as_deref(),
+                target,
+            )
+            .await?;
             emit(out, &result);
         }
 
@@ -878,6 +893,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                crate::CLI_CALLER,
                 &address,
                 &dir_selector(path.as_deref()),
                 Operation::Enumerate,
@@ -904,9 +920,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     "clap's file_target group enforces exactly one of --path/--target: path={p:?} target={t:?}"
                 ),
             };
-            let resolved =
-                resolve_addressed(&runner, &inv, &cfg, &address, &selector, Operation::Read)
-                    .await?;
+            let resolved = resolve_addressed(
+                &runner,
+                &inv,
+                &cfg,
+                crate::CLI_CALLER,
+                &address,
+                &selector,
+                Operation::Read,
+            )
+            .await?;
             // The same serving path as the MCP server: a redacted file is
             // masked, with an opaque token and masked size, or refused.
             let result = read_served(&runner, &resolved).await?;
@@ -1360,7 +1383,8 @@ async fn run_storage(
         }
         (None, None) => None,
     };
-    let mut result = build_storage_report(runner, inv, cfg, node.as_deref(), depth).await?;
+    let mut result =
+        build_storage_report(runner, inv, cfg, crate::CLI_CALLER, node.as_deref(), depth).await?;
     if let Some(pool) = pool {
         for volume in &mut result.volumes {
             narrow_to_pool(volume, pool)?;

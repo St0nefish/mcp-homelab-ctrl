@@ -2108,6 +2108,7 @@ fn build_check_targets(
     matches: &[hlctrl_core::types::ServiceMatch],
     inv: &Inventory,
     deploy_user: &str,
+    caller: hlctrl_core::caller::CallerRole,
 ) -> hlctrl_core::Result<Vec<SchedulerTarget>> {
     let mut targets: Vec<SchedulerTarget> = Vec::new();
     let mut seen: Vec<(String, String)> = Vec::new();
@@ -2136,6 +2137,7 @@ fn build_check_targets(
                 &node_entry.ssh_host,
                 deploy_user,
                 &m.compose_path,
+                caller,
             )
             .with_holder_tool(hlctrl_priv::proto::ops::HolderTool::Mcp),
         );
@@ -3580,6 +3582,7 @@ impl HomelabServer {
         }
         let auth = async {
             self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let principal = Self::caller()?;
             let req = zfs_mutate::CreateRequest::parse(
                 &p.dataset,
                 p.mountpoint.as_deref(),
@@ -3587,8 +3590,8 @@ impl HomelabServer {
                 p.group.as_deref(),
                 p.mode.as_deref(),
                 &p.props,
+                principal.caller_role(),
             )?;
-            let principal = Self::caller()?;
             self.dataset_create_target(&principal, OP, req, p.node.as_deref())
                 .await
         }
@@ -9588,7 +9591,7 @@ mod tests {
         assert_eq!(runs.len(), 1, "one compose.run: {:?}", h.methods());
         assert_eq!(
             runs[0].params,
-            json!({"project": "myapp", "verb": "start"}),
+            json!({"role": "admin", "project": "myapp", "verb": "start"}),
             "compose.run must name the compose project 'myapp', not a service"
         );
         assert_eq!(runs[0].host, "nodea-host");
@@ -9679,8 +9682,8 @@ mod tests {
         assert_eq!(
             runs.iter().map(|r| r.params.clone()).collect::<Vec<_>>(),
             [
-                json!({"project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]}),
-                json!({"project": "myapp", "verb": {"kill": "USR1"}, "services": ["web"]}),
+                json!({"role": "admin", "project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]}),
+                json!({"role": "admin", "project": "myapp", "verb": {"kill": "USR1"}, "services": ["web"]}),
             ]
         );
 
@@ -9908,10 +9911,10 @@ mod tests {
         assert_eq!(
             runs,
             [
-                json!({"project": "myapp", "verb": "pull", "services": ["web"]}),
-                json!({"project": "myapp", "verb": "rebuild"}),
-                json!({"project": "myapp", "verb": "rm", "services": ["web"]}),
-                json!({"project": "myapp", "verb": "rmi"}),
+                json!({"role": "admin", "project": "myapp", "verb": "pull", "services": ["web"]}),
+                json!({"role": "admin", "project": "myapp", "verb": "rebuild"}),
+                json!({"role": "admin", "project": "myapp", "verb": "rm", "services": ["web"]}),
+                json!({"role": "admin", "project": "myapp", "verb": "rmi"}),
             ]
         );
     }
@@ -9939,7 +9942,9 @@ mod tests {
             .collect();
         assert_eq!(
             builds,
-            [json!({"project": "myapp", "services": ["web"], "no_cache": true, "pull": true})]
+            [
+                json!({"role": "admin", "project": "myapp", "services": ["web"], "no_cache": true, "pull": true})
+            ]
         );
         let runs: Vec<serde_json::Value> = h
             .calls_of(Method::ComposeRun)
@@ -9948,7 +9953,7 @@ mod tests {
             .collect();
         assert_eq!(
             runs,
-            [json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})]
+            [json!({"role": "admin", "project": "myapp", "verb": "rebuild", "services": ["web"]})]
         );
         let order: Vec<Method> = h
             .methods()
@@ -10085,7 +10090,10 @@ mod tests {
             .iter()
             .map(|c| c.params.clone())
             .collect();
-        assert_eq!(runs, [json!({"project": "myapp", "verb": "down"})]);
+        assert_eq!(
+            runs,
+            [json!({"role": "admin", "project": "myapp", "verb": "down"})]
+        );
     }
 
     /// A reason is attempted as a changelog entry for each new operation; no
@@ -12847,7 +12855,13 @@ nodes:
         ];
 
         let inv = check_targets_inv();
-        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+        let targets = build_check_targets(
+            &matches,
+            &inv,
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
+        .expect("must build targets");
 
         assert_eq!(
             targets.len(),
@@ -12871,7 +12885,13 @@ nodes:
         ];
 
         let inv = check_targets_inv();
-        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+        let targets = build_check_targets(
+            &matches,
+            &inv,
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
+        .expect("must build targets");
 
         assert_eq!(
             targets.len(),
@@ -12902,7 +12922,13 @@ nodes:
         ];
 
         let inv = check_targets_inv();
-        let targets = build_check_targets(&matches, &inv, "deploy").expect("must build targets");
+        let targets = build_check_targets(
+            &matches,
+            &inv,
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
+        .expect("must build targets");
 
         assert_eq!(
             targets.len(),
@@ -15282,7 +15308,7 @@ nodes:
             assert_eq!(out.0["services"], json!(["web", "db"]));
             assert_eq!(
                 h.calls_of(Method::ComposeRun)[0].params,
-                json!({"project": "myapp", "verb": "restart", "services": ["web", "db"]})
+                json!({"role": "admin", "project": "myapp", "verb": "restart", "services": ["web", "db"]})
             );
         }
 
@@ -18914,6 +18940,31 @@ nodes:
                     t.len() <= EXEC_ARGV_RECORD_MAX + '…'.len_utf8(),
                     "pad {pad}"
                 );
+            }
+        }
+
+        /// Every helper request of an exec carries the principal's role: an
+        /// operator's `admin`, a grant's a tenant confined to the container's
+        /// own project, never admin.
+        #[tokio::test]
+        async fn exec_carries_the_principals_role() {
+            let (_d, server, h) = exec_server(b"ok", b"", exited(0));
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert_eq!(out.0["container"], "authelia", "{}", out.0);
+            let Json(out) = principal::scope(
+                grant(project_rule(&["docker.exec"], "authelia")),
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["container"], "authelia", "{}", out.0);
+            let tenant = json!({"tenant": {"projects": ["authelia"]}});
+            for m in [Method::DockerExec, Method::DockerContainerDetail] {
+                let roles: Vec<Value> = h
+                    .calls_of(m)
+                    .iter()
+                    .map(|c| c.params["role"].clone())
+                    .collect();
+                assert_eq!(roles, [json!("admin"), tenant.clone()], "{m}");
             }
         }
 
@@ -24273,7 +24324,7 @@ nodes:
             assert_eq!(out.0["subvolume_id"], 310);
             assert_eq!(
                 h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
-                json!({"subvolume": pref("web")})
+                json!({"role": "admin", "subvolume": pref("web")})
             );
         }
 
@@ -24367,7 +24418,7 @@ nodes:
             assert_eq!(out.0["subvolume_id"], 300);
             assert_eq!(
                 h.calls_of(Method::BtrfsSubvolumeDelete)[0].params,
-                json!({"subvolume": pref("web"), "subvolume_id": 300})
+                json!({"role": "admin", "subvolume": pref("web"), "subvolume_id": 300})
             );
 
             h.on::<BtrfsSubvolumeDelete, _>(|_| {
@@ -24477,7 +24528,7 @@ nodes:
             assert_eq!(out.0["subvolume_id"], 320);
             assert_eq!(
                 h.calls_of(Method::BtrfsSnapshotDelete)[0].params,
-                json!({"snapshot": pref("web/.snapshots/pre-upgrade-20240101T000000")})
+                json!({"role": "admin", "snapshot": pref("web/.snapshots/pre-upgrade-20240101T000000")})
             );
         }
 

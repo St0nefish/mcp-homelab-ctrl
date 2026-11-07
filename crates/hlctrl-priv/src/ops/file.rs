@@ -1,6 +1,7 @@
 //! `file.read`, `file.write`, `file.attrs`, `file.remove`, `file.rename`
 //! (§11.4).
 
+use super::caller::Caller;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 
@@ -29,15 +30,30 @@ use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<FileRead, _>(move |ctx, p| read(&r, ctx, p));
+    d.register::<FileRead, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        read(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<FileWrite, _>(move |ctx, p| write(&r, ctx, p));
+    d.register::<FileWrite, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        write(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<FileAttrs, _>(move |ctx, p| attrs(&r, ctx, p));
+    d.register::<FileAttrs, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        attrs(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<FileRemove, _>(move |ctx, p| remove(&r, ctx, p));
+    d.register::<FileRemove, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        remove(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<FileRename, _>(move |ctx, p| rename(&r, ctx, p));
+    d.register::<FileRename, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        rename(&r, ctx, p)
+    });
 }
 
 /// `denied` for a read of write-only content (§8).

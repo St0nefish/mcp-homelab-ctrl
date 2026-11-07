@@ -10,6 +10,9 @@
     reason = "test fixtures are built with plain paths in a tempdir"
 )]
 
+#[path = "support/role.rs"]
+mod role_support;
+
 use std::io::{BufRead, Read, Write};
 use std::os::unix::ffi::OsStrExt;
 use std::os::unix::fs::{DirBuilderExt, MetadataExt, PermissionsExt};
@@ -255,7 +258,7 @@ fn req(id: u64, method: &str, params: Value) -> Vec<u8> {
     Request {
         id,
         method: method.into(),
-        params: params.as_object().cloned(),
+        params: role_support::as_admin(method, params).as_object().cloned(),
     }
     .to_line()
 }

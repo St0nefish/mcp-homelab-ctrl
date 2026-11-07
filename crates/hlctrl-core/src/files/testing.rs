@@ -74,6 +74,7 @@ pub async fn resolve_root(
         h,
         &inv,
         &cfg(),
+        crate::caller::CallerRole::Admin,
         "box4",
         &RootName::parse(root).expect("a root name"),
         &FileSelector::Relative(rel.into()),
@@ -124,7 +125,17 @@ pub async fn resolve(
 ) -> Result<ResolvedFile> {
     let root = format!("{}/{APPS}", fx.path().display());
     let inv = inventory(&root, None);
-    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+    resolve_matched(
+        h,
+        &inv,
+        &cfg(),
+        crate::caller::CallerRole::Admin,
+        matched(),
+        selector,
+        op,
+        false,
+    )
+    .await
 }
 
 /// A helper with one `projects = true` root at [`CANNED_ROOT`], every path
@@ -166,5 +177,15 @@ pub async fn resolve_canned(
     op: Operation,
 ) -> Result<ResolvedFile> {
     let inv = inventory(CANNED_ROOT, None);
-    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+    resolve_matched(
+        h,
+        &inv,
+        &cfg(),
+        crate::caller::CallerRole::Admin,
+        matched(),
+        selector,
+        op,
+        false,
+    )
+    .await
 }

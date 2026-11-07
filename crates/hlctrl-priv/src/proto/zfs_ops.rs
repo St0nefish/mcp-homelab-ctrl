@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::method::Method;
 use super::ops::Op;
+use super::role::Role;
 use super::types::{Account, ModeBits, NameError, PathRef, PreOpSlug, Stat};
 use crate::path::{DatasetName, is_dataset_component_char};
 
@@ -1242,6 +1243,8 @@ pub struct ZfsSnapshotParams {
     /// otherwise the policy's `snapshots.pre_ttl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<SnapshotTtl>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1288,6 +1291,8 @@ pub struct ZfsCreateParams {
     pub mode: Option<ModeBits>,
     #[serde(default)]
     pub props: BTreeMap<SetProp, String>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1331,6 +1336,8 @@ pub struct ZfsSetParams {
     pub dataset: Dataset,
     pub prop: SetProp,
     pub value: String,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `zfs.set` / `zfs.inherit`: the property before and after.
@@ -1357,6 +1364,8 @@ pub struct ZfsInherit;
 pub struct ZfsInheritParams {
     pub dataset: Dataset,
     pub prop: SetProp,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsInherit {
@@ -1372,6 +1381,8 @@ impl Op for ZfsInherit {
 #[serde(deny_unknown_fields)]
 pub struct DatasetParams {
     pub dataset: Dataset,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `zfs.share`.
@@ -1405,6 +1416,8 @@ pub struct ZfsRollbackParams {
     /// Exactly the snapshots of the same dataset newer than `snapshot`.
     #[serde(default)]
     pub destroy_later: Vec<SnapshotName>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1442,8 @@ pub struct ZfsDestroySnapshot;
 pub struct SnapshotParams {
     /// A `pre-*` snapshot.
     pub snapshot: SnapshotName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsDestroySnapshot {
@@ -1463,6 +1478,8 @@ pub struct ZfsRelease;
 pub struct ZfsReleaseParams {
     pub snapshot: SnapshotName,
     pub tag: HoldTag,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsRelease {
@@ -1505,6 +1522,8 @@ pub struct ZfsDestroyParams {
     pub dataset: Dataset,
     #[serde(default)]
     pub dry_run: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// A dry run's `{would_destroy, reclaim?, hidden}`; a real destroy's `{}`.
@@ -2236,13 +2255,13 @@ mod tests {
     #[test]
     fn create_props_decode_as_a_map_of_settable_props() {
         let p: ZfsCreateParams = serde_json::from_value(serde_json::json!({
-            "dataset": "tank/a", "props": {"compression": "lz4", "dredge:ttl": "7d"}
+            "dataset": "tank/a", "props": {"compression": "lz4", "dredge:ttl": "7d"}, "role": "admin"
         }))
         .unwrap();
         assert_eq!(p.props.len(), 2);
         assert!(
             serde_json::from_value::<ZfsCreateParams>(serde_json::json!({
-                "dataset": "tank/a", "props": {"mountpoint": "/x"}
+                "dataset": "tank/a", "props": {"mountpoint": "/x"}, "role": "admin"
             }))
             .is_err()
         );

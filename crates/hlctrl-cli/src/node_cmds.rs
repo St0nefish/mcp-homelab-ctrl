@@ -1680,6 +1680,7 @@ pub async fn execute(
                 env.runner.as_ref(),
                 env.inv,
                 env.cfg,
+                crate::CLI_CALLER,
                 &service,
                 node.as_deref(),
             )
@@ -1739,8 +1740,15 @@ pub async fn execute(
                 group: attrs.group.as_ref(),
                 holder: write_holder(HolderTool::Cli, "secret.set", reason.as_deref()),
             };
-            let written =
-                secret_set_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req).await?;
+            let written = secret_set_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                crate::CLI_CALLER,
+                matched,
+                req,
+            )
+            .await?;
             // The changelog records that a secret (or one env-file key) was
             // set, never which reference it came from or what it contained.
             let changelog = env
@@ -1797,9 +1805,15 @@ pub async fn execute(
                 replace,
                 holder: write_holder(HolderTool::Cli, "secret.generate", reason.as_deref()),
             };
-            let written =
-                secret_generate_matched(env.runner.as_ref(), env.inv, env.cfg, matched, req)
-                    .await?;
+            let written = secret_generate_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                crate::CLI_CALLER,
+                matched,
+                req,
+            )
+            .await?;
             let changelog = env
                 .log_as(
                     ChangeRecord {
@@ -1869,6 +1883,7 @@ pub async fn execute(
                 env.runner.as_ref(),
                 env.inv,
                 env.cfg,
+                crate::CLI_CALLER,
                 from_matched,
                 to_matched,
                 req,
@@ -2154,6 +2169,7 @@ pub async fn execute(
                 group.as_deref(),
                 mode.as_deref(),
                 &props,
+                crate::CLI_CALLER,
             )?;
             let (_, mgr, node) = dataset_target(
                 env,
@@ -2547,6 +2563,7 @@ pub async fn execute(
                     env.inv,
                     &env.cfg.deploy_user,
                     &m.node,
+                    crate::CLI_CALLER.role_for_label(&m.project),
                     container,
                     req,
                 ),
@@ -2620,6 +2637,7 @@ pub async fn execute(
                     env.inv,
                     &env.cfg.deploy_user,
                     &m.node,
+                    crate::CLI_CALLER,
                     project,
                     compose_service.clone(),
                     req,
@@ -2688,6 +2706,7 @@ pub async fn execute(
                 env.runner.as_ref(),
                 env.inv,
                 env.cfg,
+                crate::CLI_CALLER,
                 &service,
                 node.as_deref(),
             )
@@ -2738,6 +2757,7 @@ async fn file_selected(
         env.runner.as_ref(),
         env.inv,
         env.cfg,
+        crate::CLI_CALLER,
         address,
         selector,
         Operation::Mutate,
@@ -2962,6 +2982,7 @@ async fn dataset_target(
         dataset,
         node,
         need,
+        crate::CLI_CALLER,
     )
     .await?)
 }
@@ -2983,10 +3004,15 @@ async fn btrfs_node_target(
     node: Option<&str>,
     need: Capability,
 ) -> Result<(hlctrl_core::fs::btrfs::BtrfsManager, String)> {
-    Ok(
-        btrfs_target::resolve_btrfs_target(env.inv, &env.runner, &env.cfg.deploy_user, node, need)
-            .await?,
+    Ok(btrfs_target::resolve_btrfs_target(
+        env.inv,
+        &env.runner,
+        &env.cfg.deploy_user,
+        node,
+        need,
+        crate::CLI_CALLER,
     )
+    .await?)
 }
 
 /// An `invalid_input` error, typed as the tools' is.
@@ -7285,7 +7311,7 @@ mod btrfs_tests {
         assert_eq!(out["snapshot_dir"], "/mnt/data/web/.snapshots");
         assert_eq!(
             h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
-            json!({"subvolume": {"root": "data", "rel": "web"}})
+            json!({"subvolume": {"root": "data", "rel": "web"}, "role": "admin"})
         );
     }
 

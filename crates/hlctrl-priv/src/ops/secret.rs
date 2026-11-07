@@ -7,6 +7,7 @@
 //! `secret.generate` draws its value here and `secret.copy` reads its value
 //! here, so neither value ever crosses the wire.
 
+use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::os::fd::AsFd;
 use std::sync::Arc;
@@ -48,15 +49,30 @@ const ENV_FILE_MODE: u32 = 0o600;
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<SecretSet, _>(move |ctx, p| set(&r, ctx, p));
+    d.register::<SecretSet, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        set(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretEnvKeys, _>(move |_ctx, p| env_keys_op(&r, p));
+    d.register::<SecretEnvKeys, _>(move |_ctx, p| {
+        let _caller = Caller::of(&p.role);
+        env_keys_op(&r, p)
+    });
     let r = rt.clone();
-    d.register::<SecretEnvSet, _>(move |ctx, p| env_set(&r, ctx, p));
+    d.register::<SecretEnvSet, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        env_set(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretGenerate, _>(move |ctx, p| generate(&r, ctx, p));
+    d.register::<SecretGenerate, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        generate(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretCopy, _>(move |ctx, p| copy(&r, ctx, p));
+    d.register::<SecretCopy, _>(move |ctx, p| {
+        let _caller = Caller::of(&p.role);
+        copy(&r, ctx, p)
+    });
 }
 
 /// The secret's path: `<project dir>/secrets/<name>`, checked against the
@@ -877,7 +893,9 @@ fn copy(
     ctx: &mut CallContext<'_>,
     p: SecretCopyParams,
 ) -> Result<SecretPutResult, HelperError> {
-    let SecretCopyParams { from, to, replace } = p;
+    let SecretCopyParams {
+        from, to, replace, ..
+    } = p;
     check_slot(&from.name, from.key.as_ref(), "from")?;
     check_slot(&to.name, to.key.as_ref(), "to")?;
     if from.key.is_some() != to.key.is_some() {

@@ -337,7 +337,7 @@ mod tests {
                 .cloned()
                 .collect();
             keys.sort();
-            assert_eq!(keys, ["dataset", "slug"]);
+            assert_eq!(keys, ["dataset", "role", "slug"]);
             assert_eq!(calls[0].params["dataset"], "pool/app");
         }
 

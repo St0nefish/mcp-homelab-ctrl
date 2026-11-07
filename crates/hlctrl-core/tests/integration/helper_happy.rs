@@ -362,7 +362,7 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": "up"})),
+            &crate::helper_util::params_for::<ComposeRun>(json!({"project": "web", "verb": "up"})),
             None,
             &mut sink,
         )
@@ -394,7 +394,7 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(
+            &crate::helper_util::params_for::<ComposeRun>(
                 json!({"project": "web", "verb": {"kill": "KILL"}, "services": ["app"]}),
             ),
             None,
@@ -419,7 +419,9 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let e = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": {"kill": "KILL"}})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "web", "verb": {"kill": "KILL"}}),
+            ),
             None,
             &mut sink,
         )
@@ -430,7 +432,9 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": "down"})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "web", "verb": "down"}),
+            ),
             None,
             &mut sink,
         )
@@ -535,8 +539,13 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
 async fn zfs_manager(client: &hlctrl_core::priv_client::PrivClient) -> ZfsManager {
     let policy = client.policy().await.expect("meta.policy_get");
     let runner: Arc<dyn SshRunner> = helper::runner();
-    ZfsManager::new(runner, vm_node().host.clone(), helper::helper_user())
-        .with_guard(policy.guard().clone())
+    ZfsManager::new(
+        runner,
+        vm_node().host.clone(),
+        helper::helper_user(),
+        hlctrl_core::caller::CallerRole::Admin,
+    )
+    .with_guard(policy.guard().clone())
 }
 
 /// Destroys the dataset (forcibly, by `zfs`) on drop, so a failed assertion
@@ -720,7 +729,9 @@ async fn helper_zfs_nfs_share_unshare_destroy_under_the_unit() {
             .await
             .expect("lock.session on the dataset");
         let r = session
-            .call::<ZfsUnshare>(&crate::helper_util::params(json!({"dataset": ds})))
+            .call::<ZfsUnshare>(&crate::helper_util::params_for::<ZfsUnshare>(
+                json!({"dataset": ds}),
+            ))
             .await
             .unwrap_or_else(|e| panic!("zfs.unshare under the unit: {e:?}"));
         assert_eq!(r.previous_sharenfs, "on");
@@ -1216,7 +1227,9 @@ async fn helper_docker_container_detail_withholds_secret_env() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "envdetail", "verb": "up"})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "envdetail", "verb": "up"}),
+            ),
             None,
             &mut sink,
         )

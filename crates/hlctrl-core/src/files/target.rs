@@ -24,6 +24,8 @@
 //! Secret paths are refused for reads on top of all three; see
 //! [`crate::files::secrets`].
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::Role;
 use std::sync::Arc;
 
 use hlctrl_priv::proto::ErrorKind;
@@ -173,9 +175,18 @@ pub struct ResolvedFile {
     /// The redaction the node policy's `fs.redact` applies to this file, if
     /// any. Always `None` for the secret area, whose files are not served.
     pub redaction: Option<RedactSpec>,
+    /// Who the file was resolved for: every helper request about it carries
+    /// that caller's role.
+    pub caller: CallerRole,
 }
 
 impl ResolvedFile {
+    /// The wire role of a request about this file: the caller's, confined
+    /// for a tenant to the file's project (to none outside a project).
+    pub fn role(&self) -> Role {
+        self.caller.role_for(self.project.as_ref())
+    }
+
     /// The node's guard.
     pub fn guard(&self) -> &PathGuard {
         self.policy.guard()
@@ -292,17 +303,22 @@ fn invalid(e: impl std::fmt::Display) -> HlError {
 }
 
 /// Resolve `selector` for `service` and check it against `op`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
 pub async fn resolve_file(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
     selector: &FileSelector,
     op: Operation,
 ) -> Result<ResolvedFile> {
     let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
-    resolve_matched(runner, inv, cfg, matched, selector, op, false).await
+    resolve_matched(runner, inv, cfg, caller, matched, selector, op, false).await
 }
 
 /// [`resolve_file`] from an already discovered service: `matched` is what
@@ -312,11 +328,12 @@ pub async fn resolve_file_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     selector: &FileSelector,
     op: Operation,
 ) -> Result<ResolvedFile> {
-    resolve_matched(runner, inv, cfg, matched, selector, op, false).await
+    resolve_matched(runner, inv, cfg, caller, matched, selector, op, false).await
 }
 
 /// [`resolve_dir`] from an already discovered service; see
@@ -325,6 +342,7 @@ pub async fn resolve_dir_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     rel: Option<&str>,
 ) -> Result<ResolvedFile> {
@@ -332,6 +350,7 @@ pub async fn resolve_dir_matched(
         runner,
         inv,
         cfg,
+        caller,
         matched,
         &dir_selector(rel),
         Operation::Enumerate,
@@ -347,10 +366,15 @@ pub async fn resolve_dir_matched(
 /// refused. It is crate-private precisely so the choice cannot be made by an
 /// arbitrary caller: the public surface passes `false`, and only
 /// [`crate::files::secrets`] may pass `true`.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
 pub(crate) async fn resolve_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     selector: &FileSelector,
     op: Operation,
@@ -414,6 +438,7 @@ pub(crate) async fn resolve_matched(
     let path_ref = policy.path_ref_str(&requested)?;
     let resolved = client
         .call::<PathResolve>(&PathResolveParams {
+            role: caller.role_for([&project]),
             path: path_ref.clone(),
         })
         .await?;
@@ -457,6 +482,7 @@ pub(crate) async fn resolve_matched(
         policy,
         project_root,
         redaction,
+        caller,
     })
 }
 
@@ -481,16 +507,27 @@ pub async fn resolve_addressed(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     address: &FileAddress,
     selector: &FileSelector,
     op: Operation,
 ) -> Result<ResolvedFile> {
     match address {
         FileAddress::Service { service, node } => {
-            resolve_file(runner, inv, cfg, service, node.as_deref(), selector, op).await
+            resolve_file(
+                runner,
+                inv,
+                cfg,
+                caller,
+                service,
+                node.as_deref(),
+                selector,
+                op,
+            )
+            .await
         }
         FileAddress::Root { node, root } => {
-            resolve_root_file(runner, inv, cfg, node, root, selector, op).await
+            resolve_root_file(runner, inv, cfg, caller, node, root, selector, op).await
         }
     }
 }
@@ -515,10 +552,15 @@ pub const UNVALIDATED_COMPOSE_RULE: &str = "unvalidated_compose";
 /// directory under a projects root is still locked as the helper locks it,
 /// and a compose file is refused for a mutation
 /// ([`UNVALIDATED_COMPOSE_RULE`]): nothing could validate it.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's role is one of the call's own inputs, beside the rest"
+)]
 pub async fn resolve_root_file(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     node: &str,
     wanted: &RootName,
     selector: &FileSelector,
@@ -580,7 +622,9 @@ pub async fn resolve_root_file(
         });
     }
     let resolved = client
+        // The enclosing project is not known yet: a tenant is confined to none.
         .call::<PathResolve>(&PathResolveParams {
+            role: caller.role_outside_projects(),
             path: path_ref.clone(),
         })
         .await?;
@@ -663,6 +707,7 @@ pub async fn resolve_root_file(
         policy,
         project_root: root_path,
         redaction,
+        caller,
     })
 }
 
@@ -742,6 +787,7 @@ pub async fn resolve_dir(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
     rel: Option<&str>,
@@ -750,6 +796,7 @@ pub async fn resolve_dir(
         runner,
         inv,
         cfg,
+        caller,
         service,
         node,
         &dir_selector(rel),
@@ -1041,6 +1088,7 @@ mod tests {
                 &h,
                 &inv,
                 &testing::cfg(),
+                crate::caller::CallerRole::Admin,
                 "box4",
                 &root,
                 &FileSelector::Relative("a.txt".into()),
@@ -1191,6 +1239,7 @@ mod tests {
                     h,
                     inv,
                     &testing::cfg(),
+                    crate::caller::CallerRole::Admin,
                     "box4",
                     &RootName::parse(root).unwrap(),
                     &selector,
@@ -1456,6 +1505,7 @@ mod tests {
             &h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             testing::matched(),
             &FileSelector::Relative(".hlctrl.yaml".into()),
             Operation::Mutate,

@@ -137,7 +137,10 @@ impl BtrfsManager {
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let out = client
-            .call::<BtrfsSubvolumeCreate>(&BtrfsSubvolumeParams { subvolume })
+            .call::<BtrfsSubvolumeCreate>(&BtrfsSubvolumeParams {
+                role: self.role(),
+                subvolume,
+            })
             .await?;
         Ok(SubvolumeCreated {
             dataset: path.to_string(),
@@ -159,7 +162,10 @@ impl BtrfsManager {
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let c = client
-            .call::<BtrfsDestroyPreflight>(&BtrfsSubvolumeParams { subvolume })
+            .call::<BtrfsDestroyPreflight>(&BtrfsSubvolumeParams {
+                role: self.role(),
+                subvolume,
+            })
             .await?;
         Ok(SubvolumePreflight {
             backend: "btrfs",
@@ -191,11 +197,13 @@ impl BtrfsManager {
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let checked = client
             .call::<BtrfsDestroyPreflight>(&BtrfsSubvolumeParams {
+                role: self.role(),
                 subvolume: subvolume.clone(),
             })
             .await?;
         let out = client
             .call::<BtrfsSubvolumeDelete>(&BtrfsSubvolumeDeleteParams {
+                role: self.role(),
                 subvolume,
                 subvolume_id: checked.subvolume_id,
             })
@@ -218,7 +226,10 @@ impl BtrfsManager {
         let client = self.helper();
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let r = client
-            .call::<BtrfsSnapshots>(&BtrfsSubvolumeParams { subvolume })
+            .call::<BtrfsSnapshots>(&BtrfsSubvolumeParams {
+                role: self.role(),
+                subvolume,
+            })
             .await?;
         let now = now_secs();
         let dir = path.snapshot_dir();
@@ -264,6 +275,7 @@ impl BtrfsManager {
         let subvolume = self.write_ref(&client, path.as_norm()).await?;
         let taken = client
             .call::<BtrfsSnapshot>(&BtrfsSnapshotParams {
+                role: self.role(),
                 subvolume,
                 slug: slug.clone(),
             })
@@ -283,7 +295,10 @@ impl BtrfsManager {
         let client = self.helper();
         let snapshot = self.write_ref(&client, snapshot.as_norm()).await?;
         let out = client
-            .call::<BtrfsSnapshotDelete>(&BtrfsSnapshotDeleteParams { snapshot })
+            .call::<BtrfsSnapshotDelete>(&BtrfsSnapshotDeleteParams {
+                role: self.role(),
+                snapshot,
+            })
             .await?;
         Ok(out.subvolume_id)
     }
@@ -318,7 +333,12 @@ mod tests {
     }
 
     fn mgr(h: &FakeHelper) -> BtrfsManager {
-        BtrfsManager::new(Arc::new(h.clone()) as Arc<dyn SshRunner>, "host", "hlctrl")
+        BtrfsManager::new(
+            Arc::new(h.clone()) as Arc<dyn SshRunner>,
+            "host",
+            "hlctrl",
+            crate::caller::CallerRole::Admin,
+        )
     }
 
     fn sv(s: &str) -> SubvolumePath {
@@ -377,7 +397,7 @@ mod tests {
         assert_eq!(out.subvolume_id, Some(310));
         assert_eq!(
             h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
-            serde_json::json!({"subvolume": pref("web")})
+            serde_json::json!({"role": "admin", "subvolume": pref("web")})
         );
     }
 
@@ -415,7 +435,7 @@ mod tests {
         );
         assert_eq!(
             h.calls_of(Method::BtrfsSubvolumeDelete)[0].params,
-            serde_json::json!({"subvolume": pref("web"), "subvolume_id": 300})
+            serde_json::json!({"role": "admin", "subvolume": pref("web"), "subvolume_id": 300})
         );
     }
 
@@ -537,7 +557,7 @@ mod tests {
         assert_eq!(id, 301);
         assert_eq!(
             h.calls_of(Method::BtrfsSnapshotDelete)[0].params,
-            serde_json::json!({"snapshot": pref("web/.snapshots/pre-web-20240101T000000")})
+            serde_json::json!({"role": "admin", "snapshot": pref("web/.snapshots/pre-web-20240101T000000")})
         );
     }
 }

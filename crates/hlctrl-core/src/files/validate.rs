@@ -41,6 +41,7 @@ pub fn validate_local(kind: ContentKind, content: &str) -> Result<()> {
 pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<ConfigParams> {
     let file = resolved.compose_file()?;
     Some(ConfigParams {
+        role: resolved.role(),
         project: resolved.project.clone()?,
         candidate: Some(Candidate {
             file,

@@ -26,6 +26,26 @@ pub const HLCTRL_UID: u32 = 970;
 
 /// The account the helper suites connect as: `VM_HELPER_USER`, default
 /// `hlctrl`.
+/// The `admin` role, as the CLI and an operator session send it.
+pub fn admin() -> hlctrl_core::priv_client::proto::Role {
+    hlctrl_core::priv_client::proto::Role::Admin
+}
+
+/// A tenant confined to `projects`, with an empty allowance, as a grant
+/// session sends it.
+///
+/// # Panics
+///
+/// On a name that is not a project name, or a repeated one: a test bug.
+pub fn tenant(projects: &[&str]) -> hlctrl_core::priv_client::proto::Role {
+    use hlctrl_core::priv_client::proto::{ProjectSet, Role, types::ProjectName};
+    let names: Vec<ProjectName> = projects
+        .iter()
+        .map(|p| ProjectName::parse(p).expect("a project name"))
+        .collect();
+    Role::tenant(ProjectSet::try_from(names).expect("a project set"))
+}
+
 pub fn helper_user() -> String {
     std::env::var("VM_HELPER_USER").unwrap_or_else(|_| "hlctrl".to_string())
 }

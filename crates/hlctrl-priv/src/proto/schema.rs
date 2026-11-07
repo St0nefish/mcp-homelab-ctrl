@@ -492,6 +492,68 @@ mod tests {
         );
     }
 
+    /// `Method::takes_role` is exactly the set of ops whose params require
+    /// `role`, so a request of any of them without one fails to decode.
+    #[test]
+    fn role_is_required_exactly_where_takes_role_says() {
+        let doc = catalogue();
+        for m in Method::ALL {
+            let required = doc["ops"][m.as_str()]["params"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                required.contains(&json!("role")),
+                m.takes_role(),
+                "{m}: params require role iff takes_role"
+            );
+        }
+    }
+
+    /// A request that names everything but `role` is a `schema` error with
+    /// field `role`.
+    #[test]
+    fn a_missing_role_is_a_schema_error_naming_role() {
+        use super::super::error::ErrorKind;
+        use super::super::ops::parse_params;
+        fn missing<P: serde::de::DeserializeOwned + std::fmt::Debug>(params: Value) {
+            let Value::Object(mut map) = params else {
+                panic!("params are an object")
+            };
+            map.insert("role".into(), json!("admin"));
+            parse_params::<P>(Some(map.clone())).expect("decodes with a role");
+            map.remove("role");
+            let e = parse_params::<P>(Some(map)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Schema);
+            assert_eq!(e.data["field"], json!("role"), "{e:?}");
+        }
+        let path = json!({"root": "data", "rel": "app/compose.yaml"});
+        missing::<docker_ops::PsParams>(json!({"project": "app"}));
+        missing::<docker_ops::RunParams>(json!({"project": "app", "verb": "up"}));
+        missing::<docker_ops::LogsParams>(json!({"container": "app-web-1", "tail": 10}));
+        missing::<docker_ops::ContainerParams>(json!({"container": "app-web-1"}));
+        missing::<fs_ops::FileReadParams>(json!({"path": path, "max_bytes": 1024}));
+        missing::<fs_ops::PathStatParams>(json!({"path": path}));
+        missing::<zfs_ops::ZfsSetParams>(
+            json!({"dataset": "tank/app", "prop": "compression", "value": "lz4"}),
+        );
+        missing::<zfs_ops::DatasetParams>(json!({"dataset": "tank/app"}));
+        missing::<btrfs_ops::BtrfsSubvolumeParams>(json!({"subvolume": path}));
+    }
+
+    /// Every op that takes a role refuses an unknown member beside it.
+    #[test]
+    fn a_role_does_not_open_the_params_to_unknown_members() {
+        let doc = catalogue();
+        for m in Method::ALL.iter().filter(|m| m.takes_role()) {
+            assert_eq!(
+                doc["ops"][m.as_str()]["params"]["additionalProperties"],
+                json!(false),
+                "{m}"
+            );
+        }
+    }
+
     #[test]
     fn catalogue_names_every_method() {
         let doc = catalogue();

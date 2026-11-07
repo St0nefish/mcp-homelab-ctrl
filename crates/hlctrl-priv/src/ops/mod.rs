@@ -9,6 +9,7 @@
 //! ([`helper_error`]) and nowhere lower.
 
 pub mod btrfs;
+pub mod caller;
 pub mod compose;
 pub mod docker;
 pub mod file;

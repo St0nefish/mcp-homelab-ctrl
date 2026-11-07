@@ -1,0 +1,878 @@
+//! The caller's role (§4.3): the `role` member every op that judges or
+//! touches content carries in its params.
+//!
+//! The controller asserts it; the helper trusts it (whoever holds the
+//! controller's SSH key is already root-equivalent on the node). On the
+//! wire it is externally tagged, like `ComposeVerb::Kill`:
+//!
+//! - `"admin"`: the owner (OAuth operator sessions and the `hlctrl` CLI);
+//! - `{"tenant": {"projects": [..], "allowance": {..}}}`: a grant token,
+//!   with the projects it may touch and its resolved allowance.
+//!
+//! The member is required, so a request without it is a `schema` error
+//! naming `role`: a caller that does not say who it is fails closed.
+//!
+//! Every value is validated on decode, like the rest of [`super::types`]:
+//! no wildcard (`*`, `?`, `[`), no NUL or control character, bounded
+//! lengths, and every list at most [`ROLE_LIST_MAX`] entries. Nothing is
+//! sanitized.
+
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+
+use serde::{Deserialize, Deserializer, Serialize};
+
+use super::types::{NameError, ProjectName, ServiceName};
+
+/// The most entries any list (and the `services` map) of a role may hold.
+pub const ROLE_LIST_MAX: usize = 256;
+
+/// Who a request is made for.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Role {
+    /// The owner, as sysadmin.
+    Admin,
+    /// A grant token: confined to its projects and its allowance. Boxed:
+    /// the allowance is large and `admin` carries nothing.
+    Tenant(Box<TenantRole>),
+}
+
+impl Role {
+    /// A tenant confined to `projects`, with nothing allowed beyond them.
+    pub fn tenant(projects: ProjectSet) -> Self {
+        Role::Tenant(Box::new(TenantRole::new(projects, Allowance::default())))
+    }
+}
+
+/// A tenant's scope: the projects it may touch, and what it may use outside
+/// them.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct TenantRole {
+    projects: ProjectSet,
+    #[serde(default, skip_serializing_if = "Allowance::is_empty")]
+    allowance: Allowance,
+}
+
+impl TenantRole {
+    pub fn new(projects: ProjectSet, allowance: Allowance) -> Self {
+        Self {
+            projects,
+            allowance,
+        }
+    }
+
+    pub fn projects(&self) -> &ProjectSet {
+        &self.projects
+    }
+
+    pub fn allowance(&self) -> &Allowance {
+        &self.allowance
+    }
+}
+
+/// The projects a tenant may touch: at most [`ROLE_LIST_MAX`], no
+/// duplicate. Empty for a call that concerns no project: such a tenant is
+/// confined to no project at all.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "Vec<ProjectName>", into = "Vec<ProjectName>")]
+pub struct ProjectSet(BTreeSet<ProjectName>);
+
+impl ProjectSet {
+    /// The set holding `project` alone.
+    pub fn one(project: ProjectName) -> Self {
+        Self(BTreeSet::from([project]))
+    }
+
+    /// The empty set: a tenant confined to no project.
+    pub fn none() -> Self {
+        Self(BTreeSet::new())
+    }
+
+    pub fn contains(&self, project: &ProjectName) -> bool {
+        self.0.contains(project)
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = &ProjectName> {
+        self.0.iter()
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+/// Why a [`ProjectSet`] was refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum ProjectSetError {
+    #[error("projects: at most {ROLE_LIST_MAX} entries")]
+    TooMany,
+    #[error("projects: {0} is listed twice")]
+    Duplicate(ProjectName),
+}
+
+impl TryFrom<Vec<ProjectName>> for ProjectSet {
+    type Error = ProjectSetError;
+    fn try_from(v: Vec<ProjectName>) -> Result<Self, ProjectSetError> {
+        if v.len() > ROLE_LIST_MAX {
+            return Err(ProjectSetError::TooMany);
+        }
+        let mut set = BTreeSet::new();
+        for p in v {
+            if set.contains(&p) {
+                return Err(ProjectSetError::Duplicate(p));
+            }
+            set.insert(p);
+        }
+        Ok(Self(set))
+    }
+}
+
+impl From<ProjectSet> for Vec<ProjectName> {
+    fn from(s: ProjectSet) -> Self {
+        s.0.into_iter().collect()
+    }
+}
+
+/// What a tenant may use outside its projects: `all` applies to every
+/// service, `services` adds to one service (effective = `all` ∪
+/// `services[svc]`). The controller resolves it; the helper only validates
+/// and matches it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct Allowance {
+    #[serde(default, skip_serializing_if = "AllowanceFields::is_empty")]
+    pub all: AllowanceFields,
+    #[serde(
+        default,
+        skip_serializing_if = "BTreeMap::is_empty",
+        deserialize_with = "bounded_map"
+    )]
+    pub services: BTreeMap<ServiceName, AllowanceFields>,
+    /// Exec into (and a one-shot of) a privileged container.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub exec_privileged: bool,
+}
+
+impl Allowance {
+    /// Nothing allowed.
+    pub fn is_empty(&self) -> bool {
+        self.all.is_empty() && self.services.is_empty() && !self.exec_privileged
+    }
+
+    /// The fields that apply to `service`: `all`, and the service's own
+    /// entry when it has one. The caller unions them.
+    pub fn fields_for(&self, service: &ServiceName) -> [Option<&AllowanceFields>; 2] {
+        [Some(&self.all), self.services.get(service)]
+    }
+}
+
+/// One set of allowance fields. Every field is optional and omitted when
+/// empty.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceFields {
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub networks: Vec<NetworkName>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub volumes: Vec<VolumeGrant>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub binds: Vec<BindGrant>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub bind_classes: Vec<BindClassName>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub devices: Vec<DeviceName>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub gpu: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub cap_add: Vec<CapName>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub group_add: Vec<GroupName>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub privileged: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub host_network: bool,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub host_namespaces: Vec<NamespaceKind>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub security_opt: Vec<SecurityOpt>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub device_cgroup_rules: Vec<CgroupRule>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub log_drivers: Vec<LogDriverName>,
+    #[serde(default, skip_serializing_if = "ProxyTier::is_none")]
+    pub socket_proxy: ProxyTier,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub volume_drivers: Vec<VolumeDriverKind>,
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub network_drivers: Vec<NetworkDriverKind>,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub annotations: bool,
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub oom: bool,
+    /// The old `contains_secrets` exemptions, for a bind this same
+    /// allowance admits.
+    #[serde(default, skip_serializing_if = "is_false")]
+    pub secret_mounts: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub image: Option<ImageRef>,
+}
+
+impl AllowanceFields {
+    /// Nothing allowed.
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+fn is_false(b: &bool) -> bool {
+    !*b
+}
+
+/// A list of at most [`ROLE_LIST_MAX`] entries.
+fn bounded<'de, D, T>(d: D) -> Result<Vec<T>, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Deserialize<'de>,
+{
+    let v = Vec::<T>::deserialize(d)?;
+    if v.len() > ROLE_LIST_MAX {
+        return Err(serde::de::Error::custom(format!(
+            "at most {ROLE_LIST_MAX} entries"
+        )));
+    }
+    Ok(v)
+}
+
+/// A map of at most [`ROLE_LIST_MAX`] entries.
+fn bounded_map<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
+where
+    D: Deserializer<'de>,
+    K: Deserialize<'de> + Ord,
+    V: Deserialize<'de>,
+{
+    let m = BTreeMap::<K, V>::deserialize(d)?;
+    if m.len() > ROLE_LIST_MAX {
+        return Err(serde::de::Error::custom(format!(
+            "at most {ROLE_LIST_MAX} entries"
+        )));
+    }
+    Ok(m)
+}
+
+// ---------------------------------------------------------------------------
+// Newtypes
+// ---------------------------------------------------------------------------
+
+/// The rules every allowance string shares: non-empty, at most `max` bytes,
+/// no NUL or control character, no wildcard.
+fn common(s: &str, max: usize) -> Result<(), &'static str> {
+    if s.is_empty() {
+        return Err("must not be empty");
+    }
+    if s.len() > max {
+        return Err("too long");
+    }
+    if s.chars().any(char::is_control) {
+        return Err("must not contain NUL or control characters");
+    }
+    if s.contains(['*', '?', '[']) {
+        return Err("must not contain a wildcard (`*`, `?`, `[`)");
+    }
+    Ok(())
+}
+
+/// Declare a `String`-backed allowance newtype validated by `$validate` on
+/// decode, after [`common`] with `$max`.
+macro_rules! role_newtype {
+    ($(#[$meta:meta])* $name:ident, $what:literal, $max:expr, $validate:expr) => {
+        $(#[$meta])*
+        #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+        #[cfg_attr(test, derive(schemars::JsonSchema))]
+        #[serde(try_from = "String", into = "String")]
+        pub struct $name(String);
+
+        impl $name {
+            /// Parse a caller-supplied value.
+            ///
+            /// # Errors
+            ///
+            /// [`NameError`] naming the rule the value broke.
+            pub fn parse(s: &str) -> Result<Self, NameError> {
+                let check: fn(&str) -> Result<(), &'static str> = $validate;
+                common(s, $max)
+                    .and_then(|()| check(s))
+                    .map_err(|rule| NameError {
+                        what: $what,
+                        value: s.chars().take(128).collect(),
+                        rule,
+                    })?;
+                Ok(Self(s.to_string()))
+            }
+
+            pub fn as_str(&self) -> &str {
+                &self.0
+            }
+        }
+
+        impl TryFrom<String> for $name {
+            type Error = NameError;
+            fn try_from(s: String) -> Result<Self, NameError> {
+                Self::parse(&s)
+            }
+        }
+
+        impl From<$name> for String {
+            fn from(v: $name) -> String {
+                v.0
+            }
+        }
+
+        impl fmt::Display for $name {
+            fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str(&self.0)
+            }
+        }
+    };
+}
+
+fn docker_object(s: &str) -> Result<(), &'static str> {
+    if super::types::is_docker_object_name(s) {
+        Ok(())
+    } else {
+        Err("must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+    }
+}
+
+role_newtype!(
+    /// A docker network name, as docker lists one.
+    NetworkName,
+    "network name",
+    255,
+    docker_object
+);
+
+role_newtype!(
+    /// A docker volume name, as docker lists one.
+    VolumeName,
+    "volume name",
+    255,
+    docker_object
+);
+
+role_newtype!(
+    /// An absolute path in its one normalised spelling: no `..`, `.`, `//`
+    /// or trailing `/`. A value in any other spelling is refused, never
+    /// repaired.
+    AbsPath,
+    "absolute path",
+    4096,
+    |s| match crate::path::NormPath::parse(s) {
+        Ok(p) if p.to_string() == s => Ok(()),
+        Ok(_) => Err("must be normalised (no `.`, `//` or trailing `/`)"),
+        Err(_) => Err("must be an absolute path without `..`"),
+    }
+);
+
+role_newtype!(
+    /// A device: an absolute path under `/dev`, or a CDI name
+    /// (`vendor.com/class=name`).
+    DeviceName,
+    "device name",
+    255,
+    |s| {
+        if let Some(rest) = s.strip_prefix("/dev/") {
+            return match crate::path::NormPath::parse(s) {
+                Ok(p) if p.to_string() == s && !rest.is_empty() => Ok(()),
+                _ => Err("must be a normalised path under /dev"),
+            };
+        }
+        let Some((kind, name)) = s.split_once('=') else {
+            return Err("must be a path under /dev or a CDI name vendor/class=name");
+        };
+        let Some((vendor, class)) = kind.split_once('/') else {
+            return Err("must be a path under /dev or a CDI name vendor/class=name");
+        };
+        let part = |p: &str| {
+            !p.is_empty()
+                && p.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        };
+        if part(vendor) && part(class) && part(name) && !s.starts_with('-') {
+            Ok(())
+        } else {
+            Err("must be a path under /dev or a CDI name vendor/class=name")
+        }
+    }
+);
+
+role_newtype!(
+    /// A capability in its bare spelling (`NET_ADMIN`): one of
+    /// [`crate::policy::caps::CAPABILITIES`]. `ALL` is refused: an allowance
+    /// names each capability it grants.
+    CapName,
+    "capability",
+    32,
+    |s| {
+        if s.eq_ignore_ascii_case("ALL") || s.eq_ignore_ascii_case("CAP_ALL") {
+            return Err("`ALL` is not grantable; name each capability");
+        }
+        if crate::policy::caps::CAPABILITIES.contains(&s) {
+            Ok(())
+        } else {
+            Err("must be a capability in its bare upper-case spelling (NET_ADMIN)")
+        }
+    }
+);
+
+role_newtype!(
+    /// A supplementary group, by name or numeric id: 1–32 bytes of
+    /// `[A-Za-z0-9._-]`, not starting with `-` or `.`.
+    GroupName,
+    "group name",
+    32,
+    |s| {
+        if s.starts_with(['-', '.']) {
+            return Err("must not start with `-` or `.`");
+        }
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        {
+            Ok(())
+        } else {
+            Err("must match [A-Za-z0-9._-]{1,32}")
+        }
+    }
+);
+
+role_newtype!(
+    /// A `security_opt` entry (`apparmor=unconfined`,
+    /// `no-new-privileges:true`): printable ASCII without spaces.
+    SecurityOpt,
+    "security option",
+    256,
+    |s| {
+        if s.starts_with('-') {
+            return Err("must not start with `-`");
+        }
+        if s.chars().all(|c| c.is_ascii_graphic()) {
+            Ok(())
+        } else {
+            Err("must be printable ASCII without spaces")
+        }
+    }
+);
+
+role_newtype!(
+    /// A `device_cgroup_rules` entry: `<a|b|c> <major>:<minor> <rwm>`, with
+    /// numeric major and minor (a `*` is a wildcard and is refused).
+    CgroupRule,
+    "device cgroup rule",
+    64,
+    |s| {
+        let bad = "must be `<a|b|c> <major>:<minor> <rwm>`";
+        let mut parts = s.split(' ');
+        let (Some(kind), Some(dev), Some(access), None) =
+            (parts.next(), parts.next(), parts.next(), parts.next())
+        else {
+            return Err(bad);
+        };
+        let Some((major, minor)) = dev.split_once(':') else {
+            return Err(bad);
+        };
+        let num = |p: &str| !p.is_empty() && p.len() <= 10 && p.chars().all(|c| c.is_ascii_digit());
+        let access_ok = !access.is_empty()
+            && access.len() <= 3
+            && access.chars().all(|c| matches!(c, 'r' | 'w' | 'm'));
+        if matches!(kind, "a" | "b" | "c") && num(major) && num(minor) && access_ok {
+            Ok(())
+        } else {
+            Err(bad)
+        }
+    }
+);
+
+role_newtype!(
+    /// A logging driver name (`json-file`, `local`, `syslog`).
+    LogDriverName,
+    "log driver",
+    64,
+    |s| {
+        let mut chars = s.chars();
+        if chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+        {
+            Ok(())
+        } else {
+            Err("must match [A-Za-z0-9][A-Za-z0-9_.-]*")
+        }
+    }
+);
+
+role_newtype!(
+    /// An image reference (`repo[:tag][@digest]`): lower-case repository
+    /// path components, an optional tag and digest.
+    ImageRef,
+    "image reference",
+    255,
+    |s| {
+        if s.starts_with(['-', '/', ':', '@', '.']) {
+            return Err("must start with [A-Za-z0-9]");
+        }
+        if s.chars()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
+        {
+            Ok(())
+        } else {
+            Err("must be repo[:tag][@digest] of [A-Za-z0-9._/:@-]")
+        }
+    }
+);
+
+/// A named volume mount an allowance admits.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumeGrant {
+    pub name: VolumeName,
+    pub mode: Mode,
+}
+
+/// A bind mount an allowance admits: the source and everything beneath it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BindGrant {
+    pub source: AbsPath,
+    pub mode: Mode,
+}
+
+/// A mount's access: `rw` subsumes `ro`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum Mode {
+    Ro,
+    Rw,
+}
+
+impl Mode {
+    /// Whether a grant of `self` admits a mount of `wanted`.
+    pub fn admits(self, wanted: Mode) -> bool {
+        self == Mode::Rw || wanted == Mode::Ro
+    }
+}
+
+/// A compiled-in bind class.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BindClassName {
+    Gpu,
+    HostMetrics,
+    HostLogs,
+    DockerState,
+}
+
+/// A host namespace a service may join.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NamespaceKind {
+    Pid,
+    Ipc,
+    Uts,
+    Cgroup,
+    Userns,
+}
+
+/// The docker socket proxy tier an allowance admits.
+#[derive(
+    Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize,
+)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ProxyTier {
+    #[default]
+    None,
+    Read,
+    Write,
+}
+
+impl ProxyTier {
+    pub fn is_none(&self) -> bool {
+        *self == ProxyTier::None
+    }
+}
+
+/// A volume driver an allowance admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum VolumeDriverKind {
+    Nfs,
+    Cifs,
+}
+
+/// A network driver an allowance admits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum NetworkDriverKind {
+    Macvlan,
+    Ipvlan,
+}
+
+/// Test support: `params` with `"role": "admin"` added when `method` takes
+/// a role and `params` names none. A test about the role itself passes its
+/// own.
+#[cfg(test)]
+pub(crate) fn as_admin(method: &str, params: serde_json::Value) -> serde_json::Value {
+    let mut params = params;
+    let takes = super::Method::from_wire(method).is_some_and(super::Method::takes_role);
+    if let (true, Some(map)) = (takes, params.as_object_mut()) {
+        map.entry("role")
+            .or_insert_with(|| serde_json::json!("admin"));
+    }
+    params
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::{Value, json};
+
+    fn role(v: Value) -> Result<Role, String> {
+        serde_json::from_value(v).map_err(|e| e.to_string())
+    }
+
+    fn p(s: &str) -> ProjectName {
+        ProjectName::parse(s).unwrap()
+    }
+
+    #[test]
+    fn admin_is_a_bare_string() {
+        assert_eq!(serde_json::to_value(Role::Admin).unwrap(), json!("admin"));
+        assert_eq!(role(json!("admin")).unwrap(), Role::Admin);
+    }
+
+    #[test]
+    fn tenant_is_externally_tagged_and_round_trips() {
+        let mut allowance = Allowance::default();
+        allowance.all.networks = vec![NetworkName::parse("net-traefik").unwrap()];
+        allowance.all.cap_add = vec![CapName::parse("NET_ADMIN").unwrap()];
+        allowance.all.secret_mounts = true;
+        allowance.all.group_add = vec![GroupName::parse("video").unwrap()];
+        allowance.all.binds = vec![BindGrant {
+            source: AbsPath::parse("/srv/media").unwrap(),
+            mode: Mode::Ro,
+        }];
+        allowance.services.insert(
+            ServiceName::parse("web").unwrap(),
+            AllowanceFields {
+                host_network: true,
+                socket_proxy: ProxyTier::Read,
+                ..AllowanceFields::default()
+            },
+        );
+        allowance.exec_privileged = true;
+        let r = Role::Tenant(Box::new(TenantRole::new(
+            ProjectSet::try_from(vec![p("app"), p("db")]).unwrap(),
+            allowance,
+        )));
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(
+            wire,
+            json!({"tenant": {
+                "projects": ["app", "db"],
+                "allowance": {
+                    "all": {
+                        "networks": ["net-traefik"],
+                        "binds": [{"source": "/srv/media", "mode": "ro"}],
+                        "cap_add": ["NET_ADMIN"],
+                        "group_add": ["video"],
+                        "secret_mounts": true,
+                    },
+                    "services": {"web": {"host_network": true, "socket_proxy": "read"}},
+                    "exec_privileged": true,
+                },
+            }})
+        );
+        assert_eq!(role(wire).unwrap(), r);
+    }
+
+    #[test]
+    fn an_empty_allowance_is_omitted_and_defaults() {
+        let r = Role::tenant(ProjectSet::one(p("app")));
+        let wire = serde_json::to_value(&r).unwrap();
+        assert_eq!(wire, json!({"tenant": {"projects": ["app"]}}));
+        assert_eq!(role(wire).unwrap(), r);
+    }
+
+    #[test]
+    fn unknown_members_are_refused_at_every_level() {
+        for v in [
+            json!({"tenant": {"projects": ["app"], "extra": 1}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"extra": 1}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"extra": 1}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"services": {"web": {"extra": 1}}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"binds": [{"source": "/srv", "mode": "ro", "x": 1}]}}}}),
+            json!("root"),
+            json!({"owner": {}}),
+        ] {
+            assert!(role(v.clone()).is_err(), "{v}");
+        }
+        assert!(
+            role(json!({"tenant": {}}))
+                .unwrap_err()
+                .contains("projects")
+        );
+    }
+
+    #[test]
+    fn wildcards_are_refused() {
+        for v in [
+            json!({"tenant": {"projects": ["app*"]}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"networks": ["net-*"]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"volumes": [{"name": "v?", "mode": "rw"}]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"binds": [{"source": "/srv/[ab]", "mode": "ro"}]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"devices": ["/dev/video*"]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"device_cgroup_rules": ["c *:* rwm"]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"security_opt": ["label=*"]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"image": "ghcr.io/*"}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"services": {"we*": {}}}}}),
+        ] {
+            assert!(role(v.clone()).is_err(), "{v}");
+        }
+    }
+
+    #[test]
+    fn cap_add_all_is_refused() {
+        for cap in ["ALL", "all", "CAP_ALL"] {
+            let e = role(
+                json!({"tenant": {"projects": ["app"], "allowance": {"all": {"cap_add": [cap]}}}}),
+            )
+            .unwrap_err();
+            assert!(e.contains("not grantable"), "{cap}: {e}");
+        }
+        // Only the bare spelling of a known capability is accepted.
+        for cap in ["CAP_NET_ADMIN", "net_admin", "NOT_A_CAP"] {
+            assert!(CapName::parse(cap).is_err(), "{cap}");
+        }
+        assert!(CapName::parse("SYS_ADMIN").is_ok());
+    }
+
+    #[test]
+    fn paths_are_taken_in_their_one_spelling() {
+        assert!(AbsPath::parse("/srv/media").is_ok());
+        for s in [
+            "srv",
+            "/srv/",
+            "/srv//media",
+            "/srv/./media",
+            "/srv/../etc",
+            "",
+        ] {
+            assert!(AbsPath::parse(s).is_err(), "{s:?}");
+        }
+        assert!(DeviceName::parse("/dev/dri/renderD128").is_ok());
+        assert!(DeviceName::parse("nvidia.com/gpu=all").is_ok());
+        for s in ["/dev/", "/dev/../etc/shadow", "/etc/passwd", "gpu"] {
+            assert!(DeviceName::parse(s).is_err(), "{s:?}");
+        }
+    }
+
+    #[test]
+    fn project_sets_are_bounded_and_refuse_duplicates() {
+        assert!(role(json!({"tenant": {"projects": ["app", "app"]}})).is_err());
+        let many: Vec<String> = (0..=ROLE_LIST_MAX).map(|i| format!("p{i}")).collect();
+        assert!(role(json!({"tenant": {"projects": many}})).is_err());
+        let r = role(json!({"tenant": {"projects": []}})).unwrap();
+        let Role::Tenant(t) = r else { panic!() };
+        assert!(t.projects().is_empty());
+    }
+
+    #[test]
+    fn lists_are_bounded() {
+        let many: Vec<String> = (0..=ROLE_LIST_MAX).map(|i| format!("n{i}")).collect();
+        let e = role(
+            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"networks": many}}}}),
+        )
+        .unwrap_err();
+        assert!(e.contains("at most"), "{e}");
+    }
+
+    #[test]
+    fn cgroup_rules_and_modes() {
+        assert!(CgroupRule::parse("c 189:0 rwm").is_ok());
+        for s in ["c 189:0", "x 1:2 r", "c 1:2 rx", "c  1:2 r"] {
+            assert!(CgroupRule::parse(s).is_err(), "{s:?}");
+        }
+        assert!(Mode::Rw.admits(Mode::Ro));
+        assert!(Mode::Rw.admits(Mode::Rw));
+        assert!(Mode::Ro.admits(Mode::Ro));
+        assert!(!Mode::Ro.admits(Mode::Rw));
+    }
+}

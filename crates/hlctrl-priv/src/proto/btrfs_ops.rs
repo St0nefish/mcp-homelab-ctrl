@@ -4,6 +4,7 @@ use serde::{Deserialize, Serialize};
 
 use super::method::Method;
 use super::ops::{NoParams, Op};
+use super::role::Role;
 use super::types::{Mutated, PathRef, PreOpSlug};
 
 /// `btrfs.filesystems`: every btrfs filesystem the node knows.
@@ -176,6 +177,8 @@ impl Op for BtrfsSnapshot {
 pub struct BtrfsSnapshotParams {
     pub subvolume: PathRef,
     pub slug: PreOpSlug,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `snapshot` is `<subvolume>/.snapshots/pre-<slug>-<UTC YYYYmmddTHHMMSS>`.
@@ -219,6 +222,8 @@ impl Op for BtrfsSubvolumeCreate {
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSubvolumeParams {
     pub subvolume: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// The new subvolume. `subvolume_id` and `uuid` are what `btrfs subvolume
@@ -383,6 +388,8 @@ impl Op for BtrfsSubvolumeDelete {
 pub struct BtrfsSubvolumeDeleteParams {
     pub subvolume: PathRef,
     pub subvolume_id: u64,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// A deleted subvolume or snapshot. btrfs removes the directory at once and
@@ -410,6 +417,8 @@ impl Op for BtrfsSnapshotDelete {
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSnapshotDeleteParams {
     pub snapshot: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[cfg(test)]
@@ -428,7 +437,7 @@ mod tests {
     fn slug_grammar_is_enforced_on_decode() {
         let ok = |s: &str| {
             params::<BtrfsSnapshotParams>(
-                serde_json::json!({"subvolume": {"root": "data", "rel": "a"}, "slug": s}),
+                serde_json::json!({"subvolume": {"root": "data", "rel": "a"}, "slug": s, "role": "admin"}),
             )
         };
         assert!(ok("deploy-web_1.2").is_ok());
@@ -462,8 +471,10 @@ mod tests {
         assert!(params::<BtrfsUsageParams>(serde_json::json!({"mount": root})).is_err());
         assert!(params::<BtrfsSubvolumeShowParams>(serde_json::json!({"path": root})).is_err());
         assert!(
-            params::<BtrfsSnapshotParams>(serde_json::json!({"subvolume": root, "slug": "x"}))
-                .is_err()
+            params::<BtrfsSnapshotParams>(
+                serde_json::json!({"subvolume": root, "slug": "x", "role": "admin"})
+            )
+            .is_err()
         );
     }
 
