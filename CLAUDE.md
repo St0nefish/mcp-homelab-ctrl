@@ -77,9 +77,17 @@ MCP server that lets agents drive homelab ops.
 - `docker/mcp/` — Dockerfile for the
   `hlctrl-mcp` release image (built `FROM rust:<pinned>-alpine3.21`, explicit
   `COPY` list rather than full build context). The server runs as the
-  unprivileged `hlctrl-mcp` user, uid/gid 10001, `HOME=/home/hlctrl-mcp`
-  (volumes `/home/hlctrl-mcp/.ssh` and `/var/lib/hlctrl-mcp`); the smoke test
-  (`.gitea/scripts/smoke-test-image.sh`) asserts it is not root.
+  unprivileged `hlctrl-mcp` user, `HOME=/home/hlctrl-mcp` (volumes
+  `/home/hlctrl-mcp/.ssh` and `/var/lib/hlctrl-mcp`), uid/gid from build args
+  `HLCTRL_UID`/`HLCTRL_GID` (default 10001), moved at start to `PUID`/`PGID`
+  (linuxserver.io convention). The image has no `USER`: its entrypoint
+  (`docker/mcp/entrypoint.sh`, functions in `entrypoint-lib.sh`, tested by
+  `.gitea/scripts/tests/mcp-entrypoint-test.sh`) starts as root, refuses id 0
+  or an invalid or taken id, chowns only the image-owned dirs, and
+  `su-exec`s the server; under `user:` it execs the server unchanged. The
+  entrypoint files are in `image-src-key.sh`'s inputs and re-included by the
+  `.dockerignore`. The smoke test (`.gitea/scripts/smoke-test-image.sh`)
+  asserts the default, `PUID`/`PGID`, `PUID=0` and `--user` starts.
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
   the other crates. `integration/scripts/provision-helper.sh` installs the static

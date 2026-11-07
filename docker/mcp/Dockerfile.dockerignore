@@ -1,6 +1,6 @@
 # Named Dockerfile.dockerignore so Docker 23+ picks it up automatically when
 # building with `-f docker/mcp/Dockerfile` from the workspace root context.
-# The Dockerfile only needs: Cargo.toml, Cargo.lock, crates/**
+# The Dockerfile only needs: Cargo.toml, Cargo.lock, crates/**, the entrypoint files
 #
 # NOTE: target/ is a symlink -> /path/to/homelab-ctrl/target on this
 # workstation; Docker's build context walker follows symlinks. Excluding it here
@@ -13,6 +13,9 @@ target/
 .gitea/
 .rumdl_cache/
 docker/
+# ...except the entrypoint the runtime stage copies in.
+!docker/mcp/entrypoint.sh
+!docker/mcp/entrypoint-lib.sh
 docs/
 *.md
 rustfmt.toml

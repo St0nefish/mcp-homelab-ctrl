@@ -127,7 +127,7 @@ jobs:
           fi
           shellcheck --version
           shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh .gitea/scripts/tests/*.sh \
-            packaging/ansible/hlctrl-priv/files/*.sh
+            packaging/ansible/hlctrl-priv/files/*.sh docker/mcp/*.sh
 
       # The pipeline scripts' own tests (canned inputs, no network, no docker daemon).
       - name: Script tests

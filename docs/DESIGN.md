@@ -1179,7 +1179,7 @@ node it meant to reach.
   node is then "unknown" again and re-pinned without complaint, which is
   indistinguishable from an attacker substituting a key.
 - **Where the store lives.** By default OpenSSH resolves
-  `$HOME/.ssh/known_hosts`; in the release image, which runs as uid 10001 with
+  `$HOME/.ssh/known_hosts`; in the release image, which runs as `PUID` (default 10001) with
   `HOME=/home/hlctrl-mcp`, that is `/home/hlctrl-mcp/.ssh`,
   which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
   overrides the path for the session pool.

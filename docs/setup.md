@@ -299,41 +299,72 @@ The runtime image is Alpine with `openssh-client`, `git`, `git-crypt`, `curl` an
 1Password CLI. The 1Password layer is x86_64-only, so the image does not build for arm64 as
 written.
 
-The server runs as the unprivileged user `hlctrl-mcp`, uid and gid **10001**, never as root.
-What it reads and writes at run time:
+The server runs as the unprivileged user `hlctrl-mcp`, never as root. Its uid and gid are
+**`PUID` / `PGID`** (environment, read at start), defaulting to the ids the image was built
+with: build args `HLCTRL_UID` / `HLCTRL_GID`, default **10001**. Set `PUID` / `PGID` to the
+host account that owns your secrets and volumes (often your own uid, `id -u`) and the image
+adapts to it; nothing has to be chowned to 10001. To bake other ids in instead, add
+`--build-arg HLCTRL_UID=<uid> --build-arg HLCTRL_GID=<gid>` to the build above.
 
-| Path | What | Owner the image gives it |
+The image has no `USER`: it starts as root, and its entrypoint
+(`docker/mcp/entrypoint.sh`) then
+
+- refuses to start (non-zero exit, a `refusing to start:` line on stderr) when `PUID` or
+  `PGID` is set to anything but a decimal number in 1..2147483647 without a leading zero.
+  `0` is refused: the server never runs as root. An id that another user or group in the
+  image already holds (for example gid 100, Alpine's `users`, or uid/gid 65534, `nobody`) is
+  refused too;
+- moves the `hlctrl-mcp` user and group to those ids when they differ from the image's;
+- hands the paths below that the image owns to `PUID:PGID`, recursively, when their top
+  directory is owned by anyone else (a start that changes nothing walks no tree);
+- execs the server as `PUID:PGID` with no supplementary groups, as PID 1.
+
+What the server reads and writes at run time:
+
+| Path | What | Owner |
 |---|---|---|
-| `/home/hlctrl-mcp` (`HOME`) | default config and state clones (`$HOME/.local/share/hlctrl/`), the 1Password CLI's config directory | `10001:10001`, 0700 |
-| `/home/hlctrl-mcp/.ssh` (a declared `VOLUME`) | `known_hosts` when `SSH_KNOWN_HOSTS_FILE` is unset | `10001:10001`, 0700 |
-| `/var/lib/hlctrl-mcp` (a declared `VOLUME`) | `HOMELAB_MCP_STATE_DIR` | `10001:10001`, 0700 |
+| `/home/hlctrl-mcp` (`HOME`) | the 1Password CLI's config directory, and the two below | `PUID:PGID` (the entrypoint sets it), 0700 |
+| `/home/hlctrl-mcp/.ssh` (a declared `VOLUME`) | `known_hosts` when `SSH_KNOWN_HOSTS_FILE` is unset | `PUID:PGID` (the entrypoint sets it), 0700 |
+| `/home/hlctrl-mcp/.local/share/hlctrl` | the default config and state clones | `PUID:PGID` (the entrypoint sets it) |
+| `HOMELAB_MCP_STATE_DIR` (the image's `/var/lib/hlctrl-mcp`, a declared `VOLUME`) | grants, audit log, sandboxes | `PUID:PGID` (the entrypoint sets it), 0700 |
 | `/tmp/homelab-ctrl-mux-<pid>` | ssh ControlMaster sockets; created by the server, 0700 | the server's uid |
-| `/run/secrets/*` | the `_FILE` secrets and `SSH_IDENTITY_FILE` | the host file's own (Stage 3.2) |
+| `/run/secrets/*` | the `_FILE` secrets and `SSH_IDENTITY_FILE` | the host file's own (Stage 3.2); never chowned |
 
-A new named volume starts with the image directory's owner and mode. A bind mount, an
-existing volume, or a git working tree you mount at `HL_CONFIG_REPO` / `HL_STATE_REPO` keeps
-its own owner, and must be owned by uid 10001: git refuses a working tree owned by another
-uid, and the server cannot write a directory it does not own. Do not override the user
-(`user:` in compose, `--user`): ssh refuses to run for a uid with no entry in the image's
-passwd file.
+The entrypoint changes owners only, never modes. It chowns nothing else: a git working tree
+you mount at an `HL_CONFIG_REPO` / `HL_STATE_REPO` outside `$HOME/.local/share/hlctrl`, a
+`SSH_KNOWN_HOSTS_FILE` outside `$HOME/.ssh` and every secret keep their own owner, and must
+be owned by `PUID` (git refuses a working tree owned by another uid, and the server cannot
+write a directory it does not own). A read-only mount inside the chowned directories must
+already be owned by `PUID:PGID`, or the chown fails and the container stops. One of those
+directories that is a symlink stops the container rather than being followed. Moving the
+user rewrites `/etc/passwd`, so a container with a read-only root filesystem must use the
+built-in ids (no `PUID` / `PGID`, or ones equal to them).
+
+`user:` in compose (`--user`) still works, with the image's own ids only (`user:
+"10001:10001"` for the default build, e.g. under a runtime that enforces `runAsNonRoot`): the
+entrypoint then execs the server unchanged and ignores `PUID` / `PGID`, nothing is chowned,
+and the table's paths must already be owned by that uid. ssh refuses to run for a uid with
+no entry in the image's passwd file, so another uid fails. `docker exec` into the container
+runs as root unless given `--user`.
 
 Gate: `docker image inspect hlctrl-mcp:local` exits 0. The image is exercised in Stage 3.3.
 
 ### 3.2 Secrets and files (HUMAN)
 
-Put each on the host, outside git, **owned by uid and gid 10001, mode 0400**, and mount them
-as Docker secrets or files:
+Put each on the host, outside git, **owned by the server's uid and gid (`PUID` / `PGID`,
+Stage 3.1), mode 0400**, and mount them as Docker secrets or files. With `PUID` / `PGID` set to
+the host account that already owns the files, only the mode needs setting:
 
 ```bash
-chown 10001:10001 ./secrets/*
+chown "$PUID:$PGID" ./secrets/*     # skip when they are already yours and PUID is your uid
 chmod 0400 ./secrets/*
 ```
 
 A compose secret with a `file:` source is a bind mount: the file keeps its host owner and
 mode inside the container, and compose ignores the long syntax's `uid`, `gid` and `mode` for
 it (Docker documents them as implemented only for an `environment:` source). A root-owned
-0400 file is therefore unreadable to the server. The SSH key in particular must be owned by
-uid 10001 and readable by nobody else: ssh ignores a private key of its own uid that its
+0400 file is therefore unreadable to the server, and the entrypoint never chowns
+`/run/secrets`. The SSH key in particular must be owned by `PUID` and readable by nobody else: ssh ignores a private key of its own uid that its
 group or others can read. Every secret setting also has a `_FILE` form (preferred under
 compose); setting both forms of one variable stops the server.
 
@@ -358,6 +389,8 @@ services:
     ports:
       - "127.0.0.1:8080:8080"       # put a TLS reverse proxy in front; the server has no TLS
     environment:
+      PUID: "1000"                  # the host uid that owns ./secrets and the volumes (Stage 3.1)
+      PGID: "1000"
       HOMELAB_MCP_TOKEN_FILE: /run/secrets/mcp_token
       HL_CONFIG_URL: https://git.example.org/acme/homelab-ctrl-config.git
       HL_CONFIG_TOKEN_FILE: /run/secrets/config_token
@@ -441,13 +474,16 @@ nodes that run in config-repo mode, syncs their policies to the helpers; a state
 pulls the state clone. GitHub-style
 signatures are not supported; Forgejo compatibility is **Untested**.
 
-### 3.5 Moving an existing deployment to the uid 10001 image (HUMAN)
+### 3.5 Moving an existing deployment to the non-root image (HUMAN)
 
 For a deployment whose container ran an image that ran as root, with `~/.ssh` at
-`/root/.ssh`. Everything it wrote is root-owned and must be handed to uid 10001 before the
-new image starts. **Untested** as a whole; each step is plain Docker and coreutils. Work on
-the Docker host, in the compose project's directory; `hlctrl-mcp` below is the compose
-service name.
+`/root/.ssh`. Everything it wrote is root-owned. Pick the host account the server should run
+as (usually the one that owns the compose project and its `./secrets`, `id -u` / `id -g`)
+and set it as `PUID` / `PGID`: the entrypoint then hands the `~/.ssh` volume, the state
+directory and the default clones to it on first start (Stage 3.1), so only what lives
+outside those paths is chowned by hand. **Untested** as a whole; each step is plain Docker
+and coreutils. Work on the Docker host, in the compose project's directory; `hlctrl-mcp`
+below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not 0).
 
 1. Record what is mounted where, before anything is recreated:
 
@@ -466,50 +502,43 @@ service name.
    docker compose stop hlctrl-mcp
    ```
 
-3. **known_hosts.** For a named volume (the compose example's `ssh`, which Docker names
-   `<project>_ssh`):
-
-   ```bash
-   docker run --rm -v <project>_ssh:/v alpine:3.21 sh -c \
-     'chown -R 10001:10001 /v && chmod 700 /v && { [ ! -e /v/known_hosts ] || chmod 600 /v/known_hosts; }'
-   ```
-
-   For a bind mount, run the same `chown`/`chmod` on the host path. For an anonymous volume,
-   copy it into a named one first, then chown it as above:
+3. **known_hosts.** A named volume or a bind mount on `/root/.ssh` is only re-mounted at
+   `/home/hlctrl-mcp/.ssh` (step 7); the entrypoint chowns it. An anonymous volume is copied
+   into a named one first (the compose example's `ssh`, which Docker names `<project>_ssh`):
 
    ```bash
    docker run --rm -v <anonymous id>:/old -v <project>_ssh:/v alpine:3.21 cp -a /old/. /v/
    ```
 
-   If `SSH_KNOWN_HOSTS_FILE` names a file on another mount, chown that file and its
-   directory to `10001:10001` (directory 0700, file 0600).
-4. **State directory** (only when `HOMELAB_MCP_STATE_DIR` is set). The SQLite database and its
-   `-wal` / `-shm` files are all under it:
+   If `SSH_KNOWN_HOSTS_FILE` names a file outside `~/.ssh`, chown that file and its
+   directory to `$PUID:$PGID` (directory 0700, file 0600): the entrypoint does not.
+4. **State directory** (only when `HOMELAB_MCP_STATE_DIR` is set): nothing to do. The
+   entrypoint chowns the directory `HOMELAB_MCP_STATE_DIR` names, with the SQLite database and
+   its `-wal` / `-shm` files, on first start.
+5. **Secrets.** Every file under `secrets:` and the SSH key must be owned by `$PUID` with mode
+   0400; the entrypoint never touches `/run/secrets`. When they are already owned by the
+   account you picked, only the mode:
 
    ```bash
-   docker run --rm -v <project>_state:/v alpine:3.21 sh -c 'chown -R 10001:10001 /v && chmod 700 /v'
-   ```
-
-   (or the same `chown -R` / `chmod` on the host path of a bind mount).
-5. **Secrets.** Every file under `secrets:` and the SSH key:
-
-   ```bash
-   chown 10001:10001 ./secrets/*
+   chown "$PUID:$PGID" ./secrets/*   # only if they belong to someone else
    chmod 0400 ./secrets/*
    ```
 
 6. **Clones.** A clone at the default path lived in the old container's writable layer and
    is cloned again from `HL_CONFIG_URL` / `HL_STATE_URL` under
    `/home/hlctrl-mcp/.local/share/hlctrl/` on first start; nothing to do. A clone you mount
-   at `HL_CONFIG_REPO` / `HL_STATE_REPO`: `chown -R 10001:10001` it on the host or in its
-   volume. An `HL_CONFIG_REPO` / `HL_STATE_REPO` that names a path under `/root` must be
-   changed: `/root` is unreadable to the server.
+   under `/home/hlctrl-mcp/.local/share/hlctrl` is chowned by the entrypoint; one mounted
+   anywhere else: `chown -R "$PUID:$PGID"` it on the host or in its volume. An
+   `HL_CONFIG_REPO` / `HL_STATE_REPO` that names a path under `/root` must be changed: `/root`
+   is unreadable to the server.
 7. **`compose.yaml`.** In the `hlctrl-mcp` service:
+   - `environment:` gains `PUID: "<uid>"` and `PGID: "<gid>"`;
    - `volumes:` `- ssh:/root/.ssh` becomes `- ssh:/home/hlctrl-mcp/.ssh`;
    - `SSH_KNOWN_HOSTS_FILE: /root/.ssh/known_hosts` becomes
      `SSH_KNOWN_HOSTS_FILE: /home/hlctrl-mcp/.ssh/known_hosts`; any other variable naming a
      path under `/root` moves the same way;
-   - remove any `user:` line;
+   - remove any `user:` line (with one, the entrypoint ignores `PUID` / `PGID` and chowns
+     nothing);
    - an anonymous volume copied in step 3 is now mounted by name (`ssh:` under the top-level
      `volumes:`).
 8. Start the new image:
@@ -519,17 +548,20 @@ service name.
    ```
 
 9. Verify:
-   - `docker compose exec hlctrl-mcp id` prints `uid=10001(hlctrl-mcp) gid=10001(hlctrl-mcp)`;
+   - `docker compose exec hlctrl-mcp grep -E '^(Uid|Gid):' /proc/1/status` shows `$PUID` and
+     `$PGID` in every column (`docker compose exec` itself runs as root; PID 1 is the server);
    - the Stage 3.3 gate: `/healthz` `status` is `ok`;
-   - `docker compose logs hlctrl-mcp` shows `state database opened` (when the state directory
-     is set) and no `Permission denied`, `UNPROTECTED PRIVATE KEY FILE` or `bad permissions`;
+   - `docker compose logs hlctrl-mcp` shows no `refusing to start`, the entrypoint's
+     `chown -R` lines for the paths it handed over, `state database opened` (when the state
+     directory is set) and no `Permission denied`, `UNPROTECTED PRIVATE KEY FILE` or
+     `bad permissions`;
    - one read tool against each node (`homelab_status`, or `hlctrl nodes` from the CLI)
      succeeds, and `wc -l` of `known_hosts` in the volume is the same as before the move (a
      longer file means a node was pinned again rather than matched);
    - with grants in use, the grant-admin tools still list the existing grants.
 
 To roll back, restore the previous image tag and the step 7 edits. A root process reads the
-uid 10001 files, so nothing needs to be chowned back.
+`$PUID` files, so nothing needs to be chowned back.
 
 ## Stage 4: connect an agent
 
