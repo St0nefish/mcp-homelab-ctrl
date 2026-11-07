@@ -94,6 +94,27 @@ pub async fn resolve_root_as(
     .await
 }
 
+/// Resolve the absolute `path` on `box4` for `caller`, as `homelab_file_*`
+/// with `node` alone does.
+pub async fn resolve_abs_as(
+    h: &FakeHelper,
+    caller: crate::caller::CallerRole,
+    path: &str,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let inv = inventory("/unused", None);
+    crate::files::target::resolve_absolute_file(
+        h,
+        &inv,
+        &cfg(),
+        caller,
+        "box4",
+        &FileSelector::Relative(path.into()),
+        op,
+    )
+    .await
+}
+
 /// One enabled node, `box4`, with `docker_root` and an optional
 /// `filesystem`.
 pub fn inventory(docker_root: &str, filesystem: Option<&str>) -> Inventory {

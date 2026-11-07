@@ -34,7 +34,9 @@ use hlctrl_priv::proto::docker_ops::{
 };
 use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
 use hlctrl_priv::proto::ops::{Holder, LockKey, LockKind, LockMode};
-use hlctrl_priv::proto::types::{Kind, LockName, PathRef, ProjectName, RelPath, RootName};
+use hlctrl_priv::proto::types::{
+    FsAbsPath, FsPathRef, Kind, LockName, PathRef, ProjectName, RelPath, RootName,
+};
 
 use crate::config::Config;
 use crate::discovery::{resolve_target, which};
@@ -60,10 +62,10 @@ pub enum FileSelector {
     Env,
 }
 
-/// How a file request names where its path is relative to: a service
-/// (found by discovery; its compose project's directory), or a policy root
-/// of one named node. A path is relative either way; an absolute path is
-/// never accepted.
+/// How a file request names where its path is: relative to a service's
+/// directory (found by discovery; its compose project's directory), relative
+/// to a policy root of one named node, or (an admin's alone) absolute on one
+/// named node.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum FileAddress {
     /// A path relative to the service's project directory.
@@ -74,16 +76,28 @@ pub enum FileAddress {
     /// A path relative to policy root `root` of node `node`. The root name
     /// is a lookup key into the node's policy, never trusted beyond that.
     Root { node: String, root: RootName },
+    /// An absolute path on node `node`, with neither a service nor a root
+    /// named: the admin's form for host files outside the roots (`/etc/...`).
+    /// A path inside a root is resolved as that root's path; a tenant is
+    /// refused (`denied`, rule [`ABS_PATH_RULE`]) before any node is asked.
+    Absolute { node: String },
 }
 
+/// The rule id of a tenant's absolute path, the helper's own
+/// (`hlctrl_priv::ops::ABS_PATH`).
+pub const ABS_PATH_RULE: &str = "abs_path";
+
 impl FileAddress {
-    /// The address a request's `service`, `root` and `node` name: exactly
-    /// one of `service` and `root`, and `root` only with `node`.
+    /// The address a request's `service`, `root` and `node` name: at most
+    /// one of `service` and `root`, and `root` only with `node`. Neither,
+    /// with `node`, is [`FileAddress::Absolute`]: the path must then be
+    /// absolute, which resolution checks.
     ///
     /// # Errors
     ///
-    /// [`HlError::InvalidInput`] for both, neither, `root` without `node`,
-    /// or a `root` that is not a well-formed root name ([`RootName`]).
+    /// [`HlError::InvalidInput`] for both, for neither without `node`, for
+    /// `root` without `node`, or a `root` that is not a well-formed root name
+    /// ([`RootName`]).
     pub fn parse(service: Option<&str>, root: Option<&str>, node: Option<&str>) -> Result<Self> {
         match (service, root) {
             (Some(service), None) => Ok(Self::Service {
@@ -102,11 +116,17 @@ impl FileAddress {
             (Some(_), Some(_)) => Err(HlError::InvalidInput {
                 message: "give either `service` or `root`, not both".to_string(),
             }),
-            (None, None) => Err(HlError::InvalidInput {
-                message: "give `service` (a path relative to its directory) or `root` and `node` \
-                          (a path relative to that policy root)"
-                    .to_string(),
-            }),
+            (None, None) => match node {
+                Some(node) => Ok(Self::Absolute {
+                    node: node.to_string(),
+                }),
+                None => Err(HlError::InvalidInput {
+                    message: "give `service` (a path relative to its directory), `root` and \
+                              `node` (a path relative to that policy root), or `node` alone (an \
+                              absolute path on it)"
+                        .to_string(),
+                }),
+            },
         }
     }
 
@@ -114,7 +134,7 @@ impl FileAddress {
     pub fn node(&self) -> Option<&str> {
         match self {
             Self::Service { node, .. } => node.as_deref(),
-            Self::Root { node, .. } => Some(node),
+            Self::Root { node, .. } | Self::Absolute { node } => Some(node),
         }
     }
 }
@@ -123,7 +143,8 @@ impl FileAddress {
 #[derive(Debug, Clone)]
 pub struct ResolvedFile {
     /// The service the caller named; for a root-addressed path, the
-    /// enclosing project's name or, outside any project, the root's name.
+    /// enclosing project's name or, outside any project, the root's name;
+    /// for a path outside every root, the node's name.
     /// The pre-write snapshot's slug.
     pub service: String,
     /// The compose project the path lies in, as the helper resolves it:
@@ -151,10 +172,11 @@ pub struct ResolvedFile {
     pub user: String,
     /// The project's directory on the node. Outside any project: the
     /// top-level directory under a projects root the path lies in, or the
-    /// root itself.
+    /// root itself; `/` for a path outside every root.
     pub service_dir: String,
-    /// [`service_dir`](Self::service_dir) as the helper names it.
-    pub dir_ref: PathRef,
+    /// [`service_dir`](Self::service_dir) as the helper names it; `None` for
+    /// a path outside every root, which has no root to name it by.
+    pub dir_ref: Option<PathRef>,
     /// Whether [`dir_ref`](Self::dir_ref)'s root is a `projects` root: the
     /// helper locks a mutation's top-level directory there, and nowhere
     /// else.
@@ -164,13 +186,15 @@ pub struct ResolvedFile {
     /// The file itself. For a file that does not exist yet, its parent
     /// exists and this is the parent plus the requested name.
     pub path: String,
-    /// [`path`](Self::path) as the helper names it.
-    pub path_ref: PathRef,
+    /// [`path`](Self::path) as the helper names it: by its root, or (a
+    /// path outside every root, an admin's) absolute.
+    pub path_ref: FsPathRef,
     pub exists: bool,
     /// The node's policy: its guard evaluates further paths (a listing
     /// filters its entries through it), and its roots name them.
     pub policy: Arc<NodePolicy>,
-    /// The policy root the project lives in, for containment checks on further paths.
+    /// The policy root the project lives in, for containment checks on
+    /// further paths; `/` for a path outside every root.
     pub project_root: String,
     /// The redaction the node policy's `fs.redact` applies to this file, if
     /// any. Always `None` for the secret area, whose files are not served.
@@ -200,7 +224,8 @@ impl ResolvedFile {
     /// [`HlError::InvalidInput`] when the directory name is not a valid lock
     /// name (the helper would refuse it too).
     pub fn project_lock(&self) -> Result<LockKey> {
-        let name = LockName::parse(self.dir_ref.rel.first()).map_err(invalid)?;
+        let dir = self.root_dir()?;
+        let name = LockName::parse(dir.rel.first()).map_err(invalid)?;
         Ok(LockKey {
             kind: LockKind::Project,
             name: name.as_str().to_ascii_lowercase(),
@@ -228,10 +253,45 @@ impl ResolvedFile {
     ///
     /// As [`project_lock`](Self::project_lock).
     pub fn write_locks(&self) -> Result<Vec<LockKey>> {
-        if self.project.is_some() || (self.projects_root && !self.dir_ref.rel.is_root()) {
+        let in_top_dir = self.dir_ref.as_ref().is_some_and(|d| !d.rel.is_root());
+        if self.project.is_some() || (self.projects_root && in_top_dir) {
             return Ok(vec![self.project_lock()?]);
         }
         Ok(Vec::new())
+    }
+
+    /// The absolute path, when the file lies outside every policy root: an
+    /// admin's absolute address. Its writes ask approval
+    /// (`write_outside_roots`) and take no pre-write snapshot.
+    pub fn outside_roots(&self) -> Option<&FsAbsPath> {
+        match &self.path_ref {
+            FsPathRef::Abs(a) => Some(a),
+            FsPathRef::Root(_) => None,
+        }
+    }
+
+    /// [`dir_ref`](Self::dir_ref), for the callers that need a root.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a path outside every root.
+    pub fn root_dir(&self) -> Result<&PathRef> {
+        self.dir_ref.as_ref().ok_or_else(|| HlError::InvalidInput {
+            message: format!("{} lies outside every policy root", self.path),
+        })
+    }
+
+    /// [`path_ref`](Self::path_ref) in the root form.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a path outside every root.
+    pub fn root_path_ref(&self) -> Result<&PathRef> {
+        self.path_ref
+            .as_root()
+            .ok_or_else(|| HlError::InvalidInput {
+                message: format!("{} lies outside every policy root", self.path),
+            })
     }
 
     /// The connection a mutation of this path runs on: a session holding
@@ -260,14 +320,14 @@ impl ResolvedFile {
     /// The file's path relative to the project directory, when it lies
     /// beneath it.
     pub fn rel_in_dir(&self) -> Option<RelPath> {
-        if self.path_ref.root != self.dir_ref.root {
+        let (path_ref, dir_ref) = (self.path_ref.as_root()?, self.dir_ref.as_ref()?);
+        if path_ref.root != dir_ref.root {
             return None;
         }
-        let rest = self
-            .path_ref
+        let rest = path_ref
             .rel
             .as_str()
-            .strip_prefix(self.dir_ref.rel.as_str())?
+            .strip_prefix(dir_ref.rel.as_str())?
             .strip_prefix('/')?;
         RelPath::parse(rest).ok()
     }
@@ -282,17 +342,20 @@ impl ResolvedFile {
 
     /// Where a pre-write snapshot is resolved from: the file itself when it
     /// exists, otherwise its parent (which [`resolve_file`] found to exist).
-    pub fn snapshot_anchor(&self) -> PathRef {
+    /// `None` outside every root: no dataset the node policy knows holds the
+    /// path, so nothing is snapshotted.
+    pub fn snapshot_anchor(&self) -> Option<PathRef> {
+        let (path_ref, dir_ref) = (self.path_ref.as_root()?, self.dir_ref.as_ref()?);
         if self.exists {
-            return self.path_ref.clone();
+            return Some(path_ref.clone());
         }
-        match self.path_ref.rel.parent() {
+        Some(match path_ref.rel.parent() {
             Some(rel) => PathRef {
-                root: self.path_ref.root.clone(),
+                root: path_ref.root.clone(),
                 rel,
             },
-            None => self.dir_ref.clone(),
-        }
+            None => dir_ref.clone(),
+        })
     }
 }
 
@@ -489,11 +552,11 @@ pub(crate) async fn resolve_matched(
         host,
         user,
         service_dir,
-        dir_ref: located.dir,
+        dir_ref: Some(located.dir),
         projects_root,
         compose_files: located.files,
         path,
-        path_ref,
+        path_ref: path_ref.into(),
         exists: resolved.exists,
         policy,
         project_root,
@@ -551,6 +614,204 @@ pub async fn resolve_addressed(
         FileAddress::Root { node, root } => {
             resolve_root_file(runner, inv, cfg, caller, node, root, selector, op).await
         }
+        FileAddress::Absolute { node } => {
+            resolve_absolute_file(runner, inv, cfg, caller, node, selector, op).await
+        }
+    }
+}
+
+/// Resolve `selector`, an absolute path on `node`, and check it against
+/// `op`: the admin's form for host files outside the roots.
+///
+/// - A tenant is refused (`denied`, rule [`ABS_PATH_RULE`]) before any node
+///   is asked.
+/// - The path must be absolute in its one spelling ([`FsAbsPath`]); `""`
+///   (what a listing of `/` leaves once its trailing `/` is taken) is `/`.
+/// - A path at or beneath a policy root is that root's path: it resolves
+///   through [`resolve_root_file`], with everything that implies (project,
+///   lock, validation, pre-write snapshot).
+/// - Any other path is checked early ([`check_outside_roots`]), resolved by
+///   the helper with every symlink refused, and judged again on the path it
+///   reports. It lies in no project, takes no lock and no snapshot.
+pub async fn resolve_absolute_file(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    node: &str,
+    selector: &FileSelector,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let raw = match selector {
+        FileSelector::Relative(p) => p.as_str(),
+        FileSelector::Compose | FileSelector::Env => {
+            return Err(HlError::InvalidInput {
+                message: "the `compose` and `env` targets name a service's files; with `node` \
+                          alone, give an absolute `path`"
+                    .to_string(),
+            });
+        }
+    };
+    require_admin_for_absolute(caller.kind())?;
+    let abs = parse_absolute(raw)?;
+    let client = crate::node_ops::node_client(runner, inv, &cfg.deploy_user, node)?;
+    let host = inv
+        .get(node)
+        .map(|e| e.ssh_host.clone())
+        .ok_or_else(|| HlError::UnknownNode {
+            node: node.to_string(),
+        })?;
+    let user = cfg.deploy_user.clone();
+    let policy = client.policy().await?;
+
+    let requested = abs.to_string();
+    let norm = NormPath::parse(&requested).map_err(invalid)?;
+    if let Some((root, rel)) = root_containing(&policy, &norm) {
+        let rel = if rel.is_empty() {
+            RelPath::ROOT.to_string()
+        } else {
+            rel
+        };
+        return resolve_root_file(
+            runner,
+            inv,
+            cfg,
+            caller,
+            node,
+            &root,
+            &FileSelector::Relative(rel),
+            op,
+        )
+        .await;
+    }
+    check_outside_roots(policy.guard(), &requested, op)?;
+    let resolved = client
+        .call::<PathResolve>(&PathResolveParams {
+            role: caller.role_outside_projects(),
+            path: FsPathRef::Abs(abs.clone()),
+        })
+        .await?;
+    if resolved.kind == Some(Kind::Symlink) {
+        return Err(HlError::denied_by(
+            "symlink",
+            format!(
+                "{} is a symbolic link; file tools never follow one, so name its target",
+                resolved.abs_path
+            ),
+        ));
+    }
+    let path = resolved.abs_path;
+    check_outside_roots(policy.guard(), &path, op)?;
+    if op == Operation::Mutate && is_compose_name(abs.rel()) {
+        return Err(HlError::denied_by(
+            UNVALIDATED_COMPOSE_RULE,
+            format!(
+                "{path} is named as a compose file but lies in no compose project, so it \
+                 could not be validated; write a project's compose file through its service"
+            ),
+        ));
+    }
+    let redaction = NormPath::parse(&path)
+        .ok()
+        .and_then(|norm| policy.guard().redaction_for(&norm).cloned());
+    Ok(ResolvedFile {
+        service: node.to_string(),
+        project: None,
+        project_unknown: None,
+        project_claimants: Vec::new(),
+        node: node.to_string(),
+        host,
+        user,
+        service_dir: "/".to_string(),
+        dir_ref: None,
+        projects_root: false,
+        compose_files: Vec::new(),
+        path,
+        path_ref: FsPathRef::Abs(abs),
+        exists: resolved.exists,
+        policy,
+        project_root: "/".to_string(),
+        redaction,
+        caller,
+    })
+}
+
+/// Refuse the absolute form to a tenant (`denied`, rule [`ABS_PATH_RULE`]),
+/// as the helper does: it is an admin's form.
+///
+/// # Errors
+///
+/// [`HlError::Denied`] for a tenant.
+pub fn require_admin_for_absolute(caller: CallerKind) -> Result<()> {
+    match caller {
+        CallerKind::Admin => Ok(()),
+        CallerKind::Tenant => Err(HlError::denied_by(
+            ABS_PATH_RULE,
+            "an absolute path is an admin form; address the file by its service or root",
+        )),
+    }
+}
+
+/// A caller's absolute path in its one spelling. `""` is `/` (a listing of
+/// `/` reaches here with its trailing `/` taken).
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a relative path or any other spelling.
+pub fn parse_absolute(raw: &str) -> Result<FsAbsPath> {
+    let raw = if raw.is_empty() { "/" } else { raw };
+    FsAbsPath::parse(raw).map_err(|e| HlError::InvalidInput {
+        message: format!(
+            "{e}; with neither `service` nor `root`, `path` is an absolute path on `node`"
+        ),
+    })
+}
+
+/// The policy root `path` lies at or beneath, and the rest of the path
+/// below it (empty for the root itself).
+fn root_containing(policy: &NodePolicy, path: &NormPath) -> Option<(RootName, String)> {
+    policy.roots().iter().find_map(|(name, root)| {
+        let base = root.path.components();
+        let comps = path.components();
+        (comps.len() >= base.len() && comps[..base.len()] == *base)
+            .then(|| (name.clone(), comps[base.len()..].join("/")))
+    })
+}
+
+/// The early checks of an admin's path outside every root, before and after
+/// the helper resolves it: the pseudo-filesystems (`pseudo_fs`), the secret
+/// names (`secret_name`), a write inside a snapshot directory
+/// (`snapshot_dir`), and the guard's outside-the-roots rule
+/// ([`PathGuard::evaluate_outside_roots`]: every block, no allow entry
+/// needed). The helper judges the same rules again and is authoritative.
+///
+/// # Errors
+///
+/// [`HlError::Denied`] naming the rule.
+pub fn check_outside_roots(guard: &PathGuard, path: &str, op: Operation) -> Result<()> {
+    let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
+        message: format!("invalid path {path}: {e}"),
+    })?;
+    if hlctrl_priv::floor::in_pseudo_fs(&norm) {
+        return Err(HlError::denied_by(
+            hlctrl_priv::floor::FloorRule::PseudoFs.id(),
+            format!("{path} is under /proc, /sys or /dev, which no file tool reads or writes"),
+        ));
+    }
+    if let Some((rule, reason)) =
+        crate::files::secrets::read_denied("/", false, path, op, CallerKind::Admin)
+    {
+        return Err(HlError::denied_by(
+            rule.id(),
+            format!("{path} is a secret path ({reason})"),
+        ));
+    }
+    match guard.evaluate_outside_roots(Target::Path(&norm), op) {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(HlError::Denied {
+            data: Default::default(),
+            message: reason.to_string(),
+        }),
     }
 }
 
@@ -740,11 +1001,11 @@ pub async fn resolve_root_file(
         host,
         user,
         service_dir,
-        dir_ref,
+        dir_ref: Some(dir_ref),
         projects_root,
         compose_files,
         path,
-        path_ref,
+        path_ref: path_ref.into(),
         exists: resolved.exists,
         policy,
         project_root: root_path,
@@ -979,8 +1240,8 @@ fn join_relative(dir: &str, rel: &str) -> Result<String> {
     if rel.starts_with('/') {
         return Err(HlError::InvalidInput {
             message: format!(
-                "path must be relative (to the service directory, or to the root); \
-                 absolute paths are not accepted: {rel}"
+                "path must be relative (to the service directory, or to the root); an \
+                 absolute path is given with `node` alone, and no `service` or `root`: {rel}"
             ),
         });
     }
@@ -1047,7 +1308,7 @@ mod tests {
         .expect("resolves");
         assert!(!r.exists);
         assert!(r.compose_file().is_none());
-        assert_eq!(r.snapshot_anchor().rel.as_str(), "myapp/conf");
+        assert_eq!(r.snapshot_anchor().unwrap().rel.as_str(), "myapp/conf");
         assert_eq!(r.rel_in_dir().unwrap().as_str(), "conf/new.yml");
     }
 
@@ -1106,7 +1367,7 @@ mod tests {
     // ---- root-addressed paths ----------------------------------------------
 
     #[test]
-    fn a_file_address_is_exactly_one_of_service_and_root() {
+    fn a_file_address_is_at_most_one_of_service_and_root() {
         assert_eq!(
             FileAddress::parse(Some("web"), None, None).unwrap(),
             FileAddress::Service {
@@ -1123,7 +1384,8 @@ mod tests {
         );
         for (service, root, node) in [
             (Some("web"), Some("work"), Some("box4")),
-            (None, None, Some("box4")),
+            // Neither, with no node: there is no node to take a path on.
+            (None, None, None),
             (None, Some("work"), None),
             // A malformed root name is refused at parse, before any lookup.
             (None, Some("Work"), Some("box4")),
@@ -1191,11 +1453,11 @@ mod tests {
             .expect("resolves");
         let root = format!("{}/{WORK}", fx.path().display());
         assert_eq!(r.path, format!("{root}/runs/out/a.txt"));
-        assert_eq!(r.path_ref.rel.as_str(), "runs/out/a.txt");
+        assert_eq!(r.path_ref.rel().as_str(), "runs/out/a.txt");
         assert!(r.exists);
         assert_eq!(r.project, None);
         assert!(!r.projects_root);
-        assert!(r.dir_ref.rel.is_root());
+        assert!(r.root_dir().unwrap().rel.is_root());
         assert_eq!(r.service_dir, root);
         assert_eq!(r.project_root, root);
         assert_eq!(r.service, "work");
@@ -1219,7 +1481,7 @@ mod tests {
             let r = testing::resolve_root_as(&h, caller, "work", ".", Operation::Enumerate)
                 .await
                 .expect("the root lists");
-            assert!(r.path_ref.rel.is_root());
+            assert!(r.path_ref.rel().is_root());
             assert_eq!(r.path, format!("{}/{WORK}", fx.path().display()));
         }
         let err = testing::resolve_root_as(&h, tenant(), "work", "", Operation::Mutate)
@@ -1229,7 +1491,7 @@ mod tests {
         let r = testing::resolve_root(&h, "work", "", Operation::Mutate)
             .await
             .expect("an admin's change of the root resolves");
-        assert!(r.path_ref.rel.is_root());
+        assert!(r.path_ref.rel().is_root());
     }
 
     /// A write under a plain root runs without a session: there is no lock
@@ -1272,6 +1534,155 @@ mod tests {
         );
         assert!(h.calls_of(Method::LockSession).is_empty());
         assert!(h.calls_of(Method::FileWrite).iter().all(|c| !c.in_session));
+    }
+
+    #[test]
+    fn node_alone_is_the_absolute_form() {
+        assert_eq!(
+            FileAddress::parse(None, None, Some("box4")).unwrap(),
+            FileAddress::Absolute {
+                node: "box4".into()
+            }
+        );
+        assert!(FileAddress::parse(None, None, None).is_err());
+        assert!(matches!(
+            FileAddress::parse(Some("web"), None, Some("box4")).unwrap(),
+            FileAddress::Service { .. }
+        ));
+    }
+
+    /// An admin's absolute path outside every root resolves beneath the
+    /// host's `/`: no project, no lock, no snapshot, its own spelling.
+    #[tokio::test]
+    async fn an_admin_reads_and_writes_outside_the_roots_by_absolute_path() {
+        let Some(fx) = testing::roots_fixture(|t| {
+            std::fs::create_dir_all(t.join("host")).unwrap();
+            std::fs::write(t.join("host/app.conf"), "x\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = || crate::caller::CallerRole::Admin;
+        let r = testing::resolve_abs_as(&h, admin(), "/etc/passwd", Operation::Read)
+            .await
+            .expect("an admin reads /etc");
+        assert_eq!(r.path, "/etc/passwd");
+        assert_eq!(r.outside_roots().unwrap().to_string(), "/etc/passwd");
+        assert!(r.exists && r.project.is_none() && r.dir_ref.is_none());
+
+        let conf = format!("{}/host/app.conf", fx.path().display());
+        let r = testing::resolve_abs_as(&h, admin(), &conf, Operation::Mutate)
+            .await
+            .expect("an admin's write outside the roots resolves");
+        assert!(r.outside_roots().is_some());
+        assert!(r.write_locks().unwrap().is_empty());
+        assert!(r.snapshot_anchor().is_none());
+        assert!(r.rel_in_dir().is_none());
+        let entry = testing::inventory("/unused", None)
+            .get("box4")
+            .unwrap()
+            .clone();
+        let holder = crate::files::apply::write_holder(
+            crate::files::apply::HolderTool::Cli,
+            "file.write",
+            None,
+        );
+        let change = crate::files::apply::write_file(
+            &h,
+            &entry,
+            &r,
+            crate::files::apply::Precondition::Content("x\n"),
+            "y\n",
+            &crate::files::attrs::AttrRequest::default(),
+            holder,
+        )
+        .await
+        .expect("written");
+        assert!(change.snapshot.is_none(), "{change:?}");
+        assert_eq!(
+            std::fs::read_to_string(fx.path().join("host/app.conf")).unwrap(),
+            "y\n"
+        );
+
+        // `/` lists; its trailing `/` taken, it reaches resolution as "".
+        let r = testing::resolve_abs_as(&h, admin(), "", Operation::Enumerate)
+            .await
+            .expect("/ lists");
+        assert_eq!(r.path, "/");
+        let listed = crate::files::list::list_dir(&h, &r, None).await.unwrap();
+        assert!(
+            listed.entries.iter().any(|e| e.path == "/etc"),
+            "{listed:?}"
+        );
+    }
+
+    /// A path inside a root is that root's; a tenant, the pseudo-filesystems,
+    /// a secret name and a spelling other than the one are refused.
+    #[tokio::test]
+    async fn the_absolute_form_maps_into_roots_and_refuses_what_the_helper_refuses() {
+        let Some(fx) = testing::roots_fixture(|t| {
+            std::fs::write(t.join(WORK).join("a.txt"), "a\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = || crate::caller::CallerRole::Admin;
+        let inside = format!("{}/{WORK}/a.txt", fx.path().display());
+        let r = testing::resolve_abs_as(&h, admin(), &inside, Operation::Mutate)
+            .await
+            .expect("resolves as the root's path");
+        assert!(r.outside_roots().is_none());
+        assert_eq!(r.root_path_ref().unwrap().root.as_str(), "work");
+        assert_eq!(r.path_ref.rel().as_str(), "a.txt");
+
+        let tenant = crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let before = h.calls_of(Method::PathResolve).len();
+        let err = testing::resolve_abs_as(&h, tenant, &inside, Operation::Read)
+            .await
+            .unwrap_err();
+        assert_eq!(rule_of(&err), Some(ABS_PATH_RULE), "{err:?}");
+        assert_eq!(
+            h.calls_of(Method::PathResolve).len(),
+            before,
+            "no node asked"
+        );
+
+        for (path, rule) in [
+            ("/proc/self/status", "pseudo_fs"),
+            ("/dev/null", "pseudo_fs"),
+            ("/srv/x/acme.json", "secret_name"),
+            ("/run/secrets/db", "run_secrets"),
+        ] {
+            let err = testing::resolve_abs_as(&h, admin(), path, Operation::Read)
+                .await
+                .unwrap_err();
+            // The guard's own refusal (`/run/secrets`) is `denied` without a
+            // rule id; the floor's name theirs.
+            assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
+            if rule != "run_secrets" {
+                assert_eq!(rule_of(&err), Some(rule), "{path}: {err:?}");
+            }
+        }
+        let err = testing::resolve_abs_as(&h, admin(), "/srv/.zfs/x", Operation::Mutate)
+            .await
+            .unwrap_err();
+        assert_eq!(rule_of(&err), Some("snapshot_dir"), "{err:?}");
+        for bad in ["etc/passwd", "/etc/", "/etc//passwd", "/etc/../x"] {
+            let err = testing::resolve_abs_as(&h, admin(), bad, Operation::Read)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{bad}: {err:?}"
+            );
+        }
+        let err = testing::resolve_abs_as(&h, admin(), "/srv/x/compose.yaml", Operation::Mutate)
+            .await
+            .unwrap_err();
+        assert!(
+            matches!(err, HlError::NotFound { .. } | HlError::Denied { .. }),
+            "{err:?}"
+        );
     }
 
     #[tokio::test]
@@ -1385,7 +1796,7 @@ mod tests {
             .expect("resolves");
         assert_eq!(r.project.as_ref().unwrap().as_str(), "inner");
         assert_eq!(r.service, "inner");
-        assert_eq!(r.dir_ref.rel.as_str(), "grp/inner");
+        assert_eq!(r.root_dir().unwrap().rel.as_str(), "grp/inner");
         assert_eq!(r.service_dir, format!("{}/grp/inner", testing::CANNED_ROOT));
         // One of its compose files: a write is validated as through the
         // service.
@@ -1412,7 +1823,7 @@ mod tests {
             .expect("resolves");
         assert_eq!(r.project, None);
         assert!(r.projects_root);
-        assert_eq!(r.dir_ref.rel.as_str(), "corpus");
+        assert_eq!(r.root_dir().unwrap().rel.as_str(), "corpus");
         assert_eq!(r.service, "apps");
         let locks = r.write_locks().unwrap();
         assert_eq!(locks.len(), 1);

@@ -24,7 +24,7 @@ mix settings with inline secrets are served **masked** instead of denied (§3.5)
 ## 1. Scope
 
 In scope: any file under a root of the node policy that the path guard admits,
-named one of two ways:
+and, for an admin, a host file outside the roots, named one of three ways:
 
 - **By service.** `service` (+`node?`) and a path relative to the service's
   project directory, found by discovery and `compose.locate`.
@@ -33,8 +33,19 @@ named one of two ways:
   (a test corpus, a run's output, configuration a sibling stack reads) are
   reachable this way. The root name is a lookup key into the policy the
   node's helper reports; the `compose` and `env` keywords need a service.
+- **By absolute path (admin only).** `node` alone and an absolute path in
+  its one spelling (`hlctrl_priv::proto::types::FsAbsPath`; the wire form
+  `{"abs"}`, §2). A grant is refused before anything is resolved, and the
+  helper refuses a tenant's (`abs_path`). A path at or beneath a policy root
+  is resolved as that root's path, with everything the root form implies.
+  Any other path is a host file: an admin reads and lists it outright; every
+  change asks approval first (trigger `write_outside_roots`, §7), takes no
+  lock, and takes no pre-write snapshot (`snapshot: null`), since no dataset
+  the policy knows holds it. Its change is recorded in the changelog like
+  any other.
 
-A path is relative either way; an absolute path is never accepted. A
+Under the first two a path is relative; an absolute path is `invalid_input`
+there. A
 root-addressed path in a projects root belongs to the compose project whose
 directory holds it (`compose.discover`, the deepest such directory), and is
 locked, validated and granted as that project's; a path in no project has no
@@ -50,8 +61,8 @@ Out of scope:
 
 - **Services whose files an external git-driven deploy overwrites.** An on-node
   edit to one is lost at the next deploy. Nothing detects or guards this.
-- Anything outside the node policy's roots.
-- An absolute path.
+- Anything outside the node policy's roots, for a tenant.
+- `/proc`, `/sys` and `/dev`, for every caller (`pseudo_fs`).
 
 ---
 
@@ -694,6 +705,11 @@ exec and the secret generate and copy, which ask when a trigger fires) or
 - **`root_itself`.** `homelab_file_attrs` on a policy root itself asks an
   admin (trigger `root_itself`; `never` lets it run unasked): a root's owner
   and mode decide who reaches everything under it. A tenant is refused it.
+- **`write_outside_roots`.** A change of a host file outside every root
+  (the absolute form) asks an admin: a write, edit, attrs, remove,
+  directory create or remove, or rename, once per call for every such path
+  (`never` lets it run unasked). A read or listing never asks. The CLI asks
+  nothing, as for every approval.
 - **The file tools' triggers.** The compose-content triggers that would ask
   about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
   need the rendered items the node helper does not report yet; until then a

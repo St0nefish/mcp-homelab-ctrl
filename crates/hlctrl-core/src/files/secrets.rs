@@ -690,10 +690,11 @@ pub async fn secret_set_matched(
     let mut session = client
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
+    let dir_ref = resolved.root_dir()?;
     let anchor = if exists {
         path_ref.clone()
     } else {
-        resolved.dir_ref.clone()
+        dir_ref.clone()
     };
     let snapshot = capture(
         &mut session,
@@ -702,7 +703,7 @@ pub async fn secret_set_matched(
         &resolved.policy,
         &resolved.service,
         &anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await?;
 
@@ -1245,7 +1246,8 @@ async fn pre_write_snapshot(
     path_ref: &hlctrl_priv::proto::types::PathRef,
     exists: bool,
 ) -> Result<Option<Vec<String>>> {
-    let anchor = if exists { path_ref } else { &resolved.dir_ref };
+    let dir_ref = resolved.root_dir()?;
+    let anchor = if exists { path_ref } else { dir_ref };
     capture(
         session,
         entry,
@@ -1253,7 +1255,7 @@ async fn pre_write_snapshot(
         &resolved.policy,
         &resolved.service,
         anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await
 }

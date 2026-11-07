@@ -236,7 +236,7 @@ pub async fn commit(
         .call_streaming::<FileWrite>(
             &FileWriteParams {
                 role: resolved.role(),
-                path: resolved.path_ref.clone().into(),
+                path: resolved.path_ref.clone(),
                 expect: wire_expect,
                 owner: create_attrs.owner,
                 group: create_attrs.group,
@@ -278,7 +278,7 @@ pub async fn commit(
         match session
             .call::<FileAttrs>(&FileAttrsParams {
                 role: resolved.role(),
-                path: resolved.path_ref.clone().into(),
+                path: resolved.path_ref.clone(),
                 owner: fix.owner,
                 group: fix.group,
                 mode: fix.mode,
@@ -331,7 +331,7 @@ pub async fn set_attrs(
         .priv_client(&resolved.host, &resolved.user)
         .call::<FileAttrs>(&FileAttrsParams {
             role: resolved.role(),
-            path: resolved.path_ref.clone().into(),
+            path: resolved.path_ref.clone(),
             owner: attrs.owner,
             group: attrs.group,
             mode: attrs.mode,

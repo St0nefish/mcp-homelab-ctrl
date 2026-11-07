@@ -136,6 +136,14 @@ impl PathGuard {
         }
     }
 
+    /// An admin's `op` on a path outside every policy root (the absolute
+    /// form): [`RuleSet::evaluate_outside_roots_admin`], the helper's own
+    /// rule. A read as an admin's read; a mutation meets every block and
+    /// needs no allow entry.
+    pub fn evaluate_outside_roots(&self, target: Target<'_>, op: Operation) -> Decision {
+        self.rules.evaluate_outside_roots_admin(target, op)
+    }
+
     /// [`evaluate`](Self::evaluate) with [`Operation::denial_effect`] applied.
     /// This is the entry point callers should use.
     pub fn apply(&self, target: Target<'_>, op: Operation) -> Outcome {

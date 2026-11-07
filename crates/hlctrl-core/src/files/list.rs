@@ -39,7 +39,7 @@ pub async fn list_dir(
         .priv_client(&resolved.host, &resolved.user)
         .call::<DirList>(&DirListParams {
             role: resolved.role(),
-            path: resolved.path_ref.clone().into(),
+            path: resolved.path_ref.clone(),
             depth,
             only: ListOnly::Any,
         })
@@ -49,7 +49,8 @@ pub async fn list_dir(
     let mut hidden_count = listed.hidden as usize;
 
     for e in listed.entries {
-        let path = format!("{}/{}", resolved.path, e.rel);
+        // `/` itself (an admin's absolute listing) has no separator to add.
+        let path = format!("{}/{}", resolved.path.trim_end_matches('/'), e.rel);
         let hidden = target::check_path(
             resolved.guard(),
             &resolved.project_root,

@@ -469,6 +469,16 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   (`secret_dir`, `secret_name`, `secret_content`). A tenant never changes a policy root
   itself (`root_itself`); an admin may set its owner, group or mode, and no op creates,
   renames or removes one.
+- The path ops also take an absolute path outside the roots, from an admin only (a
+  tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
+  helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` lookup as a root's, so it follows no
+  symlink and changes no hardlinked or set-id file, and it needs no privilege beyond the
+  root it already runs as. A read needs no `fs.allow_paths` entry; a write is refused by
+  `fs.block_paths`, the compiled-in blocks and the floor, and the server asks the user
+  before it (trigger `write_outside_roots`). Every op under `/proc`, `/sys` and `/dev` is
+  refused for every caller (`pseudo_fs`): a read there can have side effects or block. A
+  path inside a root sent this way is judged as that root's path.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

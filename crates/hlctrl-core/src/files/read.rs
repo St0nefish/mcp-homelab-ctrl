@@ -42,7 +42,7 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
         .call_streaming::<FileRead>(
             &FileReadParams {
                 role: resolved.role(),
-                path: resolved.path_ref.clone().into(),
+                path: resolved.path_ref.clone(),
                 max_bytes,
             },
             None,

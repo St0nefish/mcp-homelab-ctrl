@@ -46,6 +46,10 @@ fn reason_line(r: &Reason) -> String {
             "it acts on this server's own compose project: {}",
             escape_line(what)
         ),
+        Reason::WriteOutsideRoots { path } => format!(
+            "it writes {}, outside every policy root: a host file, not a project's",
+            quoted(&serde_json::Value::String(path.clone()))
+        ),
         Reason::RootItself { path } => format!(
             "it changes policy root {} itself: its owner, group and mode decide who reaches \
              everything under it",

@@ -396,11 +396,13 @@ pub enum SanoidCmd {
 }
 
 /// What a file command's path is relative to: a service's directory, or
-/// (`--root`, which needs `--node`) a policy root of that node.
+/// (`--root`, which needs `--node`) a policy root of that node. With
+/// neither, `--node` alone, the path is absolute on that node (`/etc/...`):
+/// the admin's form for host files outside the roots.
 #[derive(Debug, Clone, clap::Args)]
 pub struct FileAddrArgs {
-    /// Service name (or `--root`).
-    #[arg(required_unless_present = "root")]
+    /// Service name (or `--root`, or `--node` alone with an absolute path).
+    #[arg(required_unless_present_any = ["root", "node"])]
     pub service: Option<String>,
     /// A policy root of `--node` instead of a service: paths are relative to
     /// that root, wherever in it they lie.
@@ -433,7 +435,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// File relative to the service directory (or use `--target`).
+        /// File relative to the service directory or root, or absolute with `--node` alone (or use `--target`).
         #[arg(long)]
         path: Option<String>,
         /// `compose` or `env` instead of a path.
@@ -484,7 +486,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// File relative to the service directory.
+        /// File relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
         /// The complete new contents.
@@ -525,7 +527,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// File relative to the service directory.
+        /// File relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
         /// New owner: a user name or a numeric uid.
@@ -558,7 +560,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// File to remove, relative to the service directory.
+        /// File to remove, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
         /// Refuse unless the file still has the content this sha256 (from
@@ -590,7 +592,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Directory to create, relative to the service directory.
+        /// Directory to create, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
         /// Owner: a user name or a numeric uid [default: the parent's].
@@ -623,7 +625,7 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Directory to remove, relative to the service directory.
+        /// Directory to remove, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
         /// Why; recorded in the changelog.
@@ -648,10 +650,10 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// File to rename, relative to the service directory.
+        /// File to rename, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         from: String,
-        /// New path, relative to the service directory.
+        /// New path, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         to: String,
         /// Why; recorded in the changelog.
@@ -1654,7 +1656,7 @@ pub async fn execute(
                     service,
                     node: Some(from.node.clone()),
                 },
-                root @ FileAddress::Root { .. } => root,
+                fixed @ (FileAddress::Root { .. } | FileAddress::Absolute { .. }) => fixed,
             };
             let to = file_target(env, &address, &to).await?;
             let entry = env
@@ -4788,6 +4790,71 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::Denied { .. }), "{e:?}");
+        assert_eq!(writes.lock().unwrap().len(), 1);
+    }
+
+    /// `--node` alone takes an absolute path: a host file outside the roots
+    /// is written as the admin the CLI is, with no lock, no snapshot and no
+    /// question; a relative path with no service or root is refused by the
+    /// shared parser before the node is asked.
+    #[tokio::test]
+    async fn file_write_by_absolute_path_writes_a_host_file() {
+        use hlctrl_core::priv_client::proto::fs_ops::{FileWrite, PathResolve, PathResolveResult};
+        use hlctrl_core::priv_client::proto::types::FsPathRef;
+        let (h, inv, writes) = content_helper("", false);
+        h.on::<PathResolve, _>(|p| {
+            Ok(PathResolveResult {
+                exists: false,
+                kind: None,
+                abs_path: p.path.to_string(),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--node",
+                "box4",
+                "--path",
+                "/etc/app.conf",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["created"], true, "{out}");
+        assert_eq!(out["path"], "/etc/app.conf");
+        assert_eq!(out["snapshot"], Value::Null, "{out}");
+        assert_eq!(writes.lock().unwrap()[0].1, "x\n");
+        let sent = h.calls_of(Method::FileWrite);
+        let p: <FileWrite as hlctrl_core::priv_client::proto::Op>::Params =
+            serde_json::from_value(sent[0].params.clone()).unwrap();
+        assert!(matches!(p.path, FsPathRef::Abs(ref a) if a.to_string() == "/etc/app.conf"));
+        assert!(
+            h.sessions().is_empty(),
+            "no lock is taken outside the roots"
+        );
+
+        let e = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "file-write",
+                "--node",
+                "box4",
+                "--path",
+                "etc/app.conf",
+                "--content",
+                "x\n",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
         assert_eq!(writes.lock().unwrap().len(), 1);
     }
 

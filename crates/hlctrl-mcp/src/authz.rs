@@ -406,8 +406,8 @@ impl Subject for ResolvedFile {
             node: self.node.clone(),
             project: self.project.as_ref().map(|p| p.as_str().to_string()),
             path: self.path.clone(),
-            root: Some(self.path_ref.root.to_string()),
-            rel_in_root: Some(self.path_ref.rel.to_string()),
+            root: self.path_ref.as_root().map(|r| r.root.to_string()),
+            rel_in_root: self.path_ref.as_root().map(|r| r.rel.to_string()),
         }]
     }
 }
@@ -1610,6 +1610,11 @@ impl HomelabServer {
                     .root_file_targets(principal, op, node, root, selectors, guard_op, reason)
                     .await;
             }
+            FileAddress::Absolute { node } => {
+                return self
+                    .abs_file_targets(principal, op, node, selectors, guard_op, reason)
+                    .await;
+            }
         };
         let named = json!({"type": "service", "service": service, "node": node,
                            "selector": selector});
@@ -1701,6 +1706,62 @@ impl HomelabServer {
             let auth = self.authorize(principal, op, resolved)?;
             self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
+        }
+        if let Some(first) = targets.first() {
+            self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// [`Self::file_targets`] for absolute paths on `node`, the operator's
+    /// form for host files. A grant is refused before anything is resolved
+    /// (`forbidden_by_grant`): no grant rule covers a path by its absolute
+    /// spelling. A path inside a policy root resolves as that root's path;
+    /// one outside every root, for a mutating `guard_op`, asks approval first
+    /// (trigger `write_outside_roots`, [`Self::approve_write_outside_roots`]),
+    /// once for every such path of the call. A read never asks.
+    async fn abs_file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        node: &str,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let selector = match selectors {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        };
+        let named = json!({"type": "absolute", "node": node, "selector": selector});
+        if let Principal::Grant(_) = principal {
+            return Err(self.refuse(op, named, "an absolute path is an operator form"));
+        }
+        let inv = self.load_inventory().await?;
+        let mut targets = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let resolved = hlctrl_core::files::target::resolve_absolute_file(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                principal.caller_role(),
+                node,
+                selector,
+                guard_op,
+            )
+            .await;
+            let auth = self.authorize(principal, op, resolved?)?;
+            self.self_file_gate(principal, op, &auth.subject).await?;
+            targets.push(auth);
+        }
+        let outside: Vec<String> = targets
+            .iter()
+            .filter(|t| t.outside_roots().is_some())
+            .map(|t| t.path.clone())
+            .collect();
+        if guard_op.is_mutating() && !outside.is_empty() {
+            self.approve_write_outside_roots(principal, op, node, outside)
+                .await?;
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
