@@ -11,16 +11,30 @@ unless stated otherwise.
   because no release ships between commits. C4's `PolicyGetResult` trim does not bump again.
 - **R2, elevated services are pinned by definition, not only by image repository.** A
   baseline elevated item survives a tenant run only while the service's canonical
-  definition, minus the image tag and digest, is unchanged. That covers `privileged`,
-  root-equivalent caps, `pid: host`, unconfined `security_opt`, rw docker socket or
-  `docker/system`, a write-tier socket proxy (`Item::SocketProxy` of tier `write`, which
-  forwards writes to the docker API and is root-equivalent; added to `fn elevated` in C4),
-  block or overlay volumes, `use_api_socket`, `build.privileged`, shared propagation and
-  writable recursive binds.
+  definition, minus the image tag and digest, is unchanged. Elevated is everything
+  root-equivalent or host-reaching (`fn elevated(&Item, &HostRoots)`, judged against the
+  node's policy roots): `privileged`; any `cap_add` outside Docker's default set; every
+  host namespace (`pid`, `ipc`, `uts`, `userns`, `cgroup`, network `host`); unconfined
+  `security_opt`; `devices` and `device_cgroup_rules`; any docker socket bind in any mode;
+  any bind whose source is outside the policy roots or is one of `/`, `/etc`, `/root`,
+  `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`, `/dev`, in any mode; a
+  writable `docker/system` bind; a write-tier socket proxy (`Item::SocketProxy` of tier
+  `write`); block or overlay volumes; `use_api_socket`, `build.privileged`, shared
+  propagation and writable recursive binds.
   - A service that builds its image never qualifies.
+  - Before a tenant run that starts containers, the helper inspects the image each such
+    service will use: its `RepoDigests` must be non-empty (it came from a registry) and no
+    `build:` of the project may produce it. Otherwise the elevated items do not apply and
+    the run is refused `capability:image_unverified`.
+  - The seed admits no elevated item (owner decision D12): one reaches the baseline only
+    through an admin run or `compose.baseline_add`.
+  - `compose.baseline_add` re-pins a service only when every elevated item it then holds
+    is approved in the call or already valid under the current digest.
   - A grant allowance that names the elevated item itself (for example
     `privileged: true` for that service) lifts the pin. The owner then granted it
     knowingly.
+  - The pin is a tenant protection only: an admin's dry run and run judge baseline
+    membership without it, and an admin run records the new digest.
   - Reason: with only the repository pinned, a tenant could change `command`,
     `entrypoint`, `user` or `environment` and turn the admin's privileged service into
     host root.
@@ -267,7 +281,7 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
     as `proto/digest.rs` `write_canonical`.
 - **Per project:** `Include{path}`, `NetworkDef{name, driver, opts}`, `VolumeDef{name, driver,
   type}`, `TopLevel{path, value}`.
-- **Elevated:** `fn elevated(&Item) -> bool` is the single compiled-in definition.
+- **Elevated:** `fn elevated(&Item, &HostRoots) -> bool` is the single compiled-in definition (R2).
 
 **File:** `/var/lib/hlctrl-priv/baseline/<project>.json` (const `BASELINE_DIR`). `Runtime`
 gains `baseline: BaselineStore`, so tests can relocate it.

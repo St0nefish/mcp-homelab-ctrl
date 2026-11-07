@@ -12,7 +12,8 @@
 //!   a file that is not regular, an unverified socket proxy). Refused for a
 //!   tenant whatever it holds; admitted for an admin.
 //! - [`Class::OutOfScope`]: what reaches outside the project, naming the
-//!   [`Item`] it reaches and whether that item is [`elevated`]. Admitted for
+//!   [`Item`] it reaches ([`crate::baseline::item::elevated`] says whether it
+//!   is root equivalent, against the node's roots). Admitted for
 //!   an admin; for a tenant only when its allowance (or the project's
 //!   baseline) admits the item.
 //! - [`Class::InScope`]: what the project may do on its own, with the rule
@@ -32,7 +33,7 @@
 
 use std::collections::BTreeMap;
 
-use crate::baseline::item::{Item, elevated};
+use crate::baseline::item::Item;
 use crate::floor::FloorRule;
 use crate::path::NormPath;
 use crate::proto::docker_ops::{BindRule, FixedBindRule as Fixed, HostPathKind};
@@ -131,13 +132,8 @@ pub enum Class {
     Keep(BindRule),
     /// Not vouched for between the check and the verb.
     Strict(BindRule),
-    /// Outside the project: the item reached, the rule that names it, and
-    /// [`elevated`] of the item.
-    OutOfScope {
-        item: Item,
-        rule: BindRule,
-        elevated: bool,
-    },
+    /// Outside the project: the item reached, and the rule that names it.
+    OutOfScope { item: Item, rule: BindRule },
     /// Inside the project, admitted by the rule named.
     InScope(String),
 }
@@ -154,10 +150,9 @@ impl Class {
         }
     }
 
-    /// An `OutOfScope` finding, its `elevated` from [`elevated`].
+    /// An `OutOfScope` finding.
     pub fn out_of_scope(item: Item, rule: impl Into<BindRule>) -> Class {
         Class::OutOfScope {
-            elevated: elevated(&item),
             item,
             rule: rule.into(),
         }
@@ -449,7 +444,7 @@ mod tests {
     }
 
     /// `Class::of` follows the table, and an `OutOfScope` one carries its
-    /// item's `elevated`.
+    /// item.
     #[test]
     fn a_class_follows_the_table() {
         let item = || Item::Privileged;
@@ -463,17 +458,8 @@ mod tests {
             Class::OutOfScope {
                 item: Item::Privileged,
                 rule: Fixed::CapPrivileged.into(),
-                elevated: true
             }
         );
-        let net = Class::of(Fixed::UnownedNetwork, Item::Network { name: "lan".into() });
-        assert!(matches!(
-            net,
-            Class::OutOfScope {
-                elevated: false,
-                ..
-            }
-        ));
         assert_eq!(Class::InScope("project_local".into()).rule(), None);
     }
 

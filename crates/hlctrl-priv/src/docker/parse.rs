@@ -54,12 +54,13 @@ pub const INSPECT_FORMAT: &str = concat!(
 );
 
 /// `docker inspect --type container --format`: what seeding a project's
-/// baseline reads of each of its containers (`baseline::seed`): the mounts,
-/// the networks attached, the compose labels, and the `HostConfig` fields
+/// baseline reads of each of its containers (`baseline::seed`): whether it
+/// runs, the mounts, the networks attached, the compose labels, and the
+/// `HostConfig` fields
 /// that hold out-of-scope items. Env and the rest of the config never leave
 /// dockerd. Each field is one docker always renders.
 pub const BASELINE_FORMAT: &str = concat!(
-    r#"{"id":{{json .Id}},"name":{{json .Name}},"#,
+    r#"{"id":{{json .Id}},"name":{{json .Name}},"running":{{json .State.Running}},"#,
     r#""privileged":{{json .HostConfig.Privileged}},"cap_add":{{json .HostConfig.CapAdd}},"#,
     r#""network_mode":{{json .HostConfig.NetworkMode}},"pid_mode":{{json .HostConfig.PidMode}},"#,
     r#""ipc_mode":{{json .HostConfig.IpcMode}},"uts_mode":{{json .HostConfig.UTSMode}},"#,
@@ -570,6 +571,8 @@ pub struct ContainerBaseline {
     pub service: Option<String>,
     /// A one-off container (`docker compose run`).
     pub oneoff: bool,
+    /// `State.Running`; a row without it is not running.
+    pub running: bool,
     pub privileged: bool,
     pub cap_add: Vec<String>,
     pub network_mode: String,
@@ -606,6 +609,8 @@ pub struct BaselineMount {
 #[derive(Deserialize)]
 struct BaselineLine {
     id: String,
+    #[serde(default)]
+    running: bool,
     #[serde(default)]
     privileged: bool,
     #[serde(default)]
@@ -690,6 +695,7 @@ pub fn container_baselines(bytes: &[u8]) -> Result<Vec<ContainerBaseline>, Parse
                 oneoff: labels
                     .get("com.docker.compose.oneoff")
                     .is_some_and(|v| v.eq_ignore_ascii_case("true")),
+                running: l.running,
                 privileged: l.privileged,
                 cap_add: l.cap_add.unwrap_or_default(),
                 network_mode: l.network_mode,

@@ -119,39 +119,104 @@ pub enum Item {
 /// The docker socket, by the paths it is reached at.
 const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 
-/// `cap_add` entries that are root on the host, bare ([`caps::bare`]).
-const ELEVATED_CAPS: &[&str] = &["ALL", "SYS_ADMIN", "SYS_MODULE", "SYS_RAWIO"];
+/// The capabilities docker gives every container (moby's default set),
+/// bare ([`caps::bare`]): a `cap_add` of one of them adds nothing.
+const DEFAULT_CAPS: &[&str] = &[
+    "AUDIT_WRITE",
+    "CHOWN",
+    "DAC_OVERRIDE",
+    "FOWNER",
+    "FSETID",
+    "KILL",
+    "MKNOD",
+    "NET_BIND_SERVICE",
+    "NET_RAW",
+    "SETFCAP",
+    "SETGID",
+    "SETPCAP",
+    "SETUID",
+    "SYS_CHROOT",
+];
+
+/// Host directories a bind of which, in any mode, reaches the host itself:
+/// its root, configuration, boot files and binaries, root's home, docker's
+/// state, the runtime sockets and the kernel's interfaces. A bind source
+/// equal to one is elevated wherever the policy roots lie.
+const HOST_DIRS: &[&str] = &[
+    "/",
+    "/etc",
+    "/root",
+    "/boot",
+    "/usr",
+    "/var/lib/docker",
+    "/run",
+    "/proc",
+    "/sys",
+    "/dev",
+];
 
 /// `driver_opts.type` values of the `local` driver that mount no block
 /// device and no overlay: a bind, a `tmpfs`, or a network filesystem.
 const PLAIN_VOLUME_TYPES: &[&str] = &["none", "bind", "tmpfs", "nfs", "nfs4", "cifs", "smb3"];
 
-/// Whether an item is root equivalent on the host: the one definition.
+/// The node's policy roots (the data roots of its policy), as [`elevated`]
+/// reads them: a bind outside every one of them reaches the host.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct HostRoots(Vec<NormPath>);
+
+impl HostRoots {
+    /// The roots at these paths.
+    pub fn new(paths: impl IntoIterator<Item = NormPath>) -> Self {
+        Self(paths.into_iter().collect())
+    }
+
+    /// Whether `path` lies at or beneath one of the roots.
+    pub fn contain(&self, path: &NormPath) -> bool {
+        self.0
+            .iter()
+            .any(|r| path.components().starts_with(r.components()))
+    }
+}
+
+/// Whether an item is root equivalent on the host, or reaches the host
+/// outside the node's policy roots (`roots`): the one definition.
 ///
 /// - `privileged` (on the service or a hook);
-/// - a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE` or `SYS_RAWIO`;
-/// - `pid: host`;
+/// - a `cap_add` outside docker's default set;
+/// - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of
+///   `host`, and `network_mode: host`;
 /// - an unconfining `security_opt`;
-/// - a writable bind of the docker socket or of anything under
-///   `docker/system`;
+/// - a host device (`devices`, a host path or a CDI name) and a
+///   `device_cgroup_rules` entry;
+/// - a bind, in any mode, of the docker socket, of one of `/`, `/etc`,
+///   `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`
+///   or `/dev`, or of any source outside the policy roots; and a writable
+///   bind of anything under `docker/system`;
 /// - a volume that mounts a block device or an overlay (a `driver_opts.type`
 ///   other than a bind, `tmpfs` or a network filesystem);
 /// - the docker socket mounted by a socket proxy that forwards writes (tier
 ///   `write`): writes to the docker API are root on the host;
 /// - the unknown keys `use_api_socket` and `build.privileged`, bind
 ///   propagation `shared`/`rshared`, and bind `recursive: writable`.
-pub fn elevated(item: &Item) -> bool {
+pub fn elevated(item: &Item, roots: &HostRoots) -> bool {
     match item {
-        Item::Privileged | Item::SecurityOpt { .. } => true,
-        Item::Cap { name } => ELEVATED_CAPS.contains(&caps::bare(name).as_str()),
-        Item::Namespace { namespace, target } => {
-            *namespace == NamespaceKind::Pid && target == "host"
-        }
+        Item::Privileged
+        | Item::SecurityOpt { .. }
+        | Item::Device { .. }
+        | Item::DeviceCgroupRule { .. } => true,
+        Item::Cap { name } => !DEFAULT_CAPS.contains(&caps::bare(name).as_str()),
+        Item::Namespace { target, .. } => target == "host",
+        Item::HostNetwork { mode } => mode == "host",
         Item::Bind { source, rw } => {
-            *rw && (DOCKER_SOCKETS.contains(&source.as_str())
-                || NormPath::parse(source).is_ok_and(|p| {
-                    crate::floor::refusing_rules(&p).contains(&FloorRule::DockerSystem)
-                }))
+            let Ok(p) = NormPath::parse(source) else {
+                // A source the judge did not spell as a path: nothing
+                // vouches for where it reaches.
+                return true;
+            };
+            DOCKER_SOCKETS.contains(&source.as_str())
+                || HOST_DIRS.contains(&source.as_str())
+                || !roots.contain(&p)
+                || (*rw && crate::floor::refusing_rules(&p).contains(&FloorRule::DockerSystem))
         }
         Item::SocketProxy { tier, .. } => *tier == ProxyTier::Write,
         Item::VolumeDef { fs_type, .. } => fs_type
@@ -170,10 +235,7 @@ pub fn elevated(item: &Item) -> bool {
         | Item::Volume { .. }
         | Item::Network { .. }
         | Item::GroupAdd { .. }
-        | Item::HostNetwork { .. }
-        | Item::DeviceCgroupRule { .. }
         | Item::Gpu { .. }
-        | Item::Device { .. }
         | Item::Annotation { .. }
         | Item::LogDriver { .. }
         | Item::Oom { .. }
@@ -318,7 +380,8 @@ mod tests {
         v.to_string()
     }
 
-    /// `elevated`, per item: every variant, both sides where it has two.
+    /// `elevated`, per item: every variant, both sides where it has two;
+    /// the policy root is `/srv`.
     #[test]
     fn elevated_per_item() {
         let ns = |namespace, target: &str| Item::Namespace {
@@ -369,17 +432,72 @@ mod tests {
                 Item::Cap {
                     name: s("NET_ADMIN"),
                 },
+                true,
+            ),
+            (
+                Item::Cap {
+                    name: s("DAC_READ_SEARCH"),
+                },
+                true,
+            ),
+            (Item::Cap { name: s("chown") }, false),
+            (
+                Item::Cap {
+                    name: s("CAP_NET_BIND_SERVICE"),
+                },
                 false,
             ),
             (ns(NamespaceKind::Pid, "host"), true),
+            (ns(NamespaceKind::Ipc, "host"), true),
+            (ns(NamespaceKind::Uts, "host"), true),
+            (ns(NamespaceKind::Userns, "host"), true),
+            (ns(NamespaceKind::Cgroup, "host"), true),
             (ns(NamespaceKind::Pid, "service:db"), false),
-            (ns(NamespaceKind::Ipc, "host"), false),
+            (ns(NamespaceKind::Ipc, "container:x"), false),
+            (Item::HostNetwork { mode: s("host") }, true),
+            (
+                Item::HostNetwork {
+                    mode: s("container:vpn"),
+                },
+                false,
+            ),
             (bind("/run/docker.sock", true), true),
             (bind("/var/run/docker.sock", true), true),
-            (bind("/run/docker.sock", false), false),
+            (bind("/run/docker.sock", false), true),
             (bind("/var/lib/docker/system/image", true), true),
-            (bind("/var/lib/docker/system/image", false), false),
             (bind("/srv/data", true), false),
+            (bind("/srv/data", false), false),
+            (bind("/srv", false), false),
+            (bind("/mnt/media", false), true),
+            (bind("/etc/localtime", false), true),
+            (bind("/", false), true),
+            (bind("/etc", false), true),
+            (bind("/root", false), true),
+            (bind("/boot", false), true),
+            (bind("/usr", false), true),
+            (bind("/var/lib/docker", false), true),
+            (bind("/run", false), true),
+            (bind("/proc", false), true),
+            (bind("/sys", false), true),
+            (bind("/dev", false), true),
+            (
+                Item::DeviceCgroupRule {
+                    rule: s("a *:* rwm"),
+                },
+                true,
+            ),
+            (
+                Item::Device {
+                    name: s("/dev/sda"),
+                },
+                true,
+            ),
+            (
+                Item::Device {
+                    name: s("nvidia.com/gpu=0"),
+                },
+                true,
+            ),
             (vol(Some("ext4")), true),
             (vol(Some("overlay")), true),
             (vol(Some("nfs")), false),
@@ -409,20 +527,7 @@ mod tests {
             ),
             (Item::Network { name: s("n") }, false),
             (Item::GroupAdd { group: s("docker") }, false),
-            (Item::HostNetwork { mode: s("host") }, false),
-            (
-                Item::DeviceCgroupRule {
-                    rule: s("c 1:3 rwm"),
-                },
-                false,
-            ),
             (Item::Gpu { runtime: None }, false),
-            (
-                Item::Device {
-                    name: s("nvidia.com/gpu=0"),
-                },
-                false,
-            ),
             (Item::Annotation { key: s("a") }, false),
             (
                 Item::LogDriver {
@@ -474,8 +579,9 @@ mod tests {
                 false,
             ),
         ];
+        let roots = HostRoots::new([NormPath::parse("/srv").unwrap()]);
         for (item, want) in table {
-            assert_eq!(elevated(&item), want, "{item:?}");
+            assert_eq!(elevated(&item, &roots), want, "{item:?}");
         }
     }
 

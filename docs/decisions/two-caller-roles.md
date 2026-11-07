@@ -119,7 +119,11 @@ the project's **baseline**:
 - **Admin runs record it.** The helper keeps it as root-owned state on the node, per project.
   It lives on the node because the CLI never goes through the server.
 - **It is seeded once** from the running containers when no record exists. Anything the
-  owner built by ssh counts as the status quo.
+  owner built by ssh counts as the status quo, but for its elevated items: the seed
+  admits only non-elevated ones (owner decision D12), because a container does not show
+  the definition it was started from. For an elevated item the status quo is what an
+  admin `up` recorded; it reaches the baseline only through an admin run or
+  `compose.baseline_add`.
 - **It only shrinks for tenants.** Every tenant run intersects the baseline with the current
   render and writes the smaller set back. A tenant may remove an item, but once removed it
   never comes back for a tenant. It may not add a new one.
@@ -142,9 +146,31 @@ Granularity:
 - **Renaming a service drops its baseline.** The tenant is then refused until an admin run
   or a grant field restores it.
 
-Root-equivalent baseline items pin the **image repository** (not the tag), so a tenant
-can update the image but can't swap a different image into the admin's `privileged`
-service.
+**Elevated items** are everything root-equivalent or host-reaching, one compiled-in
+definition (`baseline::item::elevated`):
+
+- `privileged`; an unconfined `security_opt`;
+- any `cap_add` outside Docker's default capability set;
+- every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`;
+- `devices` and `device_cgroup_rules`;
+- any docker socket bind, in any mode;
+- any bind whose source is outside the node's policy roots, or is one of `/`, `/etc`,
+  `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`, `/dev`, in any mode;
+- a write-tier socket proxy, block or overlay volumes, `use_api_socket`,
+  `build.privileged`, shared propagation and writable recursive binds.
+
+Per role:
+
+- **Tenant:** a baseline elevated item is pinned by the service's definition (minus the
+  image tag and digest) and holds only while the service builds nothing. The image the
+  service runs must have come from a registry (non-empty `RepoDigests`, produced by no
+  `build:`), so a tenant can update the image but can't swap a locally built one, or a
+  different image, into the admin's `privileged` service. A writable bind over the
+  project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
+  by the baseline or an allowance.
+- **Admin:** the pin doesn't apply. An admin's change to a service with an elevated item
+  (an env var, a `build:` service) leaves that item established and asks nothing, and the
+  admin's run records the new definition.
 
 ## Approval
 
@@ -152,7 +178,10 @@ Approval is decided by the server per call, from the content, not per tool. The 
 renders the project before and after the change (`docker compose config`) and computes
 what is new against `shared` + baseline.
 
-- **Nothing new out of scope:** the call runs, with no prompt (for example, adding an env var).
+- **Nothing new out of scope:** the call runs, with no prompt (for example, adding an env var,
+  on a service with an elevated item too).
+- **`start` and `restart`** run the containers that exist and deploy nothing new: they ask
+  nothing and record nothing.
 - **New item, admin:** asks for approval. On approval the item joins the baseline, so later
   runs don't ask again.
 - **New item, tenant:** refused, unless the allowance covers it. A tenant never prompts.
@@ -262,7 +291,7 @@ approval:
   triggers:                    # what `dynamic` asks about (admin; for a tenant these are refusals)
     new_network: unshared      # a network not in `shared` and not in the baseline
     new_bind: outside_project  # once per new bind source outside the project dir
-    elevated: ask              # privileged, root-equivalent caps, host pid/net, rw docker.sock, devices
+    elevated: ask              # privileged, caps beyond docker's default, host namespaces, docker.sock, devices, binds outside the roots
     write_outside_roots: ask
     exec_privileged: ask
     self_target: ask

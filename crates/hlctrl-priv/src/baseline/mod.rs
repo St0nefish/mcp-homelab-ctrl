@@ -21,15 +21,19 @@
 //!   The result only ever narrows; it is written back when it changed, and the
 //!   run is decided with it. A service the project no longer defines (one
 //!   renamed) loses its entry.
-//! - An elevated item is pinned by the service's definition (R2): it is kept
-//!   only while the service's [`definition_digest`] is the one recorded and
-//!   the service builds no image (by a `build` section, or by running an image
-//!   another service of the project builds), unless the tenant's allowance
-//!   names the item itself. The tenant never changes the recorded digest.
-//! - With no record, a tenant's run seeds one from the project's containers
-//!   ([`seed`], [`seed_record`]), then intersects it as above. Seeding sees
-//!   only what containers show: no project item and no unknown key is seeded
-//!   (R7).
+//! - An elevated item is pinned by the service's definition (R2), for a
+//!   tenant: it is kept only while the service's [`definition_digest`] is
+//!   the one recorded and the service builds no image (by a `build` section,
+//!   or by running an image another service of the project builds), unless
+//!   the tenant's allowance names the item itself. The tenant never changes
+//!   the recorded digest. The run then checks that each such service runs a
+//!   registry image (`ops::compose`). An admin's report reads the record
+//!   without the pin ([`admin_baseline`]).
+//! - With no record, a tenant's run seeds one from the project's running
+//!   containers ([`seed`], [`seed_record`]), then intersects it as above.
+//!   Seeding sees only what containers show: no project item and no unknown
+//!   key is seeded (R7), and no elevated item is kept: those come only from
+//!   an admin run or `compose.baseline_add`.
 
 //!
 //! # Features

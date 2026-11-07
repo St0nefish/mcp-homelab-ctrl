@@ -16,9 +16,14 @@
 //!   item alone: a mount the allowance admits by `binds`, with
 //!   `secret_mounts` set, is judged by its wide trail, which skips them as
 //!   the bind check describes;
-//! - nor are a writable mount of the project's own compose file or `.env`
-//!   (`floor:project_file`) and the host's `/run/secrets`
-//!   (`floor:run_secrets`): only the baseline admits those;
+//! - a writable mount of the project's own compose file or `.env`
+//!   (`floor:project_file`), or one that covers a file compose reads for
+//!   the project (`writable_contains_compose_file`: a `-f` file, `.env`, an
+//!   `env_file`), is refused whatever the tenant holds, its baseline
+//!   included: a container that rewrites one changes what compose runs after
+//!   the check judged the file ([`strict_for_tenant`]);
+//! - nor is the host's `/run/secrets` (`floor:run_secrets`): only the
+//!   baseline admits it;
 //! - the docker-state class (`bind_classes: [docker_state]`) is the one way
 //!   past `floor:docker_system`: a read-only mount whose lexical and real
 //!   paths both lie in docker's image or container state;
@@ -120,6 +125,18 @@ fn never_by_item(rule: &BindRule) -> bool {
                 | Fixed::WritableContainsMount
                 | Fixed::WritableContainsComposeFile
         ) | BindRule::Floor(FloorRule::RunSecrets | FloorRule::DockerSystem)
+    )
+}
+
+/// The out-of-scope rules nothing admits for a tenant, neither its baseline
+/// nor its allowance: a writable mount over a file compose reads for the
+/// project. Compose reads those files once for the render the check judges
+/// and again for the verb, so a container that writes one runs config that
+/// was never judged.
+pub(super) fn strict_for_tenant(rule: &BindRule) -> bool {
+    matches!(
+        rule,
+        BindRule::Fixed(Fixed::ProjectFile | Fixed::WritableContainsComposeFile)
     )
 }
 
@@ -242,8 +259,9 @@ impl Tenant<'_> {
         (trail, admit)
     }
 
-    /// Walk `trail`: `Keep` and `Strict` refuse; an `OutOfScope` finding is
-    /// lifted by the baseline, or by `admit` (the allowance field that admits
+    /// Walk `trail`: `Keep` and `Strict` refuse, and so does an `OutOfScope`
+    /// finding [`strict_for_tenant`] names; any other is lifted by the
+    /// baseline, or by `admit` (the allowance field that admits
     /// its item), else refused; the verdict is the first allowance field
     /// used, else the baseline, else the last `InScope` rule.
     fn walk(
@@ -259,7 +277,10 @@ impl Tenant<'_> {
             match c {
                 Class::Keep(r) | Class::Strict(r) => return Err(Refused::rule(r.clone())),
                 Class::InScope(r) => in_scope = Some(r.clone()),
-                Class::OutOfScope { item, rule, .. } => {
+                Class::OutOfScope { item, rule } => {
+                    if strict_for_tenant(rule) {
+                        return Err(Refused::item(rule.clone(), item));
+                    }
                     if self.baseline.admits(j.service.as_deref(), item) {
                         by_baseline = true;
                         continue;

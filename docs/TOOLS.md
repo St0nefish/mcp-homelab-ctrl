@@ -190,8 +190,9 @@ and disagree resolve to `required`.
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **Content approval.** Before an operator's `homelab_file_write` or
     `homelab_file_edit` of one of the project's compose files, and before
-    `homelab_compose` `up`, `start`, `restart` and `rebuild` and
-    `homelab_compose_run`, the server dry-runs the render with the node's
+    `homelab_compose` `up` and `rebuild` and `homelab_compose_run` (not
+    `start` or `restart`, which deploy nothing new), the server dry-runs the
+    render with the node's
     helper (`compose.config`: the candidate in place of the file, or the
     project as it stands; every profile enabled; the server's `shared` set
     for the node as `report_shared`). Of the render's items nothing admits
@@ -205,8 +206,10 @@ and disagree resolve to `required`.
     those items (each quoted and escaped, an item several services carry
     once). For `homelab_compose_run` only the run's service's items and the
     project's count. Approved, the call runs and then sends the items to
-    `compose.baseline_add`, so the same items do not ask again; the
-    response's `baseline` says what that did (`{"added": n, "created":
+    `compose.baseline_add`, so the same items do not ask again (an
+    operator's dry run reads the baseline without the tenant's definition
+    pin, so an env var or a build on a service with an established elevated
+    item asks nothing either); the response's `baseline` says what that did (`{"added": n, "created":
     bool}`, or `{"error": <envelope>}`: the call itself succeeded and is not
     failed by it). It is absent when nothing was asked. Declined or
     cancelled, nothing runs (`approval_declined`); a dry run that cannot
@@ -609,7 +612,10 @@ and disagree resolve to `required`.
     `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
     `socket_proxy_unverified` whatever its allowance holds, and every other
     rule unless its allowance admits the item or the project's baseline (what
-    an admin run recorded, or the containers seeded) holds it. In the helper's
+    an admin run recorded, or the running containers seeded, elevated items
+    excepted) holds it; a writable mount over a file compose reads
+    (`floor:project_file`, `writable_contains_compose_file`) whatever it
+    holds. In the helper's
     verdict report (`compose.config`'s `host_paths`), an admitted out-of-scope
     entry's rule is `admin` for an admin, and `allowance:<field>` or
     `baseline` for a tenant.
@@ -3362,10 +3368,12 @@ the tag. Any of these refuses the operation before compose runs.
   `compose.kill`); a rule names a `project`, `root` or `node` target, or a
   `container` target when the call names `services` (§Routes and principals,
   *Compose: a project or its services*). The tool carries no approval flag.
-- **Content approval.** An operator's `up`, `start`, `restart` and `rebuild`
-  dry-run the project first and ask about new out-of-scope items a trigger
-  fires for (§Conventions, *Content approval*); declined, nothing runs
-  (`approval_declined`). The run itself records its render in the
+- **Content approval.** An operator's `up` and `rebuild` dry-run the project
+  first and ask about new out-of-scope items a trigger fires for
+  (§Conventions, *Content approval*); declined, nothing runs
+  (`approval_declined`). `start` and `restart` run the containers that exist
+  and deploy nothing new: they ask nothing, and neither they nor the helper
+  record anything in the baseline. The run itself records its render in the
   baseline; the approved items are then added on top (`compose.baseline_add`,
   which also covers a profiled service the run did not enable), and the
   success body carries `baseline` (`{"added", "created"}` or `{"error"}`).
@@ -3455,15 +3463,17 @@ again (§Conventions, *Content approval*). Never writes.
 - **Returns:** `{ "node", "project", "exists", "origin", "updated"?,
   "project_items", "services" }`. `exists: false` is a preview: no record yet,
   and the view is what seeding it from the project's running containers would
-  record (no definition digest, no project items). `origin` is `admin_run`,
+  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`,
   `seed` or `tenant_narrow`; `updated` is RFC 3339 UTC, absent for a preview.
   `project_items` are the project-level items (network and volume
   definitions, top-level keys, include and extends files); `services` maps
   each compose service to `{ "definition_digest"?, "built", "items": [{ "item",
   "elevated" }] }`, each `item` tagged by `kind` (`bind`, `network`, `cap`,
-  `privileged`, ...), `elevated` when it is root-equivalent on the node, and
+  `privileged`, ...), `elevated` when it is root-equivalent on the node or
+  reaches the host (a bind outside the node's roots included), and
   `definition_digest` present when the service holds an elevated item (it
-  stays the tenant's only while the definition keeps that digest).
+  stays the tenant's only while the definition keeps that digest and the
+  service runs a registry image; an admin is not held to it).
 - **Errors:** `not_found` for a project the node does not define; a grant
   outside its rules is `forbidden_by_grant`; the helper's `conflict`
   (`baseline_unreadable`) for a record it cannot read.

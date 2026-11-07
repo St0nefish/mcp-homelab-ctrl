@@ -6,7 +6,7 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 use serde_json::Value as Json;
 
-use super::item::{Item, elevated};
+use super::item::{HostRoots, Item, elevated};
 use crate::compose::extract::ServiceFacts;
 use crate::compose::judge::{Class, Findings};
 use crate::policy::caps;
@@ -71,14 +71,14 @@ impl Record {
     }
 
     /// The record as `compose.baseline` reports it; `exists: false` for a
-    /// seed preview.
-    pub fn view(&self, exists: bool) -> BaselineView {
+    /// seed preview. `elevated` is judged against the node's roots.
+    pub fn view(&self, exists: bool, roots: &HostRoots) -> BaselineView {
         let view = |items: &BTreeSet<Item>| {
             items
                 .iter()
                 .map(|i| BaselineItemView {
                     item: i.clone(),
-                    elevated: elevated(i),
+                    elevated: elevated(i, roots),
                 })
                 .collect()
         };
@@ -161,12 +161,16 @@ impl Baseline {
     }
 
     /// What a record admits before the render is judged: every item but the
-    /// elevated ones, which need the render's definition digest. For the
-    /// pre-check of the files compose reads (none of whose items is
-    /// elevated) and for the runs that judge no render.
-    pub fn provisional(record: &Record) -> Self {
+    /// elevated ones (against the node's roots), which need the render's
+    /// definition digest. For the pre-check of the files compose reads and
+    /// for the runs that judge no render.
+    pub fn provisional(record: &Record, roots: &HostRoots) -> Self {
         let plain = |items: &BTreeSet<Item>| -> BTreeSet<Item> {
-            items.iter().filter(|i| !elevated(i)).cloned().collect()
+            items
+                .iter()
+                .filter(|i| !elevated(i, roots))
+                .cloned()
+                .collect()
         };
         Self {
             project: plain(&record.project_items),
@@ -191,6 +195,13 @@ impl Baseline {
     pub fn is_empty(&self) -> bool {
         self.project.is_empty() && self.services.values().all(BTreeSet::is_empty)
     }
+
+    /// The baseline without `items` of `service`.
+    pub fn without(&mut self, service: &str, items: &BTreeSet<Item>) {
+        if let Some(set) = self.services.get_mut(service) {
+            set.retain(|i| !items.contains(i));
+        }
+    }
 }
 
 /// One service of a [`Render`].
@@ -205,18 +216,27 @@ pub struct RenderService {
     pub builds: bool,
 }
 
-/// The out-of-scope items of a judged render, per service and per project.
+/// The out-of-scope items of a judged render, per service and per project,
+/// and the node's policy roots its items are judged [`elevated`] against.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Render {
     pub project: BTreeSet<Item>,
     pub services: BTreeMap<String, RenderService>,
+    pub roots: HostRoots,
+}
+
+impl Render {
+    /// Whether `item` is elevated on this node.
+    pub fn elevated(&self, item: &Item) -> bool {
+        elevated(item, &self.roots)
+    }
 }
 
 impl Render {
     /// The items every `OutOfScope` finding of `findings` names (on each
     /// entry's trail and its wide trail), every service of the rendered
     /// config `rendered` with its definition digest, and from `facts`
-    /// whether it builds.
+    /// whether it builds; `roots` are the node's policy roots.
     ///
     /// # Errors
     ///
@@ -225,13 +245,17 @@ impl Render {
         findings: &[&Findings],
         rendered: &[u8],
         facts: &BTreeMap<String, ServiceFacts>,
+        roots: HostRoots,
     ) -> Result<Self, String> {
         let doc: Json = serde_json::from_slice(rendered).map_err(|e| e.to_string())?;
         let services = doc
             .get("services")
             .and_then(Json::as_object)
             .ok_or_else(|| "no services map".to_string())?;
-        let mut out = Render::default();
+        let mut out = Render {
+            roots,
+            ..Render::default()
+        };
         for (name, def) in services {
             let builds = facts.get(name).is_some_and(|f| f.build || f.image_built);
             out.services.insert(
@@ -307,7 +331,11 @@ pub fn admin_record(
         r.services.insert(
             s.clone(),
             ServiceRecord {
-                definition_digest: svc.items.iter().any(elevated).then(|| svc.digest.clone()),
+                definition_digest: svc
+                    .items
+                    .iter()
+                    .any(|i| render.elevated(i))
+                    .then(|| svc.digest.clone()),
                 built: svc.builds,
                 items: svc.items.clone(),
             },
@@ -322,17 +350,22 @@ pub fn admin_record(
 }
 
 /// The record a tenant's first run seeds from its project's containers:
-/// `seeded` per service ([`seed::seed`]), each service with an elevated item
-/// pinned by `render`'s definition digest of it (none for a service the
-/// render does not hold, whose elevated items then do not survive the
-/// intersection).
+/// `seeded` per service ([`seed::seed`]) without its elevated items
+/// (against `roots`). What the owner set up by hand is the status quo for
+/// everything but those: an elevated item reaches a baseline only by an
+/// admin run or `compose.baseline_add`, so no service of a seeded record is
+/// pinned. Whether `render` builds a service is recorded.
+///
+/// [`seed::seed`]: super::seed::seed
 pub fn seed_record(
     project: &str,
     seeded: BTreeMap<String, BTreeSet<Item>>,
     render: Option<&Render>,
+    roots: &HostRoots,
 ) -> Record {
     let mut r = Record::new(project, BaselineOrigin::Seed);
     for (s, items) in seeded {
+        let items: BTreeSet<Item> = items.into_iter().filter(|i| !elevated(i, roots)).collect();
         if items.is_empty() {
             continue;
         }
@@ -340,9 +373,7 @@ pub fn seed_record(
         r.services.insert(
             s,
             ServiceRecord {
-                definition_digest: svc
-                    .filter(|_| items.iter().any(elevated))
-                    .map(|v| v.digest.clone()),
+                definition_digest: None,
                 built: svc.is_some_and(|v| v.builds),
                 items,
             },
@@ -355,9 +386,15 @@ pub fn seed_record(
 /// item)` (`None`: a project item): the union, as [`covers`] matches. An
 /// item the record already admits is skipped; one that admits recorded
 /// items (a writable bind or volume over the read-only one) replaces them.
-/// A service that gains an elevated item is pinned by `render`'s
-/// definition digest of it, and every service that gains an item records
-/// whether the render builds it. How many items were added.
+/// Every service that gains an item records whether the render builds it.
+/// How many items were added.
+///
+/// A service that gains an elevated item is pinned by `render`'s definition
+/// digest of it only when every elevated item it then holds is one of
+/// `items` (approved now) or already valid under that digest (its recorded
+/// digest is the render's): re-pinning never vouches for an elevated item
+/// nobody approved under the new definition. Otherwise its digest is left as
+/// recorded.
 pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &Item)]) -> usize {
     fn union(set: &mut BTreeSet<Item>, item: &Item) -> bool {
         if set.iter().any(|h| covers(h, item)) {
@@ -368,6 +405,7 @@ pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &
         true
     }
     let mut added = 0;
+    let mut gained_elevated: BTreeSet<String> = BTreeSet::new();
     for (service, item) in items {
         let Some(s) = service else {
             added += usize::from(union(&mut record.project_items, item));
@@ -380,8 +418,31 @@ pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &
         added += 1;
         let svc = render.services.get(*s);
         entry.built = svc.is_some_and(|v| v.builds);
-        if elevated(item) {
-            entry.definition_digest = svc.map(|v| v.digest.clone());
+        if render.elevated(item) {
+            gained_elevated.insert((*s).to_string());
+        }
+    }
+    for s in gained_elevated {
+        let Some(entry) = record.services.get_mut(&s) else {
+            continue;
+        };
+        let Some(svc) = render.services.get(&s) else {
+            continue;
+        };
+        let valid = entry.definition_digest.as_deref() == Some(svc.digest.as_str());
+        let approved = |i: &Item| {
+            items
+                .iter()
+                .any(|(a, b)| *a == Some(s.as_str()) && covers(b, i))
+        };
+        if valid
+            || entry
+                .items
+                .iter()
+                .filter(|i| render.elevated(i))
+                .all(approved)
+        {
+            entry.definition_digest = Some(svc.digest.clone());
         }
     }
     added
@@ -396,6 +457,10 @@ pub struct Narrowed {
     /// the render holds, an elevated item only while its definition pin
     /// holds.
     pub baseline: Baseline,
+    /// The elevated items of [`Narrowed::baseline`], per service: what the
+    /// definition pin alone admits, and so what the run checks the
+    /// service's image for (it must have come from a registry).
+    pub pinned: BTreeMap<String, BTreeSet<Item>>,
     /// The record holds less than before (or spells an item differently);
     /// it is to be written back.
     pub changed: bool,
@@ -423,6 +488,7 @@ pub fn narrow(
     record.project_items = intersect(&old.project_items, &render.project);
     let mut services = BTreeMap::new();
     let mut effective = BTreeMap::new();
+    let mut pinned_items: BTreeMap<String, BTreeSet<Item>> = BTreeMap::new();
     for (s, rec) in &old.services {
         let Some(svc) = render.services.get(s) else {
             if defined.contains(s) {
@@ -434,12 +500,15 @@ pub fn narrow(
         let mut kept = BTreeSet::new();
         let mut usable = BTreeSet::new();
         for i in intersect(&rec.items, &svc.items) {
-            let up = elevated(&i);
+            let up = render.elevated(&i);
             if up && !pinned && !names(Some(s), &i) {
                 continue;
             }
             if !up || pinned {
                 usable.insert(i.clone());
+            }
+            if up && pinned {
+                pinned_items.entry(s.clone()).or_default().insert(i.clone());
             }
             kept.insert(i);
         }
@@ -461,8 +530,29 @@ pub fn narrow(
     Narrowed {
         record,
         baseline,
+        pinned: pinned_items,
         changed,
     }
+}
+
+/// What an admin's report judges baseline membership with: `old`
+/// intersected with `render` per service and per project, as [`narrow`]
+/// intersects it, but without the definition pin. The pin (R2) protects
+/// against a tenant changing what an elevated item runs; an admin's own
+/// change to a service (an env var, a built image) leaves its established
+/// items established, and the admin's run records the new digest.
+pub fn admin_baseline(old: &Record, render: &Render) -> Baseline {
+    let services = old
+        .services
+        .iter()
+        .filter_map(|(s, rec)| {
+            render
+                .services
+                .get(s)
+                .map(|svc| (s.clone(), intersect(&rec.items, &svc.items)))
+        })
+        .collect();
+    Baseline::of(intersect(&old.project_items, &render.project), services)
 }
 
 #[cfg(test)]

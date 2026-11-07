@@ -186,6 +186,10 @@ impl Fx {
         mk("apps", 0o755);
         mk("apps/web", 0o755);
         mk("apps/web/data", 0o755);
+        // A directory in a root that holds no projects: a bind of it is out
+        // of the project's scope, and not elevated.
+        mk("data", 0o755);
+        mk("data/shared", 0o755);
         mk("fx", 0o755);
         mk("bin", 0o755);
         std::fs::write(
@@ -277,6 +281,8 @@ roots:
   apps:
     path: "{r}/apps"
     projects: true
+  data:
+    path: "{r}/data"
 fs:
   allow_paths: ["{r}/apps/**"]
 {extra}"#
@@ -338,6 +344,12 @@ fs:
 
     fn path(&self, p: &str) -> PathBuf {
         self.root.join(p)
+    }
+
+    /// The real path of `data/shared`: inside a policy root, outside every
+    /// project.
+    fn shared(&self) -> String {
+        format!("{}/data/shared", self.root.display())
     }
 
     fn server(&self) -> Server {
@@ -5060,7 +5072,8 @@ fn an_admin_run_records_the_baseline_a_tenant_then_keeps() {
         return;
     }
     let r = fx.root.display().to_string();
-    fx.set_config(config_json(&r, "/etc"));
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, &shared));
     let res = fx.up_as(&web_tenant());
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
     // The tenant's first run seeded a record from the containers: the
@@ -5075,7 +5088,7 @@ fn an_admin_run_records_the_baseline_a_tenant_then_keeps() {
     assert_eq!(rec["origin"], "admin_run");
     assert_eq!(
         rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": "/etc", "rw": true}]),
+        json!([{"kind": "bind", "source": shared, "rw": true}]),
         "{rec}"
     );
     assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
@@ -5088,7 +5101,7 @@ fn an_admin_run_records_the_baseline_a_tenant_then_keeps() {
     assert_eq!(view["origin"], "admin_run");
     assert_eq!(
         view["services"]["web"]["items"],
-        json!([{"item": {"kind": "bind", "source": "/etc", "rw": true}, "elevated": false}])
+        json!([{"item": {"kind": "bind", "source": shared, "rw": true}, "elevated": false}])
     );
 }
 
@@ -5101,11 +5114,12 @@ fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
         return;
     }
     let r = fx.root.display().to_string();
-    fx.set_config(config_json(&r, "/etc"));
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, &shared));
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
 
     // Mounted read-only, the writable bind narrows to a read-only one.
-    let mut ro: Value = serde_json::from_str(&config_json(&r, "/etc")).unwrap();
+    let mut ro: Value = serde_json::from_str(&config_json(&r, &shared)).unwrap();
     ro["services"]["web"]["volumes"][0]["read_only"] = json!(true);
     fx.set_config(ro.to_string());
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
@@ -5113,9 +5127,9 @@ fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
     assert_eq!(rec["origin"], "tenant_narrow");
     assert_eq!(
         rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": "/etc", "rw": false}])
+        json!([{"kind": "bind", "source": shared, "rw": false}])
     );
-    fx.set_config(config_json(&r, "/etc"));
+    fx.set_config(config_json(&r, &shared));
     let res = fx.up_as(&web_tenant());
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
 
@@ -5129,11 +5143,11 @@ fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
     assert_eq!(
         res["error"]["data"]["violations"][0]["item"],
-        json!({"kind": "bind", "source": "/etc", "rw": false})
+        json!({"kind": "bind", "source": shared, "rw": false})
     );
 
     // An admin run restores it.
-    fx.set_config(config_json(&r, "/etc"));
+    fx.set_config(config_json(&r, &shared));
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
 }
@@ -5208,9 +5222,106 @@ fn a_built_service_keeps_no_privileged_baseline_item() {
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
 }
 
+/// T2: a tenant keeps the admin's privileged service only while its image
+/// came from a registry: a local image of that name (no `RepoDigests`, as
+/// one built on the node has) is refused `capability:image_unverified`. A
+/// report gives the item as `new`; a build, which starts nothing, is not
+/// refused for it.
+#[test]
+fn a_baseline_elevated_service_runs_only_a_registry_image() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+
+    std::fs::write(
+        fx.path("fx/image.out"),
+        r#"{"id":"sha256:ef","repo_digests":[],"os":"linux","arch":"amd64","variant":null}"#
+            .to_string()
+            + "\n",
+    )
+    .unwrap();
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let v = &res["error"]["data"]["violations"][0];
+    assert_eq!(v["rule"], "capability:image_unverified", "{res}");
+    assert_eq!(v["path"], "image:nginx");
+    assert_eq!(v["item"], json!({"kind": "privileged"}));
+    let rep = fx.report_as(&web_tenant(), json!({}));
+    assert_eq!(
+        report_item(&rep, Some("web"), "privileged")["status"],
+        "new"
+    );
+    assert_eq!(rep["refusals"][0]["rule"], "capability:image_unverified");
+    let res = fx.call_as("compose.build", json!({"project": "web"}), &web_tenant());
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    // The admin is not held to it.
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+}
+
+/// T4: a writable mount over the project's own compose files is never
+/// admitted for a tenant, though an admin's run recorded it.
+#[test]
+fn a_writable_mount_of_the_project_directory_is_never_a_tenants() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, &format!("{r}/apps/web")));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let rec = fx.record().unwrap();
+    assert!(
+        rec["services"]["web"]["items"]
+            .as_array()
+            .unwrap()
+            .contains(&json!({"kind": "bind", "source": format!("{r}/apps/web"), "rw": true})),
+        "{rec}"
+    );
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let rules: Vec<&str> = res["error"]["data"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["rule"].as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"writable_contains_compose_file"), "{res}");
+    let rep = fx.report_as(&web_tenant(), json!({}));
+    assert_eq!(report_item(&rep, Some("web"), "bind")["status"], "new");
+}
+
+/// U5: an admin's `start` and `restart` deploy nothing new, so they record
+/// nothing in the baseline; an `up` does.
+#[test]
+fn an_admin_start_or_restart_records_no_baseline() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    for verb in ["start", "restart"] {
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &admin(),
+        );
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        assert!(fx.record().is_none(), "{verb}");
+    }
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert!(fx.record().is_some());
+}
+
 /// With no record, a tenant's first run seeds one from the project's
-/// containers: what the owner started by hand is kept, pinned by today's
-/// definition.
+/// running containers: what the owner started by hand is kept, but for its
+/// elevated items (T1). Those reach a baseline only by an admin run, so the
+/// tenant is refused a privileged service or an `/etc` bind until then.
 #[test]
 fn a_tenant_run_seeds_the_baseline_from_the_containers() {
     let Some(fx) = Fx::new() else { return };
@@ -5218,45 +5329,64 @@ fn a_tenant_run_seeds_the_baseline_from_the_containers() {
         return;
     }
     let r = fx.root.display().to_string();
-    let row = json!({
-        "id": id('a'), "name": "/web-1", "privileged": true, "cap_add": null,
-        "network_mode": "bridge", "pid_mode": "", "ipc_mode": "private", "uts_mode": "",
-        "cgroupns_mode": "private", "userns_mode": "", "security_opt": null, "devices": null,
-        "device_cgroup_rules": null, "log_config": {"Type": "json-file", "Config": {}},
-        "group_add": null,
-        "mounts": [{"Type": "bind", "Source": "/etc", "Destination": "/data", "RW": true}],
-        "networks": {"bridge": {}},
-        "labels": {"com.docker.compose.project": "web", "com.docker.compose.service": "web"}
-    });
-    std::fs::write(fx.path("fx/inspect.out"), row.to_string() + "\n").unwrap();
+    let shared = fx.shared();
+    let row = |privileged: bool, source: &str| {
+        json!({
+            "id": id('a'), "name": "/web-1", "running": true, "privileged": privileged,
+            "cap_add": null, "network_mode": "bridge", "pid_mode": "", "ipc_mode": "private",
+            "uts_mode": "", "cgroupns_mode": "private", "userns_mode": "", "security_opt": null,
+            "devices": null, "device_cgroup_rules": null,
+            "log_config": {"Type": "json-file", "Config": {}}, "group_add": null,
+            "mounts": [{"Type": "bind", "Source": source, "Destination": "/data", "RW": true}],
+            "networks": {},
+            "labels": {"com.docker.compose.project": "web", "com.docker.compose.service": "web"}
+        })
+        .to_string()
+            + "\n"
+    };
+    std::fs::write(fx.path("fx/inspect.out"), row(true, "/etc")).unwrap();
     let mut cfg: Value = serde_json::from_str(&config_json(&r, "/etc")).unwrap();
     cfg["services"]["web"]["privileged"] = json!(true);
     fx.set_config(cfg.to_string());
 
-    // `compose.config` judges with the seed and writes nothing.
+    // `compose.config` judges with the seed and writes nothing: neither
+    // the privileged service nor the `/etc` bind is seeded.
     let rep = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
-    let refused: Vec<&Value> = ok(&rep)["host_paths"]
+    let refused: Vec<&str> = ok(&rep)["refusals"]
         .as_array()
         .unwrap()
         .iter()
-        .filter(|p| p["allowed"] != true)
+        .map(|p| p["rule"].as_str().unwrap())
         .collect();
-    assert!(refused.is_empty(), "{rep}");
+    assert_eq!(refused, ["not_allowed", "capability:privileged"], "{rep}");
     assert!(fx.record().is_none(), "a report writes no record");
     let view = fx.call_as("compose.baseline", json!({"project": "web"}), &web_tenant());
     assert_eq!(ok(&view)["exists"], false);
     assert_eq!(ok(&view)["origin"], "seed");
-    assert!(fx.record().is_none());
+    assert_eq!(ok(&view)["services"], json!({}), "{view}");
+    assert_eq!(err_kind(&fx.up_as(&web_tenant())), "bind_denied");
 
+    // A plain bind outside the project is the status quo.
+    std::fs::write(fx.path("fx/inspect.out"), row(false, &shared)).unwrap();
+    std::fs::remove_file(fx.path("baseline/web.json")).unwrap();
+    fx.set_config(config_json(&r, &shared));
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
     let rec = fx.record().unwrap();
     assert_eq!(rec["origin"], "seed");
     assert_eq!(
         rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": "/etc", "rw": true}, {"kind": "privileged"}]),
+        json!([{"kind": "bind", "source": shared, "rw": true}]),
         "the seed is intersected with the render: {rec}"
     );
-    assert!(rec["services"]["web"]["definition_digest"].is_string());
+    assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
+
+    // A stopped container is no status quo.
+    std::fs::remove_file(fx.path("baseline/web.json")).unwrap();
+    let stopped = std::fs::read_to_string(fx.path("fx/ps.out"))
+        .unwrap()
+        .replacen("\"state\":\"running\"", "\"state\":\"exited\"", 1);
+    std::fs::write(fx.path("fx/ps.out"), stopped).unwrap();
+    assert_eq!(err_kind(&fx.up_as(&web_tenant())), "bind_denied");
 }
 
 /// `compose.baseline` is confined to a tenant's projects, and reads an
@@ -5405,9 +5535,10 @@ fn config_reports_every_item_status() {
         return;
     }
     let r = fx.root.display().to_string();
-    fx.set_config(config_json(&r, "/etc"));
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, &shared));
     let bind = |rep: &Value| report_item(rep, Some("web"), "bind")["status"].clone();
-    let binds = json!({"binds": [{"source": "/etc", "mode": "rw"}]});
+    let binds = json!({"binds": [{"source": shared, "mode": "rw"}]});
 
     let rep = fx.report_as(&web_tenant(), json!({}));
     assert_eq!(bind(&rep), "new", "{rep}");
@@ -5415,11 +5546,11 @@ fn config_reports_every_item_status() {
     let item = report_item(&rep, Some("web"), "bind");
     assert_eq!(
         item["item"],
-        json!({"kind": "bind", "source": "/etc", "rw": true})
+        json!({"kind": "bind", "source": shared, "rw": true})
     );
     assert_eq!(item["elevated"], false);
     assert_eq!(item["rule"], "not_allowed");
-    assert_eq!(rep["refusals"][0]["path"], "/etc", "{rep}");
+    assert_eq!(rep["refusals"][0]["path"], shared.as_str(), "{rep}");
     assert_eq!(rep["refusals"][0]["item"], item["item"]);
 
     let rep = fx.report_as(&tenant_holding(&["web"], binds.clone()), json!({}));
@@ -5472,8 +5603,10 @@ fn report_shared_marks_items_and_admits_nothing() {
 }
 
 /// `elevated` is the one definition's: a privileged service's item is
-/// elevated, a plain bind is not; an elevated item a changed definition no
-/// longer pins is `new` again, for the admin too.
+/// elevated, a default capability is not. U1: for an admin the definition
+/// pin does not apply: once recorded, a changed definition (`user`, an env
+/// var) or a built image leaves the item `in_baseline`, while a tenant's
+/// report gives it as `new`.
 #[test]
 fn config_reports_elevated_items_and_their_pin() {
     let Some(fx) = Fx::new() else { return };
@@ -5481,7 +5614,7 @@ fn config_reports_elevated_items_and_their_pin() {
         return;
     }
     let r = fx.root.display().to_string();
-    let privileged = json!({"privileged": true, "cap_add": ["NET_ADMIN"]});
+    let privileged = json!({"privileged": true, "cap_add": ["NET_RAW"]});
     fx.set_config(web_config(&r, privileged.clone()));
     let rep = fx.report_as(&admin(), json!({}));
     let item = report_item(&rep, Some("web"), "privileged");
@@ -5495,19 +5628,39 @@ fn config_reports_elevated_items_and_their_pin() {
         report_item(&rep, Some("web"), "privileged")["status"],
         "in_baseline"
     );
+    let holder = tenant_holding(&["web"], json!({"cap_add": ["NET_RAW"]}));
+    for (key, value) in [
+        ("user", json!("0")),
+        ("environment", json!({"PW": "hunter2-rendered", "NEW": "1"})),
+        ("build", json!({"context": format!("{r}/apps/web")})),
+    ] {
+        let mut changed = privileged.clone();
+        changed[key] = value;
+        fx.set_config(web_config(&r, changed));
+        let rep = fx.report_as(&admin(), json!({}));
+        for kind in ["privileged", "cap"] {
+            assert_eq!(
+                report_item(&rep, Some("web"), kind)["status"],
+                "in_baseline",
+                "{key}: {kind}: {rep}"
+            );
+        }
+        let rep = fx.report_as(&holder, json!({}));
+        assert_eq!(
+            report_item(&rep, Some("web"), "privileged")["status"],
+            "new",
+            "{key}: a tenant's pin is broken: {rep}"
+        );
+    }
+    // The admin's run records the new definition.
     let mut changed = privileged;
-    changed["user"] = json!("0");
+    changed["environment"] = json!({"PW": "hunter2-rendered", "NEW": "1"});
     fx.set_config(web_config(&r, changed));
-    let rep = fx.report_as(&admin(), json!({}));
-    assert_eq!(
-        report_item(&rep, Some("web"), "privileged")["status"],
-        "new",
-        "{rep}"
-    );
-    assert_eq!(
-        report_item(&rep, Some("web"), "cap")["status"],
-        "in_baseline"
-    );
+    let before = fx.record().unwrap()["services"]["web"]["definition_digest"].clone();
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let after = fx.record().unwrap()["services"]["web"]["definition_digest"].clone();
+    assert_ne!(before, after);
+    assert_eq!(ok(&fx.up_as(&holder))["exit_code"], 0);
 }
 
 /// The report renders with every profile the project declares (R8): a
@@ -5609,10 +5762,11 @@ fn baseline_add_unions_items_into_the_record() {
         return;
     }
     let r = fx.root.display().to_string();
+    let shared = fx.shared();
     fx.set_config(web_config(&r, json!({"privileged": true})));
     let add = |items: Value| ok(&fx.baseline_add_as(&admin(), items)).clone();
     let bind =
-        |rw: bool| json!({"service": "web", "item": {"kind": "bind", "source": "/etc", "rw": rw}});
+        |rw: bool| json!({"service": "web", "item": {"kind": "bind", "source": shared, "rw": rw}});
 
     assert_eq!(
         add(json!([bind(false)])),
@@ -5622,7 +5776,7 @@ fn baseline_add_unions_items_into_the_record() {
     assert_eq!(rec["origin"], "admin_run");
     assert_eq!(
         rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": "/etc", "rw": false}])
+        json!([{"kind": "bind", "source": shared, "rw": false}])
     );
     assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
 
@@ -5642,7 +5796,7 @@ fn baseline_add_unions_items_into_the_record() {
     let rec = fx.record().unwrap();
     assert_eq!(
         rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": "/etc", "rw": true}, {"kind": "privileged"}])
+        json!([{"kind": "bind", "source": shared, "rw": true}, {"kind": "privileged"}])
     );
     assert_eq!(
         rec["project_items"],

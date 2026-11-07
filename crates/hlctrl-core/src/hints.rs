@@ -239,8 +239,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::CapImageUnverified) => h(
             "capabilities",
-            "Build no image of the pinned repository in this project: the helper pulls the \
-             pinned tag and runs its registry digest.",
+            "Build no image of that repository on the node: a pinned or baseline-elevated \
+             service runs only a registry image (`pull` it first).",
         ),
         B::Fixed(F::SocketProxyUnverified) => h(
             "bind-mounts",
