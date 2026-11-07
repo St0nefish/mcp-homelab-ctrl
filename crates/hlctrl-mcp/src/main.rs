@@ -129,6 +129,7 @@ use hlctrl_core::{
             validate_secret_set_target,
         },
         target::{FileAddress, FileSelector, dir_selector},
+        wire::{WireRequest, Wiring},
     },
     fs::{
         destroy::{DestroyError, DestroyOptions, HoldRef},
@@ -1250,6 +1251,45 @@ struct SecretGenerateParams {
     #[serde(default)]
     replace: bool,
     /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretWireParams {
+    /// Service name: the compose project whose compose file is edited.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// The compose service (a key of the file's `services`) to deliver the
+    /// secret to; optional when the file defines one service.
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// One of the project's compose files, relative to its directory
+    /// (default: the project's main compose file).
+    #[serde(default)]
+    file: Option<String>,
+    /// Wire the env secret NAME (ending .env) as `env_file: ./secrets/NAME`.
+    #[serde(default)]
+    env_file: Option<String>,
+    /// Wire the secret `name` as compose `secrets:` with the environment
+    /// variable `<file_var>_FILE=/run/secrets/<name>` (give the variable
+    /// without `_FILE`, e.g. `POSTGRES_PASSWORD`).
+    #[serde(default)]
+    file_var: Option<String>,
+    /// The secret for `file_var`: a file name in the project's secrets/.
+    #[serde(default)]
+    name: Option<String>,
+    /// Why — recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
     /// `false` writes no changelog entry for this call (the response's
@@ -3472,6 +3512,75 @@ impl HomelabServer {
                 )
                 .await;
             Ok(written.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_secret_wire",
+        description = "Deliver a service's docker secret to one of its compose services without \
+                       any value in the compose file: edits the project's compose file, keeping \
+                       its comments and layout, and adds either `env_file: ./secrets/NAME` \
+                       (`env_file`, an env secret ending .env) or, for `file_var` VAR with \
+                       `name`, the service's `secrets: [name]`, a top-level \
+                       `secrets.name.file: ./secrets/name` and `VAR_FILE: /run/secrets/name` in \
+                       its environment. The secret must exist (set it first with \
+                       homelab_secret_set, _generate or _copy). Already wired: nothing is \
+                       written (`changed: false`). Refused (`invalid_input`, edit by hand) for \
+                       flow style, anchors, several documents, a variable also set directly, \
+                       or an edit that would change anything else; the project is rendered \
+                       before and after and the edit may add no compose item. Written as \
+                       homelab_file_edit writes: project lock, `pre-` snapshot, \
+                       compare-and-swap, the same content approval and grant refusals. \
+                       Recreate the service (homelab_compose up) to apply it."
+    )]
+    async fn homelab_secret_wire(
+        &self,
+        Parameters(p): Parameters<SecretWireParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.wire";
+        const TOOL: &str = "homelab_secret_wire";
+        let result = async {
+            let principal = Self::caller()?;
+            let wiring = Wiring::parse(
+                p.env_file.as_deref(),
+                p.file_var.as_deref(),
+                p.name.as_deref(),
+            )?;
+            let (inv, project) = self
+                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            let judge = approval::content::WriteJudge::new(self, &principal, TOOL, OP);
+            let shared = self.report_shared(&project.0.node);
+            let gate = Self::write_gate(&principal, &judge, &shared);
+            let req = WireRequest {
+                wiring: &wiring,
+                compose_service: p.compose_service.as_deref(),
+                file: p.file.as_deref(),
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let wired = self.secret_wire_of(&inv, project, req, gate).await?;
+            let baseline = self.record_approved(judge.approved(&wired.resolved)).await;
+            let changelog = match wired.change {
+                Some(_) => {
+                    self.log_file_change(
+                        OP,
+                        &wired.resolved.node,
+                        &wired.changelog_subject(),
+                        &p.reason,
+                        p.changelog,
+                    )
+                    .await
+                }
+                None => Value::Null,
+            };
+            let mut body = wired.to_value(changelog);
+            if let Some(b) = baseline {
+                body["baseline"] = b;
+            }
+            Ok(body)
         }
         .await;
         reply(result)
@@ -17069,6 +17178,142 @@ nodes:
             assert_no_value(&out, "CANARY");
         }
 
+        /// `myapp` with a one-service compose file, `secrets/db_password`,
+        /// and `compose.config` rendering every candidate with `items`.
+        fn wire_node(items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>) -> Option<FileNode> {
+            use hlctrl_priv::proto::docker_ops::{ComposeConfig, ConfigReport};
+            let n = FileNode::writable(
+                |app| {
+                    std::fs::write(
+                        app.join("compose.yaml"),
+                        "services:\n  # the app\n  myapp:\n    image: postgres\n",
+                    )
+                    .unwrap();
+                    std::fs::create_dir_all(app.join("secrets")).unwrap();
+                    std::fs::write(app.join("secrets/db_password"), "CANARY-pw").unwrap();
+                },
+                "",
+            )?;
+            n.helper.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+                if let Some(c) = &p.candidate {
+                    ctx.read_input(&c.content)?;
+                }
+                Ok(ConfigReport {
+                    ok: true,
+                    items: items.clone(),
+                    ..ConfigReport::default()
+                })
+            });
+            Some(n)
+        }
+
+        fn wire_params() -> SecretWireParams {
+            SecretWireParams {
+                service: "myapp".into(),
+                node: None,
+                compose_service: None,
+                file: None,
+                env_file: None,
+                file_var: Some("POSTGRES_PASSWORD".into()),
+                name: Some("db_password".into()),
+                reason: Some("deliver the password".into()),
+                changelog: true,
+            }
+        }
+
+        /// An admin's wiring with nothing new in the render runs unasked
+        /// through the compose write path; a second one changes nothing.
+        #[tokio::test]
+        async fn wire_edits_the_compose_file_and_never_names_a_value() {
+            let Some(n) = wire_node(Vec::new()) else {
+                return;
+            };
+            let Json(out) = n
+                .server
+                .homelab_secret_wire(Parameters(wire_params()))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["changed"], true);
+            assert_eq!(out.0["service"], "myapp");
+            assert_eq!(out.0["wiring"]["file_var"], "POSTGRES_PASSWORD_FILE");
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services:\n  # the app\n  myapp:\n    image: postgres\n    secrets:\n      - \
+                 db_password\n    environment:\n      POSTGRES_PASSWORD_FILE: \
+                 /run/secrets/db_password\nsecrets:\n  db_password:\n    file: \
+                 ./secrets/db_password\n"
+            );
+            assert_eq!(n.helper.sessions().len(), 1);
+            assert_eq!(n.helper.sessions()[0].params.holder.op, "secret.wire");
+            let Json(out) = n
+                .server
+                .homelab_secret_wire(Parameters(wire_params()))
+                .await;
+            assert_eq!(out.0["changed"], false, "{:?}", out.0);
+            assert_eq!(n.helper.sessions().len(), 1);
+        }
+
+        /// What the project already renders as new is asked about as any
+        /// compose write asks (S6), and a declined approval writes nothing.
+        #[tokio::test]
+        async fn an_admin_wire_goes_through_content_approval() {
+            use hlctrl_priv::baseline::item::Item;
+            use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem};
+            let Some(n) = wire_node(vec![RenderItem {
+                service: Some("myapp".into()),
+                item: Item::Network {
+                    name: "proxy".into(),
+                },
+                elevated: false,
+                rule: "network:external".into(),
+                status: ItemStatus::New,
+            }]) else {
+                return;
+            };
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_wire",
+                &[approval::elicit::Answer::Declined],
+                n.server.homelab_secret_wire(Parameters(wire_params())),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(n.helper.sessions().is_empty());
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services:\n  # the app\n  myapp:\n    image: postgres\n"
+            );
+        }
+
+        /// A grant wires inside its project only; a bad wiring is refused
+        /// before any node is asked.
+        #[tokio::test]
+        async fn a_grant_wires_within_its_project_only() {
+            let Some(n) = wire_node(Vec::new()) else {
+                return;
+            };
+            let rule = |p: &str| {
+                json!({"allow": [{"ops": ["secret.wire"],
+                    "target": {"type": "project", "node": "box4", "project": p}}]})
+            };
+            let call = || n.server.homelab_secret_wire(Parameters(wire_params()));
+            let Json(out) = principal::scope(grant(rule("seerr")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            let Json(out) = principal::scope(grant(rule("myapp")), call()).await;
+            assert_eq!(out.0["changed"], true, "{:?}", out.0);
+
+            let asked = n.helper.logged().len();
+            let mut bad = wire_params();
+            bad.env_file = Some("db.env".into());
+            let Json(out) = n.server.homelab_secret_wire(Parameters(bad)).await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            assert_eq!(n.helper.logged().len(), asked);
+            let spec = json!({"allow": [{"ops": ["secret.wire"],
+                                         "target": {"type": "node", "node": "box4"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
+        }
+
         /// The grant may carry `secret.copy` on projects, never on a node.
         #[test]
         fn a_node_rule_cannot_carry_secret_copy() {
@@ -23322,6 +23567,7 @@ nodes:
                 "homelab_file_rename" => with(json!({"from": "a.yml", "to": "b.yml"})),
                 "homelab_secret_generate" => with(json!({"name": "pw"})),
                 "homelab_secret_delete" => with(json!({"name": "pw"})),
+                "homelab_secret_wire" => with(json!({"env_file": "a.env"})),
                 "homelab_secret_copy" => json!({"from_service": "jellyfin", "from_name": "pw",
                                                 "to_service": "jellyfin", "to_name": "pw2",
                                                 "node": "nodeA", "reason": "r"}),
@@ -23388,6 +23634,7 @@ nodes:
                 "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
+                "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await

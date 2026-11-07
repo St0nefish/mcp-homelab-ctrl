@@ -2676,6 +2676,28 @@ impl HomelabServer {
         .await
     }
 
+    /// `secret.wire` in the authorized project: its compose file edited
+    /// through `gate`, the caller's write gate.
+    pub(crate) async fn secret_wire_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: hlctrl_core::files::wire::WireRequest<'_>,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
+    ) -> Result<hlctrl_core::files::wire::Wired, HlError> {
+        auth.require("secret.wire")?;
+        hlctrl_core::files::wire::secret_wire_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+            gate,
+        )
+        .await
+    }
+
     pub(crate) async fn secret_delete_of(
         &self,
         inv: &Inventory,

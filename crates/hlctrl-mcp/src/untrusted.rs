@@ -126,6 +126,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_secret_generate", &[]),
     ("homelab_secret_copy", &[]),
     ("homelab_secret_delete", &[]),
+    ("homelab_secret_wire", &["/diff", "/baseline/error"]),
     ("homelab_file_remove", &[]),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),

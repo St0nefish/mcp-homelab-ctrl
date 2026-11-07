@@ -263,14 +263,15 @@ name, judged here.
   - **Admin session:** every delete asks the user first; nothing else needs setting up.
   - **Tenant (grant token):** a delete runs unasked inside the projects the grant
     covers, and is `forbidden_by_grant` anywhere else.
-- **Admin session: check, then set, then deliver.** Before `homelab_secret_set`, call
+- **Admin session: check, then set, then wire.** Before `homelab_secret_set`, call
   `homelab_secret_check` with the same `op_ref`, and the `key` and `transform` you will
   set with. It resolves the reference with the server's 1Password account and answers
   `{resolved, length, single_line}`: never the value, and it writes nothing, touches no
   node and asks for no approval. A pass means the set will not fail on the reference, the
   key or the transform (an env-file `key` refuses an empty value, or one holding `'`, `\`,
-  NUL, CR or LF). Then set it (the set is the call that asks the user), then deliver it to
-  the container as below. A failed check is the answer: fix the reference or the key
+  NUL, CR or LF). Then set it (the set is the call that asks the user), then wire it into
+  the service with `homelab_secret_wire` and recreate the service with `homelab_compose`
+  `up`. A failed check is the answer: fix the reference or the key
   instead of asking for a set. `homelab_secret_check` is for an admin session only; a
   tenant (grant token) is not served it and sets no 1Password secret.
 - Two tools write a secret without any value passing through you or the server:
@@ -291,6 +292,19 @@ name, judged here.
     the tools write are always single-quoted.
   - An existing secret or key is refused (`conflict`, reason `exists`) unless
     `replace` is true. Then deliver the secret as below and recreate the service.
+- `homelab_secret_wire` delivers a secret without you writing YAML: it edits the compose
+  file, keeping its comments and layout, and never puts a value in it.
+  - `file_var` `VAR` with `name`: the service's `secrets: [name]`, a top-level
+    `secrets.name.file: ./secrets/name`, and `VAR_FILE: /run/secrets/name` (give `VAR`
+    without `_FILE`, e.g. `POSTGRES_PASSWORD`). Use it when the image reads `*_FILE`.
+  - `env_file` `NAME.env`: `env_file: ./secrets/NAME.env`, when it does not.
+  - The secret must exist first (`not_found` otherwise). A second call changes nothing
+    (`changed: false`). Flow style, anchors, several documents, a variable the service
+    also sets directly, or an edit that would change anything else is `invalid_input`:
+    edit the file by hand then. It writes like `homelab_file_edit` (lock, `pre-`
+    snapshot, compare-and-swap); recreate the service afterwards.
+  - **Admin session:** it asks only when the project already renders something new, as
+    any compose write does. **Tenant (grant token):** inside the grant's projects only.
 - Deliver a secret to a container with, in order of preference:
   1. A top-level `secrets:` entry with `file: ./secrets/<name>`, mounted at
      `/run/secrets/<name>`, and the image's `*_FILE` variable pointing at it
@@ -350,6 +364,9 @@ name, judged here.
   (`${VAR:-default}`).
 - `env_file` content is container environment only; it is not available for `${...}`
   substitution.
+- To give a container a secret value, deliver the file (`homelab_secret_wire`: `env_file`
+  for an env secret, `secrets:` with a `*_FILE` variable for a whole one); never
+  interpolate it into the compose file.
 
 ## editing-files
 

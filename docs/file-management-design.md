@@ -107,6 +107,16 @@ in compose under top-level `secrets:`, and reach the container at
 `/run/secrets/<name>`, consumed through `*_FILE` variables. `.env` holds ordinary
 configuration only.
 
+`homelab_secret_wire` writes that delivery into a compose file for both
+callers (a tenant inside its grant's projects): `env_file: ./secrets/<name>`
+for an env secret, or the service's `secrets: [<name>]`, the top-level
+`secrets.<name>.file` and `<VAR>_FILE: /run/secrets/<name>` for a whole one.
+It is a textual edit of block-style YAML (comments and layout kept; flow
+style, anchors and several documents refused), checked by parsing the result
+against the original plus the additions, by rendering the project before and
+after (no new compose item), and written through the compose-file write
+path of §5 with its content gate (§7).
+
 ### 3.2 Deny rules
 
 Compiled into the guard's floor; they apply to every tool, every operation and

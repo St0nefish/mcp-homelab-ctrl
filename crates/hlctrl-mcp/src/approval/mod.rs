@@ -83,6 +83,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_secret_generate", Dynamic),
         ("homelab_secret_copy", Dynamic),
         ("homelab_secret_delete", Dynamic),
+        ("homelab_secret_wire", Dynamic),
         ("homelab_dataset_list", Never),
         ("homelab_dataset_destroy_preflight", Never),
         ("homelab_dataset_destroy", Always),

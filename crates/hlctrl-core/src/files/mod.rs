@@ -40,6 +40,9 @@
 //!   the drift lint.
 //! - `snapshot` — pre-write snapshots: the ZFS dataset or btrfs subvolume
 //!   that owns a file's path, snapshotted `pre-` inside the write's session.
+//! - `wire` — deliver a secret to a compose service by a textual edit of the
+//!   compose file (`env_file`, or `secrets:` with a `*_FILE` variable), so no
+//!   value is written into it or interpolated.
 
 pub mod apply;
 pub mod attrs;
@@ -57,3 +60,4 @@ pub mod target;
 #[cfg(test)]
 pub(crate) mod testing;
 pub mod validate;
+pub mod wire;

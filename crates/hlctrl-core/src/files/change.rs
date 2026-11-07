@@ -174,7 +174,7 @@ pub fn attr_warnings_value(warnings: &[AttrWarning]) -> Value {
 /// file's absence), in place, keeping the file's owner, group and mode except
 /// where `attrs` changes them. The caller writes the changelog after.
 #[allow(clippy::too_many_arguments)]
-async fn write_validated(
+pub(crate) async fn write_validated(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
     resolved: &ResolvedFile,

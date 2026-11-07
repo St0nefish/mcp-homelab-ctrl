@@ -676,6 +676,11 @@ tool's mode asks:
   grantable; a copy needs both projects in scope and is never on a `node`
   rule. The server's own project, on either side, is refused for a tenant
   (`self_target`) and asks an admin's approval (§6.5).
+- `homelab_secret_wire` — deliver a project's secret to one of its compose
+  services by editing the compose file (`env_file`, or `secrets:` with a
+  `*_FILE` variable), keeping its comments; no value is written or
+  interpolated. Written as a compose-file edit is, content approval and grant
+  refusals included.
 - `homelab_secret_delete` — delete a whole secret file, or one env-file key,
   on the node after a `pre-` snapshot; nothing of the value is read out. An
   admin is asked before every delete; a grant deletes within its projects
@@ -763,6 +768,9 @@ checklist, not a server guarantee.
   helper draws, or copy one between two projects on a node (a grant needs
   both projects; never a `node` rule). The value never reaches the agent, but
   a copy hands one service's credential to another. Grantable.
+- [ ] `homelab_secret_wire`: edits a project's compose file to deliver one of
+  its secrets (never on a `node` rule); refused like any compose write that
+  adds what the grant does not allow. Grantable.
 - [ ] `homelab_secret_delete`: deletes a secret or one env key of a project
   (never on a `node` rule); the `pre-` snapshot is the way back. Grantable.
 - [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,

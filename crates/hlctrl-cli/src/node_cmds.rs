@@ -70,6 +70,7 @@ use hlctrl_core::files::secrets::{
     validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
+use hlctrl_core::files::wire::{WireRequest, Wiring, secret_wire_matched};
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
 use hlctrl_core::fs::capability::Capability;
 use hlctrl_core::fs::dataset_diff::DiffRequest;
@@ -278,6 +279,45 @@ pub struct SecretCopyArgs {
     #[arg(long)]
     replace: bool,
     /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// `secret-wire`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct SecretWireArgs {
+    /// Service name: the compose project whose compose file is edited.
+    service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// The compose service to deliver the secret to [default: the file's
+    /// only service].
+    #[arg(long)]
+    compose_service: Option<String>,
+    /// One of the project's compose files, relative to its directory
+    /// [default: the main compose file].
+    #[arg(long)]
+    file: Option<String>,
+    /// Wire the env secret NAME (ending `.env`) as `env_file: ./secrets/NAME`.
+    #[arg(long, value_name = "NAME")]
+    env_file: Option<String>,
+    /// Wire `--name` as compose `secrets:` with `VAR_FILE=/run/secrets/NAME`
+    /// (give VAR without `_FILE`).
+    #[arg(long, value_name = "VAR")]
+    file_var: Option<String>,
+    /// The secret `--file-var` delivers.
+    #[arg(long)]
+    name: Option<String>,
+    /// Why; recorded in the changelog.
     #[arg(long)]
     reason: Option<String>,
     /// Write no changelog entry for this change; `--reason` still names
@@ -819,6 +859,19 @@ pub enum NodeCmd {
     /// secret or key is `not_found`.
     #[command(name = "secret-delete")]
     SecretDelete(SecretDeleteArgs),
+
+    /// Deliver a docker secret to a compose service without a value in the
+    /// compose file (`homelab_secret_wire`).
+    ///
+    /// Edits the project's compose file, keeping its comments and layout:
+    /// `--env-file NAME` adds `env_file: ./secrets/NAME`; `--file-var VAR
+    /// --name NAME` adds the service's `secrets: [NAME]`, a top-level
+    /// `secrets.NAME.file: ./secrets/NAME` and `VAR_FILE=/run/secrets/NAME`.
+    /// The secret must exist. Already wired: nothing is written. Written
+    /// under the project lock after a `pre-` snapshot; recreate the service
+    /// with `hlctrl compose up` to apply it.
+    #[command(name = "secret-wire")]
+    SecretWire(SecretWireArgs),
 
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
@@ -1949,6 +2002,66 @@ pub async fn execute(
                 )
                 .await;
             Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretWire(SecretWireArgs {
+            service,
+            node,
+            compose_service,
+            file,
+            env_file,
+            file_var,
+            name,
+            reason,
+            no_changelog,
+            yes: _,
+        }) => {
+            let wiring = Wiring::parse(env_file.as_deref(), file_var.as_deref(), name.as_deref())?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let req = WireRequest {
+                wiring: &wiring,
+                compose_service: compose_service.as_deref(),
+                file: file.as_deref(),
+                holder: write_holder(HolderTool::Cli, "secret.wire", reason.as_deref()),
+            };
+            let wired = secret_wire_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                crate::CLI_CALLER,
+                matched,
+                req,
+                hlctrl_core::approval_gate::ADMIN,
+            )
+            .await?;
+            let changelog = match wired.change {
+                Some(_) => {
+                    env.log_as(
+                        ChangeRecord {
+                            area: "files",
+                            op: "secret.wire",
+                            node: &wired.resolved.node,
+                            subject: &wired.changelog_subject(),
+                        },
+                        reason.as_deref(),
+                        EntryMode::from_flag(!no_changelog),
+                    )
+                    .await
+                }
+                None => Value::Null,
+            };
+            Ok(wired.to_value(changelog))
         }
 
         NodeCmd::SecretDelete(SecretDeleteArgs {
@@ -3423,6 +3536,24 @@ mod tests {
                 "argon2id",
             ],
             &[
+                "secret-wire",
+                "myapp",
+                "--node",
+                "box4",
+                "--compose-service",
+                "db",
+                "--file",
+                "compose.override.yaml",
+                "--file-var",
+                "POSTGRES_PASSWORD",
+                "--name",
+                "db_password",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
+            ],
+            &[
                 "secret-delete",
                 "myapp",
                 "--node",
@@ -4664,6 +4795,70 @@ mod tests {
 
     fn sha_of(content: &str) -> String {
         hlctrl_core::files::model::content_hash(content)
+    }
+
+    /// `secret-wire` edits the compose file through the write path, asks
+    /// nothing, and sends no value anywhere.
+    #[tokio::test]
+    async fn secret_wire_writes_the_env_file_entry_under_the_lock() {
+        use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ConfigReport};
+        let (h, inv, writes) = content_helper("services:\n  myapp:\n    image: x\n", true);
+        h.on_ctx::<ComposeConfig, _>(|ctx, p| {
+            if let Some(c) = &p.candidate {
+                ctx.read_input(&c.content)?;
+            }
+            Ok(ConfigReport {
+                ok: true,
+                ..ConfigReport::default()
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &[
+                "secret-wire",
+                "myapp",
+                "--env-file",
+                "app.env",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            writes.lock().unwrap()[0].1,
+            "services:\n  myapp:\n    image: x\n    env_file:\n      - ./secrets/app.env\n"
+        );
+        assert_eq!(out["changed"], true);
+        assert_eq!(out["service"], "myapp");
+        assert_eq!(out["path"], "/srv/apps/myapp/compose.yaml");
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.wire");
+
+        // One form only, a plain name: refused before any node is asked.
+        let before = h.calls().len();
+        for args in [
+            &["secret-wire", "myapp"][..],
+            &["secret-wire", "myapp", "--env-file", "pw"],
+            &["secret-wire", "myapp", "--file-var", "PW"],
+            &[
+                "secret-wire",
+                "myapp",
+                "--file-var",
+                "PW_FILE",
+                "--name",
+                "pw",
+            ],
+        ] {
+            let e = run_file_cmd(&h, &inv, args, &never_asked)
+                .await
+                .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{args:?}: {e:?}"
+            );
+        }
+        assert_eq!(h.calls().len(), before);
     }
 
     #[tokio::test]

@@ -948,6 +948,7 @@ mod tests {
             "secret.generate",
             "secret.copy",
             "secret.delete",
+            "secret.wire",
             "dataset.destroy",
         ] {
             assert!(!cfg.for_op(op, None).require_reason, "{op}");
