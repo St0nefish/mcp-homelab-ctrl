@@ -4879,8 +4879,9 @@ impl HomelabServer {
         name = "homelab_grant_create",
         description = "Mint a scoped grant and return its token (hlg_…) once. The spec lists \
                        allow rules (ops × one exact target, named by its `type`: project, \
-                       root, container, path, dataset, node or global) and an optional \
-                       per-tool approval map; homelab_grant_schema describes every field and \
+                       root, container, path, dataset, node or global, each optionally with \
+                       its own approval) and an optional per-tool approval map; \
+                       homelab_grant_schema describes every field and \
                        op, and homelab_grant_validate checks a draft without minting. Every \
                        node, project, container, root and dataset it names must exist now. \
                        Give exactly one of ttl_minutes (1-10080) or no_expiry: true (the \
@@ -5057,28 +5058,31 @@ fn grant_changelog_opt_out(
 /// The `_meta` key of the client-side approval flag.
 const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 
-/// Set or clear `tool`'s approval flag for `principal`: a grant's
-/// `approval` override when its spec sets one for the tool, otherwise the
-/// tool's compiled-in default, which an operator always gets.
+/// Set or clear `tool`'s approval flag for `principal`: what a grant's spec
+/// resolves for the tool ([`grants::GrantSpec::advertises_approval`]: its
+/// rules' overrides, then its `approval` map), otherwise the tool's
+/// compiled-in default, which an operator always gets.
 fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
     let Principal::Grant(g) = principal else {
         return;
     };
-    match g.spec.approval(&tool.name) {
-        None => {}
-        Some(grants::Approval::Required) => {
-            tool.meta
-                .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
-                .0
-                .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
-        }
-        Some(grants::Approval::NotRequired) => {
-            if let Some(meta) = &mut tool.meta {
-                meta.0.remove(REQUIRES_USER_INTERACTION);
-                if meta.0.is_empty() {
-                    tool.meta = None;
-                }
-            }
+    let default_required = tool
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.0.get(REQUIRES_USER_INTERACTION) == Some(&Value::Bool(true)));
+    let required = g.spec.advertises_approval(&tool.name, default_required);
+    if required == default_required {
+        return;
+    }
+    if required {
+        tool.meta
+            .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
+            .0
+            .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
+    } else if let Some(meta) = &mut tool.meta {
+        meta.0.remove(REQUIRES_USER_INTERACTION);
+        if meta.0.is_empty() {
+            tool.meta = None;
         }
     }
 }
@@ -19106,6 +19110,59 @@ nodes:
                 ["homelab_docker_exec", "homelab_usage"]
             );
             assert!(flagged(&granted, "homelab_docker_exec"));
+        }
+
+        /// A rule's own `approval` shapes the tool list: it flags a tool the
+        /// default leaves unflagged, unflags a destructive one only when no
+        /// other rule leaves the tool required, and an operator is unaffected.
+        #[tokio::test]
+        async fn rule_level_approval_shapes_the_tool_list() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let project = |p: &str| json!({"type": "project", "node": "nodeA", "project": p});
+            let tightened: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.restart"], "target": project("jellyfin"),
+                           "approval": {"compose.restart": "required"}}]
+            }))
+            .unwrap();
+            let loosened: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.down"], "target": project("jellyfin"),
+                           "approval": {"homelab_compose_remove": "not_required"}}]
+            }))
+            .unwrap();
+            let mixed: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [
+                    {"ops": ["compose.down"], "target": project("jellyfin"),
+                     "approval": {"homelab_compose_remove": "not_required"}},
+                    {"ops": ["compose.down"], "target": project("other")}]
+            }))
+            .unwrap();
+            let ttl = chrono::Duration::hours(1);
+            let tightened = f.mint_spec("tightened", tightened, ttl).await;
+            let loosened = f.mint_spec("loosened", loosened, ttl).await;
+            let mixed = f.mint_spec("mixed", mixed, ttl).await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let listed = async |token: &str| {
+                rpc(&srv.base, principal::GRANT_PATH, token, list.clone()).await
+            };
+
+            assert!(flagged(
+                &listed(tightened.token.expose()).await,
+                "homelab_compose"
+            ));
+            assert!(!flagged(
+                &listed(loosened.token.expose()).await,
+                "homelab_compose_remove"
+            ));
+            assert!(flagged(
+                &listed(mixed.token.expose()).await,
+                "homelab_compose_remove"
+            ));
+            // An operator never gets a grant's overrides.
+            let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
+            assert!(!flagged(&operator, "homelab_compose"));
+            assert!(flagged(&operator, "homelab_compose_remove"));
         }
 
         /// A grant cannot hide its changes: a call carrying `changelog: false`

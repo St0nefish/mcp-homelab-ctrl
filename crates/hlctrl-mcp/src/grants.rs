@@ -21,6 +21,13 @@
 //! it, so a spec stored under it keeps loading; the stored text, and so its
 //! `spec_hash`, is left as written until the spec is next replaced.
 //!
+//! A rule may carry its own `approval` map, keyed by an op the rule lists or
+//! by the tool one of its ops belongs to. The flag is advertised per tool, so
+//! [`GrantSpec::advertises_approval`] folds the rules into it: each op
+//! resolves to the rule's op entry, its tool entry, the grant-level entry,
+//! then the tool's default, and the tool is flagged when any resolves to
+//! required (the stricter wins). It cannot differ by target.
+//!
 //! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
 //! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
 //! returned by [`GrantStore::create`]. [`GrantStore::verify`] checks expiry and
@@ -122,6 +129,11 @@ pub enum InvalidGrant {
     #[error("approval names {tool:?}, which this grant cannot call")]
     ApprovalForHiddenTool { tool: String },
     #[error(
+        "allow rule {index} sets approval for {key:?}, which is neither an op the rule lists \
+         nor a tool one of its ops belongs to"
+    )]
+    RuleApprovalNotInRule { index: usize, key: String },
+    #[error(
         "the patch changes nothing: give add_rules, remove_rules, set_approval or remove_approval"
     )]
     PatchEmpty,
@@ -151,6 +163,7 @@ impl InvalidGrant {
             InvalidGrant::NodeRuleRefused { .. } => "node_rule_refused",
             InvalidGrant::UnknownTool { .. } => "unknown_tool",
             InvalidGrant::ApprovalForHiddenTool { .. } => "approval_for_hidden_tool",
+            InvalidGrant::RuleApprovalNotInRule { .. } => "rule_approval_not_in_rule",
             InvalidGrant::PatchEmpty => "patch_empty",
             InvalidGrant::PatchRuleNoOps { .. } => "patch_rule_no_ops",
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
@@ -181,6 +194,7 @@ impl InvalidGrant {
             | InvalidGrant::UnknownOp { index, .. }
             | InvalidGrant::OpTargetMismatch { index, .. }
             | InvalidGrant::NodeRuleRefused { index, .. }
+            | InvalidGrant::RuleApprovalNotInRule { index, .. }
             | InvalidGrant::PatchRuleNoOps { index }
             | InvalidGrant::PatchRuleNotFound { index } => Some(*index),
             _ => None,
@@ -207,6 +221,7 @@ pub const REFUSAL_CODES: &[&str] = &[
     "node_rule_refused",
     "unknown_tool",
     "approval_for_hidden_tool",
+    "rule_approval_not_in_rule",
     "patch_empty",
     "patch_rule_no_ops",
     "patch_rule_not_found",
@@ -740,11 +755,19 @@ pub enum Target {
 }
 
 /// One allow rule: these ops on this target.
+///
+/// `approval` is the rule's own approval overrides, each key an op key the
+/// rule lists or the name of a tool one of its ops belongs to. It is
+/// resolved ahead of the grant-level map (see
+/// [`GrantSpec::advertises_approval`]); empty, it is not written, so a rule
+/// without one is stored as it always was.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawRule")]
 pub struct AllowRule {
     pub ops: Vec<OpKey>,
     pub target: Target,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub approval: BTreeMap<String, Approval>,
 }
 
 /// An allow rule as written, its target not yet read: a target that names
@@ -757,6 +780,8 @@ pub struct AllowRule {
 struct RawRule {
     ops: Vec<OpKey>,
     target: serde_json::Value,
+    #[serde(default)]
+    approval: BTreeMap<String, Approval>,
 }
 
 impl TryFrom<RawRule> for AllowRule {
@@ -774,6 +799,7 @@ impl TryFrom<RawRule> for AllowRule {
         Ok(Self {
             ops: raw.ops,
             target,
+            approval: raw.approval,
         })
     }
 }
@@ -965,6 +991,11 @@ impl GrantSpec {
             for op in &rule.ops {
                 check_rule_op(index, &rule.target, op.as_str(), check)?;
             }
+            // A stored rule keeps a key it could no longer be written with,
+            // so a grant stored with one still loads; it resolves nothing.
+            if check == Check::New {
+                check_rule_approval(index, rule)?;
+            }
         }
         Ok(Self {
             allow,
@@ -1030,7 +1061,11 @@ impl GrantSpec {
     ///    removed; a target matching no rule is refused
     ///    ([`InvalidGrant::PatchRuleNotFound`]), never skipped.
     /// 2. `add_rules`: a rule whose target equals an existing rule's has its
-    ///    ops added to that rule (each op once); any other is appended.
+    ///    ops added to that rule (each op once) and its rule-level approval
+    ///    merged in: where both set a key the stricter setting is kept (a
+    ///    patch cannot loosen an entry the rule already has; to replace one,
+    ///    remove the rule in step 1 and add it again), and a key only the
+    ///    patch sets is added as written; any other rule is appended.
     /// 3. `remove_approval`, then `set_approval`: a tool in both is refused
     ///    ([`InvalidGrant::PatchApprovalConflict`]), and removing an
     ///    override the spec does not set is refused
@@ -1060,6 +1095,7 @@ impl GrantSpec {
                             existing.ops.push(op);
                         }
                     }
+                    existing.approval = stricter(&existing.approval, &rule.approval);
                 }
                 None => {
                     let mut ops: Vec<OpKey> = Vec::with_capacity(rule.ops.len());
@@ -1071,6 +1107,7 @@ impl GrantSpec {
                     allow.push(AllowRule {
                         ops,
                         target: rule.target,
+                        approval: rule.approval,
                     });
                 }
             }
@@ -1109,6 +1146,44 @@ impl GrantSpec {
     /// The approval override for `tool`, if the spec sets one.
     pub fn approval(&self, tool: &str) -> Option<Approval> {
         self.approval.get(tool).copied()
+    }
+
+    /// Whether `tool` is advertised to this grant with the approval flag.
+    /// `default_required` is the tool's compiled-in default.
+    ///
+    /// The flag is the tool's, one per tool, so the rules are folded into it.
+    /// Each op of `tool` that a rule lists and that takes effect there
+    /// resolves, in order, to the rule's entry for the op, the rule's entry
+    /// for the tool, the grant-level entry for the tool, then
+    /// `default_required`. The tool is flagged when any of them resolves to
+    /// [`Approval::Required`]: where rules disagree, the stricter wins. A
+    /// tool no rule lists (an every-grant tool) resolves as the grant-level
+    /// entry or the default. With no rule-level entries this is the
+    /// grant-level entry, else the default.
+    pub fn advertises_approval(&self, tool: &str, default_required: bool) -> bool {
+        let base = match self.approval(tool) {
+            Some(Approval::Required) => true,
+            Some(Approval::NotRequired) => false,
+            None => default_required,
+        };
+        let Some(entry) = crate::ops::for_tool(tool) else {
+            return base;
+        };
+        let mut listed = false;
+        for op in entry.ops {
+            for rule in self.rules_for(op) {
+                listed = true;
+                let resolved = match rule.approval.get(*op).or_else(|| rule.approval.get(tool)) {
+                    Some(Approval::Required) => true,
+                    Some(Approval::NotRequired) => false,
+                    None => base,
+                };
+                if resolved {
+                    return true;
+                }
+            }
+        }
+        if listed { false } else { base }
     }
 
     /// Whether some rule lists `op` and can take effect for it, whatever its
@@ -1260,6 +1335,26 @@ impl GrantSpec {
             .iter()
             .filter(move |r| r.ops.iter().any(|o| o.as_str() == op) && takes_effect(r, op))
     }
+}
+
+/// Two sets of approval overrides as one: a key in both keeps
+/// [`Approval::Required`] if either says so; a key in only one is kept as
+/// written.
+fn stricter(
+    a: &BTreeMap<String, Approval>,
+    b: &BTreeMap<String, Approval>,
+) -> BTreeMap<String, Approval> {
+    let mut out = a.clone();
+    for (key, value) in b {
+        out.entry(key.clone())
+            .and_modify(|held| {
+                if *value == Approval::Required {
+                    *held = Approval::Required;
+                }
+            })
+            .or_insert(*value);
+    }
+    out
 }
 
 /// Whether `rule` takes effect for `op`. A `node` rule takes no effect for
@@ -2141,6 +2236,23 @@ pub fn describe(spec: &GrantSpec) -> String {
             };
             lines.push(line);
         }
+        let n = i + 1;
+        for (key, approval) in &rule.approval {
+            lines.push(match approval {
+                Approval::Required => format!(
+                    "Rule {n}: `{key}` is listed as needing the user's approval, so the tool's \
+                     flag is advertised to this grant whatever the grant-level setting or the \
+                     tool's default; the flag is one per tool, so it applies to every target \
+                     the grant has for the tool."
+                ),
+                Approval::NotRequired => format!(
+                    "Rule {n}: `{key}` is listed without the approval flag; the tool is \
+                     advertised without it only if no other rule or op of the tool leaves it \
+                     required (the stricter setting wins; the flag is one per tool, so it \
+                     cannot differ by target)."
+                ),
+            });
+        }
     }
     for (tool, approval) in &spec.approval {
         lines.push(match approval {
@@ -2241,6 +2353,27 @@ fn rule_kind_covers(target: &Target, kind: crate::ops::TargetKind) -> bool {
     }
 }
 
+/// The check [`GrantSpec::new`] applies to the approval overrides of rule
+/// `index`: each key is an op the rule lists, or the tool one of those ops
+/// belongs to. A key naming anything else would govern nothing, so it is
+/// refused rather than kept.
+fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGrant> {
+    for key in rule.approval.keys() {
+        let names_op = rule.ops.iter().any(|o| o.as_str() == key);
+        let names_tool = rule
+            .ops
+            .iter()
+            .any(|o| crate::ops::for_op(o.as_str()).is_some_and(|e| e.tool == key));
+        if !names_op && !names_tool {
+            return Err(InvalidGrant::RuleApprovalNotInRule {
+                index,
+                key: key.clone(),
+            });
+        }
+    }
+    Ok(())
+}
+
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some
 /// tool performs `op`, `target` can cover one of the kinds a call performing
 /// `op` resolves to ([`crate::ops::ToolOps::kinds_of`]), and `target` is not a node when the tool refuses a node
@@ -2303,6 +2436,62 @@ pub struct SpecDiff {
     pub removed: Vec<AllowRule>,
     /// Each tool whose approval override differs.
     pub approval_changes: Vec<ApprovalChange>,
+    /// Each rule-level approval override that differs, per target and key
+    /// (two rules on one target count as one, stricter setting kept).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub rule_approval_changes: Vec<RuleApprovalChange>,
+}
+
+/// One rule-level approval override before and after; `None` (`null`) for
+/// no override on that target.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RuleApprovalChange {
+    pub target: Target,
+    /// An op key or a tool name, as written in the rule.
+    pub key: String,
+    pub before: Option<Approval>,
+    pub after: Option<Approval>,
+}
+
+/// One tool whose advertised approval flag differs between two specs: what
+/// the grant's `tools/list` carries, after every rule-level and grant-level
+/// override is resolved ([`GrantSpec::advertises_approval`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AdvertisedChange {
+    pub tool: String,
+    /// Whether the tool is advertised with the approval flag before: for a
+    /// create, the tool's default.
+    pub before: bool,
+    pub after: bool,
+}
+
+/// Each tool `after` shows its grant whose advertised approval flag differs
+/// from `before`'s (from the tool's default when there is no `before`, or
+/// the tool was not shown by it). `requires_approval` answers whether a tool
+/// carries the flag by default. Unlike [`diff_specs`], which compares the
+/// overrides as written, this is the resolved effect a reader of an update
+/// cares about.
+pub fn advertised_changes(
+    before: Option<&GrantSpec>,
+    after: &GrantSpec,
+    requires_approval: impl Fn(&str) -> bool,
+) -> Vec<AdvertisedChange> {
+    crate::ops::TOOL_OPS
+        .iter()
+        .filter(|e| crate::ops::grant_sees(e.tool, after))
+        .filter_map(|e| {
+            let default = requires_approval(e.tool);
+            let before_flag = before
+                .filter(|b| crate::ops::grant_sees(e.tool, b))
+                .map_or(default, |b| b.advertises_approval(e.tool, default));
+            let after_flag = after.advertises_approval(e.tool, default);
+            (before_flag != after_flag).then(|| AdvertisedChange {
+                tool: e.tool.to_string(),
+                before: before_flag,
+                after: after_flag,
+            })
+        })
+        .collect()
 }
 
 /// One tool's approval override before and after; `None` (`null`) for no
@@ -2325,7 +2514,39 @@ pub fn diff_specs(before: Option<&GrantSpec>, after: &GrantSpec) -> SpecDiff {
     let a_rules = by_target(after);
     let mut tools: std::collections::BTreeSet<&String> = b_approval.keys().collect();
     tools.extend(after.approval.keys());
+    let b_rule_approval = before.map(rule_approval_by_target).unwrap_or_default();
+    let a_rule_approval = rule_approval_by_target(after);
+    let mut rule_approval_changes = Vec::new();
+    let empty_rule = BTreeMap::new();
+    let mut targets: Vec<&Target> = a_rule_approval.iter().map(|(t, _)| *t).collect();
+    for (t, _) in &b_rule_approval {
+        if !targets.contains(t) {
+            targets.push(*t);
+        }
+    }
+    for target in targets {
+        let find = |side: &Vec<(&Target, BTreeMap<String, Approval>)>| {
+            side.iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, m)| m.clone())
+                .unwrap_or_else(|| empty_rule.clone())
+        };
+        let (b, a) = (find(&b_rule_approval), find(&a_rule_approval));
+        let keys: std::collections::BTreeSet<&String> = b.keys().chain(a.keys()).collect();
+        for key in keys {
+            let (bv, av) = (b.get(key).copied(), a.get(key).copied());
+            if bv != av {
+                rule_approval_changes.push(RuleApprovalChange {
+                    target: target.clone(),
+                    key: key.clone(),
+                    before: bv,
+                    after: av,
+                });
+            }
+        }
+    }
     SpecDiff {
+        rule_approval_changes,
         added: ops_missing(&a_rules, &b_rules),
         removed: ops_missing(&b_rules, &a_rules),
         approval_changes: tools
@@ -2365,6 +2586,21 @@ fn by_target(spec: &GrantSpec) -> Vec<(&Target, Vec<&OpKey>)> {
     out
 }
 
+/// `spec`'s rule-level approval overrides grouped by target, in
+/// first-appearance order; rules on one target merge with the stricter
+/// setting kept ([`stricter`]), as [`GrantSpec::patched`] merges them.
+/// Targets with no override are left out.
+fn rule_approval_by_target(spec: &GrantSpec) -> Vec<(&Target, BTreeMap<String, Approval>)> {
+    let mut out: Vec<(&Target, BTreeMap<String, Approval>)> = Vec::new();
+    for rule in spec.allow.iter().filter(|r| !r.approval.is_empty()) {
+        match out.iter_mut().find(|(t, _)| **t == rule.target) {
+            Some((_, held)) => *held = stricter(held, &rule.approval),
+            None => out.push((&rule.target, rule.approval.clone())),
+        }
+    }
+    out
+}
+
 /// Per target of `from`, the ops `other` does not list on that target.
 fn ops_missing(
     from: &[(&Target, Vec<&OpKey>)],
@@ -2381,6 +2617,9 @@ fn ops_missing(
             (!missing.is_empty()).then(|| AllowRule {
                 ops: missing,
                 target: (*target).clone(),
+                // A rule's approval is diffed on its own
+                // ([`SpecDiff::rule_approval_changes`]), not carried here.
+                approval: BTreeMap::new(),
             })
         })
         .collect()
@@ -2533,13 +2772,24 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                       (ops[].target_types)",
             "approval": "optional map tool -> approval value; every key a tool this grant can \
                          call (some rule lists one of the tool's ops)",
+            "rule_approval": "optional `approval` map on a rule: key an op the rule lists or \
+                              a tool one of its ops belongs to (anything else is refused, \
+                              rule_approval_not_in_rule), value an approval value. Resolved \
+                              per op: the rule's op entry, its tool entry, the grant-level \
+                              entry, the tool's default. The flag is one per tool, so a tool \
+                              is advertised with it when any rule resolves it as required \
+                              (the stricter wins); it cannot differ by target",
         },
         "patch": {
             "remove_rules": "array of targets; every rule whose target equals one is removed; \
                              a target matching no rule is refused (patch_rule_not_found). \
                              Applied first",
             "add_rules": "array of rules; ops on a target an existing rule names join that \
-                          rule, any other rule is appended",
+                          rule (its rule-level approval merged: the stricter setting is \
+                          kept where both set a key, a key only the patch sets is added as \
+                          written), any other rule is appended. To replace an entry the \
+                          rule already has with a looser one, remove_rules the target and \
+                          add_rules it again",
             "remove_approval": "array of tools whose override is removed; one the spec does \
                                 not set is refused (patch_approval_not_found)",
             "set_approval": "map tool -> approval value, applied last; a tool also in \
@@ -3912,6 +4162,7 @@ mod tests {
         let rule = |op: &str| AllowRule {
             ops: vec![OpKey::parse(op).unwrap()],
             target: Target::Global {},
+            approval: BTreeMap::new(),
         };
         assert!(matches!(
             GrantSpec::new(vec![rule("made.up")]),
@@ -4562,6 +4813,7 @@ mod patch_tests {
                 let spec = GrantSpec::new(vec![AllowRule {
                     ops: vec![OpKey::parse(op).unwrap()],
                     target: t.clone(),
+                    approval: BTreeMap::new(),
                 }]);
                 assert_eq!(accepted, spec.is_ok(), "{op} on {name}: {spec:?}");
             }
@@ -4657,3 +4909,6 @@ mod patch_tests {
         assert_eq!(GrantSpec::parse(v).unwrap(), sample_spec());
     }
 }
+
+#[cfg(test)]
+mod rule_approval_tests;

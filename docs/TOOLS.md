@@ -17,8 +17,8 @@ never on the host.
 
 54 tools: 19 base, 26 write, 9 admin. `*` marks
 `_meta["anthropic/requiresUserInteraction"]: true` by default (the fifteen
-tools in Conventions; a grant's `approval` map can override it, §Routes and
-principals). Tier is `base` for reads, `write` for the rest, and `admin` for
+tools in Conventions; a grant's `approval` map, or an allow rule's, can
+override it, §Routes and principals). Tier is `base` for reads, `write` for the rest, and `admin` for
 the administration tools. The two infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
@@ -138,8 +138,8 @@ and disagree resolve to `required`.
     what that does and does not guarantee. Of the other tools, only the
     admin tools `homelab_grant_create`, `homelab_grant_revoke`,
     `homelab_grant_extend` and `homelab_grant_update` carry it. These are
-    defaults: the list served to a grant applies its `approval` map on top
-    (§Routes and principals,
+    defaults: the list served to a grant applies its `approval` map, and the
+    `approval` map of each allow rule, on top (§Routes and principals,
     *Approval overrides*); the operator always gets the defaults.
     `homelab_changelog_add` is write-tier too — it is a **git** write rather
     than an infra mutation, mutating a shared checkout and pushing — but
@@ -2317,7 +2317,9 @@ when the spec sets one; `status` is `active`, `expired` or `revoked`
 `expired`. `created_by` and `revoked.by` are the operator's
 principal name (`oauth:<sub>`). `spec_hash` is the lowercase hex SHA-256 of
 the spec's canonical JSON, the server's own serialization as stored (fields
-in the order shown, the approval map sorted by tool, no whitespace);
+in the order shown, the approval map sorted by tool, a rule's fields in the
+order `ops`, `target`, `approval` with the rule's `approval` map sorted by key
+and written only when it is not empty, no whitespace);
 `homelab_grant_update` takes it back as `expected_spec_hash`. The `spec`
 shown is exactly the input shape of `homelab_grant_create` and
 `homelab_grant_update`, and is accepted back unchanged.
@@ -2334,7 +2336,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   exactly one of `ttl_minutes` (int, 1 to 10080) and `no_expiry` (`true`: the
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
-- **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>}, …],
+- **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
+  "approval": {<key>: "required" | "not_required"}}, …],
   "approval": {<tool>: "required" | "not_required"}}`. At least one rule,
   each with at least one op; unknown fields anywhere are refused. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
@@ -2356,7 +2359,14 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   naming the rule, the op and the tool.
   `approval` is optional; every key must be a tool the grant can call (a tool
   the spec's ops do not reach, an ungrantable tool and an unknown name are
-  each refused).
+  each refused). A rule's `approval` is optional too; each of its keys must
+  be an op key the rule lists or the current name of a tool one of the rule's
+  ops belongs to (`rule_approval_not_in_rule`, with the rule's `index`, for
+  any other key, a former tool name included). How the two maps resolve into
+  the flag a tool is advertised with is in §Routes and principals, *Approval
+  overrides*. A stored spec is not checked for this again, so a grant stored
+  with such a key still loads. A server build without rule-level `approval`
+  rejects a stored spec whose rule carries one.
 - **Behavior:** the spec is validated whole, then everything it names is
   looked up now: each node in the inventory (exact name); each `project` (and
   a path rule's `project`) and `container` on its node, asked of the node's
@@ -2369,7 +2379,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   expiring `ttl_minutes` from now (to the second), or with no expiry.
 - **Returns:** `{ "grant": <grant>, "token": "hlg_<64 hex>", "endpoint":
   "/mcp/grant", "note": "…" }`. The token is not retrievable again.
-- **Errors:** `invalid_input` (label, spec, approval map, `ttl_minutes`, or
+- **Errors:** `invalid_input` (label, spec, approval maps, `ttl_minutes`, or
   not exactly one of `ttl_minutes` and `no_expiry`; a
   dataset rule on a node that is not ZFS; a `root` rule naming a root
   without `projects: true`), `unknown_node`, `not_found` (a
@@ -2381,7 +2391,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   for a spec that does not deserialize: an unknown or missing field, a
   wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
-  `approval_for_hidden_tool` for one the spec checks refuse; `malformed` for
+  `approval_for_hidden_tool`, `rule_approval_not_in_rule` for one the spec
+  checks refuse; `malformed` for
   a label or id), and `index` when it names a rule (0-based, in `allow`).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
 
@@ -2449,13 +2460,19 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   field compared exactly) is removed, and a target that matches no rule is
   refused (`patch_rule_not_found`, `index` into `remove_rules`); each rule of
   `add_rules` whose target equals an existing rule's has its ops added to
-  that rule (each op once), any other is appended (a rule with no ops is
-  `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
+  that rule (each op once) and has its rule-level `approval` map merged into
+  that rule's, keeping `required` where both set a key (a patch cannot loosen
+  an entry the rule already has; to replace one, name its target in
+  `remove_rules` and add the rule again in the same patch) and adding a key
+  only the patch sets as written, any other is appended (a rule with
+  no ops is `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
   the spec does not set is `patch_approval_not_found`; one also in
   `set_approval` is `patch_approval_conflict`); then `set_approval` is
   applied. An empty patch is `patch_empty`. The patched spec is then checked
   exactly as a whole spec is, with the same refusals (`index` then names the
-  rule of the patched spec), and the names it holds are looked up.
+  rule of the patched spec; a rule-level key naming nothing the rule lists is
+  `rule_approval_not_in_rule`, not a `patch_*` refusal), and the names it
+  holds are looked up.
 - **Behavior:** replaces the spec of an active grant, allow rules and
   approval map together. The id, token, label and expiry are unchanged, and
   the grant's next request is held to the new spec (every request reads the
@@ -2487,7 +2504,9 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 - **Returns:** one JSON document, built from the code that validates specs:
   - `schema_version` (int, `1`): the document's layout.
   - `spec`, `patch`: the shape of a spec and of a patch, and the order a
-    patch is applied in.
+    patch is applied in. `spec.rule_approval` describes a rule's `approval`
+    map: its keys, and how it resolves into the tool's flag (the stricter
+    setting wins, and the flag cannot differ by target).
   - `target_types`: each of `project`, `root`, `container`, `path`,
     `dataset`, `node`, `global`, with its `fields` (each with a value
     `type` from `values` and whether it is `required`), what a rule of it
@@ -2535,14 +2554,25 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   "ok": true, "mode": "create" | "update", "spec": <spec as it would be
   stored>, "spec_hash": "<64 hex>", "added": [<rule>, …], "removed":
   [<rule>, …], "approval_changes": [{"tool", "before", "after"}, …],
+  "rule_approval_changes": [{"target", "key", "before", "after"}, …],
+  "advertised_approval_changes": [{"tool", "before", "after"}, …],
   "description": "<plain language>", "base_spec_hash": "<64 hex>" }`:
   `added` and `removed` are, per target, the ops the new spec allows that
   the stored one does not and the reverse (for a create, every rule is
   added); `approval_changes` lists each tool whose override differs, as
   `{"tool", "before", "after"}` (`[]` for none), `before` and `after` being
   `required`, `not_required` or `null` for no override (the tool's default);
-  `description` is the rendering of `sandbox_plan`
-  (`grants::describe`); `base_spec_hash` (update only) is the hash of the
+  `rule_approval_changes` lists each rule-level override that differs, per
+  target (rules on one target count as one, the stricter setting kept) and
+  `key` (an op key or tool name as written in the rule), with `before` and
+  `after` as for `approval_changes` and `[]` for none; `added` and `removed`
+  list ops only, not rule approval; `advertised_approval_changes` is the
+  resolved effect: each tool the new spec shows the grant whose approval flag
+  the grant's `tools/list` carries differently from the stored spec's (for a
+  create, from the tool's default), as `{"tool", "before", "after"}` with
+  booleans (`[]` for none) — it covers every override, rule-level and
+  grant-level, and the ops added or removed; `description` is the rendering of
+  `sandbox_plan` (`grants::describe`), with one line per rule-level entry; `base_spec_hash` (update only) is the hash of the
   spec the preview was made against. An update made with the same `id`,
   `patch` and that hash as `expected_spec_hash` stores exactly `spec`.
 - **Errors:** `invalid_input` for a call that is no draft: neither or both
@@ -2592,7 +2622,7 @@ Prompt arguments are strings.
   server read it and a plain-language rendering of it made by the server
   (`grants::describe`), one sentence per operation of each rule naming the
   tool that performs it and the target the rule covers, and one per approval
-  override. Every operation is rendered as one sentence naming the tool that
+  override (a rule's included). Every operation is rendered as one sentence naming the tool that
   performs it and the target the rule covers. Three renderings differ: a
   `path` rule listing `dataset.create` is rendered as covering the
   mountpoints a create may set; a `container` rule listing a `homelab_compose`
@@ -5189,13 +5219,33 @@ principal, keyed on the resolved project.
 **Approval overrides.** The tool list is built per request from the caller's
 principal. For each tool it serves, `_meta["anthropic/requiresUserInteraction"]`
 is the tool's compiled-in default (§Conventions) unless the caller is a grant
-whose spec's `approval` map names the tool: `required` sets the flag,
-`not_required` removes it. A grant can be given `homelab_compose_remove` with
-no prompt, or `homelab_logs` with one, while the operator's list keeps the
-defaults. Overrides are per tool, not per operation (`homelab_compose` covers
-`up`, `start`, `stop`, `restart`, `pull`, `rebuild` and `kill` alike), and are validated when the grant
-is created (§Administration tools, `homelab_grant_create`). The flag is
-honoured by the client; whether a call is let through never depends on it.
+whose spec sets an approval for the tool, in its `approval` map or in the
+`approval` map of an allow rule: `required` sets the flag, `not_required`
+removes it. A grant can be given `homelab_compose_remove` with no prompt, or
+`homelab_logs` with one, while the operator's list keeps the defaults.
+Overrides are validated when the grant is created (§Administration tools,
+`homelab_grant_create`).
+
+The flag is one per tool, so it cannot differ by target, project or node
+within one tool, and the operations of a tool (`homelab_compose` covers `up`,
+`start`, `stop`, `restart`, `pull`, `rebuild` and `kill` alike) share it. A
+rule's `approval` map, keyed by an op
+key the rule lists (`compose.restart`) or by the name of a tool one of its ops
+belongs to (`homelab_compose`), sets the value for the rule's ops. For each op
+of the tool that some rule lists (and that takes effect there), the value is,
+in order: the rule's entry for the op key, the rule's entry for the tool
+name, the grant-level `approval` entry for the tool, the tool's compiled-in
+default. The tool is advertised with the flag when any of those values is
+`required`: across ops and across rules, the stricter setting wins. A tool no
+rule lists (one served to every grant) takes the grant-level entry, else the
+default; with no rule-level entry anywhere, so does every tool. A rule-level
+`not_required` therefore removes the flag only when no other rule or op of the
+tool resolves to `required`.
+
+The flag is honoured by the client; whether a call is let through never
+depends on it. For a grant it is advertised metadata only, and a prompt that
+differs by target would need a server-side gate, which the server does not
+have.
 
 **Tool-list change notifications.** The server's `initialize` answer
 advertises `capabilities.tools.listChanged: true` (and `prompts`, §Prompts).
