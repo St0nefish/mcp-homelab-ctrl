@@ -144,6 +144,11 @@ pub enum Reason {
     NewItems {
         items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
     },
+    /// `root_itself`: the call changes policy root `path` itself.
+    RootItself { path: String },
+    /// `write_outside_roots`: the call writes `path`, an absolute path
+    /// outside every policy root of the node.
+    WriteOutsideRoots { path: String },
 }
 
 impl Reason {
@@ -154,6 +159,8 @@ impl Reason {
             Reason::ExecPrivileged { .. } => "exec_privileged",
             Reason::SelfTarget { .. } => "self_target",
             Reason::NewItems { .. } => "new_items",
+            Reason::RootItself { .. } => "root_itself",
+            Reason::WriteOutsideRoots { .. } => "write_outside_roots",
         }
     }
 
@@ -165,6 +172,9 @@ impl Reason {
             }
             Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
             Reason::NewItems { items } => json!({"kind": self.kind(), "items": items}),
+            Reason::RootItself { path } | Reason::WriteOutsideRoots { path } => {
+                json!({"kind": self.kind(), "path": path})
+            }
         }
     }
 }
@@ -707,6 +717,100 @@ impl crate::HomelabServer {
                     _ => Map::new(),
                 },
                 reasons: vec![Reason::SelfTarget { what }],
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's write of `paths` on `node`, absolute paths
+    /// outside every policy root (trigger `write_outside_roots`; D7): a host
+    /// file such as `/etc/nginx/nginx.conf` is the node's own configuration,
+    /// beyond the project roots the policy scopes. One request covers every
+    /// such path of the call. `write_outside_roots: never` lets it run
+    /// unasked; outside a call it is refused (`approval_unavailable`). A
+    /// grant is never asked: its absolute paths are refused before this.
+    pub(crate) async fn approve_write_outside_roots(
+        &self,
+        principal: &Principal,
+        op: &str,
+        node: &str,
+        paths: Vec<String>,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .current()
+            .approval()
+            .triggers
+            .write_outside_roots
+            == config::Ask::Never
+        {
+            return Ok(());
+        }
+        let Some(tool) = current_tool() else {
+            return Err(HlError::ApprovalUnavailable {
+                reason: "no_session",
+                message: format!(
+                    "{op} outside the policy roots needs approval and was not made in an MCP \
+                     session that can be asked"
+                ),
+                config: None,
+            });
+        };
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("paths".to_string(), json!(paths));
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool,
+                op: op.to_string(),
+                target_label: "Target",
+                target,
+                reasons: paths
+                    .into_iter()
+                    .map(|path| Reason::WriteOutsideRoots { path })
+                    .collect(),
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `homelab_file_attrs` on policy root `path`
+    /// of `node` itself (trigger `root_itself`): the owner, group and mode of
+    /// a root decide who reaches everything under it. `attrs` is what the
+    /// call sets, as given. `root_itself: never` lets it run unasked. A grant
+    /// is never asked: its change of a root itself is refused (`denied`,
+    /// rule `root_itself`) before this.
+    pub(crate) async fn approve_root_itself(
+        &self,
+        principal: &Principal,
+        node: &str,
+        path: &str,
+        attrs: Map<String, Value>,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self.policy.current().approval().triggers.root_itself == config::Ask::Never {
+            return Ok(());
+        }
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("path".to_string(), json!(path));
+        target.extend(attrs);
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_file_attrs".to_string(),
+                op: "file.attrs".to_string(),
+                target_label: "Target",
+                target,
+                reasons: vec![Reason::RootItself {
+                    path: path.to_string(),
+                }],
             },
         )
         .await

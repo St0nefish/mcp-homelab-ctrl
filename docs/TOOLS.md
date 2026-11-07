@@ -180,10 +180,14 @@ and disagree resolve to `required`.
     asks, and so does `homelab_compose_run` of a service whose rendered
     items hold `privileged` (baseline or not). `self_target`: a call on the
     server's own compose project asks (§Configuration, *Self identity*,
-    which also lists what stays refused). The compose-content triggers
-    (`new_network`, `new_bind`, `elevated`, `other`) are *Content
-    approval*, below. `write_outside_roots` and `root_itself` are
-    configuration only so far.
+    which also lists what stays refused). `root_itself`:
+    `homelab_file_attrs` on a policy root itself asks. `write_outside_roots`:
+    a file tool's write, edit, attrs, remove, directory create or remove, or
+    rename of an absolute path outside every policy root (§File tools,
+    *Addressing*) asks, once per call for every such path (reason kind
+    `write_outside_roots`, one per path; target `{node, paths}`); a read or
+    listing never does. The compose-content triggers (`new_network`,
+    `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **Content approval.** Before an operator's `homelab_file_write` or
     `homelab_file_edit` of one of the project's compose files, and before
     `homelab_compose` `up`, `start`, `restart` and `rebuild` and
@@ -486,7 +490,8 @@ and disagree resolve to `required`.
     `allow_paths`, `symlink`) and its `data` (e.g. `target`). The server's
     own refusals name a `rule` too where one applies, with the helper's id
     for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
-    floor), `secret_content` (the helper's: a file holding a PEM private-key
+    floor; `snapshot_dir` refuses every write and a tenant's read, never an
+    admin's read), `secret_content` (the helper's: a file holding a PEM private-key
     block, judged on its bytes), `symlink` (a target that is a symbolic link) and `redacted` (a write to a
     redacted file that would overwrite it whole or disturb a masked value).
     `tenant_scope` is the helper's refusal of a grant token (tenant) outside
@@ -673,8 +678,8 @@ and disagree resolve to `required`.
     `socket_proxy_unverified`)
     and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
     `snapshot_dir`, `symlink`, `redacted`,
-    `docker_system`, `run_secrets`, `block_paths`, `allow_paths` and
-    `tenant_scope` (usage section `refusals`); and, for
+    `docker_system`, `run_secrets`, `pseudo_fs`, `helper_integrity`, `abs_path`, `block_paths`,
+    `allow_paths` and `tenant_scope` (usage section `refusals`); and, for
     `unsupported_operation`, the op itself as the rule (every op: the
     node's helper is older than this server, and the hint says to update it
     with `homelab_helper_update` / `hlctrl privileges --update`, except for
@@ -1107,9 +1112,9 @@ Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
 `operation-safety-architecture.md` (path guard).
 
-**Addressing.** Every file tool takes exactly one of two addresses, and a
-path is relative under either (an absolute path or a `..` component is
-`invalid_input`):
+**Addressing.** Every file tool takes one of three addresses. A path is
+relative under the first two (an absolute path or a `..` component is
+`invalid_input` there), and absolute under the third:
 
 - `service` (+`node?`, needed only when the service is on several nodes):
   the path is relative to the service's project directory, found through
@@ -1120,10 +1125,44 @@ path is relative under either (an absolute path or a `..` component is
   its helper reports it: a name it does not list is `not_found`, one outside
   the root-name grammar `invalid_input`. The `compose` and `env` targets name
   a service's files and are `invalid_input` with `root`. The root itself is
-  read and listed but never changed (`denied`, rule `root_itself`).
+  read and listed by every caller. A grant never changes it (`denied`, rule
+  `root_itself`); an operator changes its owner, group or mode with
+  `homelab_file_attrs` (`path: "."`), behind approval (trigger
+  `root_itself`), and the node's helper refuses every other change of a root.
+- `node` alone (neither `service` nor `root`), **an operator's form**: `path`
+  is absolute on the node, in its one spelling (a leading `/`; no empty, `.`
+  or `..` component; no trailing `/`, except that a listing names a
+  directory with one, `/etc/`, and `/` lists the top). Anything else is
+  `invalid_input`. A grant is refused before anything is resolved
+  (`forbidden_by_grant`), reads included; a tenant reaching the node's
+  helper another way is `denied`, rule `abs_path`.
+  - A path at or beneath a policy root is that root's path, resolved as with
+    `root` + `node`: its project, lock, validation, snapshot and approvals.
+  - Any other path is a host file (`/etc/nginx/nginx.conf`). An operator
+    reads and lists it outright, with no `fs.allow_paths` entry needed. A
+    write, edit, attrs, remove, directory create or remove, or rename asks
+    approval first (trigger `write_outside_roots`). It lies in no project,
+    takes no lock, and takes no pre-write snapshot (`snapshot: null`): no
+    dataset the node policy knows holds it. Its change is recorded in the
+    changelog like any other. A rename's two sides must both be outside the
+    roots.
+  - Refused for every caller, on the path the helper resolved: `/proc`,
+    `/sys`, `/dev` (`denied`, rule `pseudo_fs`, metadata included);
+    `/run/secrets` (`run_secrets`); a write under `.zfs`/`.snapshots`
+    (`snapshot_dir`); a mutation of `**/docker/system/**`
+    (`docker_system`); the helper's own files, and a directory above them,
+    for a change (`helper_integrity`: its binary and install directory, the policy
+    file and directory, the config clone, `/var/lib/hlctrl-priv`, the packaged
+    units, socket, tmpfiles entry and sshd drop-in, `authorized_keys.d/hlctrl`,
+    the helper's credentials; reads stay allowed but for the credentials, and
+    the helper alone decides the set); the secret names and private-key content
+    (`secret_name`, `secret_content`); any `fs.block_paths` entry
+    (`block_paths`); a symlink anywhere in the path (`symlink`); a hardlinked
+    file (`conflict`, reason `hardlinked`); a compose file name, for a
+    mutation (`unvalidated_compose`).
 
-Both, neither, or `root` without `node` is `invalid_input`, before anything
-is resolved. A root-addressed path in a projects root belongs to the
+Both `service` and `root`, `root` without `node`, or no address at all is
+`invalid_input`, before anything is resolved. A root-addressed path in a projects root belongs to the
 compose project whose directory holds it (`compose.discover`, the deepest
 such directory): that project's lock, compose-file validation, `require_reason`
 policy and grant rules apply as through its service. A path in no project
@@ -1138,7 +1177,9 @@ holds no projects); otherwise `invalid_input`. For a grant, a root-addressed
 call is refused before anything is resolved unless a node rule, a `root` rule
 for that root, or a `path` rule on the node not tied to a project lists the
 op; a `project` rule never covers a path in no project. The CLI file commands
-take the same address: `<service>` or `--root R --node N`.
+take the same address through the same parser: `<service>`, `--root R --node
+N`, or `--node N` alone with an absolute `--path`; the CLI is the admin and
+asks no approval.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
 Of the file tools only `homelab_file_remove` (for a file and a directory
@@ -1231,11 +1272,15 @@ directory.
   `"redacted": true` (the real length would be a secret-length oracle); the file
   is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
-  named: naming what was hidden leaks it. The floor includes every path with a
-  `.zfs` or `.snapshots` component (snapshot directories), which every other
-  file tool refuses too. A listing judges paths only: a file holding a private
-  key is listed with its metadata, and refused when read. A symlink entry
-  carries `link_target`.
+  named: naming what was hidden leaks it. For a grant the floor includes every
+  path with a `.zfs` or `.snapshots` component (snapshot directories) or a
+  `docker/system` one (dockerd's state), which every other file tool refuses it
+  too. An operator is shown and may read them (writes are refused for every
+  caller); a snapshot copy keeps its live path's `block_paths` and `fs.redact`
+  rules, and the secret floors. An operator's read also needs no `allow_paths`
+  entry beneath a root; a grant's does. A listing judges paths only: a file
+  holding a private key is listed with its metadata, and refused when read. A
+  symlink entry carries `link_target`.
 
 **Reading a file** (op `file.read`):
 
@@ -1449,6 +1494,11 @@ Change owner, group or mode of an existing file. At least one must be given.
   the top of this section (no setuid or sticky bit).
 - The change is the helper's `file.attrs`, which takes the project lock
   itself and refuses a symlink or a hard-linked file.
+- **A policy root itself** (`root` + `node`, `path: "."`): a grant is refused
+  (`root_itself`, reported to a grant as `forbidden_by_grant`); an operator
+  is asked first (trigger `root_itself`, reason kind `root_itself` naming the
+  root; `root_itself: never` runs it unasked), since a root's owner and mode
+  decide who reaches everything under it. The CLI asks nothing.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
 - **CLI.** `hlctrl file-attrs (<service> | --root R) [--node N] --path P
@@ -5125,11 +5175,15 @@ grant's changes are always recorded*).
   and `homelab_approve` refuse the whole file. A mode applies to operators;
   for a grant it is the base of its advertised approval flag (flagged when
   `always`), under its `approval` maps. `triggers` decide what a `dynamic`
-  tool asks about; `exec_privileged` and `self_target` (*Self identity*) are
-  the ones in force (§Conventions, *Approval*); `self_target` asks on any
-  tool not set to `never`, an `always` one included. A reload that changes the section sends every operator
-  session `notifications/tools/list_changed`; a held call keeps the
-  `pending_ttl` it was held with.
+  tool asks about; `exec_privileged`, `self_target` (*Self identity*),
+  `root_itself` (`homelab_file_attrs` on a policy root itself),
+  `write_outside_roots` (a file tool's change of an absolute path outside
+  every root) and the compose-content triggers `new_network`, `new_bind`,
+  `elevated` and `other` (*Content approval*) are the ones in force
+  (§Conventions, *Approval*); `self_target` asks on any tool not set to
+  `never`, an `always` one included. A reload that changes the section sends
+  every operator session `notifications/tools/list_changed`; a held call
+  keeps the `pending_ttl` it was held with.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -6326,14 +6380,6 @@ the sections above so the shipped tool contract stays unambiguous.
 
 - `homelab_conventions` — **not built**; durable conventions live in the
   **kb-search** MCP (see DESIGN.md). Agents query that, not homelab-ctrl.
-- Targeting a file by an **absolute** path — not implemented, and
-  deliberately so. The file tools take `path` only as a *relative* location:
-  relative to a service's directory (resolved through `service` +`node?`) or
-  to a policy root the node's policy names (`root` + `node`, see File
-  tools); the resolved path is then confined to that root by the guard.
-  `homelab_which` and `homelab_compose` take no path at all. Handing a tool
-  an absolute path would move the confinement decision from the server to
-  the caller.
 - Rolling back a single file, or a btrfs subvolume, from a pre-operation
   snapshot. The write tools return the snapshot's id; a ZFS dataset can be
   rolled back to it with `homelab_dataset_rollback`, but there is no

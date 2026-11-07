@@ -1,14 +1,17 @@
 //! `path.resolve`, `path.stat`, `dir.list`, `dir.create`, `dir.remove`
 //! (§11.4).
 
-use super::caller::Caller;
+use super::caller::{Caller, CallerKind};
 use std::os::fd::{AsFd, OwnedFd};
 use std::sync::Arc;
 
 use rustix::fs::Stat as RawStat;
 
-use super::{Runtime, check, check_abs, helper_error, project};
-use crate::floor::{FloorEffect, floor_for};
+use super::{
+    Runtime, check_abs_with, check_fs, check_fs_with, helper_error, path_decision, project,
+    project_rel_of,
+};
+use crate::floor::{FloorEffect, floor_binding};
 use crate::fsops::FsOpError;
 use crate::fsops::accounts::NameTable;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs};
@@ -18,7 +21,7 @@ use crate::fsops::resolve::{
     DIR_RDONLY, Located, PATH_NOFOLLOW, fstat, locate, open_beneath, open_path, stat_name,
 };
 use crate::fsops::stat::{kind_of, mode_bits, mtime_ns};
-use crate::guard::{Decision, Operation, Target};
+use crate::guard::{Decision, Operation};
 use crate::path::NormPath;
 use crate::proto::error::HelperError;
 use crate::proto::fs_ops::{
@@ -31,45 +34,30 @@ use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<PathResolve, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
-        resolve(&r, p)
-    });
+    d.register::<PathResolve, _>(move |_ctx, p| resolve(&r, p));
     let r = rt.clone();
-    d.register::<PathStat, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
-        stat(&r, p)
-    });
+    d.register::<PathStat, _>(move |_ctx, p| stat(&r, p));
     let r = rt.clone();
-    d.register::<DirList, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
-        list(&r, p)
-    });
+    d.register::<DirList, _>(move |_ctx, p| list(&r, p));
     let r = rt.clone();
-    d.register::<DirCreate, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        create(&r, ctx, p)
-    });
+    d.register::<DirCreate, _>(move |ctx, p| create(&r, ctx, p));
     let r = rt.clone();
-    d.register::<DirRemove, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        remove(&r, ctx, p)
-    });
+    d.register::<DirRemove, _>(move |ctx, p| remove(&r, ctx, p));
 }
 
 /// `path.resolve`: the parent must exist; the target may not.
 fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
-    let st = if p.path.rel.is_root() {
+    let st = if c.rel.is_root() {
         // The root exists: it was opened at start.
         Some(
-            open_path(c.root, &p.path.rel)
+            open_path(c.root, &c.rel)
                 .map_err(|e| helper_error(e, &target))?
                 .1,
         )
     } else {
-        let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+        let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
         located.stat().map_err(|e| helper_error(e, &target))?
     };
     Ok(PathResolveResult {
@@ -81,9 +69,9 @@ fn resolve(rt: &Runtime, p: PathResolveParams) -> Result<PathResolveResult, Help
 
 /// `path.stat`: metadata only, so allowed on a read-floored path.
 fn stat(rt: &Runtime, p: PathStatParams) -> Result<crate::proto::types::Stat, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
-    let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (_fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     Ok(rt.stat(&st))
 }
 
@@ -94,6 +82,8 @@ fn stat(rt: &Runtime, p: PathStatParams) -> Result<crate::proto::types::Stat, He
 struct Lister<'a> {
     rt: &'a Runtime,
     root: &'a crate::fsops::resolve::RootFd,
+    /// Whom the listing serves: an admin's skips what the floor lifts for it.
+    caller: CallerKind,
     /// The passwd and group files, read once for the whole listing.
     names: NameTable,
     only: ListOnly,
@@ -162,17 +152,26 @@ impl Lister<'_> {
             entry_rel.push(name.clone());
             // Policy: a blocked entry is counted, not shown; nothing under it
             // is visited.
-            if let Decision::Deny(_) = self
-                .rt
-                .policy
-                .path_rules()
-                .evaluate_closed(Target::Path(&entry_abs), Operation::Enumerate)
-            {
+            if let Decision::Deny(_) = path_decision(
+                self.rt,
+                self.root,
+                &entry_abs,
+                Operation::Enumerate,
+                self.caller,
+            ) {
                 self.hidden += 1;
                 continue;
             }
-            let components: Vec<&str> = entry_rel.iter().map(String::as_str).collect();
-            let floor = floor_for(&entry_abs, self.root.projects.then_some(&components[..]));
+            let project_rel = project_rel_of(self.rt, self.root, &entry_abs, &entry_rel);
+            let components: Option<Vec<&str>> = project_rel
+                .as_ref()
+                .map(|r| r.iter().map(String::as_str).collect());
+            let floor = floor_binding(
+                &entry_abs,
+                components.as_deref(),
+                Operation::Enumerate,
+                self.caller,
+            );
             let write_only = match floor.map(|f| f.effect()) {
                 Some(FloorEffect::Refuse) => {
                     self.hidden += 1;
@@ -260,29 +259,28 @@ impl Lister<'_> {
 }
 
 fn list(rt: &Runtime, p: DirListParams) -> Result<DirListResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let caller = Caller::of(&p.role);
+    let c = check_fs(rt, &p.path, Operation::Read, &caller)?;
     let target = c.target();
-    let dir = open_beneath(
-        c.root.fd.as_fd(),
-        p.path.rel.as_str(),
-        DIR_RDONLY,
-        "directory",
-    )
-    .map_err(|e| match e.errno() {
-        Some(rustix::io::Errno::NOTDIR) => helper_error(
-            FsOpError::WrongKind {
-                what: "the target",
-                expected: "directory",
-                found: Kind::Other,
-            },
-            &target,
-        ),
-        _ => helper_error(e, &target),
-    })?;
-    let rel_from_root: Vec<String> = p.path.rel.components().map(str::to_string).collect();
+    let dir =
+        open_beneath(c.root.fd.as_fd(), c.rel.as_str(), DIR_RDONLY, "directory").map_err(|e| {
+            match e.errno() {
+                Some(rustix::io::Errno::NOTDIR) => helper_error(
+                    FsOpError::WrongKind {
+                        what: "the target",
+                        expected: "directory",
+                        found: Kind::Other,
+                    },
+                    &target,
+                ),
+                _ => helper_error(e, &target),
+            }
+        })?;
+    let rel_from_root: Vec<String> = c.rel.components().map(str::to_string).collect();
     let mut lister = Lister {
         rt,
         root: c.root,
+        caller: caller.kind(),
         names: rt.accounts.names(),
         only: p.only,
         max_depth: p.depth.get(),
@@ -310,7 +308,11 @@ fn create(
     ctx: &mut CallContext<'_>,
     p: DirCreateParams,
 ) -> Result<DirCreateResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let caller = Caller::of(&p.role);
+    // An existing directory is left untouched, so a directory above the
+    // helper's own files may be named (`helper_integrity`); the files
+    // themselves still may not.
+    let c = check_fs_with(rt, &p.path, Operation::Mutate, &caller, false)?;
     let target = c.target();
     let requested = Requested {
         owner: p.owner.as_ref(),
@@ -328,18 +330,17 @@ fn create(
     let mut before = None;
     let mut after = None;
     let steps: Vec<RelPath> = if p.parents {
-        prefixes(&p.path.rel)?
+        prefixes(&c.rel)?
     } else {
-        vec![p.path.rel.clone()]
+        vec![c.rel.clone()]
     };
     let last = steps.len().saturating_sub(1);
     for (i, rel) in steps.iter().enumerate() {
         let is_last = i == last;
         // Every prefix is checked against the policy and the floor too: a
         // parent component is a path this op creates.
-        let components: Vec<&str> = rel.components().collect();
         let abs = c.root.abs(rel).map_err(|e| helper_error(e, &target))?;
-        let step = check_abs(rt, c.root, abs, &components, Operation::Mutate)?;
+        let step = check_abs_with(rt, c.root, abs, rel, Operation::Mutate, &caller, false)?;
         let step_target = step.target();
         let located = locate(c.root, rel).map_err(|e| helper_error(e, &step_target))?;
         if let Some(st) = located.stat().map_err(|e| helper_error(e, &step_target))? {
@@ -422,9 +423,9 @@ fn remove(
     ctx: &mut CallContext<'_>,
     p: DirRemoveParams,
 ) -> Result<Mutated, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let dir = located
         .open(PATH_NOFOLLOW, "the directory")
         .map_err(|e| helper_error(e, &target))?;

@@ -295,7 +295,9 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             FloorRule::SecretDir
             | FloorRule::SecretName
             | FloorRule::SecretContent
-            | FloorRule::SnapshotDir,
+            | FloorRule::SnapshotDir
+            | FloorRule::PseudoFs
+            | FloorRule::HelperIntegrity,
         ) => None,
     }
 }
@@ -319,7 +321,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "snapshot_dir" => h(
             "limits",
-            "Use the live path; reach a snapshot with the snapshot and rollback tools.",
+            "Use the live path: a snapshot directory is never written, and only an admin \
+             reads inside one; reach a snapshot with the snapshot and rollback tools.",
         ),
         "symlink" => h(
             "layout",
@@ -332,7 +335,7 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "root_itself" => h(
             "editing-files",
-            "Name a path inside the root; a policy root itself is only read or listed.",
+            "Name a path inside the root; a grant only reads or lists a policy root itself.",
         ),
         "redacted" => h(
             "secrets",
@@ -341,12 +344,29 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "docker_system" => h(
             "principles",
-            "Leave Docker's own state alone; use the compose and docker tools instead.",
+            "Leave Docker's own state alone: it is never written, and only an admin reads it; \
+             use the compose and docker tools instead.",
         ),
         "run_secrets" => h(
             "secrets",
             "Leave the host's `/run/secrets` alone; a project's secrets are in its `secrets/` \
              and set with `homelab_secret_set`.",
+        ),
+        "pseudo_fs" => h(
+            "limits",
+            "Leave `/proc`, `/sys` and `/dev` alone; the file tools never read or write them, \
+             for any caller.",
+        ),
+        "helper_integrity" => h(
+            "limits",
+            "Leave the helper's binary, policy, state and units alone: the config repo and \
+             `helper.update` change them, and no approval lifts this.",
+        ),
+        // Only a tenant (a grant token) is refused this.
+        "abs_path" => h(
+            "editing-files",
+            "Address the file by its service or root; an absolute path outside them is the \
+             owner's alone.",
         ),
         // Only a tenant (a grant token) is refused this: an admin is never
         // confined to projects.
@@ -460,6 +480,7 @@ mod tests {
     /// `denied` rules with a hint: the floor ids, the guard's, and the
     /// controller's own (`redacted`).
     const DENIED_RULES: &[&str] = &[
+        "abs_path",
         "secret_dir",
         "secret_name",
         "secret_content",

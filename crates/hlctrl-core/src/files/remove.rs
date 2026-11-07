@@ -427,7 +427,7 @@ mod tests {
     async fn remove_file_holds_the_project_lock_and_reports_the_stat() {
         let h = canned_helper();
         h.on::<FileRemove, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.path.rel().as_str(), "myapp/conf/a.yml");
             assert_eq!(p.expect, RemoveExpect::Any);
             Ok(Mutated {
                 before: Some(stat(Kind::File, 7)),
@@ -494,7 +494,7 @@ mod tests {
             Ok(hlctrl_priv::proto::fs_ops::PathResolveResult {
                 exists: false,
                 kind: None,
-                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel()),
             })
         });
         let r = at(&h, "conf/missing.yml").await;
@@ -529,12 +529,12 @@ mod tests {
     async fn create_dir_sends_the_attrs_without_parents_in_one_lock_session() {
         let h = canned_helper();
         h.on::<DirCreate, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/build");
+            assert_eq!(p.path.rel().as_str(), "myapp/build");
             assert!(!p.parents, "parents is never sent");
             assert_eq!(p.mode.map(|m| m.bits()), Some(0o750));
             assert!(p.owner.is_none() && p.group.is_none());
             Ok(DirCreateResult {
-                created: vec![p.path.rel.clone()],
+                created: vec![p.path.rel().clone()],
                 before: None,
                 after: Some(stat(Kind::Dir, 4096)),
             })
@@ -599,8 +599,8 @@ mod tests {
     async fn rename_sends_both_paths_in_one_session() {
         let h = canned_helper();
         h.on::<FileRename, _>(|p| {
-            assert_eq!(p.from.rel.as_str(), "myapp/conf/a.yml");
-            assert_eq!(p.to.rel.as_str(), "myapp/conf/b.yml");
+            assert_eq!(p.from.rel().as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.to.rel().as_str(), "myapp/conf/b.yml");
             Ok(Mutated {
                 before: Some(stat(Kind::File, 3)),
                 after: Some(stat(Kind::File, 3)),

@@ -50,6 +50,15 @@ fn reason_lines(r: &Reason) -> Vec<String> {
             "it acts on this server's own compose project: {}",
             escape_line(what)
         ),
+        Reason::WriteOutsideRoots { path } => format!(
+            "it writes {}, outside every policy root: a host file, not a project's",
+            quoted(&serde_json::Value::String(path.clone()))
+        ),
+        Reason::RootItself { path } => format!(
+            "it changes policy root {} itself: its owner, group and mode decide who reaches \
+             everything under it",
+            quoted(&serde_json::Value::String(path.clone()))
+        ),
         Reason::NewItems { items } => return new_item_lines(items),
     };
     vec![format!("  - {one}")]
@@ -177,6 +186,20 @@ mod tests {
         );
         assert!(lines[4].contains("\\u001b[2J"), "{s}");
         assert!(!s.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_root_itself_reason_names_the_root_quoted() {
+        let mut r = req(json!({"node": "box1", "mode": "0750"}));
+        r.reasons = vec![Reason::RootItself {
+            path: "/tank/apps\nyes".into(),
+        }];
+        let s = build(&r);
+        assert!(
+            s.contains("  - it changes policy root \"/tank/apps\\nyes\" itself"),
+            "{s}"
+        );
+        assert_eq!(r.reasons[0].kind(), "root_itself");
     }
 
     #[test]

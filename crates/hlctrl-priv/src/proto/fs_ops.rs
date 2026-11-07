@@ -12,7 +12,7 @@ use super::ops::Op;
 use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
 use super::types::{
-    Account, Expect, Kind, ModeBits, Mutated, NameError, PathRef, ProjectName, RelPath,
+    Account, Expect, FsPathRef, Kind, ModeBits, Mutated, NameError, ProjectName, RelPath,
     RemoveExpect, SecretName, Stat,
 };
 use crate::env::EnvKey;
@@ -101,7 +101,7 @@ pub struct PathResolve;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathResolveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     /// Who the request is made for.
     pub role: Role,
 }
@@ -131,7 +131,7 @@ pub struct PathStat;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathStatParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     /// Who the request is made for.
     pub role: Role,
 }
@@ -163,7 +163,7 @@ pub enum ListOnly {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirListParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default)]
     pub depth: ListDepth,
     #[serde(default)]
@@ -231,7 +231,7 @@ pub struct DirCreate;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirCreateParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -269,7 +269,7 @@ pub struct DirRemove;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirRemoveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     /// Who the request is made for.
     pub role: Role,
 }
@@ -291,7 +291,7 @@ pub struct FileRead;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileReadParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub max_bytes: MaxBytes,
     /// Who the request is made for.
     pub role: Role,
@@ -319,7 +319,7 @@ pub struct FileWrite;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileWriteParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub expect: Expect,
     /// Create only; refused (`schema`) with `expect.sha256`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -360,7 +360,7 @@ pub struct FileAttrs;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileAttrsParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -384,7 +384,7 @@ pub struct FileRemove;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRemoveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub expect: RemoveExpect,
     /// Who the request is made for.
     pub role: Role,
@@ -403,8 +403,8 @@ pub struct FileRename;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRenameParams {
-    pub from: PathRef,
-    pub to: PathRef,
+    pub from: FsPathRef,
+    pub to: FsPathRef,
     /// Who the request is made for.
     pub role: Role,
 }

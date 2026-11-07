@@ -23,7 +23,7 @@ use crate::proto::types::RootName;
 /// The one policy version this build reads.
 pub const POLICY_VERSION: u32 = 1;
 
-/// The serde default of the `docker` module's mount `RW` fields.
+/// A serde default of `true`, for the helper's docker parsers.
 #[cfg(feature = "server")]
 pub(crate) fn default_true() -> bool {
     true

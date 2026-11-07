@@ -167,7 +167,7 @@ pub async fn fetch_compose_yaml(
     };
     let params = FileReadParams {
         role: caller.role_for([&project]),
-        path: file_ref(&located.dir, primary)?,
+        path: file_ref(&located.dir, primary)?.into(),
         max_bytes: MaxBytes::parse(COMPOSE_FILE_MAX_BYTES).map_err(|e| HlError::InvalidInput {
             message: e.to_string(),
         })?,

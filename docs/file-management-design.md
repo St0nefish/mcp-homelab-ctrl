@@ -24,7 +24,7 @@ mix settings with inline secrets are served **masked** instead of denied (§3.5)
 ## 1. Scope
 
 In scope: any file under a root of the node policy that the path guard admits,
-named one of two ways:
+and, for an admin, a host file outside the roots, named one of three ways:
 
 - **By service.** `service` (+`node?`) and a path relative to the service's
   project directory, found by discovery and `compose.locate`.
@@ -33,22 +33,37 @@ named one of two ways:
   (a test corpus, a run's output, configuration a sibling stack reads) are
   reachable this way. The root name is a lookup key into the policy the
   node's helper reports; the `compose` and `env` keywords need a service.
+- **By absolute path (admin only).** `node` alone and an absolute path in
+  its one spelling (`hlctrl_priv::proto::types::FsAbsPath`; the wire form
+  `{"abs"}`, §2). A grant is refused before anything is resolved, and the
+  helper refuses a tenant's (`abs_path`). A path at or beneath a policy root
+  is resolved as that root's path, with everything the root form implies.
+  Any other path is a host file: an admin reads and lists it outright; every
+  change asks approval first (trigger `write_outside_roots`, §7), takes no
+  lock, and takes no pre-write snapshot (`snapshot: null`), since no dataset
+  the policy knows holds it. Its change is recorded in the changelog like
+  any other.
 
-A path is relative either way; an absolute path is never accepted. A
+Under the first two a path is relative; an absolute path is `invalid_input`
+there. A
 root-addressed path in a projects root belongs to the compose project whose
 directory holds it (`compose.discover`, the deepest such directory), and is
 locked, validated and granted as that project's; a path in no project has no
 project: under a projects root it is locked by its top-level directory (the
 key the helper takes there), in a root that holds no projects it takes no
 lock, and a compose file name there is refused for writes (`denied`, rule
-`unvalidated_compose`). The root itself is read-only (`root_itself`).
+`unvalidated_compose`). The root itself is read-only for a tenant
+(`root_itself`); an admin may change its owner, group or mode
+(`homelab_file_attrs`, behind approval, trigger `root_itself`, §7), and no
+caller creates, renames or removes it.
 
 Out of scope:
 
 - **Services whose files an external git-driven deploy overwrites.** An on-node
   edit to one is lost at the next deploy. Nothing detects or guards this.
-- Anything outside the node policy's roots.
-- An absolute path.
+- Anything outside the node policy's roots, for a tenant.
+- `/proc`, `/sys` and `/dev`, for every caller (`pseudo_fs`).
+- Changes to the helper's own files (binary, policy, state, units, sshd drop-in, `authorized_keys`), for every caller (`helper_integrity`).
 
 ---
 
@@ -59,7 +74,9 @@ Out of scope:
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** the root the project lives in, as the helper reports it (a node can have
   several), or the root a root-addressed call names, narrowed by the node
-  policy's `fs` mapping (`allow_paths`).
+  policy's `fs` mapping (`allow_paths`). A tenant's reads and every caller's
+  writes need an `allow_paths` entry; an admin's read anywhere inside the
+  roots does not (`block_paths` and the floor still apply to it).
 - **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
@@ -115,11 +132,25 @@ two match on case and depth; content is the helper's alone to judge:
   `.pem` or `.crt` holding only `CERTIFICATE` blocks, a `PUBLIC KEY`, an
   `id_*.pub`.
 - any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
-  btrfs/snapper snapshots), matched case-insensitively. A file reached through
-  a snapshot is a past copy of a live file under a different path, so every
-  per-path rule written for the live file — a block, a redaction — would miss
-  it. This one also applies in the secret tools' own entry points, and a
-  listing hides such entries.
+  btrfs/snapper snapshots), matched case-insensitively (`snapshot_dir`). A
+  file reached through a snapshot is a past copy of a live file under a
+  different path, so every per-path rule written for the live file — a block,
+  a redaction — would miss it. This one also applies in the secret tools' own
+  entry points.
+- dockerd's own tree, `/**/docker/system/**` (`docker_system`).
+
+The last two are split by role, unlike the rest: **writes are refused for
+every caller** (a `mkdir`/`rmdir` under `.zfs/snapshot` creates or destroys a
+snapshot; `docker/system` is dockerd's live layer store), and **reads are
+refused for a tenant only**. An admin reads, stats and lists inside a
+snapshot directory and `docker/system`; a tenant's listing hides such
+entries. Every other rule still judges an admin's read there: a file under
+`.zfs/snapshot/<s>/<project>/secrets/` is `secret_dir`, a `.htpasswd` is
+`secret_name`, a private key is `secret_content`, and a `block_paths` entry
+that covers a live path covers its snapshot copies as well
+(`<dir>/.zfs/snapshot/<s>/<rest>` and `<dir>/.snapshots/<s>/<rest>` are held
+to `<dir>/<rest>`; `hlctrl_priv::floor::snapshot_live_paths`). `/run/secrets/**`
+and the secret rules above bind every caller in every direction.
 
 ### 3.3 Drift lint
 
@@ -152,6 +183,10 @@ Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redact
 (`read_denied`): a redact rule on a path under `secrets/` or matching the
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
+A rule written for a live path also masks its snapshot copies, which an
+admin may read (§3.2): `PathGuard::redaction_for` tries the live paths a
+snapshot path may copy (`hlctrl_priv::floor::snapshot_live_paths`) when the
+path itself matches no rule, in the read, the edit and a listing's size.
 The content floor (`secret_content`) is the one exception: a file a redact
 rule covers is exempt from it, for `file.read` and `file.write`, because an
 inline private key in a service config is what redaction exists for and the
@@ -451,6 +486,8 @@ Change the owner, group, or mode of an existing file.
 
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?` —
   validated as in §5 step 1 (no setuid or sticky mode).
+- **The root itself** (`root` + `node`, `path: "."`): a tenant is refused
+  (`root_itself`); an admin is asked first (trigger `root_itself`, §7).
 
 ### `homelab_secret_list`
 
@@ -666,6 +703,14 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   server, in a session whose client asks on it (interactive Claude Code);
   elsewhere the server asks itself, by form elicitation or by
   `approval_required` and `homelab_approve`.
+- **`root_itself`.** `homelab_file_attrs` on a policy root itself asks an
+  admin (trigger `root_itself`; `never` lets it run unasked): a root's owner
+  and mode decide who reaches everything under it. A tenant is refused it.
+- **`write_outside_roots`.** A change of a host file outside every root
+  (the absolute form) asks an admin: a write, edit, attrs, remove,
+  directory create or remove, or rename, once per call for every such path
+  (`never` lets it run unasked). A read or listing never asks. The CLI asks
+  nothing, as for every approval.
 - **The file tools' triggers.** A write or edit of one of the project's
   compose files renders the candidate first (`compose.config`, every profile,
   the server's `shared` set as `report_shared`); the compose-content triggers

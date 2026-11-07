@@ -10,6 +10,7 @@
 
 use std::collections::BTreeMap;
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
+use std::sync::OnceLock;
 
 use rustix::fs::{AtFlags, Mode, OFlags, ResolveFlags, Stat as RawStat};
 use rustix::io::Errno;
@@ -48,6 +49,9 @@ pub struct RootFd {
     pub fd: OwnedFd,
     pub path: NormPath,
     pub projects: bool,
+    /// The host's `/`, which the admin's absolute path form resolves
+    /// beneath ([`Roots::host`]); never a policy root.
+    pub host: bool,
 }
 
 impl RootFd {
@@ -75,11 +79,17 @@ impl RootFd {
     }
 }
 
-/// Every policy root, opened once at process start.
+/// Every policy root, opened once at process start, and the host's `/`,
+/// opened on first use.
 #[derive(Debug, Default)]
 pub struct Roots {
     roots: BTreeMap<RootName, RootFd>,
+    host: OnceLock<RootFd>,
 }
+
+/// The display name of the host root ([`Roots::host`]). It is never looked
+/// up: a request names the host root only through the absolute form.
+const HOST_ROOT_NAME: &str = "host";
 
 impl Roots {
     /// Open each root of `policy` from `/` with `RESOLVE_NO_SYMLINKS |
@@ -116,6 +126,7 @@ impl Roots {
                 fd,
                 path: path.clone(),
                 projects,
+                host: false,
             },
         );
         Ok(())
@@ -127,6 +138,53 @@ impl Roots {
 
     pub fn iter(&self) -> impl Iterator<Item = &RootFd> {
         self.roots.values()
+    }
+
+    /// The policy root `abs` lies at or beneath, with the path relative to
+    /// it. Roots never overlap (§5.4), so there is at most one. Lexical: the
+    /// caller resolves the path afterwards with every symlink refused, so the
+    /// lexical path is the real one.
+    pub fn containing(&self, abs: &NormPath) -> Option<(&RootFd, RelPath)> {
+        let root = self
+            .roots
+            .values()
+            .find(|r| abs.components().starts_with(r.path.components()))?;
+        let rest = &abs.components()[root.path.depth()..];
+        let rel = if rest.is_empty() {
+            RelPath::root()
+        } else {
+            RelPath::parse(&rest.join("/")).ok()?
+        };
+        Some((root, rel))
+    }
+
+    /// The host's `/` as a root, for the admin's absolute path form: every
+    /// lookup beneath it is the same `openat2(RESOLVE_BENEATH |
+    /// RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` a policy root's is, so
+    /// a symlink anywhere in the path is refused and nothing is followed.
+    /// Opened (with [`open_root`]'s flags) on first use and kept.
+    ///
+    /// # Errors
+    ///
+    /// As [`open_root`].
+    pub fn host(&self) -> Result<&RootFd, FsOpError> {
+        if let Some(h) = self.host.get() {
+            return Ok(h);
+        }
+        let path = NormPath::parse("/").map_err(|e| FsOpError::InvalidPath {
+            detail: e.to_string(),
+        })?;
+        let fd = open_root(&path)?;
+        let name = RootName::parse(HOST_ROOT_NAME).map_err(|e| FsOpError::InvalidPath {
+            detail: e.to_string(),
+        })?;
+        Ok(self.host.get_or_init(|| RootFd {
+            name,
+            fd,
+            path,
+            projects: false,
+            host: true,
+        }))
     }
 }
 

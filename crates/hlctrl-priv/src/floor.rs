@@ -2,16 +2,34 @@
 //!
 //! A **pure** module over path components. The helper checks it after
 //! resolution, on the lexical path that resolution has proved real (§6.1).
-//! The rules are the five rows of the §8 table, each with its wire `rule` id:
+//! The rules are the rows of the §8 table, each with its wire `rule` id. Which
+//! callers a rule binds, and in which direction, is [`refuses`], one const
+//! table over every rule and both roles:
 //!
-//! | rule | match | effect |
-//! |---|---|---|
-//! | `secret_dir` | `<project>/secrets/**` | write-only |
-//! | `secret_name` | `.htpasswd`, `acme.json`, `*.p12`, `*.pfx` | write-only |
-//! | `secret_content` | a file holding a PEM private-key block | write-only |
-//! | `snapshot_dir` | any component `.zfs` or `.snapshots` | every op refuses |
-//! | `docker_system` | `/**/docker/system/**` | every op refuses |
-//! | `run_secrets` | `/run/secrets/**` | every op refuses |
+//! | rule | match | effect | binds |
+//! |---|---|---|---|
+//! | `secret_dir` | `<project>/secrets/**` | write-only | every caller, every op |
+//! | `secret_name` | `.htpasswd`, `acme.json`, `*.p12`, `*.pfx` | write-only | every caller, every op |
+//! | `secret_content` | a file holding a PEM private-key block | write-only | every caller, every op |
+//! | `snapshot_dir` | any component `.zfs` or `.snapshots` | refuse | writes: every caller; reads: tenants only |
+//! | `docker_system` | `/**/docker/system/**` | refuse | mutations: every caller; reads: tenants only |
+//! | `run_secrets` | `/run/secrets/**` | refuse | every caller, every op |
+//! | `pseudo_fs` | `/proc/**`, `/sys/**`, `/dev/**` | refuse | every caller, every op |
+//! | `helper_integrity` | the helper's own files (`crate::ops::integrity`) | refuse | writes: every caller; reads: tenants only |
+//!
+//! An admin therefore reads (and lists) inside a snapshot directory and
+//! dockerd's `docker/system` tree; a tenant never does, and no caller writes
+//! to either. No caller reads or writes the kernel's pseudo-filesystems or
+//! device nodes (`pseudo_fs`): a read there can have side effects or block
+//! the helper. No caller changes the helper's own files (`helper_integrity`):
+//! its binary, policy, state, units and the controller's key file are changed
+//! only by the channels built for them. That rule is judged by
+//! `crate::ops::integrity` on the real path, because the set it covers
+//! depends on where this process runs from; the table here only says whom it
+//! binds. No root can lie there (`FORBIDDEN_ROOTS`), so only the admin's
+//! absolute path form can name such a path. A secret floored inside a snapshot stays floored for an admin:
+//! the lifted rule is set aside and the next matching rule judges the path
+//! ([`floor_binding`]).
 //!
 //! "Write-only" means content never leaves: `file.read` refuses, `dir.list`
 //! shows name, kind, size and mtime only, `file.rename` refuses, and
@@ -28,6 +46,7 @@
 
 use crate::guard::{Namespace, Operation, Target};
 use crate::path::NormPath;
+use crate::proto::role::CallerKind;
 
 /// The directory, directly inside a project directory, holding its secrets.
 pub const SECRETS_DIR: &str = "secrets";
@@ -54,6 +73,10 @@ pub const SNIFF_MAX_BYTES: u64 = 1024 * 1024;
 /// private-key label (`ENCRYPTED PRIVATE KEY`, `PGP PRIVATE KEY BLOCK`) is
 /// well under it; the bound only stops a scan running to the end of a line.
 const PEM_LABEL_MAX: usize = 64;
+
+/// The top-level directories of the kernel's pseudo-filesystems and device
+/// nodes (`pseudo_fs`).
+pub const PSEUDO_FS_DIRS: &[&str] = &["proc", "sys", "dev"];
 
 /// Path components that open a filesystem's snapshot namespace.
 pub const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
@@ -98,6 +121,8 @@ id_enum! {
         SnapshotDir => "snapshot_dir",
         DockerSystem => "docker_system",
         RunSecrets => "run_secrets",
+        PseudoFs => "pseudo_fs",
+        HelperIntegrity => "helper_integrity",
     }
 }
 
@@ -118,9 +143,11 @@ impl FloorRule {
             FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SecretContent => {
                 FloorEffect::WriteOnly
             }
-            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::RunSecrets => {
-                FloorEffect::Refuse
-            }
+            FloorRule::SnapshotDir
+            | FloorRule::DockerSystem
+            | FloorRule::RunSecrets
+            | FloorRule::PseudoFs
+            | FloorRule::HelperIntegrity => FloorEffect::Refuse,
         }
     }
 }
@@ -128,6 +155,70 @@ impl FloorRule {
 impl std::fmt::Display for FloorRule {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(self.id())
+    }
+}
+
+/// Which way an op goes, as [`refuses`] reads it: [`Operation::is_mutating`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Direction {
+    Read,
+    Write,
+}
+
+impl Direction {
+    const fn of(op: Operation) -> Self {
+        if op.is_mutating() {
+            Direction::Write
+        } else {
+            Direction::Read
+        }
+    }
+}
+
+/// Whether `rule` binds `op` for `caller`: `true`, its [`FloorEffect`]
+/// applies (a `Refuse` rule refuses the op, a `WriteOnly` rule keeps the
+/// content in); `false`, the rule is lifted for this caller in this
+/// direction.
+///
+/// The single table of which floor rule holds for which role. Every arm
+/// names its rule, direction and caller: there is no wildcard, so a new rule
+/// cannot be added without deciding each cell.
+pub const fn refuses(rule: FloorRule, op: Operation, caller: CallerKind) -> bool {
+    use CallerKind::{Admin, Tenant};
+    use Direction::{Read, Write};
+    match (rule, Direction::of(op), caller) {
+        // A write there creates or destroys a snapshot, corrupts dockerd's
+        // layer store, or changes the helper's own files (which move only
+        // through the config repo and `helper.update`): refused for every
+        // role, whatever approved it.
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Write,
+            Admin | Tenant,
+        ) => true,
+        // A read is the owner's to make, not a grant's.
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Read,
+            Tenant,
+        ) => true,
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Read,
+            Admin,
+        ) => false,
+        // A read of a pseudo-file or a device node can have side effects or
+        // block; a write there reconfigures the kernel.
+        (FloorRule::PseudoFs, Read | Write, Admin | Tenant) => true,
+        // Secret content never leaves the helper, whoever asks.
+        (
+            FloorRule::RunSecrets
+            | FloorRule::SecretDir
+            | FloorRule::SecretName
+            | FloorRule::SecretContent,
+            Read | Write,
+            Admin | Tenant,
+        ) => true,
     }
 }
 
@@ -214,6 +305,54 @@ pub fn has_snapshot_component<'a>(components: impl IntoIterator<Item = &'a str>)
         .any(|c| SNAPSHOT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
 }
 
+/// Whether `abs` lies in `/proc`, `/sys` or `/dev` (`pseudo_fs`), in any
+/// case: a block over-matching is the safe direction.
+pub fn in_pseudo_fs(abs: &NormPath) -> bool {
+    abs.components()
+        .first()
+        .is_some_and(|c| PSEUDO_FS_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
+}
+
+/// The live paths `abs` may be a past copy of, when it lies inside a
+/// snapshot directory: for each snapshot component, `abs` without it and the
+/// snapshot's name (`<mp>/.zfs/snapshot/<s>/<rest>` is a copy of
+/// `<mp>/<rest>`; `<dir>/.snapshots/<s>/<rest>` of `<dir>/<rest>`, and, for
+/// snapper's `<dir>/.snapshots/<n>/snapshot/<rest>`, also of `<dir>/<rest>`).
+/// Empty for a path in no snapshot, or for the snapshot directory itself.
+///
+/// A rule written for a live path (a block, a redaction) is applied to
+/// these too when a caller reads inside a snapshot, so that the copy is held
+/// to what the original is. The layout is guessed from the names alone, so
+/// a candidate may be a path nothing was copied from; every caller of this
+/// uses it only to refuse or to mask more, never less.
+pub fn snapshot_live_paths(abs: &NormPath) -> Vec<NormPath> {
+    let c = abs.components();
+    let eq = |i: usize, name: &str| c.get(i).is_some_and(|s| s.eq_ignore_ascii_case(name));
+    let without = |from: usize, to: usize| -> Option<NormPath> {
+        if to >= c.len() {
+            return None;
+        }
+        let kept: Vec<&str> = c[..from]
+            .iter()
+            .chain(&c[to..])
+            .map(String::as_str)
+            .collect();
+        NormPath::parse(&format!("/{}", kept.join("/"))).ok()
+    };
+    let mut out = Vec::new();
+    for i in 0..c.len() {
+        if eq(i, ".zfs") && eq(i + 1, "snapshot") {
+            out.extend(without(i, i + 3));
+        } else if eq(i, ".snapshots") {
+            out.extend(without(i, i + 2));
+            if eq(i + 2, "snapshot") {
+                out.extend(without(i, i + 3));
+            }
+        }
+    }
+    out
+}
+
 /// Evaluate the floor for a target at `abs` (the real path, §6.1).
 ///
 /// `project_rel` is the path relative to the root when that root holds
@@ -224,37 +363,53 @@ pub fn has_snapshot_component<'a>(components: impl IntoIterator<Item = &'a str>)
 /// Returns the most restrictive matching rule: a `Refuse` rule wins over a
 /// `WriteOnly` one.
 pub fn floor_for(abs: &NormPath, project_rel: Option<&[&str]>) -> Option<FloorRule> {
-    let components = abs.components();
-    // Refuse-everything rules first.
-    if has_snapshot_component(components.iter().map(String::as_str)) {
-        return Some(FloorRule::SnapshotDir);
-    }
-    for rule in crate::guard::hard_blocks() {
-        if rule.namespace() == Namespace::Path && rule.covers(Target::Path(abs)) {
-            return Some(FloorRule::for_hard_block(rule.source()));
-        }
-    }
+    floor_rules(abs, project_rel).into_iter().next()
+}
+
+/// The rule that judges `op` on `abs` for `caller`: the first of
+/// [`floor_rules`] that binds it ([`refuses`]). A rule lifted for the caller
+/// is set aside, so an admin reading `.zfs/snapshot/s/app/secrets/db` is
+/// still judged by `secret_dir`.
+pub fn floor_binding(
+    abs: &NormPath,
+    project_rel: Option<&[&str]>,
+    op: Operation,
+    caller: CallerKind,
+) -> Option<FloorRule> {
+    floor_rules(abs, project_rel)
+        .into_iter()
+        .find(|&rule| refuses(rule, op, caller))
+}
+
+/// Every floor rule matching `abs`, most restrictive first: the
+/// refuse-everything rules ([`refusing_rules`]), then the write-only ones
+/// (`secret_dir`, `secret_name`).
+pub fn floor_rules(abs: &NormPath, project_rel: Option<&[&str]>) -> Vec<FloorRule> {
+    let mut out = refusing_rules(abs);
     // Then the read floor. Case-insensitive, like every other floor name:
     // `SECRETS/` is a secrets directory.
     if let Some(rel) = project_rel
         && in_secrets_dir(rel)
     {
-        return Some(FloorRule::SecretDir);
+        out.push(FloorRule::SecretDir);
     }
     if let Some(name) = abs.file_name()
         && is_secret_file_name(name)
     {
-        return Some(FloorRule::SecretName);
+        out.push(FloorRule::SecretName);
     }
-    None
+    out
 }
 
 /// Every refuse-everything rule matching `abs`, in [`floor_for`]'s order
-/// (`snapshot_dir` first, then the compiled-in hard blocks). For a caller
+/// (`pseudo_fs`, then `snapshot_dir`, then the compiled-in hard blocks). For a caller
 /// that may set one rule aside (the bind check's `docker_state` exception)
 /// and must still see every other.
 pub fn refusing_rules(abs: &NormPath) -> Vec<FloorRule> {
     let mut out = Vec::new();
+    if in_pseudo_fs(abs) {
+        out.push(FloorRule::PseudoFs);
+    }
     if has_snapshot_component(abs.components().iter().map(String::as_str)) {
         out.push(FloorRule::SnapshotDir);
     }
@@ -451,6 +606,133 @@ mod tests {
         // A key's name no longer floors it; its content does (`file.read`).
         assert_eq!(floor_for(&p("/pool3/app/server.key"), None), None);
         assert_eq!(floor_for(&p("/pool3/app/.env"), None), None);
+    }
+
+    /// The role table, cell by cell.
+    #[test]
+    fn refuses_by_rule_direction_and_role() {
+        use CallerKind::{Admin, Tenant};
+        let reads = [Operation::Read, Operation::Enumerate];
+        let writes = [Operation::Mutate, Operation::Destroy, Operation::Snapshot];
+        for rule in [
+            FloorRule::SnapshotDir,
+            FloorRule::DockerSystem,
+            FloorRule::HelperIntegrity,
+        ] {
+            for op in reads {
+                assert!(!refuses(rule, op, Admin), "{rule} {op} admin");
+                assert!(refuses(rule, op, Tenant), "{rule} {op} tenant");
+            }
+            for op in writes {
+                assert!(refuses(rule, op, Admin), "{rule} {op} admin");
+                assert!(refuses(rule, op, Tenant), "{rule} {op} tenant");
+            }
+        }
+        for rule in [
+            FloorRule::RunSecrets,
+            FloorRule::PseudoFs,
+            FloorRule::SecretDir,
+            FloorRule::SecretName,
+            FloorRule::SecretContent,
+        ] {
+            for op in reads.into_iter().chain(writes) {
+                assert!(refuses(rule, op, Admin), "{rule} {op} admin");
+                assert!(refuses(rule, op, Tenant), "{rule} {op} tenant");
+            }
+        }
+    }
+
+    #[test]
+    fn a_lifted_rule_falls_through_to_the_next() {
+        use CallerKind::{Admin, Tenant};
+        let snap = p("/pool1/docker/.zfs/snapshot/s/app/secrets/db");
+        let rel = [".zfs", "snapshot", "s", "app", "secrets", "db"];
+        assert_eq!(
+            floor_rules(&snap, Some(&rel)),
+            [FloorRule::SnapshotDir, FloorRule::SecretDir]
+        );
+        assert_eq!(
+            floor_binding(&snap, Some(&rel), Operation::Read, Admin),
+            Some(FloorRule::SecretDir)
+        );
+        assert_eq!(
+            floor_binding(&snap, Some(&rel), Operation::Read, Tenant),
+            Some(FloorRule::SnapshotDir)
+        );
+        assert_eq!(
+            floor_binding(&snap, Some(&rel), Operation::Mutate, Admin),
+            Some(FloorRule::SnapshotDir)
+        );
+        let plain = p("/pool1/docker/.zfs/snapshot/s/app/compose.yaml");
+        assert_eq!(floor_binding(&plain, None, Operation::Read, Admin), None);
+        let system = p("/pool1/docker/system/abc/layer");
+        assert_eq!(floor_binding(&system, None, Operation::Read, Admin), None);
+        assert_eq!(
+            floor_binding(&system, None, Operation::Read, Tenant),
+            Some(FloorRule::DockerSystem)
+        );
+        assert_eq!(
+            floor_binding(&p("/run/secrets/x"), None, Operation::Read, Admin),
+            Some(FloorRule::RunSecrets)
+        );
+    }
+
+    #[test]
+    fn snapshot_copies_map_back_to_their_live_paths() {
+        let live = |s: &str| -> Vec<String> {
+            snapshot_live_paths(&p(s))
+                .iter()
+                .map(ToString::to_string)
+                .collect()
+        };
+        assert_eq!(
+            live("/pool1/docker/.zfs/snapshot/s1/app/config.yml"),
+            ["/pool1/docker/app/config.yml"]
+        );
+        assert_eq!(
+            live("/pool1/docker/app/.ZFS/Snapshot/s1/config.yml"),
+            ["/pool1/docker/app/config.yml"]
+        );
+        assert_eq!(
+            live("/srv/app/.snapshots/pre-x/config.yml"),
+            ["/srv/app/config.yml"]
+        );
+        assert_eq!(
+            live("/srv/app/.snapshots/3/snapshot/config.yml"),
+            ["/srv/app/snapshot/config.yml", "/srv/app/config.yml"]
+        );
+        // The snapshot directory itself, and a path in no snapshot, copy
+        // nothing.
+        for s in [
+            "/pool1/docker/.zfs",
+            "/pool1/docker/.zfs/snapshot",
+            "/pool1/docker/.zfs/snapshot/s1",
+            "/srv/app/.snapshots",
+            "/pool1/docker/app/config.yml",
+        ] {
+            assert!(live(s).is_empty(), "{s}");
+        }
+    }
+
+    #[test]
+    fn pseudo_filesystems_are_refused_at_the_top_level_only() {
+        for path in [
+            "/proc",
+            "/proc/self/status",
+            "/sys/kernel",
+            "/dev/sda",
+            "/DEV/null",
+        ] {
+            assert_eq!(
+                refusing_rules(&p(path)).first(),
+                Some(&FloorRule::PseudoFs),
+                "{path}"
+            );
+            assert_eq!(FloorRule::PseudoFs.effect(), FloorEffect::Refuse);
+        }
+        for path in ["/", "/etc/proc", "/srv/dev/x", "/devices", "/system"] {
+            assert!(!in_pseudo_fs(&p(path)), "{path}");
+        }
     }
 
     #[test]

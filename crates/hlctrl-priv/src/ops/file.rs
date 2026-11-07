@@ -8,7 +8,7 @@ use std::sync::Arc;
 use rustix::fs::{AtFlags, Gid, OFlags, RenameFlags, Uid};
 use rustix::io::Errno;
 
-use super::{Checked, Runtime, check, denied, helper_error, schema};
+use super::{Checked, Runtime, check_fs, denied, helper_error, schema};
 use crate::floor::{FloorRule, holds_private_key};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
@@ -30,30 +30,15 @@ use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<FileRead, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        read(&r, ctx, p)
-    });
+    d.register::<FileRead, _>(move |ctx, p| read(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileWrite, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        write(&r, ctx, p)
-    });
+    d.register::<FileWrite, _>(move |ctx, p| write(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileAttrs, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        attrs(&r, ctx, p)
-    });
+    d.register::<FileAttrs, _>(move |ctx, p| attrs(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileRemove, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        remove(&r, ctx, p)
-    });
+    d.register::<FileRemove, _>(move |ctx, p| remove(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileRename, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        rename(&r, ctx, p)
-    });
+    d.register::<FileRename, _>(move |ctx, p| rename(&r, ctx, p));
 }
 
 /// `denied` for a read of write-only content (§8).
@@ -94,10 +79,10 @@ fn read(
     ctx: &mut CallContext<'_>,
     p: FileReadParams,
 ) -> Result<FileReadResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     refuse_read(&c, "file.read")?;
     let target = c.target();
-    let (fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let kind = kind_of(st.st_mode);
     if kind != Kind::File {
         return Err(helper_error(
@@ -354,7 +339,7 @@ fn write(
     ctx: &mut CallContext<'_>,
     p: FileWriteParams,
 ) -> Result<FileWriteResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     if c.floor == Some(FloorRule::SecretDir) {
         return Err(denied(
             FloorRule::SecretDir.id(),
@@ -387,7 +372,7 @@ fn write(
     // Nothing irreversible before the stream has fully arrived (§4.3).
     let content = ctx.read_input(&p.content)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let requested = Requested {
         owner: p.owner.as_ref(),
         group: p.group.as_ref(),
@@ -419,11 +404,11 @@ fn attrs(
             "at least one of owner, group or mode is required",
         ));
     }
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // The lock first, then the resolution it protects (as file.write).
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    let (fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let kind = kind_of(st.st_mode);
     match kind {
         Kind::File | Kind::Dir => {}
@@ -494,7 +479,7 @@ fn remove(
     ctx: &mut CallContext<'_>,
     p: FileRemoveParams,
 ) -> Result<Mutated, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // On a read-floored file, `any` is the only form: a sha256 comparison
     // would be a content oracle.
@@ -507,7 +492,7 @@ fn remove(
             "file.remove on a write-only path accepts expect.any only",
         ));
     }
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let fd = located
         .open(PATH_NOFOLLOW, "the file")
         .map_err(|e| helper_error(e, &target))?;
@@ -566,11 +551,13 @@ fn rename(
     ctx: &mut CallContext<'_>,
     p: FileRenameParams,
 ) -> Result<Mutated, HelperError> {
-    if p.from.root != p.to.root {
+    let from = check_fs(rt, &p.from, Operation::Mutate, &Caller::of(&p.role))?;
+    let to = check_fs(rt, &p.to, Operation::Mutate, &Caller::of(&p.role))?;
+    // Judged on where each side resolved: an absolute path inside a root is
+    // that root's path, and the host's `/` is a root of its own.
+    if !std::ptr::eq(from.root, to.root) {
         return Err(schema("to", "from and to must name the same root"));
     }
-    let from = check(rt, &p.from, Operation::Mutate)?;
-    let to = check(rt, &p.to, Operation::Mutate)?;
     let from_target = from.target();
     let to_target = to.target();
     // Secrets are never renamed (§8): a read-floored source must not become
@@ -589,14 +576,14 @@ fn rename(
             ));
         }
     }
-    let src = locate(from.root, &p.from.rel).map_err(|e| helper_error(e, &from_target))?;
+    let src = locate(from.root, &from.rel).map_err(|e| helper_error(e, &from_target))?;
     let fd = src
         .open(PATH_NOFOLLOW, "the file")
         .map_err(|e| helper_error(e, &from_target))?;
     let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &from_target))?;
     let verified =
         Verified::regular(fd, st, "the source").map_err(|e| helper_error(e, &from_target))?;
-    let dst = locate(to.root, &p.to.rel).map_err(|e| helper_error(e, &to_target))?;
+    let dst = locate(to.root, &to.rel).map_err(|e| helper_error(e, &to_target))?;
 
     let mut keys = KeySet::new();
     keys.extend(&from.mutation_keys());

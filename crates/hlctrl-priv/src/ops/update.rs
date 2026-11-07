@@ -183,7 +183,7 @@ impl InstalledBinary {
         })
     }
 
-    fn path(&self) -> String {
+    pub(crate) fn path(&self) -> String {
         self.join(&self.name)
     }
 

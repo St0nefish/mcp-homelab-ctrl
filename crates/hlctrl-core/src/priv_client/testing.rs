@@ -844,7 +844,7 @@ mod tests {
         let err = c
             .call::<PathStat>(&PathStatParams {
                 role: crate::priv_client::proto::Role::Admin,
-                path: r,
+                path: r.into(),
             })
             .await
             .unwrap_err();

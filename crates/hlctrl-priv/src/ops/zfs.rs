@@ -42,7 +42,7 @@ use crate::path::{DatasetName, NormPath};
 use crate::policy::is_at_or_beneath;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
-use crate::proto::types::Kind;
+use crate::proto::types::{Kind, RelPath};
 use crate::proto::zfs_ops::{
     CREATE_PROPS_MAX, CreateWarning, DIFF_HIDDEN_MAX, DIFF_LIMIT_DEFAULT, DIFF_LIMIT_MAX,
     DIFF_PATH_BYTES_MAX, Dataset, DatasetParams, DiffEntry, Empty, GET_MAX, HOLDS_MAX, HoldRow,
@@ -414,8 +414,13 @@ fn diff_visible(rt: &Runtime, raw: &[u8]) -> Option<String> {
     let (root, rel) = rt.roots.iter().find_map(|r| {
         is_at_or_beneath(&abs, &r.path).then(|| (r, abs.components()[r.path.depth()..].to_vec()))
     })?;
-    let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
-    let c = check_abs(rt, root, abs, &comps, Operation::Read).ok()?;
+    let rel = if rel.is_empty() {
+        RelPath::root()
+    } else {
+        RelPath::parse(&rel.join("/")).ok()?
+    };
+    // `zfs.diff` carries no role: judged for the strictest caller.
+    let c = check_abs(rt, root, abs, &rel, Operation::Read, &Caller::unasserted()).ok()?;
     (!c.write_only()).then(|| c.target())
 }
 
@@ -565,7 +570,7 @@ fn resolve_path(
     _ctx: &mut CallContext<'_>,
     p: ZfsResolvePathParams,
 ) -> Result<ZfsResolvePathResult, HelperError> {
-    let c = super::check(&env.rt, &p.path, Operation::Read)?;
+    let c = super::check(&env.rt, &p.path, Operation::Read, &Caller::unasserted())?;
     let target = c.target();
     let (_fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
     let dev = DevId::from_dev_t(st.st_dev);
@@ -803,7 +808,19 @@ fn plan_mount<'a>(rt: &'a Runtime, mp: &str) -> Result<PlannedMount<'a>, HelperE
         )
     })?;
     let comps: Vec<&str> = rel.iter().map(String::as_str).collect();
-    let project = check_abs(rt, root, path.clone(), &comps, Operation::Mutate)?.project;
+    // A mutation: no floor rule or path policy relaxes one for any caller,
+    // so the strictest caller judges it as any other would.
+    let rel_path =
+        RelPath::parse(&comps.join("/")).map_err(|e| schema("mountpoint", e.to_string()))?;
+    let project = check_abs(
+        rt,
+        root,
+        path.clone(),
+        &rel_path,
+        Operation::Mutate,
+        &Caller::unasserted(),
+    )?
+    .project;
     for i in 1..=comps.len() {
         let prefix = comps[..i].join("/");
         match open_beneath(root.fd.as_fd(), &prefix, PATH_NOFOLLOW, "mountpoint") {

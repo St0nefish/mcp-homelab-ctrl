@@ -277,7 +277,7 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Directory to list, relative to the service directory or root
+        /// Directory to list, relative to the service directory or root, or absolute with `--node` alone
         /// (defaults to that directory itself).
         #[arg(long)]
         path: Option<String>,
@@ -297,7 +297,7 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Path to the file, relative to the service directory or root.
+        /// Path to the file, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long, group = "file_target")]
         path: Option<String>,
         /// Well-known file to read instead of an explicit --path.
@@ -3665,9 +3665,29 @@ mod tests {
                 "--path",
                 "a",
             ],
-            &["hlctrl", "file-list", "--node", "box4"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+        // `--node` alone: the absolute form, which the shared parser names.
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "file-read",
+            "--node",
+            "box4",
+            "--path",
+            "/etc/hosts",
+        ])
+        .expect("--node alone parses");
+        match cli.command {
+            Cmd::FileRead { addr, node, .. } => {
+                assert_eq!(
+                    node_cmds::file_address(&addr, &node).unwrap(),
+                    hlctrl_core::files::target::FileAddress::Absolute {
+                        node: "box4".into()
+                    }
+                );
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
         }
     }
 

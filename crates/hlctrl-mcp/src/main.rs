@@ -988,14 +988,17 @@ enum EntryKind {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileEditParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
     /// required): `path` is relative to that root, wherever in it it lies.
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory. Mutually exclusive with `target`.
@@ -1052,14 +1055,17 @@ struct EditParam {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileWriteParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
     /// required): `path` is relative to that root, wherever in it it lies.
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// File (or, with kind `dir`, directory) relative to the service
@@ -1104,14 +1110,17 @@ struct FileWriteParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileAttrsParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
     /// required): `path` is relative to that root, wherever in it it lies.
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory.
@@ -1334,7 +1343,9 @@ fn secret_transform(p: Option<SecretTransformParam>) -> SecretTransform {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileReadParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
@@ -1342,7 +1353,8 @@ struct FileReadParams {
     /// no path lists the root itself.
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// File relative to the service directory, or a directory to list: a
@@ -1433,14 +1445,17 @@ struct ChangelogAddParams_ {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRemoveParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
     /// required): `path` is relative to that root, wherever in it it lies.
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// Regular file (or, with kind `dir`, empty directory) relative to the
@@ -1469,7 +1484,9 @@ struct FileRemoveParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct FileRenameParams {
-    /// Service name. Exactly one of `service` and `root`.
+    /// Service name. At most one of `service` and `root`. With neither,
+    /// `path` is absolute on `node`: the operator's form for host files
+    /// outside the policy roots (`/etc/...`); a write there asks approval.
     #[serde(default)]
     service: Option<String>,
     /// A policy root of `node` instead of a service (`node` is then
@@ -1478,7 +1495,8 @@ struct FileRenameParams {
     /// directory, or a root holding no projects).
     #[serde(default)]
     root: Option<String>,
-    /// Needed only when the service exists on more than one node; required with `root`.
+    /// Needed only when the service exists on more than one node; required with `root` and
+    /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
     /// Existing regular file, relative to the service directory.
@@ -2750,8 +2768,11 @@ impl HomelabServer {
                        those, sha256 is an opaque token (valid until the server restarts) and \
                        size is the masked size. Every file tool also takes `root` and `node` \
                        instead of `service`: `path` is then relative to that policy root of the \
-                       node, nested directories with no compose project included (absolute \
-                       paths are never accepted; 'compose'/'env' need a service)."
+                       node, nested directories with no compose project included \
+                       ('compose'/'env' need a service). With `node` alone (no `service`, no \
+                       `root`), `path` is absolute on that node: an operator reads and lists \
+                       host files such as /etc/... outside the roots (a grant is refused); a \
+                       write there asks approval first. /proc, /sys and /dev are refused."
     )]
     async fn homelab_file_read(
         &self,
@@ -2861,7 +2882,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_edit",
-        description = "Edit an existing file under a service's directory (or, by `root` + `node`, a policy root), keeping its owner, \
+        description = "Edit an existing file under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval), keeping its owner, \
                        group and mode unless owner/group/mode are given. Either 'edits' — exact \
                        search/replace pairs, each 'old' occurring exactly once (or every \
                        occurrence with replace_all); no fuzzy matching — or 'content', the whole \
@@ -2951,7 +2972,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_write",
-        description = "Create a file or a directory under a service's directory (or, by `root` + `node`, a policy root), or replace a \
+        description = "Create a file or a directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval), or replace a \
                        file in full. Use it for a new file, a whole rewrite, or (kind `dir`) a \
                        new directory; for a change to part of a file use homelab_file_edit. \
                        kind `file` (default, op file.write): `content` is required; requires the \
@@ -3068,7 +3089,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_attrs",
-        description = "Change owner, group or mode of a file under a service's directory (or, by `root` + `node`, a policy root)."
+        description = "Change owner, group or mode of a file under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval)."
     )]
     async fn homelab_file_attrs(
         &self,
@@ -3105,6 +3126,20 @@ impl HomelabServer {
             Ok(t) => t,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        // A root itself reaches here only for an admin (a grant is refused
+        // `root_itself` in resolution): ask first.
+        if resolved.path_ref.as_root().is_some_and(|r| r.rel.is_root()) {
+            let given = [("owner", &p.owner), ("group", &p.group), ("mode", &p.mode)]
+                .into_iter()
+                .filter_map(|(k, v)| v.as_ref().map(|v| (k.to_string(), json!(v))))
+                .collect();
+            if let Err(e) = self
+                .approve_root_itself(&principal, &resolved.node, &resolved.path, given)
+                .await
+            {
+                return Json(ToolOutput::err(&e));
+            }
+        }
         let change = match self.change_attrs_of(&resolved, &attrs).await {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
@@ -3443,7 +3478,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_remove",
-        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root). \
+        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
                        (rolling back is manual). Takes the project lock and a `pre-` snapshot \
                        first, as a write does. Refuses a secret path. kind `file` (default, op \
@@ -3609,7 +3644,7 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_rename",
-        description = "Rename a regular file within a service's directory (or, by `root` + `node`, one directory of a policy root). Never replaces: a \
+        description = "Rename a regular file within a service's directory (or, by `root` + `node`, one directory of a policy root; by `node` alone, one host directory, asking approval). Never replaces: a \
                        destination that exists is refused (`conflict`, reason `exists`). Takes \
                        the project lock and a `pre-` snapshot first, as a write does. Refuses \
                        a file with more than one hard link, a move to another filesystem, a \
@@ -12915,6 +12950,235 @@ mod tests {
             )
             .await;
             assert_eq!(out.0["content"], "services: {}\n", "{:?}", out.0);
+        }
+
+        /// A grant whose one rule allows `ops` on root `apps` of `box4`.
+        fn root_grant(ops: &[&str]) -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(json!({"allow": [{
+                    "ops": ops,
+                    "target": {"type": "root", "node": "box4", "root": "apps"},
+                }]}))
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        /// An operator reads a file through a snapshot directory and lists
+        /// the snapshot; a grant is refused both (the controller's
+        /// `snapshot_dir`, reported as `forbidden_by_grant`), and no caller
+        /// writes there.
+        #[tokio::test]
+        async fn an_operator_reads_a_snapshot_copy_and_a_grant_does_not() {
+            let Some(n) = FileNode::writable(
+                |app| {
+                    let snap = app.parent().unwrap().join(".zfs/snapshot/s1/corpus");
+                    std::fs::create_dir_all(&snap).unwrap();
+                    std::fs::write(snap.join("input.txt"), "past\n").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            let path = ".zfs/snapshot/s1/corpus/input.txt";
+            let Json(out) = n.server.homelab_file_read(Parameters(read(path))).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["content"], "past\n");
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(read(".zfs/snapshot/s1/")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(out.0.to_string().contains("corpus"), "{:?}", out.0);
+
+            for p in [path, ".zfs/snapshot/s1/"] {
+                let Json(out) = principal::scope(
+                    root_grant(&["file.read"]),
+                    n.server.homelab_file_read(Parameters(read(p))),
+                )
+                .await;
+                // The controller's `snapshot_dir` refusal, which a grant's
+                // resolution reports as the grant's (fail closed).
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{p}: {:?}", out.0);
+                assert!(!out.0.to_string().contains("past"), "{p}: {:?}", out.0);
+            }
+
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(write(".zfs/snapshot/s1/corpus/new.txt")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(
+                !n.fx
+                    .path()
+                    .join("apps/.zfs/snapshot/s1/corpus/new.txt")
+                    .exists()
+            );
+        }
+
+        /// `homelab_file_attrs` on a policy root itself: an operator is asked
+        /// (here outside a session, so it cannot be: `approval_unavailable`),
+        /// runs unasked under `root_itself: never`, and a grant is refused
+        /// (the controller's `root_itself`, reported as `forbidden_by_grant`)
+        /// before the node is changed.
+        #[tokio::test]
+        async fn file_attrs_on_a_root_asks_an_operator_and_refuses_a_grant() {
+            let Some(mut n) = node() else { return };
+            let apps = n.fx.path().join("apps");
+            let mode = || {
+                use std::os::unix::fs::PermissionsExt;
+                std::fs::metadata(&apps).unwrap().permissions().mode() & 0o777
+            };
+            let before = mode();
+            let attrs = || FileAttrsParams {
+                changelog: false,
+                service: None,
+                root: Some("apps".into()),
+                node: Some("box4".into()),
+                path: ".".into(),
+                owner: None,
+                group: None,
+                mode: Some("0750".into()),
+                reason: Some("tighten the root".into()),
+            };
+
+            let Json(out) = principal::scope(
+                root_grant(&["file.attrs"]),
+                n.server.homelab_file_attrs(Parameters(attrs())),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(mode(), before);
+
+            let Json(out) = n.server.homelab_file_attrs(Parameters(attrs())).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            assert_eq!(mode(), before, "nothing ran before approval");
+
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("approval:\n  triggers: {root_itself: never}\n")
+                    .unwrap(),
+            );
+            let Json(out) = n.server.homelab_file_attrs(Parameters(attrs())).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(mode(), 0o750);
+        }
+
+        /// An operator's absolute path outside every root (`node` alone): a
+        /// host file reads and lists outright; a write, edit, attrs, remove
+        /// or rename asks first (here outside a session, so it cannot be:
+        /// `approval_unavailable`, and nothing changed), runs unasked under
+        /// `write_outside_roots: never` with no snapshot, and a grant is
+        /// refused before anything is resolved.
+        #[tokio::test]
+        async fn an_absolute_path_outside_the_roots_reads_and_asks_before_a_write() {
+            let Some(mut n) = node() else { return };
+            let host = n.fx.path().join("host");
+            std::fs::create_dir_all(&host).unwrap();
+            std::fs::write(host.join("app.conf"), "old\n").unwrap();
+            let conf = host.join("app.conf").to_str().unwrap().to_string();
+            let abs_read = |path: &str| {
+                let mut p = file_read_params(path);
+                p.service = None;
+                p
+            };
+            let abs_write = |path: &str, sha: Option<String>| FileWriteParams {
+                service: None,
+                root: None,
+                read_sha256: sha,
+                content: Some("new\n".into()),
+                ..write(path)
+            };
+
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(abs_read(&conf)))
+                .await;
+            assert_eq!(out.0["content"], "old\n", "{:?}", out.0);
+            let sha = out.0["sha256"].as_str().unwrap().to_string();
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(abs_read(&format!("{}/", host.display()))))
+                .await;
+            assert!(out.0.to_string().contains("app.conf"), "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(abs_read("/etc/passwd")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_file_read(Parameters(abs_read("/proc/self/status")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+
+            // A grant: refused before resolution, reads included.
+            for call in [
+                principal::scope(
+                    root_grant(&["file.read"]),
+                    n.server.homelab_file_read(Parameters(abs_read(&conf))),
+                )
+                .await,
+                principal::scope(
+                    root_grant(&["file.write"]),
+                    n.server
+                        .homelab_file_write(Parameters(abs_write(&conf, Some(sha.clone())))),
+                )
+                .await,
+            ] {
+                let Json(out) = call;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            }
+
+            // An operator's write asks; nothing ran.
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(abs_write(&conf, Some(sha.clone()))))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(FileRenameParams {
+                    changelog: false,
+                    service: None,
+                    root: None,
+                    node: Some("box4".into()),
+                    from: conf.clone(),
+                    to: host.join("moved.conf").to_str().unwrap().to_string(),
+                    reason: None,
+                }))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), "old\n");
+
+            // A path inside a root is that root's: no outside-roots question.
+            let inside = n.fx.path().join("apps/corpus/case-1/new.txt");
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(abs_write(inside.to_str().unwrap(), None)))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(std::fs::read_to_string(&inside).unwrap(), "new\n");
+
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval:\n  triggers: {write_outside_roots: never}\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(abs_write(&conf, Some(sha))))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["snapshot"], Value::Null, "{:?}", out.0);
+            assert_eq!(std::fs::read_to_string(&conf).unwrap(), "new\n");
         }
     }
 

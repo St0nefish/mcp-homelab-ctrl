@@ -643,9 +643,13 @@ a mode from `server.yaml` `approval.tools` over the compiled-in table
 - **`dynamic`** asks when a trigger fires: today `exec_privileged`, a
   `homelab_docker_exec` into a container the helper judges privileged
   (`docker.container_inspect`, §8), and `self_target`, a call on the server's
-  own compose project (§4.5; it asks on an `always` tool too), and the
-  compose-content triggers below. `exec_privileged` also asks before a
-  `homelab_compose_run` of a service whose rendered items hold `privileged`.
+  own compose project (§4.5; it asks on an `always` tool too), `root_itself`,
+  `homelab_file_attrs` on a policy root itself, `write_outside_roots`, a
+  file tool's change of an absolute path outside every policy root (D7: the
+  floor of §7.1 and `fs.block_paths` still refuse what they refuse; a read
+  never asks), and the compose-content triggers below. `exec_privileged` also
+  asks before a `homelab_compose_run` of a service whose rendered items hold
+  `privileged`.
 - **`never`** never asks.
 
 **Content approval.** An admin's compose change asks only for what it adds
@@ -864,17 +868,30 @@ the real path. Names fold case.
 | `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses. `secret.copy` reads a source here, and its value never leaves the helper |
 | `secret_name` | `.htpasswd`, `acme.json`; extensions `p12`, `pfx` (binary key stores a sniff does not parse) | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
 | `secret_content` | a regular file whose bytes hold a PEM private-key block: a `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY` (plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's `PRIVATE KEY BLOCK`), any case, at any offset, whatever the name. Sniffed by the op on at most 1 MiB (`floor::SNIFF_MAX_BYTES`, the largest file any op returns whole) | `file.read` refuses; `file.write` over it is `denied` whatever `expect` says; `file.remove` with a sha256 expectation is `denied`, with `expect.any` it removes; `file.rename` of it is `denied` (a larger file is renamed unjudged: no op returns it). `dir.list` does not sniff and shows full metadata. A file an `fs.redact` rule covers is exempt for `file.read` and `file.write`: the controller masks it before anything is shown |
-| `snapshot_dir` | any component `.zfs` or `.snapshots` | every path operation refuses (`btrfs.subvolume_show` is the one exception, for inspecting a pre-op snapshot) |
-| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses (the bind check's docker-state exception, §8.5, is the one exception: a read-only mount of image or container state by one granted service) |
+| `snapshot_dir` | any component `.zfs` or `.snapshots` | every mutating path operation refuses, for every caller; a read or listing refuses for a tenant only, so an admin reads inside a snapshot (`btrfs.subvolume_show` is the one exception for a tenant, for inspecting a pre-op snapshot) |
+| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
+| `pseudo_fs` | `/proc`, `/sys`, `/dev` and everything beneath them | every path operation refuses, for every caller, metadata included: a read there can have side effects or block the helper. No root lies there; only the admin's absolute path form can name one |
+| `helper_integrity` | the helper's own files: its binary and install directory, the policy file and its directory, the config clone, `/var/lib/hlctrl-priv`, `/run/hlctrl-priv`, the socket, units, tmpfiles entry, sysctl file and sshd drop-in the packaging installs, the `hlctrl` login's `authorized_keys.d/hlctrl`, and the registry and git credentials (`ops::integrity`) | every mutating path operation refuses, for every caller, through the root form and the absolute form alike, on a protected path, beneath a protected directory, and on a directory above one (a rename, removal or re-owning would move it; `dir.create` of an existing directory is let through); a read or listing refuses for a tenant only, and for the two credentials it is write-only (`secret_name`) for an admin too. The set depends on where the process runs from, so the helper alone decides it |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`,
-or when its source holds a private key (`secret_content`). Every rule applies
-to every caller role alike. A certificate (`CERTIFICATE` blocks only), a
+or when its source holds a private key (`secret_content`). Which rule binds
+which caller, in which direction, is one const table
+(`hlctrl_priv::floor::refuses`): every rule binds every caller role alike
+except the reads of `snapshot_dir`, `docker_system` and `helper_integrity`,
+which bind a tenant only. A rule lifted for an admin gives way to the next that matches, so a
+secret inside a snapshot is still `secret_dir`. An admin's read inside the
+policy roots also needs no `fs.allow_paths` entry (`block_paths` and
+`/run/secrets` still refuse it; `guard::RuleSet::evaluate_read_admin`), and a
+`block_paths` entry covering a live path covers its snapshot copies too
+(`floor::snapshot_live_paths`). A certificate (`CERTIFICATE` blocks only), a
 `PUBLIC KEY` and an `id_*.pub` are not on the floor. The controller applies the
 path rules (`secret_dir`, `secret_name`, `snapshot_dir`) with the helper's own
-functions (`hlctrl_core::files::secrets::read_denied` over `hlctrl_priv::floor`),
-so the two sides agree on case and depth.
+functions and role table (`hlctrl_core::files::secrets::read_denied` over
+`hlctrl_priv::floor`), and an admin's read with the helper's own evaluation
+(`PathGuard::evaluate_for` over `RuleSet::evaluate_read_admin`), so the two
+sides agree on case, depth and role. A snapshot copy also takes its live
+path's `fs.redact` rule on the controller (`PathGuard::redaction_for`).
 `<project>/.env` is not on the floor: it is readable, writable through
 `file.write`, and masked by redaction when a rule covers it.
 
@@ -954,16 +971,30 @@ authoritative; the controller's copy is an early error only.
    root directory fd opened at startup with `RESOLVE_BENEATH |
    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`. Symlinks are refused, never
    followed; hardlinked files (`nlink > 1`) are never mutated; a policy root
-   itself is never created, changed, renamed or removed. The path the policy
+   itself is never created, renamed or removed, and a tenant never changes it
+   (`root_itself`; an admin may set its owner, group or mode). The path the policy
    checks is `root.path + "/" + rel`, which, because no symlink was followed, is
-   the real path. A path outside every root cannot be expressed.
+   the real path. A path outside every root is expressed only by the
+   `path.*`/`dir.*`/`file.*` ops' absolute form (`{abs}`), which only an admin
+   may use (a tenant is `denied`, rule `abs_path`). An absolute path inside a
+   root is judged as that root's path; any other is resolved from the host's
+   `/` with the same flags, so the symlink and hardlink rules hold unchanged.
 3. **The compiled-in floor** (§7.1), checked on the resolved path.
 
 A path is permitted only when it lies beneath a root, is allowed by
-`fs.allow_paths`, is not covered by `fs.block_paths`, and clears the floor.
-Reads and writes use the same rule: root ownership of a file does not stop a
-read, and a read of an unlisted path is refused. With no `fs` mapping nothing
-is readable or writable. Dataset operations use the dataset lists (§8.2).
+`fs.allow_paths` (an admin's read excepted), is not covered by
+`fs.block_paths`, and clears the floor rules that bind the caller (§7.1). For
+a tenant, reads and writes use the same rule: root ownership of a file does
+not stop a read, and a read of an unlisted path is refused. An admin's read
+needs no `fs.allow_paths` entry: anywhere beneath a root, outside
+`fs.block_paths` and the floor, it is permitted. Outside every root (the
+absolute form, admin only), a read is judged the same way, and a write needs
+no `fs.allow_paths` entry either: it is refused by `fs.block_paths`, the
+compiled-in blocks and the floor (`pseudo_fs`, `snapshot_dir`, `docker_system`,
+`run_secrets`, `helper_integrity`, the secret rules), on the real path
+(`guard::RuleSet::evaluate_outside_roots_admin`). With no `fs` mapping nothing
+is writable, and nothing is readable by a tenant. Dataset operations use the
+dataset lists (§8.2).
 
 ### 8.2 Evaluation rules
 
@@ -1975,7 +2006,7 @@ unless marked unverified.
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
-| File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service` or `root` + `node` (`hlctrl_core::files::target::FileAddress`); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
+| File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service`, `root` + `node`, or (an admin's) `node` alone with an absolute path (`hlctrl_core::files::target::FileAddress`, `resolve_absolute_file`: a path inside a root resolves as the root's; one outside every root goes to the helper's `{abs}` form, `ops::check_fs`, with no lock and no snapshot, its writes behind `write_outside_roots`; a grant is refused before resolution); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
@@ -1988,7 +2019,7 @@ unless marked unverified.
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (`approval_unavailable`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7); trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); trigger `self_target` (§4.5); compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`) on compose-file writes and on `up`/`start`/`restart`/`rebuild`/`homelab_compose_run` from the `compose.config` dry run, approved items recorded by `compose.baseline_add`, a write re-checked under the lock (`approval_stale`), `homelab_compose_run`'s `exec_privileged` from the service's rendered `privileged` item (`approval/content.rs`, `approval/triggers.rs`, `hlctrl_core::approval_gate`; tests `content_approval` in `crates/hlctrl-mcp/src/main.rs`); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
+| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (`approval_unavailable`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7); trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); trigger `self_target` (§4.5); triggers `root_itself` and `write_outside_roots` for the file tools; compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`) on compose-file writes and on `up`/`start`/`restart`/`rebuild`/`homelab_compose_run` from the `compose.config` dry run, approved items recorded by `compose.baseline_add`, a write re-checked under the lock (`approval_stale`), `homelab_compose_run`'s `exec_privileged` from the service's rendered `privileged` item (`approval/content.rs`, `approval/triggers.rs`, `hlctrl_core::approval_gate`; tests `content_approval` in `crates/hlctrl-mcp/src/main.rs`); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
 | Dataset destroy | Done for ZFS: preflight (twelve blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; overlay detection against a real overlay's mountinfo options (fixtures only); that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Sanoid configuration | Done in code, covered by unit tests over a fake `sanoid` and a VM-suite case against the guest's real sanoid (`helper_sanoid_get_set_remove_and_refusal`). `sanoid.get`, `sanoid.set`, `sanoid.remove` are off unless the node policy has `sanoid.config`, and refused on NixOS. They edit one dataset's section over a closed key set (`use_template`, `autosnap`, `autoprune`, `recursive`, `process_children_only`) behind a sha256 compare-and-swap and a check of the candidate by sanoid (`--take-snapshots --readonly` in a private directory; sanoid has no check-only flag), and replace the file atomically. `homelab_sanoid_get`, `_set`, `_remove` and `hlctrl sanoid` (`get`, `set`, `remove`); grantable on a dataset rule, a grant may set `use_template`, `autosnap` and `autoprune` only, and not on a section that already carries `recursive` or `process_children_only`. The mutations need sanoid 2.1.0 or newer. |
 | Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_compose` `kill` (one signal of a closed set to named services; nothing removed; VM suite case in `helper_compose_up_down`), `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; an operator's exec into a privileged container asks for approval (§6); changelog names the program only; grantable on container, project and root rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |

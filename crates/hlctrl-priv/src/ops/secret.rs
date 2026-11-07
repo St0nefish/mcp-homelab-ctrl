@@ -86,6 +86,7 @@ fn secret_path<'a>(
     project: &ProjectName,
     name: &SecretName,
     op: Operation,
+    caller: &Caller,
 ) -> Result<(Checked<'a>, PathRef), HelperError> {
     let dir = rt.projects.resolve(&rt.roots, project)?;
     let rel = dir
@@ -97,7 +98,7 @@ fn secret_path<'a>(
         root: dir.root,
         rel,
     };
-    let checked = check(rt, &path, op)?;
+    let checked = check(rt, &path, op, caller)?;
     Ok((checked, path))
 }
 
@@ -161,7 +162,13 @@ fn set(
     if let Some(m) = p.mode {
         validate_mode(m.bits(), false).map_err(|e| helper_error(e, &p.name.to_string()))?;
     }
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let content = ctx.read_input(&p.content)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
@@ -660,7 +667,13 @@ fn read_dir_names(
 fn env_keys_op(rt: &Runtime, p: SecretEnvKeysParams) -> Result<SecretEnvKeysResult, HelperError> {
     require_env_name(&p.name)?;
     // The floor's read rule does not apply: only key names leave.
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Read)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Read,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
     let (_, text) = read_env(&located, &target)?;
@@ -678,7 +691,13 @@ fn env_set(
     p: SecretEnvSetParams,
 ) -> Result<SecretEnvSetResult, HelperError> {
     require_env_name(&p.name)?;
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let value = ctx.read_input(&p.value)?;
     let value = String::from_utf8(value).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
@@ -886,7 +905,13 @@ fn generate(
     p: SecretGenerateParams,
 ) -> Result<SecretPutResult, HelperError> {
     check_slot(&p.name, p.key.as_ref(), "key")?;
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let value = random_value(p.bytes, p.alphabet)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
     put_value(rt, &c, &path, p.key.as_ref(), value.as_bytes(), p.replace)
@@ -898,8 +923,12 @@ fn copy(
     p: SecretCopyParams,
 ) -> Result<SecretPutResult, HelperError> {
     let SecretCopyParams {
-        from, to, replace, ..
+        from,
+        to,
+        replace,
+        role,
     } = p;
+    let caller = Caller::of(&role);
     check_slot(&from.name, from.key.as_ref(), "from")?;
     check_slot(&to.name, to.key.as_ref(), "to")?;
     if from.key.is_some() != to.key.is_some() {
@@ -913,8 +942,8 @@ fn copy(
     }
     // The source is read here and its value never leaves this op, so the
     // floor's read rule (content never leaves the helper) holds.
-    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read)?;
-    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate)?;
+    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read, &caller)?;
+    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate, &caller)?;
     // Both projects EX, taken as one set in the locker's order: the source
     // cannot change between the read and the write.
     let mut keys = KeySet::new();

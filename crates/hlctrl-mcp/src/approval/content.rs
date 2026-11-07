@@ -22,6 +22,9 @@
 //!   that is not one of the project's compose files (the root `.env`, an
 //!   `env_file`, an `include` or `extends` source), and a rename onto a
 //!   compose file. The next `up`'s dry run asks about what they changed.
+//!   A write by absolute path lies in no project, so it is never rendered:
+//!   a compose-named one is refused before the gate (`unvalidated_compose`),
+//!   and any other asks `write_outside_roots` instead.
 //! - **Tenants** are never asked. A tenant's compose-file write is refused
 //!   by the render's `refusals` (`bind_denied`, each naming its item, so the
 //!   hint names the grant field); a tenant's op is refused by the helper's

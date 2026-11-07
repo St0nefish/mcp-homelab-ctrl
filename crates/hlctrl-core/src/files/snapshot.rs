@@ -81,14 +81,20 @@ pub async fn capture_pre_write(
     entry: &NodeEntry,
     resolved: &ResolvedFile,
 ) -> Result<Option<Vec<String>>> {
+    // Outside every root no dataset the policy knows holds the path: there is
+    // nothing to snapshot, and the write proceeds with `snapshot: null`.
+    let (Some(anchor), Some(dir_ref)) = (resolved.snapshot_anchor(), resolved.dir_ref.as_ref())
+    else {
+        return Ok(None);
+    };
     capture(
         session,
         entry,
         resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
-        &resolved.snapshot_anchor(),
-        &resolved.dir_ref,
+        &anchor,
+        dir_ref,
     )
     .await
 }

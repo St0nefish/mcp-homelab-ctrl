@@ -27,7 +27,7 @@ use hlctrl_priv::proto::fs_ops::{
     SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
-use hlctrl_priv::proto::role::Role;
+use hlctrl_priv::proto::role::{CallerKind, Role};
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
 use hlctrl_priv::proto::types::{Expect, ProjectName, SecretName, Stat};
 
@@ -65,16 +65,20 @@ pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
 }
 
 /// Why `path`, beneath the policy root at `root_path`, is refused by its
-/// *path* — the floor rule (the helper's own id for it) and the reason as
-/// text — or `None`.
+/// *path* for `op` by a `caller` of this kind — the floor rule (the helper's
+/// own id for it) and the reason as text — or `None`.
 ///
 /// This is the floor the controller applies to every op of every tool, and
-/// to every entry a listing shows, for every role. It is the helper's own
-/// rule, by the helper's own functions, so the two cannot drift on case or
-/// depth: a `secrets` directory below a project's top-level directory in a
-/// projects root (`projects`), `.htpasswd`, `acme.json`, `*.p12` and `*.pfx`,
-/// and snapshot directories. The path guard separately blocks
-/// `/run/secrets/**` and whatever the node's `fs_rules` block.
+/// to every entry a listing shows. It is the helper's own rule, by the
+/// helper's own functions and its role table (`hlctrl_priv::floor::refuses`),
+/// so the two cannot drift on case, depth or role: a `secrets` directory
+/// below a project's top-level directory in a projects root (`projects`),
+/// `.htpasswd`, `acme.json`, `*.p12` and `*.pfx`, for every caller and op;
+/// and snapshot directories, for every mutation and for a tenant's read. A
+/// rule the caller is not bound by gives way to the next, so an admin's read
+/// of a secret inside a snapshot is still `secret_dir`. The path guard
+/// separately blocks `/run/secrets/**` and whatever the node's `fs_rules`
+/// block.
 ///
 /// A private key elsewhere (`secret_content`) is judged on its bytes, which
 /// only the helper sees: `file.read` refuses it, `file.write` will not replace
@@ -84,8 +88,12 @@ pub fn read_denied(
     root_path: &str,
     projects: bool,
     path: &str,
+    op: Operation,
+    caller: CallerKind,
 ) -> Option<(FloorRule, &'static str)> {
-    if let Some(reason) = snapshot_path_denied(path) {
+    if let Some(reason) = snapshot_path_denied(path)
+        && hlctrl_priv::floor::refuses(FloorRule::SnapshotDir, op, caller)
+    {
         return Some((FloorRule::SnapshotDir, reason));
     }
     if projects {
@@ -417,13 +425,14 @@ pub async fn list_secrets(
         &resolved.project_root,
         &dir,
         Operation::Enumerate,
+        resolved.caller.kind(),
     )?;
 
     let client = runner.priv_client(&resolved.host, &resolved.user);
     let listed = match client
         .call::<DirList>(&DirListParams {
             role: resolved.role(),
-            path: resolved.policy.path_ref_str(&dir)?,
+            path: resolved.policy.path_ref_str(&dir)?.into(),
             depth: ListDepth::default(),
             only: ListOnly::Files,
         })
@@ -650,6 +659,7 @@ pub async fn secret_set_matched(
         &resolved.project_root,
         &path,
         Operation::Mutate,
+        resolved.caller.kind(),
     )?;
     let path_ref = resolved.policy.path_ref_str(&path)?;
     let client = runner.priv_client(&resolved.host, &resolved.user);
@@ -659,7 +669,7 @@ pub async fn secret_set_matched(
     let exists = match client
         .call::<PathResolve>(&PathResolveParams {
             role: resolved.role(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -680,10 +690,11 @@ pub async fn secret_set_matched(
     let mut session = client
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
+    let dir_ref = resolved.root_dir()?;
     let anchor = if exists {
         path_ref.clone()
     } else {
-        resolved.dir_ref.clone()
+        dir_ref.clone()
     };
     let snapshot = capture(
         &mut session,
@@ -692,7 +703,7 @@ pub async fn secret_set_matched(
         &resolved.policy,
         &resolved.service,
         &anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await?;
 
@@ -744,7 +755,7 @@ pub async fn secret_set_matched(
             if let Err(error) = session
                 .call::<FileAttrs>(&FileAttrsParams {
                     role: resolved.role(),
-                    path: path_ref,
+                    path: path_ref.into(),
                     owner: fix.owner,
                     group: fix.group,
                     mode: fix.mode,
@@ -991,7 +1002,13 @@ async fn resolve_secret(
     )
     .await?;
     let path = format!("{}/{name}", secrets_dir(&resolved.service_dir));
-    check_path_in_secret_area(resolved.guard(), &resolved.project_root, &path, op)?;
+    check_path_in_secret_area(
+        resolved.guard(),
+        &resolved.project_root,
+        &path,
+        op,
+        resolved.caller.kind(),
+    )?;
     Ok((resolved, path))
 }
 
@@ -1210,7 +1227,7 @@ async fn secret_exists(
     match client
         .call::<PathResolve>(&PathResolveParams {
             role: role.clone(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -1229,7 +1246,8 @@ async fn pre_write_snapshot(
     path_ref: &hlctrl_priv::proto::types::PathRef,
     exists: bool,
 ) -> Result<Option<Vec<String>>> {
-    let anchor = if exists { path_ref } else { &resolved.dir_ref };
+    let dir_ref = resolved.root_dir()?;
+    let anchor = if exists { path_ref } else { dir_ref };
     capture(
         session,
         entry,
@@ -1237,7 +1255,7 @@ async fn pre_write_snapshot(
         &resolved.policy,
         &resolved.service,
         anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await
 }
@@ -1271,7 +1289,7 @@ async fn restore_secret_mode(
     match session
         .call::<FileAttrs>(&FileAttrsParams {
             role: role.clone(),
-            path: path_ref.clone(),
+            path: path_ref.clone().into(),
             owner: None,
             group: None,
             mode: fix.mode,
@@ -1452,7 +1470,7 @@ mod tests {
 
     /// [`read_denied`] beneath the projects root [`ROOT`].
     fn denied(path: &str) -> Option<(FloorRule, &'static str)> {
-        read_denied(ROOT, true, path)
+        read_denied(ROOT, true, path, Operation::Read, CallerKind::Tenant)
     }
 
     #[test]
@@ -1463,7 +1481,16 @@ mod tests {
         // The top-level directory itself is not a secrets directory, and a
         // root that holds no projects has none: the helper's own rule.
         assert!(denied("/pool1/docker/data/secrets/x").is_none());
-        assert!(read_denied("/pool3", false, "/pool3/app/secrets/db").is_none());
+        assert!(
+            read_denied(
+                "/pool3",
+                false,
+                "/pool3/app/secrets/db",
+                Operation::Read,
+                CallerKind::Tenant,
+            )
+            .is_none()
+        );
     }
 
     /// The controller's path floor is the helper's, by the helper's own

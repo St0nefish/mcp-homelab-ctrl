@@ -39,13 +39,16 @@ server's `shared` set (`server.yaml`); the owner changes both.
   fields that nodes, containers, files or other callers wrote (log lines, file content,
   command output, inspect env and labels, error messages, and so on); a field it does not
   list is not thereby trusted.
-- Docker's own state (any path with a `docker/system` component) is off limits to every
+- Docker's own state (any path with a `docker/system` component) is never written by a
   file tool (`denied`, rule `docker_system`); use the compose and docker tools instead.
+  An admin may read and list it (to see what dockerd keeps on disk); a tenant is refused
+  it whatever the operation.
 - A refusal lists every violation at once and runs nothing. Read all of them, fix all of
   them, then retry once.
 - In an operator (admin) session the server may ask the user to approve a call before it
-  runs: every call of a destructive tool, an exec into a privileged container, and a
-  compose change that adds something new outside the project (**compose-operations**). The
+  runs: every call of a destructive tool, an exec into a privileged container, a compose
+  change that adds something new outside the project (**compose-operations**), a change
+  of a policy root's own attributes, and a change of a host file outside every root. The
   client shows the question, or the call answers `approval_required`: then call
   `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
   the user approves that call. A decline is final: do not retry the call to ask again
@@ -341,8 +344,40 @@ name, judged here.
   <ROOT> --node <NODE>`). The root form reaches any path the root holds, nested
   directories with no compose project included (a test corpus, a run's output, a
   shared config directory); the `compose` and `env` targets need a service. Paths are
-  relative either way: an absolute path or `..` is `invalid_input`. The root itself can
-  be read and listed but not changed (`denied`, rule `root_itself`).
+  relative either way: an absolute path or `..` is `invalid_input` there. The root itself can
+  be read and listed. A tenant cannot change it (`denied`, rule `root_itself`); an
+  admin can change its owner, group or mode with `homelab_file_attrs` (`path: "."`),
+  which asks the user first. No caller creates, renames or removes a root.
+- Host files outside the roots, by absolute path: `node` alone, no `service` and no
+  `root` (`hlctrl ... --node <NODE> --path /etc/...`).
+  - **admin:** you can read and edit host files such as `/etc/nginx/nginx.conf`
+    outright, and list a directory (`/etc/nginx/`). Writes ask: a write, edit, attrs
+    change, remove, directory create or remove, or rename asks the user first
+    (`write_outside_roots`), and takes no lock and no `pre-` snapshot (`snapshot: null`),
+    so read before you change. A path inside a root is that root's path, with its
+    project and snapshot. `/proc`, `/sys` and `/dev` are refused (`pseudo_fs`), as are
+    `/run/secrets`, symlinks, hardlinked files, secret names and private keys,
+    `block_paths`, a write under a snapshot directory and a change of `docker/system`.
+    The helper's own files are refused for every change even after the user approves
+    (`helper_integrity`): its binary and directory, the node policy and its directory, the
+    config clone, `/var/lib/hlctrl-priv`, the helper's units, socket, tmpfiles entry and
+    sshd drop-in, and the `hlctrl` login's `authorized_keys`, as is a directory above
+    them. A change there could take the helper's own limits away, so it never goes
+    through a file tool: the node policy changes in the config repo, and the binary
+    through `helper.update`. Reading them is allowed, except the helper's credentials.
+  - **tenant:** not available. A grant is refused (`forbidden_by_grant`); use the
+    service or root form.
+- An admin reads inside the roots without an `allow_paths` entry: anywhere beneath a
+  root that `block_paths` and the floor leave open. A tenant reads only what
+  `allow_paths` admits. Writes need an `allow_paths` entry for every caller.
+- An admin can read past versions of a file through its filesystem's snapshot
+  directory: `<dataset mountpoint>/.zfs/snapshot/<snapshot>/<path>` for ZFS (the
+  `pre-` snapshots a file write takes included), `<dir>/.snapshots/<name>/<path>` for
+  btrfs. List `.zfs/snapshot/` to see the snapshots. A snapshot is never written
+  (`denied`, rule `snapshot_dir`); restore with the snapshot and rollback tools. Inside
+  a snapshot the live path's rules still apply: `secrets/` and secret files stay
+  refused, a `block_paths` entry on the live path refuses its copies, and a redacted
+  file is served masked. A tenant is refused every snapshot path.
 - A root-addressed path inside a compose project is that project's: its lock, its
   compose files' validation, its grant rules. A compose file written in no project is
   refused (`denied`, rule `unvalidated_compose`): nothing could validate it. Under a
@@ -528,7 +563,7 @@ document that explains it.
 | Code | Meaning | Admin | Tenant |
 |---|---|---|---|
 | `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
-| `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`docker_system`, `run_secrets`, `snapshot_dir`, `symlink`, ...) and the node's path layout (`block_paths`, `allow_paths`) bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`). | The same, and do not try another route to the same path. |
+| `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
@@ -556,4 +591,4 @@ document that explains it.
 - Paths: 4096 bytes, 64 components.
 - Modes: 3 to 4 octal digits up to `2777`; no setuid or sticky. Owner and group are
   `[A-Za-z0-9._-]{1,32}` or numeric ids.
-- `.zfs` and `.snapshots` paths are refused by every file operation.
+- `.zfs` and `.snapshots` paths are refused to every write, and to a tenant's read.
