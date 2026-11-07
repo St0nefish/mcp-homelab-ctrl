@@ -544,15 +544,21 @@ impl Policy {
     }
 
     /// Whether an `fs.redact` rule covers `abs`: a file the controller serves
-    /// masked, never as it is. Matched as the controller matches it
-    /// (`PathGuard::redaction_for`), case-insensitively.
+    /// masked, never as it is.
+    /// Matched as the controller matches it
+    /// (`PathGuard::redaction_for`), case-insensitively, and so for a path
+    /// inside a snapshot directory also on each live path it may be a copy
+    /// of ([`crate::floor::snapshot_live_paths`]).
     pub fn redacts(&self, abs: &NormPath) -> bool {
-        self.redact.iter().any(|(pattern, _)| {
-            pattern.matches(
-                crate::guard::Target::Path(abs),
-                crate::guard::CaseFold::Insensitive,
-            )
-        })
+        let covers = |p: &NormPath| {
+            self.redact.iter().any(|(pattern, _)| {
+                pattern.matches(
+                    crate::guard::Target::Path(p),
+                    crate::guard::CaseFold::Insensitive,
+                )
+            })
+        };
+        covers(abs) || crate::floor::snapshot_live_paths(abs).iter().any(covers)
     }
 
     /// The `compose` section: the pull budget.
@@ -929,6 +935,11 @@ pub(crate) mod tests {
         assert!(at("/pool1/docker/app/CONFIG.XML"));
         assert!(!at("/pool1/docker/app/other.xml"));
         assert!(!at("/pool1/docker/app/config.xml/x"));
+        // A snapshot's copy is redacted as its live file, above the root too.
+        assert!(at("/pool1/docker/.zfs/snapshot/s/app/config.xml"));
+        assert!(at("/.zfs/snapshot/s/pool1/docker/app/config.xml"));
+        assert!(at("/pool1/.snapshots/3/snapshot/docker/app/config.xml"));
+        assert!(!at("/.zfs/snapshot/s/pool1/docker/app/other.xml"));
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "relative"}]);
         assert!(matches!(

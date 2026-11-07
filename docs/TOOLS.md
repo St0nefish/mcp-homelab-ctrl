@@ -1294,11 +1294,16 @@ directory.
   "mode": "0644" }`. `path` is the **resolved real path**. A path that is a
   symlink is refused (`denied`). For every caller role, a path the secret floor
   covers is `denied`: under a project's `secrets/` (`secret_dir`), named
-  `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` in any case (`secret_name`), or a
-  file holding a PEM private-key block of any variant, whatever its name
-  (`secret_content`, judged by the helper on the bytes; a file an `fs.redact`
-  rule covers is served masked instead). A `.pem` or `.crt` holding only
-  certificates and a `.pub` key read normally. With an extractor (`service_block` = a service
+  `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
+  `*.pfx`, or `id_*` other than `id_*.pub`, in any case (`secret_name`), or a
+  file holding a private key in a text format (a PEM or RFC 4716 private-key
+  block of any variant, or a PuTTY key), whatever its name (`secret_content`,
+  judged by the helper on the bytes; a file an `fs.redact` rule covers is
+  served masked instead, and refused when the masked text still holds a key).
+  A path inside a snapshot directory is held to every rule of the live path
+  it is a copy of, above the roots too. A `.pem` or `.crt` holding only
+  certificates and a `.pub` key read normally. A file with a second hard link
+  is refused (`helper`, `conflict`, `data.reason` `hardlinked`). With an extractor (`service_block` = a service
   name, extracting `services.<name>`; `network` = `networks.<name>`;
   `volume` = `volumes.<name>`; `block` = any top-level key; `lines` = `A-B`,
   inclusive and 1-indexed) `content` is the extracted text and the response adds

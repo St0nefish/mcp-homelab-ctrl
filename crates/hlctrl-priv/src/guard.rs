@@ -1096,6 +1096,23 @@ pub struct DenyReason {
     pub operation: Operation,
 }
 
+impl DenyReason {
+    /// The wire `rule` id of a path-policy denial: the floor entry a
+    /// compiled-in pattern belongs to, `block_paths` for a configured block,
+    /// `allow_paths` for the closed fallthrough. The helper's `denied` and
+    /// the controller's carry the same id for the same denial.
+    pub fn path_rule_id(&self) -> &'static str {
+        match (self.source, self.pattern.as_deref()) {
+            (DenySource::Hardcoded, Some(pattern)) => {
+                crate::floor::FloorRule::for_hard_block(pattern).id()
+            }
+            (DenySource::Hardcoded, None) => "hard_block",
+            (DenySource::Block, _) => "block_paths",
+            (DenySource::NotAllowed, _) => "allow_paths",
+        }
+    }
+}
+
 impl fmt::Display for DenyReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(

@@ -309,12 +309,60 @@ pub fn project_rel_of(
     rel: &[String],
 ) -> Option<Vec<String>> {
     if root.host {
-        let (inner, rel) = rt.roots.containing(abs)?;
-        return inner
-            .projects
-            .then(|| rel.components().map(str::to_string).collect());
+        return lexical_project_rel(rt, abs);
     }
     root.projects.then(|| rel.to_vec())
+}
+
+/// The components of `abs` below the projects root it lies at or beneath,
+/// matched lexically and case-insensitively (over-matching is the safe
+/// direction for a floor test), or `None` outside every projects root.
+/// Nothing is parsed, so nothing can fail to: a path that names a projects
+/// root's directory is judged as beneath it.
+fn lexical_project_rel(rt: &Runtime, abs: &NormPath) -> Option<Vec<String>> {
+    let c = abs.components();
+    rt.roots
+        .iter()
+        .filter(|r| r.projects)
+        .find(|r| {
+            let base = r.path.components();
+            c.len() >= base.len() && c.iter().zip(base).all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+        .map(|r| c[r.path.depth()..].to_vec())
+}
+
+/// The floor rule that judges `op` on `abs` for `caller`: the helper's own
+/// files ([`integrity::HelperFiles::judge`]) and [`floor_binding`], the
+/// stricter winning ([`crate::floor::stricter`]). `project_rel` is `abs`
+/// relative to its projects root, as [`floor_binding`] takes it.
+///
+/// A path inside a snapshot directory is also judged as each live path it
+/// may be a copy of ([`crate::floor::snapshot_live_paths`]), with that live
+/// path's own projects root, so an admin reading
+/// `/.zfs/snapshot/s/srv/docker/app/secrets/db` above the root `/srv/docker`
+/// meets `secret_dir` exactly as the live file would. Every candidate is
+/// judged and the strictest answer holds: a guess that names no real
+/// original can only refuse more.
+pub fn path_floor(
+    rt: &Runtime,
+    abs: &NormPath,
+    project_rel: Option<&[&str]>,
+    op: Operation,
+    caller: CallerKind,
+    ancestors: bool,
+) -> Option<FloorRule> {
+    let own = crate::floor::stricter(
+        integrity::HelperFiles::of(rt).judge(abs, op, caller, ancestors),
+        floor_binding(abs, project_rel, op, caller),
+    );
+    crate::floor::snapshot_live_paths(abs)
+        .iter()
+        .fold(own, |acc, live| {
+            let rel = lexical_project_rel(rt, live);
+            let rel: Option<Vec<&str>> =
+                rel.as_ref().map(|r| r.iter().map(String::as_str).collect());
+            crate::floor::stricter(acc, floor_binding(live, rel.as_deref(), op, caller))
+        })
 }
 
 /// The rule id of a tenant's absolute path (`denied`).
@@ -415,25 +463,15 @@ pub fn check_abs_with<'a>(
     match path_decision(rt, root, &abs, op, caller.kind()) {
         Decision::Allow => {}
         Decision::Deny(reason) => {
-            let rule = match (reason.source, reason.pattern.as_deref()) {
-                // The compiled-in table: the rule id is the floor entry the
-                // matched pattern belongs to.
-                (crate::guard::DenySource::Hardcoded, Some(pattern)) => {
-                    FloorRule::for_hard_block(pattern).id()
-                }
-                (crate::guard::DenySource::Hardcoded, None) => "hard_block",
-                (crate::guard::DenySource::Block, _) => "block_paths",
-                (crate::guard::DenySource::NotAllowed, _) => "allow_paths",
-            };
-            return Err(denied(rule, &abs.to_string(), reason.to_string()));
+            return Err(denied(
+                reason.path_rule_id(),
+                &abs.to_string(),
+                reason.to_string(),
+            ));
         }
     }
     let project_rel = root.projects.then_some(rel_components);
-    // The helper's own files come first: no other rule lifts it, and a
-    // secret name inside them is still refused as what it is.
-    let floor = integrity::HelperFiles::of(rt)
-        .judge(&abs, op, caller.kind(), ancestors)
-        .or_else(|| floor_binding(&abs, project_rel, op, caller.kind()));
+    let floor = path_floor(rt, &abs, project_rel, op, caller.kind(), ancestors);
     if let Some(rule) = floor
         && rule.effect() == FloorEffect::Refuse
     {

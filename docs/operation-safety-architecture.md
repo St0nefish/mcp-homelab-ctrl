@@ -884,7 +884,11 @@ secret inside a snapshot is still `secret_dir`. An admin's read inside the
 policy roots also needs no `fs.allow_paths` entry (`block_paths` and
 `/run/secrets` still refuse it; `guard::RuleSet::evaluate_read_admin`), and a
 `block_paths` entry covering a live path covers its snapshot copies too
-(`floor::snapshot_live_paths`). A certificate (`CERTIFICATE` blocks only), a
+(`floor::snapshot_live_paths`), and so does every other rule of the live path:
+the helper judges a snapshot path's floor (`secret_dir` with the live path's own
+projects root, `secret_name`, `helper_integrity`) and its `fs.redact` exemption on
+each live path it may be a copy of (`ops::path_floor`, `Policy::redacts`), above
+the roots as inside them. A certificate (`CERTIFICATE` blocks only), a
 `PUBLIC KEY` and an `id_*.pub` are not on the floor. The controller applies the
 path rules (`secret_dir`, `secret_name`, `snapshot_dir`) with the helper's own
 functions and role table (`hlctrl_core::files::secrets::read_denied` over
@@ -970,7 +974,8 @@ authoritative; the controller's copy is an early error only.
 2. **Resolution** (`openat2`): every `PathRef {root, rel}` is resolved from a
    root directory fd opened at startup with `RESOLVE_BENEATH |
    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`. Symlinks are refused, never
-   followed; hardlinked files (`nlink > 1`) are never mutated; a policy root
+   followed; hardlinked files (`nlink > 1`) are never mutated, nor read by
+   `file.read` (a second name would read a floored file past its floor); a policy root
    itself is never created, renamed or removed, and a tenant never changes it
    (`root_itself`; an admin may set its owner, group or mode). The path the policy
    checks is `root.path + "/" + rel`, which, because no symlink was followed, is

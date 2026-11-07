@@ -220,7 +220,27 @@ impl HelperFiles {
     /// [`FloorRule::HelperIntegrity`] for a protected path (or, for a
     /// mutation, an ancestor of one when `ancestors` is set), and
     /// [`FloorRule::SecretName`] for an admin's read of a credential.
+    ///
+    /// A path inside a snapshot directory is judged as every live path it
+    /// may be a copy of ([`crate::floor::snapshot_live_paths`]) as well, the
+    /// stricter answer winning: `/root/.zfs/snapshot/s/.config/hlctrl/registry-token`
+    /// is the registry token.
     pub fn judge(
+        &self,
+        abs: &NormPath,
+        op: Operation,
+        caller: CallerKind,
+        ancestors: bool,
+    ) -> Option<FloorRule> {
+        crate::floor::snapshot_live_paths(abs)
+            .iter()
+            .fold(self.judge_one(abs, op, caller, ancestors), |acc, live| {
+                crate::floor::stricter(acc, self.judge_one(live, op, caller, ancestors))
+            })
+    }
+
+    /// [`judge`](Self::judge) of `abs` alone.
+    fn judge_one(
         &self,
         abs: &NormPath,
         op: Operation,
@@ -390,6 +410,42 @@ mod tests {
         assert_eq!(
             PACKAGED_BINARY, "/usr/local/libexec/hlctrl-priv",
             "the default of packaging/systemd/hlctrl-priv@.service"
+        );
+    }
+
+    /// A snapshot's copy of a protected file is that file: a credential
+    /// stays write-only for an admin and every copy is refused to a tenant,
+    /// whichever dataset's `.zfs` (or snapper's `.snapshots`) names it.
+    #[test]
+    fn a_snapshot_copy_of_a_protected_file_is_judged_as_the_file() {
+        for path in [
+            "/.zfs/snapshot/s/root/.config/hlctrl/registry-token",
+            "/root/.zfs/snapshot/s/.config/hlctrl/registry-token",
+            "/.snapshots/4/snapshot/root/.config/git/credentials-hlctrl-config",
+        ] {
+            assert_eq!(
+                judge(path, Operation::Read, Admin),
+                Some(FloorRule::SecretName),
+                "{path}"
+            );
+            assert_eq!(
+                judge(path, Operation::Read, Tenant),
+                Some(FloorRule::HelperIntegrity),
+                "{path}"
+            );
+        }
+        // A copy of a readable helper file stays readable for an admin.
+        assert_eq!(
+            judge(
+                "/.zfs/snapshot/s/etc/hlctrl/policy.yaml",
+                Operation::Read,
+                Admin
+            ),
+            None
+        );
+        assert_eq!(
+            judge("/.zfs/snapshot/s/srv/app/x", Operation::Read, Admin),
+            None
         );
     }
 

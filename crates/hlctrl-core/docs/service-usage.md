@@ -313,15 +313,19 @@ name, judged here.
   overwritten or renamed, and is removed only without `read_sha256`. Certificates
   (`*.pem`, `*.crt` holding only `CERTIFICATE` blocks) and public keys (`*.pub`) read
   normally.
-- Files named `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` (any case) are refused by name
-  everywhere, not only in `secrets/` (`secret_name`).
+- Files named `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
+  `*.pfx`, or `id_*` other than `id_*.pub` (any case) are refused by name everywhere, not
+  only in `secrets/` (`secret_name`): key formats a content check cannot read.
+- A snapshot's copy of a file (under `.zfs` or `.snapshots`, above a root or inside one)
+  is refused or masked exactly as the live file is.
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
   scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
   in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
   takes secrets as `{{ secret "..." }}` references. A redacted file holding an inline
-  private key reads masked; it is not refused as `secret_content`.
+  private key as a masked value reads masked; one that still holds a key once masked (a
+  commented-out key, a value the rule leaves unmasked) is refused (`secret_content`).
 
 ## env-and-interpolation
 

@@ -73,7 +73,7 @@ pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
 /// helper's own functions and its role table (`hlctrl_priv::floor::refuses`),
 /// so the two cannot drift on case, depth or role: a `secrets` directory
 /// below a project's top-level directory in a projects root (`projects`),
-/// `.htpasswd`, `acme.json`, `*.p12` and `*.pfx`, for every caller and op;
+/// the names of `hlctrl_priv::floor::is_secret_file_name`, for every caller and op;
 /// and snapshot directories, for every mutation and for a tenant's read. A
 /// rule the caller is not bound by gives way to the next, so an admin's read
 /// of a secret inside a snapshot is still `secret_dir`. The path guard
@@ -1542,14 +1542,26 @@ mod tests {
             rule(&format!("{d}/secrets/.zfs")),
             Some(FloorRule::SnapshotDir)
         );
-        for name in ["acme.json", ".htpasswd", "x.p12", "x.pfx"] {
+        for name in [
+            "acme.json",
+            ".htpasswd",
+            "x.p12",
+            "x.pfx",
+            "tls.key",
+            "x.ppk",
+            "x.jks",
+            "x.keystore",
+            "id_ed25519",
+        ] {
             assert_eq!(
                 rule(&format!("{d}/{name}")),
                 Some(FloorRule::SecretName),
                 "{name}"
             );
         }
-        assert_eq!(rule(&format!("{d}/compose.yaml")), None);
+        for name in ["compose.yaml", "id_ed25519.pub", "fullchain.pem"] {
+            assert_eq!(rule(&format!("{d}/{name}")), None, "{name}");
+        }
     }
 
     #[test]
@@ -1582,19 +1594,24 @@ mod tests {
         assert!(denied("/pool1/docker/data/app/.htpasswd").is_some());
     }
 
-    /// Keys and certificates are judged by content, in the helper; their
-    /// names floor nothing here, so public material is reachable.
+    /// Certificates and public keys are judged by content, in the helper;
+    /// their names floor nothing here, so public material is reachable. Key
+    /// formats no sniff reads are floored by name on both sides.
     #[test]
     fn key_and_certificate_names_are_left_to_the_content_floor() {
         for p in [
-            "/pool1/docker/data/app/tls/server.key",
             "/pool1/docker/data/app/tls/fullchain.pem",
             "/pool1/docker/data/app/tls/server.crt",
-            "/pool1/docker/data/app/ssh/id_ed25519",
             "/pool1/docker/data/app/ssh/id_ed25519.pub",
             "/pool1/docker/data/app/authorized.keys",
         ] {
             assert!(denied(p).is_none(), "{p}");
+        }
+        for p in [
+            "/pool1/docker/data/app/tls/server.key",
+            "/pool1/docker/data/app/ssh/id_ed25519",
+        ] {
+            assert!(denied(p).is_some(), "{p}");
         }
     }
 

@@ -1293,6 +1293,36 @@ fn private_keys_are_refused_by_content_and_public_material_reads() {
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_content");
 
+    // The text formats beside PEM, by content.
+    for (rel, content) in [
+        (
+            "web/rfc4716.txt",
+            "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nP2/56w==\n---- END SSH2 ENCRYPTED PRIVATE KEY ----\n",
+        ),
+        (
+            "web/putty.txt",
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAA\n",
+        ),
+    ] {
+        std::fs::write(fx.path("apps").join(rel), content).unwrap();
+        let r = read(rel);
+        assert_eq!(data(&r, "rule"), "secret_content", "{rel}: {r}");
+    }
+    // The formats no sniff reads (DER, PKCS#12, Java key stores, PuTTY, an
+    // SSH identity in any format), by name.
+    for rel in [
+        "web/server.key",
+        "web/key.ppk",
+        "web/trust.jks",
+        "web/app.keystore",
+        "web/id_ed25519",
+        "web/ID_RSA",
+    ] {
+        std::fs::write(fx.path("apps").join(rel), b"\x30\x82\x01\x0a").unwrap();
+        let r = read(rel);
+        assert_eq!(data(&r, "rule"), "secret_name", "{rel}: {r}");
+    }
+
     // Public material reads: a cert-only `.pem` and `.crt`, and `.pub` keys.
     let ssh_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI user@host\n";
     let public = [
@@ -1305,6 +1335,32 @@ fn private_keys_are_refused_by_content_and_public_material_reads() {
         std::fs::write(fx.path("apps").join(rel), content).unwrap();
         let r = read(rel);
         assert!(r.get("result").is_some(), "{rel}: {r}");
+    }
+}
+
+/// A hard link under a plain name to a floored file is not read through:
+/// `file.read` refuses any file with a second link, as the other file ops do.
+#[test]
+fn read_refuses_a_hard_linked_file() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/db"), b"pw").unwrap();
+    std::fs::write(fx.path("apps/web/acme.json"), b"{}").unwrap();
+    std::fs::hard_link(fx.path("apps/web/secrets/db"), fx.path("apps/web/plain")).unwrap();
+    std::fs::hard_link(fx.path("apps/web/acme.json"), fx.path("apps/web/acme.txt")).unwrap();
+    for rel in ["web/plain", "web/acme.txt"] {
+        let out = exchange(
+            fx.server(),
+            &req(
+                1,
+                "file.read",
+                json!({"path": {"root": "apps", "rel": rel}, "max_bytes": 100}),
+            ),
+        );
+        let r = response(&out);
+        assert_eq!(kind(&r), "conflict", "{rel}: {r}");
+        assert_eq!(data(&r, "reason"), "hardlinked", "{rel}");
+        assert!(stream_bytes(&out).is_empty(), "{rel}: content left");
     }
 }
 
@@ -2126,9 +2182,10 @@ fn rename_never_touches_a_floored_path_on_either_side() {
     let r = mv("web/other.pem", "web/other.txt");
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_content");
+    // A `.key` is floored by its name before its content is read.
     let r = mv("web/tls/server.key", "web/server.txt");
     assert_eq!(kind(&r), "denied", "{r}");
-    assert_eq!(data(&r, "rule"), "secret_content");
+    assert_eq!(data(&r, "rule"), "secret_name");
     for p in [
         "web/secrets/tls.key",
         "web/plain",
@@ -3017,6 +3074,57 @@ fn the_absolute_form_meets_every_floor_rule_on_the_real_path() {
     assert!(db.get("mode").is_none(), "secret metadata shown: {db}");
     let blocked = entries.iter().any(|e| e["rel"] == "outside/blocked");
     assert!(!blocked, "a blocked entry listed: {r}");
+}
+
+/// A snapshot directory above every root holds copies of the roots' files:
+/// each copy is held to what its live path is, whichever snapshot layout
+/// names it.
+#[test]
+fn a_snapshot_copy_above_the_roots_keeps_its_live_paths_floor() {
+    let Some(fx) = Fx::new() else { return };
+    let t = fx.root.path();
+    let read = |p: &Path| {
+        let mut params = aref(p);
+        params["max_bytes"] = json!(100);
+        fx.call("file.read", params)
+    };
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or("<none>").to_string();
+    for snap in [
+        ".zfs/snapshot/s",
+        ".snapshots/3/snapshot",
+        ".snapshots/pre-x",
+    ] {
+        let copy = t.join(snap);
+        std::fs::create_dir_all(copy.join("apps/web/secrets")).unwrap();
+        std::fs::write(copy.join("apps/web/secrets/db"), b"pw").unwrap();
+        std::fs::write(copy.join("apps/web/compose.yml"), b"services: {}\n").unwrap();
+        std::fs::create_dir_all(copy.join("outside/blocked")).unwrap();
+        std::fs::write(copy.join("outside/blocked/x"), b"x").unwrap();
+
+        let r = read(&copy.join("apps/web/secrets/db"));
+        assert_eq!(rule(&r), "secret_dir", "{snap}: {r}");
+        let r = read(&copy.join("outside/blocked/x"));
+        assert_eq!(rule(&r), "block_paths", "{snap}: {r}");
+        // What the live path lets out, the copy does too.
+        let r = read(&copy.join("apps/web/compose.yml"));
+        result(&r);
+        // A listing shows the copy's secret as metadata-free, as the live
+        // listing does.
+        let r = fx.call("dir.list", {
+            let mut p = aref(&copy);
+            p["depth"] = json!(4);
+            p
+        });
+        let entries = result(&r)["entries"].as_array().unwrap();
+        let db = entries
+            .iter()
+            .find(|e| e["rel"] == "apps/web/secrets/db")
+            .unwrap_or_else(|| panic!("{snap}: {r}"));
+        assert!(
+            db.get("mode").is_none(),
+            "{snap}: secret metadata shown: {db}"
+        );
+    }
 }
 
 #[test]

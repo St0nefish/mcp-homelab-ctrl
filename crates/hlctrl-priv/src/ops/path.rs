@@ -8,10 +8,10 @@ use std::sync::Arc;
 use rustix::fs::Stat as RawStat;
 
 use super::{
-    Runtime, check_abs_with, check_fs, check_fs_with, helper_error, path_decision, project,
-    project_rel_of,
+    Runtime, check_abs_with, check_fs, check_fs_with, helper_error, path_decision, path_floor,
+    project, project_rel_of,
 };
-use crate::floor::{FloorEffect, floor_binding};
+use crate::floor::FloorEffect;
 use crate::fsops::FsOpError;
 use crate::fsops::accounts::NameTable;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs};
@@ -166,11 +166,13 @@ impl Lister<'_> {
             let components: Option<Vec<&str>> = project_rel
                 .as_ref()
                 .map(|r| r.iter().map(String::as_str).collect());
-            let floor = floor_binding(
+            let floor = path_floor(
+                self.rt,
                 &entry_abs,
                 components.as_deref(),
                 Operation::Enumerate,
                 self.caller,
+                true,
             );
             let write_only = match floor.map(|f| f.effect()) {
                 Some(FloorEffect::Refuse) => {
