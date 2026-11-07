@@ -216,7 +216,7 @@ impl crate::HomelabServer {
     }
 
     /// The approval of an admin's compose op `op` of `tool` on project `m`
-    /// (`up`, `start`, `restart`, `rebuild`, or with `oneshot` the one-shot
+    /// (`up`, `rebuild`, or with `oneshot` the one-shot
     /// run of that compose service): the project's dry run as it stands,
     /// then [`Self::approve_render`] with `reasons`. For a one-shot only
     /// that service's items and the project's count, and a `privileged`

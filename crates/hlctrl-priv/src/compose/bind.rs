@@ -139,10 +139,12 @@
 //! rule 3 (it may contain the project directory, though not be it or one of
 //! its files), the scan of rule 4, the check against other projects'
 //! `secrets/` directories beneath a directory of this project (it may
-//! contain `secrets/` directories) and rule 8 (it may contain other mounts'
-//! sources). A read-write grant lets that service write anywhere beneath
-//! the source, other projects' directories included. Every other rule still
-//! applies.
+//! contain `secrets/` directories) and the mount half of rule 8 (it may
+//! contain other mounts' sources). A read-write grant lets that service
+//! write anywhere beneath the source, other projects' directories included,
+//! but for the files this project's compose reads: a writable mount over one
+//! is `writable_contains_compose_file` on the wide trail too, which nothing
+//! admits for a tenant. Every other rule still applies.
 
 use crate::baseline::item::Item;
 use crate::floor::{SECRETS_DIR, refusing_rules};
@@ -778,8 +780,23 @@ fn judge(
             resolved,
         ));
     }
+    // A mount admitted to hold secrets skips rule 8, but for the files
+    // compose reads: no allowance lets a container rewrite what the next
+    // render reads.
     let wide = secret_mount_candidate(hp)
-        .then(|| phase_b(scope, hp, &r, proxy, true, fs))
+        .then(|| {
+            let mut w = phase_b(scope, hp, &r, proxy, true, fs);
+            if !matches!(w.last(), Some(Class::Keep(_) | Class::Strict(_))) {
+                w.extend(
+                    writable_over(scope, (hp, resolved[i].as_ref()), paths, resolved)
+                        .into_iter()
+                        .filter(|c| {
+                            c.rule() == Some(&BindRule::Fixed(Fixed::WritableContainsComposeFile))
+                        }),
+                );
+            }
+            w
+        })
         .filter(|w| *w != trail);
     PathJudged {
         trail,

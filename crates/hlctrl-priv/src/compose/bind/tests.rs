@@ -379,6 +379,9 @@ const fn tenants_refused(rule: &'static str) -> [&'static str; 3] {
     [ADMIN, rule, rule]
 }
 
+/// The rule of a writable mount over a file compose reads.
+const COMPOSE_FILE: &str = "writable_contains_compose_file";
+
 /// An admin is admitted, a bare tenant is refused with `rule`, and the
 /// granted tenant's `binds` cover the path.
 const fn binds_lift(rule: &'static str) -> [&'static str; 3] {
@@ -1506,21 +1509,6 @@ fn a_tenant_refusal_carries_the_out_of_scope_item() {
     );
     assert_eq!(item(K::VolumeBind, "./link/x", false), None);
     assert_eq!(item(K::VolumeBind, "~bob/x", false), None);
-    // The docker socket mounted writable is an elevated item.
-    let f = env.findings(
-        &fs,
-        &[HostPath::new(
-            Some("app"),
-            K::VolumeBind,
-            "/var/run/docker.sock",
-            false,
-        )],
-        &BTreeMap::new(),
-    );
-    let Class::OutOfScope { elevated, .. } = f.rest().next().unwrap().trail()[0].clone() else {
-        panic!("the socket is out of scope");
-    };
-    assert!(elevated);
 }
 
 /// An I/O failure while inspecting a path is refused for every caller.
@@ -2533,13 +2521,15 @@ fn a_read_write_secret_mounts_allowance_admits_read_write_mounts() {
     let wide = binds_lift;
     let rows = vec![
         // The exception, read-write and read-only.
+        // Read-write over this project's own compose files: nothing admits
+        // that for a tenant, `secret_mounts` included.
         case(
             "pool1 rw",
             wr,
             K::VolumeBind,
             "/pool1",
             false,
-            wide("floor:project_dir"),
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
         ),
         case(
             "pool1 ro",
@@ -2563,7 +2553,7 @@ fn a_read_write_secret_mounts_allowance_admits_read_write_mounts() {
             K::VolumeDriverOpts,
             "/pool1/docker",
             false,
-            wide("floor:project_dir"),
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
         ),
         // Beneath another project's directory: its data, read-write.
         case(
@@ -2984,12 +2974,21 @@ fn secret_mounts_applies_to_the_binds_of_every_field_that_applies() {
     );
     let rows = vec![
         case(
+            "kopia binds /pool1 ro",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            binds_lift("floor:project_dir"),
+        ),
+        // Read-write, it covers the project's own compose files.
+        case(
             "kopia binds /pool1 rw",
             KOPIA,
             K::VolumeBind,
             "/pool1",
             false,
-            binds_lift("floor:project_dir"),
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
         ),
         case(
             "app binds /pool1 rw",

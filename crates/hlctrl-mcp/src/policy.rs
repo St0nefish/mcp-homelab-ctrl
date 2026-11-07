@@ -102,12 +102,18 @@
 //! Each entry is an [`AllowanceFields`] of the helper's role protocol
 //! (`hlctrl_priv::proto::role`), so it is validated by the same newtypes:
 //! no wildcard, bounded lists, no unknown key. Networks are what it is for;
-//! the other non-elevated kinds (volumes, binds, devices, log drivers, ...)
-//! are accepted the same way. Because it widens every tenant at once, the
-//! elevated keys are refused and the whole file with them
-//! ([`ParseCause::Shared`]): `privileged`, `host_network`, `host_namespaces`,
-//! `security_opt`, `socket_proxy: write`, `secret_mounts`, `image` and the
-//! root-equivalent capabilities (`hlctrl_priv::policy::caps::PRIVILEGED_CAPS`).
+//! the other non-elevated kinds (volumes, binds, log drivers, the
+//! contained capabilities, ...) are accepted the same way. Because it widens
+//! every tenant at once, an elevated key is refused and the whole file with
+//! it ([`ParseCause::Shared`]). Elevated is the helper's one definition
+//! (`hlctrl_priv::baseline::item::elevated`, applied to the items each key
+//! admits by `elevated_allowance`): `privileged`, `host_network`,
+//! `host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`,
+//! `socket_proxy: write`, a root-equivalent `cap_add`, a bind (or bind
+//! class) of the docker socket or a host directory, and a writable bind of a
+//! benign host path; and `secret_mounts` and `image`, which admit no item
+//! of their own. The server does not know a node's roots, so a bind grant
+//! is judged only by what is elevated wherever they lie.
 //! A node name the inventory does not have is warned about at each load
 //! ([`PolicyConfig::unknown_shared_nodes`]), not refused. It is reloaded with
 //! the rest of the file.
@@ -193,7 +199,7 @@ use std::{
 };
 
 use hlctrl_core::loki::LokiSection;
-use hlctrl_priv::proto::role::{AllowanceFields, ProxyTier};
+use hlctrl_priv::proto::role::AllowanceFields;
 use serde::{Deserialize, Serialize};
 
 use crate::approval::config::ApprovalSection;
@@ -265,37 +271,15 @@ pub struct SharedSection {
 }
 
 impl SharedSection {
-    /// The first elevated key an entry sets, as `<where>.<key>`; `None`
-    /// when there is none.
+    /// The first elevated key an entry sets, as `<where>: <key>`; `None`
+    /// when there is none. Judged by the helper's one definition
+    /// (`hlctrl_priv::baseline::item::elevated_allowance`).
     fn elevated(&self) -> Option<String> {
-        let entries = std::iter::once(("all".to_string(), &self.all))
-            .chain(self.nodes.iter().map(|(n, f)| (format!("nodes.{n}"), f)));
-        for (at, f) in entries {
-            let key = if f.privileged {
-                Some("privileged".to_string())
-            } else if f.host_network {
-                Some("host_network".to_string())
-            } else if !f.host_namespaces.is_empty() {
-                Some("host_namespaces".to_string())
-            } else if !f.security_opt.is_empty() {
-                Some("security_opt".to_string())
-            } else if f.socket_proxy == ProxyTier::Write {
-                Some("socket_proxy: write".to_string())
-            } else if f.secret_mounts {
-                Some("secret_mounts".to_string())
-            } else if f.image.is_some() {
-                Some("image".to_string())
-            } else {
-                f.cap_add
-                    .iter()
-                    .find(|c| hlctrl_priv::policy::caps::is_privileged_cap(c.as_str()))
-                    .map(|c| format!("cap_add {c}"))
-            };
-            if let Some(key) = key {
-                return Some(format!("{at}: {key}"));
-            }
-        }
-        None
+        std::iter::once(("all".to_string(), &self.all))
+            .chain(self.nodes.iter().map(|(n, f)| (format!("nodes.{n}"), f)))
+            .find_map(|(at, f)| {
+                hlctrl_priv::baseline::item::elevated_allowance(f).map(|key| format!("{at}: {key}"))
+            })
     }
 }
 
@@ -1161,7 +1145,7 @@ mod tests {
         assert!(PolicyConfig::defaults().shared_for("nas").is_empty());
         assert_eq!(p.unknown_shared_nodes(|n| n == "nas"), ["box4"]);
         // Non-elevated items other than networks are accepted too.
-        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN], devices: [/dev/dri/renderD128], socket_proxy: read}\n").unwrap();
+        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, SYS_NICE], binds: [{source: /etc/localtime, mode: ro}], socket_proxy: read}\n").unwrap();
     }
 
     /// An elevated item, an unknown key or a wildcard in `shared` refuses
@@ -1178,6 +1162,12 @@ mod tests {
             "shared:\n  nodes:\n    nas: {image: nginx}",
             "shared:\n  nodes:\n    nas: {cap_add: [SYS_ADMIN]}",
             "shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, DAC_OVERRIDE]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [SYS_TIME]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [MKNOD]}",
+            "shared:\n  nodes:\n    nas: {devices: [/dev/dri/renderD128]}",
+            "shared:\n  nodes:\n    nas: {device_cgroup_rules: [\"c 1:3 r\"]}",
+            "shared:\n  nodes:\n    nas: {binds: [{source: /etc/localtime, mode: rw}]}",
+            "shared:\n  nodes:\n    nas: {binds: [{source: /run/docker.sock, mode: ro}]}",
         ] {
             let e = PolicyConfig::from_yaml(bad).expect_err(bad);
             assert!(
@@ -1195,6 +1185,34 @@ mod tests {
             assert!(
                 matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
                 "{bad:?} must not parse"
+            );
+        }
+    }
+
+    /// `shared` refuses exactly what the helper's one elevated definition
+    /// does (`elevated_allowance`), keyed by where the entry is.
+    #[test]
+    fn the_shared_section_uses_the_helpers_elevated_definition() {
+        for fields in [
+            serde_json::json!({"cap_add": ["NET_ADMIN"]}),
+            serde_json::json!({"cap_add": ["NET_ADMIN"], "host_network": true}),
+            serde_json::json!({"cap_add": ["PERFMON"]}),
+            serde_json::json!({"cap_add": ["SYS_NICE", "IPC_LOCK"]}),
+            serde_json::json!({"binds": [{"source": "/etc/ssl/certs", "mode": "ro"}]}),
+            serde_json::json!({"binds": [{"source": "/etc/ssl/certs", "mode": "rw"}]}),
+            serde_json::json!({"bind_classes": ["gpu"]}),
+            serde_json::json!({"volumes": [{"name": "media", "mode": "ro"}]}),
+        ] {
+            let f: AllowanceFields = serde_json::from_value(fields.clone()).unwrap();
+            let want = hlctrl_priv::baseline::item::elevated_allowance(&f);
+            let section = SharedSection {
+                all: AllowanceFields::default(),
+                nodes: [("nas".to_string(), f)].into(),
+            };
+            assert_eq!(
+                section.elevated(),
+                want.map(|k| format!("nodes.nas: {k}")),
+                "{fields}"
             );
         }
     }

@@ -13,7 +13,7 @@ fn id(c: char) -> String {
 /// `web` in project `app`.
 fn row(over: serde_json::Value) -> String {
     let mut v = json!({
-        "id": id('a'), "name": "/app-web-1", "privileged": false, "cap_add": null,
+        "id": id('a'), "name": "/app-web-1", "running": true, "privileged": false, "cap_add": null,
         "network_mode": "app_default", "pid_mode": "", "ipc_mode": "private",
         "uts_mode": "", "cgroupns_mode": "private", "userns_mode": "",
         "security_opt": null, "devices": null, "device_cgroup_rules": null,
@@ -179,6 +179,34 @@ fn containers_group_by_service_and_others_are_skipped() {
     assert!(got["db"].contains(&Item::GroupAdd {
         group: "video".into()
     }));
+}
+
+/// Only a running container is the status quo: a stopped one (or a row
+/// that does not say it runs) seeds nothing.
+#[test]
+fn a_stopped_container_seeds_nothing() {
+    let got = seeded(&[
+        row(json!({"running": false, "cap_add": ["NET_ADMIN"]})),
+        row(json!({"id": id('b'), "group_add": ["video"]})),
+    ]);
+    assert_eq!(
+        got["web"],
+        BTreeSet::from([
+            Item::GroupAdd {
+                group: "video".into()
+            },
+            Item::Network {
+                name: "app_default".into()
+            },
+            Item::LogDriver {
+                driver: None,
+                options: vec!["max-size".into()]
+            },
+        ])
+    );
+    let mut v: serde_json::Value = serde_json::from_str(row(json!({})).trim()).unwrap();
+    v.as_object_mut().unwrap().remove("running");
+    assert!(seeded(&[v.to_string() + "\n"]).is_empty());
 }
 
 /// The parser takes the row the fixed template renders, `null` lists

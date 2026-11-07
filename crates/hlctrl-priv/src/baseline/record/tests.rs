@@ -29,6 +29,11 @@ fn none() -> BTreeSet<String> {
     BTreeSet::new()
 }
 
+/// The node's policy roots in these tests: `/srv`.
+fn roots() -> HostRoots {
+    HostRoots::new([crate::path::NormPath::parse("/srv").unwrap()])
+}
+
 /// A render of one service `web` with `items`, definition digest `digest`.
 fn render(items: &[Item], digest: &str, builds: bool) -> Render {
     Render {
@@ -41,6 +46,7 @@ fn render(items: &[Item], digest: &str, builds: bool) -> Render {
                 builds,
             },
         )]),
+        roots: roots(),
     }
 }
 
@@ -84,7 +90,7 @@ fn the_intersection_only_narrows() {
         &[
             bind("/srv/a", true),
             net("lan"),
-            cap("NET_ADMIN"),
+            cap("NET_RAW"),
             bind("/srv/b", false),
         ],
         None,
@@ -94,7 +100,7 @@ fn the_intersection_only_narrows() {
             bind("/srv/a", false),
             net("lan"),
             net("other"),
-            cap("CAP_NET_ADMIN"),
+            cap("CAP_NET_RAW"),
         ],
         "d",
         false,
@@ -103,12 +109,12 @@ fn the_intersection_only_narrows() {
     assert!(n.changed);
     assert_eq!(
         n.record.services["web"].items,
-        set(&[bind("/srv/a", false), net("lan"), cap("CAP_NET_ADMIN")])
+        set(&[bind("/srv/a", false), net("lan"), cap("CAP_NET_RAW")])
     );
     assert!(narrows(&old, &n.record));
     assert!(n.baseline.admits(Some("web"), &net("lan")));
     assert!(!n.baseline.admits(Some("web"), &net("other")));
-    assert!(n.baseline.admits(Some("web"), &cap("net_admin")));
+    assert!(n.baseline.admits(Some("web"), &cap("net_raw")));
 
     // Asking for the writable bind (and the dropped one) again gets nothing
     // back: each later record is within the one before.
@@ -116,7 +122,7 @@ fn the_intersection_only_narrows() {
     for items in [
         vec![bind("/srv/a", true), bind("/srv/b", false), net("lan")],
         vec![net("lan")],
-        vec![bind("/srv/a", false), net("lan"), cap("NET_ADMIN")],
+        vec![bind("/srv/a", false), net("lan"), cap("NET_RAW")],
     ] {
         let n = narrow(&cur, &render(&items, "d", false), &none(), &never);
         assert!(narrows(&cur, &n.record), "{items:?}");
@@ -132,10 +138,10 @@ fn the_intersection_only_narrows() {
 /// back as the render spells it.
 #[test]
 fn an_unchanged_render_writes_nothing() {
-    let old = record(&[net("lan"), cap("NET_ADMIN")], None);
+    let old = record(&[net("lan"), cap("NET_RAW")], None);
     let n = narrow(
         &old,
-        &render(&[net("lan"), cap("NET_ADMIN")], "d", false),
+        &render(&[net("lan"), cap("NET_RAW")], "d", false),
         &none(),
         &never,
     );
@@ -143,7 +149,7 @@ fn an_unchanged_render_writes_nothing() {
     assert_eq!(n.record, old);
     let n = narrow(
         &old,
-        &render(&[net("lan"), cap("cap_net_admin")], "d", false),
+        &render(&[net("lan"), cap("cap_net_raw")], "d", false),
         &none(),
         &never,
     );
@@ -365,28 +371,39 @@ fn an_admin_record_replaces_the_record_with_the_render() {
     assert!(!a.services.contains_key("gone"));
 }
 
-/// A seeded record pins each service with an elevated item by the render's
-/// digest; a service the render does not hold gets no digest.
+/// A seeded record holds no elevated item and pins no service (T1): an
+/// elevated item reaches a baseline only by an admin run, so a tenant's
+/// first run cannot pin the owner's privileged service to a definition of
+/// its own. Whether the render builds a service is kept.
 #[test]
-fn a_seed_record_is_pinned_by_the_current_render() {
+fn a_seed_record_holds_no_elevated_item() {
     let seeded = BTreeMap::from([
-        ("web".to_string(), set(&[Item::Privileged, net("lan")])),
-        ("db".to_string(), set(&[net("lan")])),
+        (
+            "web".to_string(),
+            set(&[Item::Privileged, net("lan"), bind("/etc", false)]),
+        ),
+        ("db".to_string(), set(&[net("lan"), bind("/srv/db", true)])),
         ("off".to_string(), set(&[Item::Privileged])),
         ("empty".to_string(), BTreeSet::new()),
     ]);
-    let mut r = render(&[Item::Privileged], "d1", false);
-    r.services.insert("off2".into(), RenderService::default());
-    let s = seed_record("app", seeded, Some(&r));
+    let r = render(&[Item::Privileged, net("lan")], "d1", true);
+    let s = seed_record("app", seeded, Some(&r), &roots());
     assert_eq!(s.origin, BaselineOrigin::Seed);
     assert!(s.project_items.is_empty());
-    assert_eq!(s.services["web"].definition_digest.as_deref(), Some("d1"));
-    assert_eq!(s.services["db"].definition_digest, None);
-    assert_eq!(s.services["off"].definition_digest, None);
+    assert_eq!(s.services["web"].items, set(&[net("lan")]));
+    assert!(s.services["web"].built);
+    assert_eq!(
+        s.services["db"].items,
+        set(&[net("lan"), bind("/srv/db", true)])
+    );
+    assert!(s.services.values().all(|v| v.definition_digest.is_none()));
+    assert!(!s.services.contains_key("off"));
     assert!(!s.services.contains_key("empty"));
-    // The first tenant run after seeding keeps today's privileged service.
+    // The first tenant run after seeding is refused the privileged service,
+    // whatever its definition.
     let n = narrow(&s, &r, &none(), &never);
-    assert!(n.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(n.baseline.admits(Some("web"), &net("lan")));
 }
 
 /// The pre-check's baseline holds every recorded item but the elevated.
@@ -396,7 +413,7 @@ fn the_provisional_baseline_holds_no_elevated_item() {
     r.project_items = set(&[Item::Include {
         path: "/x.yml".into(),
     }]);
-    let b = Baseline::provisional(&r);
+    let b = Baseline::provisional(&r, &roots());
     assert!(!b.admits(Some("web"), &Item::Privileged));
     assert!(b.admits(Some("web"), &bind("/srv/env", false)));
     assert!(b.admits(
@@ -480,7 +497,7 @@ fn a_render_collects_the_out_of_scope_items() {
             ..ServiceFacts::default()
         },
     )]);
-    let r = Render::new(&[&f], rendered.as_bytes(), &facts).unwrap();
+    let r = Render::new(&[&f], rendered.as_bytes(), &facts, roots()).unwrap();
     assert_eq!(
         r.services["web"].items,
         set(&[Item::Privileged, net("wide")])
@@ -501,7 +518,7 @@ fn a_render_collects_the_out_of_scope_items() {
             net("wide")
         ])
     );
-    assert!(Render::new(&[&f], b"[]", &facts).is_err());
+    assert!(Render::new(&[&f], b"[]", &facts, roots()).is_err());
 }
 
 /// The record's serde shape: tagged items, the version, and nothing
@@ -526,7 +543,7 @@ fn a_record_reads_back_and_refuses_unknown_members() {
 #[test]
 fn the_view_marks_elevated_items() {
     let r = record(&[Item::Privileged, net("lan")], Some("d"));
-    let v = r.view(true);
+    let v = r.view(true, &roots());
     assert!(v.exists);
     assert!(v.updated.is_some());
     let items = &v.services["web"].items;
@@ -537,7 +554,7 @@ fn the_view_marks_elevated_items() {
             .any(|i| i.item == Item::Privileged && i.elevated)
     );
     assert!(items.iter().any(|i| i.item == net("lan") && !i.elevated));
-    assert_eq!(r.view(false).updated, None);
+    assert_eq!(r.view(false, &roots()).updated, None);
 }
 
 /// `add_items` is a union by `covers`: an admitted item is skipped, a wider
@@ -546,11 +563,14 @@ fn the_view_marks_elevated_items() {
 /// leaves the pin alone.
 #[test]
 fn add_items_unions_by_coverage_and_pins_elevated_items() {
-    let mut r = record(&[bind("/etc", false), cap("NET_ADMIN")], Some("sha256:old"));
+    let mut r = record(
+        &[bind("/srv/conf", false), cap("NET_RAW")],
+        Some("sha256:old"),
+    );
     let rd = render(&[], "sha256:new", false);
-    let ro = bind("/etc", false);
-    let rw = bind("/etc", true);
-    let spelled = cap("cap_net_admin");
+    let ro = bind("/srv/conf", false);
+    let rw = bind("/srv/conf", true);
+    let spelled = cap("cap_net_raw");
     let n = net("shared");
     assert_eq!(
         add_items(&mut r, &rd, &[(Some("web"), &ro), (Some("web"), &spelled)]),
@@ -560,7 +580,7 @@ fn add_items_unions_by_coverage_and_pins_elevated_items() {
     assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &n)]), 1);
     assert_eq!(
         r.services["web"].items,
-        set(&[rw.clone(), cap("NET_ADMIN"), n.clone()])
+        set(&[rw.clone(), cap("NET_RAW"), n.clone()])
     );
     assert_eq!(
         r.services["web"].definition_digest.as_deref(),
@@ -580,4 +600,96 @@ fn add_items_unions_by_coverage_and_pins_elevated_items() {
     };
     assert_eq!(add_items(&mut r, &rd, &[(None, &inc), (None, &inc)]), 1);
     assert_eq!(r.project_items, set(&[inc]));
+}
+
+/// T5: `add_items` re-pins a service only when every elevated item it then
+/// holds was approved now or is valid under the render's digest already.
+/// An approval of one new elevated item never vouches for another whose pin
+/// a changed definition broke.
+#[test]
+fn add_items_repins_only_what_was_approved() {
+    let sys_admin = cap("SYS_ADMIN");
+    // The definition changed: `privileged` no longer holds under "new".
+    let mut r = record(&[Item::Privileged], Some("old"));
+    let rd = render(&[Item::Privileged, sys_admin.clone()], "new", false);
+    assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &sys_admin)]), 1);
+    assert_eq!(
+        r.services["web"].definition_digest.as_deref(),
+        Some("old"),
+        "privileged was not approved under the new definition"
+    );
+    let n = narrow(&r, &rd, &none(), &never);
+    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+
+    // Both approved: the new definition is pinned.
+    let mut r = record(&[Item::Privileged], Some("old"));
+    assert_eq!(
+        add_items(
+            &mut r,
+            &rd,
+            &[(Some("web"), &sys_admin), (Some("web"), &Item::Privileged)]
+        ),
+        1
+    );
+    assert_eq!(r.services["web"].definition_digest.as_deref(), Some("new"));
+
+    // The pin holds already: the new item joins it.
+    let mut r = record(&[Item::Privileged], Some("new"));
+    assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &sys_admin)]), 1);
+    assert_eq!(r.services["web"].definition_digest.as_deref(), Some("new"));
+    let n = narrow(&r, &rd, &none(), &never);
+    assert!(n.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(n.baseline.admits(Some("web"), &sys_admin));
+}
+
+/// U1: an admin's statuses read the baseline without the definition pin:
+/// a changed definition or a built service keeps its elevated items
+/// established for the admin, as no tenant's run would.
+#[test]
+fn the_admin_baseline_ignores_the_definition_pin() {
+    let old = record(&[Item::Privileged, net("lan")], Some("d1"));
+    for rd in [
+        render(&[Item::Privileged, net("lan")], "d2", false),
+        render(&[Item::Privileged, net("lan")], "d1", true),
+    ] {
+        let b = admin_baseline(&old, &rd);
+        assert!(b.admits(Some("web"), &Item::Privileged), "{rd:?}");
+        assert!(b.admits(Some("web"), &net("lan")));
+        assert!(
+            !narrow(&old, &rd, &none(), &never)
+                .baseline
+                .admits(Some("web"), &Item::Privileged)
+        );
+    }
+    // It still intersects: an item the render no longer holds is not in it.
+    let b = admin_baseline(&old, &render(&[net("lan")], "d1", false));
+    assert!(!b.admits(Some("web"), &Item::Privileged));
+}
+
+/// T3 through the ratchet: an item `elevated` widened to (a read-only
+/// docker socket, a bind outside the roots, a host namespace) is held to
+/// the definition pin; a bind inside the roots is not.
+#[test]
+fn widened_elevated_items_are_pinned() {
+    let sock = bind("/run/docker.sock", false);
+    let outside = bind("/mnt/media", false);
+    let userns = Item::Namespace {
+        namespace: crate::proto::role::NamespaceKind::Userns,
+        target: "host".into(),
+    };
+    let inside = bind("/srv/media", false);
+    let items = [
+        sock.clone(),
+        outside.clone(),
+        userns.clone(),
+        inside.clone(),
+    ];
+    let old = record(&items, Some("d1"));
+    let n = narrow(&old, &render(&items, "d2", false), &none(), &never);
+    for i in [&sock, &outside, &userns] {
+        assert!(!n.baseline.admits(Some("web"), i), "{i:?}");
+    }
+    assert!(n.baseline.admits(Some("web"), &inside));
+    let n = narrow(&old, &render(&items, "d1", false), &none(), &never);
+    assert_eq!(n.pinned["web"], set(&[sock, outside, userns]));
 }

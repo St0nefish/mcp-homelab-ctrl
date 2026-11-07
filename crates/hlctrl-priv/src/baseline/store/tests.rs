@@ -74,7 +74,8 @@ fn key(name: &str) -> BaselineKey {
 }
 
 fn record(project: &str, network: &str) -> Record {
-    let mut r = crate::baseline::seed_record(project, Default::default(), None);
+    let mut r =
+        crate::baseline::seed_record(project, Default::default(), None, &Default::default());
     r.origin = BaselineOrigin::AdminRun;
     r.updated = "2026-11-07T00:00:00Z".into();
     r.services.insert(

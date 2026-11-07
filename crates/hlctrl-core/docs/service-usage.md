@@ -128,10 +128,10 @@ Everything else is **out of the project's scope**:
 
 | You wrote | Rule | Admin | Tenant |
 |---|---|---|---|
-| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`. |
-| `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. No allowance field admits the writable mount. |
+| `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). |
+| `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and no allowance lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
-| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` admits it (read-only, or read-write when the entry is `rw`). |
+| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). |
 | Another project's directory | `floor:other_project` | admitted | Refused: projects are isolated from each other. A `binds` entry admits it. |
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and no allowance field admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and no allowance field admits it: the build context would include the secrets. Use a subdirectory as the context. |
@@ -151,7 +151,7 @@ Everything else is **out of the project's scope**:
 | `volumes_from: container:<x>` | `container_ref` | admitted | Refused, and no allowance field admits it: another container's mounts are not part of the project. Give the service its own mounts. |
 | `include:` or `extends:` of a file outside the project | `outside_project` | admitted | Refused, and no allowance field admits it: keep the file inside the project. |
 | `include:` or `extends:` that is not a plain local path (`oci://...`, any URL, `user@host:path`, a `:` or `@` in the first path component) | `remote_include` | admitted | Refused whatever the grant holds: compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
-| A writable mount that is, or contains, a file compose reads: an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | admitted | Refused: compose reads those files again for the operation after the check, so a container must not be able to change them. Keep them in a directory no service writes, or make the mount `:ro`. |
+| A writable mount that is, or contains, a file compose reads: a compose file, `.env`, an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | admitted | Refused, whatever the tenant holds: compose reads those files again for the operation after the check, so a container must not be able to change them. Neither the baseline nor an allowance (`secret_mounts` included) admits it. Keep them in a directory no service writes, or make the mount `:ro`. |
 | A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | admitted | Refused: docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. A `binds` entry with `secret_mounts` lifts it. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | admitted | Refused whatever the grant holds: name the real path. |
 | `$` in an `env_file`, `include` or `extends` path | `interpolated` | admitted | Refused whatever the grant holds: paths that feed the check cannot depend on variables. |
@@ -448,16 +448,22 @@ name, judged here.
 ## compose-operations
 
 - What asks and what is refused depends on the caller. Before a compose-file write
-  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `start`, `restart`,
-  `rebuild` and `homelab_compose_run`, the server renders the project (every profile
-  enabled) and looks at what nothing set up yet: items outside the project that are not
-  in its baseline and not in the server's `shared` set.
+  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `rebuild` and
+  `homelab_compose_run`, the server renders the project (every profile enabled) and looks
+  at what nothing set up yet: items outside the project that are not in its baseline and
+  not in the server's `shared` set. `start` and `restart` run the containers that exist
+  and deploy nothing new, so they ask nothing.
   - **admin:** a change that adds a new network outside `shared`, a bind outside the
     project directory, an elevated item (`privileged`, a root-equivalent capability, `pid:
-    host`, a writable docker socket, ...) or another new item asks the user once, listing
-    exactly those items; once approved it runs and the items join the baseline, so the
+    host`, a docker socket bind, ...) or another new item asks the user once, listing
+    exactly those items. Elevated is only what is root on the host or reaches it (the list
+    under **tenant** below): `NET_ADMIN` in the container's own network, a capability such
+    as `SYS_NICE`, a read-only `/etc/localtime` bind or a bind inside the node's roots is
+    not elevated, though a new one still asks as a new item; once approved it runs and the items join the baseline, so the
     same change never asks again (the response's `baseline` says so). An env var, an
-    image tag, a port or a bind inside the project asks nothing. A decline is final and
+    image tag, a port or a bind inside the project asks nothing, on a service with an
+    elevated item or a `build:` section too: an item the baseline holds stays
+    established for you whatever else the service's definition changes. A decline is final and
     nothing runs or is written (`approval_declined`). A write to the root `.env`, an
     `env_file`, an `include` or `extends` source is not checked when written: the next
     `up` asks about what it changed.
@@ -543,11 +549,14 @@ networks, volumes, capabilities and other out-of-scope items each service has, a
 project's network and volume definitions. The node helper keeps it per project and decides
 a tenant's runs with it.
 
-- **Admin:** every `up`, `rebuild`, `start`, `restart`, build or one-shot of a project
-  records its baseline: what the run's compose files hand each service outside the
-  project, after the check passes and before compose runs. A later admin run replaces
-  it. What the user approved (a compose-file write or a run that added new items) is
-  added to it as well, a profiled service the run did not start included.
+- **Admin:** every `up`, `rebuild`, build or one-shot of a project records its baseline:
+  what the run's compose files hand each service outside the project, and each service's
+  current definition, after the check passes and before compose runs. A later admin run
+  replaces it. `start` and `restart` record nothing: they deploy no new content. What
+  the user approved (a compose-file write or a run that added new items) is added to it
+  as well, a profiled service the run did not start included. For you the baseline holds
+  an item whatever the service's definition is now: the definition pin below protects
+  against a tenant, and your next run records the new definition.
 - **Tenant:**
   - **What the owner set up stays usable.** An item the baseline holds for a service is
     admitted with no allowance field (reported `baseline`), so editing an unrelated part
@@ -558,22 +567,47 @@ a tenant's runs with it.
     read-only. Putting it back is refused like any new item, until the owner runs the
     project again or grants the allowance field. A renamed service starts with nothing.
     Never remove an item to "test" a change.
-  - **The owner's privileged services are pinned.** For an item that is root on the host
-    (`privileged`, `cap_add` of `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO` or `ALL`, `pid:
-    host`, an unconfining `security_opt`, a writable docker socket, ...), the baseline
-    holds only while the service's definition is unchanged apart from its image tag:
-    changing its `command`, `entrypoint`, `user`, `environment`, mounts or anything else,
-    or building its image, loses the item (refused as `capability:privileged`, ...), and
-    restoring the definition does not bring it back. A new image tag of the same
-    repository is fine. Only an allowance field that names the item admits it then.
+  - **The owner's elevated services are pinned.** For an item that is root on the host or
+    reaches it (`privileged`; a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
+    `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
+    `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
+    `SYS_RESOURCE`, and `NET_ADMIN` or `NET_RAW` with the host's or another container's
+    network; any host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup` or
+    `network_mode: host`; an unconfining `security_opt`; a device or a
+    `device_cgroup_rules` entry; a bind of the docker socket in any mode; a bind, in any
+    mode, of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`,
+    `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
+    `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`,
+    `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id`;
+    ...), the baseline holds only while the service's definition is unchanged
+    apart from its image tag: changing its `command`, `entrypoint`, `user`,
+    `environment`, mounts or anything else, or building its image, loses the item
+    (refused as `capability:privileged`, ...), and restoring the definition does not
+    bring it back. A new image tag of the same repository is fine. Only an allowance
+    field that names the item admits it then. Everything else is not pinned: a read-only
+    bind of those benign paths, a bind inside the roots (`fs.allow_paths` included),
+    `NET_ADMIN` in the service's own network (a VPN client) and any other capability
+    survive a definition change like any baseline item.
+  - **They run only a registry image.** An operation that starts such a service pulls
+    its image and runs it pinned to the digest the registry served, whatever local image
+    has that name; a pull that fails refuses the run (`image_pull_failed`) and one that
+    outruns the node's pull budget is `limit_exceeded`. The pulled image must carry a
+    registry digest: one without (built or tagged on the node, by any project) loses the
+    elevated items, refused as `capability:image_unverified`. A report pulls nothing.
+    Never build an image under the name of an elevated service.
+  - **A writable mount over a file compose reads is never yours**, even when the
+    baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
+    `:ro`.
   - **A project the owner never ran through the tools** starts from its running
     containers: the first run of yours records what they show (mounts, networks,
-    capabilities, namespaces, devices, security options, logging, groups), but not the
-    project's network or volume definitions or keys the check does not judge.
+    capabilities, namespaces, devices, security options, logging, groups), but no
+    elevated item, not the project's network or volume definitions and no key the check
+    does not judge. A stopped container records nothing. An elevated item is the status
+    quo only once an admin `up` recorded it: until then it is refused like a new one.
   - **To see it:** every report and refusal says `baseline` for an item it holds, and
     `homelab_compose_baseline` (`hlctrl compose-baseline`) returns the whole record per
-    service, with each item marked `elevated` when it is root on the host (or, with none
-    recorded yet, what the containers would seed). It reads only and is grantable on
+    service, with each item marked `elevated` when it is root on the host or reaches it
+    (or, with none recorded yet, what the running containers would seed). It reads only and is grantable on
     your project (op `compose.baseline`): read it to see what the admin set up before
     you change a project. Checking a compose file (`compose.config`) never changes the
     baseline.

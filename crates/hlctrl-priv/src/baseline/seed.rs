@@ -1,9 +1,15 @@
 //! Seeding a project's baseline from its containers, for the first tenant
 //! run of a project that has no record: whatever the owner set up (by an
-//! admin run, or by hand over ssh) is the status quo the tenant starts from.
+//! admin run, or by hand over ssh) is the status quo the tenant starts from,
+//! for every item that is not elevated. [`super::seed_record`] drops the
+//! elevated ones: what a container shows does not say which definition it
+//! was started from, so a tenant could otherwise re-pin the owner's
+//! privileged service to a definition of its own. An elevated item reaches a
+//! baseline only by an admin run or `compose.baseline_add`.
 //!
-//! Each container labelled `com.docker.compose.project=<project>` (one-off
-//! `docker compose run` containers excepted) is inspected
+//! Each running container labelled `com.docker.compose.project=<project>`
+//! (one-off `docker compose run` containers excepted; a stopped container
+//! is no status quo) is inspected
 //! ([`crate::docker::parse::BASELINE_FORMAT`]) and its items grouped by its
 //! `com.docker.compose.service` label:
 //!
@@ -49,7 +55,7 @@ pub fn seed(
 ) -> BTreeMap<String, BTreeSet<Item>> {
     let mut out: BTreeMap<String, BTreeSet<Item>> = BTreeMap::new();
     for c in containers {
-        if c.oneoff || c.project.as_deref() != Some(project) {
+        if c.oneoff || !c.running || c.project.as_deref() != Some(project) {
             continue;
         }
         let Some(service) = c.service.as_deref().filter(|s| !s.is_empty()) else {
@@ -147,9 +153,10 @@ fn items(c: &ContainerBaseline, names: &BTreeMap<String, String>, fs: &dyn HostF
 }
 
 /// [`seed`] from the node: `docker ps -a` (every container: the project's
-/// are those its label names, and the others name the containers a
-/// namespace is shared with), then `docker inspect` of each container of
-/// `project`, whose label is checked again.
+/// running ones are those its label names, and the others name the
+/// containers a namespace is shared with), then `docker inspect` of each
+/// running container of `project`, whose label and state are checked
+/// again.
 ///
 /// # Errors
 ///
@@ -167,7 +174,7 @@ pub fn from_docker(
     let mut containers = Vec::new();
     for r in rows
         .iter()
-        .filter(|r| r.row.project.as_deref() == Some(project.as_str()))
+        .filter(|r| r.row.project.as_deref() == Some(project.as_str()) && r.row.state == "running")
     {
         if let Some(c) = docker::inspect_baseline(programs, &r.id)? {
             containers.push(c);

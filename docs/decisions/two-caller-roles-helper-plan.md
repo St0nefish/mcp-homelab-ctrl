@@ -11,16 +11,41 @@ unless stated otherwise.
   because no release ships between commits. C4's `PolicyGetResult` trim does not bump again.
 - **R2, elevated services are pinned by definition, not only by image repository.** A
   baseline elevated item survives a tenant run only while the service's canonical
-  definition, minus the image tag and digest, is unchanged. That covers `privileged`,
-  root-equivalent caps, `pid: host`, unconfined `security_opt`, rw docker socket or
-  `docker/system`, a write-tier socket proxy (`Item::SocketProxy` of tier `write`, which
-  forwards writes to the docker API and is root-equivalent; added to `fn elevated` in C4),
-  block or overlay volumes, `use_api_socket`, `build.privileged`, shared propagation and
-  writable recursive binds.
+  definition, minus the image tag and digest, is unchanged. Elevated is everything
+  root-equivalent or host-reaching, and no more (`fn elevated(&Item, service_items,
+  &HostRoots)`, judged against every root of the node's policy, which holds
+  `fs.allow_paths`): `privileged`; a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
+  `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
+  `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
+  `SYS_RESOURCE`, and of `NET_ADMIN` or `NET_RAW` only with the host's (or another
+  container's) network; every host namespace (`pid`, `ipc`, `uts`, `userns`, `cgroup`,
+  network `host`); unconfined `security_opt`; `devices` and `device_cgroup_rules`; any
+  docker socket bind in any mode; any bind whose source is one of `/`, `/etc`, `/root`,
+  `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`, `/dev` in any mode, or is
+  outside the policy roots, but for a read-only bind of the benign host paths (time zone,
+  CA trust store, `/etc/hostname`, `/etc/machine-id`; `BENIGN_READ_ONLY`); a writable
+  `docker/system` bind; a write-tier socket proxy (`Item::SocketProxy` of tier `write`);
+  block or overlay volumes; `use_api_socket`, `build.privileged`, shared propagation and
+  writable recursive binds. Other capabilities are out-of-scope items but not elevated.
+  The server's `shared` check reads the same definition (`elevated_allowance`).
   - A service that builds its image never qualifies.
+  - Before a tenant run that starts containers, the helper pulls the image of each such
+    service it starts and pins the run to the digest the registry served (the allowance
+    pin's path: `pull_pins`, the per-run override, the same `pull_budget_secs`; a failed
+    pull refuses the run, reason `image_pull_failed`), then inspects it: the render must
+    show the pin, its `RepoDigests` must be non-empty (it came from a registry) and no
+    `build:` of the project may produce it. Otherwise the elevated items do not apply and
+    the run is refused `capability:image_unverified`. A report pulls nothing and judges
+    the image as the run will pin it.
+  - The seed admits no elevated item (owner decision D12): one reaches the baseline only
+    through an admin run or `compose.baseline_add`.
+  - `compose.baseline_add` re-pins a service only when every elevated item it then holds
+    is approved in the call or already valid under the current digest.
   - A grant allowance that names the elevated item itself (for example
     `privileged: true` for that service) lifts the pin. The owner then granted it
     knowingly.
+  - The pin is a tenant protection only: an admin's dry run and run judge baseline
+    membership without it, and an admin run records the new digest.
   - Reason: with only the repository pinned, a tenant could change `command`,
     `entrypoint`, `user` or `environment` and turn the admin's privileged service into
     host root.
@@ -156,8 +181,8 @@ impl Findings { pub fn decide(self, c: &Caller, baseline: &Baseline) -> Decision
 without `CapGrant`, and the node-policy `image_gate` goes.
 
 - **Capabilities and modes:**
-  - H2.1 privileged and H2.2 `cap_add` are `OutOfScope`. `ALL`, `SYS_ADMIN`, `SYS_MODULE` and
-    `SYS_RAWIO` are elevated.
+  - H2.1 privileged and H2.2 `cap_add` are `OutOfScope`. The root-equivalent capabilities
+    of R2 are elevated, `NET_ADMIN` and `NET_RAW` only with the host's network.
   - H2.3 host network is `OutOfScope`. A broken or looping `service:` chain stays Keep.
   - H2.4 `pid: host` is elevated. A `service:` reference within the project is `InScope`.
   - H2.5 `security_opt` is elevated.
@@ -267,7 +292,7 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
     as `proto/digest.rs` `write_canonical`.
 - **Per project:** `Include{path}`, `NetworkDef{name, driver, opts}`, `VolumeDef{name, driver,
   type}`, `TopLevel{path, value}`.
-- **Elevated:** `fn elevated(&Item) -> bool` is the single compiled-in definition.
+- **Elevated:** `fn elevated(&Item, service_items, &HostRoots) -> bool` is the single compiled-in definition (R2).
 
 **File:** `/var/lib/hlctrl-priv/baseline/<project>.json` (const `BASELINE_DIR`). `Runtime`
 gains `baseline: BaselineStore`, so tests can relocate it.

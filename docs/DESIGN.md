@@ -1114,7 +1114,8 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   whose rendered items hold `privileged`), `self_target`, and the
   compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`).
   Those read the helper's `compose.config` dry run before a compose-file
-  write and before `up`/`start`/`restart`/`rebuild`/`homelab_compose_run`:
+  write and before `up`/`rebuild`/`homelab_compose_run` (`start`/`restart`
+  deploy nothing new and ask nothing):
   the items nothing established yet (not in the project's baseline, not in
   `shared`) that a trigger fires for are asked about once, and once approved
   are added to the baseline (`compose.baseline_add`) so they do not ask again

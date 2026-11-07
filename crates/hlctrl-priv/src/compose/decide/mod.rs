@@ -20,8 +20,10 @@
 mod admin;
 mod tenant;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::baseline::Baseline;
-use crate::baseline::item::Item;
+use crate::baseline::item::{HostRoots, Item, elevated};
 use crate::ops::caller::Caller;
 use crate::proto::docker_ops::{BindRule, BindViolation, HostPathReport, ItemStatus, RenderItem};
 use crate::proto::role::TenantRole;
@@ -156,6 +158,9 @@ pub fn decide(
 /// wide trail, the items a baseline records), each `(service, item)` once,
 /// with what admits it for `caller`, the first that applies:
 ///
+/// - `new` for a tenant, whatever it holds, when the rule naming it is one
+///   nothing admits for a tenant (a writable mount over a file compose
+///   reads);
 /// - `in_baseline`: `baseline` holds it ([`Baseline::admits`]);
 /// - `in_allowance`: a tenant's allowance field lifts it as the tenant
 ///   decider would (its image pin included);
@@ -165,31 +170,47 @@ pub fn decide(
 /// - `new`: nothing does.
 ///
 /// An item several entries name takes the least admitted status among
-/// them, and the rule of the first.
+/// them, and the rule of the first. Its `elevated` is [`elevated`] against
+/// the node's policy roots `roots`.
 pub fn report_items(
     findings: &[&Findings],
     caller: &Caller,
     baseline: &Baseline,
     shared: Option<&TenantRole>,
+    roots: &HostRoots,
     fs: &dyn HostFs,
 ) -> Vec<RenderItem> {
     let mut out: Vec<RenderItem> = Vec::new();
+    // Each service's items, which `elevated` judges an item with.
+    let mut by_service: BTreeMap<Option<String>, BTreeSet<Item>> = BTreeMap::new();
+    for f in findings {
+        for j in f.ordered() {
+            for c in std::iter::once(j.trail()).chain(j.wide()).flatten() {
+                if let Class::OutOfScope { item, .. } = c {
+                    by_service
+                        .entry(j.service.clone())
+                        .or_default()
+                        .insert(item.clone());
+                }
+            }
+        }
+    }
+    let empty = BTreeSet::new();
     for f in findings {
         for j in f.ordered() {
             let trails = std::iter::once(j.trail()).chain(j.wide());
             for c in trails.flatten() {
-                let Class::OutOfScope {
-                    item,
-                    rule,
-                    elevated,
-                } = c
-                else {
+                let Class::OutOfScope { item, rule } = c else {
                     continue;
                 };
                 let service = j.service.as_deref();
                 let lifts =
                     |t: &TenantRole| tenant::field_for(t, f.images(), j, rule, item, fs).is_some();
-                let status = if baseline.admits(service, item) {
+                let tenant_strict =
+                    matches!(caller, Caller::Tenant(_)) && tenant::strict_for_tenant(rule);
+                let status = if tenant_strict {
+                    ItemStatus::New
+                } else if baseline.admits(service, item) {
                     ItemStatus::InBaseline
                 } else if let Caller::Tenant(t) = caller
                     && lifts(t)
@@ -208,7 +229,11 @@ pub fn report_items(
                     None => out.push(RenderItem {
                         service: j.service.clone(),
                         item: item.clone(),
-                        elevated: *elevated,
+                        elevated: elevated(
+                            item,
+                            by_service.get(&j.service).unwrap_or(&empty),
+                            roots,
+                        ),
                         rule: rule.id(),
                         status,
                     }),
