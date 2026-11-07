@@ -82,9 +82,10 @@ project without supervision.
   The list and its reasons are in `docs/decisions/two-caller-roles.md`.
   Everything else is either grant-scope containment, which never applies to
   the operator, or an approval prompt.
-- **Each helper request carries the caller's role.** This is the target design,
-  not yet built, so check the code before relying on it. Until it lands, the
-  0.4.0 node-policy allowlists still bind every caller. The controller asserts it:
+- **Each helper request carries the caller's role** (`hlctrl_priv::proto::Role`,
+  threaded as `hlctrl_core::caller::CallerRole`, with no default). The helper's
+  judging by role is being built on `feature/two-caller-model`. Check the code
+  for what already differs per role. The controller asserts it:
   `admin` for operator sessions and the CLI, `tenant` with the grant's allowance
   for grant tokens. Anything that judges per caller judges on that role, never
   on node policy.
