@@ -139,6 +139,19 @@ pub trait ContentJudge: Send + Sync {
         resolved: &'a ResolvedFile,
         check: &'a RenderCheck,
     ) -> Pin<Box<dyn Future<Output = Result<ContentGate>> + Send + 'a>>;
+
+    /// A write of `resolved` that renders nothing (the file is not one of
+    /// its project's compose files): the server settles what else the call
+    /// asks about here, at the same point a rendered write is judged, so a
+    /// call asks once, before the lock, whether or not it renders.
+    ///
+    /// # Errors
+    ///
+    /// A refusal: the write stops before it takes the lock.
+    fn unrendered<'a>(
+        &'a self,
+        resolved: &'a ResolvedFile,
+    ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
 /// How a compose-file write is gated: a fixed gate, or one a
@@ -187,6 +200,19 @@ impl<'a> WriteGate<'a> {
         };
         gate.check(&resolved.node, check)?;
         Ok(gate)
+    }
+
+    /// A write of `resolved` that renders nothing: a fixed gate passes it,
+    /// a judge settles it ([`ContentJudge::unrendered`]).
+    ///
+    /// # Errors
+    ///
+    /// The judge's refusal.
+    pub async fn decide_unrendered(&self, resolved: &ResolvedFile) -> Result<()> {
+        match self {
+            WriteGate::Fixed(_) => Ok(()),
+            WriteGate::Judged { judge, .. } => judge.unrendered(resolved).await,
+        }
     }
 }
 

@@ -9,7 +9,10 @@
 //!   an op renders the project as it stands ([`HomelabServer::approve_compose_render`]).
 //! - **Asking** is [`HomelabServer::require_approval`] with a
 //!   [`Reason::NewItems`] listing exactly the items the triggers fired for,
-//!   in the summary the server builds.
+//!   in the summary the server builds, beside every other reason the call
+//!   gathered (a `self_target` of the file, the tool's `always`): one
+//!   prompt. A write that renders nothing settles the call at the same
+//!   point ([`ContentJudge::unrendered`]).
 //! - **Remembering:** once the call succeeded, the approved items go to
 //!   `compose.baseline_add` ([`HomelabServer::record_approved`]), so the
 //!   next write or `up` does not ask again. A failure there is the
@@ -46,7 +49,7 @@ use hlctrl_priv::proto::types::ProjectName;
 use serde_json::{Map, Value, json};
 
 use super::config::Ask;
-use super::{ApprovalRequest, Reason, ToolMode, already_approved, triggers};
+use super::{ApprovalRequest, Reason, ToolMode, triggers};
 use crate::principal::Principal;
 
 /// Items an admin approved for a project, to record in its baseline once
@@ -132,6 +135,13 @@ impl ContentJudge for WriteJudge<'_> {
             ))
         })
     }
+
+    fn unrendered<'b>(
+        &'b self,
+        _resolved: &'b ResolvedFile,
+    ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<()>> + Send + 'b>> {
+        Box::pin(self.server.settle_approval(self.principal))
+    }
 }
 
 impl crate::HomelabServer {
@@ -159,9 +169,10 @@ impl crate::HomelabServer {
     /// Ask an admin about `check`'s items the triggers fire for, beside
     /// `reasons` (asked even with no item), for the call of `tool` (`op`)
     /// on `target`; `project_dir` decides `new_bind: outside_project`. The
-    /// items asked about and approved; none when nothing was asked, the
-    /// tool's mode is `never`, or a gate already approved the call (its
-    /// approval covers the rest of the call).
+    /// items are gathered with the call's other reasons and asked in its
+    /// one request (now, or where the caller's gathering scope settles).
+    /// The items asked about; none when no trigger fired or the tool's mode
+    /// is `never`.
     #[allow(clippy::too_many_arguments)]
     pub(crate) async fn approve_render(
         &self,
@@ -178,7 +189,7 @@ impl crate::HomelabServer {
         }
         let policy = self.policy.current();
         let cfg = policy.approval();
-        if cfg.tool_mode(tool) == ToolMode::Never || already_approved() {
+        if cfg.tool_mode(tool) == ToolMode::Never {
             return Ok(Vec::new());
         }
         let items = triggers::evaluate(&check.items, &cfg.triggers, project_dir);
@@ -230,7 +241,7 @@ impl crate::HomelabServer {
         }
         let policy = self.policy.current();
         let cfg = policy.approval();
-        if cfg.tool_mode(tool) == ToolMode::Never || already_approved() {
+        if cfg.tool_mode(tool) == ToolMode::Never {
             return Ok(None);
         }
         let entry = crate::authz::node_entry(inv, &m.node)?;

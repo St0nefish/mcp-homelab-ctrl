@@ -188,6 +188,17 @@ and disagree resolve to `required`.
     `write_outside_roots`, one per path; target `{node, paths}`); a read or
     listing never does. The compose-content triggers (`new_network`,
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
+  - **One call, one prompt.** A call gathers every reason it needs (the
+    tool's `always` mode, `self_target`, `exec_privileged`,
+    `write_outside_roots`, `root_itself`, a render's new items) before it
+    asks, and asks once, the summary listing all of them, before it changes
+    anything: at the end of its target resolution, or, for a compose-file
+    write and a compose op, with the dry run's items (a write that renders
+    nothing asks at the same point, before the lock). An approval covers
+    exactly the reasons and items it listed: every listed item is recorded
+    in the baseline (*Content approval*), and a reason it did not list is
+    asked, never let through. Each side of `homelab_secret_copy`, and each
+    path of `homelab_file_rename`, is part of the one request.
   - **Content approval.** Before an operator's `homelab_file_write` or
     `homelab_file_edit` of one of the project's compose files, and before
     `homelab_compose` `up`, `start`, `restart` and `rebuild` and
@@ -218,8 +229,8 @@ and disagree resolve to `required`.
     the project's compose files (the root `.env`, an `env_file`, an
     `include` or `extends` source) and a `homelab_file_rename` onto a
     compose file are not dry-run; the next `up` asks about what they
-    changed. On the server's own project the `self_target` approval covers
-    the call, new items included. A tenant is never asked: its compose-file
+    changed. On the server's own project the `self_target` reason and the
+    new items are asked together, and the items are recorded. A tenant is never asked: its compose-file
     write is refused when the render's `refusals` are non-empty, as the
     helper's own `bind_denied` (`error: "helper"`, `kind: "bind_denied"`,
     `data.violations[]` each with its `item`, and a hint naming the grant
@@ -245,16 +256,34 @@ and disagree resolve to `required`.
     and the MCP session, for `pending_ttl`, used once. `homelab_approve`
     (§Approval), which carries `requiresUserInteraction` and is listed only in
     these sessions, runs it when given the summary byte for byte.
-  - **`link`:** the approval page is not served by this server yet: a call
-    that needs approval in a `link` session is `approval_unavailable`, with
-    `config` naming the setting to change.
+  - **`link`:** the approval page is not served by this server yet, so a
+    `link` session has no usable gate; nor has a `link` session without an
+    OAuth subject (the static token, the unauthenticated mode).
+  - **No usable gate.** `approval.gate.unavailable` (§Configuration) decides
+    a call that needs approval in a session with no usable gate. `allow`
+    (default): the call runs unasked; its audit row (op `approval`, decision
+    allow, reason `no_gate_available (<why>)`, `<why>` `link_unavailable` or
+    `no_subject`) lists the reasons it would have asked about, and the
+    result carries `approval_warning`, a short text saying the owner was not
+    asked and naming `approval.gate.unavailable`. `refuse`: the call is
+    `approval_unavailable`, with `config` naming the gate setting to change,
+    and nothing runs. Static-token and unauthenticated operators follow the
+    same rule.
   - **The flag on `always` tools.** An `always` tool carries
     `requiresUserInteraction`, and the server does not gate it, when the
     session's gate is `approve_tool`, or is `elicitation` chosen by `auto`
     for a client whose `clientInfo.name` is in `honours_flag` (interactive
     Claude Code): the client asks on the flag, and a server prompt would ask
     twice. In every other session the flag is not advertised and the server
-    gates the call before it runs. The tool list therefore differs per
+    gates the call before it runs. A tool whose call can find a reason of
+    its own (`homelab_compose`, `homelab_compose_remove`,
+    `homelab_compose_run`, `homelab_docker_exec`, the file tools that
+    change, `homelab_secret_set`, `homelab_secret_generate`,
+    `homelab_secret_copy`) never carries the flag, in any session: the
+    server asks for its `always` reason together with the others, so the
+    client's flag prompt never comes on top of the server's. Whether a tool
+    is flagged depends only on the tool and the session, never on the call,
+    so `tools/list` stays what the session's calls do. The tool list therefore differs per
     session; a reload of `server.yaml` that changes `approval` sends every
     operator session `notifications/tools/list_changed`.
   - **Summary.** Built by the server from what the call resolved to (an
@@ -263,7 +292,8 @@ and disagree resolve to `required`.
     value JSON-quoted with its control and invisible characters escaped,
     each line at most 256 bytes and the whole at most 4 KiB.
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
-    stale or unavailable is an audit row of its own (op `approval`, target
+    stale, unavailable or let through with no usable gate
+    (`no_gate_available`) is an audit row of its own (op `approval`, target
     `{approval_id?, gate, tool, op, digest, reasons}`), beside the call's own
     row. Without a state directory they are only logged. Held calls live in
     memory: a restart loses them.
@@ -439,12 +469,13 @@ and disagree resolve to `required`.
   - `approval_stale` — the held call, replayed, no longer asks what was
     approved (what it resolves to changed). Nothing ran; redo the call.
   - `approval_unavailable` (+`reason`, `config`) — the call needs approval
-    and the session has no gate that can ask: `reason` is `link_unavailable`
-    (the session's gate is `link`, which this server does not serve yet),
-    `no_subject` (`link` without an OAuth subject), `no_session` (no MCP
-    session to ask in) or `too_many_pending` (64 calls already held for this
-    caller); `config` names the `server.yaml` setting that changes the
-    answer. Nothing ran.
+    and could not be asked: `reason` is `link_unavailable` (the session's
+    gate is `link`, which this server does not serve yet) or `no_subject`
+    (`link` without an OAuth subject), both only under
+    `approval.gate.unavailable: refuse`; `no_session` (no MCP session to ask
+    in) or `too_many_pending` (64 calls already held for this caller);
+    `config` names the `server.yaml` setting that changes the answer.
+    Nothing ran.
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
     `{"error": "forbidden_by_grant", "op", "message": "the grant does not
@@ -1519,7 +1550,9 @@ snapshot the response names (restoring from it is manual).
   `changelog?` (as for `homelab_file_edit`).
 - `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
   (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
-  Both are `always` calls, the tool's (§Conventions, *Approval*).
+  Both are `always` calls, the tool's (§Conventions, *Approval*), never
+  flagged: the server asks once, with any `self_target` or
+  `write_outside_roots` reason of the call in the same prompt.
   Tier: write. A grant needs the op of the kind it asks for.
 
 **Removing a file** (kind `file`, op `file.remove`):
@@ -1622,7 +1655,7 @@ Names of a service's docker secrets.
 ### `homelab_secret_set`
 
 Write a docker secret **by reference**, so the plaintext never enters agent
-context. An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
+context. An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
 Conventions section and DESIGN.md.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
@@ -3512,7 +3545,7 @@ compose files and runs `docker compose`.
   - `changelog` (bool, optional, default `true`) — as on `homelab_compose`
     (operator principals only: a grant's call with `false` is
     `invalid_input`).
-- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
+- An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that.
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
@@ -5156,6 +5189,7 @@ grant's changes are always recorded*).
       clients: {}                # OAuth client_id -> elicitation | approve_tool | link
       pending_ttl: 5m            # <n>s | <n>m | <n>h, 30s to 1h
       link_ttl: 10m              # may not be shorter than pending_ttl
+      unavailable: allow         # allow | refuse: a call no gate can ask for
     tools: {}                    # tool -> always | dynamic | never
     triggers:
       new_network: unshared      # unshared | any | never
@@ -5183,7 +5217,10 @@ grant's changes are always recorded*).
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends
   every operator session `notifications/tools/list_changed`; a held call
-  keeps the `pending_ttl` it was held with.
+  keeps the `pending_ttl` it was held with. `gate.unavailable` decides a
+  call that needs approval in a session with no usable gate (*No usable
+  gate*): `allow` runs it, audited `no_gate_available` and warned in the
+  result; `refuse` answers `approval_unavailable`.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -5313,8 +5350,9 @@ What is guarded:
 An admin's approval follows the tool's mode: a tool set to `never` in
 `approval.tools` runs unasked, and `approval.triggers.self_target: never`
 lets every guarded admin call run unasked (the carve-out and the two-role
-refusals stay). Outside a session that can be asked the call is
-`approval_unavailable`, never run. The `hlctrl` CLI is not guarded: it is not
+refusals stay). Outside an MCP session the call is `approval_unavailable`
+(`no_session`), never run; in a session with no usable gate,
+`approval.gate.unavailable` decides (§Conventions, *Approval*). The `hlctrl` CLI is not guarded: it is not
 the server.
 
 The variables:

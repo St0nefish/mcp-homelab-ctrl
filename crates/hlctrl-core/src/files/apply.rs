@@ -510,7 +510,9 @@ pub async fn write_file(
 /// `gate` ([`crate::approval_gate`]): the out-of-lock render decides the
 /// gate (the server asks its human there, before any lock is taken), and the
 /// in-lock render must pass it. A file that is not one of the project's
-/// compose files is not rendered and not gated.
+/// compose files is not rendered: its gate is told so
+/// ([`crate::approval_gate::WriteGate::decide_unrendered`]), at the same
+/// point, before any lock.
 ///
 /// # Errors
 ///
@@ -530,7 +532,10 @@ pub async fn write_file_gated(
     let shared = gate.report_shared();
     let content_gate = match validate_compose_shared(runner, resolved, after, shared).await? {
         Some(check) => Some(gate.decide(resolved, &check).await?),
-        None => None,
+        None => {
+            gate.decide_unrendered(resolved).await?;
+            None
+        }
     };
 
     let mut session = resolved

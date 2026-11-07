@@ -51,9 +51,12 @@ server's `shared` set (`server.yaml`); the owner changes both.
   of a policy root's own attributes, and a change of a host file outside every root. The
   client shows the question, or the call answers `approval_required`: then call
   `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
-  the user approves that call. A decline is final: do not retry the call to ask again
-  unless the user says so. A grant (tenant) session is never asked; what it may not do is
-  refused instead.
+  the user approves that call. A call asks at most once, its question listing every
+  reason it needs. A decline is final: do not retry the call to ask again unless the user
+  says so. A result with `approval_warning` ran without asking the user, because no
+  approval gate can ask in this session (`approval.gate.unavailable: allow`): tell the
+  user what ran. A grant (tenant) session is never asked; what it may not do is refused
+  instead.
 
 ## layout
 
@@ -580,7 +583,7 @@ document that explains it.
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. | Never returned. |
-| `approval_unavailable` | No gate can ask the user in this session; `config` names the setting. | Tell the user; the server's `approval` configuration has to change. | Never returned. |
+| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable: refuse`); `config` names the setting. | Tell the user; the server's `approval` configuration has to change. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits
