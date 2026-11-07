@@ -1250,7 +1250,9 @@ controller decides:
     recorded and the service builds no image, unless its allowance names the
     item itself. The baseline is not held to an allowance `image` pin; only
     this definition pin applies to it. `compose.config` writes nothing, and
-    `compose.baseline` reads the record (or a seed preview).
+    `compose.baseline` reads the record (or a seed preview), served as
+    `homelab_compose_baseline` (grantable on a project) and `hlctrl
+    compose-baseline`.
     What the helper cannot vouch for between check and verb (symlinks, remote
     includes, `$` paths, unverified socket proxies) is refused whatever the
     allowance holds. A tenant's vetted socket proxies and allowance-pinned

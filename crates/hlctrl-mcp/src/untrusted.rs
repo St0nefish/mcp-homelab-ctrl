@@ -175,6 +175,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_compose",
         &["/stdout", "/containers/*/reported", "/baseline/error"],
     ),
+    // Item values come from compose files; service names are the keys.
+    ("homelab_compose_baseline", &["/project_items", "/services"]),
     (
         "homelab_compose_remove",
         &["/stdout", "/containers/*/reported"],

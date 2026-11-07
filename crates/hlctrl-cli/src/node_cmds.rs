@@ -663,6 +663,19 @@ pub enum NodeCmd {
         no_changelog: bool,
     },
 
+    /// Show a compose project's baseline (`homelab_compose_baseline`): the
+    /// out-of-scope items the owner established, per service, each marked
+    /// when elevated; with no record yet, what seeding it from the running
+    /// containers would record. Never writes.
+    #[command(name = "compose-baseline")]
+    ComposeBaseline {
+        /// The compose project: a project, service or container name.
+        service: String,
+        /// Needed only when the service exists on more than one node.
+        #[arg(long)]
+        node: Option<String>,
+    },
+
     /// List a service's docker secrets by name, size and timestamp, and the
     /// key names an env file assigns. Never content.
     #[command(name = "secret-list")]
@@ -1685,6 +1698,38 @@ pub async fn execute(
                 &change,
             );
             body["changelog"] = changelog;
+            Ok(body)
+        }
+
+        NodeCmd::ComposeBaseline { service, node } => {
+            let m = resolve_target(
+                which_with(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                    NameMatch::Fuzzy,
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let project = node_ops::oneshot_project(&m)?;
+            let entry = env.inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
+                node: m.node.clone(),
+            })?;
+            let view = hlctrl_core::compose_baseline::baseline(
+                env.runner.as_ref(),
+                &entry.ssh_host,
+                &env.cfg.deploy_user,
+                &project,
+                crate::CLI_CALLER.role_for([&project]),
+            )
+            .await?;
+            let mut body = serde_json::to_value(view).unwrap_or_else(|_| json!({}));
+            body["node"] = json!(m.node);
+            body["project"] = json!(m.project);
             Ok(body)
         }
 
@@ -3271,6 +3316,7 @@ mod tests {
                 "--reason",
                 "why",
             ],
+            &["compose-baseline", "myapp", "--node", "box4"],
             &["secret-list", "myapp", "--node", "box4"],
             &[
                 "secret-check",
@@ -4150,6 +4196,37 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
+    }
+
+    /// `compose-baseline` resolves the project and reads `compose.baseline`
+    /// for the admin, the view whole with its node and project.
+    #[tokio::test]
+    async fn compose_baseline_reads_the_resolved_projects_view() {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            BaselineOrigin, BaselineView, ComposeBaseline, ComposeLocate,
+        };
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.on::<ComposeBaseline, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            Ok(BaselineView {
+                exists: false,
+                origin: BaselineOrigin::Seed,
+                updated: None,
+                project_items: vec![],
+                services: Default::default(),
+            })
+        });
+        let out = run_cmd(&h, &["compose-baseline", "myapp"], &never_asked)
+            .await
+            .unwrap();
+        assert_eq!(out["node"], "box4", "{out}");
+        assert_eq!(out["project"], "myapp", "{out}");
+        assert_eq!(out["exists"], false, "{out}");
+        let calls = h.calls_of(Method::ComposeBaseline);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["role"], "admin");
     }
 
     #[tokio::test]

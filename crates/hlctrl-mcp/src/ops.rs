@@ -344,6 +344,13 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     ),
+    // A read of the project's baseline: what a tenant may keep.
+    entry(
+        "homelab_compose_baseline",
+        &["compose.baseline"],
+        Project,
+        true,
+    ),
     // Files. A read of a directory lists it; a write or a removal names
     // the kind of entry it acts on.
     entry("homelab_file_read", &["file.read", "file.list"], Path, true),

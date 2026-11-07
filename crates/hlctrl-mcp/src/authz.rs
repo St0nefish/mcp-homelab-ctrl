@@ -2543,6 +2543,28 @@ impl HomelabServer {
         list_secrets(runner, dir).await
     }
 
+    /// The authorized project's baseline (`compose.baseline`), read for the
+    /// caller's role: a tenant's is confined to the project by the helper
+    /// too.
+    pub(crate) async fn compose_baseline_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::BaselineView, HlError> {
+        auth.require("compose.baseline")?;
+        let m = &auth.subject.0;
+        let entry = node_entry(inv, &m.node)?;
+        let project = node_ops::oneshot_project(m)?;
+        hlctrl_core::compose_baseline::baseline(
+            self.runner.as_ref(),
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &project,
+            auth.caller().role_for([&project]),
+        )
+        .await
+    }
+
     pub(crate) async fn secret_set_of(
         &self,
         inv: &Inventory,

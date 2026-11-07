@@ -69,6 +69,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_inspect", Never),
         ("homelab_compose", Dynamic),
         ("homelab_compose_remove", Always),
+        ("homelab_compose_baseline", Never),
         ("homelab_file_read", Never),
         ("homelab_file_edit", Dynamic),
         ("homelab_file_write", Dynamic),

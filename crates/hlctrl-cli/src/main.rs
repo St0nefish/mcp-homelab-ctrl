@@ -1831,6 +1831,89 @@ fn write_hidden_note(
     let _ = writeln!(out, "{pad}({n} {noun}{plural} hidden by filesystem rules)");
 }
 
+/// One baseline item as a line: its kind and fields, then `elevated` when
+/// it is root-equivalent on the node.
+fn baseline_item_line(item: &serde_json::Value, elevated: bool) -> String {
+    let kind = str_field(item, "kind");
+    let fields: Vec<String> = item
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| *k != "kind")
+        .map(|(k, v)| match v.as_str() {
+            Some(s) => format!("{k}={s}"),
+            None => format!("{k}={v}"),
+        })
+        .collect();
+    let mut line = kind.to_string();
+    for f in fields {
+        line.push(' ');
+        line.push_str(&f);
+    }
+    if elevated {
+        line.push_str("  (elevated)");
+    }
+    line
+}
+
+/// A compose baseline: where it came from, the project items, then each
+/// service's items.
+fn format_baseline(
+    out: &mut String,
+    v: &serde_json::Value,
+    project_items: &[serde_json::Value],
+    services: &serde_json::Map<String, serde_json::Value>,
+) {
+    use std::fmt::Write as FmtWrite;
+    let exists = v.get("exists").and_then(|e| e.as_bool()).unwrap_or(false);
+    let state = if exists {
+        format!(
+            "recorded ({}, {})",
+            str_field(v, "origin"),
+            v.get("updated").and_then(|u| u.as_str()).unwrap_or("-")
+        )
+    } else {
+        "no record: what seeding it from the containers would record".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "{} on {}: {state}",
+        str_field(v, "project"),
+        str_field(v, "node")
+    );
+    if project_items.is_empty() && services.is_empty() {
+        out.push_str("(no out-of-scope items)\n");
+        return;
+    }
+    if !project_items.is_empty() {
+        out.push_str("project\n");
+        for item in project_items {
+            let _ = writeln!(out, "  {}", baseline_item_line(item, false));
+        }
+    }
+    for (name, svc) in services {
+        let built = svc.get("built").and_then(|b| b.as_bool()).unwrap_or(false);
+        let _ = writeln!(
+            out,
+            "service {name}{}",
+            if built { "  (built)" } else { "" }
+        );
+        let items = svc
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        for entry in items {
+            let item = entry.get("item").unwrap_or(&serde_json::Value::Null);
+            let elevated = entry
+                .get("elevated")
+                .and_then(|e| e.as_bool())
+                .unwrap_or(false);
+            let _ = writeln!(out, "  {}", baseline_item_line(item, elevated));
+        }
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -1839,6 +1922,16 @@ fn write_hidden_note(
 fn format_table_value_raw(v: &serde_json::Value) -> String {
     use std::fmt::Write as FmtWrite;
     let mut out = String::new();
+
+    // A compose baseline (`hlctrl compose-baseline`): keyed `project_items`
+    // beside a `services` map, which no other result carries.
+    if let (Some(project_items), Some(services)) = (
+        v.get("project_items").and_then(|p| p.as_array()),
+        v.get("services").and_then(|s| s.as_object()),
+    ) {
+        format_baseline(&mut out, v, project_items, services);
+        return out;
+    }
 
     // StorageReport — keyed `volumes`, deliberately distinct from `nodes` so
     // it can never be mistaken for NodesResult/StatusResult below (see the
@@ -2276,6 +2369,46 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compose baseline renders its state, project items and each
+    /// service's items, elevated ones marked, with node text escaped.
+    #[test]
+    fn a_compose_baseline_renders_per_service() {
+        let v = serde_json::json!({
+            "node": "box4",
+            "project": "myapp",
+            "exists": true,
+            "origin": "admin_run",
+            "updated": "2026-11-07T00:00:00Z",
+            "project_items": [{"kind": "network_def", "name": "lan", "driver": "macvlan"}],
+            "services": {
+                "web": {"built": false, "items": [
+                    {"item": {"kind": "network", "name": "net-traefik"}, "elevated": false},
+                    {"item": {"kind": "privileged"}, "elevated": true}
+                ]},
+                "x\u{1b}[2J": {"built": true, "items": []}
+            }
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(
+            raw.starts_with("myapp on box4: recorded (admin_run, 2026-11-07T00:00:00Z)\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("project\n  network_def name=lan driver=macvlan\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("service web\n  network name=net-traefik\n"),
+            "{raw}"
+        );
+        assert!(raw.contains("  privileged  (elevated)\n"), "{raw}");
+        let shown = format_table_value(&v);
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
+            "origin": "seed", "project_items": [], "services": {}});
+        assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
 
     #[test]
     fn storage_parses_pool_with_and_without_node() {

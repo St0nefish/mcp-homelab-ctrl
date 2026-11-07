@@ -1147,6 +1147,15 @@ struct SecretListParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineParams {
+    /// The compose project: a project, service or container name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretSetParams {
     /// Service name.
     service: String,
@@ -4725,6 +4734,40 @@ impl HomelabServer {
             changelog: p.changelog,
         })
         .await
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline",
+        description = "Read a compose project's baseline: the out-of-scope items (binds, \
+                       networks, volumes, capabilities, devices, project-level network and \
+                       volume definitions, ...) the owner established, per service, which the \
+                       node's helper keeps. A grant (tenant) keeps what it holds and is \
+                       refused anything new; an operator is asked once about a new item, which \
+                       then joins it. Each item says whether it is `elevated` (root-equivalent \
+                       on the node). `exists: false` means no record yet: the view is what \
+                       seeding it from the running containers would record. Never writes. \
+                       Read-only."
+    )]
+    async fn homelab_compose_baseline(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline";
+        let result = async {
+            let principal = Self::caller()?;
+            let (inv, project) = self
+                .project_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), None)?;
+            let (node, name) = (project.0.node.clone(), project.0.project.clone());
+            let view = self.compose_baseline_of(&inv, project).await?;
+            let mut body = serde_json::to_value(view).unwrap_or_else(|_| json!({}));
+            body["node"] = json!(node);
+            body["project"] = json!(name);
+            Ok::<_, HlError>(body)
+        }
+        .await;
+        reply(result)
     }
 
     /// Shared body for the compose tools.
@@ -17780,6 +17823,110 @@ nodes:
         }
     }
 
+    /// `homelab_compose_baseline`: a read of `compose.baseline` for the
+    /// caller's role, grantable on the project.
+    mod compose_baseline_tool {
+        use super::*;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            BaselineItemView, BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline,
+        };
+
+        fn serve_view(h: &FakeHelper) {
+            h.on::<ComposeBaseline, _>(|_| {
+                Ok(BaselineView {
+                    exists: true,
+                    origin: BaselineOrigin::AdminRun,
+                    updated: Some("2026-11-07T00:00:00Z".into()),
+                    project_items: vec![],
+                    services: [(
+                        "web".to_string(),
+                        BaselineServiceView {
+                            definition_digest: None,
+                            built: false,
+                            items: vec![BaselineItemView {
+                                item: Item::Network {
+                                    name: "net-ext".into(),
+                                },
+                                elevated: false,
+                            }],
+                        },
+                    )]
+                    .into(),
+                })
+            });
+        }
+
+        fn params() -> Parameters<ComposeBaselineParams> {
+            Parameters(ComposeBaselineParams {
+                service: "web".into(),
+                node: None,
+            })
+        }
+
+        /// An operator reads the resolved project's view, for the admin.
+        #[tokio::test]
+        async fn an_operator_reads_the_view() {
+            let (_d, server, h) = compose_server_fixture();
+            serve_view(&h);
+            let Json(out) = server.homelab_compose_baseline(params()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["node"], "nodeA");
+            assert_eq!(out.0["project"], "myapp");
+            assert_eq!(
+                out.0["services"]["web"]["items"][0]["item"]["name"],
+                "net-ext"
+            );
+            let calls = h.calls_of(Method::ComposeBaseline);
+            assert_eq!(calls[0].params["role"], "admin");
+            assert_eq!(calls[0].params["project"], "myapp");
+        }
+
+        /// A grant reads its own project's baseline, as a tenant confined to
+        /// it; without the op, or on another project, it is refused and the
+        /// helper is never asked. The tool is listed only for a grant that
+        /// carries the op.
+        #[tokio::test]
+        async fn a_grant_reads_its_own_project_only() {
+            let (_d, server, h) = compose_server_fixture();
+            serve_view(&h);
+            let mine = json!({"allow": [{"ops": ["compose.baseline"],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]});
+            let Json(out) = principal::scope(
+                grant_with(mine.clone()),
+                server.homelab_compose_baseline(params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let calls = h.calls_of(Method::ComposeBaseline);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(
+                calls[0].params["role"]["tenant"]["projects"],
+                json!(["myapp"])
+            );
+            let spec: grants::GrantSpec = serde_json::from_value(mine).unwrap();
+            assert!(ops::grant_sees("homelab_compose_baseline", &spec));
+
+            for other in [
+                json!({"allow": [{"ops": ["compose.up"],
+                    "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}),
+                json!({"allow": [{"ops": ["compose.baseline"],
+                    "target": {"type": "project", "node": "nodeA", "project": "other"}}]}),
+            ] {
+                let Json(out) =
+                    principal::scope(grant_with(other), server.homelab_compose_baseline(params()))
+                        .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+                assert_eq!(h.calls_of(Method::ComposeBaseline).len(), 1, "{}", out.0);
+            }
+            let spec: grants::GrantSpec = serde_json::from_value(json!({"allow": [{
+                "ops": ["compose.up"],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}))
+            .unwrap();
+            assert!(!ops::grant_sees("homelab_compose_baseline", &spec));
+        }
+    }
+
     mod grant_enforcement {
         use super::*;
         use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
@@ -21638,6 +21785,7 @@ nodes:
                 "homelab_inspect",
                 "homelab_file_read",
                 "homelab_secret_list",
+                "homelab_compose_baseline",
                 "homelab_dataset_list",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
@@ -22677,7 +22825,10 @@ nodes:
                 v
             };
             match tool {
-                "homelab_which" | "homelab_check" | "homelab_secret_list" => {
+                "homelab_which"
+                | "homelab_check"
+                | "homelab_secret_list"
+                | "homelab_compose_baseline" => {
                     json!({"service": "jellyfin", "node": "nodeA"})
                 }
                 "homelab_logs" | "homelab_inspect" => {
@@ -22757,6 +22908,7 @@ nodes:
                 "homelab_file_remove" => server.homelab_file_remove(p(args)).await,
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,
+                "homelab_compose_baseline" => server.homelab_compose_baseline(p(args)).await,
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
                 "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,

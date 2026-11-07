@@ -499,11 +499,13 @@ a tenant's runs with it.
     containers: the first run of yours records what they show (mounts, networks,
     capabilities, namespaces, devices, security options, logging, groups), but not the
     project's network or volume definitions or keys the check does not judge.
-  - **To see it:** every report and refusal says `baseline` for an item it holds, and the
-    node helper's `compose.baseline` read returns the whole record per service, with each
-    item marked `elevated` when it is root on the host (or, with none recorded yet, what
-    the containers would seed); no tool exposes that read yet. Checking a compose file
-    (`compose.config`) never changes the baseline.
+  - **To see it:** every report and refusal says `baseline` for an item it holds, and
+    `homelab_compose_baseline` (`hlctrl compose-baseline`) returns the whole record per
+    service, with each item marked `elevated` when it is root on the host (or, with none
+    recorded yet, what the containers would seed). It reads only and is grantable on
+    your project (op `compose.baseline`): read it to see what the admin set up before
+    you change a project. Checking a compose file (`compose.config`) never changes the
+    baseline.
 
 ## discovery
 

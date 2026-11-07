@@ -46,7 +46,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -3390,6 +3390,43 @@ the tag. Any of these refuses the operation before compose runs.
   `stdout` is that tail, and the success body carries `dropped_lines`, the
   number of older lines left out, when it is not zero); the CLI event stream
   carries every line.
+
+### `homelab_compose_baseline`
+
+Reads a compose project's baseline: the out-of-scope items the owner
+established, which a tenant may keep and which an operator is not asked about
+again (§Conventions, *Content approval*). Never writes.
+
+- Arguments: `service` (a project, service or container name, resolved as for
+  `homelab_secret_list`), `node?`.
+- The node's helper answers `compose.baseline` for the caller's role: the
+  admin for an operator, a tenant confined to the resolved project for a grant
+  (the helper refuses any other project too).
+- **Returns:** `{ "node", "project", "exists", "origin", "updated"?,
+  "project_items", "services" }`. `exists: false` is a preview: no record yet,
+  and the view is what seeding it from the project's running containers would
+  record (no definition digest, no project items). `origin` is `admin_run`,
+  `seed` or `tenant_narrow`; `updated` is RFC 3339 UTC, absent for a preview.
+  `project_items` are the project-level items (network and volume
+  definitions, top-level keys, include and extends files); `services` maps
+  each compose service to `{ "definition_digest"?, "built", "items": [{ "item",
+  "elevated" }] }`, each `item` tagged by `kind` (`bind`, `network`, `cap`,
+  `privileged`, ...), `elevated` when it is root-equivalent on the node, and
+  `definition_digest` present when the service holds an elevated item (it
+  stays the tenant's only while the definition keeps that digest).
+- **Errors:** `not_found` for a project the node does not define; a grant
+  outside its rules is `forbidden_by_grant`; the helper's `conflict`
+  (`baseline_unreadable`) for a record it cannot read.
+- Tier: base, read. Mode `never` (no approval). Op `compose.baseline`,
+  grantable on a `project`, `root` or `node` target. Policy key
+  `compose.baseline`, no reason required.
+- There is no tool that adds to a baseline: an operator grows it by running
+  the project or approving a change, and an item meant for a tenant belongs
+  in its grant's allowance.
+- **CLI.** `hlctrl compose-baseline <SERVICE> [--node <name>] [-o json]`, over
+  the same `hlctrl_core::compose_baseline::baseline`, for the admin. The table
+  prints the record's state, then the project items and each service's items
+  (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
 
 ### `homelab_compose_remove`
 
