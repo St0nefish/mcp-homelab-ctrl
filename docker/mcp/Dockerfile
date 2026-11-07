@@ -84,8 +84,9 @@
 #   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  Scopes advertised in metadata, whitespace-separated (optional)
 #   PUID / PGID                 uid and gid the server runs as (default: the build's
 #                               HLCTRL_UID / HLCTRL_GID, 10001). Decimal, 1..2147483647; 0 and
-#                               any invalid value stop the container, as does an id another
-#                               user or group of the image holds. Read by the entrypoint
+#                               any invalid value stop the container, as does a PUID another
+#                               user of the image holds; a PGID another group holds (e.g.
+#                               100, users) becomes the user's primary group. Read by the entrypoint
 #                               (docker/mcp/entrypoint.sh) when the container starts as root;
 #                               ignored when it starts as another user (`user:`)
 #   HLCTRL_MCP_GIT_SHA          Build-time short git TREE hash of the build (set via

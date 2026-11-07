@@ -311,10 +311,14 @@ The image has no `USER`: it starts as root, and its entrypoint
 
 - refuses to start (non-zero exit, a `refusing to start:` line on stderr) when `PUID` or
   `PGID` is set to anything but a decimal number in 1..2147483647 without a leading zero.
-  `0` is refused: the server never runs as root. An id that another user or group in the
-  image already holds (for example gid 100, Alpine's `users`, or uid/gid 65534, `nobody`) is
-  refused too;
-- moves the `hlctrl-mcp` user and group to those ids when they differ from the image's;
+  `0` is refused: the server never runs as root. A `PUID` that another user in the image
+  already holds (for example 65534, `nobody`) is refused too: the server never shares a uid;
+- moves the `hlctrl-mcp` user to `PUID` when it differs from the image's. For `PGID`, it
+  moves the `hlctrl-mcp` group to it, unless another group in the image already holds that
+  gid (for example 100, Alpine's `users`, a common host `PGID`): then the user's primary
+  group becomes that existing group and the `hlctrl-mcp` group keeps its own gid, so no gid
+  is held by two groups. Either way the server runs as `PUID:PGID` and the files it owns
+  carry `PGID`;
 - hands the paths below that the image owns to `PUID:PGID`, recursively, when their top
   directory is owned by anyone else (a start that changes nothing walks no tree);
 - execs the server as `PUID:PGID` with no supplementary groups, as PID 1.

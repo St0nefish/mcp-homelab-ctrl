@@ -40,6 +40,27 @@ hlctrl_id_taken() {
     END { exit !found }' "$1"
 }
 
+# hlctrl_check_puid_free PASSWD UID NAME: fails, printing the refusal, when a user of the
+# passwd-format file PASSWD other than NAME already has UID: the server never shares a uid
+# with another account of the image (such as nobody).
+hlctrl_check_puid_free() {
+  _holders=$(hlctrl_id_taken "$1" "$2" "$3") || return 0
+  hlctrl_refuse "PUID $2 already belongs to user(s) $(echo "$_holders" | tr '\n' ' ')in the image; choose another uid"
+  return 1
+}
+
+# hlctrl_pgid_group GROUP GID NAME: prints the group the server's user takes as its primary
+# group for GID. When a group of the group-format file GROUP other than NAME already has GID
+# (such as 100, users), that group: the user is switched to it and the NAME group is left
+# as it is, so no gid is ever held by two groups. Otherwise NAME, which is moved to GID.
+hlctrl_pgid_group() {
+  if _holders=$(hlctrl_id_taken "$1" "$2" "$3"); then
+    echo "$_holders" | head -n 1
+  else
+    echo "$3"
+  fi
+}
+
 # hlctrl_own PATH UID GID: hands the directory PATH and everything beneath it to UID:GID,
 # unless PATH is already owned by them (only the top directory is checked, so a start that
 # changes nothing walks no tree). A missing PATH is skipped; a symlink is refused rather

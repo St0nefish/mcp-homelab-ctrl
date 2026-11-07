@@ -83,7 +83,8 @@ MCP server that lets agents drive homelab ops.
   (linuxserver.io convention). The image has no `USER`: its entrypoint
   (`docker/mcp/entrypoint.sh`, functions in `entrypoint-lib.sh`, tested by
   `.gitea/scripts/tests/mcp-entrypoint-test.sh`) starts as root, refuses id 0
-  or an invalid or taken id, chowns only the image-owned dirs, and
+  or an invalid id or a PUID another image user holds (a PGID another group
+  holds becomes the user's primary group), chowns only the image-owned dirs, and
   `su-exec`s the server; under `user:` it execs the server unchanged. The
   entrypoint files are in `image-src-key.sh`'s inputs and re-included by the
   `.dockerignore`. The smoke test (`.gitea/scripts/smoke-test-image.sh`)

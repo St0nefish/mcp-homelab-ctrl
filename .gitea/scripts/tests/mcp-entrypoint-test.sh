@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Tests docker/mcp/entrypoint-lib.sh, the checks the hlctrl-mcp image's entrypoint applies
-# to PUID / PGID before it drops root: id validation, the lookup of an id another user or
-# group already holds, and the skip/refuse rules of the directory hand-over. Runs without a
+# to PUID / PGID before it drops root: id validation, the refusal of a PUID another user
+# holds, the joining of a group that already holds PGID, and the skip/refuse rules of the
+# directory hand-over. Runs without a
 # container or root (hlctrl_own is exercised only on directories this user already owns,
 # and on a symlink it must refuse). Run from anywhere; exits 1 if any case fails. ci.yml
 # `lint` runs it.
@@ -77,6 +78,37 @@ expect_taken free group 10001
 expect_taken free group 1000
 expect_taken taken group 100 "users staff "
 expect_taken free group 10
+
+# PUID: one another user holds is refused; the user's own or a free one passes.
+for v in 10001 1500; do
+  if out=$(hlctrl_check_puid_free "$tmp/passwd" "$v" hlctrl-mcp 2>&1) && [[ -z "$out" ]]; then
+    pass "PUID=${v} free"
+  else
+    fail "PUID=${v} should be free: ${out}"
+  fi
+done
+if out=$(hlctrl_check_puid_free "$tmp/passwd" 65534 hlctrl-mcp 2>&1); then
+  fail "PUID=65534 (nobody) was accepted"
+elif [[ "$out" == *"refusing to start"*nobody* ]]; then
+  pass "PUID=65534 (nobody) refused"
+else
+  fail "PUID=65534 refused without naming nobody: ${out}"
+fi
+
+# PGID: one another group holds is joined (accepted), not refused; otherwise the user's
+# own group is moved.
+expect_group() {
+  local gid=$1 want=$2 got
+  got=$(hlctrl_pgid_group "$tmp/group" "$gid" hlctrl-mcp)
+  if [[ "$got" == "$want" ]]; then
+    pass "PGID=${gid} -> primary group ${want}"
+  else
+    fail "PGID=${gid}: expected primary group ${want}, got '${got}'"
+  fi
+}
+expect_group 100 users
+expect_group 10001 hlctrl-mcp
+expect_group 1500 hlctrl-mcp
 
 # hlctrl_own: a directory already owned as asked is left alone, a missing one skipped, a
 # symlink refused (never followed).

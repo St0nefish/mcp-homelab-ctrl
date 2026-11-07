@@ -27,7 +27,8 @@
 #     /var/lib/hlctrl-mcp so the database is created there) are writable by it and owned
 #     by it, and ssh resolves its configuration as that user.
 #   - with PUID=1500 PGID=1500 the server runs as 1500:1500 and the state directory and
-#     HOME are owned by 1500:1500;
+#     HOME are owned by 1500:1500; with PUID=1500 PGID=100 (gid 100 is Alpine's `users`
+#     group) the server runs as 1500:100 and they are owned by 1500:100;
 #   - with PUID=0, and with PGID=0, the container exits non-zero with the entrypoint's
 #     refusal and never serves;
 #   - started with `--user 10001:10001`, the server runs as 10001:10001.
@@ -217,6 +218,13 @@ smoke_puid() {
   owned_by 1500 1500 "$expected_home" "$expected_home/.ssh" /var/lib/hlctrl-mcp \
     /var/lib/hlctrl-mcp/hlctrl-mcp.sqlite3
   writable_as 1500 1500
+  docker rm -f "$cur" >/dev/null 2>&1 || true
+
+  # A PGID an image group already holds (100, Alpine's users) is joined, not refused.
+  start "${name}-puid" -e PUID=1500 -e PGID=100
+  wait_healthz
+  server_ids 1500 100
+  owned_by 1500 100 "$expected_home" /var/lib/hlctrl-mcp
 }
 
 # PUID=0 / PGID=0 are refused: the container stops with the refusal and never serves.

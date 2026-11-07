@@ -9,8 +9,10 @@
 #     image's hlctrl-mcp user was built with (HLCTRL_UID / HLCTRL_GID, default 10001). Each
 #     must be decimal, without a leading zero, 1..2147483647; 0 (root) and anything else
 #     invalid stop the container.
-#   - the hlctrl-mcp group and user are moved to those ids (groupmod / usermod) when they
-#     differ. An id another user or group already holds stops the container.
+#   - the hlctrl-mcp user is moved to PUID (usermod) when it differs; a PUID another user
+#     of the image already holds stops the container. For PGID, the hlctrl-mcp group is
+#     moved to it (groupmod), unless another group of the image already holds it (e.g. 100,
+#     users): then the user's primary group becomes that group and no gid is duplicated.
 #   - the image-owned directories are handed to them, recursively, when their top directory
 #     is owned by anyone else: HOME (with .ssh), HOME/.local/share/hlctrl (the default
 #     config and state clones) and the state directory (HOMELAB_MCP_STATE_DIR, default
@@ -38,16 +40,14 @@ if [ -n "${PGID+set}" ]; then
   gid=$PGID
 fi
 
-if holders=$(hlctrl_id_taken /etc/group "$gid" "$user"); then
-  hlctrl_refuse "PGID ${gid} already belongs to group(s) $(echo "$holders" | tr '\n' ' ')in the image; choose another gid"
-  exit 1
-fi
-if holders=$(hlctrl_id_taken /etc/passwd "$uid" "$user"); then
-  hlctrl_refuse "PUID ${uid} already belongs to user(s) $(echo "$holders" | tr '\n' ' ')in the image; choose another uid"
-  exit 1
-fi
+hlctrl_check_puid_free /etc/passwd "$uid" "$user" || exit 1
 
-if [ "$(awk -F: -v g="$user" '$1 == g { print $3 }' /etc/group)" != "$gid" ]; then
+# A PGID another group of the image already holds (e.g. 100, users) is joined: the user's
+# primary group becomes that group, and the hlctrl-mcp group keeps its own gid. Otherwise
+# the hlctrl-mcp group is moved to PGID.
+group=$(hlctrl_pgid_group /etc/group "$gid" "$user")
+if [ "$group" = "$user" ] &&
+  [ "$(awk -F: -v g="$user" '$1 == g { print $3 }' /etc/group)" != "$gid" ]; then
   groupmod -g "$gid" "$user"
 fi
 if [ "$(id -u "$user")" != "$uid" ] || [ "$(id -g "$user")" != "$gid" ]; then
