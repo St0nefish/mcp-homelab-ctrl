@@ -5176,6 +5176,14 @@
                   "type": "object"
                 },
                 "type": "object"
+              },
+              "pull_budget_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "type": "object"

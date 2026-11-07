@@ -127,7 +127,7 @@ fs:
   allow_paths: ["/srv/**"]            # default-deny; the file tools may touch only these
 ```
 
-All bind, capability, snapshot and update options are documented in
+All bind, capability, image pull budget, snapshot and update options are documented in
 [`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). Start minimal and widen
 a node's policy only when a refusal tells you to.
 

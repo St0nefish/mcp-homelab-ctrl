@@ -1131,9 +1131,11 @@ the genuinely unusual:
   what a digest names. A pull that fails (`command_failed`, reason
   `image_pull_failed`) or prints no single digest (`internal`, reason
   `image_pull_digest`) refuses the operation before compose runs. All the
-  pulls of one operation share one deadline (`compose::PULL_BUDGET`, five
-  minutes; `limit_exceeded`, limit `image_pull_budget_ms`), so a stalled
-  registry holds the project's exclusive lock that long at most; a one-shot's
+  pulls of one operation share one deadline (the policy's
+  `compose.pull_budget_secs`: 15 minutes when absent, 1 second to 2 hours,
+  else the policy fails to load; `limit_exceeded`, limit
+  `image_pull_budget_ms`), so a stalled registry holds the project's
+  exclusive lock that long at most; a one-shot's
   own timeout covers its `run` only. A render
   that does not show the pin, or a proxy whose repository the project
   builds, is no vetted proxy: its socket mount is refused, and a

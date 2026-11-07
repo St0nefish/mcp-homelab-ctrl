@@ -114,7 +114,7 @@ Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular f
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
 packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`,
 `exec_into_privileged`, `roots`, `fs` allow and block lists and redact rules, `bind`,
-`compose` grants, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
+`compose` grants and pull budget, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
 rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 

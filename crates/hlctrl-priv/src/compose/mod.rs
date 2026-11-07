@@ -1094,16 +1094,16 @@ pub fn predicted_pins(
         .collect()
 }
 
-/// The longest all the `docker pull`s of one run's pins ([`pull_pins`]) may
-/// take together. They run under the project's exclusive lock, before the
-/// verb; a one-shot's own timeout covers its `run` only.
-pub const PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(5 * 60);
-
-/// The limit name of a [`PULL_BUDGET`] overrun (`limit_exceeded`).
+/// The limit name of an image pull budget overrun (`limit_exceeded`). The
+/// budget is all the `docker pull`s of one run's pins ([`pull_pins`]) together,
+/// the policy's `compose.pull_budget_secs`
+/// ([`crate::policy::Compose::pull_budget`]). They run under the project's
+/// exclusive lock, before the verb; a one-shot's own timeout covers its `run`
+/// only.
 pub const PULL_BUDGET_LIMIT: &str = "image_pull_budget_ms";
 
 /// `docker pull -- <name>`, once per image of `candidates`, all within one
-/// `budget` ([`PULL_BUDGET`] for a run): each service pinned to
+/// `budget` (the policy's pull budget for a run): each service pinned to
 /// `<repository>@<digest>`, the digest the registry served in that pull
 /// ([`image::pull_digest`]).
 ///

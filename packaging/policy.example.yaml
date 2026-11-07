@@ -113,7 +113,15 @@ bind:
 #               although they are not its project's own (external, created by
 #               hand, labelled with another project) or not a plain bridge
 #               (macvlan, ipvlan, a bridge on a named host bridge)
+#
+# pull_budget_secs: the longest, in whole seconds, all the image pulls of one
+# compose operation may take together (they run under the project's lock).
+# Absent, 900 (15 minutes). From 1 to 7200; zero, a negative or fractional
+# number, a string or anything above 7200 fails the policy load. An overrun
+# is limit_exceeded (image_pull_budget_ms). Raise it for slowly pulled images
+# (ML frameworks).
 compose:
+  pull_budget_secs: 1800
   grants:
     media-curator/whisper:
       image: ghcr.io/example/whisper-asr:1.4

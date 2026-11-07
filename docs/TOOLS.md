@@ -2712,11 +2712,13 @@ project's real files only.
 A pull that fails is `helper` kind `command_failed` with `reason:
 image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
 `helper` kind `internal` with `reason: image_pull_digest` (+`image`). The
-pulls of one operation share one five-minute budget (`PULL_BUDGET` in
-`hlctrl_priv::compose`), held under the project lock and not counted against
+pulls of one operation share one budget, the node policy's
+`compose.pull_budget_secs` (15 minutes when absent; 1 to 7200 seconds, else the
+policy fails to load), held under the project lock and not counted against
 a one-shot's `timeout`: a pull still running when it is spent is killed, and
 the operation is `helper` kind `limit_exceeded` with `limit:
-image_pull_budget_ms` (+`image`). An image too large to pull within it is
+image_pull_budget_ms` (+`image`, and `max`, the budget in milliseconds). An
+image too large to pull within it is
 pulled first with `pull` (no budget); the helper's own pull then only checks
 the tag. Any of these refuses the operation before compose runs.
 

@@ -265,11 +265,17 @@ pub struct ComposeSection {
     /// `project` key fails the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<GrantKey, CapGrant>,
+    /// `compose.pull_budget_secs`: the longest, in seconds, all the image
+    /// pulls of one compose operation may take together. Absent, 15
+    /// minutes; at least 1 and at most 7200 (two hours), else the load
+    /// fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_budget_secs: Option<u64>,
 }
 
 impl ComposeSection {
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty()
+        self.grants.is_empty() && self.pull_budget_secs.is_none()
     }
 }
 

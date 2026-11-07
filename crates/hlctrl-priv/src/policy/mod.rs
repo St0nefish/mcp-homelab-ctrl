@@ -109,6 +109,9 @@ pub enum PolicyError {
     },
     #[error("bind.classes: {name:?} is not a bind class (known: gpu, host-logs, host-metrics)")]
     UnknownClass { name: String },
+    /// `compose.pull_budget_secs` is zero or above [`MAX_PULL_BUDGET_SECS`].
+    #[error("compose.pull_budget_secs {value}: must be from 1 to {MAX_PULL_BUDGET_SECS} (seconds)")]
+    PullBudget { value: u64 },
     /// A `compose.grants` entry: a bare-project key, or an allowance that is
     /// not well formed (`field` names it).
     #[error("compose.grants[{key}]{field}: {rule}")]
@@ -433,9 +436,25 @@ impl Bind {
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compose {
     grants: BTreeMap<(ProjectName, ServiceName), CapGrant>,
+    pull_budget: Option<std::time::Duration>,
 }
 
+/// The pull budget of a compose operation when the policy sets no
+/// `compose.pull_budget_secs`: some images (ML frameworks) are tens of
+/// gigabytes.
+pub const DEFAULT_PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(15 * 60);
+
+/// The most `compose.pull_budget_secs` may name, in seconds (two hours): the
+/// pulls run under the project's exclusive lock.
+pub const MAX_PULL_BUDGET_SECS: u64 = 2 * 60 * 60;
+
 impl Compose {
+    /// The longest all the image pulls of one compose operation may take
+    /// together: `compose.pull_budget_secs`, or [`DEFAULT_PULL_BUDGET`].
+    pub fn pull_budget(&self) -> std::time::Duration {
+        self.pull_budget.unwrap_or(DEFAULT_PULL_BUDGET)
+    }
+
     /// The grant for exactly this `project/service`, if any. Nothing else
     /// applies to a service: there is no project-wide or global grant.
     pub fn grant(&self, project: &ProjectName, service: &ServiceName) -> Option<&CapGrant> {
@@ -447,6 +466,13 @@ impl Compose {
 const GRANT_IMAGE_MAX: usize = 512;
 
 fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
+    let pull_budget = compose
+        .pull_budget_secs
+        .map(|secs| match secs {
+            1..=MAX_PULL_BUDGET_SECS => Ok(std::time::Duration::from_secs(secs)),
+            value => Err(PolicyError::PullBudget { value }),
+        })
+        .transpose()?;
     let mut grants = BTreeMap::new();
     for (key, g) in &compose.grants {
         let refuse = |field: String, rule| PolicyError::ComposeGrant {
@@ -552,7 +578,10 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
         }
         grants.insert((project.clone(), service.clone()), g.clone());
     }
-    Ok(Compose { grants })
+    Ok(Compose {
+        grants,
+        pull_budget,
+    })
 }
 
 /// The longest CDI device name a grant may list.
@@ -1732,6 +1761,55 @@ pub(crate) mod tests {
             v["compose"] = bad.clone();
             assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
         }
+    }
+
+    #[test]
+    fn the_pull_budget_defaults_and_is_bounded() {
+        use std::time::Duration;
+        // Absent: fifteen minutes, and nothing serialized.
+        let p = policy(base()).unwrap();
+        assert_eq!(p.compose().pull_budget(), Duration::from_secs(15 * 60));
+        assert_eq!(DEFAULT_PULL_BUDGET, Duration::from_secs(900));
+        let v = serde_json::to_value(p.file()).unwrap();
+        assert!(v.get("compose").is_none());
+        // A budget alone is a section: it is kept and serialized.
+        for (secs, want) in [(1u64, 1u64), (1800, 1800), (MAX_PULL_BUDGET_SECS, 7200)] {
+            let p = with_compose(serde_json::json!({"pull_budget_secs": secs})).unwrap();
+            assert_eq!(p.compose().pull_budget(), Duration::from_secs(want));
+            let v = serde_json::to_value(p.file()).unwrap();
+            assert_eq!(v["compose"]["pull_budget_secs"], secs);
+        }
+        // Zero and anything above the maximum fail the load.
+        for secs in [0u64, MAX_PULL_BUDGET_SECS + 1, u64::MAX] {
+            let e = with_compose(serde_json::json!({"pull_budget_secs": secs})).unwrap_err();
+            assert!(
+                matches!(e, PolicyError::PullBudget { value } if value == secs),
+                "{secs}: {e:?}"
+            );
+            assert!(e.to_string().contains("pull_budget_secs"), "{e}");
+        }
+        // Negative, fractional, a duration string and a bool are not an
+        // integer count of seconds.
+        for bad in [
+            serde_json::json!(-1),
+            serde_json::json!(1.5),
+            serde_json::json!("15m"),
+            serde_json::json!("900"),
+            serde_json::json!(true),
+        ] {
+            let mut v = base();
+            v["compose"] = serde_json::json!({"pull_budget_secs": bad});
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
+        }
+        // The budget travels with the grants through `meta.policy_get`.
+        let p = with_compose(serde_json::json!({
+            "pull_budget_secs": 60,
+            "grants": {"net/vpn": {"host_network": true}}
+        }))
+        .unwrap();
+        let v = serde_json::to_value(p.file()).unwrap();
+        assert_eq!(v["compose"]["pull_budget_secs"], 60);
+        assert!(v["compose"]["grants"]["net/vpn"].is_object());
     }
 
     #[test]

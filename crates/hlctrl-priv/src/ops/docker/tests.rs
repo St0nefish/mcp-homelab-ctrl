@@ -3980,6 +3980,47 @@ fn the_pulls_of_one_run_share_one_budget() {
     assert!(fx.runs().is_empty(), "no pull started");
 }
 
+/// The budget of a run's pulls is the policy's `compose.pull_budget_secs`
+/// (15 minutes when absent): a run whose pull outlasts a 1 s budget is refused
+/// `limit_exceeded` at 1000 ms, before compose runs, and the same pull
+/// completes under the default.
+#[test]
+fn the_pull_budget_of_a_run_is_the_policys() {
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    let up = |policy: &str| -> Option<(Fx, Value)> {
+        let fx = Fx::with_policy(true, policy)?;
+        if !fx.locks_ok {
+            return None;
+        }
+        fx.set_config(
+            json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+                .to_string(),
+        );
+        set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
+        std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
+        let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+        Some((fx, r))
+    };
+    let Some((fx, r)) = up("compose:\n  pull_budget_secs: 1\n") else {
+        return;
+    };
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+    assert_eq!(
+        r["error"]["data"]["limit"],
+        crate::compose::PULL_BUDGET_LIMIT,
+        "{r}"
+    );
+    assert_eq!(r["error"]["data"]["max"], 1000, "{r}");
+    assert_eq!(r["error"]["data"]["image"], tag, "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+
+    let Some((_, r)) = up("") else { return };
+    assert_eq!(ok(&r)["exit_code"], 0, "default budget: {r}");
+}
+
 /// A grant's pinned image is judged as the helper pins it: admitted when
 /// the render shows the pin of the granted name (the report predicts it),
 /// `capability:image_unverified` when it does not.
