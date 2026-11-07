@@ -114,7 +114,10 @@ and disagree resolve to `required`.
   client received the answer: a client that disconnects does not stop the handler, so
   that case is also logged as `completed`. What became of the response stream is the
   `mcp response ended` line, one per MCP HTTP request that passes authentication (a
-  connection closed before the response headers exist logs nothing), with the same
+  connection closed before the response headers exist logs nothing). The line wraps
+  the request body limit, so a request the limit refuses (`413`, or `400` when the body
+  does not arrive) is logged too, and `to_headers_ms` and `elapsed_ms` count the time
+  spent reading the body. It has the same
   `session` (an `initialize` takes the new session's id from its answer) and the
   fields `method`, `path`, `status`, `to_headers_ms`, `elapsed_ms`, `bytes` and `ending`:
   `complete` (the stream ran to its end), `peer_dropped` (it was dropped first: whatever

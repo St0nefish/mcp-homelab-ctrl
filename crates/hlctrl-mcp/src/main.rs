@@ -6162,25 +6162,34 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
 }
 
 /// `route` (an MCP route) with a request for an ended session answered `404`
-/// ([`session_gone::dead_session_is_gone`]) and every response logged when it
-/// ends ([`mcp_trace::trace`]).
-fn observe_mcp_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
-    route
-        .layer(axum::middleware::from_fn(
-            session_gone::dead_session_is_gone,
-        ))
-        .layer(axum::middleware::from_fn(mcp_trace::trace))
+/// ([`session_gone::dead_session_is_gone`]). Innermost: it sees only the MCP
+/// service's own responses, never the body limit's.
+fn session_gone_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
+    route.layer(axum::middleware::from_fn(
+        session_gone::dead_session_is_gone,
+    ))
 }
 
-/// `router` (the operator's MCP service as its fallback) with the same layers
-/// as [`observe_mcp_route`]. Added before the auth layers, so it runs after
-/// them: a request they refuse is not traced.
-fn observe_mcp_router(router: Router) -> Router {
-    router
-        .layer(axum::middleware::from_fn(
-            session_gone::dead_session_is_gone,
-        ))
-        .layer(axum::middleware::from_fn(mcp_trace::trace))
+/// `router` (the operator's MCP service as its fallback) with the same layer
+/// as [`session_gone_route`].
+fn session_gone_router(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(
+        session_gone::dead_session_is_gone,
+    ))
+}
+
+/// `route` (an MCP route) with every response logged when it ends
+/// ([`mcp_trace::trace`]). It wraps the body limit ([`limit_mcp_route`]), so a
+/// request the limit refuses (413, 400) is logged too and the timings include
+/// reading the body.
+fn trace_mcp_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
+    route.layer(axum::middleware::from_fn(mcp_trace::trace))
+}
+
+/// `router` with the same layer as [`trace_mcp_route`]. Added before the auth
+/// layers, so it runs after them: a request they refuse is not traced.
+fn trace_mcp_router(router: Router) -> Router {
+    router.layer(axum::middleware::from_fn(mcp_trace::trace))
 }
 
 /// Mount `service` (every method, its body bounded at [`MCP_MAX_BODY`]) at
@@ -6207,7 +6216,7 @@ fn grant_router(
     Router::new()
         .route(
             principal::GRANT_PATH,
-            limit_mcp_route(observe_mcp_route(service), MCP_MAX_BODY),
+            trace_mcp_route(limit_mcp_route(session_gone_route(service), MCP_MAX_BODY)),
         )
         .route(
             audit::FORGE_LOG_PATH,
@@ -6236,7 +6245,7 @@ fn assemble_router(protected: Router, unauthenticated: Router, auth: AuthLayer) 
     metadata_router(oauth)
         .merge(unauthenticated)
         .merge(apply_auth_layer(
-            limit_mcp_router(protected, MCP_MAX_BODY),
+            trace_mcp_router(limit_mcp_router(protected, MCP_MAX_BODY)),
             auth,
         ))
 }
@@ -7090,7 +7099,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
     let app = assemble_router(
-        observe_mcp_router(Router::new().fallback_service(http_service)),
+        session_gone_router(Router::new().fallback_service(http_service)),
         unauthenticated,
         auth,
     );
@@ -8897,6 +8906,107 @@ mod tests {
             let ok = tools_list_request(path, "localhost", None, Some(token));
             assert_eq!(raw_status(&server.base, &ok).await, 200, "{path}");
         }
+    }
+
+    /// A `tracing` writer that appends everything to one shared buffer.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().expect("log").extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    /// The body limit sits inside the response tracing on both routes: an
+    /// authenticated request it refuses with 413 still logs one `mcp response
+    /// ended` line carrying that status, and a request refused by
+    /// authentication logs none.
+    #[tokio::test]
+    async fn a_413_from_the_body_limit_is_traced_on_both_routes() {
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::INFO)
+            .finish();
+        // Thread-local, and the test runtime is single-threaded, so the
+        // server's tasks log into `logs`.
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let f = GrantFixture::new().await;
+        let minted = f.mint("trace", chrono::Duration::hours(1)).await;
+        let dir = tempfile::tempdir().expect("tempdir");
+        std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
+        let mcp = || {
+            StreamableHttpService::new(
+                || Ok(WhoAmI),
+                Arc::new(LocalSessionManager::default()),
+                http_config(&HostPolicy::Any)
+                    .with_stateful_mode(false)
+                    .with_json_response(true),
+            )
+        };
+        let app = assemble_router(
+            session_gone_router(Router::new().fallback_service(mcp())),
+            unauthenticated_routes(dir.path())
+                .merge(f.grant_router(axum::routing::any_service(mcp()))),
+            test_auth(Some(TOKEN), None),
+        );
+        let server = serve(app).await;
+        let oversize = |path: &str, token: &str| {
+            format!(
+                "POST {path} HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n\
+                 Accept: application/json, text/event-stream\r\nConnection: close\r\n\
+                 Authorization: Bearer {token}\r\nContent-Length: {}\r\n\r\n{{",
+                MCP_MAX_BODY + 1
+            )
+            .into_bytes()
+        };
+        let grant = minted.token.expose().to_string();
+        let ended = |path: &str, status: u16| {
+            String::from_utf8_lossy(&logs.0.lock().expect("log"))
+                .lines()
+                .filter(|l| {
+                    l.contains("mcp response ended")
+                        && l.contains(&format!("path={path}"))
+                        && l.contains(&format!("status={status}"))
+                })
+                .count()
+        };
+        for (path, token) in [("/mcp", TOKEN), (principal::GRANT_PATH, grant.as_str())] {
+            assert_eq!(
+                raw_status(&server.base, &oversize(path, token)).await,
+                413,
+                "{path}"
+            );
+            // The line is written when the response body is dropped, which
+            // follows the client reading the status.
+            for _ in 0..50 {
+                if ended(path, 413) > 0 {
+                    break;
+                }
+                tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            }
+            assert_eq!(ended(path, 413), 1, "{path}: one trace line for the 413");
+        }
+        assert_eq!(
+            raw_status(&server.base, &oversize("/mcp", "wrong")).await,
+            401
+        );
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(ended("/mcp", 401), 0, "a refused credential is not traced");
     }
 
     /// A chunked body (no `Content-Length`) that grows past the limit is
