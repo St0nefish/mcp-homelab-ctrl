@@ -821,13 +821,21 @@ the real path. Names fold case.
 | `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses. `secret.copy` reads a source here, and its value never leaves the helper |
 | `secret_name` | `.htpasswd`, `acme.json`; extensions `p12`, `pfx` (binary key stores a sniff does not parse) | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
 | `secret_content` | a regular file whose bytes hold a PEM private-key block: a `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY` (plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's `PRIVATE KEY BLOCK`), any case, at any offset, whatever the name. Sniffed by the op on at most 1 MiB (`floor::SNIFF_MAX_BYTES`, the largest file any op returns whole) | `file.read` refuses; `file.write` over it is `denied` whatever `expect` says; `file.remove` with a sha256 expectation is `denied`, with `expect.any` it removes; `file.rename` of it is `denied` (a larger file is renamed unjudged: no op returns it). `dir.list` does not sniff and shows full metadata. A file an `fs.redact` rule covers is exempt for `file.read` and `file.write`: the controller masks it before anything is shown |
-| `snapshot_dir` | any component `.zfs` or `.snapshots` | every path operation refuses (`btrfs.subvolume_show` is the one exception, for inspecting a pre-op snapshot) |
-| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses (the bind check's docker-state exception, §8.5, is the one exception: a read-only mount of image or container state by one granted service) |
+| `snapshot_dir` | any component `.zfs` or `.snapshots` | every mutating path operation refuses, for every caller; a read or listing refuses for a tenant only, so an admin reads inside a snapshot (`btrfs.subvolume_show` is the one exception for a tenant, for inspecting a pre-op snapshot) |
+| `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`,
-or when its source holds a private key (`secret_content`). Every rule applies
-to every caller role alike. A certificate (`CERTIFICATE` blocks only), a
+or when its source holds a private key (`secret_content`). Which rule binds
+which caller, in which direction, is one const table
+(`hlctrl_priv::floor::refuses`): every rule binds every caller role alike
+except the reads of `snapshot_dir` and `docker_system`, which bind a tenant
+only. A rule lifted for an admin gives way to the next that matches, so a
+secret inside a snapshot is still `secret_dir`. An admin's read inside the
+policy roots also needs no `fs.allow_paths` entry (`block_paths` and
+`/run/secrets` still refuse it; `guard::RuleSet::evaluate_read_admin`), and a
+`block_paths` entry covering a live path covers its snapshot copies too
+(`floor::snapshot_live_paths`). A certificate (`CERTIFICATE` blocks only), a
 `PUBLIC KEY` and an `id_*.pub` are not on the floor. The controller applies the
 path rules (`secret_dir`, `secret_name`, `snapshot_dir`) with the helper's own
 functions (`hlctrl_core::files::secrets::read_denied` over `hlctrl_priv::floor`),
@@ -911,16 +919,21 @@ authoritative; the controller's copy is an early error only.
    root directory fd opened at startup with `RESOLVE_BENEATH |
    RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS`. Symlinks are refused, never
    followed; hardlinked files (`nlink > 1`) are never mutated; a policy root
-   itself is never created, changed, renamed or removed. The path the policy
+   itself is never created, renamed or removed, and a tenant never changes it
+   (`root_itself`; an admin may set its owner, group or mode). The path the policy
    checks is `root.path + "/" + rel`, which, because no symlink was followed, is
    the real path. A path outside every root cannot be expressed.
 3. **The compiled-in floor** (§7.1), checked on the resolved path.
 
 A path is permitted only when it lies beneath a root, is allowed by
-`fs.allow_paths`, is not covered by `fs.block_paths`, and clears the floor.
-Reads and writes use the same rule: root ownership of a file does not stop a
-read, and a read of an unlisted path is refused. With no `fs` mapping nothing
-is readable or writable. Dataset operations use the dataset lists (§8.2).
+`fs.allow_paths` (an admin's read excepted), is not covered by
+`fs.block_paths`, and clears the floor rules that bind the caller (§7.1). For
+a tenant, reads and writes use the same rule: root ownership of a file does
+not stop a read, and a read of an unlisted path is refused. An admin's read
+needs no `fs.allow_paths` entry: anywhere beneath a root, outside
+`fs.block_paths` and the floor, it is permitted. With no `fs` mapping nothing
+is writable, and nothing is readable by a tenant. Dataset operations use the
+dataset lists (§8.2).
 
 ### 8.2 Evaluation rules
 

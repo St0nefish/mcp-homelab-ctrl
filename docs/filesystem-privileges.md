@@ -457,6 +457,18 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   private-key block (`secret_content`). `file.write` and `file.remove` read the content
   they compare against anyway; `file.rename` reads its source for the sniff, under the
   project lock, and nothing else. No privilege beyond the file ops' own is needed.
+- The path ops (`path.*`, `dir.*`, `file.*`) read as root, so the caller's role decides
+  what they may read inside the policy roots (`hlctrl_priv::floor::refuses`). A tenant reads
+  only what `fs.allow_paths` admits, never inside a snapshot directory (`.zfs`,
+  `.snapshots`) or dockerd's `docker/system` tree. An admin reads anywhere inside the
+  roots outside `fs.block_paths`, snapshot directories and `docker/system` included:
+  reading a ZFS snapshot through `.zfs/snapshot` or dockerd's layer store needs no
+  privilege beyond the root the helper already has, and changes nothing. Writes there are
+  refused for every caller (a `mkdir` or `rmdir` under `.zfs/snapshot` creates or destroys a
+  snapshot), and so is every op on `/run/secrets` and every read of secret content
+  (`secret_dir`, `secret_name`, `secret_content`). A tenant never changes a policy root
+  itself (`root_itself`); an admin may set its owner, group or mode, and no op creates,
+  renames or removes one.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this

@@ -28,7 +28,7 @@ use std::sync::Arc;
 use serde_json::Value;
 
 use crate::exec::Programs;
-use crate::floor::{FloorEffect, FloorRule, floor_for};
+use crate::floor::{FloorEffect, FloorRule, floor_binding};
 use crate::fsops::FsOpError;
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::{RootFd, Roots};
@@ -42,6 +42,7 @@ use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::{LockName, PathRef, Stat};
 use crate::server::{Dispatcher, PeerPolicy, PolicyLoadError, PolicySource, StaticPolicy};
+use caller::{Caller, CallerKind};
 use project::ProjectResolver;
 
 /// Everything a handler needs, built once per process.
@@ -175,8 +176,9 @@ pub fn helper_error(e: FsOpError, target: &str) -> HelperError {
 // ---------------------------------------------------------------------------
 
 /// A path that passed the root lookup, the policy and the refuse-everything
-/// floor rules. A write-only floor rule ([`FloorEffect::WriteOnly`]) is
-/// carried for the op to apply its own semantics to.
+/// floor rules that bind its caller. A write-only floor rule
+/// ([`FloorEffect::WriteOnly`]) is carried for the op to apply its own
+/// semantics to.
 pub struct Checked<'a> {
     pub root: &'a RootFd,
     pub abs: NormPath,
@@ -208,17 +210,20 @@ impl Checked<'_> {
     }
 }
 
-/// Look `path.root` up, build the real path, evaluate `fs.allow_paths` minus
-/// `fs.block_paths` (closed fallthrough, §5.3) and the floor.
+/// Look `path.root` up, build the real path, evaluate the path policy
+/// ([`path_decision`]) and the floor rules that bind `caller`
+/// ([`floor_binding`]).
 ///
 /// # Errors
 ///
 /// `not_found` for an unknown root; `denied` with the rule id for a policy
-/// block, the default deny, or a refuse-everything floor rule.
+/// block, the default deny, a refuse-everything floor rule, or a tenant's
+/// mutation of the root itself (`root_itself`).
 pub fn check<'a>(
     rt: &'a Runtime,
     path: &PathRef,
     op: Operation,
+    caller: &Caller,
 ) -> Result<Checked<'a>, HelperError> {
     let root = rt.roots.get(&path.root).ok_or_else(|| {
         HelperError::new(
@@ -227,9 +232,11 @@ pub fn check<'a>(
         )
         .with("target", path.root.as_str())
     })?;
-    // The root itself (`rel: "."`) is for reading only: no op may create,
-    // change, rename or remove a policy root.
-    if path.rel.is_root() && op.is_mutating() {
+    // The root itself (`rel: "."`) is for reading only, for a tenant. An
+    // admin may change its attributes; no op can create, rename or remove
+    // it, because each of those locates its target in a parent beneath the
+    // root, which the root has not (`locate`).
+    if path.rel.is_root() && op.is_mutating() && caller.kind() == CallerKind::Tenant {
         return Err(denied(
             "root_itself",
             &root.path.to_string(),
@@ -245,7 +252,23 @@ pub fn check<'a>(
         abs,
         &path.rel.components().collect::<Vec<_>>(),
         op,
+        caller,
     )
+}
+
+/// The path policy's decision on `abs`, beneath a policy root, for `op` by
+/// a `caller` of this kind: `fs.allow_paths` minus `fs.block_paths` with the
+/// closed fallthrough (§5.3); for an admin's read, without the fallthrough
+/// and without the compiled-in blocks the floor lifts for it
+/// ([`crate::guard::RuleSet::evaluate_read_admin`]).
+pub fn path_decision(rt: &Runtime, abs: &NormPath, op: Operation, caller: CallerKind) -> Decision {
+    let rules = rt.policy.path_rules();
+    match (caller, op.is_mutating()) {
+        (CallerKind::Admin, false) => rules.evaluate_read_admin(Target::Path(abs), op),
+        (CallerKind::Admin, true) | (CallerKind::Tenant, _) => {
+            rules.evaluate_closed(Target::Path(abs), op)
+        }
+    }
 }
 
 /// [`check`] for a path already joined to its root.
@@ -255,12 +278,9 @@ pub fn check_abs<'a>(
     abs: NormPath,
     rel_components: &[&str],
     op: Operation,
+    caller: &Caller,
 ) -> Result<Checked<'a>, HelperError> {
-    match rt
-        .policy
-        .path_rules()
-        .evaluate_closed(Target::Path(&abs), op)
-    {
+    match path_decision(rt, &abs, op, caller.kind()) {
         Decision::Allow => {}
         Decision::Deny(reason) => {
             let rule = match (reason.source, reason.pattern.as_deref()) {
@@ -277,7 +297,7 @@ pub fn check_abs<'a>(
         }
     }
     let project_rel = root.projects.then_some(rel_components);
-    let floor = floor_for(&abs, project_rel);
+    let floor = floor_binding(&abs, project_rel, op, caller.kind());
     if let Some(rule) = floor
         && rule.effect() == FloorEffect::Refuse
     {

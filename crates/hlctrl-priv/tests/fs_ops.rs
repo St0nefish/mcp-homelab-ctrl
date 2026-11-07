@@ -302,6 +302,17 @@ fn pref(root: &str, rel: &str) -> Value {
     json!({"path": {"root": root, "rel": rel}})
 }
 
+/// The wire role of a tenant confined to `projects`.
+fn tenant(projects: &[&str]) -> Value {
+    json!({"tenant": {"projects": projects}})
+}
+
+/// `params` with `role` set to a tenant confined to no project.
+fn as_tenant(mut params: Value) -> Value {
+    params["role"] = tenant(&[]);
+    params
+}
+
 /// A PEM private key, as a test file's content (`secret_content`).
 fn key_pem(label: &str) -> String {
     format!("-----BEGIN {label}-----\nMHcCAQEEIA==\n-----END {label}-----\n")
@@ -404,28 +415,188 @@ fn unknown_root_is_not_found() {
 #[test]
 fn policy_block_and_default_deny_name_their_rule() {
     let Some(fx) = Fx::new() else { return };
-    let r = fx.call("path.resolve", pref("data", "blocked/x"));
-    assert_eq!(kind(&r), "denied");
-    assert_eq!(data(&r, "rule"), "block_paths");
-    assert_eq!(
-        data(&r, "target"),
-        fx.path("data/blocked/x").to_str().unwrap()
-    );
+    for params in [
+        pref("data", "blocked/x"),
+        as_tenant(pref("data", "blocked/x")),
+    ] {
+        let r = fx.call("path.resolve", params);
+        assert_eq!(kind(&r), "denied", "{r}");
+        assert_eq!(data(&r, "rule"), "block_paths");
+        assert_eq!(
+            data(&r, "target"),
+            fx.path("data/blocked/x").to_str().unwrap()
+        );
+    }
 
-    // `other` is a root with no allow rule: closed fallthrough (§5.3).
-    let r = fx.call("path.resolve", pref("other", "x"));
+    // `other` is a root with no allow rule: closed fallthrough (§5.3), for a
+    // tenant's read.
+    let r = fx.call("path.resolve", as_tenant(pref("other", "x")));
     assert_eq!(kind(&r), "denied");
     assert_eq!(data(&r, "rule"), "allow_paths");
 }
 
+/// Inside the roots an admin reads without an allow entry (H4.1); a block
+/// still binds it (H4.3), and its writes still need an allow entry.
 #[test]
-fn snapshot_directories_are_refused_by_the_floor() {
+fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("other/f"), b"hello").unwrap();
+    std::fs::write(fx.path("data/blocked/y"), b"hidden").unwrap();
+    let read =
+        |root: &str, rel: &str| json!({"path": {"root": root, "rel": rel}, "max_bytes": 100});
+
+    // `other` has no allow entry: an admin reads it, a tenant does not.
+    let r = fx.call("file.read", read("other", "f"));
+    assert_eq!(result(&r)["size"], 5, "{r}");
+    let r = fx.call("path.stat", pref("other", "f"));
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call("dir.list", json!({"path": {"root": "other", "rel": "."}}));
+    assert_eq!(result(&r)["entries"][0]["rel"], "f", "{r}");
+    for (method, params) in [
+        ("file.read", read("other", "f")),
+        ("path.stat", pref("other", "f")),
+        ("dir.list", json!({"path": {"root": "other", "rel": "."}})),
+    ] {
+        let r = fx.call(method, as_tenant(params));
+        assert_eq!(kind(&r), "denied", "{method}: {r}");
+        assert_eq!(data(&r, "rule"), "allow_paths", "{method}");
+    }
+
+    // An admin's write there still needs an allow entry.
+    let r = fx.write("other", "g", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_paths");
+    assert!(!fx.path("other/g").exists());
+
+    // `block_paths` binds an admin's read and listing.
+    let r = fx.call("file.read", read("data", "blocked/y"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+    let r = fx.call("dir.list", json!({"path": {"root": "data", "rel": "."}}));
+    let rels: Vec<&str> = result(&r)["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert!(!rels.contains(&"blocked"), "{rels:?}");
+    assert_eq!(result(&r)["hidden"], 1, "{r}");
+}
+
+#[test]
+fn snapshot_directories_are_refused_to_a_tenant() {
     let Some(fx) = Fx::new() else { return };
     for rel in [".zfs/snapshot/x", "sub/.snapshots", ".snapshots/a/b"] {
-        let r = fx.call("path.resolve", pref("data", rel));
+        let r = fx.call("path.resolve", as_tenant(pref("data", rel)));
         assert_eq!(kind(&r), "denied", "{rel}: {r}");
         assert_eq!(data(&r, "rule"), "snapshot_dir", "{rel}");
     }
+}
+
+/// An admin reads and lists inside a snapshot directory (H4.5) and
+/// dockerd's `docker/system` tree (H4.6); no caller writes to either, a
+/// tenant reads neither, and a secret inside a snapshot stays floored.
+#[test]
+fn an_admin_reads_snapshots_and_docker_state_and_writes_neither() {
+    let Some(fx) = Fx::new() else { return };
+    for dir in [
+        "data/.zfs/snapshot/s1",
+        "data/docker/system/layer",
+        "apps/.zfs/snapshot/s1/web/secrets",
+    ] {
+        std::fs::create_dir_all(fx.path(dir)).unwrap();
+    }
+    std::fs::write(fx.path("data/.zfs/snapshot/s1/f"), b"past").unwrap();
+    std::fs::write(fx.path("data/docker/system/layer/f"), b"layer").unwrap();
+    std::fs::write(fx.path("apps/.zfs/snapshot/s1/web/secrets/pw"), b"CANARY").unwrap();
+    let read = |rel: &str| json!({"path": {"root": "data", "rel": rel}, "max_bytes": 100});
+
+    for (rel, rule, size) in [
+        (".zfs/snapshot/s1/f", "snapshot_dir", 4),
+        ("docker/system/layer/f", "docker_system", 5),
+    ] {
+        let r = fx.call("file.read", read(rel));
+        assert_eq!(result(&r)["size"], size, "{rel}: {r}");
+        let r = fx.call("path.stat", pref("data", rel));
+        assert!(r.get("result").is_some(), "{rel}: {r}");
+        let dir = rel.rsplit_once('/').unwrap().0;
+        let r = fx.call("dir.list", json!({"path": {"root": "data", "rel": dir}}));
+        assert_eq!(result(&r)["entries"][0]["rel"], "f", "{dir}: {r}");
+
+        // A tenant reads none of it.
+        for (method, params) in [
+            ("file.read", read(rel)),
+            ("path.stat", pref("data", rel)),
+            ("dir.list", json!({"path": {"root": "data", "rel": dir}})),
+        ] {
+            let r = fx.call(method, as_tenant(params));
+            assert_eq!(kind(&r), "denied", "{method} {rel}: {r}");
+            assert_eq!(data(&r, "rule"), rule, "{method} {rel}");
+        }
+
+        // No caller writes there.
+        let new = format!("{dir}/new");
+        let r = fx.write("data", &new, b"x", json!({"absent": true}));
+        assert_eq!(kind(&r), "denied", "{new}: {r}");
+        assert_eq!(data(&r, "rule"), rule, "{new}");
+        let r = fx.call("dir.create", pref("data", &format!("{dir}/d")));
+        assert_eq!(data(&r, "rule"), rule, "dir.create {dir}: {r}");
+        let r = fx.call(
+            "file.remove",
+            json!({"path": {"root": "data", "rel": rel}, "expect": {"any": true}}),
+        );
+        assert_eq!(data(&r, "rule"), rule, "file.remove {rel}: {r}");
+        let r = fx.call(
+            "file.attrs",
+            json!({"path": {"root": "data", "rel": rel}, "mode": 0o600}),
+        );
+        assert_eq!(data(&r, "rule"), rule, "file.attrs {rel}: {r}");
+        assert!(fx.path(&format!("data/{rel}")).exists());
+        assert!(!fx.path(&format!("data/{new}")).exists());
+    }
+
+    // The listing of a root shows an admin the snapshot directory and hides
+    // it from a tenant.
+    let names = |r: &Value| -> Vec<String> {
+        result(r)["entries"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|e| e["rel"].as_str().unwrap().to_string())
+            .collect()
+    };
+    let r = fx.call("dir.list", json!({"path": {"root": "data", "rel": "."}}));
+    assert!(names(&r).iter().any(|n| n == ".zfs"), "{r}");
+    assert!(names(&r).iter().any(|n| n == "docker"), "{r}");
+    let r = fx.call(
+        "dir.list",
+        as_tenant(json!({"path": {"root": "data", "rel": "docker"}, "depth": 2})),
+    );
+    assert!(names(&r).is_empty(), "{r}");
+    assert_eq!(result(&r)["hidden"], 1, "{r}");
+
+    // A snapshot copy of a blocked path is blocked for an admin too.
+    std::fs::create_dir_all(fx.path("data/.zfs/snapshot/s1/blocked")).unwrap();
+    std::fs::write(fx.path("data/.zfs/snapshot/s1/blocked/x"), b"old").unwrap();
+    let r = fx.call("file.read", read(".zfs/snapshot/s1/blocked/x"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "data", "rel": ".zfs/snapshot/s1"}}),
+    );
+    assert!(!names(&r).iter().any(|n| n == "blocked"), "{r}");
+
+    // A secret inside a snapshot stays floored for an admin: the lifted
+    // `snapshot_dir` gives way to `secret_dir`.
+    let r = fx.call(
+        "file.read",
+        json!({"path": {"root": "apps", "rel": ".zfs/snapshot/s1/web/secrets/pw"},
+               "max_bytes": 100}),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_dir");
+    assert!(!r.to_string().contains("CANARY"));
 }
 
 // ---------------------------------------------------------------------------
@@ -450,7 +621,7 @@ fn list_hides_blocked_and_unrepresentable_entries_and_recurses_to_depth() {
     )
     .unwrap();
 
-    // `.` is the root itself (the_root_itself_is_readable_and_never_mutable);
+    // `.` is the root itself (the_root_itself_is_readable_and_never_mutable_by_a_tenant);
     // `./d` is not a RelPath.
     let r = fx.call("dir.list", pref("data", "./d"));
     assert_eq!(kind(&r), "schema");
@@ -555,7 +726,7 @@ fn list_of_a_project_hides_blocked_and_floors_secrets() {
 
     let r = fx.call(
         "dir.list",
-        json!({"path": {"root": "apps", "rel": "web"}, "depth": 2}),
+        json!({"path": {"root": "apps", "rel": "web"}, "depth": 2, "role": tenant(&["web"])}),
     );
     let r = result(&r);
     let rels: Vec<&str> = r["entries"]
@@ -578,6 +749,25 @@ fn list_of_a_project_hides_blocked_and_floors_secrets() {
     }
     let f = &r["entries"][0];
     assert_eq!(f["uid"], own_uid());
+
+    // An admin is shown `.zfs`; the secrets floor still redacts.
+    let r = fx.call(
+        "dir.list",
+        json!({"path": {"root": "apps", "rel": "web"}, "depth": 2}),
+    );
+    let r = result(&r);
+    let rels: Vec<&str> = r["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|e| e["rel"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        rels,
+        [".zfs", "compose.yml", "secrets", "secrets/db_password"]
+    );
+    assert_eq!(r["hidden"], 1);
+    assert!(r["entries"][3].get("mode").is_none_or(Value::is_null));
 }
 
 #[test]
@@ -746,10 +936,11 @@ fn write_creates_with_defaults_then_edits_under_cas() {
     assert!(!fx.path("data/g").exists());
 }
 
-/// `rel: "."` names the root itself, for read-only ops; every mutation of
-/// it is refused before anything is touched.
+/// `rel: "."` names the root itself, for read-only ops by a tenant: every
+/// tenant mutation of it is refused before anything is touched. An admin
+/// may change its attributes (H4.4); no op can create, rename or remove it.
 #[test]
-fn the_root_itself_is_readable_and_never_mutable() {
+fn the_root_itself_is_readable_and_never_mutable_by_a_tenant() {
     let Some(fx) = Fx::new() else { return };
     std::fs::write(fx.path("data/f"), b"x").unwrap();
     let root = json!({"root": "data", "rel": "."});
@@ -789,12 +980,26 @@ fn the_root_itself_is_readable_and_never_mutable() {
             json!({"from": {"root": "data", "rel": "f"}, "to": root}),
         ),
     ] {
-        let r = fx.call(method, params.clone());
+        let r = fx.call(method, as_tenant(params.clone()));
         assert_eq!(kind(&r), "denied", "{method} {params}: {r}");
         assert_eq!(data(&r, "rule"), "root_itself", "{method}: {r}");
+
+        // An admin passes `root_itself`; only `file.attrs` acts on the root,
+        // every other op finds no parent to locate it in.
+        if method != "file.attrs" {
+            let r = fx.call(method, params.clone());
+            assert!(r.get("error").is_some(), "admin {method} {params}: {r}");
+            assert_ne!(data(&r, "rule"), "root_itself", "admin {method}: {r}");
+        }
     }
     assert!(fx.path("data/f").exists());
+    assert!(!fx.path("data/moved").exists());
     assert_eq!(mode_of(&fx.path("data")) & 0o777, 0o755);
+
+    // An admin changes the root's own attributes.
+    let r = fx.call("file.attrs", json!({"path": root, "mode": 0o750}));
+    assert_eq!(result(&r)["after"]["mode"], 0o750, "{r}");
+    assert_eq!(mode_of(&fx.path("data")) & 0o777, 0o750);
 
     // Only the whole value is the root: `.` as a component stays refused.
     for bad in ["./f", "f/.", "", "/"] {
@@ -2075,10 +2280,10 @@ fn floors_and_blocks_fold_case() {
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_dir");
 
-    let r = fx.call("path.resolve", pref("data", ".ZFS/snapshot/x"));
+    let r = fx.call("path.resolve", as_tenant(pref("data", ".ZFS/snapshot/x")));
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "snapshot_dir");
-    let r = fx.call("path.resolve", pref("data", "BLOCKED/x"));
+    let r = fx.call("path.resolve", as_tenant(pref("data", "BLOCKED/x")));
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "block_paths");
 }

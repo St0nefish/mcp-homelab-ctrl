@@ -44,6 +44,23 @@ impl Role {
     pub fn tenant(projects: ProjectSet) -> Self {
         Role::Tenant(Box::new(TenantRole::new(projects, Allowance::default())))
     }
+
+    /// Which kind of caller this is, without its scope.
+    pub fn kind(&self) -> CallerKind {
+        match self {
+            Role::Admin => CallerKind::Admin,
+            Role::Tenant(_) => CallerKind::Tenant,
+        }
+    }
+}
+
+/// Which kind of caller a request serves, without its scope: what the
+/// compiled-in floor table ([`crate::floor::refuses`]) is keyed on. Never on
+/// the wire; [`Role`] is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum CallerKind {
+    Admin,
+    Tenant,
 }
 
 /// A tenant's scope: the projects it may touch, and what it may use outside

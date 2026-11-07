@@ -30,30 +30,15 @@ use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
-    d.register::<FileRead, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        read(&r, ctx, p)
-    });
+    d.register::<FileRead, _>(move |ctx, p| read(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileWrite, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        write(&r, ctx, p)
-    });
+    d.register::<FileWrite, _>(move |ctx, p| write(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileAttrs, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        attrs(&r, ctx, p)
-    });
+    d.register::<FileAttrs, _>(move |ctx, p| attrs(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileRemove, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        remove(&r, ctx, p)
-    });
+    d.register::<FileRemove, _>(move |ctx, p| remove(&r, ctx, p));
     let r = rt.clone();
-    d.register::<FileRename, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        rename(&r, ctx, p)
-    });
+    d.register::<FileRename, _>(move |ctx, p| rename(&r, ctx, p));
 }
 
 /// `denied` for a read of write-only content (§8).
@@ -94,7 +79,7 @@ fn read(
     ctx: &mut CallContext<'_>,
     p: FileReadParams,
 ) -> Result<FileReadResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let c = check(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     refuse_read(&c, "file.read")?;
     let target = c.target();
     let (fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
@@ -354,7 +339,7 @@ fn write(
     ctx: &mut CallContext<'_>,
     p: FileWriteParams,
 ) -> Result<FileWriteResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     if c.floor == Some(FloorRule::SecretDir) {
         return Err(denied(
             FloorRule::SecretDir.id(),
@@ -419,7 +404,7 @@ fn attrs(
             "at least one of owner, group or mode is required",
         ));
     }
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // The lock first, then the resolution it protects (as file.write).
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
@@ -494,7 +479,7 @@ fn remove(
     ctx: &mut CallContext<'_>,
     p: FileRemoveParams,
 ) -> Result<Mutated, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // On a read-floored file, `any` is the only form: a sha256 comparison
     // would be a content oracle.
@@ -569,8 +554,8 @@ fn rename(
     if p.from.root != p.to.root {
         return Err(schema("to", "from and to must name the same root"));
     }
-    let from = check(rt, &p.from, Operation::Mutate)?;
-    let to = check(rt, &p.to, Operation::Mutate)?;
+    let from = check(rt, &p.from, Operation::Mutate, &Caller::of(&p.role))?;
+    let to = check(rt, &p.to, Operation::Mutate, &Caller::of(&p.role))?;
     let from_target = from.target();
     let to_target = to.target();
     // Secrets are never renamed (§8): a read-floored source must not become

@@ -41,7 +41,9 @@ locked, validated and granted as that project's; a path in no project has no
 project: under a projects root it is locked by its top-level directory (the
 key the helper takes there), in a root that holds no projects it takes no
 lock, and a compose file name there is refused for writes (`denied`, rule
-`unvalidated_compose`). The root itself is read-only (`root_itself`).
+`unvalidated_compose`). The root itself is read-only for a tenant
+(`root_itself`); the node's helper lets an admin change its owner, group or
+mode, and no caller creates, renames or removes it.
 
 Out of scope:
 
@@ -59,7 +61,9 @@ Out of scope:
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** the root the project lives in, as the helper reports it (a node can have
   several), or the root a root-addressed call names, narrowed by the node
-  policy's `fs` mapping (`allow_paths`).
+  policy's `fs` mapping (`allow_paths`). A tenant's reads and every caller's
+  writes need an `allow_paths` entry; an admin's read anywhere inside the
+  roots does not (`block_paths` and the floor still apply to it).
 - **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
@@ -115,11 +119,25 @@ two match on case and depth; content is the helper's alone to judge:
   `.pem` or `.crt` holding only `CERTIFICATE` blocks, a `PUBLIC KEY`, an
   `id_*.pub`.
 - any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
-  btrfs/snapper snapshots), matched case-insensitively. A file reached through
-  a snapshot is a past copy of a live file under a different path, so every
-  per-path rule written for the live file — a block, a redaction — would miss
-  it. This one also applies in the secret tools' own entry points, and a
-  listing hides such entries.
+  btrfs/snapper snapshots), matched case-insensitively (`snapshot_dir`). A
+  file reached through a snapshot is a past copy of a live file under a
+  different path, so every per-path rule written for the live file — a block,
+  a redaction — would miss it. This one also applies in the secret tools' own
+  entry points.
+- dockerd's own tree, `/**/docker/system/**` (`docker_system`).
+
+The last two are split by role, unlike the rest: **writes are refused for
+every caller** (a `mkdir`/`rmdir` under `.zfs/snapshot` creates or destroys a
+snapshot; `docker/system` is dockerd's live layer store), and **reads are
+refused for a tenant only**. An admin reads, stats and lists inside a
+snapshot directory and `docker/system`; a tenant's listing hides such
+entries. Every other rule still judges an admin's read there: a file under
+`.zfs/snapshot/<s>/<project>/secrets/` is `secret_dir`, a `.htpasswd` is
+`secret_name`, a private key is `secret_content`, and a `block_paths` entry
+that covers a live path covers its snapshot copies as well
+(`<dir>/.zfs/snapshot/<s>/<rest>` and `<dir>/.snapshots/<s>/<rest>` are held
+to `<dir>/<rest>`; `hlctrl_priv::floor::snapshot_live_paths`). `/run/secrets/**`
+and the secret rules above bind every caller in every direction.
 
 ### 3.3 Drift lint
 
