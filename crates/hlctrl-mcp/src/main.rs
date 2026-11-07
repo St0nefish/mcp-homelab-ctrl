@@ -54,6 +54,12 @@
 //! [`oauth_config_from_lookup`].  Each `_FILE` must name a regular file of at
 //! most 64 KiB.
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
+//!
+//! A secret may instead be fetched from 1Password once, at startup, by giving
+//! `<VAR>_OP_REF=op://vault/item/field` for `HL_STATE_TOKEN`,
+//! `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET` or `HL_STATE_WEBHOOK_SECRET`,
+//! or `SSH_IDENTITY_OP_REF` for the SSH key (written to tmpfs). The service
+//! account token is the one credential still mounted. See [`startup_secrets`].
 
 use std::sync::Arc;
 
@@ -78,13 +84,16 @@ mod health;
 mod infra_issue;
 mod keepalive;
 mod liveness;
+mod mcp_trace;
 mod ops;
 mod policy;
 mod principal;
 mod progress;
 mod prompts;
 mod propagate;
+mod session_gone;
 mod sessions;
+mod startup_secrets;
 mod store;
 mod untrusted;
 mod webhook;
@@ -4874,8 +4883,9 @@ impl HomelabServer {
         name = "homelab_grant_create",
         description = "Mint a scoped grant and return its token (hlg_…) once. The spec lists \
                        allow rules (ops × one exact target, named by its `type`: project, \
-                       root, container, path, dataset, node or global) and an optional \
-                       per-tool approval map; homelab_grant_schema describes every field and \
+                       root, container, path, dataset, node or global, each optionally with \
+                       its own approval) and an optional per-tool approval map; \
+                       homelab_grant_schema describes every field and \
                        op, and homelab_grant_validate checks a draft without minting. Every \
                        node, project, container, root and dataset it names must exist now. \
                        Give exactly one of ttl_minutes (1-10080) or no_expiry: true (the \
@@ -5083,28 +5093,31 @@ fn grant_changelog_opt_out(
 /// The `_meta` key of the client-side approval flag.
 const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 
-/// Set or clear `tool`'s approval flag for `principal`: a grant's
-/// `approval` override when its spec sets one for the tool, otherwise the
-/// tool's compiled-in default, which an operator always gets.
+/// Set or clear `tool`'s approval flag for `principal`: what a grant's spec
+/// resolves for the tool ([`grants::GrantSpec::advertises_approval`]: its
+/// rules' overrides, then its `approval` map), otherwise the tool's
+/// compiled-in default, which an operator always gets.
 fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
     let Principal::Grant(g) = principal else {
         return;
     };
-    match g.spec.approval(&tool.name) {
-        None => {}
-        Some(grants::Approval::Required) => {
-            tool.meta
-                .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
-                .0
-                .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
-        }
-        Some(grants::Approval::NotRequired) => {
-            if let Some(meta) = &mut tool.meta {
-                meta.0.remove(REQUIRES_USER_INTERACTION);
-                if meta.0.is_empty() {
-                    tool.meta = None;
-                }
-            }
+    let default_required = tool
+        .meta
+        .as_ref()
+        .is_some_and(|m| m.0.get(REQUIRES_USER_INTERACTION) == Some(&Value::Bool(true)));
+    let required = g.spec.advertises_approval(&tool.name, default_required);
+    if required == default_required {
+        return;
+    }
+    if required {
+        tool.meta
+            .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
+            .0
+            .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
+    } else if let Some(meta) = &mut tool.meta {
+        meta.0.remove(REQUIRES_USER_INTERACTION);
+        if meta.0.is_empty() {
+            tool.meta = None;
         }
     }
 }
@@ -5685,9 +5698,16 @@ fn limit_mcp_router(router: Router, max: usize) -> Router {
 const SSE_KEEP_ALIVE: std::time::Duration = std::time::Duration::from_secs(10);
 
 /// Logs how one tool call ended: once on [`finish`](Self::finish), or, when the
-/// handler future is dropped first (the client went away or cancelled and the
-/// transport abandoned the call), as an abandoned call. Diagnostics for
-/// "transport dropped mid-call" reports; it changes no behaviour.
+/// handler future is dropped before it finishes, as an abandoned call.
+/// Diagnostics for "transport dropped mid-call" reports; it changes no
+/// behaviour.
+///
+/// Neither line says the client received the answer. `completed` is written when
+/// the handler returns, before rmcp has sent the response anywhere. rmcp runs
+/// each handler in a detached task, so a client that disconnects or whose
+/// stream is cut does not drop the handler: that call still logs `completed`.
+/// What happened to the response stream is logged by [`mcp_trace::trace`]
+/// (`mcp response ended`), under the same `session`.
 struct CallCompletion<'a> {
     tool: &'a str,
     session: Option<String>,
@@ -5735,7 +5755,7 @@ impl Drop for CallCompletion<'_> {
                 tool = %self.tool,
                 session = self.session.as_deref().unwrap_or("-"),
                 elapsed_ms = self.begun.elapsed().as_millis() as u64,
-                "tool call abandoned before its response was sent (client or stream closed)"
+                "tool call abandoned: the handler was dropped before it finished"
             );
         }
     }
@@ -6141,6 +6161,28 @@ fn apply_auth_layer(inner: Router, auth: AuthLayer) -> Router {
         .layer(axum::middleware::from_fn(principal::reject_grant_tokens))
 }
 
+/// `route` (an MCP route) with a request for an ended session answered `404`
+/// ([`session_gone::dead_session_is_gone`]) and every response logged when it
+/// ends ([`mcp_trace::trace`]).
+fn observe_mcp_route(route: axum::routing::MethodRouter) -> axum::routing::MethodRouter {
+    route
+        .layer(axum::middleware::from_fn(
+            session_gone::dead_session_is_gone,
+        ))
+        .layer(axum::middleware::from_fn(mcp_trace::trace))
+}
+
+/// `router` (the operator's MCP service as its fallback) with the same layers
+/// as [`observe_mcp_route`]. Added before the auth layers, so it runs after
+/// them: a request they refuse is not traced.
+fn observe_mcp_router(router: Router) -> Router {
+    router
+        .layer(axum::middleware::from_fn(
+            session_gone::dead_session_is_gone,
+        ))
+        .layer(axum::middleware::from_fn(mcp_trace::trace))
+}
+
 /// Mount `service` (every method, its body bounded at [`MCP_MAX_BODY`]) at
 /// [`principal::GRANT_PATH`], and the
 /// sidecar's forge-request log at [`audit::FORGE_LOG_PATH`] (POST, body at
@@ -6165,7 +6207,7 @@ fn grant_router(
     Router::new()
         .route(
             principal::GRANT_PATH,
-            limit_mcp_route(service, MCP_MAX_BODY),
+            limit_mcp_route(observe_mcp_route(service), MCP_MAX_BODY),
         )
         .route(
             audit::FORGE_LOG_PATH,
@@ -6236,6 +6278,20 @@ fn webhook_router(state: webhook::WebhookState) -> Router {
 /// `HOMELAB_MCP_OAUTH_*` loader; the typed `EnvError` is kept as the error.
 fn secret_from_env(var: &str) -> anyhow::Result<Option<String>> {
     Ok(oauth_resource_server::env::secret_from_env(var)?)
+}
+
+/// `var`'s value when it was fetched from 1Password at startup (given as
+/// `<VAR>_OP_REF`), else [`secret_from_env`]. `startup_secrets::Plan` has
+/// already refused a reference given alongside the plain or `_FILE` form, so
+/// at most one source exists.
+fn secret_or_fetched(
+    fetched: &startup_secrets::Fetched,
+    var: &str,
+) -> anyhow::Result<Option<String>> {
+    match fetched.get(var) {
+        Some(value) => Ok(Some(value)),
+        None => secret_from_env(var),
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -6552,7 +6608,36 @@ async fn main() -> anyhow::Result<()> {
         .init();
 
     // Load config.
-    let cfg = Config::from_env().context("failed to load configuration from environment")?;
+    let mut cfg = Config::from_env().context("failed to load configuration from environment")?;
+
+    // Secrets given as `<VAR>_OP_REF` are fetched from 1Password now, before
+    // anything reads them: the git tokens clone the repos, and the SSH key
+    // must be on disk (tmpfs) before the first node connection. A failure
+    // here stops the server; there is no fallback source.
+    let op_resolver = OpResolver::from_env()?;
+    let startup_plan = startup_secrets::Plan::from_lookup(|v| std::env::var(v).ok())?;
+    let fetched = if startup_plan.is_empty() {
+        startup_secrets::Fetched::default()
+    } else {
+        let resolver = op_resolver.as_ref().context(
+            "an *_OP_REF variable is set but HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN \
+             (or HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE) is not",
+        )?;
+        let secret_dir = std::env::var(startup_secrets::SECRET_DIR_VAR)
+            .ok()
+            .filter(|d| !d.trim().is_empty())
+            .unwrap_or_else(|| startup_secrets::DEFAULT_SECRET_DIR.to_string());
+        startup_plan
+            .fetch(
+                resolver,
+                std::path::Path::new(&secret_dir),
+                startup_secrets::Retry::default(),
+            )
+            .await?
+    };
+    if let Some(identity) = &fetched.identity_file {
+        cfg.identity_file = Some(identity.clone());
+    }
     if let Some(warning) = cfg.host_key_trust_warning() {
         tracing::warn!("{warning}");
     }
@@ -6646,8 +6731,8 @@ async fn main() -> anyhow::Result<()> {
     // credential of every git command the server runs on its clone: the
     // state token pushes the changelog; the config token is read-only.
     check_clone_paths(&cfg)?;
-    let state_token = secret_from_env(STATE_TOKEN_VAR)?;
-    let config_token = secret_from_env(CONFIG_TOKEN_VAR)?;
+    let state_token = secret_or_fetched(&fetched, STATE_TOKEN_VAR)?;
+    let config_token = secret_or_fetched(&fetched, CONFIG_TOKEN_VAR)?;
     check_tokens_distinct(state_token.as_deref(), config_token.as_deref())?;
     let state_auth = state_token.map(|t| GitAuth::token(&t));
     let config_auth = config_token.map(|t| GitAuth::token(&t));
@@ -6709,7 +6794,7 @@ async fn main() -> anyhow::Result<()> {
     // Secret backend: a 1Password service-account token, scoped to the vaults
     // this server may read. Accepts the `_FILE` form so a compose deployment
     // can deliver it as a Docker secret.
-    let resolver = match OpResolver::from_env()? {
+    let resolver = match op_resolver {
         Some(resolver) => Some(Arc::new(resolver)),
         None => {
             warn!(
@@ -6922,8 +7007,8 @@ async fn main() -> anyhow::Result<()> {
     let repos = webhook_repos(
         &server.cfg,
         |v| std::env::var(v).ok(),
-        secret_from_env("HL_CONFIG_WEBHOOK_SECRET")?,
-        secret_from_env("HL_STATE_WEBHOOK_SECRET")?,
+        secret_or_fetched(&fetched, "HL_CONFIG_WEBHOOK_SECRET")?,
+        secret_or_fetched(&fetched, "HL_STATE_WEBHOOK_SECRET")?,
     )
     .context("invalid webhook configuration")?;
     for kind in [webhook::RepoKind::Config, webhook::RepoKind::State] {
@@ -6937,8 +7022,8 @@ async fn main() -> anyhow::Result<()> {
             None => warn!(
                 repo = kind.as_str(),
                 "HL_{}_WEBHOOK_SECRET is not set — /webhook/gitea refuses this repository's \
-                 pushes; set it (or HL_{}_WEBHOOK_SECRET_FILE) to act on them",
-                kind.as_str().to_ascii_uppercase(),
+                 pushes; set it (or HL_{0}_WEBHOOK_SECRET_FILE, or \
+                 HL_{0}_WEBHOOK_SECRET_OP_REF) to act on them",
                 kind.as_str().to_ascii_uppercase(),
             ),
         }
@@ -7005,7 +7090,7 @@ async fn main() -> anyhow::Result<()> {
         ),
     }
     let app = assemble_router(
-        Router::new().fallback_service(http_service),
+        observe_mcp_router(Router::new().fallback_service(http_service)),
         unauthenticated,
         auth,
     );
@@ -19748,6 +19833,59 @@ nodes:
                 ["homelab_docker_exec", "homelab_usage"]
             );
             assert!(flagged(&granted, "homelab_docker_exec"));
+        }
+
+        /// A rule's own `approval` shapes the tool list: it flags a tool the
+        /// default leaves unflagged, unflags a destructive one only when no
+        /// other rule leaves the tool required, and an operator is unaffected.
+        #[tokio::test]
+        async fn rule_level_approval_shapes_the_tool_list() {
+            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            let project = |p: &str| json!({"type": "project", "node": "nodeA", "project": p});
+            let tightened: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.restart"], "target": project("jellyfin"),
+                           "approval": {"compose.restart": "required"}}]
+            }))
+            .unwrap();
+            let loosened: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [{"ops": ["compose.down"], "target": project("jellyfin"),
+                           "approval": {"homelab_compose_remove": "not_required"}}]
+            }))
+            .unwrap();
+            let mixed: grants::GrantSpec = serde_json::from_value(json!({
+                "allow": [
+                    {"ops": ["compose.down"], "target": project("jellyfin"),
+                     "approval": {"homelab_compose_remove": "not_required"}},
+                    {"ops": ["compose.down"], "target": project("other")}]
+            }))
+            .unwrap();
+            let ttl = chrono::Duration::hours(1);
+            let tightened = f.mint_spec("tightened", tightened, ttl).await;
+            let loosened = f.mint_spec("loosened", loosened, ttl).await;
+            let mixed = f.mint_spec("mixed", mixed, ttl).await;
+            let (_probe, srv) = mcp_app(server, &f, test_auth(Some(TOKEN), None)).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
+            let listed = async |token: &str| {
+                rpc(&srv.base, principal::GRANT_PATH, token, list.clone()).await
+            };
+
+            assert!(flagged(
+                &listed(tightened.token.expose()).await,
+                "homelab_compose"
+            ));
+            assert!(!flagged(
+                &listed(loosened.token.expose()).await,
+                "homelab_compose_remove"
+            ));
+            assert!(flagged(
+                &listed(mixed.token.expose()).await,
+                "homelab_compose_remove"
+            ));
+            // An operator never gets a grant's overrides.
+            let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
+            assert!(!flagged(&operator, "homelab_compose"));
+            assert!(flagged(&operator, "homelab_compose_remove"));
         }
 
         /// A grant cannot hide its changes: a call carrying `changelog: false`

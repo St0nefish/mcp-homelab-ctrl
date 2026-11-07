@@ -787,9 +787,10 @@ impl HomelabServer {
         })
     }
 
-    pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
-        Self::admin_caller()?;
-        let flagged: std::collections::BTreeSet<String> = Self::tool_router()
+    /// The tools carrying the approval flag by default: the compiled-in
+    /// `_meta` of the tool router, before any grant's overrides.
+    fn default_flagged_tools() -> std::collections::BTreeSet<String> {
+        Self::tool_router()
             .list_all()
             .into_iter()
             .filter(|t| {
@@ -799,7 +800,12 @@ impl HomelabServer {
                     == Some(&Value::Bool(true))
             })
             .map(|t| t.name.to_string())
-            .collect();
+            .collect()
+    }
+
+    pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
+        Self::admin_caller()?;
+        let flagged = Self::default_flagged_tools();
         Ok(grants::schema(
             |tool| flagged.contains(tool),
             MAX_TTL_MINUTES,
@@ -853,6 +859,11 @@ impl HomelabServer {
             }
             Ok((base, spec)) => {
                 let diff = grants::diff_specs(base.as_ref().map(|g| &g.spec), &spec);
+                let flagged = Self::default_flagged_tools();
+                let advertised =
+                    grants::advertised_changes(base.as_ref().map(|g| &g.spec), &spec, |tool| {
+                        flagged.contains(tool)
+                    });
                 let mut v = json!({
                     "ok": true,
                     "mode": if base.is_some() { "update" } else { "create" },
@@ -861,6 +872,8 @@ impl HomelabServer {
                     "added": diff.added,
                     "removed": diff.removed,
                     "approval_changes": diff.approval_changes,
+                    "rule_approval_changes": diff.rule_approval_changes,
+                    "advertised_approval_changes": advertised,
                     "description": grants::describe(&spec),
                 });
                 if let Some(b) = &base {

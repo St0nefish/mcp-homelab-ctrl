@@ -380,6 +380,18 @@ compose); setting both forms of one variable stops the server.
 | SSH private key | `SSH_IDENTITY_FILE` | The key whose public half is on every node. |
 | `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it the pins live in the image's `/home/hlctrl-mcp/.ssh` volume and are lost with it (an anonymous volume does not survive `docker rm -v`, `compose down -v` or a prune), after which every node is trusted again on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. With accept-new and no `SSH_KNOWN_HOSTS_FILE`, the server logs a warning at startup saying so. |
 
+**Optional: keep these in 1Password instead.** Mount only a 1Password service-account token
+(`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `read_items` on a vault that holds nothing else the
+server should not read) and give `HL_CONFIG_TOKEN_OP_REF`, `HL_STATE_TOKEN_OP_REF`,
+`HL_CONFIG_WEBHOOK_SECRET_OP_REF`, `HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` as
+`op://vault/item/field` references in place of the files above; the server fetches them once at
+startup ([`TOOLS.md`](TOOLS.md), Startup secrets from 1Password). Rotating a secret is then a
+change in 1Password and a container restart. Know what it costs: the token is itself a standing
+credential that unlocks every secret it can read, so the exposure is consolidated, not removed;
+the server cannot start while 1Password is unreachable; and revoking a service-account token is
+possible only in the 1Password web UI (`op service-account` has no list or revoke command), so
+decide a rotation cadence and record each token you issue.
+
 ### 3.3 Run it (AGENT)
 
 A minimal `compose.yaml` (**Untested** as a whole; the variables are from the header of
@@ -450,9 +462,13 @@ Notes:
   the server, as is the 300 s a session may sit idle). The proxy must not buffer or compress
   that stream, and its response and idle timeouts must be longer than the slowest call. A
   proxy that cuts the stream would leave the operation running and the client without its
-  response (Claude Code reports `transport dropped mid-call`). The server logs each call's
-  end (`tool call completed`, `elapsed_ms`) at `info` in `docker logs`; compare it with the
-  proxy's access log for the same request.
+  response (Claude Code reports `transport dropped mid-call`). To trace one report, take
+  the call's `session` from `docker logs` and compare three records: `tool call completed`
+  (the handler returned, `elapsed_ms`), `mcp response ended` for the same session (how the
+  call's response stream ended: `ending=peer_dropped` means whatever holds the other end of
+  the connection closed it first, the proxy or the client's own relay) and the proxy's
+  access log for the same request. A `completed` with no matching `mcp response ended` means
+  the response stream is still open, or the server stopped before it ended.
 
 Gate:
 
@@ -629,6 +645,11 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
   tools need ZFS (btrfs has a subset).
 - **The static token is not enough for grants** and is documented as transitional.
 - **Image portability.** The server image builds for x86_64 only (the 1Password CLI layer).
+- **1Password at startup.** With any `*_OP_REF` variable set, the server needs 1Password reachable
+  to start, and `HOMELAB_MCP_SECRET_DIR` (default `/dev/shm`) must be tmpfs when the SSH key is
+  fetched. Docker mounts `/dev/shm` as tmpfs by default; where it does not (for example
+  `ipc: none`), point `HOMELAB_MCP_SECRET_DIR` at a tmpfs mount. `op` needs a writable `HOME`
+  (the image's `/root` is).
 - **`policy.example.yaml`** is shaped by one deployment: its paths, project names and the
   `dredge:ttl` snapshot property (read by a separate tool, `fs-dredge`) are examples.
 - **`ssh_user`** in `nodes.yaml` is required but does not select the login; `HL_SSH_USER`

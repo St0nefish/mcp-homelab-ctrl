@@ -310,7 +310,8 @@ What the container holds (the standing credentials of §6.5):
 - **server-side secrets:** the base-auth token, a **1Password service-account
   token** (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `read_items` on the
   `homelab` vault — §6.5) used to resolve `op://` references for
-  `homelab_secret_set`, one **webhook HMAC secret** per repository
+  `homelab_secret_set` and, when configured, to fetch the SSH key, the two git
+  tokens and the webhook secrets once at startup (§3.2, §6.5), one **webhook HMAC secret** per repository
   (`HL_CONFIG_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_SECRET`) that authenticates
   incoming Gitea push notifications, and, when the infra-issue tools are enabled, a **Gitea API
   token** (`HOMELAB_MCP_GITEA_TOKEN`) that files issues and labels in one
@@ -456,7 +457,10 @@ homelab-ctrl authenticates to nodes as the dedicated **`hlctrl` user**. A single
 shared, necessarily *file-based* key authenticates to each node (the rest of the
 homelab uses the 1Password SSH agent, which a container cannot use), so it is a
 standing on-disk credential and should be scoped and rotated accordingly. It
-mounts as a container secret. On the node the key is installed as
+mounts as a container secret, or is fetched from 1Password at startup
+(`SSH_IDENTITY_OP_REF`) and written 0600 to a directory on tmpfs, so it never
+reaches a disk layer or a snapshot (TOOLS.md, Startup secrets from 1Password).
+On the node the key is installed as
 `restrict,from="<ranges>" <key>`, so it opens only the relay and only from the
 controller's source ranges. The host comes from inventory (`nodes.yaml`
 `ssh_host`). Provisioning the account, the sshd block, the policy and the helper
@@ -869,7 +873,9 @@ checks, as one compare-and-swap on the SHA-256 of the stored spec that the
 caller read (`spec_hash`); the grant's next request is held to the new spec,
 since every request reads the grant from the store. It takes either a whole
 spec or a patch (rules added and removed, approval overrides set and
-removed) that the server applies to the stored spec (`GrantSpec::patched`),
+removed; a rule added on an existing rule's target merges its ops and its
+rule-level approval, keeping the stricter setting where both set a key) that the server applies to the stored
+spec (`GrantSpec::patched`),
 the compare-and-swap then defaulting to the hash of the spec it patched.
 
 **The server is the spec's one definition.** Clients do not copy the spec
@@ -915,7 +921,8 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   text and so is shown to and callable by every grant (`ToolOps::every_grant`,
   on the global target only), and `tools/call` refuses any other tool as unknown
   before it runs. The list is built per request, and a grant's `approval` map
-  sets or clears each listed tool's approval flag (§6.2).
+  and its rules' `approval` maps set or clear each listed tool's approval
+  flag (§6.2).
 - `tools/call` runs the tool with the principal in scope. Each tool first
   checks the names the call gives against the spec alone (a node, dataset
   or pool must be one some rule listing the op could cover, a mountpoint
@@ -1041,6 +1048,20 @@ tool, not per operation. A key naming a former tool (TOOLS.md §Tool
 index) is read as the tool that replaced it, and never relaxes it: its
 `not_required` is dropped unless former names cover every op of that tool. Like the flag itself it is advertised, not
 enforced: whether a call is let through never depends on it.
+
+An allow rule may carry its own `approval` map, keyed by an op key the rule
+lists or by the name of a tool one of its ops belongs to (a key naming
+neither is refused, `rule_approval_not_in_rule`). The flag stays one per tool,
+so it cannot differ by target, project or node within a tool; the rules are
+folded into it (`GrantSpec::advertises_approval`). For each op of the tool
+that a rule lists and that takes effect, the value is the first present of:
+the rule's entry for the op key, the rule's entry for the tool name, the
+grant-level `approval[tool]`, the tool's compiled-in default. The tool is
+flagged when any such value is `required`, so across rules and ops the
+stricter setting wins. A tool no rule lists (one served to every grant) takes
+the grant-level entry, else the default, as does every tool when no rule
+carries an entry. Operators are unaffected. A prompt that differs by target
+needs a server-side gate (#171), which is not built.
 `require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
 stays server-enforced: it is a separate mechanism that a call fails before
 anything runs, independent of whether the tool is approval-flagged.
@@ -1128,6 +1149,17 @@ operator stays in the loop through §6.2. See
     preserves permissions. Whether individual reads are attributable to this
     service account in the activity log is **unverified** — establish this
     before relying on the log for incident response.
+  - A deployment that fetches its other secrets from 1Password at startup
+    (`*_OP_REF`, §3.2) **consolidates** the container's standing credentials
+    rather than removing them: the service-account token is still on the
+    container and now unlocks the SSH key, both git tokens and both webhook
+    secrets as well. What changes is where those secrets live (not in the
+    host's filesystem or its snapshots, and one place to rotate and revoke) and
+    what the server depends on: with any `*_OP_REF` set it does not start while
+    1Password is unreachable, since there is no cache and no fallback. A
+    service-account token can be revoked only in the 1Password web UI (the
+    `op service-account` CLI has no list or revoke command), and the activity
+    log that would attribute reads to it is a Business-tier feature.
   - Approval is not server-enforced (§6.2): a caller holding the bearer
     token can drive every write tool with no gate at all through a client, or
     a client version, that does not honour the approval flag.
@@ -1156,8 +1188,9 @@ operator stays in the loop through §6.2. See
   declares; `restart` and `stop` against the named services alone.
   A grant
   is held to the approval flag of §6.2 only as far as its own client honours
-  it, and only where its `approval` map leaves the flag set: the operator who
-  mints a grant decides which of its tools prompt. Whether a name exists
+  it, and only where its `approval` maps (the grant's and its rules') leave
+  the flag set: the operator who mints a grant decides which of its tools
+  prompt, per tool and never per target. Whether a name exists
   outside the grant is not observable to it: both are the same
   `forbidden_by_grant`. What remains observable is timing (a name-level
   refusal asks no node; a resolution does) and, once a call is authorized,
@@ -1318,7 +1351,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec. A grant principal has no interactive client, so for it the `approval` map is advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is unflagged by default; its output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
+| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec, by its `approval` map or a rule's (the flag is one per tool, so it never differs by target; the stricter setting wins across rules). A grant principal has no interactive client, so for it the `approval` maps are advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is unflagged by default; its output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
 | Grant administration | Operator OAuth token with scope `hlctrl:grants` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

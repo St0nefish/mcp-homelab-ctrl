@@ -28,6 +28,9 @@ sha2         = { workspace = true }
 hex          = { workspace = true }
 hlctrl-compose = { workspace = true }
 chrono        = { workspace = true }
+# `statfs` (is the SSH key's directory RAM-backed?) and the effective uid, for
+# the startup secret fetch.
+rustix       = { workspace = true }
 # OAuth 2.1 resource-server support: JWT validation against a fetched JWKS,
 # the axum auth middleware and the RFC 9728 metadata routes. `env` loads the
 # HOMELAB_MCP_OAUTH_* variables (with `_FILE` support). The default
@@ -46,12 +49,18 @@ thiserror    = { workspace = true }
 # `LengthLimitError`: tells an over-long MCP request body (413) from a body
 # that failed to arrive (`limit_body`). Already in the tree through axum.
 http-body-util = "0.1"
+# The response-body wrapper of `mcp_trace` (`http_body::Body`, `Frame`) and the
+# `Buf` of the bytes it counts. Both are already in the tree through axum.
+http-body = "1"
+bytes = "1"
 
 [[test]]
 name = "integration"
 path = "tests/integration/main.rs"
 
 [dev-dependencies]
+# `BodyExt`, `Empty` and `Full` for the `mcp_trace` tests.
+http-body-util = "0.1"
 hlctrl-test-harness = { workspace = true }
 # The in-process node helper (`hlctrl_core::priv_client::testing`).
 hlctrl-core = { workspace = true, features = ["test-support"] }
