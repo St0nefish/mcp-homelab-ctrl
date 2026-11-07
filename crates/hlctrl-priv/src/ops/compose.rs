@@ -412,7 +412,7 @@ fn oneshot(
         rt,
         &o,
         Some(std::slice::from_ref(&p.service)),
-        Judge::Pin(Starts::Closure),
+        Judge::Pin(Starts::Named),
     )?;
     let profiles = prepared.profiles;
     let rendered = prepared
@@ -785,11 +785,11 @@ enum Judge {
 /// run naming none starts every service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Starts {
-    /// The named services only (`restart`, which runs with `--no-deps`).
+    /// The named services only (`restart` and `compose.oneshot`, which run
+    /// with `--no-deps`).
     Named,
     /// The named services and every service they depend on
-    /// ([`compose::dependency_closure`]): `up`, `rebuild`, `start`, and
-    /// `compose.oneshot`.
+    /// ([`compose::dependency_closure`]): `up`, `rebuild` and `start`.
     Closure,
 }
 

@@ -3848,8 +3848,8 @@ fn start_and_oneshot_run_with_the_pin_override() {
 }
 
 /// A run pulls only the candidates of the services it starts: `restart` the
-/// named ones, `up`, `start` and a one-shot also what those depend on, and a
-/// run naming none every one. A candidate of a service it does not start is
+/// named ones, a one-shot the named service (both run `--no-deps`), `up` and
+/// `start` also what those depend on, and a run naming none every one. A candidate of a service it does not start is
 /// judged with its predicted pin, so its mount is not refused.
 #[test]
 fn a_run_pulls_only_the_images_of_the_services_it_starts() {
@@ -3906,12 +3906,23 @@ fn a_run_pulls_only_the_images_of_the_services_it_starts() {
         );
         assert!(pulled(&fx), "{p}");
     }
+    // A one-shot runs `--no-deps`: `app`'s own image is pinned by nothing, and
+    // `proxy`, which it depends on but does not start, is not pulled.
     fx.clear_log();
     let r = fx.call(
         "compose.oneshot",
         json!({"project": "web", "service": "app", "argv": ["true"]}),
     );
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    assert!(!pulled(&fx));
+    // The one-shot of the proxy itself pulls (and is refused with the pull).
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "proxy", "argv": ["true"]}),
+    );
     assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
+    assert!(pulled(&fx));
 }
 
 /// All the pulls of one run share one budget: two pulls that each fit it

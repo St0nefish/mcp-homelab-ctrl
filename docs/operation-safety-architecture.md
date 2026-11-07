@@ -1111,8 +1111,8 @@ the genuinely unusual:
   `image` or a `build.tags` entry); (2) a verb that creates or starts
   containers (`up`, `rebuild`, `start`, `restart`, and `compose.oneshot`)
   first runs `docker pull -- <tag>` itself, for each such service it starts
-  (with `services`: the named ones for `restart`, which runs `--no-deps`, and
-  for the others the named ones and every service they depend on,
+  (with `services`: the named ones for `restart` and `compose.oneshot`, which
+  run `--no-deps`, and for the others the named ones and every service they depend on,
   `compose::dependency_closure`; without: every one), and takes the manifest digest
   from that pull's own `Digest: sha256:<hex>` line, which is what the
   registry resolved the tag to in that pull on either image store (the local

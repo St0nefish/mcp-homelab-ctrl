@@ -2699,7 +2699,7 @@ the digest that pull printed: the helper renders, judges and runs the project
 with an extra helper-owned `-f` override setting
 `image: <repository>@sha256:<digest>` for those services, so the container
 runs what the registry served for the tag. The services a verb starts are,
-with `services`, the named ones for `restart` (`--no-deps`) and the named ones
+with `services`, the named ones for `restart` and `compose.oneshot` (`--no-deps`) and the named ones
 plus every service they depend on for `up`, `rebuild` and `start`; without,
 every service. Such a service the verb does not start is pulled by nothing and
 judged as `homelab_compose_config` judges it. After an upstream tag moves, the
