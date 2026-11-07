@@ -450,6 +450,13 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `getrandom`. Both run with the root the other secret ops already have (reading and
   writing beneath a policy root through the resolved fds, the floor's write-only rule
   applied), and need no other privilege. The value read never leaves the helper.
+- `secret.list` reads, as root, each regular file directly in a project's `secrets/` (at
+  most 1 MiB each) to report its kind and value lengths, and stats every entry; nothing
+  read leaves the helper. `secret.delete` unlinks one secret file, or rewrites one env
+  file in place without a key's line, through the resolved fds, under the project lock;
+  it refuses a symlink, a directory and a hardlinked file, so it never removes a name
+  another path shares. Both need only the root the other secret ops have; a tenant is
+  confined to its projects.
 - The file ops judge a private key by its content, for every caller role: `file.read`,
   and the `file.write`, `file.remove` (with a read token) and `file.rename` that could
   disclose a file's hash or move it, read the file as root through the resolved fd (at

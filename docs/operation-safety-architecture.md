@@ -299,6 +299,9 @@ audit row.
 helper draws a random value (`secret.generate`, from `getrandom`) or reads one
 project's secret and writes it to another's on the same node (`secret.copy`),
 and returns stats only. No value, and no digest of one, crosses the wire.
+`homelab_secret_list` reports kinds, attributes and value lengths from the
+helper's `secret.list`, and `homelab_secret_delete` removes a secret or one env
+key (`secret.delete`); neither reads a value out.
 
 ### 4.3 Parameter contract
 
@@ -341,10 +344,11 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_file_write` with `kind: dir` | session: snapshot, `dir.create` (one level; `parents` is never sent) | reversible |
 | `homelab_file_remove` | session: snapshot, `file.remove`; with `kind: dir`, `dir.remove` (empty directories only) | reversible; approval |
 | `homelab_file_rename` | session: snapshot, `file.rename` | reversible |
-| `homelab_secret_list` | `dir.list`, `secret.env_keys` | read |
+| `homelab_secret_list` | `secret.list` | read |
 | `homelab_secret_set` | session: snapshot, `secret.set` or `secret.env_set`, `file.attrs` | reversible; approval |
 | `homelab_secret_generate` | session: snapshot, `secret.generate`, `file.attrs` | reversible |
 | `homelab_secret_copy` | session holding both projects: snapshot of the destination, `secret.copy`, `file.attrs` | reversible |
+| `homelab_secret_delete` | `path.resolve` and, for one key, `secret.env_keys` (it must exist); session: snapshot anchored on the secret, `secret.delete` | reversible (by the snapshot); approval (admin, trigger `secret_delete`) |
 | `homelab_dataset_create` | `zfs.create`; on btrfs `btrfs.subvolume_create` | recoverable by hand |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand |
@@ -504,9 +508,9 @@ session's gate (trigger `approval.triggers.self_target`; §6), with one carve-ou
 - `docker.exec` into one of its containers and `compose.oneshot` in one of its
   services ask (one request with `exec_privileged` when that fires too): the
   command runs with the server's credentials and secrets.
-- `secret.generate`, `secret.set` and either side of `secret.copy` ask: the
-  server's `secrets/` hold its credentials. `homelab_secret_list` (names only) is
-  not guarded.
+- `secret.generate`, `secret.set`, `secret.delete` and either side of
+  `secret.copy` ask: the server's `secrets/` hold its credentials.
+  `homelab_secret_list` (metadata only) is not guarded.
 - Every mutating file op (`file.edit`, `file.write`, `file.attrs`,
   `file.remove`, `file.rename` on either side, `dir.create`, `dir.remove`) on a
   path in the project asks, however the path was addressed: the project's
@@ -566,7 +570,7 @@ the snapshot and the change are separate helper calls
 
 - **Covered:** `homelab_file_edit`, `_file_write`, `_file_attrs`,
   `_file_remove`, `_dir_remove`, `_file_rename`, `_secret_set`,
-  `_secret_generate` and `_secret_copy` (the destination).
+  `_secret_generate`, `_secret_copy` (the destination) and `_secret_delete`.
 - **ZFS:** `zfs.resolve_path` finds the dataset mounted where the file lives
   (matched by device, so a nested dataset is found), then `zfs.snapshot` takes
   `<dataset>@pre-<slug>-<YYYYmmddTHHMMSS>`. The helper composes the name; the
@@ -647,7 +651,9 @@ a mode from `server.yaml` `approval.tools` over the compiled-in table
   `homelab_file_attrs` on a policy root itself, `write_outside_roots`, a
   file tool's change of an absolute path outside every policy root (D7: the
   floor of §7.1 and `fs.block_paths` still refuse what they refuse; a read
-  never asks), and the compose-content triggers below. `exec_privileged` also
+  never asks), `secret_delete`, every `homelab_secret_delete` (the value is
+  gone once deleted; the `pre-` snapshot is the way back), and the
+  compose-content triggers below. `exec_privileged` also
   asks before a `homelab_compose_run` of a service whose rendered items hold
   `privileged`.
 - **`never`** never asks.
@@ -902,7 +908,20 @@ path's `fs.redact` rule on the controller (`PathGuard::redaction_for`).
   back, hashed to the caller or logged. The one place a hash can surface is
   `stale_read.actual`, which the controller maps to `"withheld"`.
 - **`secret.env_keys`** returns the key names an `*.env` secret assigns, never
-  values; `homelab_secret_list` shows names, sizes, times and those key names.
+  values.
+- **`secret.list`** returns each entry of a project's `secrets/` with its stat
+  (size, mtime, owner, group, mode), a kind (`env` by name, `private_key` by
+  `holds_private_key` on the content, `file`, `other` for anything not a
+  regular file read whole) and lengths: a file's length less one trailing line
+  ending, and for an env file each key with its value's length as written.
+  Never a byte of content and never a digest; `homelab_secret_list` serves it.
+- **`secret.delete`** unlinks a whole secret file, or rewrites an env file in
+  place without one key's line (`hlctrl_priv::env::remove_env_key`), under the
+  project lock, after the controller's `pre-` snapshot in the same session. It
+  is its own op, never a flag of a read. The target must be a regular file with
+  one link; a symlink, a directory and a hardlinked file are refused. A tenant
+  is confined to its projects; an admin's delete asks first (trigger
+  `secret_delete`, §6).
 - **`secret.env_set`** splices one `KEY='value'` into an env file on the node
   and leaves every other byte unchanged; the value never leaves the helper. A
   value that is empty or contains `'`, `\`, NUL, CR or LF is refused, and
@@ -2007,7 +2026,7 @@ unless marked unverified.
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service`, `root` + `node`, or (an admin's) `node` alone with an absolute path (`hlctrl_core::files::target::FileAddress`, `resolve_absolute_file`: a path inside a root resolves as the root's; one outside every root goes to the helper's `{abs}` form, `ops::check_fs`, with no lock and no snapshot, its writes behind `write_outside_roots`; a grant is refused before resolution); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
-| Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
+| Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`/`list`/`delete`; `homelab_secret_list` returns names, kinds, sizes, times, owner, group, mode, value lengths and env key names with their value lengths, never content or a hash; `homelab_secret_delete` (`hlctrl secret-delete`) removes a secret or one env key after a `pre-` snapshot, asking an admin first. Unit-tested against the real helper ops over a tempdir and a canned helper; VM suite case `helper_secret_list_and_delete`. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the containers, intersected by tenant runs, elevated items pinned by the service definition; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |

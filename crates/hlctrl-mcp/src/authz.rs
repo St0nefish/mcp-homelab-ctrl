@@ -69,8 +69,8 @@ use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
 use hlctrl_core::files::secrets::{
-    CopyRequest, EnvKey, GenerateRequest, SecretWrite, list_secrets, secret_copy_matched,
-    secret_generate_matched, secret_set_matched,
+    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeleted, SecretWrite, list_secrets,
+    secret_copy_matched, secret_delete_matched, secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
     FileAddress, FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
@@ -2666,6 +2666,24 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.generate")?;
         secret_generate_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
+    }
+
+    pub(crate) async fn secret_delete_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: DeleteRequest<'_>,
+    ) -> Result<SecretDeleted, HlError> {
+        auth.require("secret.delete")?;
+        secret_delete_matched(
             self.runner.as_ref(),
             inv,
             &self.cfg,

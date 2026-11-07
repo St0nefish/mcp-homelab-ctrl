@@ -7,7 +7,8 @@
 //! - **Which calls:** per tool, a [`ToolMode`] from `server.yaml`
 //!   `approval.tools` over [`DEFAULT_MODES`]. `always` asks on every call;
 //!   `dynamic` only when a trigger fires (`exec_privileged`, `self_target`,
-//!   and for compose content the items a dry run reports that nothing
+//!   `secret_delete`, `root_itself`, `write_outside_roots`, and for compose
+//!   content the items a dry run reports that nothing
 //!   established yet: [`content`], [`triggers`]); `never` never asks.
 //! - **The flag (F7):** an `always` tool keeps `anthropic/requiresUserInteraction`
 //!   and gets no server gate when the session gate is `approve_tool`, or is
@@ -81,6 +82,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_secret_check", Never),
         ("homelab_secret_generate", Dynamic),
         ("homelab_secret_copy", Dynamic),
+        ("homelab_secret_delete", Dynamic),
         ("homelab_dataset_list", Never),
         ("homelab_dataset_destroy_preflight", Never),
         ("homelab_dataset_destroy", Always),
@@ -149,6 +151,10 @@ pub enum Reason {
     /// `write_outside_roots`: the call writes `path`, an absolute path
     /// outside every policy root of the node.
     WriteOutsideRoots { path: String },
+    /// `secret_delete`: the call deletes `secret` (a secret file's name, or
+    /// one key of an env file) of `project`; only its `pre-` snapshot
+    /// brings it back.
+    SecretDelete { project: String, secret: String },
 }
 
 impl Reason {
@@ -161,6 +167,7 @@ impl Reason {
             Reason::NewItems { .. } => "new_items",
             Reason::RootItself { .. } => "root_itself",
             Reason::WriteOutsideRoots { .. } => "write_outside_roots",
+            Reason::SecretDelete { .. } => "secret_delete",
         }
     }
 
@@ -174,6 +181,9 @@ impl Reason {
             Reason::NewItems { items } => json!({"kind": self.kind(), "items": items}),
             Reason::RootItself { path } | Reason::WriteOutsideRoots { path } => {
                 json!({"kind": self.kind(), "path": path})
+            }
+            Reason::SecretDelete { project, secret } => {
+                json!({"kind": self.kind(), "project": project, "secret": secret})
             }
         }
     }
@@ -810,6 +820,53 @@ impl crate::HomelabServer {
                 target,
                 reasons: vec![Reason::RootItself {
                     path: path.to_string(),
+                }],
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `secret.delete` of `name` (with `key`, of
+    /// that one key of the env file `name`) in `project` (trigger
+    /// `secret_delete`): a delete destroys the value, and only the `pre-`
+    /// snapshot it takes brings it back. `secret_delete: never` lets it run
+    /// unasked, as the tool's mode `never` does. A grant is never asked: a
+    /// tenant deletes within its grant's projects.
+    pub(crate) async fn approve_secret_delete(
+        &self,
+        principal: &Principal,
+        project: &hlctrl_core::types::ServiceMatch,
+        name: &str,
+        key: Option<&str>,
+    ) -> Result<(), HlError> {
+        const TOOL: &str = "homelab_secret_delete";
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self.policy.current().approval().triggers.secret_delete == config::Ask::Never {
+            return Ok(());
+        }
+        let secret = match key {
+            Some(key) => format!("{name} (key {key})"),
+            None => name.to_string(),
+        };
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(project.node));
+        target.insert("project".to_string(), json!(project.project));
+        target.insert("name".to_string(), json!(name));
+        if let Some(key) = key {
+            target.insert("key".to_string(), json!(key));
+        }
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: TOOL.to_string(),
+                op: "secret.delete".to_string(),
+                target_label: "Target",
+                target,
+                reasons: vec![Reason::SecretDelete {
+                    project: project.project.clone(),
+                    secret,
                 }],
             },
         )

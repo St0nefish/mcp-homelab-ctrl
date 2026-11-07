@@ -64,6 +64,8 @@ methods! {
     SecretEnvSet => "secret.env_set",
     SecretGenerate => "secret.generate",
     SecretCopy => "secret.copy",
+    SecretList => "secret.list",
+    SecretDelete => "secret.delete",
     // §11.6
     ZfsPools => "zfs.pools",
     ZfsList => "zfs.list",
@@ -149,6 +151,7 @@ impl Method {
             | Method::DirList
             | Method::FileRead
             | Method::SecretEnvKeys
+            | Method::SecretList
             | Method::ZfsPools
             | Method::ZfsList
             | Method::ZfsSnapshots
@@ -191,6 +194,7 @@ impl Method {
             | Method::SecretEnvSet
             | Method::SecretGenerate
             | Method::SecretCopy
+            | Method::SecretDelete
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -245,6 +249,8 @@ impl Method {
             | Method::SecretEnvSet
             | Method::SecretGenerate
             | Method::SecretCopy
+            | Method::SecretList
+            | Method::SecretDelete
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -380,6 +386,7 @@ mod tests {
             Method::SecretSet,
             Method::SecretGenerate,
             Method::SecretCopy,
+            Method::SecretDelete,
             Method::ZfsSnapshot,
             Method::ZfsHold,
             Method::ZfsReleaseHold,

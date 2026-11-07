@@ -26,7 +26,8 @@ use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
 use hlctrl_core::priv_client::proto::fs_ops::{
-    DirCreate, DirList, FileRemove, SecretCopy, SecretEnvKeys, SecretGenerate, SecretSet,
+    DirCreate, DirList, FileRemove, SecretCopy, SecretDelete, SecretEnvKeys, SecretGenerate,
+    SecretKind, SecretList, SecretSet,
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
@@ -348,6 +349,67 @@ async fn helper_secret_generate_and_copy() {
     guest_root_ok(&format!(
         "rm -f '{src}' '{dst}' /testpool/hl/apps/db/secrets/{env} /testpool/hl/apps/web/secrets/{env}"
     ));
+}
+
+/// `secret.list` reports a generated secret's kind, mode and length and an
+/// env file's keys with their lengths, never a value; `secret.delete` then
+/// removes one key's line and the whole file on the guest.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_list_and_delete() {
+    let client = helper::client();
+    let name = unique("del");
+    let env = format!("{}.env", unique("del"));
+    call::<SecretGenerate>(&client, json!({"project": "db", "name": name, "bytes": 16}))
+        .await
+        .expect("secret.generate");
+    for key in ["A", "B"] {
+        call::<SecretGenerate>(
+            &client,
+            json!({"project": "db", "name": env, "key": key, "bytes": 16}),
+        )
+        .await
+        .expect("secret.generate of a key");
+    }
+    let path = format!("/testpool/hl/apps/db/secrets/{name}");
+    let env_path = format!("/testpool/hl/apps/db/secrets/{env}");
+    let value = guest_root_ok(&format!("cat '{path}'"));
+
+    let listed = call::<SecretList>(&client, json!({"project": "db"}))
+        .await
+        .expect("secret.list");
+    assert!(!format!("{listed:?}").contains(&value));
+    let whole = listed
+        .entries
+        .iter()
+        .find(|e| e.name == name)
+        .expect("the generated secret is listed");
+    assert_eq!(whole.kind, SecretKind::File);
+    assert_eq!(whole.mode & 0o7777, 0o400);
+    assert_eq!(whole.value_len, Some(32));
+    let listed_env = listed
+        .entries
+        .iter()
+        .find(|e| e.name == env)
+        .expect("the env file is listed");
+    assert_eq!(listed_env.kind, SecretKind::Env);
+    let keys = listed_env.keys.as_ref().expect("keys");
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|k| k.value_len == Some(32)), "{keys:?}");
+
+    let r = call::<SecretDelete>(&client, json!({"project": "db", "name": env, "key": "A"}))
+        .await
+        .expect("secret.delete of a key");
+    assert!(r.after.is_some(), "{r:?}");
+    let text = guest_root_ok(&format!("cat '{env_path}'"));
+    assert!(text.starts_with("B='") && !text.contains("A="), "{text:?}");
+    let r = call::<SecretDelete>(&client, json!({"project": "db", "name": name}))
+        .await
+        .expect("secret.delete");
+    assert!(r.after.is_none(), "{r:?}");
+    assert!(!guest_exists(&path));
+    guest_root_ok(&format!("rm -f '{env_path}'"));
 }
 
 fn compose_containers(project: &str) -> String {

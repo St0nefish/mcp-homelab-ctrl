@@ -57,7 +57,9 @@
 //!
 //! A tool whose [`ToolOps::node_rule`] is false is also
 //! `homelab_secret_copy`, which moves a secret from one project into another:
-//! a grant lists it on a project or root rule covering each side.
+//! a grant lists it on a project or root rule covering each side; and
+//! `homelab_secret_delete`, which destroys a secret: a grant lists it on a
+//! project or root rule naming where it may delete.
 //!
 //! An ungrantable op is reserved to operator principals: `secret.set` (a value
 //! from the server's 1Password account) and `secret.check` (its dry run), and
@@ -388,6 +390,14 @@ pub const TOOL_OPS: &[ToolOps] = &[
     no_node_rule(entry(
         "homelab_secret_copy",
         &["secret.copy"],
+        Project,
+        true,
+    )),
+    // Deleting a secret destroys it (a `pre-` snapshot is the way back): a
+    // grant names the project it may delete in, never a whole node.
+    no_node_rule(entry(
+        "homelab_secret_delete",
+        &["secret.delete"],
         Project,
         true,
     )),
@@ -991,10 +1001,10 @@ mod tests {
         assert!(e.grantable && !e.is_admin() && !e.node_rule);
     }
 
-    /// `homelab_docker_exec`, `homelab_compose_run` and `homelab_secret_copy`
-    /// are the tools a node rule may not carry.
+    /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`
+    /// and `homelab_secret_delete` are the tools a node rule may not carry.
     #[test]
-    fn only_command_tools_and_secret_copy_refuse_a_node_rule() {
+    fn only_command_tools_and_secret_copy_and_delete_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
             .iter()
             .filter(|e| !e.node_rule)
@@ -1004,6 +1014,7 @@ mod tests {
             refused,
             [
                 "homelab_secret_copy",
+                "homelab_secret_delete",
                 "homelab_docker_exec",
                 "homelab_compose_run"
             ]

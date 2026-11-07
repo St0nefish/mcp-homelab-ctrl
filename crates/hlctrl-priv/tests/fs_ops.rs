@@ -2012,6 +2012,216 @@ fn secret_ops_confine_a_tenant_to_its_projects() {
         json!({"project": "seerr", "name": "tok", "bytes": 24, "alphabet": "base64url"}),
     );
     assert_eq!(result(&r)["created"], true, "admin: {r}");
+
+    // secret.list and secret.delete are confined as the others are.
+    let r = fx.call("secret.list", json!({"project": "web", "role": outsider}));
+    denied(&r, "list");
+    let r = fx.call(
+        "secret.delete",
+        json!({"project": "web", "name": "pw", "role": outsider}),
+    );
+    denied(&r, "delete");
+    let r = fx.call(
+        "secret.delete",
+        json!({"project": "web", "name": "app.env", "key": "K", "role": outsider}),
+    );
+    denied(&r, "delete of a key");
+    assert!(fx.path("apps/web/secrets/pw").exists());
+    let r = fx.call(
+        "secret.list",
+        json!({"project": "web", "role": tenant(&["web"])}),
+    );
+    assert_eq!(result(&r)["entries"].as_array().unwrap().len(), 2, "{r}");
+    let r = fx.call(
+        "secret.delete",
+        json!({"project": "web", "name": "pw", "role": tenant(&["web"])}),
+    );
+    assert!(result(&r)["after"].is_null(), "{r}");
+    assert!(!fx.path("apps/web/secrets/pw").exists());
+}
+
+#[test]
+fn secret_list_reports_kinds_and_lengths_and_never_a_value() {
+    let Some(fx) = Fx::new() else { return };
+    let s = fx.path("apps/web/secrets");
+    // No secrets directory: an empty listing, not an error.
+    let r = fx.call("secret.list", json!({"project": "web"}));
+    assert_eq!(result(&r)["entries"], json!([]), "{r}");
+
+    mkdir(&s, 0o700);
+    std::fs::write(s.join("db_password"), b"CANARY-pw\n").unwrap();
+    std::fs::set_permissions(
+        s.join("db_password"),
+        std::fs::Permissions::from_mode(0o400),
+    )
+    .unwrap();
+    std::fs::write(
+        s.join("app.env"),
+        b"# c\nA='CANARY-a'\nB=CANARY-bb\nM='CANARY\nmore'\n",
+    )
+    .unwrap();
+    std::fs::write(s.join("bad.env"), b"not an assignment CANARY\n").unwrap();
+    std::fs::write(s.join("tls.key"), key_pem("PRIVATE KEY")).unwrap();
+    std::fs::write(s.join("ca.crt"), CERT_PEM).unwrap();
+    mkdir(&s.join("nested"), 0o700);
+    std::os::unix::fs::symlink("db_password", s.join("link")).unwrap();
+    std::fs::write(s.join("one"), b"CANARY-h").unwrap();
+    std::fs::hard_link(s.join("one"), fx.path("apps/web/two")).unwrap();
+
+    let out = exchange(
+        fx.server(),
+        &req(1, "secret.list", json!({"project": "web"})),
+    );
+    assert_no_value(&out, "CANARY");
+    let r = response(&out);
+    let entries = result(&r)["entries"].as_array().unwrap().clone();
+    let by = |n: &str| {
+        entries
+            .iter()
+            .find(|e| e["name"] == n)
+            .unwrap_or_else(|| panic!("{n} missing: {r}"))
+            .clone()
+    };
+    let names: Vec<&str> = entries
+        .iter()
+        .map(|e| e["name"].as_str().unwrap())
+        .collect();
+    assert_eq!(
+        names,
+        [
+            "app.env",
+            "bad.env",
+            "ca.crt",
+            "db_password",
+            "link",
+            "nested",
+            "one",
+            "tls.key"
+        ]
+    );
+    let pw = by("db_password");
+    assert_eq!(pw["kind"], "file");
+    assert_eq!(pw["size"], 10);
+    assert_eq!(
+        pw["value_len"], 9,
+        "one trailing newline is not the value's"
+    );
+    assert_eq!(pw["mode"].as_u64().unwrap() & 0o7777, 0o400);
+    assert_eq!(pw["uid"], own_uid());
+    let env = by("app.env");
+    assert_eq!(env["kind"], "env");
+    assert_eq!(
+        env["keys"],
+        json!([
+            {"key": "A", "value_len": 8},
+            {"key": "B", "value_len": 9},
+            {"key": "M"}
+        ])
+    );
+    assert!(env.get("value_len").is_none(), "{env}");
+    let bad = by("bad.env");
+    assert_eq!(bad["kind"], "env");
+    assert!(bad.get("keys").is_none());
+    assert!(
+        bad["keys_error"].as_str().unwrap().contains("line 1"),
+        "{bad}"
+    );
+    assert_eq!(by("tls.key")["kind"], "private_key");
+    assert_eq!(by("ca.crt")["kind"], "file");
+    for other in ["nested", "link", "one"] {
+        let e = by(other);
+        assert_eq!(e["kind"], "other", "{e}");
+        assert!(e.get("value_len").is_none(), "{e}");
+    }
+    for e in &entries {
+        assert!(e.get("sha256").is_none(), "{e}");
+    }
+}
+
+#[test]
+fn secret_delete_removes_a_file_or_one_key_and_refuses_links() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let s = fx.path("apps/web/secrets");
+    mkdir(&s, 0o700);
+    std::fs::write(s.join("pw"), b"CANARY").unwrap();
+    std::fs::write(s.join("app.env"), b"A='CANARY-a'\r\nB=CANARY-b\r\nC=3\r\n").unwrap();
+    std::fs::set_permissions(s.join("app.env"), std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    // One key: its line goes, the rest of the file and its inode stay.
+    let ino = std::fs::metadata(s.join("app.env")).unwrap().ino();
+    let out = exchange(
+        fx.server(),
+        &req(
+            1,
+            "secret.delete",
+            json!({"project": "web", "name": "app.env", "key": "B"}),
+        ),
+    );
+    assert_no_value(&out, "CANARY");
+    let r = response(&out);
+    assert!(result(&r)["after"]["size"].is_u64(), "{r}");
+    assert_eq!(
+        std::fs::read(s.join("app.env")).unwrap(),
+        b"A='CANARY-a'\r\nC=3\r\n"
+    );
+    let meta = std::fs::metadata(s.join("app.env")).unwrap();
+    assert_eq!((meta.ino(), meta.mode() & 0o7777), (ino, 0o640));
+    let r = fx.call(
+        "secret.delete",
+        json!({"project": "web", "name": "app.env", "key": "B"}),
+    );
+    assert_eq!(kind(&r), "not_found", "{r}");
+
+    // The whole file.
+    let r = fx.call("secret.delete", json!({"project": "web", "name": "pw"}));
+    assert!(
+        result(&r)["before"]["size"] == 6 && result(&r)["after"].is_null(),
+        "{r}"
+    );
+    assert!(!s.join("pw").exists());
+    let r = fx.call("secret.delete", json!({"project": "web", "name": "pw"}));
+    assert_eq!(kind(&r), "not_found", "{r}");
+
+    // A key needs an env file name; names stay in `secrets/`.
+    for params in [
+        json!({"project": "web", "name": "pw", "key": "K"}),
+        json!({"project": "web", "name": "../compose.yml"}),
+        json!({"project": "web", "name": "app.env", "key": "A-B"}),
+    ] {
+        let r = fx.call("secret.delete", params.clone());
+        assert_eq!(kind(&r), "schema", "{params}: {r}");
+    }
+    assert!(fx.path("apps/web/compose.yml").exists());
+
+    // A symlink, a directory and a hardlinked file are refused: the unlink
+    // never reaches another name's content.
+    std::fs::write(fx.path("apps/web/target"), b"keep").unwrap();
+    std::os::unix::fs::symlink("../target", s.join("link")).unwrap();
+    mkdir(&s.join("dir"), 0o700);
+    std::fs::write(s.join("hard"), b"keep").unwrap();
+    std::fs::hard_link(s.join("hard"), fx.path("apps/web/other")).unwrap();
+    for (name, want) in [
+        ("link", "denied"),
+        ("dir", "conflict"),
+        ("hard", "conflict"),
+    ] {
+        let r = fx.call("secret.delete", json!({"project": "web", "name": name}));
+        assert_eq!(kind(&r), want, "{name}: {r}");
+    }
+    assert!(s.join("link").exists() && s.join("dir").is_dir() && s.join("hard").exists());
+    assert_eq!(std::fs::read(fx.path("apps/web/target")).unwrap(), b"keep");
+
+    // A file that is not an env file is refused, never guessed at.
+    std::fs::write(s.join("x.env"), b"A=1\nA=2\n").unwrap();
+    let r = fx.call(
+        "secret.delete",
+        json!({"project": "web", "name": "x.env", "key": "A"}),
+    );
+    assert_eq!(kind(&r), "invalid_input", "{r}");
+    assert_eq!(std::fs::read(s.join("x.env")).unwrap(), b"A=1\nA=2\n");
 }
 
 #[test]

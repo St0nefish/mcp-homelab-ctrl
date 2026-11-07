@@ -64,9 +64,10 @@ use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
 use hlctrl_core::files::secret_check::secret_check;
 use hlctrl_core::files::secrets::{
-    CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
-    check_copy_shape, check_secret_name, secret_bytes, secret_copy_matched,
-    secret_generate_matched, secret_list, secret_set_matched, validate_secret_set_target,
+    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
+    check_copy_shape, check_delete_target, check_secret_name, secret_bytes, secret_copy_matched,
+    secret_delete_matched, secret_generate_matched, secret_list, secret_set_matched,
+    validate_secret_set_target,
 };
 use hlctrl_core::files::target::{FileAddress, FileSelector, ResolvedFile, resolve_addressed};
 use hlctrl_core::fs::btrfs_target::{self, BtrfsSnapshotPath, SubvolumePath};
@@ -285,6 +286,33 @@ pub struct SecretCopyArgs {
     no_changelog: bool,
     /// Accepted for scripts and ignored: the command asks for no
     /// confirmation.
+    #[arg(long, short = 'y')]
+    yes: bool,
+}
+
+/// `secret-delete`'s arguments, as [`SecretGenerateArgs`].
+#[derive(Debug, clap::Args)]
+pub struct SecretDeleteArgs {
+    /// Service name.
+    service: String,
+    /// Limit to a single node.
+    #[arg(long)]
+    node: Option<String>,
+    /// The secret file's name inside the service's `secrets/`.
+    #[arg(long)]
+    name: String,
+    /// Delete only this key's line of the env file `--name` (ending `.env`).
+    #[arg(long)]
+    key: Option<String>,
+    /// Why; recorded in the changelog (the value never is).
+    #[arg(long)]
+    reason: Option<String>,
+    /// Write no changelog entry for this change; `--reason` still names
+    /// the lock holder. Without `--reason` no entry is written either.
+    #[arg(long)]
+    no_changelog: bool,
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation (a `pre-` snapshot is taken first).
     #[arg(long, short = 'y')]
     yes: bool,
 }
@@ -678,8 +706,11 @@ pub enum NodeCmd {
         node: Option<String>,
     },
 
-    /// List a service's docker secrets by name, size and timestamp, and the
-    /// key names an env file assigns. Never content.
+    /// List a service's docker secrets without their values
+    /// (`homelab_secret_list`): name, kind (`env`, `file`, `private_key`,
+    /// `other`), size, mtime, owner, group, mode and value length, and the
+    /// keys an env file assigns with each value's length. Never content,
+    /// never a hash.
     #[command(name = "secret-list")]
     SecretList {
         /// Service name.
@@ -778,6 +809,16 @@ pub enum NodeCmd {
     /// secret or key is refused unless `--replace`.
     #[command(name = "secret-copy")]
     SecretCopy(SecretCopyArgs),
+
+    /// Delete a docker secret of a service (`homelab_secret_delete`).
+    ///
+    /// The whole secret file `--name`, or with `--key` only that key's line
+    /// of the env file `--name` (ending `.env`), rewritten in place. Takes
+    /// the project lock and a `pre-` snapshot first; that snapshot is the
+    /// only way back. Nothing of the value is read out or printed. A missing
+    /// secret or key is `not_found`.
+    #[command(name = "secret-delete")]
+    SecretDelete(SecretDeleteArgs),
 
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
@@ -1908,6 +1949,58 @@ pub async fn execute(
                 )
                 .await;
             Ok(written.to_value(changelog))
+        }
+
+        NodeCmd::SecretDelete(SecretDeleteArgs {
+            service,
+            node,
+            name,
+            key,
+            reason,
+            no_changelog,
+            yes: _,
+        }) => {
+            let key = env_key_arg(key.as_deref())?;
+            check_delete_target(&name, key.as_ref())?;
+            let matched = resolve_target(
+                which(
+                    env.runner.as_ref(),
+                    env.inv,
+                    env.cfg,
+                    &service,
+                    node.as_deref(),
+                )
+                .await?
+                .matches,
+                node.as_deref(),
+            )?;
+            let req = DeleteRequest {
+                name: &name,
+                key: key.as_ref(),
+                holder: write_holder(HolderTool::Cli, "secret.delete", reason.as_deref()),
+            };
+            let deleted = secret_delete_matched(
+                env.runner.as_ref(),
+                env.inv,
+                env.cfg,
+                crate::CLI_CALLER,
+                matched,
+                req,
+            )
+            .await?;
+            let changelog = env
+                .log_as(
+                    ChangeRecord {
+                        area: "files",
+                        op: "secret.delete",
+                        node: &deleted.result.node,
+                        subject: &deleted.changelog_subject(),
+                    },
+                    reason.as_deref(),
+                    EntryMode::from_flag(!no_changelog),
+                )
+                .await;
+            Ok(deleted.to_value(changelog))
         }
 
         NodeCmd::SecretCopy(SecretCopyArgs {
@@ -3328,6 +3421,20 @@ mod tests {
                 "DB_PASSWORD",
                 "--transform",
                 "argon2id",
+            ],
+            &[
+                "secret-delete",
+                "myapp",
+                "--node",
+                "box4",
+                "--name",
+                "app.env",
+                "--key",
+                "K",
+                "--reason",
+                "why",
+                "--no-changelog",
+                "-y",
             ],
             &[
                 "secret-generate",
@@ -6443,18 +6550,26 @@ mod tests {
 
     #[tokio::test]
     async fn secret_list_prints_names_for_the_node_and_never_content() {
-        use hlctrl_core::priv_client::proto::fs_ops::{DirList, DirListResult};
+        use hlctrl_core::priv_client::proto::fs_ops::{SecretList, SecretListResult};
         let (h, inv) = file_helper();
-        h.on::<DirList, _>(|_| {
-            Ok(DirListResult {
+        h.on::<SecretList, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            Ok(SecretListResult {
                 entries: vec![
                     serde_json::from_value(json!({
-                        "rel": "tok", "kind": "file", "size": 3, "mtime_ns": 1_000_000_000i64
+                        "name": "app.env", "kind": "env", "size": 9,
+                        "mtime_ns": 1_000_000_000i64, "uid": 0, "gid": 0, "owner": "root",
+                        "mode": 0o100600,
+                        "keys": [{"key": "A", "value_len": 7}, {"key": "M"}]
+                    }))
+                    .unwrap(),
+                    serde_json::from_value(json!({
+                        "name": "tok", "kind": "private_key", "size": 3,
+                        "mtime_ns": 1_000_000_000i64, "uid": 1000, "gid": 1000,
+                        "mode": 0o100400, "value_len": 2
                     }))
                     .unwrap(),
                 ],
-                hidden: 0,
-                truncated: false,
             })
         });
         let out = run_secret_cmd(&h, &inv, None, &["secret-list", "myapp"], &never_asked)
@@ -6463,9 +6578,123 @@ mod tests {
         assert_eq!(out["node"], "box4");
         assert_eq!(out["service"], "myapp");
         assert_eq!(out["path"], "/srv/apps/myapp/secrets");
-        assert_eq!(out["secrets"][0]["name"], "tok");
-        assert_eq!(out["secrets"][0]["size"], 3);
+        let env = &out["secrets"][0];
+        assert_eq!(env["kind"], "env");
+        assert_eq!(
+            (env["owner"].clone(), env["group"].clone()),
+            (json!("root"), json!("0"))
+        );
+        assert_eq!(env["mode"], "0600");
+        assert_eq!(env["keys"], json!(["A", "M"]));
+        assert_eq!(
+            env["key_lengths"],
+            json!([{"key": "A", "value_len": 7}, {"key": "M"}])
+        );
+        let tok = &out["secrets"][1];
+        assert_eq!(tok["name"], "tok");
+        assert_eq!(tok["kind"], "private_key");
+        assert_eq!(
+            (tok["size"].clone(), tok["value_len"].clone()),
+            (json!(3), json!(2))
+        );
+        assert_eq!(tok["mode"], "0400");
         assert!(h.sessions().is_empty());
+    }
+
+    /// `secret-delete` asks no confirmation, sends the helper the name and
+    /// key, and holds the project lock for the snapshot and the delete.
+    #[tokio::test]
+    async fn secret_delete_removes_one_key_under_the_lock_and_asks_nothing() {
+        use hlctrl_core::priv_client::proto::fs_ops::{
+            SecretDelete, SecretEnvKeys, SecretEnvKeysResult,
+        };
+        use hlctrl_core::priv_client::proto::types::Mutated;
+        let (h, inv) = file_helper();
+        h.on::<SecretEnvKeys, _>(|_| {
+            Ok(SecretEnvKeysResult {
+                keys: vec!["A".into(), "B".into()],
+            })
+        });
+        h.on::<SecretDelete, _>(|p| {
+            assert_eq!(p.project.as_str(), "myapp");
+            assert_eq!(p.name.as_str(), "app.env");
+            assert_eq!(p.key.as_ref().map(|k| k.as_str()), Some("B"));
+            Ok(Mutated {
+                before: Some(stat()),
+                after: Some(stat()),
+            })
+        });
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "app.env",
+                "--key",
+                "B",
+                "--no-changelog",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["key"], "B");
+        assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
+        assert!(out["size"].is_u64(), "{out}");
+        assert_eq!(h.sessions().len(), 1);
+        assert_eq!(h.sessions()[0].params.holder.op, "secret.delete");
+        let delete = &h.calls_of(hlctrl_core::priv_client::proto::Method::SecretDelete)[0];
+        assert!(delete.in_session);
+
+        // A key the file does not set is not found, before the lock.
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-delete", "myapp", "--name", "app.env", "--key", "C"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::NotFound { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.sessions().len(), 1);
+
+        // A key on a file that is not an env file is refused before any node.
+        let before = h.calls().len();
+        let err = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &[
+                "secret-delete",
+                "myapp",
+                "--name",
+                "tok",
+                "--key",
+                "K",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(
+            matches!(
+                err.downcast_ref::<HlError>(),
+                Some(HlError::InvalidInput { .. })
+            ),
+            "{err:?}"
+        );
+        assert_eq!(h.calls().len(), before);
     }
 
     #[tokio::test]

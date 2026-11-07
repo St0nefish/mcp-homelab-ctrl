@@ -242,11 +242,27 @@ name, judged here.
 
 - Secret values are files in `<project>/secrets/`. The directory is mode `0700`; files
   are `0400` (`*.env` files `0600`).
-- `secrets/` is write-only for the file tools: it cannot be read, listed beyond name,
-  size and mtime, written with `homelab_file_write`, or renamed. Set values with
+- `secrets/` is write-only for the file tools: it cannot be read, written with
+  `homelab_file_write`, renamed or removed with `homelab_file_remove`. Set values with
   `homelab_secret_set` (an `op://vault/item/field` reference; the value never passes
-  through you) and list names with `homelab_secret_list`. There is no way to read a
-  value back, so verify a secret by checking that the service authenticates.
+  through you), list them with `homelab_secret_list` and delete them with
+  `homelab_secret_delete`. There is no way to read a value back, so verify a secret by
+  checking that the service authenticates.
+- `homelab_secret_list` shows what each secret is without its value: `kind` (`env`,
+  `file`, `private_key` when the file holds a PEM private key, `other` for anything
+  that is not a regular file), `size`, `mtime`, `owner`, `group`, `mode`, and the
+  value's length: `value_len` for a file (without one trailing newline), and for an env
+  file its `keys` with `key_lengths` (each value's bytes after `=`, without enclosing
+  quotes). Use the lengths to check a secret is set and has the size the service
+  expects (an empty key, a token cut short, a stray newline); there is no hash or
+  fingerprint to compare.
+- `homelab_secret_delete` removes a whole secret file (`name`), or with `key` one key's
+  line of an env file, after a `pre-` snapshot under the project lock; that snapshot is
+  the only way back. Delete the delivery in the compose file first (or with it), then
+  recreate the service. A missing secret or key is `not_found`.
+  - **Admin session:** every delete asks the user first; nothing else needs setting up.
+  - **Tenant (grant token):** a delete runs unasked inside the projects the grant
+    covers, and is `forbidden_by_grant` anywhere else.
 - **Admin session: check, then set, then deliver.** Before `homelab_secret_set`, call
   `homelab_secret_check` with the same `op_ref`, and the `key` and `transform` you will
   set with. It resolves the reference with the server's 1Password account and answers

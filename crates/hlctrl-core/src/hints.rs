@@ -306,8 +306,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
     match rule {
         "secret_dir" => h(
             "secrets",
-            "Set secret values with `homelab_secret_set` and list them with \
-             `homelab_secret_list`; the file tools never read `secrets/`.",
+            "Manage secrets with `homelab_secret_set`, `homelab_secret_list` and \
+             `homelab_secret_delete`; the file tools never read or remove `secrets/`.",
         ),
         "secret_name" => h(
             "secrets",

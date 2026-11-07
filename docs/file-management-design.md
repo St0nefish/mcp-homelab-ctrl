@@ -491,12 +491,41 @@ Change the owner, group, or mode of an existing file.
 
 ### `homelab_secret_list`
 
+Every caller, each in its scope (a tenant lists only its grant's projects).
+
 - **Args:** `service`, `node?`
-- **Returns:** `{ node, secrets: [{ name, exists, size, mtime, keys?, keys_error? }] }`
-  — no content and no hash; a hash of a low-entropy secret reveals it. An env
-  file (a name ending `.env`) carries `keys`, the variable names it assigns in
-  file order (a repeated key once per assignment), or `keys_error` with the
-  reason they could not be listed; never a value.
+- **Returns:** `{ node, service, path, secrets: [{ name, exists, kind, size, mtime,
+  owner, group, mode, value_len?, keys?, key_lengths?, keys_error? }] }` from one
+  helper `secret.list`, which reads each file (up to 1 MiB) inside the helper
+  only to judge it. `kind` is `env` (a name ending `.env`), `file`,
+  `private_key` (a PEM private-key block, by content) or `other` (not a regular
+  file, or one not read whole). `value_len` is a file's length less one trailing
+  line ending. An env file carries `keys`, the variable names it assigns in
+  file order (a repeated key once per assignment), and `key_lengths`, each
+  value's bytes after the `=` less one pair of enclosing quotes (absent for a
+  value spanning lines), or `keys_error` with the reason they could not be
+  listed.
+- No content and no hash or fingerprint; a hash of a low-entropy secret reveals
+  it. Whether a salted fingerprint is offered is an open question (§8); none is.
+
+### `homelab_secret_delete`
+
+Delete a whole secret file, or one key of an env file (`secret.delete`, a
+separate op from every read). Admin: mode `dynamic`, and every delete asks
+(trigger `secret_delete`, §7). Tenant: grantable on a project or root rule,
+never a node rule; it runs unasked inside the grant's projects.
+
+- **Args:** `service`, `node?`, `name`, `key?`, `reason?`, `changelog?`
+- The secret (and the key) must exist, checked before the lock: `not_found`
+  otherwise, with no snapshot taken. Then the write mechanics of §5: the
+  project lock, the `pre-` snapshot anchored on the secret, the delete.
+- Whole file: unlinked only when it is a regular file with one link (a symlink,
+  a directory or a hardlinked file is refused). One key: the env file is
+  rewritten in place without that assignment's line, every other byte kept;
+  a file the env grammar does not parse, a repeated key or a multi-line value is
+  `invalid_input`.
+- **Returns:** `{ node, service, name, key?, path, size_before, size?, snapshot,
+  warnings?, changelog }`; never a value or a hash.
 
 ### `homelab_secret_set`
 
@@ -614,6 +643,11 @@ key of an env file edits only that key's assignment; a concurrent change is
 `stale_read` (its digests withheld); the file keeps its mode, or is created
 `0600`.
 
+`homelab_secret_delete` takes the same lock session and pre-write snapshot,
+anchored on the secret, after checking (outside the lock) that the secret and
+the key exist, then calls the helper's `secret.delete`: an unlink of the whole
+file, or an in-place rewrite of the env file without the key's line.
+
 **Atomicity.** An in-place write of an existing file is not atomic: an interrupted
 write can leave a truncated file, and a file watcher such as Traefik's file
 provider can observe a partial file. This is accepted — the files are small, most
@@ -711,6 +745,10 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   directory create or remove, or rename, once per call for every such path
   (`never` lets it run unasked). A read or listing never asks. The CLI asks
   nothing, as for every approval.
+- **`secret_delete`.** Every `homelab_secret_delete` asks an admin (`never`
+  lets it run unasked): the value is gone once deleted, and only the `pre-`
+  snapshot brings it back. A tenant deletes within its grant unasked; the CLI
+  asks nothing.
 - **The file tools' triggers.** A write or edit of one of the project's
   compose files renders the candidate first (`compose.config`, every profile,
   the server's `shared` set as `report_shared`); the compose-content triggers
@@ -735,3 +773,6 @@ exec and the secret generate and copy, which ask when a trigger fires) or
 ## 8. Open decisions
 
 - **`file_read` keywords** other than `compose` and `env` are not defined.
+- **A secret fingerprint** in `homelab_secret_list` (a hash prefix, or a salted
+  HMAC that is a weaker guessing oracle) is open with the owner; none is
+  provided.

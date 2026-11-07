@@ -621,9 +621,10 @@ Gated only by base server auth (§6.1). No approval prompt.
 - `homelab_file_read` — read one file under a service's directory or (by
   `root` + `node`) anywhere in a policy root, or list a directory; content is
   masked by the node's redaction rules.
-- `homelab_secret_list` — names, sizes and timestamps of a service's docker
-  secrets; never content. For an env file it also lists the key names, never
-  values.
+- `homelab_secret_list` — a service's docker secrets as metadata: name,
+  kind (`env`, `file`, `private_key` by content, `other`), size, timestamp,
+  owner, group, mode and value length; for an env file the key names and each
+  value's length. Never content, a hash or a fingerprint.
 - `homelab_docker_usage` — a node's docker images or docker disk usage.
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
@@ -675,6 +676,10 @@ tool's mode asks:
   grantable; a copy needs both projects in scope and is never on a `node`
   rule. The server's own project, on either side, is refused for a tenant
   (`self_target`) and asks an admin's approval (§6.5).
+- `homelab_secret_delete` — delete a whole secret file, or one env-file key,
+  on the node after a `pre-` snapshot; nothing of the value is read out. An
+  admin is asked before every delete; a grant deletes within its projects
+  (project or root rules, never a `node` rule).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
@@ -758,6 +763,8 @@ checklist, not a server guarantee.
   helper draws, or copy one between two projects on a node (a grant needs
   both projects; never a `node` rule). The value never reaches the agent, but
   a copy hands one service's credential to another. Grantable.
+- [ ] `homelab_secret_delete`: deletes a secret or one env key of a project
+  (never on a `node` rule); the `pre-` snapshot is the way back. Grantable.
 - [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
@@ -773,8 +780,8 @@ What the read surface (§5.2) exposes, to check before granting a read op:
   by the helper and the rest masked by the controller.
 - [ ] `homelab_logs`: raw log lines from a container (current or, from Loki, historical) or a node's host journal; whatever is logged, secrets
   included, is returned unmasked.
-- [ ] `homelab_secret_list`: secret names, sizes and env-file key names, never
-  values.
+- [ ] `homelab_secret_list`: secret names, kinds, sizes, attributes, value
+  lengths and env-file key names with their value lengths, never values.
 - [ ] `homelab_changelog_list`, `_show`: every recorded change and its reason.
 - [ ] `homelab_dataset_list`, `homelab_snapshot_list`,
   `homelab_dataset_destroy_preflight`: dataset layout, mountpoints and holds.

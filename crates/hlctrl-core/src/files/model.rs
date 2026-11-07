@@ -108,20 +108,48 @@ pub struct WriteResult {
     pub changelog: Option<serde_json::Value>,
 }
 
+/// What a secret directory entry is, as the node's helper judged it from the
+/// entry's kind, name and content: `env`, `file`, `private_key` or `other`.
+pub use hlctrl_priv::proto::fs_ops::SecretKind;
+
+/// One key of an env secret and its value's length in bytes as written,
+/// less one pair of enclosing quotes (`value_len` is absent for a value that
+/// spans several lines). Never the value.
+pub use hlctrl_priv::proto::fs_ops::SecretKeyLen;
+
 /// One secret in a service's secret directory. Deliberately carries no
-/// content and no hash: hashing a low-entropy secret reveals it.
+/// content and no hash or fingerprint: hashing a low-entropy secret reveals
+/// it. Lengths, attributes and the kind are metadata only.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SecretEntry {
     pub name: String,
     pub exists: bool,
+    /// `env` (a regular file whose name ends `.env`), `file`, `private_key`
+    /// (a regular file holding a PEM private-key block) or `other` (not a
+    /// regular file, or one the helper cannot read whole).
+    pub kind: SecretKind,
     pub size: u64,
     pub mtime: i64,
+    /// The owner's name, or the decimal uid when the node has none.
+    pub owner: String,
+    /// The group's name, or the decimal gid.
+    pub group: String,
+    /// Permission bits as four octal digits, e.g. `0400`.
+    pub mode: String,
+    /// For a `file` or `private_key`: the content's length in bytes less one
+    /// trailing line ending.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<u64>,
     /// For an env file (a name ending `.env`): the key names it assigns, in
     /// file order, a repeated key once per assignment. Names only, never a
     /// value. Absent for any other secret, and for an env file whose keys
     /// could not be listed (see `keys_error`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub keys: Option<Vec<String>>,
+    /// For an env file: each assignment of `keys`, in the same order, with
+    /// its value's length.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key_lengths: Option<Vec<SecretKeyLen>>,
     /// For an env file whose keys could not be listed: why. Never carries
     /// file content.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -163,6 +191,25 @@ pub struct SecretSetResult {
     /// `secret.copy`: the secret the value was copied from.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub from: Option<SecretSource>,
+}
+
+/// What `secret.delete` removed: names and sizes only, never the value.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SecretDeleteResult {
+    pub node: String,
+    pub service: String,
+    pub name: String,
+    /// The env-file key whose assignment was removed; absent when the whole
+    /// file was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<String>,
+    pub path: String,
+    /// The file's size before the delete.
+    pub size_before: u64,
+    /// The env file's size after one key was removed; absent when the whole
+    /// file was.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<u64>,
 }
 
 /// Where `secret.copy` read its value: names only, never the value.

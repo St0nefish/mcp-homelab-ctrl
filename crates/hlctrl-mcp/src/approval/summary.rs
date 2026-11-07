@@ -59,6 +59,11 @@ fn reason_lines(r: &Reason) -> Vec<String> {
              everything under it",
             quoted(&serde_json::Value::String(path.clone()))
         ),
+        Reason::SecretDelete { project, secret } => format!(
+            "it deletes secret {} of {}: only the `pre-` snapshot it takes brings the value back",
+            quoted(&serde_json::Value::String(secret.clone())),
+            quoted(&serde_json::Value::String(project.clone()))
+        ),
         Reason::NewItems { items } => return new_item_lines(items),
     };
     vec![format!("  - {one}")]

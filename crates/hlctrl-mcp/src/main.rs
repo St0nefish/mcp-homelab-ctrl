@@ -124,8 +124,9 @@ use hlctrl_core::{
         attrs::AttrRequest,
         edit::Edit,
         secrets::{
-            CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
-            check_copy_shape, check_secret_name, secret_bytes, validate_secret_set_target,
+            CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget,
+            SecretWrite, check_copy_shape, check_delete_target, check_secret_name, secret_bytes,
+            validate_secret_set_target,
         },
         target::{FileAddress, FileSelector, dir_selector},
     },
@@ -1248,6 +1249,33 @@ struct SecretGenerateParams {
     /// key is refused, `conflict` reason `exists`).
     #[serde(default)]
     replace: bool,
+    /// Why — recorded in the changelog. The value never is.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry for this call (the response's
+    /// `changelog` is `{"logged": false, "reason": "suppressed"}`); default
+    /// `true`. `reason` is still required where the policy requires one, and
+    /// still names the lock holder and the audit record. Operators only: a
+    /// grant's call with `false` is refused.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct SecretDeleteParams {
+    /// Service name.
+    service: String,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Secret name: one file name inside the service's secret directory.
+    name: String,
+    /// Delete only this key's assignment from the env file `name` (which
+    /// must then end `.env`). Without it the whole file is deleted, an env
+    /// file included.
+    #[serde(default)]
+    key: Option<String>,
     /// Why — recorded in the changelog. The value never is.
     #[serde(default)]
     reason: Option<String>,
@@ -3159,10 +3187,14 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_secret_list",
-        description = "List the names of a service's docker secrets. Names, sizes and timestamps \
-                       only — secret content is never readable through any tool. An env file \
-                       (name ending .env) also lists the key names it assigns (`keys`), never \
-                       their values; `keys_error` says why they could not be listed."
+        description = "List a service's docker secrets without their values: per entry its \
+                       name, `kind` (`env`, `file`, `private_key` by content, or `other`), \
+                       size, mtime, owner, group and mode, and for a file `value_len` (bytes \
+                       less one trailing newline). An env file (name ending .env) also lists \
+                       the key names it assigns (`keys`) and each value's length \
+                       (`key_lengths`), never a value; `keys_error` says why they could not be \
+                       listed. No hash or fingerprint is returned, and secret content is never \
+                       readable through any tool."
     )]
     async fn homelab_secret_list(
         &self,
@@ -3445,6 +3477,54 @@ impl HomelabServer {
         reply(result)
     }
 
+    #[tool(
+        name = "homelab_secret_delete",
+        description = "Delete a docker secret of a service: the whole secret file `name`, or \
+                       with `key` only that key's line of the env file `name` (ending .env), \
+                       rewritten in place. Nothing of the value is read out, returned or \
+                       logged. Takes the project lock and a `pre-` snapshot first; that \
+                       snapshot is the only way back (rolling back is manual). A missing secret \
+                       or key is `not_found`; a symlink, a directory and a hardlinked file are \
+                       refused, as is an env file assigning a key twice. An admin is asked to \
+                       approve every delete (trigger `secret_delete`); a grant deletes within \
+                       the projects its project or root rules name."
+    )]
+    async fn homelab_secret_delete(
+        &self,
+        Parameters(p): Parameters<SecretDeleteParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "secret.delete";
+        let result = async {
+            let principal = Self::caller()?;
+            let key = env_key_param(p.key.as_deref())?;
+            check_delete_target(&p.name, key.as_ref())?;
+            let (inv, project) = self
+                .secret_project_target(&principal, OP, &p.service, p.node.as_deref())
+                .await?;
+            self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            self.approve_secret_delete(&principal, &project.0, &p.name, p.key.as_deref())
+                .await?;
+            let req = DeleteRequest {
+                name: &p.name,
+                key: key.as_ref(),
+                holder: write_holder(HolderTool::Mcp, OP, p.reason.as_deref()),
+            };
+            let deleted = self.secret_delete_of(&inv, project, req).await?;
+            let changelog = self
+                .log_file_change(
+                    OP,
+                    &deleted.result.node,
+                    &deleted.changelog_subject(),
+                    &p.reason,
+                    p.changelog,
+                )
+                .await;
+            Ok(deleted.to_value(changelog))
+        }
+        .await;
+        reply(result)
+    }
+
     /// Load the inventory under the data guard, which is released on return so
     /// no node round trip runs while it is held.
     async fn load_inventory(&self) -> Result<Inventory, HlError> {
@@ -3481,7 +3561,8 @@ impl HomelabServer {
         description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
                        (rolling back is manual). Takes the project lock and a `pre-` snapshot \
-                       first, as a write does. Refuses a secret path. kind `file` (default, op \
+                       first, as a write does. Refuses a secret path (homelab_secret_delete \
+                       deletes a secret). kind `file` (default, op \
                        file.remove): refuses a file with more than one hard link, a symlink and \
                        a directory; with read_sha256 the file must still have that content \
                        (`stale_read` otherwise). kind `dir` (op dir.remove): a directory with \
@@ -16852,10 +16933,149 @@ nodes:
             assert!(!target.to_string().contains("CANARY"), "{target}");
         }
 
+        fn delete_params(name: &str, key: Option<&str>) -> SecretDeleteParams {
+            SecretDeleteParams {
+                service: "myapp".into(),
+                node: None,
+                name: name.into(),
+                key: key.map(str::to_string),
+                reason: Some("retire it".into()),
+                changelog: true,
+            }
+        }
+
+        /// An admin's delete asks first (trigger `secret_delete`): outside a
+        /// session that can be asked it is refused, a declined one deletes
+        /// nothing, and an approved one deletes after a lock session.
+        #[tokio::test]
+        async fn an_admin_delete_asks_and_runs_once_approved() {
+            let Some(n) = node() else { return };
+            let call = || {
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("api_key", None)))
+            };
+            let Json(out) = call().await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Declined],
+                call(),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("deletes secret"), "{}", asked[0]);
+            assert!(asked[0].contains("api_key"), "{}", asked[0]);
+            assert!(!n.ran("secret.delete"));
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("secrets/api_key").exists());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_delete",
+                &[approval::elicit::Answer::Approved],
+                call(),
+            )
+            .await;
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["name"], "api_key");
+            assert_eq!(out.0["size_before"], 12);
+            assert!(out.0.get("key").is_none(), "{:?}", out.0);
+            assert!(out.0.get("snapshot").is_some(), "{:?}", out.0);
+            assert_no_value(&out, "CANARY");
+            assert!(!n.app("secrets/api_key").exists());
+            assert_eq!(n.helper.sessions().len(), 1);
+            assert_eq!(n.helper.sessions()[0].params.holder.op, "secret.delete");
+        }
+
+        /// A grant deletes within its projects without asking; outside them
+        /// it is the uniform refusal and nothing is deleted.
+        #[tokio::test]
+        async fn a_grant_deletes_one_key_within_its_projects() {
+            let Some(n) = node() else { return };
+            let rule = |p: &str| {
+                json!({"allow": [{"ops": ["secret.delete"],
+                    "target": {"type": "project", "node": "box4", "project": p}}]})
+            };
+            let call = || {
+                n.server
+                    .homelab_secret_delete(Parameters(delete_params("myapp.env", Some("API_KEY"))))
+            };
+            let Json(out) = principal::scope(grant(rule("seerr")), call()).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "secret.delete");
+            let Json(out) = principal::scope(grant(rule("myapp")), call()).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(out.0["key"], "API_KEY");
+            assert_eq!(out.0["size"], 0);
+            assert_no_value(&out, "CANARY");
+            assert_eq!(
+                std::fs::read_to_string(n.app("secrets/myapp.env")).unwrap(),
+                ""
+            );
+            // The key is gone now: not found, before any lock.
+            let sessions = n.helper.sessions().len();
+            let Json(out) = principal::scope(grant(rule("myapp")), call()).await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            assert_eq!(n.helper.sessions().len(), sessions);
+        }
+
+        /// A key on a file that is not an env file is refused before any
+        /// node is asked; an unknown argument is refused at decode.
+        #[tokio::test]
+        async fn a_bad_delete_is_refused_before_any_node() {
+            let Some(n) = node() else { return };
+            let asked = n.helper.logged().len();
+            for (name, key) in [("api_key", Some("K")), ("../compose.yaml", None)] {
+                let Json(out) = n
+                    .server
+                    .homelab_secret_delete(Parameters(delete_params(name, key)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{name}: {:?}", out.0);
+            }
+            assert_eq!(n.helper.logged().len(), asked);
+            let r = serde_json::from_value::<SecretDeleteParams>(
+                json!({"service": "a", "name": "b", "expect": {"any": true}}),
+            );
+            assert!(r.is_err());
+        }
+
+        /// The listing reports kinds, attributes and lengths, never a value.
+        #[tokio::test]
+        async fn list_reports_metadata_and_lengths_only() {
+            let Some(n) = node() else { return };
+            let Json(out) = n
+                .server
+                .homelab_secret_list(Parameters(SecretListParams {
+                    service: "myapp".to_string(),
+                    node: None,
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            let secrets = out.0["secrets"].as_array().expect("secrets");
+            assert_eq!(secrets[0]["name"], "api_key");
+            assert_eq!(secrets[0]["kind"], "file");
+            assert_eq!(secrets[0]["value_len"], 12);
+            assert!(
+                secrets[0]["mode"].as_str().unwrap().len() == 4,
+                "{:?}",
+                secrets[0]
+            );
+            assert_eq!(secrets[1]["kind"], "env");
+            assert_eq!(
+                secrets[1]["key_lengths"],
+                json!([{"key": "API_KEY", "value_len": 10}])
+            );
+            assert_no_value(&out, "CANARY");
+        }
+
         /// The grant may carry `secret.copy` on projects, never on a node.
         #[test]
         fn a_node_rule_cannot_carry_secret_copy() {
             let spec = json!({"allow": [{"ops": ["secret.copy"],
+                                         "target": {"type": "node", "node": "box4"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
+            let spec = json!({"allow": [{"ops": ["secret.delete"],
                                          "target": {"type": "node", "node": "box4"}}]});
             assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
             let spec = json!({"allow": [{"ops": ["secret.generate"],
@@ -23101,6 +23321,7 @@ nodes:
                 "homelab_file_remove" => with(json!({"path": "a", "read_sha256": "0".repeat(64)})),
                 "homelab_file_rename" => with(json!({"from": "a.yml", "to": "b.yml"})),
                 "homelab_secret_generate" => with(json!({"name": "pw"})),
+                "homelab_secret_delete" => with(json!({"name": "pw"})),
                 "homelab_secret_copy" => json!({"from_service": "jellyfin", "from_name": "pw",
                                                 "to_service": "jellyfin", "to_name": "pw2",
                                                 "node": "nodeA", "reason": "r"}),
@@ -23166,6 +23387,7 @@ nodes:
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
                 "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
+                "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await

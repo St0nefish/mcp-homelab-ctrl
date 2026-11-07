@@ -18,13 +18,12 @@
 //! value at a time.
 
 use crate::caller::CallerRole;
-use futures::future::join_all;
 use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
-    DirList, DirListParams, FileAttrs, FileAttrsParams, ListDepth, ListOnly, PathResolve,
-    PathResolveParams, SecretCopy, SecretCopyParams, SecretEnvKeys, SecretEnvKeysParams,
-    SecretEnvSet, SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretPutResult,
-    SecretSet, SecretSetParams, SecretSlot,
+    FileAttrs, FileAttrsParams, PathResolve, PathResolveParams, SecretCopy, SecretCopyParams,
+    SecretDelete, SecretDeleteParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet,
+    SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretList, SecretListParams,
+    SecretPutResult, SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::role::{CallerKind, Role};
@@ -388,13 +387,15 @@ fn secret_name(name: &str) -> Result<SecretName> {
     })
 }
 
-/// List the secrets a service has, by name.
+/// List the secrets a service has: names, kinds, sizes, attributes and value
+/// lengths.
 ///
-/// Names, sizes and timestamps only — never content, and never a hash: a hash
-/// of a low-entropy secret is a guessing oracle. An env file additionally
-/// lists its key names (`secret.env_keys`: only the names leave the node). A
-/// service with no secret directory lists as empty rather than failing, since
-/// "none yet" is an ordinary state.
+/// Never content, and never a hash or fingerprint: a hash of a low-entropy
+/// secret is a guessing oracle. One `secret.list` call: the node's helper
+/// reads each file only to tell its kind (an env file by name, a private key
+/// by content) and, for an env file, its keys and their values' lengths. A
+/// service with no secret directory lists as empty rather than failing,
+/// since "none yet" is an ordinary state.
 pub async fn secret_list(
     runner: &dyn SshRunner,
     inv: &Inventory,
@@ -418,7 +419,7 @@ pub async fn list_secrets(
 
     // Enumerating names is not reading secrets, so this is `Enumerate`, and
     // it goes through the secret-area check: the guard and containment still
-    // apply, the secret floor deliberately does not — this is one of the two
+    // apply, the secret floor deliberately does not — this is one of the
     // callers entitled to look inside that directory at all.
     check_path_in_secret_area(
         resolved.guard(),
@@ -429,61 +430,37 @@ pub async fn list_secrets(
     )?;
 
     let client = runner.priv_client(&resolved.host, &resolved.user);
-    let listed = match client
-        .call::<DirList>(&DirListParams {
+    let listed = client
+        .call::<SecretList>(&SecretListParams {
             role: resolved.role(),
-            path: resolved.policy.path_ref_str(&dir)?.into(),
-            depth: ListDepth::default(),
-            only: ListOnly::Files,
+            project: resolved.project()?.clone(),
         })
-        .await
-    {
-        Ok(listed) => listed.entries,
-        Err(HlError::NotFound { .. }) => Vec::new(),
-        Err(e) => return Err(e),
-    };
+        .await?
+        .entries;
 
-    // Each env file costs a round trip; they are independent, so they run
-    // together rather than one after another.
-    let client = &client;
-    let project = resolved.project()?;
-    let role = &resolved.role();
-    let key_lists = join_all(listed.iter().map(|e| async move {
-        if !is_env_secret_name(&e.rel) {
-            return (None, None);
-        }
-        let keys = match secret_name(&e.rel) {
-            Ok(name) => {
-                client
-                    .call::<SecretEnvKeys>(&SecretEnvKeysParams {
-                        role: role.clone(),
-                        project: project.clone(),
-                        name,
-                    })
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-        match keys {
-            Ok(r) => (Some(r.keys), None),
-            Err(e) => (None, Some(e.to_string())),
-        }
-    }))
-    .await;
-
-    let mut secrets: Vec<SecretEntry> = listed
+    let secrets: Vec<SecretEntry> = listed
         .into_iter()
-        .zip(key_lists)
-        .map(|(e, (keys, keys_error))| SecretEntry {
-            name: e.rel,
-            exists: true,
-            size: e.size,
-            mtime: model::mtime_secs(e.mtime_ns),
-            keys,
-            keys_error,
+        .map(|e| {
+            let keys = e
+                .keys
+                .as_ref()
+                .map(|ks| ks.iter().map(|k| k.key.clone()).collect());
+            SecretEntry {
+                name: e.name,
+                exists: true,
+                kind: e.kind,
+                size: e.size,
+                mtime: model::mtime_secs(e.mtime_ns),
+                owner: e.owner.unwrap_or_else(|| e.uid.to_string()),
+                group: e.group.unwrap_or_else(|| e.gid.to_string()),
+                mode: model::mode_string(e.mode),
+                value_len: e.value_len,
+                keys,
+                key_lengths: e.keys,
+                keys_error: e.keys_error,
+            }
         })
         .collect();
-    secrets.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(SecretListResult {
         node: resolved.node,
@@ -1210,6 +1187,158 @@ pub async fn secret_copy_matched(
         warnings,
         Some(source),
     ))
+}
+
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+/// What [`secret_delete_matched`] removes: the whole secret file `name`, or
+/// with `key` that one key's assignment from the env file `name`.
+#[derive(Debug)]
+pub struct DeleteRequest<'a> {
+    pub name: &'a str,
+    pub key: Option<&'a EnvKey>,
+    /// Who holds the project lock while the secret is removed.
+    pub holder: Holder,
+}
+
+/// A secret removed by [`secret_delete_matched`].
+#[derive(Debug)]
+pub struct SecretDeleted {
+    pub result: model::SecretDeleteResult,
+    /// The pre-delete snapshot ids, or `None` when the node takes none.
+    pub snapshot: Option<Vec<String>>,
+    /// `no_snapshot_backend` on a node that takes no snapshot.
+    pub change_warnings: Vec<crate::files::remove::ChangeWarning>,
+}
+
+impl SecretDeleted {
+    /// The changelog subject: the secret's path, with `(key K)` for one
+    /// env-file key. Never a value.
+    pub fn changelog_subject(&self) -> String {
+        match &self.result.key {
+            Some(key) => format!("{} (key {key})", self.result.path),
+            None => self.result.path.clone(),
+        }
+    }
+
+    /// The response of `secret.delete`, for the MCP tool and the CLI alike:
+    /// the result, `snapshot`, any `warnings` and the `changelog` outcome.
+    pub fn to_value(&self, changelog: serde_json::Value) -> serde_json::Value {
+        let mut value =
+            serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
+        value["snapshot"] = serde_json::json!(self.snapshot);
+        if !self.change_warnings.is_empty() {
+            value["warnings"] = serde_json::json!(self.change_warnings);
+        }
+        value["changelog"] = changelog;
+        value
+    }
+}
+
+/// Refuse, before any node is asked, a delete whose name is not a secret
+/// name or whose `key` names a file that is not an env file. A name ending
+/// `.env` without a key deletes the whole file.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`].
+pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
+    secret_name(name)?;
+    if key.is_some() && !is_env_secret_name(name) {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "secret {name:?} is not an env file: deleting one key needs a name ending \
+                 {ENV_FILE_SUFFIX:?}; without a key the whole file is deleted"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Delete a secret on the node (`secret.delete`): the whole secret file, or
+/// with `key` that one key's line of the env file, rewritten in place. No
+/// value is read out, returned or logged.
+///
+/// The secret (and the key) must exist: that is checked before the lock, so
+/// a delete of nothing takes no snapshot, and checked again by the helper
+/// under it. Then one session holding the project lock takes the `pre-`
+/// snapshot, anchored on the secret, and deletes. The caller writes the
+/// changelog after.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name or a key on a file that is not an
+/// env file; [`HlError::NotFound`] for a missing secret or key;
+/// [`HlError::Locked`]; a failed snapshot; the helper's refusals (a symlink,
+/// a directory or a hardlinked file; an env file it cannot edit, such as one
+/// assigning a key twice).
+pub async fn secret_delete_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    matched: ServiceMatch,
+    req: DeleteRequest<'_>,
+) -> Result<SecretDeleted> {
+    let DeleteRequest { name, key, holder } = req;
+    check_delete_target(name, key)?;
+    let name_wire = secret_name(name)?;
+    let (resolved, path) =
+        resolve_secret(runner, inv, cfg, caller, matched, name, Operation::Mutate).await?;
+    let entry = node_entry(inv, &resolved.node)?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
+    let path_ref = resolved.policy.path_ref_str(&path)?;
+    let missing = |what: String| HlError::NotFound {
+        message: what,
+        data: Default::default(),
+    };
+    if !secret_exists(&client, &resolved.role(), &path_ref).await? {
+        return Err(missing(format!("no secret {path}")));
+    }
+    if let Some(key) = key {
+        let keys = client
+            .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+                role: resolved.role(),
+                project: resolved.project()?.clone(),
+                name: name_wire.clone(),
+            })
+            .await?
+            .keys;
+        if !keys.iter().any(|k| k == key.as_str()) {
+            return Err(missing(format!("{path} does not set {key}")));
+        }
+    }
+    let mut session = client
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = pre_write_snapshot(&mut session, &entry, &resolved, &path_ref, true).await?;
+    let done = session
+        .call::<SecretDelete>(&SecretDeleteParams {
+            role: resolved.role(),
+            project: resolved.project()?.clone(),
+            name: name_wire,
+            key: key.cloned(),
+        })
+        .await
+        .map_err(withhold_digests)?;
+    drop(session);
+    Ok(SecretDeleted {
+        result: model::SecretDeleteResult {
+            node: resolved.node.clone(),
+            service: resolved.service.clone(),
+            name: name.to_string(),
+            key: key.map(|k| k.as_str().to_string()),
+            path,
+            size_before: done.before.as_ref().map_or(0, |st| st.size),
+            size: done.after.as_ref().map(|st| st.size),
+        },
+        snapshot,
+        change_warnings: crate::files::snapshot::no_snapshot_warning(&entry)
+            .into_iter()
+            .collect(),
+    })
 }
 
 fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry> {
@@ -2085,6 +2214,7 @@ mod helper_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::files::model::SecretKind;
     use crate::files::target::FileSelector;
     use crate::files::testing::{self, APPS, fixture};
     use crate::priv_client::testing::{FakeHelper, RuntimeFixture};
@@ -2237,9 +2367,19 @@ mod helper_tests {
     async fn the_listing_names_secrets_and_env_keys_never_values() {
         let Some(fx) = fixture(|t| {
             std::fs::create_dir_all(secrets(t)).unwrap();
-            std::fs::write(secrets(t).join("tok"), "abc").unwrap();
+            std::fs::write(secrets(t).join("tok"), "abc\n").unwrap();
+            std::fs::set_permissions(
+                secrets(t).join("tok"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
             std::fs::write(secrets(t).join("app.env"), "A=CANARY\nB=2\n").unwrap();
             std::fs::write(secrets(t).join("bad.env"), "not an assignment\n").unwrap();
+            std::fs::write(
+                secrets(t).join("id_ed25519"),
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY\n-----END OPENSSH PRIVATE KEY-----\n",
+            )
+            .unwrap();
         }) else {
             return;
         };
@@ -2254,16 +2394,39 @@ mod helper_tests {
         .unwrap();
         let listed = list_secrets(&h, r).await.unwrap();
         let names: Vec<&str> = listed.secrets.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["app.env", "bad.env", "tok"]);
+        assert_eq!(names, ["app.env", "bad.env", "id_ed25519", "tok"]);
+        let env = &listed.secrets[0];
+        assert_eq!(env.kind, SecretKind::Env);
         assert_eq!(
-            listed.secrets[0].keys.as_deref(),
+            env.keys.as_deref(),
             Some(&["A".to_string(), "B".to_string()][..])
         );
+        let lens: Vec<(&str, Option<u64>)> = env
+            .key_lengths
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|k| (k.key.as_str(), k.value_len))
+            .collect();
+        assert_eq!(lens, [("A", Some(6)), ("B", Some(1))]);
         assert!(listed.secrets[1].keys_error.is_some());
-        assert_eq!(listed.secrets[2].size, 3);
-        assert!(listed.secrets[2].keys.is_none());
-        assert!(!format!("{listed:?}").contains("CANARY"));
-        assert!(h.logged().iter().all(|c| c.op != "file.read"));
+        assert_eq!(listed.secrets[2].kind, SecretKind::PrivateKey);
+        let tok = &listed.secrets[3];
+        assert_eq!(tok.kind, SecretKind::File);
+        assert_eq!((tok.size, tok.value_len), (4, Some(3)));
+        assert_eq!(tok.mode, "0400");
+        assert!(!tok.owner.is_empty() && !tok.group.is_empty());
+        assert!(tok.keys.is_none());
+        let shown = format!("{listed:?} {}", serde_json::to_string(&listed).unwrap());
+        assert!(
+            !shown.contains("CANARY") && !shown.contains("abc"),
+            "{shown}"
+        );
+        assert!(!shown.contains("sha256"), "{shown}");
+        // One call names everything: no file is read out.
+        let ops: Vec<String> = h.logged().iter().map(|c| c.op.clone()).collect();
+        assert!(ops.iter().all(|op| op != "file.read"), "{ops:?}");
+        assert_eq!(ops.iter().filter(|op| *op == "secret.list").count(), 1);
     }
 
     #[tokio::test]
@@ -2551,5 +2714,126 @@ mod generate_copy_tests {
         assert!(h.calls().is_empty());
         assert!(h.logged().is_empty());
         assert!(h.sessions().is_empty());
+    }
+
+    async fn delete(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        caller: crate::caller::CallerRole,
+        name: &str,
+        key: Option<&EnvKey>,
+    ) -> Result<SecretDeleted> {
+        let inv = testing::inventory(&format!("{}/{APPS}", fx.path().display()), None);
+        secret_delete_matched(
+            h,
+            &inv,
+            &testing::cfg(),
+            caller,
+            testing::matched(),
+            DeleteRequest {
+                name,
+                key,
+                holder: holder("secret.delete"),
+            },
+        )
+        .await
+    }
+
+    /// A whole secret is unlinked and one env key's line removed, each in
+    /// one lock session, and nothing of either value is reported.
+    #[tokio::test]
+    async fn a_secret_or_one_env_key_is_deleted_under_the_project_lock() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "CANARY-tok").unwrap();
+            std::fs::write(
+                secrets(t, "myapp").join("app.env"),
+                "A=CANARY-a\nB='CANARY-b'\n",
+            )
+            .unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let key = EnvKey::parse("B").unwrap();
+        let d = delete(&h, &fx, admin.clone(), "app.env", Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(secrets(fx.path(), "myapp").join("app.env")).unwrap(),
+            "A=CANARY-a\n"
+        );
+        assert_eq!(d.result.key.as_deref(), Some("B"));
+        assert_eq!((d.result.size_before, d.result.size), (24, Some(11)));
+        assert!(d.changelog_subject().ends_with("/secrets/app.env (key B)"));
+        let d = delete(&h, &fx, admin, "tok", None).await.unwrap();
+        assert!(!secrets(fx.path(), "myapp").join("tok").exists());
+        assert_eq!((d.result.size_before, d.result.size), (10, None));
+        assert!(d.result.path.ends_with("/apps/myapp/secrets/tok"));
+        let shown = format!("{d:?} {}", d.to_value(serde_json::json!(null)));
+        assert!(!shown.contains("CANARY"), "{shown}");
+        assert_eq!(h.sessions().len(), 2);
+        for s in h.sessions() {
+            assert_eq!(s.params.holder.op, "secret.delete");
+            assert_eq!(s.params.keys[0].name, "myapp");
+        }
+        let deletes = h
+            .logged()
+            .iter()
+            .filter(|c| c.op == Method::SecretDelete.as_str())
+            .count();
+        assert_eq!(deletes, 2);
+    }
+
+    /// A missing secret or key is `not_found` before any lock or snapshot; a
+    /// key on a file that is not an env file is refused before any node is
+    /// asked.
+    #[tokio::test]
+    async fn a_delete_of_nothing_takes_no_lock() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("app.env"), "A=1\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let key = EnvKey::parse("B").unwrap();
+        for (name, key) in [("gone", None), ("app.env", Some(&key))] {
+            let err = delete(&h, &fx, admin.clone(), name, key).await.unwrap_err();
+            assert!(matches!(err, HlError::NotFound { .. }), "{name}: {err:?}");
+        }
+        assert!(h.sessions().is_empty());
+        let calls = h.logged().len();
+        for (name, key) in [("pw", Some(&key)), ("../compose.yaml", None)] {
+            let err = delete(&h, &fx, admin.clone(), name, key).await.unwrap_err();
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{name}: {err:?}"
+            );
+        }
+        assert_eq!(h.logged().len(), calls, "refused before any node is asked");
+    }
+
+    /// A tenant deletes within its project: the helper, which confines a
+    /// tenant role to its projects, serves it.
+    #[tokio::test]
+    async fn a_tenant_deletes_within_its_project() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "x").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let tenant = crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        delete(&h, &fx, tenant, "tok", None).await.unwrap();
+        assert!(!secrets(fx.path(), "myapp").join("tok").exists());
+        assert!(
+            h.logged()
+                .iter()
+                .any(|c| c.op == "secret.delete" && c.code == 0)
+        );
     }
 }

@@ -18,6 +18,7 @@
 //!     exec_privileged: ask
 //!     self_target: ask
 //!     root_itself: ask
+//!     secret_delete: ask
 //!     other: ask
 //! ```
 //!
@@ -207,6 +208,8 @@ pub struct Triggers {
     pub exec_privileged: Ask,
     pub self_target: Ask,
     pub root_itself: Ask,
+    /// `homelab_secret_delete`: every admin delete asks.
+    pub secret_delete: Ask,
     /// Every other new out-of-scope compose item.
     pub other: Ask,
 }
@@ -221,6 +224,7 @@ impl Default for Triggers {
             exec_privileged: Ask::Ask,
             self_target: Ask::Ask,
             root_itself: Ask::Ask,
+            secret_delete: Ask::Ask,
             other: Ask::Ask,
         }
     }
@@ -304,6 +308,7 @@ mod tests {
             t.exec_privileged,
             t.self_target,
             t.root_itself,
+            t.secret_delete,
             t.other,
         ] {
             assert_eq!(ask, Ask::Ask);

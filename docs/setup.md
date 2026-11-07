@@ -180,7 +180,7 @@ approval:
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
-             root_itself: ask, other: ask}
+             root_itself: ask, secret_delete: ask, other: ask}
 ```
 
 The compose triggers decide what an operator's compose-file write, `up`, `start`,

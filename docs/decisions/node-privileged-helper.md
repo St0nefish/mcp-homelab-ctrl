@@ -1465,6 +1465,20 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refuses any other form (`invalid_input`, naming the key and line). A missing source
   file or key is `not_found`. The destination is written as by `secret.generate`. Result:
   `{created, replaced, before, after}`: stats only, never a value or a digest.
+- **`secret.list`** lists `<project dir>/secrets` directly (not its subdirectories): per
+  entry its stat, a kind (`env` for a regular file whose name ends `.env`, `private_key`
+  for any other regular file holding a PEM private-key block, `file` for the rest, `other`
+  for a non-regular entry or a regular file not read whole) and lengths (a file's length
+  less one trailing line ending; for an env file each assignment's key and value length,
+  `env::env_value_lens`). A tenant is confined to its projects. No content or digest
+  leaves.
+- **`secret.delete`** removes the whole secret `name`, or with `key` that key's line of the
+  env file `name`, under the project lock. The target is opened without following a link
+  and must be a regular file with one link; under the lock its name must still be that
+  inode. A whole file is unlinked; one key is removed in place (`env::remove_env_key`),
+  refusing a file the env grammar does not parse, a repeated key or a multi-line value
+  (`invalid_input`), and a key the file does not set (`not_found`). The `pre-` snapshot is
+  the controller's, in the same lock session. Result: `{before, after}`.
 
 **Env parsing.** The helper uses the parser that exists today
 (`parse_env_assignments`, `env_keys`, `locate_env_key`, `check_env_value`,
@@ -2752,6 +2766,8 @@ The target is always `<project dir>/secrets/<name>` (§8.1).
 | `secret.env_set` | `project`; `name` (`.env`); `key: EnvKey`; `value: {stream, length ≤ 64 KiB, sha256}`; `owner?`, `group?` (create only) | `{created, replaced, before, after}` | EX P | in (0) | The key path of `secret_set_matched` (`crates/hlctrl-core/src/files/secrets.rs`) | native (§8.1) | Splices on the node; the value never leaves the helper |
 | `secret.generate` | `project`; `name: SecretName`; `key?: EnvKey`; `bytes?: 16..=64` (32); `alphabet?: hex \| base64url` (hex); `replace?` (false) | `{created, replaced, before, after}` | EX P | - | `secret_generate_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_generate` and `hlctrl secret-generate` | native (§8.1) | The value is drawn from `getrandom` in the helper and never leaves it |
 | `secret.copy` | `from`, `to`: `{project, name, key?}` of the same shape; `replace?` (false) | `{created, replaced, before, after}` | EX P (both) | - | `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_copy` and `hlctrl secret-copy` | native (§8.1) | Read and written in the helper; no value or digest leaves |
+| `secret.list` | `project` | `{entries: [{name, kind: env \| file \| private_key \| other, size, mtime_ns, uid, gid, owner?, group?, mode, value_len?, keys?: [{key, value_len?}], keys_error?}]}`, sorted by name; empty without `secrets/` | - | - | `list_secrets` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_list` and `hlctrl secret-list` | native | Each regular file is read (whole-file cap) only to judge its kind and lengths; no content or digest leaves. A non-UTF-8 name is left out |
+| `secret.delete` | `project`; `name: SecretName`; `key?: EnvKey` (needs a name ending `.env`; otherwise `schema`) | `{before, after}` (`after` null for a whole file) | EX P | - | `secret_delete_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_delete` and `hlctrl secret-delete` | native (§7.6 for one key) | A regular file with one link only (a symlink, a directory or a hardlinked file is refused); one key's line removed in place with `env::remove_env_key`; nothing read out |
 
 ### 11.6 `zfs.*`
 

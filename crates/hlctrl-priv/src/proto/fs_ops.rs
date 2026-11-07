@@ -634,6 +634,119 @@ impl Op for SecretCopy {
     type Result = SecretPutResult;
 }
 
+/// `secret.list`: what a project's `secrets/` directory holds, as metadata.
+/// No value, no digest and no fingerprint of one ever leaves: each file's
+/// content is read inside the helper only to tell its kind and, for an env
+/// file, its keys and their values' lengths.
+pub struct SecretList;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretListParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// What a `secrets/` entry is, judged by the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SecretKind {
+    /// A regular file whose name ends `.env`: `KEY=value` lines.
+    Env,
+    /// Any other regular file: one value, delivered whole.
+    File,
+    /// A regular file, not an env file, holding a PEM private-key block
+    /// (`floor::holds_private_key`).
+    PrivateKey,
+    /// Not a regular file (a directory, a symlink, a special file), or a
+    /// regular file the helper cannot read whole (hardlinked, or over 1 MiB).
+    Other,
+}
+
+/// One key an env secret assigns, with its value's length.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretKeyLen {
+    pub key: String,
+    /// Bytes of the value as written, less one pair of enclosing quotes
+    /// (`env::EnvValueLen`); `None` for a value spanning several lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<u64>,
+}
+
+/// One entry of a project's `secrets/` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretInfo {
+    pub name: String,
+    pub kind: SecretKind,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Including the `0o7000` bits.
+    pub mode: u32,
+    /// For a `file` or `private_key`: the content's length in bytes less one
+    /// trailing line ending (`line::strip_line_ending_bytes`), which is what
+    /// a reader of `/run/secrets/<name>` that drops a final newline sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<u64>,
+    /// For an `env` file: its assignments, in file order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<SecretKeyLen>>,
+    /// For an `env` file whose keys could not be listed: why. Line numbers
+    /// and key names only, never content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretListResult {
+    /// Sorted by name. Empty when the project has no `secrets/` directory.
+    pub entries: Vec<SecretInfo>,
+}
+
+impl Op for SecretList {
+    const METHOD: Method = Method::SecretList;
+    type Params = SecretListParams;
+    type Result = SecretListResult;
+}
+
+/// `secret.delete`: remove a whole secret file, or one key's assignment from
+/// an env secret. A separate op from every read: the verb decides that it
+/// destroys.
+pub struct SecretDelete;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretDeleteParams {
+    pub project: ProjectName,
+    pub name: SecretName,
+    /// Remove only this key's assignment from the env file `name` (which
+    /// must then end `.env`). Without it the whole file is unlinked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+impl Op for SecretDelete {
+    const METHOD: Method = Method::SecretDelete;
+    type Params = SecretDeleteParams;
+    /// `after` is `None` when the whole file was removed, and the env file's
+    /// stat when one key was.
+    type Result = Mutated;
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
