@@ -308,11 +308,6 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "layout",
             "Name the symlink's target; the file tools never follow a symlink.",
         ),
-        "validated_name" => h(
-            "editing-files",
-            "Write the content to that name with `homelab_file_write` instead of renaming onto \
-             it.",
-        ),
         "unvalidated_compose" => h(
             "editing-files",
             "Write a compose file inside a compose project's directory; a path in no project \
@@ -439,13 +434,12 @@ mod tests {
     use super::*;
 
     /// `denied` rules with a hint: the floor ids, the guard's, and the
-    /// controller's own (`validated_name`, `redacted`).
+    /// controller's own (`redacted`).
     const DENIED_RULES: &[&str] = &[
         "secret_dir",
         "secret_name",
         "snapshot_dir",
         "symlink",
-        "validated_name",
         "unvalidated_compose",
         "root_itself",
         "redacted",

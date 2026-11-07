@@ -1250,7 +1250,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some(sub),
             client_id: None,
-            scopes: vec![],
         };
         let full = p.audit_name();
         assert!(full.chars().count() > MAX_TEXT_CHARS + 1);
@@ -1293,7 +1292,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("op".into()),
             client_id: None,
-            scopes: vec![],
         }
     }
 
@@ -1312,7 +1310,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("agent".into()),
             client_id: Some("courier".into()),
-            scopes: vec![],
         };
         assert_eq!(courier.client_id(), Some("courier"));
         assert_eq!(grant().client_id(), None);
@@ -1353,7 +1350,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("agent".into()),
             client_id: Some("c".repeat(MAX_TEXT_CHARS * 4)),
-            scopes: vec![],
         };
         log.record(AuditRecord::for_call(&p, "homelab_status", &[]))
             .await;

@@ -544,8 +544,8 @@ enum Cmd {
         #[arg(long)]
         reason: Option<String>,
 
-        /// Write no changelog entry for this run; `--reason` is still
-        /// required where the policy requires one.
+        /// Write no changelog entry for this run. Without `--reason` no entry
+        /// is written either; the CLI requires no reason.
         #[arg(long)]
         no_changelog: bool,
     },

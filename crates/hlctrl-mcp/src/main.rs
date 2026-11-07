@@ -29,7 +29,7 @@
 //! target before acting.
 //!
 //! The administration tools (grants, the audit log; `admin.rs`) are served
-//! only to an operator whose OAuth token carries `hlctrl:grants`, and every
+//! only to an operator signed in with OAuth, whatever its scopes, and every
 //! tool call is written to the audit log (`audit.rs`) when the state
 //! directory is configured.
 //!
@@ -527,7 +527,6 @@ impl HomelabServer {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }),
             #[cfg(not(test))]
             None => Err(HlError::denied(
@@ -1579,7 +1578,8 @@ struct SanoidSetParams {
     #[serde(default)]
     process_children_only: Option<bool>,
     /// Why — recorded in the changelog with the section before and after.
-    reason: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1593,7 +1593,8 @@ struct SanoidRemoveParams {
     /// The `sha256` the last `homelab_sanoid_get` returned.
     expected_sha256: String,
     /// Why — recorded in the changelog with the section that was removed.
-    reason: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1765,7 +1766,8 @@ struct DockerExecParams {
     /// the container may keep running.
     #[serde(default)]
     max_output_bytes: Option<u32>,
-    /// Why. Required unless server.yaml turns require_reason off for docker.exec; recorded in the changelog.
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1806,7 +1808,8 @@ struct ComposeRunParams {
     /// 1 to 16777216 (default 1048576); the node then removes the container.
     #[serde(default)]
     max_output_bytes: Option<u32>,
-    /// Why. Required unless server.yaml turns require_reason off for compose.oneshot; recorded in the changelog.
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -2017,8 +2020,9 @@ struct ComposeLifecycleParams {
     /// (default false). Refused for any other operation.
     #[serde(default)]
     pull: bool,
-    /// Human-readable reason for the operation.  Required for `up`; for any
-    /// operation, a reason is written as a changelog entry on success.
+    /// Human-readable reason for the operation, written as a changelog entry
+    /// on success. Required where server.yaml's require_reason asks for one
+    /// (for a grant, always).
     #[serde(default)]
     reason: Option<String>,
     /// `false` writes no changelog entry for this call (the response's
@@ -2048,7 +2052,8 @@ struct ComposeRemoveParams {
     #[serde(default)]
     services: Vec<String>,
     /// Human-readable reason, written as a changelog entry on success.
-    /// Required for `down`.
+    /// Required where server.yaml's require_reason asks for one (for a
+    /// grant, always).
     #[serde(default)]
     reason: Option<String>,
     /// `false` writes no changelog entry for this call (the response's
@@ -3515,9 +3520,9 @@ impl HomelabServer {
                        destination that exists is refused (`conflict`, reason `exists`). Takes \
                        the project lock and a `pre-` snapshot first, as a write does. Refuses \
                        a file with more than one hard link, a move to another filesystem, a \
-                       secret path on either side, and a destination named as a compose or env \
-                       file (`denied`, rule `validated_name`: write such a file with \
-                       homelab_file_write, which validates it). Moving a compose file of the \
+                       secret path on either side. A destination named as a compose or env \
+                       file gets the validation a write there would (`validation_failed`, \
+                       nothing moved). Moving a compose file of the \
                        project away is allowed and reported in `warnings` \
                        (`compose_file_removed`)."
     )]
@@ -3812,9 +3817,8 @@ impl HomelabServer {
                        `sanoid_check`, sanoid's output in `data.stderr`). Needs sanoid 2.1.0 or newer on the node (`unavailable`, reason \
                        `sanoid_too_old` or `sanoid_version_unknown`). Returns the section \
                        before and after, the new `sha256_after`, and `kept_keys`. A request \
-                       that changes nothing writes nothing (`changed: false`). `reason` is \
-                       required and recorded in the changelog with the section before and \
-                       after. The dataset must exist on the node. A grant may set \
+                       that changes nothing writes nothing (`changed: false`). A `reason` is \
+                       recorded in the changelog with the section before and after. The dataset must exist on the node. A grant may set \
                        `use_template`, `autosnap` and `autoprune` only, and not on a section \
                        that already has `recursive`, `process_children_only` or `skip_children` (a set would \
                        drop it): `forbidden_by_grant`. Asks for the user's approval: turning snapshots or pruning off \
@@ -3826,7 +3830,7 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "sanoid.set";
         let result = async {
-            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
             self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
@@ -3858,7 +3862,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_set_of(&auth, &req).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -3878,8 +3882,8 @@ impl HomelabServer {
                        Everything else in the file is kept byte for byte; the result is \
                        checked by sanoid before it replaces the file atomically (as for \
                        homelab_sanoid_set). Returns the section that was removed, the new \
-                       `sha256_after` and `kept_keys`. `reason` is required and recorded in \
-                       the changelog with the removed section. Asks for the user's approval: \
+                       `sha256_after` and `kept_keys`. A `reason` is recorded in the \
+                       changelog with the removed section. Asks for the user's approval: \
                        the dataset may start or stop being snapshotted and pruned."
     )]
     async fn homelab_sanoid_remove(
@@ -3888,7 +3892,7 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "sanoid.remove";
         let result = async {
-            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
             self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
@@ -3904,7 +3908,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_remove_of(&auth, &p.expected_sha256).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -4295,8 +4299,8 @@ impl HomelabServer {
                        through the node helper. `argv` is an array, never a shell string: for \
                        a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is matched exactly \
                        (never a substring) to one compose service, then to its one running \
-                       container; a stopped service is not_found. Unknown arguments are refused. Requires \
-                       a reason, auto-logged as a changelog entry naming the container and \
+                       container; a stopped service is not_found. Unknown arguments are refused. A \
+                       reason is auto-logged as a changelog entry naming the container and \
                        the program (argv[0]) only. Returns exit_code, stdout, stderr, timed_out, \
                        truncated, redactions and duration_ms; a non-zero exit is a result, not \
                        an error. The run is killed at timeout_secs (default 60) or once stdout \
@@ -4360,8 +4364,8 @@ impl HomelabServer {
                        must pass the same bind and capability checks as `up` (bind_denied \
                        otherwise; nothing runs). The image is never pulled: pull first with \
                        homelab_compose `pull`. Dependencies are not started. Takes the \
-                       project lock for the run. Unknown arguments are refused. Requires a \
-                       reason, auto-logged as a changelog entry naming the project, service \
+                       project lock for the run. Unknown arguments are refused. A reason is \
+                       auto-logged as a changelog entry naming the project, service \
                        and the program (argv[0]) only. Returns exit_code, stdout, stderr, \
                        timed_out, truncated, redactions, container_left and duration_ms; a \
                        non-zero exit is a result, not an error. The run is killed at \
@@ -4549,9 +4553,9 @@ impl HomelabServer {
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
-                       refused for any other operation. `up` \
-                       requires a reason; a reason given for any operation is auto-logged as \
-                       a changelog entry on success. To bring a service down or remove its \
+                       refused for any other operation. A \
+                       reason given for any operation is auto-logged as a changelog entry on \
+                       success. To bring a service down or remove its \
                        containers or images, use homelab_compose_remove. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: it may still be \
@@ -4598,7 +4602,7 @@ impl HomelabServer {
         description = "Take a service's compose project down or remove parts of it. operation \
                        `down` (op compose.down) runs `docker compose down`: it stops and removes \
                        the project's containers and networks; images and volumes are kept; it \
-                       requires a reason and refuses `services`. operation `rm` (op compose.rm) \
+                       refuses `services`. operation `rm` (op compose.rm) \
                        runs `docker compose rm -f`: it removes STOPPED containers (all of the \
                        project's, or only the named `services`) and keeps volumes. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
@@ -4922,7 +4926,7 @@ impl HomelabServer {
         settle(self.report_status(p).await)
     }
 
-    // ---- administration (operator with hlctrl:grants only; see admin.rs) ----
+    // ---- administration (OAuth operators only; see admin.rs) ----
 
     #[tool(
         name = "homelab_grant_create",
@@ -4934,8 +4938,8 @@ impl HomelabServer {
                        op, and homelab_grant_validate checks a draft without minting. Every \
                        node, project, container, root and dataset it names must exist now. \
                        Give exactly one of ttl_minutes (1-10080) or no_expiry: true (the \
-                       grant then lasts until it is revoked). Requires an operator OAuth \
-                       token with scope hlctrl:grants."
+                       grant then lasts until it is revoked). Requires an operator signed \
+                       in with OAuth."
     )]
     async fn homelab_grant_create(
         &self,
@@ -4948,7 +4952,7 @@ impl HomelabServer {
         name = "homelab_grant_list",
         description = "List grants, newest first: active ones, or all with include_inactive, \
                        each with its latest status report. Never returns token material. \
-                       Requires scope hlctrl:grants."
+                       Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_list(
         &self,
@@ -4960,7 +4964,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_show",
         description = "Show one grant by id, whatever its status, with its last 20 status \
-                       reports. Never returns token material. Requires scope hlctrl:grants."
+                       reports. Never returns token material. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_show(
         &self,
@@ -4972,7 +4976,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_revoke",
         description = "Revoke a grant; its token stops working on the next request. Revoking \
-                       a revoked grant changes nothing. Requires scope hlctrl:grants."
+                       a revoked grant changes nothing. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_revoke(
         &self,
@@ -4985,7 +4989,7 @@ impl HomelabServer {
         name = "homelab_grant_extend",
         description = "Move an active grant's expiry later by by_minutes (the new expiry at \
                        most 7 days from now). A grant without an expiry has none to move \
-                       (no_expiry). Requires scope hlctrl:grants."
+                       (no_expiry). Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_extend(
         &self,
@@ -5004,7 +5008,7 @@ impl HomelabServer {
                        by the server to the stored spec; expected_spec_hash optional). A grant \
                        whose spec has changed since is refused (spec_changed). The result is \
                        validated and checked as for homelab_grant_create; \
-                       homelab_grant_validate previews it. Requires scope hlctrl:grants."
+                       homelab_grant_validate previews it. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_update(
         &self,
@@ -5019,7 +5023,7 @@ impl HomelabServer {
                        target type and its fields, every grantable op with its tool, the target \
                        types a rule listing it may name and its default approval, the patch \
                        shape, value grammars, limits and refusal codes, with a schema_hash \
-                       that changes when any of it does. Requires scope hlctrl:grants."
+                       that changes when any of it does. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_schema(
         &self,
@@ -5036,7 +5040,7 @@ impl HomelabServer {
                        nothing. Answers ok: false with the refusal those tools would give \
                        (code, message, index), or ok: true with the spec they would store, its \
                        spec_hash, the rules added and removed, the approval changes and a \
-                       plain-language description. Requires scope hlctrl:grants."
+                       plain-language description. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_validate(
         &self,
@@ -5050,7 +5054,7 @@ impl HomelabServer {
         description = "Read the audit log, newest first: one row per tool call (principal, \
                        tool, op, resolved target, allow/deny, reason) and per forge request \
                        a sandbox sidecar reported. Filters: principal, tool, since; paged by \
-                       before_id. Requires scope hlctrl:grants."
+                       before_id. Requires an operator signed in with OAuth."
     )]
     async fn homelab_audit_list(
         &self,
@@ -5326,10 +5330,9 @@ impl HomelabServer {
 impl HomelabServer {
     /// Whether `principal` sees `tool` in its tool list and may call it,
     /// and if not, why. A tool that needs the state database needs the
-    /// state directory; a tool with a required scope ([`ops::ToolOps::scope`],
-    /// the administration tools' [`principal::GRANT_SCOPE`]), an operator
-    /// whose OAuth token carries it, which no grant, static token or
-    /// unauthenticated caller does; an infra-issue tool, the Gitea
+    /// state directory; an administration tool ([`ops::ToolOps::admin`]), an
+    /// operator signed in with OAuth, which no grant, static token or
+    /// unauthenticated caller is; an infra-issue tool, the Gitea
     /// configuration; a grant-only tool, a grant; a storage tool
     /// ([`ops::ToolOps::fs_need`]), an enabled node whose filesystem has its
     /// capability. Otherwise an operator sees
@@ -5363,10 +5366,8 @@ impl HomelabServer {
         if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
             return Err("the state directory is not configured");
         }
-        if let Some(scope) = entry.and_then(|e| e.scope)
-            && !principal.has_scope(scope)
-        {
-            return Err(principal::scope_refusal(scope));
+        if entry.is_some_and(|e| e.admin) && !principal.is_oauth_operator() {
+            return Err(principal::ADMIN_REFUSAL);
         }
         match principal {
             Principal::Operator { .. } if entry.is_some_and(|e| e.grant_only) => {
@@ -8544,21 +8545,14 @@ mod tests {
             None => "none".to_string(),
             Some(Principal::Grant(g)) => format!("grant:{}:{}", g.id, g.label.as_str()),
             Some(Principal::Operator {
-                credential,
-                sub,
-                scopes,
-                ..
+                credential, sub, ..
             }) => {
                 let kind = match credential {
                     OperatorCredential::OAuth => "oauth",
                     OperatorCredential::StaticToken => "static",
                     OperatorCredential::Unauthenticated => "unauthenticated",
                 };
-                format!(
-                    "operator:{kind}:{}:{}",
-                    sub.as_deref().unwrap_or("-"),
-                    scopes.join(" ")
-                )
+                format!("operator:{kind}:{}", sub.as_deref().unwrap_or("-"))
             }
         }
     }
@@ -8700,22 +8694,22 @@ mod tests {
         // The static token alone is the operator, with no subject or scope.
         let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-");
 
         // With nothing configured every request is admitted — except one
         // carrying a grant token.
         let open = serve(app_with_grant_route(dir.path(), &f, test_auth(None, None))).await;
         let resp = get(&open, "/mcp", &[]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "operator:unauthenticated:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:unauthenticated:-");
         let resp = get(&open, "/mcp", &[("Authorization", &hlg_bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 
     // An OAuth caller on the operator route becomes an operator principal
-    // carrying the token's subject and scopes.
+    // carrying the token's subject.
     #[tokio::test]
-    async fn oauth_caller_is_an_operator_with_its_subject_and_scopes() {
+    async fn oauth_caller_is_an_operator_with_its_subject() {
         let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
         let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
         let server = serve(apply_auth_layer(
@@ -8727,10 +8721,7 @@ mod tests {
         let bearer = format!("Bearer {}", oauth_testing::valid_token());
         let resp = get(&server, "/mcp", &[("Authorization", &bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            resp.text().await.unwrap(),
-            "operator:oauth:user-1:mcp:read mcp:write"
-        );
+        assert_eq!(resp.text().await.unwrap(), "operator:oauth:user-1");
     }
 
     // The grant route admits an active grant token, from either header, and
@@ -8815,7 +8806,7 @@ mod tests {
         // The operator route still takes the operator's token, and /healthz
         // stays open.
         let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
-        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-");
         assert_eq!(
             get(&server, "/healthz", &[]).await.status(),
             reqwest::StatusCode::OK
@@ -8906,7 +8897,7 @@ mod tests {
 
         assert_eq!(
             list_tools("/mcp", TOKEN.to_string()).await,
-            "operator_static_-_"
+            "operator_static_-"
         );
         assert_eq!(
             list_tools(principal::GRANT_PATH, minted.token.expose().to_string()).await,
@@ -10259,20 +10250,15 @@ mod tests {
         assert!(h.methods().is_empty(), "{:?}", h.methods());
     }
 
-    /// `down` through `homelab_compose_remove` is op `compose.down`: its
-    /// reason is required by the policy, and with one it reaches the helper
-    /// as verb `down`.
+    /// `down` through `homelab_compose_remove` is op `compose.down`: an
+    /// admin needs no reason by default, and it reaches the helper as verb
+    /// `down`.
     #[tokio::test]
     async fn compose_remove_down_is_compose_down() {
         use hlctrl_priv::proto::method::Method;
         let (_d, server, h) = compose_server_fixture();
         let Json(out) = server
             .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
-            .await;
-        assert_eq!(out.0["error"], "reason_required", "{}", out.0);
-        assert!(h.calls_of(Method::ComposeRun).is_empty());
-        let Json(out) = server
-            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], Some("r")))
             .await;
         assert_eq!(out.0["ok"], true, "{}", out.0);
         assert_eq!(out.0["operation"], "down", "{}", out.0);
@@ -10920,7 +10906,6 @@ mod tests {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }
         }
 
@@ -13010,6 +12995,42 @@ mod tests {
         assert!(mock.recorded_calls().is_empty());
     }
 
+    /// The administration tools are an OAuth operator's, whatever its
+    /// token's scopes; the static token and the unauthenticated mode name no
+    /// one and never see them.
+    #[tokio::test]
+    async fn admin_tools_are_for_oauth_operators_whatever_their_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dir.path(), Arc::new(MockSshRunner::new(vec![])));
+        server.store = Some(Arc::new(
+            store::Store::open(&dir.path().join("state"))
+                .await
+                .expect("store"),
+        ));
+        for (credential, sees) in [
+            (principal::OperatorCredential::OAuth, true),
+            (principal::OperatorCredential::StaticToken, false),
+            (principal::OperatorCredential::Unauthenticated, false),
+        ] {
+            let p = Principal::Operator {
+                credential,
+                sub: Some("me".into()),
+                client_id: None,
+            };
+            for tool in [
+                "homelab_grant_create",
+                "homelab_grant_list",
+                "homelab_audit_list",
+            ] {
+                let seen = server.tool_visibility(&p, tool);
+                assert_eq!(seen.is_ok(), sees, "{credential:?} {tool}");
+                if !sees {
+                    assert_eq!(seen, Err(principal::ADMIN_REFUSAL));
+                }
+            }
+        }
+    }
+
     // ---- approval flags ---------------------------------------------------------
 
     /// Exactly the destructive, secret-writing and property-changing
@@ -13030,10 +13051,9 @@ mod tests {
                 .expect("store"),
         ));
         let operator = Principal::Operator {
-            credential: principal::OperatorCredential::StaticToken,
+            credential: principal::OperatorCredential::OAuth,
             sub: None,
             client_id: None,
-            scopes: vec![principal::GRANT_SCOPE.to_string()],
         };
         let flagged: std::collections::BTreeSet<String> = server
             .tools_for(&operator)
@@ -13938,7 +13958,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -14035,29 +14054,38 @@ nodes:
             assert!(!n.ran("file.rename"));
         }
 
-        /// A destination a write would validate is refused before any lock;
-        /// moving the compose file away goes through and says so.
+        /// A destination a write would validate gets that validation on the
+        /// content moved there: content that fails is not moved, content
+        /// that passes is; moving the compose file away goes through and
+        /// says so.
         #[tokio::test]
-        async fn file_rename_refuses_validated_names_and_reports_a_compose_file_moved_away() {
+        async fn file_rename_validates_a_validated_name_and_reports_a_compose_file_moved_away() {
             let Some(n) = FileNode::writable(layout, "") else {
                 return;
             };
-            for dest in [
-                "docker-compose.yml",
-                "conf/compose.yaml",
-                ".env",
-                "conf/x.env",
+            std::fs::write(n.app("conf/bad.yml"), "a: [1\n").unwrap();
+            std::fs::write(n.app("conf/vars"), "A=1\n").unwrap();
+            for (from, dest) in [
+                ("conf/bad.yml", "docker-compose.yml"),
+                ("conf/bad.yml", "conf/compose.yaml"),
+                ("conf/a.yml", ".env"),
+                ("conf/a.yml", "conf/x.env"),
             ] {
                 let Json(out) = n
                     .server
-                    .homelab_file_rename(Parameters(mv("conf/a.yml", dest)))
+                    .homelab_file_rename(Parameters(mv(from, dest)))
                     .await;
-                assert_eq!(out.0["error"], "denied", "{dest}: {:?}", out.0);
-                assert_eq!(out.0["rule"], "validated_name", "{dest}");
+                assert_eq!(out.0["error"], "validation_failed", "{dest}: {:?}", out.0);
                 assert!(!n.app(dest).exists(), "{dest}");
+                assert!(n.app(from).exists(), "{from}");
             }
-            assert!(n.helper.sessions().is_empty());
-            assert!(n.app("conf/a.yml").exists());
+            assert!(!n.ran("file.rename"));
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/vars", "conf/x.env")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(n.app("conf/x.env").exists());
 
             let Json(out) = n
                 .server
@@ -14377,7 +14405,7 @@ nodes:
                 autoprune: None,
                 recursive: None,
                 process_children_only: None,
-                reason: "stop snapshots of the test dataset".into(),
+                reason: Some("stop snapshots of the test dataset".into()),
             }
         }
 
@@ -14473,25 +14501,21 @@ nodes:
                 set(&|p| p.recursive = Some("maybe".into())),
                 set(&|p| p.use_template = Some(vec!["a,b".into()])),
                 set(&|p| p.use_template = Some(vec![])),
-                set(&|p| p.reason = "   ".into()),
             ] {
                 let Json(out) = server.homelab_sanoid_set(Parameters(p)).await;
                 assert!(
-                    matches!(
-                        out.0["error"].as_str(),
-                        Some("invalid_input" | "reason_required")
-                    ),
+                    matches!(out.0["error"].as_str(), Some("invalid_input")),
                     "{:?}",
                     out.0
                 );
             }
-            for (sha, reason) in [("abc", "r"), (sanoid_sha('a').as_str(), "")] {
+            for (sha, reason) in [("abc", Some("r")), ("abc", None)] {
                 let Json(out) = server
                     .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
                         dataset: "pool/app".into(),
                         node: None,
                         expected_sha256: sha.into(),
-                        reason: reason.into(),
+                        reason: reason.map(str::to_string),
                     }))
                     .await;
                 assert!(out.0.get("error").is_some(), "{:?}", out.0);
@@ -14520,7 +14544,7 @@ nodes:
                     dataset: "pool/app".into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
-                    reason: "no longer needed".into(),
+                    reason: Some("no longer needed".into()),
                 }))
                 .await;
             assert_eq!(
@@ -14569,7 +14593,7 @@ nodes:
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
-                    reason: "dataset is gone".into(),
+                    reason: Some("dataset is gone".into()),
                 })
             };
             let Json(out) = server.homelab_sanoid_remove(remove("pool/stale")).await;
@@ -17141,11 +17165,15 @@ nodes:
         }
 
         /// `changelog: false` writes no entry and says so, whatever the
-        /// reason; a reason the policy requires (`up`) is still required
-        /// (#181).
+        /// reason; a reason the policy requires (`up`, opted in by
+        /// `server.yaml`) is still required (#181).
         #[tokio::test]
         async fn changelog_false_suppresses_the_entry_but_not_the_reason_gate() {
-            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let (_d, mut server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.up: {require_reason: true}}")
+                    .unwrap(),
+            );
             let mut p = restart("jellyfin");
             p.0.reason = Some("comment-only tweak".into());
             p.0.changelog = false;
@@ -17347,7 +17375,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }
         }
 
@@ -19115,7 +19142,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -19194,10 +19220,15 @@ nodes:
 
         /// An unknown service is `not_found`; bad argv, user, workdir or
         /// bounds are `invalid_input` before any node is asked; a missing
-        /// reason is `reason_required`. None reaches `docker.exec`.
+        /// reason, where `server.yaml` requires one, is `reason_required`.
+        /// None reaches `docker.exec`.
         #[tokio::test]
         async fn exec_refusals_never_reach_the_helper() {
-            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let (_d, mut server, h) = exec_server(b"", b"", exited(0));
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {docker.exec: {require_reason: true}}")
+                    .unwrap(),
+            );
             let Json(out) = server
                 .homelab_docker_exec(exec("nothing-here", &["id"]))
                 .await;
@@ -19421,7 +19452,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let long = "x".repeat(4096);
             let argv: Vec<&str> = std::iter::repeat_n(long.as_str(), 3).collect();
@@ -20093,7 +20123,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             // `authelia-whoami` is a container of project `authelia`: the
             // project is what it resolves to.
@@ -20159,11 +20188,16 @@ nodes:
 
         /// Bad argv, compose service, user, workdir or bounds are
         /// `invalid_input` before any node is asked; an unknown project is
-        /// `not_found`, matched exactly; a missing reason is
-        /// `reason_required`. None reaches `compose.oneshot`.
+        /// `not_found`, matched exactly; a missing reason, where
+        /// `server.yaml` requires one, is `reason_required`. None reaches
+        /// `compose.oneshot`.
         #[tokio::test]
         async fn compose_run_refusals_never_reach_the_helper() {
-            let (_d, server, h) = authelia();
+            let (_d, mut server, h) = authelia();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.oneshot: {require_reason: true}}")
+                    .unwrap(),
+            );
             on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
             let asked = h.calls().len();
             let bad: [fn(&mut ComposeRunParams); 9] = [
@@ -20461,7 +20495,7 @@ nodes:
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
             let grant_path = principal::GRANT_PATH;
 
-            // The static token is an operator without hlctrl:grants: every
+            // The static token is an operator not signed in with OAuth: every
             // tool except the administration tools, the grant-only tools
             // (and the infra-issue tools, with no Gitea repository
             // configured), and homelab_approve, which a session without an
@@ -20740,7 +20774,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let router = HomelabServer::tool_router();
             let compose = router.get("homelab_compose");
@@ -20828,7 +20861,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let args = |v: Value| v.as_object().cloned();
             let mut changing: Vec<&str> = Vec::new();
@@ -20946,10 +20978,11 @@ nodes:
 
         /// A grant's `approval` map sets or clears the flag in the list
         /// served to that grant only; the operator keeps every default. The
-        /// administration tools are listed only to an operator holding
-        /// `hlctrl:grants`, with their own defaults.
+        /// administration tools are listed to every operator signed in with
+        /// OAuth, whatever its scopes, with their own defaults, and to no
+        /// static-token caller.
         #[tokio::test]
-        async fn approval_overrides_and_admin_scope_shape_the_tool_list() {
+        async fn approval_overrides_and_admin_tools_shape_the_tool_list() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
             let f = GrantFixture::new().await;
             let spec: grants::GrantSpec = serde_json::from_value(json!({
@@ -21002,9 +21035,8 @@ nodes:
             assert!(!flagged(&operator, "homelab_logs"));
             assert!(!tool_names(&operator).contains(&"homelab_grant_create".to_string()));
 
-            // An OAuth operator without the grant scope sees no admin tool,
-            // `hlctrl:admin` included; with it, all of them, with their
-            // defaults.
+            // Every OAuth operator sees every admin tool, with their
+            // defaults, whatever its token's scopes.
             let admin_tools: Vec<&str> = ops::TOOL_OPS
                 .iter()
                 .filter(|e| e.is_admin())
@@ -21012,75 +21044,66 @@ nodes:
                 .collect();
             assert_eq!(admin_tools.len(), 9);
             let plain = oauth_token("user-1", "mcp:read mcp:write");
-            let legacy = oauth_token("user-2", "mcp:read mcp:write hlctrl:admin");
-            for (token, who) in [(&plain, "plain"), (&legacy, "hlctrl:admin")] {
-                let names = tool_names(&rpc(&srv.base, "/mcp", token, list.clone()).await);
+            let legacy = oauth_token("admin-1", "mcp:read hlctrl:grants");
+            for token in [&plain, &legacy] {
+                let listed = rpc(&srv.base, "/mcp", token, list.clone()).await;
+                assert_eq!(
+                    tool_names(&listed).len(),
+                    HomelabServer::tool_router().list_all().len()
+                        - infra_tool_count()
+                        - grant_only_tool_count()
+                        - 1 // homelab_approve: no approve_tool gate in a stateless session
+                );
+                let names = tool_names(&listed);
                 for tool in &admin_tools {
-                    assert!(!names.iter().any(|n| n == tool), "{who} sees {tool}");
-                }
-            }
-            let admin = oauth_token("admin-1", "mcp:read hlctrl:grants");
-            let listed = rpc(&srv.base, "/mcp", &admin, list).await;
-            assert_eq!(
-                tool_names(&listed).len(),
-                HomelabServer::tool_router().list_all().len()
-                    - infra_tool_count()
-                    - grant_only_tool_count()
-                    - 1 // homelab_approve: no approve_tool gate in a stateless session
-            );
-            let names = tool_names(&listed);
-            for tool in &admin_tools {
-                assert!(names.iter().any(|n| n == tool), "grant scope misses {tool}");
-            }
-            // Stateless: no client asks on the flag, so the server gates
-            // the always tools and none is flagged.
-            assert!(!flagged(&listed, "homelab_grant_create"));
-            assert!(!flagged(&listed, "homelab_grant_revoke"));
-            assert!(!flagged(&listed, "homelab_grant_extend"));
-            assert!(!flagged(&listed, "homelab_grant_list"));
-            assert!(!flagged(&listed, "homelab_grant_schema"));
-            assert!(!flagged(&listed, "homelab_grant_validate"));
-            assert!(!flagged(&listed, "homelab_audit_list"));
-
-            // Calling an admin tool without the grant scope, `hlctrl:admin`
-            // included: not there, and audited as refused.
-            for (token, sub) in [(&plain, "oauth:user-1"), (&legacy, "oauth:user-2")] {
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    token,
-                    call("homelab_audit_list", json!({})),
-                )
-                .await;
-                assert!(answer.get("error").is_some(), "{answer}");
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    token,
-                    call(
-                        "homelab_grant_create",
-                        json!({"label": "x", "spec": {"allow": []}, "ttl_minutes": 5}),
-                    ),
-                )
-                .await;
-                assert!(answer.get("error").is_some(), "{answer}");
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    &admin,
-                    call("homelab_audit_list", json!({"principal": sub})),
-                )
-                .await;
-                let body = tool_body(&answer);
-                let entries = body["entries"].as_array().expect("entries");
-                assert_eq!(entries.len(), 2, "{body}");
-                for entry in entries {
-                    assert_eq!(entry["decision"], "deny", "{body}");
-                    assert_eq!(
-                        entry["reason"], "needs an operator holding scope hlctrl:grants",
-                        "{body}"
+                    assert!(
+                        names.iter().any(|n| n == tool),
+                        "an OAuth operator misses {tool}"
                     );
                 }
+                // Stateless: no client asks on the flag, so the server gates
+                // the always tools and none is flagged.
+                for tool in [
+                    "homelab_grant_create",
+                    "homelab_grant_revoke",
+                    "homelab_grant_extend",
+                    "homelab_grant_list",
+                    "homelab_grant_schema",
+                    "homelab_grant_validate",
+                    "homelab_audit_list",
+                ] {
+                    assert!(!flagged(&listed, tool), "{tool}");
+                }
+            }
+
+            // The static token: not there, and audited as refused.
+            for (tool, args) in [
+                ("homelab_audit_list", json!({})),
+                (
+                    "homelab_grant_create",
+                    json!({"label": "x", "spec": {"allow": []}, "ttl_minutes": 5}),
+                ),
+            ] {
+                let answer = rpc(&srv.base, "/mcp", TOKEN, call(tool, args)).await;
+                assert!(answer.get("error").is_some(), "{answer}");
+            }
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                &plain,
+                call("homelab_audit_list", json!({"principal": "static-token"})),
+            )
+            .await;
+            let body = tool_body(&answer);
+            let entries: Vec<&Value> = body["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .filter(|e| e["decision"] == "deny")
+                .collect();
+            assert_eq!(entries.len(), 2, "{body}");
+            for entry in entries {
+                assert_eq!(entry["reason"], principal::ADMIN_REFUSAL, "{body}");
             }
         }
 
@@ -21130,7 +21153,6 @@ nodes:
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
                 client_id: None,
-                scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
 
@@ -21186,7 +21208,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
                 "target": {"type": "global"}}]});
@@ -22305,12 +22326,12 @@ nodes:
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: "a".repeat(64),
-                    reason: "cleanup".into(),
+                    reason: Some("cleanup".into()),
                 })
             };
             let set = |dataset: &str| {
                 let mut p = super::node_op_tools::sanoid_set_params(dataset);
-                p.reason = "cleanup".into();
+                p.reason = Some("cleanup".into());
                 Parameters(p)
             };
             // Refused, and nothing reached the helper's mutation ops.
@@ -23990,7 +24011,8 @@ nodes:
         /// Through the MCP service: an update widens what the same grant
         /// token sees and may call, from its next request; the hash it was
         /// made against is then stale; the audit row carries both specs; an
-        /// operator without `hlctrl:grants` neither sees nor can call the tool.
+        /// static-token operator (not signed in with OAuth) neither sees nor
+        /// can call the tool.
         #[tokio::test]
         async fn grant_update_widens_the_same_token_on_its_next_request() {
             let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
@@ -24013,8 +24035,7 @@ nodes:
             let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
             let (_probe, srv) = mcp_app(server, &f, auth).await;
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-            let admin_token = oauth_token("admin-1", "mcp:read hlctrl:grants");
-            let plain = oauth_token("user-1", "mcp:read mcp:write");
+            let admin_token = oauth_token("admin-1", "mcp:read");
             let grant_path = principal::GRANT_PATH;
 
             assert_eq!(
@@ -24024,7 +24045,7 @@ nodes:
             let admin_list = rpc(&srv.base, "/mcp", &admin_token, list.clone()).await;
             // Stateless: the server gates the always tool, unflagged.
             assert!(!flagged(&admin_list, "homelab_grant_update"));
-            let plain_list = tool_names(&rpc(&srv.base, "/mcp", &plain, list.clone()).await);
+            let plain_list = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
             assert!(!plain_list.contains(&"homelab_grant_update".to_string()));
 
             let shown = tool_body(
@@ -24045,11 +24066,11 @@ nodes:
             let args = json!({"id": minted.grant.id, "spec": widened,
                               "expected_spec_hash": hash});
 
-            // Without the scope: not there.
+            // Not signed in with OAuth: not there.
             let answer = rpc(
                 &srv.base,
                 "/mcp",
-                &plain,
+                TOKEN,
                 call("homelab_grant_update", args.clone()),
             )
             .await;
@@ -25156,7 +25177,6 @@ nodes:
                     credential: principal::OperatorCredential::OAuth,
                     sub: Some(sub.into()),
                     client_id: Some("cc".into()),
-                    scopes: Vec::new(),
                 }
             }
 
@@ -26085,7 +26105,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             assert_eq!(
                 server.tool_visibility(&operator, "homelab_dataset_set"),

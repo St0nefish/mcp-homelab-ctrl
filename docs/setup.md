@@ -681,7 +681,7 @@ First-session smoke test, in order:
    served on a `filesystem: directory` node. **HUMAN:** on `node1` run
    `install -d -m 0755 /srv/hello`. Then write its first `compose.yaml` with
    `homelab_file_write` and bring it up with
-   `homelab_compose` (`up`; it requires a `reason` by default). Then `homelab_which hello`,
+   `homelab_compose` (`up`; a `reason` is optional for you and recorded when given). Then `homelab_which hello`,
    `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which asks for
    your approval (a dialog in interactive Claude Code).
 
@@ -697,14 +697,15 @@ endpoint and posts to `/mcp/grant/sandbox-agent/log`. Everything else in this ru
 To enable grants on this server:
 
 1. Set `HOMELAB_MCP_STATE_DIR` (Stage 3.3).
-2. Configure OAuth (Stage 4). Minting grants uses `homelab_grant_create`, which needs a token
-   with the `hlctrl:grants` scope; the static bearer cannot mint grants.
+2. Configure OAuth (Stage 4). Minting grants uses `homelab_grant_create`, which any operator
+   signed in with OAuth may call (it asks for your approval); no extra scope is configured,
+   and the static bearer cannot mint grants.
 3. Mint a grant limited to the ops and nodes the sandbox needs, then give the token to the
    sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox repository, covers
    the rest, including registering the `controller` MCP route in the box.
 
 See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
-[`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (`hlctrl:grants`).
+[`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (administration).
 
 ## Limits and sharp edges
 

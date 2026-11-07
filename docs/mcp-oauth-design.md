@@ -63,10 +63,9 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
   carries `WWW-Authenticate` with a `resource_metadata` parameter; a grant
   token refused on `/mcp` gets `Bearer error="invalid_token"` without one.
 - **Principal.** An accepted OAuth token becomes an operator principal carrying
-  its `sub` and its scopes (the union of the `SCOPE_CLAIMS` claims) in the
-  request's extensions, where an MCP tool call can read them. A static-token
-  caller is an operator principal with no subject and no scope, so it satisfies
-  no per-tool scope requirement (the one there is, `hlctrl:grants`, is §6).
+  its `sub` and OAuth client in the request's extensions, where an MCP tool
+  call can read them. A static-token caller is an operator principal with no
+  subject and no client; it never reaches the administration tools (§6).
   OAuth applies to `/mcp` only: `/mcp/grant` and the sandbox-sidecar
   endpoints beneath it (`/mcp/grant/sandbox-agent/liveness`,
   `/mcp/grant/sandbox-agent/log`)
@@ -148,41 +147,24 @@ pre-registered client avoids this.
 - **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
 
-## 6. Per-tool restriction and `hlctrl:grants`
+## 6. Per-tool restriction
 
-Per-tool restriction is by principal, with one OAuth scope. An operator token
-(any valid OAuth access token, or the static token) is full access to every
-tool on `/mcp` except the administration tools (`homelab_grant_create`,
+Per-tool restriction is by principal; no tool needs a scope of its own. An
+operator token (any valid OAuth access token, or the static token) is full
+access to every tool on `/mcp` except `homelab_report_status`, which only a
+grant can call, and the administration tools (`homelab_grant_create`,
 `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate`,
-`homelab_audit_list`) and
-`homelab_report_status`, which only a grant can call: every client
-is issued a write-capable token, so tool scopes on the other tools would gate
-nothing. A grant token on `/mcp/grant` is restricted to the tools whose
-operations its spec lists and, per call, to the resolved targets its rules
-cover (`DESIGN.md` §6.1, TOOLS.md *Routes and principals*).
+`homelab_audit_list`), which need an OAuth sign-in. A grant token on
+`/mcp/grant` is restricted to the tools whose operations its spec lists and,
+per call, to the resolved targets its rules cover (`DESIGN.md` §6.1, TOOLS.md
+*Routes and principals*).
 
-The administration tools are listed and callable only by an operator whose
-OAuth access token carries the scope **`hlctrl:grants`** (in a `SCOPE_CLAIMS`
-claim, `scp` for Authelia). The static token carries no scope, so it can never
-mint, revoke or read grants or the audit log. The scope is checked by the
-server per tool, on top of the required scope; it is not itself a required
-scope, so a token without it is an ordinary operator token.
-
-The scope is meant for the client that mints grants, not for a personal
-operator session: a session whose token lacks it keeps every other tool. No
-other scope (`hlctrl:admin` included) unlocks the administration tools.
-
-**Required configuration** for the client that administers grants:
-
-- The Authelia client (`mcp-hl-ctrl`) must list `hlctrl:grants` in its
-  `scopes`, so Authelia will issue it.
-- The administering client, and only it, must request it: add `hlctrl:grants` to the
-  `scopes` of its `oauth` block (§3), e.g. `"openid offline_access mcp:read
-  mcp:write hlctrl:grants"`. A client that does not request it never sees the
-  administration tools.
-- Add it to `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` so the RFC 9728 metadata
-  advertises it.
-
-Whether the deployed Authelia client already lists the scope is not recorded
-here; until it does, no token can carry it and the administration tools are
-unreachable.
+**Administration tools.** Listed and callable by every operator signed in
+with OAuth, whatever its token's scopes: the owner's own interactive session
+mints, adjusts, revokes and reads grants and the audit log. The mutating ones
+(`homelab_grant_create`, `_revoke`, `_extend`, `_update`) are `always` tools,
+so each call asks the owner through the session's gate (TOOLS.md
+*Conventions*, *Approval*). The static token and the unauthenticated mode
+name no one, so they never see them. No identity-provider configuration is
+needed for them: no client has to request, and no client has to be allowed,
+any extra scope.

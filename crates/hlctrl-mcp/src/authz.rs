@@ -2772,13 +2772,13 @@ impl HomelabServer {
         auth: &Authorized<ZfsDataset>,
         dataset: &Dataset,
         change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
-        reason: &str,
+        reason: Option<&str>,
     ) -> serde_json::Value {
         if !change.changed {
             return serde_json::json!({"logged": false, "reason": "unchanged"});
         }
         let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
-        self.log_change("zfs", op, &auth.node, &subject, &Some(reason.to_string()))
+        self.log_change("zfs", op, &auth.node, &subject, &reason.map(str::to_string))
             .await
     }
 

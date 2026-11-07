@@ -635,9 +635,10 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
   need the rendered items the node helper does not report yet; until then a
   file write or edit asks nothing.
-- **`require_reason` is unaffected and stays server-enforced.** `compose.up`
-  and `compose.down` still require a `reason`, checked before anything else
-  runs, independently of approval.
+- **`require_reason` is separate and server-enforced.** No op requires a
+  `reason` from an admin by default; an op `server.yaml` opts in does, and a
+  grant's change always does, checked before anything else runs,
+  independently of approval.
 - **No one-time codes.** An `approve_tool` approval is a random id the server
   holds for a short time, bound to the caller and the session, and used once;
   the user approves the summary the server built, never a code.

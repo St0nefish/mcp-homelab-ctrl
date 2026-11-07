@@ -412,7 +412,6 @@ mod tests {
             credential: crate::principal::OperatorCredential::StaticToken,
             sub: None,
             client_id: None,
-            scopes: vec![],
         };
         assert_eq!(
             caller_for(&op, &[], &[], &PolicyConfig::defaults()),

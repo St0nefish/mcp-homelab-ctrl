@@ -293,9 +293,11 @@ grant as sharing the host's.
   unchanged. A brand-new first compose file is checked as YAML only; the render and
   bind checks happen at its first `up`.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
-- You cannot rename onto a validated name (`compose.yaml`, `.env`, `*.env`); write it.
-- Pass `reason` where the tool accepts it; it is recorded in the changelog and some
-  operations require it.
+- A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
+  moved there as a write would; failing content is `validation_failed` and is not moved.
+- Pass `reason` where the tool accepts it; it is recorded in the changelog.
+  - **admin:** a reason is optional unless the server's policy asks for one.
+  - **tenant:** every change needs a non-empty `reason` (`reason_required`).
 
 ## compose-operations
 
@@ -390,7 +392,7 @@ document that explains it.
 | `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. |
-| `reason_required` | Server policy requires a `reason`. | Pass one. |
+| `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
 | `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. |
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. |

@@ -205,11 +205,11 @@ pub struct SecretGenerateArgs {
     #[arg(long)]
     reason: Option<String>,
     /// Write no changelog entry for this change; `--reason` still names
-    /// the lock holder, and is still required where the policy requires
-    /// one.
+    /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
     no_changelog: bool,
-    /// Skip the typed-name confirmation.
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
     #[arg(long, short = 'y')]
     yes: bool,
 }
@@ -238,10 +238,11 @@ pub struct ComposeRunArgs {
     /// 1 to 16777216 (default 1048576).
     #[arg(long)]
     max_output_bytes: Option<u32>,
-    /// Why; required, recorded in the changelog.
+    /// Why; recorded in the changelog when given.
     #[arg(long)]
-    reason: String,
-    /// Skip the typed-service confirmation.
+    reason: Option<String>,
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
     #[arg(long, short = 'y')]
     yes: bool,
     /// The command and its arguments, after `--`.
@@ -278,11 +279,11 @@ pub struct SecretCopyArgs {
     #[arg(long)]
     reason: Option<String>,
     /// Write no changelog entry for this change; `--reason` still names
-    /// the lock holder, and is still required where the policy requires
-    /// one.
+    /// the lock holder. Without `--reason` no entry is written either.
     #[arg(long)]
     no_changelog: bool,
-    /// Skip the typed-name confirmation.
+    /// Accepted for scripts and ignored: the command asks for no
+    /// confirmation.
     #[arg(long, short = 'y')]
     yes: bool,
 }
@@ -330,9 +331,8 @@ pub enum SanoidCmd {
     /// key is required. sanoid itself checks the result before it replaces
     /// the file; the file is otherwise kept byte for byte.
     ///
-    /// The dataset name must be retyped to confirm, unless `--yes`.
-    /// `--reason` is required and recorded in the changelog with the section
-    /// before and after.
+    /// `--reason` is recorded in the changelog with the section before and
+    /// after.
     Set {
         /// Dataset, e.g. `tank/app`; it must exist on the node. Wildcards
         /// are rejected.
@@ -363,17 +363,17 @@ pub enum SanoidCmd {
         node: Option<String>,
         /// Why; recorded in the changelog.
         #[arg(long)]
-        reason: String,
-        /// Skip the typed-name confirmation.
+        reason: Option<String>,
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
 
     /// Remove a dataset's section.
     ///
-    /// The dataset name must be retyped to confirm, unless `--yes`.
-    /// `--reason` is required and recorded in the changelog with the section
-    /// that was removed.
+    /// `--reason` is recorded in the changelog with the section that was
+    /// removed.
     Remove {
         /// Dataset, e.g. `tank/app`; it must exist on the node. Wildcards
         /// are rejected.
@@ -386,8 +386,9 @@ pub enum SanoidCmd {
         node: Option<String>,
         /// Why; recorded in the changelog.
         #[arg(long)]
-        reason: String,
-        /// Skip the typed-name confirmation.
+        reason: Option<String>,
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -463,8 +464,7 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -510,8 +510,7 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -541,8 +540,7 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -551,8 +549,7 @@ pub enum NodeCmd {
     /// through the pre-removal snapshot it prints.
     ///
     /// Takes the project lock and a `pre-` snapshot first, as a write does.
-    /// The path must be retyped to confirm, unless `--yes`. `--reason` is
-    /// recorded in the changelog.
+    /// `--reason` is recorded in the changelog.
     #[command(name = "file-remove")]
     FileRemove {
         #[command(flatten)]
@@ -571,11 +568,11 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
-        /// Skip the typed-path confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -609,8 +606,7 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -618,8 +614,7 @@ pub enum NodeCmd {
     /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
     /// except through the pre-removal snapshot it prints.
     ///
-    /// The path must be retyped to confirm, unless `--yes`. `--reason` is
-    /// recorded in the changelog.
+    /// `--reason` is recorded in the changelog.
     #[command(name = "dir-remove")]
     DirRemove {
         #[command(flatten)]
@@ -634,11 +629,11 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
-        /// Skip the typed-path confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -662,8 +657,7 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -685,8 +679,7 @@ pub enum NodeCmd {
     /// `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `..._FILE`); without one the
     /// command fails with `secret_backend_unavailable`. The value is never
     /// printed, logged or recorded. With `--key`, sets that one key of the env
-    /// file `--name` (ending `.env`). The secret NAME must be retyped to
-    /// confirm, unless `--yes`.
+    /// file `--name` (ending `.env`). An existing secret is replaced.
     #[command(name = "secret-set")]
     SecretSet {
         /// Service name.
@@ -718,11 +711,11 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
         /// Write no changelog entry for this change; `--reason` still names
-        /// the lock holder, and is still required where the policy requires
-        /// one.
+        /// the lock holder. Without `--reason` no entry is written either.
         #[arg(long)]
         no_changelog: bool,
-        /// Skip the typed-name confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -733,8 +726,7 @@ pub enum NodeCmd {
     /// `--alphabet` to the secret `--name`, or with `--key` to that one key of
     /// the env file `--name` (ending `.env`). The value is never printed,
     /// logged or recorded, and never leaves the node. An existing secret or
-    /// key is refused unless `--replace`. The secret NAME must be retyped to
-    /// confirm, unless `--yes`.
+    /// key is refused unless `--replace`.
     #[command(name = "secret-generate")]
     SecretGenerate(SecretGenerateArgs),
 
@@ -744,8 +736,7 @@ pub enum NodeCmd {
     /// Whole secret file to whole secret file, or with `--from-key` and
     /// `--to-key` env-file key to env-file key. The value is never printed,
     /// logged or recorded, and never leaves the node. An existing destination
-    /// secret or key is refused unless `--replace`. The destination NAME must
-    /// be retyped to confirm, unless `--yes`.
+    /// secret or key is refused unless `--replace`.
     #[command(name = "secret-copy")]
     SecretCopy(SecretCopyArgs),
 
@@ -886,7 +877,6 @@ pub enum NodeCmd {
     /// Set one ZFS property on a dataset (`zfs set`); prints it before and
     /// after.
     ///
-    /// The dataset name must be retyped to confirm, unless `--yes`.
     /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-set")]
     DatasetSet {
@@ -906,7 +896,8 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
-        /// Skip the typed-name confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -914,7 +905,6 @@ pub enum NodeCmd {
     /// Return one ZFS property of a dataset to its inherited value (`zfs
     /// inherit`, never recursive); prints it before and after.
     ///
-    /// The dataset name must be retyped to confirm, unless `--yes`.
     /// `--reason` is recorded in the changelog.
     #[command(name = "dataset-inherit")]
     DatasetInherit {
@@ -928,7 +918,8 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
-        /// Skip the typed-name confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -1037,9 +1028,8 @@ pub enum NodeCmd {
 
     /// Remove unused docker images on a node. IRREVERSIBLE. Images only.
     ///
-    /// Dangling images only, unless `--unused-older-than-hours`. The node
-    /// name must be retyped to confirm, unless `--yes`. `--reason` is recorded
-    /// in the changelog.
+    /// Dangling images only, unless `--unused-older-than-hours`. `--reason`
+    /// is recorded in the changelog.
     #[command(name = "docker-image-prune")]
     DockerImagePrune {
         /// The inventory node to prune.
@@ -1050,7 +1040,8 @@ pub enum NodeCmd {
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
-        /// Skip the typed-node confirmation.
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
     },
@@ -1066,9 +1057,7 @@ pub enum NodeCmd {
     /// the run is killed at `--timeout-secs` (default 60) or once stdout and
     /// stderr together pass `--max-output-bytes` (default 1 MiB), and then the
     /// command may still be running inside the container. `--reason` is
-    /// required and is recorded in the changelog. The resolved container's
-    /// name (shown on stderr with its node) must be retyped to confirm,
-    /// unless `--yes`.
+    /// recorded in the changelog when given.
     #[command(name = "docker-exec")]
     DockerExec {
         /// Service name: resolved, exactly, to one running container.
@@ -1089,10 +1078,11 @@ pub enum NodeCmd {
         /// 1 to 16777216 (default 1048576).
         #[arg(long)]
         max_output_bytes: Option<u32>,
-        /// Why; required, recorded in the changelog.
+        /// Why; recorded in the changelog when given.
         #[arg(long)]
-        reason: String,
-        /// Skip the typed-service confirmation.
+        reason: Option<String>,
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
         #[arg(long, short = 'y')]
         yes: bool,
         /// The command and its arguments, after `--`.
@@ -1116,10 +1106,8 @@ pub enum NodeCmd {
     /// a result (`exit_code`), not an error; the run is killed at
     /// `--timeout-secs` (default 60) or once stdout and stderr together pass
     /// `--max-output-bytes` (default 1 MiB), and the node then removes the
-    /// container (`container_left`: it could not). `--reason` is required
-    /// and is recorded in the changelog. The compose service's name (shown
-    /// on stderr with its project and node) must be retyped to confirm,
-    /// unless `--yes`.
+    /// container (`container_left`: it could not). `--reason` is recorded in
+    /// the changelog when given.
     #[command(name = "compose-run")]
     ComposeRun(ComposeRunArgs),
 
@@ -1530,11 +1518,10 @@ pub async fn execute(
             read_sha256,
             reason,
             no_changelog,
-            yes,
+            yes: _,
         } => {
             let expect = file_remove::remove_expectation(read_sha256.as_deref())?;
             let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
-            confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -1604,10 +1591,9 @@ pub async fn execute(
             path,
             reason,
             no_changelog,
-            yes,
+            yes: _,
         } => {
             let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
-            confirmed(yes, &path, confirm)?;
             let entry = env
                 .inv
                 .get(&resolved.node)
@@ -1699,7 +1685,7 @@ pub async fn execute(
             group,
             reason,
             no_changelog,
-            yes,
+            yes: _,
         } => {
             let op_ref = OpRef::parse(&op_ref)?;
             let attrs = AttrRequest::parse(owner.as_deref(), group.as_deref(), None)?;
@@ -1729,7 +1715,6 @@ pub async fn execute(
                 .matches,
                 node.as_deref(),
             )?;
-            confirmed(yes, &name, confirm)?;
             let req = SecretWrite {
                 name: &name,
                 key: key.as_ref(),
@@ -1776,7 +1761,7 @@ pub async fn execute(
             replace,
             reason,
             no_changelog,
-            yes,
+            yes: _,
         }) => {
             let key = env_key_arg(key.as_deref())?;
             let target = SecretTarget {
@@ -1797,7 +1782,6 @@ pub async fn execute(
                 .matches,
                 node.as_deref(),
             )?;
-            confirmed(yes, &name, confirm)?;
             let req = GenerateRequest {
                 target,
                 bytes,
@@ -1840,7 +1824,7 @@ pub async fn execute(
             replace,
             reason,
             no_changelog,
-            yes,
+            yes: _,
         }) => {
             let from_key = env_key_arg(from_key.as_deref())?;
             let to_key = env_key_arg(to_key.as_deref())?;
@@ -1872,7 +1856,6 @@ pub async fn execute(
             }
             let to_matched = matched.pop().expect("two services");
             let from_matched = matched.pop().expect("two services");
-            confirmed(yes, &to_name, confirm)?;
             let req = CopyRequest {
                 from,
                 to,
@@ -2201,7 +2184,7 @@ pub async fn execute(
             value,
             node,
             reason,
-            yes,
+            yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
@@ -2213,7 +2196,6 @@ pub async fn execute(
                 Capability::Properties,
             )
             .await?;
-            confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.set_property(&dataset, prop, parsed).await?;
             // The raw value the caller gave, as the tool records it.
             let changelog = env
@@ -2232,14 +2214,14 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::Sanoid(cmd) => sanoid_command(cmd, env, confirm).await,
+        NodeCmd::Sanoid(cmd) => sanoid_command(cmd, env).await,
 
         NodeCmd::DatasetInherit {
             dataset,
             prop,
             node,
             reason,
-            yes,
+            yes: _,
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
@@ -2251,7 +2233,6 @@ pub async fn execute(
                 Capability::Properties,
             )
             .await?;
-            confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.inherit_property(&dataset, prop).await?;
             let changelog = env
                 .log(
@@ -2470,10 +2451,9 @@ pub async fn execute(
             node,
             unused_older_than_hours,
             reason,
-            yes,
+            yes: _,
         } => {
             let mode = node_ops::prune_mode(unused_older_than_hours)?;
-            confirmed(yes, &node, confirm)?;
             let out = node_ops::docker_image_prune(
                 env.runner.as_ref(),
                 env.inv,
@@ -2510,7 +2490,7 @@ pub async fn execute(
             timeout_secs,
             max_output_bytes,
             reason,
-            yes,
+            yes: _,
             argv,
         } => {
             // The caller's values first, as the MCP tool does: a bad argv
@@ -2522,9 +2502,6 @@ pub async fn execute(
                 timeout_secs,
                 max_output_bytes,
             )?;
-            if reason.trim().is_empty() {
-                return Err(HlError::ReasonRequired.into());
-            }
             // Exactly by name, to one service and then its running
             // container (as the MCP tool).
             let m = exec_container(
@@ -2539,25 +2516,13 @@ pub async fn execute(
                 ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
                     message: e.to_string(),
                 })?;
-            // The operator retypes the container the name resolved to (a
-            // project's name resolves to one of its services); the context
-            // says where.
-            if !yes {
-                eprintln!(
-                    "docker-exec on node {} in container {}: {}",
-                    escape_line(&m.node),
-                    escape_line(&m.container),
-                    escape_line(argv.first().map_or("", String::as_str)),
-                );
-            }
-            confirmed(yes, &m.container, confirm)?;
             node_ops::run_recorded_exec(
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
                 &tokio::sync::RwLock::new(()),
                 node_ops::ExecSite::Container(&m),
                 &argv,
-                Some(&reason),
+                reason.as_deref(),
                 node_ops::docker_exec(
                     env.runner.as_ref(),
                     env.inv,
@@ -2581,7 +2546,7 @@ pub async fn execute(
             timeout_secs,
             max_output_bytes,
             reason,
-            yes,
+            yes: _,
             argv,
         }) => {
             // The caller's values first, as the MCP tool does: a bad argv or
@@ -2594,9 +2559,6 @@ pub async fn execute(
                 max_output_bytes,
             )?;
             let compose_service = node_ops::oneshot_service(&compose_service)?;
-            if reason.trim().is_empty() {
-                return Err(HlError::ReasonRequired.into());
-            }
             // Exactly by name, to one project (as the MCP tool).
             let m = resolve_target(
                 which_with(
@@ -2612,16 +2574,6 @@ pub async fn execute(
                 node.as_deref(),
             )?;
             let project = node_ops::oneshot_project(&m)?;
-            if !yes {
-                eprintln!(
-                    "compose-run on node {} in project {}, service {}: {}",
-                    escape_line(&m.node),
-                    escape_line(&m.project),
-                    escape_line(compose_service.as_str()),
-                    escape_line(argv.first().map_or("", String::as_str)),
-                );
-            }
-            confirmed(yes, compose_service.as_str(), confirm)?;
             node_ops::run_recorded_exec(
                 env.cfg,
                 &GitRepo::new(&env.cfg.state_root),
@@ -2631,7 +2583,7 @@ pub async fn execute(
                     service: compose_service.as_str(),
                 },
                 &argv,
-                Some(&reason),
+                reason.as_deref(),
                 node_ops::compose_oneshot(
                     env.runner.as_ref(),
                     env.inv,
@@ -2841,18 +2793,7 @@ fn read_edits(path: &str) -> Result<Vec<Edit>> {
 
 /// `hlctrl sanoid get|set|remove`: the tools' own arguments and refusals
 /// (`hlctrl_core::fs::sanoid`), run against the node's helper.
-async fn sanoid_command(
-    cmd: SanoidCmd,
-    env: &Env<'_>,
-    confirm: &dyn Fn(&str) -> Result<()>,
-) -> Result<Value> {
-    // A blank reason is refused as the tools' policy refuses it.
-    let reason_of = |reason: &str| -> Result<String> {
-        if reason.trim().is_empty() {
-            bail!("--reason must not be empty");
-        }
-        Ok(reason.to_string())
-    };
+async fn sanoid_command(cmd: SanoidCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
         SanoidCmd::Get { dataset, node } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
@@ -2878,9 +2819,8 @@ async fn sanoid_command(
             process_children_only,
             node,
             reason,
-            yes,
+            yes: _,
         } => {
-            let reason = reason_of(&reason)?;
             zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             let req = sanoid::SetRequest::parse(
@@ -2899,10 +2839,9 @@ async fn sanoid_command(
                 Capability::Retention,
             )
             .await?;
-            confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.sanoid_set(&req).await?;
             let changelog =
-                sanoid_changelog(env, "sanoid.set", &node, &dataset, &out, &reason).await;
+                sanoid_changelog(env, "sanoid.set", &node, &dataset, &out, reason.as_deref()).await;
             let mut body = with_node(&node, &out);
             body["changelog"] = changelog;
             Ok(body)
@@ -2913,9 +2852,8 @@ async fn sanoid_command(
             expected_sha256,
             node,
             reason,
-            yes,
+            yes: _,
         } => {
-            let reason = reason_of(&reason)?;
             zfs_only(env, &dataset, node.as_deref(), Capability::Retention)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
             sanoid::parse_expected_sha256(&expected_sha256)?;
@@ -2926,10 +2864,16 @@ async fn sanoid_command(
                 Capability::Retention,
             )
             .await?;
-            confirmed(yes, &dataset.to_string(), confirm)?;
             let out = mgr.sanoid_remove(&dataset, &expected_sha256).await?;
-            let changelog =
-                sanoid_changelog(env, "sanoid.remove", &node, &dataset, &out, &reason).await;
+            let changelog = sanoid_changelog(
+                env,
+                "sanoid.remove",
+                &node,
+                &dataset,
+                &out,
+                reason.as_deref(),
+            )
+            .await;
             let mut body = with_node(&node, &out);
             body["changelog"] = changelog;
             Ok(body)
@@ -2945,7 +2889,7 @@ async fn sanoid_changelog(
     node: &str,
     dataset: &hlctrl_core::priv_client::proto::zfs_ops::Dataset,
     change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
-    reason: &str,
+    reason: Option<&str>,
 ) -> Value {
     if !change.changed {
         return json!({"logged": false, "reason": "unchanged"});
@@ -2957,7 +2901,7 @@ async fn sanoid_changelog(
             node,
             subject: &sanoid::changelog_subject(dataset, change),
         },
-        Some(reason),
+        reason,
     )
     .await
 }
@@ -3398,13 +3342,29 @@ mod tests {
             let _ = parse(args);
         }
         assert!(Harness::try_parse_from(["hlctrl", "file-remove", "myapp"]).is_err());
-        // `docker-exec` and `compose-run` need a reason and an argv after `--`,
-        // and `compose-run` a compose service.
-        for bad in [
+        // `docker-exec` and `compose-run` need an argv after `--` (a reason
+        // is optional), and `compose-run` a compose service.
+        for ok in [
             &["docker-exec", "myapp", "--", "ls"][..],
-            &["docker-exec", "myapp", "--reason", "why"],
-            &["docker-exec", "myapp", "--reason", "why", "--"],
             &["compose-run", "myapp", "migrate", "--", "ls"],
+            &[
+                "sanoid",
+                "set",
+                "tank/app",
+                "--expected-sha256",
+                "x",
+                "--autosnap",
+                "true",
+            ],
+            &["sanoid", "remove", "tank/app", "--expected-sha256", "x"],
+        ] {
+            let mut args = vec!["hlctrl"];
+            args.extend_from_slice(ok);
+            assert!(Harness::try_parse_from(args).is_ok(), "{ok:?}");
+        }
+        for bad in [
+            &["docker-exec", "myapp", "--reason", "why"][..],
+            &["docker-exec", "myapp", "--reason", "why", "--"],
             &["compose-run", "myapp", "migrate", "--reason", "why"],
             &["compose-run", "myapp", "--reason", "why", "--", "ls"],
         ] {
@@ -3831,11 +3791,13 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn sanoid_bad_arguments_fail_before_the_helper_and_changes_ask_first() {
+    async fn sanoid_bad_arguments_fail_before_the_helper_and_changes_ask_nothing() {
         use hlctrl_core::priv_client::proto::sanoid_ops::{SanoidRemove, SanoidSet};
         let h = zfs_helper();
-        h.on::<SanoidSet, _>(|_| panic!("set without confirmation"));
-        h.on::<SanoidRemove, _>(|_| panic!("removed without confirmation"));
+        list_only(&h, &["pool/app"]);
+        let refused = || Err(HelperError::new(ErrorKind::Conflict, "reached the helper"));
+        h.on::<SanoidSet, _>(move |_| refused());
+        h.on::<SanoidRemove, _>(move |_| refused());
         let a = sha('a');
         for args in [
             vec!["sanoid", "get", "pool/*"],
@@ -3887,18 +3849,6 @@ mod tests {
             ],
             vec![
                 "sanoid",
-                "set",
-                "pool/app",
-                "--expected-sha256",
-                &a,
-                "--autosnap",
-                "true",
-                "--reason",
-                "  ",
-                "-y",
-            ],
-            vec![
-                "sanoid",
                 "remove",
                 "pool/app",
                 "--expected-sha256",
@@ -3907,26 +3857,18 @@ mod tests {
                 "r",
                 "-y",
             ],
-            vec![
-                "sanoid",
-                "remove",
-                "pool/app",
-                "--expected-sha256",
-                &a,
-                "--reason",
-                "",
-                "-y",
-            ],
         ] {
             let e = run_cmd(&h, &args, &never_asked).await.unwrap_err();
             assert!(
                 matches!(
                     e.downcast_ref::<HlError>(),
                     Some(HlError::InvalidInput { .. })
-                ) || e.to_string().contains("--reason"),
+                ),
                 "{args:?}: {e:?}"
             );
         }
+        assert!(h.calls_of(Method::SanoidSet).is_empty());
+        assert!(h.calls_of(Method::SanoidRemove).is_empty());
         for args in [
             vec![
                 "sanoid",
@@ -3936,38 +3878,40 @@ mod tests {
                 &a,
                 "--autosnap",
                 "true",
-                "--reason",
-                "r",
             ],
-            vec![
-                "sanoid",
-                "remove",
-                "pool/app",
-                "--expected-sha256",
-                &a,
-                "--reason",
-                "r",
-            ],
+            vec!["sanoid", "remove", "pool/app", "--expected-sha256", &a],
         ] {
-            let e = run_cmd(&h, &args, &declined).await.unwrap_err();
-            assert_eq!(e.to_string(), "declined", "{args:?}");
+            // No confirmation and no reason: the change reaches the helper.
+            let e = run_cmd(&h, &args, &never_asked).await.unwrap_err();
+            assert!(
+                e.to_string().contains("reached the helper"),
+                "{args:?}: {e:?}"
+            );
         }
-        // A reason is not optional.
-        assert!(
-            Harness::try_parse_from([
-                "hlctrl",
-                "sanoid",
-                "remove",
-                "pool/app",
-                "--expected-sha256",
-                &a
-            ])
-            .is_err()
-        );
+        assert_eq!(h.calls_of(Method::SanoidSet).len(), 1);
+        assert_eq!(h.calls_of(Method::SanoidRemove).len(), 1);
     }
 
     #[tokio::test]
     async fn irreversible_commands_ask_first_and_send_nothing_when_declined() {
+        // Reversible or re-pullable changes ask nothing.
+        let h = zfs_helper();
+        let refused = || HelperError::new(ErrorKind::Conflict, "reached the helper");
+        h.on::<DockerImagePrune, _>(move |_| Err(refused()));
+        h.on::<ZfsSet, _>(move |_| Err(refused()));
+        h.on::<ZfsInherit, _>(move |_| Err(refused()));
+        for args in [
+            &["docker-image-prune", "box4"][..],
+            &["dataset-set", "pool/app", "reservation", "1073741824"],
+            &["dataset-inherit", "pool/app", "com.sun:auto-snapshot"],
+        ] {
+            let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
+            assert!(
+                e.to_string().contains("reached the helper"),
+                "{args:?}: {e:?}"
+            );
+        }
+
         let h = zfs_helper();
         h.on::<ZfsSnapshots, _>(|_| {
             Ok(ZfsSnapshotsResult {
@@ -3977,15 +3921,9 @@ mod tests {
         });
         h.on::<ZfsRollback, _>(|_| panic!("rolled back without confirmation"));
         h.on::<ZfsDestroySnapshot, _>(|_| panic!("destroyed without confirmation"));
-        h.on::<DockerImagePrune, _>(|_| panic!("pruned without confirmation"));
-        h.on::<ZfsSet, _>(|_| panic!("set without confirmation"));
-        h.on::<ZfsInherit, _>(|_| panic!("inherited without confirmation"));
         for args in [
             &["dataset-rollback", "pool/app@pre-a"][..],
             &["snapshot-destroy", "pool/app@pre-a"],
-            &["docker-image-prune", "box4"],
-            &["dataset-set", "pool/app", "reservation", "1073741824"],
-            &["dataset-inherit", "pool/app", "com.sun:auto-snapshot"],
         ] {
             let e = run_cmd(&h, args, &declined).await.unwrap_err();
             assert_eq!(e.to_string(), "declined", "{args:?}");
@@ -4349,18 +4287,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn file_remove_declined_or_invalid_takes_no_lock_and_a_refusal_is_typed() {
+    async fn file_remove_invalid_takes_no_lock_and_a_refusal_is_typed() {
         let (h, inv) = file_helper();
         h.on::<FileRemove, _>(|_| panic!("removed"));
-        let e = run_file_cmd(
-            &h,
-            &inv,
-            &["file-remove", "myapp", "--path", "a"],
-            &declined,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(e.to_string(), "declined");
         let e = run_file_cmd(
             &h,
             &inv,
@@ -4380,11 +4309,12 @@ mod tests {
         assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
         assert!(h.sessions().is_empty());
 
+        // No `--yes` needed: nothing is asked.
         h.on::<FileRemove, _>(|_| Err(HelperError::new(ErrorKind::Denied, "floored")));
         let e = run_file_cmd(
             &h,
             &inv,
-            &["file-remove", "myapp", "--path", "a", "-y"],
+            &["file-remove", "myapp", "--path", "a"],
             &never_asked,
         )
         .await
@@ -5850,12 +5780,10 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docker_exec_refuses_a_blank_reason_and_bad_input_before_any_session() {
+    async fn docker_exec_refuses_bad_input_before_any_session() {
         let (h, inv) = exec_helper();
         for args in [
-            &["docker-exec", "myapp", "--reason", "", "-y", "--", "ls"][..],
-            &["docker-exec", "myapp", "--reason", "  ", "-y", "--", "ls"],
-            &["docker-exec", "myapp", "--reason", "r", "-y", "--", ""],
+            &["docker-exec", "myapp", "--reason", "r", "-y", "--", ""][..],
             &[
                 "docker-exec",
                 "myapp",
@@ -5883,10 +5811,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(
-                    hl(&e),
-                    HlError::ReasonRequired | HlError::InvalidInput { .. }
-                ),
+                matches!(hl(&e), HlError::InvalidInput { .. }),
                 "{args:?}: {e:?}"
             );
         }
@@ -5895,30 +5820,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn docker_exec_declined_confirmation_sends_nothing() {
-        use hlctrl_core::priv_client::proto::docker_ops::DockerExec;
+    async fn docker_exec_asks_nothing_and_needs_no_reason() {
         let (h, inv) = exec_helper();
-        h.on::<DockerExec, _>(|_| panic!("ran without confirmation"));
-        let asked = std::sync::Mutex::new(Vec::new());
-        let ask = |t: &str| -> Result<()> {
-            asked.lock().unwrap().push(t.to_string());
-            bail!("declined")
-        };
-        let e = run_file_cmd(
+        let out = run_file_cmd(
             &h,
             &inv,
-            &["docker-exec", "myapp", "--reason", "r", "--", "ls"],
-            &ask,
+            &["docker-exec", "myapp", "--", "ls"],
+            &never_asked,
         )
         .await
-        .unwrap_err();
-        assert_eq!(e.to_string(), "declined");
-        assert_eq!(
-            *asked.lock().unwrap(),
-            ["myapp"],
-            "asked for the resolved container, not the service typed"
-        );
-        assert!(h.calls_of(Method::DockerExec).is_empty());
+        .unwrap();
+        assert_eq!(out["container"], "myapp", "{out}");
+        assert_eq!(out["changelog"]["reason"], "no reason", "{out}");
+        assert_eq!(h.calls_of(Method::DockerExec).len(), 1);
     }
 
     /// A row as `docker.ps` reports it for project and service `myapp`.
@@ -6143,19 +6057,9 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compose_run_refuses_a_blank_reason_and_bad_input_before_any_session() {
+    async fn compose_run_refuses_bad_input_before_any_session() {
         let (h, inv) = oneshot_helper();
         for args in [
-            &[
-                "compose-run",
-                "myapp",
-                "myapp",
-                "--reason",
-                " ",
-                "-y",
-                "--",
-                "ls",
-            ][..],
             &[
                 "compose-run",
                 "myapp",
@@ -6165,7 +6069,7 @@ mod tests {
                 "-y",
                 "--",
                 "",
-            ],
+            ][..],
             &[
                 "compose-run",
                 "myapp",
@@ -6203,10 +6107,7 @@ mod tests {
                 .await
                 .unwrap_err();
             assert!(
-                matches!(
-                    hl(&e),
-                    HlError::ReasonRequired | HlError::InvalidInput { .. }
-                ),
+                matches!(hl(&e), HlError::InvalidInput { .. }),
                 "{args:?}: {e:?}"
             );
         }
@@ -6215,33 +6116,19 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn compose_run_confirms_the_compose_service_and_never_resolves_a_substring() {
+    async fn compose_run_asks_nothing_and_never_resolves_a_substring() {
         use hlctrl_core::priv_client::proto::docker_ops::{ComposeLocate, PsFilter};
         let (h, inv) = oneshot_helper();
-        let asked = std::sync::Mutex::new(Vec::new());
-        let ask = |t: &str| -> Result<()> {
-            asked.lock().unwrap().push(t.to_string());
-            bail!("declined")
-        };
-        let e = run_file_cmd(
+        let out = run_file_cmd(
             &h,
             &inv,
-            &[
-                "compose-run",
-                "myapp",
-                "migrate",
-                "--reason",
-                "r",
-                "--",
-                "ls",
-            ],
-            &ask,
+            &["compose-run", "myapp", "migrate", "--", "ls"],
+            &never_asked,
         )
         .await
-        .unwrap_err();
-        assert_eq!(e.to_string(), "declined");
-        assert_eq!(*asked.lock().unwrap(), ["migrate"]);
-        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+        .unwrap();
+        assert_eq!(out["service"], "migrate", "{out}");
+        assert_eq!(h.calls_of(Method::ComposeOneshot).len(), 1);
 
         h.on::<DockerPs, _>(|p| {
             Ok(match p.filter {
@@ -6268,7 +6155,11 @@ mod tests {
         .await
         .unwrap_err();
         assert!(matches!(hl(&e), HlError::NotFound { .. }), "{e:?}");
-        assert!(h.calls_of(Method::ComposeOneshot).is_empty());
+        assert_eq!(
+            h.calls_of(Method::ComposeOneshot).len(),
+            1,
+            "the substring ran nothing"
+        );
     }
 
     #[tokio::test]
@@ -6399,12 +6290,6 @@ mod tests {
         });
         let dir = tempfile::tempdir().unwrap();
         let resolver = stub_resolver(dir.path(), "s3cret");
-        let asked = AtomicUsize::new(0);
-        let confirm = |target: &str| {
-            assert_eq!(target, "db-password");
-            asked.fetch_add(1, SeqCst);
-            Ok(())
-        };
         let out = run_secret_cmd(
             &h,
             &inv,
@@ -6419,11 +6304,10 @@ mod tests {
                 "--reason",
                 "rotate",
             ],
-            &confirm,
+            &never_asked,
         )
         .await
         .unwrap();
-        assert_eq!(asked.load(SeqCst), 1);
         assert_eq!(
             *seen.lock().unwrap(),
             vec![("db-password".to_string(), "s3cret".to_string())]
@@ -6648,7 +6532,7 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn secret_generate_asks_the_helper_for_a_value_and_confirms_the_name() {
+    async fn secret_generate_asks_the_helper_for_a_value_and_no_confirmation() {
         use hlctrl_core::priv_client::proto::fs_ops::{SecretAlphabet, SecretGenerate};
         let (h, inv) = file_helper();
         h.on::<SecretGenerate, _>(|p| {
@@ -6660,12 +6544,6 @@ mod tests {
             assert!(p.replace);
             Ok(put_result())
         });
-        let asked = AtomicUsize::new(0);
-        let confirm = |target: &str| {
-            assert_eq!(target, "app.env");
-            asked.fetch_add(1, SeqCst);
-            Ok(())
-        };
         let out = run_secret_cmd(
             &h,
             &inv,
@@ -6684,11 +6562,10 @@ mod tests {
                 "--replace",
                 "--no-changelog",
             ],
-            &confirm,
+            &never_asked,
         )
         .await
         .unwrap();
-        assert_eq!(asked.load(SeqCst), 1);
         assert_eq!(out["key"], "SECRET_KEY");
         assert_eq!(out["created"], true);
         assert_eq!(out["path"], "/srv/apps/myapp/secrets/app.env");
@@ -6814,47 +6691,6 @@ mod tests {
             "{err:?}"
         );
         assert_eq!(h.calls().len(), before);
-    }
-
-    #[tokio::test]
-    async fn secret_set_declined_confirmation_resolves_and_writes_nothing() {
-        use hlctrl_core::priv_client::proto::fs_ops::SecretSet;
-        let (h, inv) = file_helper();
-        h.on::<SecretSet, _>(|_| panic!("wrote without confirmation"));
-        let dir = tempfile::tempdir().unwrap();
-        // A resolver that fails loudly if it is ever run.
-        let marker = dir.path().join("ran");
-        let resolver = {
-            use std::os::unix::fs::PermissionsExt;
-            let path = dir.path().join("op-stub");
-            std::fs::write(
-                &path,
-                format!("#!/bin/sh\ntouch '{}'\nprintf x\n", marker.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-            Arc::new(OpResolver::new("token".to_string()).with_program(path))
-        };
-        let e = run_secret_cmd(
-            &h,
-            &inv,
-            Some(resolver),
-            &[
-                "secret-set",
-                "myapp",
-                "--name",
-                "tok",
-                "--op-ref",
-                "op://v/i/f",
-            ],
-            &declined,
-        )
-        .await
-        .unwrap_err();
-        assert_eq!(e.to_string(), "declined");
-        assert!(!marker.exists(), "the reference was resolved");
-        assert!(h.sessions().is_empty());
-        assert!(h.calls_of(Method::SecretSet).is_empty());
     }
 
     // ---- infra issues, against the in-process fake Gitea ---------------------

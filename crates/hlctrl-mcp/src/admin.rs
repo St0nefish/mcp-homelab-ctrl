@@ -49,7 +49,7 @@ use crate::grants::{
     self, Grant, GrantError, GrantId, GrantLabel, GrantPatch, GrantSpec, GrantStatus, GrantStore,
     InvalidGrant, NewGrant, SpecHash, SpecRefusal, Target,
 };
-use crate::principal::{self, GRANT_SCOPE, Principal};
+use crate::principal::{self, Principal};
 use crate::{HomelabServer, err_json};
 
 /// Longest lifetime a grant may be created with, or extended to from now.
@@ -418,13 +418,14 @@ fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration
 // ---------------------------------------------------------------------------
 
 impl HomelabServer {
-    /// The caller, when it is an operator holding [`GRANT_SCOPE`].
+    /// The caller, when it is an operator signed in with OAuth
+    /// ([`Principal::is_oauth_operator`]).
     fn admin_caller() -> Result<Principal, Value> {
         let p = Self::caller().map_err(|e| err_json(&e))?;
-        if !p.has_scope(GRANT_SCOPE) {
-            return Err(err_json(&HlError::denied(format!(
-                "administration tools need an operator OAuth token with scope {GRANT_SCOPE}"
-            ))));
+        if !p.is_oauth_operator() {
+            return Err(err_json(&HlError::denied(
+                "administration tools need an operator signed in with OAuth",
+            )));
         }
         Ok(p)
     }
