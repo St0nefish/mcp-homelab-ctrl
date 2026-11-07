@@ -4,6 +4,83 @@ Rust workspace implementing the control plane for the homelab: SSH-driven
 Docker Compose operations, service discovery, a changelog subsystem, and an
 MCP server that lets agents drive homelab ops.
 
+## Who This Tool Serves (read before adding any restriction)
+
+There are two callers. Support both in full, and never design for one at the
+other's expense.
+
+**1. The owner, as sysadmin (primary).** The owner drives the homelab through
+interactive Claude sessions (the OAuth operator tier of `hlctrl-mcp`) and the
+`hlctrl` CLI. This is their main sysadmin tool, and it is the more important of
+the two paths.
+
+- **The baseline is ssh as root, not a locked-down agent.** Even a loosely
+  restricted controller is far safer to hand an agent than ssh. A restriction
+  that blocks the owner doesn't make anything safer: it makes the owner skip the
+  tool and use ssh, where nothing is checked, logged or snapshotted.
+- **Risky operations ask; they don't refuse.** For the operator, the server
+  decides per call from what the change adds, then asks the owner. It asks by
+  elicitation, through a flagged `homelab_approve`, or with an approval link,
+  depending on the client. A change that adds nothing risky just runs.
+- **No hoops.** A normal sysadmin action does not need a node-policy edit, a
+  pre-declared allowlist entry or a grant. Shared networks, bind mounts,
+  devices, capabilities, host networking, other projects' resources and
+  external volumes are all normal sysadmin actions.
+- **Friction is a cost, not a free safety win.** Typed CLI confirmations,
+  mandatory reasons and required config keys each add a little; added together
+  they make the tool unusable. Add friction only where the action is
+  irreversible, and prefer the approval flag.
+
+**2. Grant tokens (`hlg_`, role `tenant`) for headless agents (restrictive).**
+A grant token is handed to an agent, usually on a devbox, that works on one
+project without supervision.
+
+- **Inside its scope, the agent may do everything:** edit, deploy, update,
+  restart, rebuild, read logs and so on, without bothering the owner.
+- **Outside its scope, it is contained.** It must not creep into other projects,
+  attach to their networks, mount their paths or secrets, or widen its own
+  reach. Containment rules exist for this caller.
+- **The status quo stays; nothing new gets added.** What an admin set up in the
+  project (an external network, a capability, a bind) stays usable by the
+  tenant. A tenant may remove such an item, but it can't bring it back, and it
+  can't add a new one outside its grant.
+
+**Where restrictions live.**
+
+- **Scope and permissions belong in the server.** They go in `hlctrl-mcp`'s
+  access control and the grant definition (ops × targets, approval, and any
+  allowance for networks, paths or capabilities a grant needs). That's where the
+  owner can give or change them in one place, and where the caller kind is known.
+- **Node policy is hard to edit and blind to the caller.** The helper's
+  `nodes/<host>/policy.yaml` can't tell the owner from a grant. It holds only the
+  node's own facts and the floor every caller shares: the filesystem layout
+  (datasets, roots), where projects may live, and the update settings.
+- **Don't put per-project or per-caller allowlists in node policy.** Anything
+  there applies to the owner as a refusal, and an onerous one gets opened wide to
+  keep it out of the way, which leaves it protecting nothing.
+- **A hard refusal for every caller is only for host-safety floors.** The floor
+  covers:
+  - writes that escape the filesystem through links;
+  - `/proc`, `/sys` and `/dev`;
+  - writes under `.zfs`/`.snapshots`;
+  - dockerd's own storage;
+  - pool roots;
+  - the helper's own integrity;
+  - the helper running an arbitrary host command (see **Node Operations**).
+
+  The list and its reasons are in `docs/decisions/two-caller-roles.md`.
+  Everything else is either grant-scope containment, which never applies to
+  the operator, or an approval prompt.
+- **Each helper request carries the caller's role.** This is the target design,
+  not yet built, so check the code before relying on it. Until it lands, the
+  0.4.0 node-policy allowlists still bind every caller. The controller asserts it:
+  `admin` for operator sessions and the CLI, `tenant` with the grant's allowance
+  for grant tokens. Anything that judges per caller judges on that role, never
+  on node policy.
+
+When a change adds a refusal, say in the PR which caller it applies to and why
+the owner needs neither a config edit nor ssh to get past it.
+
 ## Structure
 
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
