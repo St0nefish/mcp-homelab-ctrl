@@ -59,6 +59,11 @@ bind:
     - bindclass/optedin
 
 compose:
+  # Node-level shared networks: the compose scheduler suite's consumer projects
+  # attach to a network another project of the suite creates (the dependency
+  # ordering and reverse-order down cases), as real stacks attach to a shared
+  # proxy or egress network.
+  networks: [hlctrl-itest-shared-dep-ord, hlctrl-itest-shared-dep-down]
   grants:
     capdeny/granted:
       cap_add: [NET_ADMIN]

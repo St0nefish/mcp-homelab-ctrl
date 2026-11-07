@@ -137,7 +137,9 @@ server_ids() {
   groups=${groups% }
   [[ -z "$groups" || "$groups" == "$want_gid" ]] ||
     fail "the server has supplementary groups '${groups}', expected none but ${want_gid}"
-  home=$(docker exec "$cur" sh -c "tr '\\0' '\\n' </proc/1/environ | sed -n 's/^HOME=//p'")
+  # Read as the server's own uid: /proc/<pid>/environ of another uid needs
+  # CAP_SYS_PTRACE, which docker drops, so a root exec reads nothing.
+  home=$(docker exec -u "${want_uid}:${want_gid}" "$cur" sh -c "tr '\\0' '\\n' </proc/1/environ | sed -n 's/^HOME=//p'")
   [[ "$home" == "$expected_home" ]] || fail "the server's HOME is '${home}', expected ${expected_home}"
   echo "ok: ${cur}: the server is PID 1, runs as ${want_uid}:${want_gid}, HOME ${home}"
 }
