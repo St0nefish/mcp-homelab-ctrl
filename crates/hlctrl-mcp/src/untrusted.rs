@@ -163,6 +163,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         ],
     ),
     ("homelab_usage", &[]),
+    // Answers what the call it runs answers, marked as that tool's.
+    ("homelab_approve", &[]),
     ("homelab_compose", &["/stdout", "/containers/*/reported"]),
     (
         "homelab_compose_remove",

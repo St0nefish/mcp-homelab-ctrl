@@ -21,8 +21,11 @@ and refresh; hlctrl-mcp only validates the tokens it receives, through the
 issues JWT access tokens and publishes discovery metadata fits; provider
 differences are confined to configuration (§2, Audience).
 
-Approval of dangerous tools is client-enforced (`DESIGN.md` §6.2,
-`file-management-design.md` §7); the server mints and checks no one-time codes.
+Approval of dangerous tools is decided by the server and asked through the
+session's gate (`DESIGN.md` §6.2, `file-management-design.md` §7). The OAuth
+`client_id` of a session's token selects its gate (`approval.gate.clients`);
+the approval page that would need an OIDC login of the server's own is not
+built.
 Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 ## 2. Server

@@ -9,11 +9,9 @@
 //! per-project overrides so a project can be locked down harder than the
 //! global default.
 //!
-//! Approval (whether a write prompts the human before it runs) is no longer
-//! this module's concern — it is enforced client-side via the MCP
-//! `_meta["anthropic/requiresUserInteraction"]` flag on the relevant tools.
-//! Of the call gates this module governs only `require_reason`, which is a
-//! separate, server-enforced mechanism: a write tool called without a
+//! It also carries the `approval` section (`crate::approval::config`): which
+//! gate asks an admin session's human, and which tools ask. Separately,
+//! `require_reason` is a server-enforced gate: a write tool called without a
 //! `reason` fails before anything else happens. Its `shared` set feeds the
 //! tenant allowance a grant's calls carry (`crate::role`).
 //!
@@ -225,6 +223,7 @@ use hlctrl_core::loki::LokiSection;
 use hlctrl_priv::proto::role::{AllowanceFields, ProxyTier};
 use serde::{Deserialize, Serialize};
 
+use crate::approval::config::ApprovalSection;
 use crate::propagate::file_digest;
 
 /// Where the server's policy lives, relative to the config clone.
@@ -280,6 +279,7 @@ struct RawPolicyConfig {
     projects: HashMap<String, ProjectPolicy>,
     loki: Option<LokiSection>,
     shared: SharedSection,
+    approval: ApprovalSection,
 }
 
 /// The `shared` section ([The `shared` section](#the-shared-section)):
@@ -339,6 +339,8 @@ pub struct PolicyConfig {
     loki: Option<LokiSection>,
     /// The `shared` section.
     shared: SharedSection,
+    /// The `approval` section, its `tools` keys current tool names.
+    approval: ApprovalSection,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -351,6 +353,9 @@ pub enum ParseCause {
     DuplicateKey(String),
     /// An elevated key in `shared`, which may not widen every tenant.
     Shared(String),
+    /// An `approval` value the section's own checks refuse
+    /// ([`ApprovalSection::checked`]).
+    Approval(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -364,6 +369,7 @@ impl fmt::Display for ParseCause {
                 "shared.{at} is refused: the shared set widens every tenant, so it may not \
                  hold an elevated item (grant it to the one grant that needs it instead)"
             ),
+            ParseCause::Approval(why) => f.write_str(why),
         }
     }
 }
@@ -372,7 +378,10 @@ impl std::error::Error for ParseCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ParseCause::Yaml(e) => Some(e),
-            ParseCause::Anchor(_) | ParseCause::DuplicateKey(_) | ParseCause::Shared(_) => None,
+            ParseCause::Anchor(_)
+            | ParseCause::DuplicateKey(_)
+            | ParseCause::Shared(_)
+            | ParseCause::Approval(_) => None,
         }
     }
 }
@@ -862,6 +871,7 @@ impl PolicyConfig {
             projects: HashMap::new(),
             loki: None,
             shared: SharedSection::default(),
+            approval: ApprovalSection::default(),
         }
     }
 
@@ -883,10 +893,13 @@ impl PolicyConfig {
         })?;
         let raw: Option<RawPolicyConfig> =
             serde_yaml_ng::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
-        let raw = raw.unwrap_or_default();
+        let mut raw = raw.unwrap_or_default();
         if let Some(at) = raw.shared.elevated() {
             return Err(PolicyError::Parse(ParseCause::Shared(at)));
         }
+        raw.approval = std::mem::take(&mut raw.approval)
+            .checked()
+            .map_err(|why| PolicyError::Parse(ParseCause::Approval(why)))?;
         Ok(Self::from_raw(raw))
     }
 
@@ -913,7 +926,13 @@ impl PolicyConfig {
             projects: raw.projects,
             loki: raw.loki,
             shared: raw.shared,
+            approval: raw.approval,
         }
+    }
+
+    /// The `approval` section ([`crate::approval`]).
+    pub fn approval(&self) -> &ApprovalSection {
+        &self.approval
     }
 
     /// The shared set on `node`: `shared.all` ∪ `shared.nodes[node]`.

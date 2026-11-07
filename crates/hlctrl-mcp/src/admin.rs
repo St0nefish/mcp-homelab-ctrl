@@ -898,25 +898,22 @@ impl HomelabServer {
         })
     }
 
-    /// The tools carrying the approval flag by default: the compiled-in
-    /// `_meta` of the tool router, before any grant's overrides.
-    fn default_flagged_tools() -> std::collections::BTreeSet<String> {
+    /// The tools a grant is advertised the approval flag for by default:
+    /// those whose mode (`server.yaml` `approval.tools`, over
+    /// `approval::DEFAULT_MODES`) is `always`, before any grant's overrides.
+    fn default_flagged_tools(&self) -> std::collections::BTreeSet<String> {
+        let policy = self.policy.current();
         Self::tool_router()
             .list_all()
             .into_iter()
-            .filter(|t| {
-                t.meta
-                    .as_ref()
-                    .and_then(|m| m.0.get(crate::REQUIRES_USER_INTERACTION))
-                    == Some(&Value::Bool(true))
-            })
             .map(|t| t.name.to_string())
+            .filter(|t| policy.approval().tool_mode(t) == crate::approval::ToolMode::Always)
             .collect()
     }
 
     pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
         Self::admin_caller()?;
-        let flagged = Self::default_flagged_tools();
+        let flagged = self.default_flagged_tools();
         Ok(grants::schema(
             |tool| flagged.contains(tool),
             MAX_TTL_MINUTES,
@@ -970,7 +967,7 @@ impl HomelabServer {
             }
             Ok((base, spec)) => {
                 let diff = grants::diff_specs(base.as_ref().map(|g| &g.spec), &spec);
-                let flagged = Self::default_flagged_tools();
+                let flagged = self.default_flagged_tools();
                 let advertised =
                     grants::advertised_changes(base.as_ref().map(|g| &g.spec), &spec, |tool| {
                         flagged.contains(tool)

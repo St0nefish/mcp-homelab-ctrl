@@ -20,8 +20,8 @@ destructive action to verify a code path, or is steered by content it read.
 A deliberately hostile agent is **out of scope**. Controls whose only purpose is
 to stop a hostile insider are not built; controls that stop mistakes becoming
 permanent are the priority. The operator stays in the loop: the tools whose
-effect cannot be undone or that write secrets require approval on the client
-(§6).
+effect cannot be undone or that write secrets ask the operator's approval
+(§6), through the session's gate or the client's own flag.
 
 **The boundary is the closed operation set.** Every operation on a node is a
 typed request to the node helper (`hlctrl-priv`, §2) with a fixed shape. No
@@ -33,10 +33,11 @@ controller and a node.
 
 **Client-side approval prompts are not a boundary the server can rely on in
 general.** The server cannot observe whether one occurred, and a prompt
-displays the agent's arguments rather than resolved consequences. Fifteen
-tools are a deliberate exception (§6): for them the client prompt is the **only** thing
-keeping a human in the loop. Every other control in this document is enforced
-server-side (controller or helper) and assumes no prompt occurred.
+displays the agent's arguments rather than resolved consequences. Approval
+(§6) is decided by the server and, in most sessions, asked by it; in a
+session whose client asks on the approval flag, the flag stands for the
+server's gate on the `always` tools. Every other control in this document is
+enforced server-side (controller or helper) and assumes no prompt occurred.
 
 **Grant principals narrow the caller, not the operation set.** A grant token
 (`/mcp/grant`, DESIGN.md §6.1) restricts a caller to the operations and
@@ -379,8 +380,9 @@ stdout and stderr together (default 1 MiB, at most 16 MiB). At either bound the
 helper kills the process group of the `docker exec` client, not the command
 dockerd started in the container, which may keep running. The helper execs
 into a privileged container (root on the host) unless the node policy sets
-`exec_into_privileged = false`; the default is `true` (§8). The call is not
-flagged for approval by default (§6) and requires `reason`. The audit row (local to the
+`exec_into_privileged = false`; the default is `true` (§8). An operator's call
+into a privileged container asks for approval (§6); every call requires
+`reason`. The audit row (local to the
 server) records the container, the argv (cut to 1 KiB), the exit code, the
 duration and the stdout and stderr sizes; the changelog entry (git-tracked)
 records the container and the program, `argv[0]`, only, as `<withheld>` when
@@ -592,13 +594,23 @@ cannot shorten a TTL.
 
 ## 6. Approval
 
-Approval is **client-enforced**, not a server-side gate. The MCP client keeps
-the operator in the loop by honouring
-`_meta["anthropic/requiresUserInteraction"]: true` on the tools whose effect
-warrants it. By default the set is exactly fifteen tools, pinned by the test
-`only_the_destructive_tools_require_user_interaction`
-(`crates/hlctrl-mcp/src/main.rs`), which asserts the flag on the generated tool
-list:
+Approval is **server-decided, for admin calls only** (DESIGN.md §6.2,
+`crates/hlctrl-mcp/src/approval/`). A tenant (grant) call is never asked: it
+is confined by its spec and the helper instead. For an operator, each tool has
+a mode from `server.yaml` `approval.tools` over the compiled-in table
+(`approval::DEFAULT_MODES`, held to the registered tools by a test):
+
+- **`always`** asks on every call. By default the sixteen tools below, pinned by
+  the test `only_the_destructive_tools_require_user_interaction`
+  (`crates/hlctrl-mcp/src/main.rs`), which asserts the flag on the served tool
+  list of an interactive Claude Code session.
+- **`dynamic`** asks when a trigger fires: today `exec_privileged`, a
+  `homelab_docker_exec` into a container the helper judges privileged
+  (`docker.container_inspect`, §8). The compose-content triggers
+  (`new_network`, `new_bind`, `elevated`, `other`) and the privilege of a
+  `homelab_compose_run` service need the rendered compose items the helper
+  does not report yet; until then those calls are not asked about.
+- **`never`** never asks.
 
 | Tool | Why |
 |---|---|
@@ -611,6 +623,7 @@ list:
 | `homelab_helper_update` | replaces the root helper's own binary on a node |
 | `homelab_file_remove` | removes a file or a directory |
 | `homelab_dataset_set` | changes dataset properties, NFS exports included |
+| `homelab_dataset_share` | exports a dataset over NFS |
 | `homelab_sanoid_set` | changes whether and how a dataset is snapshotted and pruned |
 | `homelab_sanoid_remove` | removes a dataset's snapshot and prune policy |
 | `homelab_grant_create` | mints a credential |
@@ -618,45 +631,66 @@ list:
 | `homelab_grant_extend` | prolongs a credential |
 | `homelab_grant_update` | changes what a credential allows |
 
-**Per-grant overrides.** The operator's tool list always carries these
-defaults. The list served to a grant applies the grant spec's `approval` map
-and the `approval` map of each allow rule: `required` adds the flag to a tool,
-`not_required` removes it (DESIGN.md §6.2, TOOLS.md *Routes and principals*).
-The operator chooses the maps when minting the grant (`homelab_grant_create`,
-itself flagged) or replaces the spec (`homelab_grant_update`, flagged too); the
-grant-level keys must be tools the grant can call, and a rule's keys must be
-op keys the rule lists or tools one of its ops belongs to.
+**Gates.** The session's gate is `approval.gate.clients[<OAuth client_id>]`,
+else `approval.gate.default`, else `auto`: form elicitation when the client
+declared it, else `approve_tool` when its self-declared `clientInfo.name` is in
+`honours_flag`, else `link`. Elicitation asks inside the call; a decline, a
+cancel, a missing answer or a timeout refuse the call, finally.
+`approve_tool` holds the call (in memory, bound to the caller and the MCP
+session, `pending_ttl`, used once) and answers `approval_required`; the
+flagged `homelab_approve {approval_id, summary}` replays it when the summary
+matches byte for byte, and the replay must ask exactly what was approved
+(`approval_stale` otherwise). `link` is not built: its sessions answer
+`approval_unavailable`. The summary is the server's, built from what the call
+resolved to, with every value quoted and escaped. Every outcome is an audit
+row (op `approval`).
+
+**The flag.** An `always` tool carries
+`_meta["anthropic/requiresUserInteraction"]: true`, and the server does not
+gate it, in a session whose gate is `approve_tool` or is elicitation chosen
+by `auto` for a client in `honours_flag` (interactive Claude Code): there the
+client's prompt is the gate. In every other session the flag is not
+advertised and the server gates the call before the tool runs. A caller can
+declare itself `claude-code` (`clientInfo.name` is self-declared) to get the
+flag in place of the server's gate; mapping its OAuth `client_id` in
+`approval.gate.clients` takes that choice away.
+
+**Per-grant overrides.** For a grant the mode is the base of an advertised
+flag (flagged when `always`). The list served to a grant applies the grant
+spec's `approval` map and the `approval` map of each allow rule: `required`
+adds the flag to a tool, `not_required` removes it (DESIGN.md §6.2, TOOLS.md
+*Routes and principals*). The operator chooses the maps when minting the
+grant (`homelab_grant_create`, itself `always`) or replaces the spec
+(`homelab_grant_update`, `always` too); the grant-level keys must be tools the
+grant can call, and a rule's keys must be op keys the rule lists or tools one
+of its ops belongs to.
 
 The flag is one per tool, so it cannot differ by target, project or node. A
 tool's value is resolved per op that some rule lists (and that takes effect):
 the rule's entry for the op key, else its entry for the tool name, else the
-grant-level entry, else the tool's default; the tool is flagged when any op's
+grant-level entry, else the mode's default; the tool is flagged when any op's
 value is `required` (`GrantSpec::advertises_approval`), so across rules the
 stricter setting wins. A tool no rule lists takes the grant-level entry, else
-the default. A prompt that differs by target would need a server-side gate.
+the default.
 
-A grant whose maps remove the flag from a destructive tool
-runs that tool with no human in the loop, bounded only by its spec and the
-server- and helper-side controls of this document. A grant has no interactive
-client, so for a grant caller the `approval` maps are advertised metadata only:
-the flag its tool list carries gates nothing unless the caller's own client
-honours it, and the server does not gate a flagged call either. A grant call
-of a flagged tool therefore runs with no approval at all, bounded only by the
-grant's spec and the server- and helper-side controls. The server-side gate is
-tracked in #171 and #170.
+A grant has no interactive client, so for a grant caller the `approval` maps
+are advertised metadata only: the flag its tool list carries gates nothing
+unless the caller's own client honours it, and the server never asks a
+tenant. A grant call of a flagged tool therefore runs with no approval,
+bounded by the grant's spec and the server- and helper-side controls.
 
 `homelab_compose` does not accept `down`, `rm` or `rmi`; those verbs have their
 own tool so it can carry the flag on its own. In Claude Code v2.1.199+ the flag prompts on every
 call, in every permission mode including `bypassPermissions`, with no "don't ask
 again" and no allow rule that suppresses it. A different MCP client, a direct
 HTTP call carrying the bearer token, or an older Claude Code is not prompted at
-all and drives a flagged tool with no gate; the server cannot detect or enforce
-the client's behaviour. `require_reason` (`crates/hlctrl-mcp/src/policy.rs`,
+all; in the sessions where the flag stands for the gate, the server cannot
+detect or enforce the client's behaviour. `require_reason` (`crates/hlctrl-mcp/src/policy.rs`,
 per-operation, configurable) is server-enforced independently of the flag.
 
-Some operations are neither flagged nor snapshot-covered and change running
+Some operations are neither `always` nor snapshot-covered and change running
 state, among them `homelab_compose` (every verb but `down`, `rm`, `rmi`),
-`homelab_dataset_create`, `_share` and `homelab_snapshot_create`. They are
+`homelab_dataset_create` and `homelab_snapshot_create`. They are
 recoverable by hand (§4.1).
 
 **Preflight and re-verification (dataset destroy).** The read-only preflight
@@ -670,8 +704,9 @@ reported: the destroy releases it itself. `homelab_dataset_destroy` re-runs
 the preflight under the destroy lock and refuses unless every blocker is
 covered by a remediation the caller named.
 
-**No `PlanHash` or approval credential.** The server holds no approval
-credential and verifies nothing about the client's prompt; a single-use
+**No `PlanHash`.** Where the flag stands for the gate, the server verifies
+nothing about the client's prompt. A held `approve_tool` call is bound to its
+digest of what was asked, not to the destroy preflight's plan: a single-use
 credential bound to the preflight's plan is not built
 (`docs/decisions/docker-exec-without-plan-binding.md`, status proposed).
 
@@ -695,10 +730,11 @@ container from any other, and startup logs a warning saying so. Exec also
 reaches a privileged container (privileged mode, host namespaces, a listed
 capability, a device, the docker socket or a writable bind of a sensitive host
 directory, §8), which is root on the node, on every node whose policy leaves
-`exec_into_privileged` at its default, `true`. The tool carries no approval
-flag by default, so the controls on exec are `require_reason`, exact-name
-resolution, the self-target refusal, `exec_into_privileged`, the grant's
-scope and the output scrub (§4.4), not a prompt. A grant reaches exec only through
+`exec_into_privileged` at its default, `true`. An operator's exec into such a
+container asks for approval (trigger `exec_privileged`, §6); the other
+controls on exec are `require_reason`, exact-name resolution, the self-target
+refusal, `exec_into_privileged`, the grant's scope and the output scrub
+(§4.4). A grant is never asked. A grant reaches exec only through
 a container, a project or a root rule; a node rule listing `docker.exec` is refused
 when a spec is created or replaced, and one a stored grant carries authorizes
 nothing.
@@ -714,12 +750,14 @@ project or a root rule, never a container or a node rule) and the output scrub,
 not a prompt. A caller who may write the project's compose file can already
 change what `up` runs; the one-shot adds no flag that widens the service.
 
-**Approval model.** Server-side `require_reason` plus client-enforced approval,
-with no atomic single-use credential and no plan-hash binding, is what gates a
-flagged tool. It assumes the caller's client honours the flag: an interactive
-Claude Code session does, an unattended caller does not. For a grant caller the
-`approval` maps are advertised metadata only and the server has no gate (#171),
-so a grant's flagged call is gated by nothing but its spec. Shipping
+**Approval model.** Server-side `require_reason` plus the server-decided
+approval of §6, with no plan-hash binding, is what gates an admin's
+destructive call. In a session whose client asks on the flag it assumes that
+client honours it; in every other session the server asks itself, and a
+session with no usable gate (`link`, not built) is refused
+(`approval_unavailable`). For a grant caller the `approval` maps are
+advertised metadata only and the server never asks, so a grant's flagged call
+is gated by its spec. Shipping
 `docker.exec` without plan-hash binding is recorded in
 `docs/decisions/docker-exec-without-plan-binding.md` (status: proposed).
 
@@ -1704,10 +1742,10 @@ unless marked unverified.
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Client-enforced only: fifteen tools carry `requiresUserInteraction` by default (§6), pinned by a test; a grant's `approval` map, and the `approval` map of an allow rule, override it per tool in the list served to that grant (`advertise_approval`, `GrantSpec::advertises_approval`; tested through the MCP service and in `grants/rule_approval_tests.rs`); the flag is one per tool, so it never differs by target, and where rules disagree the stricter setting wins. The server holds no approval credential. `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding and atomic consumption are not implemented. |
+| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (`approval_unavailable`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7); trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); compose-content triggers and `homelab_compose_run` privilege not yet (they need the helper's rendered items); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
 | Dataset destroy | Done for ZFS: preflight (twelve blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; overlay detection against a real overlay's mountinfo options (fixtures only); that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Sanoid configuration | Done in code, covered by unit tests over a fake `sanoid` and a VM-suite case against the guest's real sanoid (`helper_sanoid_get_set_remove_and_refusal`). `sanoid.get`, `sanoid.set`, `sanoid.remove` are off unless the node policy has `sanoid.config`, and refused on NixOS. They edit one dataset's section over a closed key set (`use_template`, `autosnap`, `autoprune`, `recursive`, `process_children_only`) behind a sha256 compare-and-swap and a check of the candidate by sanoid (`--take-snapshots --readonly` in a private directory; sanoid has no check-only flag), and replace the file atomically. `homelab_sanoid_get`, `_set`, `_remove` and `hlctrl sanoid` (`get`, `set`, `remove`); grantable on a dataset rule, a grant may set `use_template`, `autosnap` and `autoprune` only, and not on a section that already carries `recursive` or `process_children_only`. The mutations need sanoid 2.1.0 or newer. |
-| Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_compose` `kill` (one signal of a closed set to named services; nothing removed; VM suite case in `helper_compose_up_down`), `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; unflagged for approval; changelog names the program only; grantable on container, project and root rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
+| Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_compose` `kill` (one signal of a closed set to named services; nothing removed; VM suite case in `helper_compose_up_down`), `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; an operator's exec into a privileged container asks for approval (§6); changelog names the program only; grantable on container, project and root rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
 | Container inspect | Done. `homelab_inspect` and `hlctrl inspect` (`hlctrl_core::inspect`) over the helper op `docker.container_detail`, which resolves the container through `docker ps -a` and returns a bounded subset of `docker inspect` (state, health, env, mounts, networks, compose labels, restart policy). The helper withholds (empty value, `withheld: true`) every env value whose name a dotenv file anywhere under the `secrets` directory (any letter case, any depth) of the container's compose project assigns, and reports how many as `env_withheld`; names are best-effort for a file whose name does not end `.env`: one that does not parse as dotenv contributes no names, and one that cannot be read is skipped; when it cannot establish those names (no compose project label, the project does not resolve, a secrets directory cannot be listed, or a `*.env` file in the tree cannot be read or parsed) it withholds every env value and still answers. The other values reach the controller unmasked, and it masks them with `files::redact::mask_env` under the node policy's `fs.redact` rule for `<working_dir>/.env` from the container's compose labels (the built-in tests when none matches or the labels are absent); a value the helper cut is masked whole. That masking is a name and value-shape heuristic. Health-probe `output` is returned unmasked, like logs. Op key `container.inspect`, grantable on `container` and `project` rules. Covered by unit tests against a canned helper and by the VM test `helper_docker_container_detail_withholds_secret_env`, which runs `docker.container_detail` against a real docker. |
 | Hold-based pinning | Done for explicit holds. `zfs.holds` is read (by `homelab_snapshot_list` too); `homelab_snapshot_create` / `hlctrl snapshot-create` place a hold on a new snapshot in the same helper call (`zfs.snapshot` with `hold`) or on an existing one (`zfs.hold`, op `snapshot.hold`); `homelab_snapshot_destroy` / `hlctrl snapshot-destroy` with `release_hold` release one (`zfs.release_hold`, op `snapshot.release`, approval-flagged); `zfs.release` is issued by the dataset destroy for a hold the caller named. No hold expires on its own, and the pre-operation snapshots of the file tools are not held. Helper behaviour covered by unit tests with a fake `zfs`; no VM test runs `zfs hold` against real ZFS. |
 | Grant principals | Done (enforcement and administration). `/mcp/grant` admits only active grant tokens. `tools/list` and `tools/call` (hand-written `ServerHandler` for `HomelabServer`) hide and refuse the tools a grant has no operation for. Every tool (`crates/hlctrl-mcp/src/authz.rs`) checks the names a grant's call gives against the spec before any node is asked, asks only the nodes the grant has a rule for the op on, then authorizes its RESOLVED target (`hlctrl_core::op_target::OpTarget`) through `HomelabServer::authorize`, which returns the `Authorized<T>` witness every grantable action requires; a refusal, and any failure before authorization that would reveal existence (`HomelabServer::conceal`), is the uniform `HlError::ForbiddenByGrant` carrying only the op, the real reason and target going to the audit row. A table-driven test calls every grantable tool of `ops::TOOL_OPS` as a deny-all grant and checks the uniform refusal and that the helper is asked nothing; a source test checks `main.rs` reaches no node action except through `authz.rs`. Grant names resolve exactly (`discovery::NameMatch::Exact`), and an action tool authorizes every match of the name, never a filtered subset (`HomelabServer::require_in_scope`; an ambiguity then reaches the grant with the operator's in-scope candidates; `homelab_docker_exec` alone authorizes the container the name resolves to, or every candidate of an ambiguity, `HomelabServer::exec_target`); list tools filter per item through a `ListGate` that audits the shown and filtered counts. A `project` rule covers the project's containers, services and paths; a `root` rule covers the same for every project whose policy root, as the node's helper reports it, is the named one (projects created later included; no dataset), the root being asked of the node only for a grant with such a rule listing the op there; a `container` rule only that container. `homelab_compose`'s lifecycle ops may be granted on `container` rules (`ops::container_scopable`): such a call must name `services`, and every container of them, and for `up`/`start`/`rebuild` of their transitive dependencies from the project's single compose file (`compose_read::ServiceGraph`; `include`, `extends` or several compose files refuse), must be covered (`HomelabServer::compose_target`); the run names exactly the authorized services, and the audit row lists the services, dependencies and containers. `compose.down`, `compose.rm` and `compose.rmi` on a `container` rule are refused as granting nothing. `docker.exec` is grantable on `container`, `project` and `root` rules only; a grant's `approval` maps are advertised metadata only, so nothing gates a grant's exec call beyond its rules, `require_reason` and the helper's controls (§6, #171). A spec being created or replaced whose rule lists an op no tool performs, one its target kind can never cover, or `docker.exec` on a `node` rule is refused (`InvalidGrant::UnknownOp`, `OpTargetMismatch`, `NodeRuleRefused`); a stored grant with `docker.exec` on a `node` rule still loads (`GrantSpec::from_stored`, which also reads a target whose type field is spelled `kind`), and that rule authorizes no exec call and does not show the tool (`GrantSpec::rules_for`). A grant's `homelab_dataset_create` may name a mountpoint only under a `path` rule and, like `homelab_dataset_set`, set only the grant-settable properties. Dataset and snapshot tools resolve the dataset against the node's own listing (`fs::resolve::lookup_dataset`) before authorizing it, so a `dataset` rule (component-wise prefix, descendants included) scopes every dataset op, destroy included; `homelab_dataset_list` filters per dataset and shows a dataset-rule-only grant no pool aggregates or hidden counts. `homelab_grant_list` names corrupt stored grants (`corrupt`) beside the valid ones. `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` (`crates/hlctrl-mcp/src/admin.rs`) are served only to an operator with OAuth scope `hlctrl:grants`; create checks every node, project, container and dataset of the spec exists, and that a `root` rule's root is a `projects: true` root of its node's policy, and returns the token once; update replaces an active grant's spec (a whole spec, or a patch the server applies to the stored spec, `GrantSpec::patched`, which refuses a removal matching nothing) after the same checks, compare-and-swap on the stored spec's SHA-256 in one conditional `UPDATE`, audited with the spec before and after; schema serves the spec schema built from the validating code (`grants::schema`); validate runs a create or update draft through the same checks (the update path is `update_draft`, shared with update) and writes nothing. A grant has an expiry (`ttl_minutes`, at most 7 days, extendable) or none (`no_expiry`, lasting until revoked; extend refuses it with `no_expiry`). Covered by unit tests and the in-process MCP service; no VM test exercises a grant against a real node. |

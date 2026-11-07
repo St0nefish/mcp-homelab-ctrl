@@ -523,6 +523,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     entry("homelab_changelog_add", &["changelog.add"], Global, true),
     // The service-usage rules: every grant, listed or not.
     every_grant("homelab_usage", &["usage.read"]),
+    // Runs a call the approve_tool gate held: an operator's own approval.
+    entry("homelab_approve", &["approval.approve"], Global, false),
     // Infrastructure issues in the configured Gitea repository.
     infra("homelab_infra_issue_file", &["issue.infra_file"]),
     infra("homelab_infra_issue_search", &["issue.infra_search"]),

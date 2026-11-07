@@ -134,7 +134,7 @@ node joins (a reverse proxy's, an internet-access one) go in the node-level list
 `compose: {networks: [net-traefik, net-internet]}` (docker names), not in per-service grants.
 
 Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
-project, the Loki URL, and the `shared` set; unknown keys are parse errors
+project, the Loki URL, the `shared` set and the `approval` section; unknown keys are parse errors
 ([`TOOLS.md`](TOOLS.md), Configuration).
 
 `shared` is what every grant (a tenant) may use outside its projects without its spec naming
@@ -154,6 +154,43 @@ refuses the whole file: grant it in the one grant that needs it. A node name not
 inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by it.
 Until the node helper acts on the caller's role, the node policy's own
 `compose: {networks: ...}` above still decides what a service may join.
+
+`approval` decides how an operator session's calls are approved ([`TOOLS.md`](TOOLS.md),
+Conventions, *Approval*). Grants are never asked. The defaults, which an absent section
+gives:
+
+```yaml
+approval:
+  gate:
+    default: auto              # auto | elicitation | approve_tool | link
+    honours_flag: [claude-code]
+    clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+    pending_ttl: 5m
+    link_ttl: 10m
+  tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
+  triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
+             write_outside_roots: ask, exec_privileged: ask, self_target: ask,
+             root_itself: ask, other: ask}
+```
+
+Under `auto`, interactive Claude Code gets form elicitation (a dialog in the session) and
+keeps the approval flag on the destructive tools. Headless Claude Code (`claude -p`)
+declares elicitation too but cancels it at once, so it can never approve under `auto`, and
+it shares its `client_id` with the interactive client. Give headless use its own OAuth
+client id in Authelia and map it to `approve_tool` (the agent then calls
+`homelab_approve`, which a headless session denies too) or keep such sessions off the
+approval-gated tools:
+
+```yaml
+approval:
+  gate:
+    clients: {claude-code-headless: approve_tool}
+```
+
+A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
+which this version does not serve: its approval-gated calls answer `approval_unavailable`
+naming the setting to change. A `tools` key that names no tool, or `link_ttl` under
+`pending_ttl`, refuses the whole file. Held approvals live in memory; a restart drops them.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
@@ -634,8 +671,8 @@ First-session smoke test, in order:
    `install -d -m 0755 /srv/hello`. Then write its first `compose.yaml` with
    `homelab_file_write` and bring it up with
    `homelab_compose` (`up`; it requires a `reason` by default). Then `homelab_which hello`,
-   `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which needs the
-   client's approval.
+   `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which asks for
+   your approval (a dialog in interactive Claude Code).
 
 Gate: step 2 shows `node1` reachable, and step 3's project is running and then removed.
 

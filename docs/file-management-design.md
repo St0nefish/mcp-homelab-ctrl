@@ -444,8 +444,8 @@ Change the owner, group, or mode of an existing file.
 
 ### `homelab_secret_set`
 
-Write a Docker secret by reference. Carries
-`_meta["anthropic/requiresUserInteraction"]: true` (§7).
+Write a Docker secret by reference. An `always` tool: it asks for approval
+(§7).
 
 - **Args:** `service`, `node?`, `name`, `key?`, `op_ref`
   (`op://vault/item/field`), `transform?` (`none` | `argon2id`, §6.3), `owner?`,
@@ -614,30 +614,33 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 
 ---
 
-## 7. Approval — client-enforced
+## 7. Approval
 
-Approval is enforced by the MCP client, not the server, through the per-tool
-`_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
-`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-`homelab_sanoid_set` and `homelab_sanoid_remove` (and the four grant
-administration tools; `DESIGN.md` §6.2).
+Approval of an admin (operator) call is decided by the server and asked
+through the session's gate; a grant is never asked (`DESIGN.md` §6.2,
+`docs/TOOLS.md` Conventions, *Approval*). Each tool has a mode from
+`server.yaml` `approval.tools`: `always` (by default `homelab_compose_remove`,
+`homelab_secret_set`, `homelab_file_remove`, the dataset, snapshot and sanoid
+changes, `homelab_docker_image_prune`, `homelab_helper_update` and the four
+grant administration tools), `dynamic` (the file writes and edits, compose,
+exec and the secret generate and copy, which ask when a trigger fires) or
+`never`.
 
-- **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
-  permission mode including `bypassPermissions`, offers no "don't ask again",
-  and honours no allow rule that would suppress it.
-- **The server cannot detect or enforce this.** A different MCP client, a
-  direct HTTP call carrying the bearer token, or a Claude Code older than
-  v2.1.199 is not prompted at all and drives the flagged tools with no gate.
+- **The flag.** An `always` tool carries
+  `_meta["anthropic/requiresUserInteraction"]: true`, and is not gated by the
+  server, in a session whose client asks on it (interactive Claude Code);
+  elsewhere the server asks itself, by form elicitation or by
+  `approval_required` and `homelab_approve`.
+- **The file tools' triggers.** The compose-content triggers that would ask
+  about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
+  need the rendered items the node helper does not report yet; until then a
+  file write or edit asks nothing.
 - **`require_reason` is unaffected and stays server-enforced.** `compose.up`
   and `compose.down` still require a `reason`, checked before anything else
-  runs, independently of the client-side prompt.
-- **The server originates no one-time codes.** It does not mint, fetch or
-  verify them. Any future server-side code is resolver-only: the server
-  resolves a code the operator supplies and never originates one.
-- **Every other write tool is unflagged** — an ordinary permission prompt, or
-  no prompt at all where the operator has allowlisted the tool.
+  runs, independently of approval.
+- **No one-time codes.** An `approve_tool` approval is a random id the server
+  holds for a short time, bound to the caller and the session, and used once;
+  the user approves the summary the server built, never a code.
 
 ---
 

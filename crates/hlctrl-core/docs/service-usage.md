@@ -24,6 +24,13 @@ policy are changed only by the human admin, in the config repo.
   file tool (`denied`, rule `docker_system`); use the compose and docker tools instead.
 - A refusal lists every violation at once and runs nothing. Read all of them, fix all of
   them, then retry once.
+- In an operator (admin) session the server may ask the user to approve a call before it
+  runs: every call of a destructive tool, and an exec into a privileged container. The
+  client shows the question, or the call answers `approval_required`: then call
+  `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
+  the user approves that call. A decline is final: do not retry the call to ask again
+  unless the user says so. A grant (tenant) session is never asked; what it may not do is
+  refused instead.
 
 ## layout
 
@@ -312,7 +319,8 @@ grant as sharing the host's.
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in
   the result.
-  `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
+  `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and asks for approval in
+  an operator session.
 - `start` and `restart` start existing containers as they were created. One created from
   another config than the current file renders (compose's config hash differs) is refused
   as `stale_container`, and nothing starts: run `up`, which recreates it. A `start` naming
@@ -378,6 +386,11 @@ document that explains it.
 | `limit_exceeded` | Content over 1 MiB. | Split the file. |
 | `reason_required` | Server policy requires a `reason`. | Pass one. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. |
+| `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. |
+| `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. |
+| `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. |
+| `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. |
+| `approval_unavailable` | No gate can ask the user in this session; `config` names the setting. | Tell the user; the server's `approval` configuration has to change. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. |
 
 ## limits

@@ -474,7 +474,13 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::InputStream { .. }
         | HlError::Destroy(_)
         | HlError::Loki { .. }
-        | HlError::LokiUnavailable { .. }) => other,
+        | HlError::LokiUnavailable { .. }
+        | HlError::ApprovalRequired { .. }
+        | HlError::ApprovalDeclined { .. }
+        | HlError::ApprovalExpired { .. }
+        | HlError::ApprovalStale { .. }
+        | HlError::ApprovalMismatch { .. }
+        | HlError::ApprovalUnavailable { .. }) => other,
     }
 }
 

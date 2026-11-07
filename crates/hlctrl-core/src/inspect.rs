@@ -26,8 +26,8 @@ use hlctrl_priv::proto::role::Role;
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::docker_ops::{
-    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail, EXEC_SCRUB_ENV_MAX,
-    EnvVar, ExecScrubEnvName,
+    ContainerParams, ContainerRef, DETAIL_VALUE_MAX, DockerContainerDetail, DockerContainerInspect,
+    EXEC_SCRUB_ENV_MAX, EnvVar, ExecScrubEnvName,
 };
 
 use crate::config::Config;
@@ -121,6 +121,42 @@ pub async fn inspect_of(
         detail,
         env_masked,
     })
+}
+
+/// Whether the container `m` (from discovery) is privileged as the node's
+/// helper judges it (`docker.container_inspect`'s `privileged`, §10.6:
+/// `--privileged`, a root-equivalent capability, a host namespace, a device,
+/// or a mount reaching the daemon socket or the host's boot and
+/// configuration files). The helper is sent the container name discovery
+/// enumerated, never a caller's string. The MCP server's `exec_privileged`
+/// approval trigger reads it before an admin's `docker.exec`.
+///
+/// # Errors
+///
+/// The node is missing from the inventory (`NotFound`), the name does not
+/// parse, or the helper call fails.
+pub async fn container_privileged(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: &CallerRole,
+    m: &ServiceMatch,
+) -> Result<bool> {
+    let entry = inv.get(&m.node).ok_or_else(|| HlError::NotFound {
+        data: Default::default(),
+        message: format!("node '{}' not found in inventory", m.node),
+    })?;
+    let container = ContainerRef::parse(&m.container).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
+    let inspected = client
+        .call::<DockerContainerInspect>(&ContainerParams {
+            container,
+            role: caller.role_for_label(&m.project),
+        })
+        .await?;
+    Ok(inspected.privileged)
 }
 
 /// What `var` shows once judged against `spec`. A value the helper cut may

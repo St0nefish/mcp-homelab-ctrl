@@ -15,10 +15,12 @@ never on the host.
 
 ## Tool index
 
-54 tools: 19 base, 26 write, 9 admin. `*` marks
-`_meta["anthropic/requiresUserInteraction"]: true` by default (the fifteen
-tools in Conventions; a grant's `approval` map, or an allow rule's, can
-override it, §Routes and principals). Tier is `base` for reads, `write` for the rest, and `admin` for
+55 tools: 19 base, 27 write, 9 admin. `*` marks an `always` tool
+(§Conventions, *Approval*): the sixteen tools a grant is advertised
+`_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
+`approval` map, or an allow rule's, can override it, §Routes and principals),
+and that an operator's call asks approval for, by the flag or by the server's
+gate, per session. Tier is `base` for reads, `write` for the rest, and `admin` for
 the administration tools. The two infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
@@ -45,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -131,20 +133,19 @@ and disagree resolve to `required`.
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
     tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Eleven write tools,
+    (§Configuration) sets it for that operation. Twelve write tools,
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-    `homelab_sanoid_set` and `homelab_sanoid_remove`, additionally carry
-    `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
-    Code prompt for approval on every call — see the approval discussion in DESIGN.md for exactly
-    what that does and does not guarantee. Of the other tools, only the
-    admin tools `homelab_grant_create`, `homelab_grant_revoke`,
-    `homelab_grant_extend` and `homelab_grant_update` carry it. These are
-    defaults: the list served to a grant applies its `approval` map, and the
-    `approval` map of each allow rule, on top (§Routes and principals,
-    *Approval overrides*); the operator always gets the defaults.
+    `homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove`,
+    are `always` tools by default, and so are the admin tools
+    `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend`
+    and `homelab_grant_update` (§Conventions, *Approval*: what that means for
+    an operator, per session, and for a grant). A grant's list applies its
+    `approval` map, and the `approval` map of each allow rule, on top
+    (§Routes and principals, *Approval overrides*). `homelab_approve`
+    (§Approval) runs a call the server held for approval.
     `homelab_changelog_add` is write-tier too — it is a **git** write rather
     than an infra mutation, mutating a shared checkout and pushing — but
     carries no approval flag; its entries are append-only, git-tracked and
@@ -161,6 +162,66 @@ and disagree resolve to `required`.
     carries the scope `hlctrl:grants`, and only when `HOMELAB_MCP_STATE_DIR`
     is set. The static token and the unauthenticated mode carry no scope, so
     they can never use them. Never grantable.
+- **Approval:** the server decides, per call, whether an operator's call
+  needs the user's approval, and asks through the session's *gate*. Grant
+  principals (tenants) are never asked: their calls are confined by their
+  rules and the node's helper, and their tool list carries the per-grant
+  approval flags only.
+  - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
+    §Configuration, over the compiled-in table): `always` asks on every call
+    (the sixteen tools marked `*`); `dynamic` asks when a trigger fires
+    (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
+    `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
+    `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`);
+    `never` never asks (every other tool). The one trigger in force is
+    `exec_privileged`: `homelab_docker_exec` into a container the node's
+    helper judges privileged (`docker.container_inspect`'s `privileged`)
+    asks. For `homelab_compose_run` the new container's privilege is read
+    from the service's rendered compose items, which the node's helper does
+    not report yet: until it does, it asks only when its mode is `always`.
+    The compose-content triggers (`new_network`, `new_bind`, `elevated`,
+    `other`) and the rest are configuration only so far.
+  - **Which gate.** Chosen per session, in this order:
+    `approval.gate.clients[<OAuth client_id>]`, then `approval.gate.default`
+    unless `auto`, then `auto`: `elicitation` when the client declared form
+    elicitation at `initialize`, else `approve_tool` when its self-declared
+    `clientInfo.name` is in `approval.gate.honours_flag` (default
+    `[claude-code]`), else `link`. The static token and the unauthenticated
+    mode have no `client_id`, so `clients` never applies to them.
+  - **`elicitation`:** the call sends one form elicitation, the server's
+    summary as its message and one required boolean `approve`, and waits up
+    to `pending_ttl` for the answer. Only `accept` with `approve: true` runs
+    the call; anything else is `approval_declined`, final. Claude Code
+    interactive shows the dialog and waits; headless Claude Code declares
+    elicitation but cancels at once, so a headless session needs a client id
+    mapped to another gate.
+  - **`approve_tool`:** the call answers `approval_required` with
+    `data.approval_id` and `data.summary` and is held, bound to the caller
+    and the MCP session, for `pending_ttl`, used once. `homelab_approve`
+    (§Approval), which carries `requiresUserInteraction` and is listed only in
+    these sessions, runs it when given the summary byte for byte.
+  - **`link`:** the approval page is not served by this server yet: a call
+    that needs approval in a `link` session is `approval_unavailable`, with
+    `config` naming the setting to change.
+  - **The flag on `always` tools.** An `always` tool carries
+    `requiresUserInteraction`, and the server does not gate it, when the
+    session's gate is `approve_tool`, or is `elicitation` chosen by `auto`
+    for a client whose `clientInfo.name` is in `honours_flag` (interactive
+    Claude Code): the client asks on the flag, and a server prompt would ask
+    twice. In every other session the flag is not advertised and the server
+    gates the call before it runs. The tool list therefore differs per
+    session; a reload of `server.yaml` that changes `approval` sends every
+    operator session `notifications/tools/list_changed`.
+  - **Summary.** Built by the server from what the call resolved to (an
+    `always` tool: its arguments; `homelab_docker_exec`: node, project,
+    service, container and argv): one line per reason and per value, every
+    value JSON-quoted with its control and invisible characters escaped,
+    each line at most 256 bytes and the whole at most 4 KiB.
+  - **Audit.** Every approval asked, approved, declined, expired, mismatched,
+    stale or unavailable is an audit row of its own (op `approval`, target
+    `{approval_id?, gate, tool, op, digest, reasons}`), beside the call's own
+    row. Without a state directory they are only logged. Held calls live in
+    memory: a restart loses them.
 - **Server instructions:** `initialize` carries a short orientation: a service
   is a compose project name, to read `homelab_usage` before writing a compose
   file and after a bind or path refusal, the `homelab_which` → `homelab_file_read` →
@@ -168,8 +229,9 @@ and disagree resolve to `required`.
   `pre-` snapshot on file writes (the snapshot when one can be taken: the
   response's `snapshot` is null otherwise; a compose operation takes the lock
   but no snapshot), that a `reason` passed to a tool is recorded in the
-  changelog so `homelab_changelog_add` is for changes no tool made, that approval is a
-  client-side flag with no server-side gate, and preflight before destroy.
+  changelog so `homelab_changelog_add` is for changes no tool made, that a call
+  needing approval asks the user or answers `approval_required` for
+  `homelab_approve`, and preflight before destroy.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
   service that exists on more than one node; it is needed only then.
@@ -313,6 +375,31 @@ and disagree resolve to `required`.
     Refused before any `compose.run`, `docker.exec`, `compose.oneshot`,
     `secret.generate`, `secret.set`, `secret.copy` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
+  - `approval_required` (+`data`: `approval_id`, `summary`, `gate`) — an
+    operator's call needs the user's approval and the session's gate is
+    `approve_tool` (§Conventions, *Approval*). Nothing ran; the call is held.
+    Call `homelab_approve` with `data.approval_id` and `data.summary` exactly
+    as given.
+  - `approval_declined` (+`gate`, `answer`) — the user did not approve:
+    `answer` is `declined`, `cancelled`, `no_content` (accepted without the
+    field), `not_approved` (the field false), `timeout` (no answer within
+    `pending_ttl`) or `failed` (the request could not be sent). Final: no
+    other gate is tried. Nothing ran.
+  - `approval_mismatch` — `homelab_approve` named a held call it may not run:
+    the summary differs from the server's by any byte, or the call was held
+    for another caller or MCP session. The held call stays held.
+  - `approval_expired` — no call is held under that `approval_id`: it
+    expired (`pending_ttl`), was already run, or the server restarted. Redo
+    the call.
+  - `approval_stale` — the held call, replayed, no longer asks what was
+    approved (what it resolves to changed). Nothing ran; redo the call.
+  - `approval_unavailable` (+`reason`, `config`) — the call needs approval
+    and the session has no gate that can ask: `reason` is `link_unavailable`
+    (the session's gate is `link`, which this server does not serve yet),
+    `no_subject` (`link` without an OAuth subject), `no_session` (no MCP
+    session to ask in) or `too_many_pending` (64 calls already held for this
+    caller); `config` names the `server.yaml` setting that changes the
+    answer. Nothing ran.
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
     `{"error": "forbidden_by_grant", "op", "message": "the grant does not
@@ -1302,7 +1389,7 @@ snapshot the response names (restoring from it is manual).
   `changelog?` (as for `homelab_file_edit`).
 - `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
   (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
-  Both carry `_meta["anthropic/requiresUserInteraction"]: true`, the tool's.
+  Both are `always` calls, the tool's (§Conventions, *Approval*).
   Tier: write. A grant needs the op of the kind it asks for.
 
 **Removing a file** (kind `file`, op `file.remove`):
@@ -1401,7 +1488,7 @@ Names of a service's docker secrets.
 ### `homelab_secret_set`
 
 Write a docker secret **by reference**, so the plaintext never enters agent
-context. Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+context. An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
 Conventions section and DESIGN.md.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
@@ -2498,7 +2585,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `allowance_empty`, `exec_privileged_unused` for one the spec checks
   refuse; `secret_mounts_required` for the bind check; `malformed` for
   a label or id), and `index` when it names a rule (0-based, in `allow`).
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_list`
 
@@ -2533,7 +2620,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   how many of the grant's sessions took the notification.
 - **Errors:** `invalid_input` (malformed id; `reason` over 512 characters or
   with a control character), `not_found`, `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_extend`
 
@@ -2546,7 +2633,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 - **Errors:** `invalid_input` (malformed id, `by_minutes` out of range, the
   new expiry too far out), `not_found`, `grant_inactive` (revoked or
   expired), `no_expiry`, `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_update`
 
@@ -2607,7 +2694,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `not_found` (the grant, or a name in the spec), `unreachable` and the other
   helper errors of the lookup, `grant_inactive` (revoked or expired),
   `spec_changed` (+`current_spec_hash`), `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_schema`
 
@@ -2783,6 +2870,34 @@ Prompt arguments are strings.
   a devbox does not revoke its grant.
 
 ---
+
+## Approval — tier: write (operators)
+
+### `homelab_approve`
+
+Runs a call that answered `approval_required` (§Conventions, *Approval*),
+once the user approves it.
+
+- Arguments: `approval_id` and `summary`, both required, no other: the
+  `approval_required` answer's `data.approval_id` and `data.summary`, exactly
+  as given.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the client
+  shows the user this call's input, the summary, and the user approves it.
+  Listed, and callable, only in an operator's session whose gate is
+  `approve_tool`; anywhere else it does not exist for the caller (`tool not
+  found`).
+- The held call must have been made by the same caller (audit name and OAuth
+  client) in the same MCP session, and `summary` must equal the server's byte
+  for byte; otherwise `approval_mismatch`, and the call stays held. An id
+  that is not held (expired after `pending_ttl`, already used, or lost to a
+  restart) is `approval_expired`.
+- The held call then runs as it was made: its target is resolved again, and
+  if it no longer asks what was approved it is `approval_stale` and nothing
+  runs. The answer is the held call's own, with its tool's `untrusted`
+  fields; its audit row is the held tool's, beside the `approved by
+  homelab_approve` approval row.
+- Not grantable (op `approval.approve`, category `approval`). MCP only: the
+  CLI has no approval gate, as a human typed the command.
 
 ## Write tools — tier: write
 
@@ -3153,7 +3268,7 @@ compose files and runs `docker compose`.
   - `changelog` (bool, optional, default `true`) — as on `homelab_compose`
     (operator principals only: a grant's call with `false` is
     `invalid_input`).
-- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that.
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
@@ -3206,7 +3321,7 @@ emitted.
   delegation (observed on one deployment, not covered by a test). No client is ever expired. The helper
   writes a mount point no other mount covers; a filesystem with NFS state all
   of whose mounts are covered is the `mount_covered` blocker.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
   Conventions section and DESIGN.md.
 - **Policy:** `dataset.destroy` (§Configuration). `reason_required` before any
   SSH call.
@@ -3626,7 +3741,7 @@ node.
   `sharenfs` shares (or unshares) the dataset at once.
 - A `dredge:*` property is `denied` (`rule: reserved_property`), as for
   `homelab_dataset_create`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`: a native
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): a native
   property (`reservation`, `quota`) can starve other datasets, and a user
   property (`com.sun:auto-snapshot`) can switch off other tooling;
   `sharenfs` exports data to the network. Tier: write. Policy key
@@ -3649,7 +3764,8 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
 - **Args:** `dataset`, `node?`, `reason?`.
 - A dataset with `sharenfs=off` is `helper`, `kind: conflict`, `data.reason:
   sharenfs_off`.
-- Tier: write; no approval flag. Policy key `dataset.share`.
+- Tier: write. An `always` tool (§Conventions, *Approval*): exporting a
+  dataset over NFS reaches beyond the node. Policy key `dataset.share`.
 - **Returns:** `{ "node", "sharenfs", "changelog" }`.
 - **CLI.** `hlctrl dataset-share DATASET [--node N] [--reason R]`.
 
@@ -3758,7 +3874,7 @@ the file.
 - The changelog entry (area `zfs`, op `sanoid.set`, node, `reason` as the
   summary) has the subject `<dataset> sanoid section: <before> -> <after>`,
   each side on one line.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the dataset may
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): the dataset may
   stop being snapshotted or pruned. Tier: write. Policy key `sanoid.set`,
   `require_reason` true.
 - **Errors:** `invalid_input`, `reason_required`, `unknown_node`, `not_found`,
@@ -3797,7 +3913,7 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
   section stay where they are.
 - **Returns:** as `homelab_sanoid_set`, with `after` empty. The changelog
   subject is `<dataset> sanoid section: <removed text> -> (none)`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `sanoid.remove`, `require_reason` true.
 - **Errors:** as `homelab_sanoid_set`.
 - Grantable, on a `dataset` or `node` rule. A grant may not remove a section
@@ -3825,7 +3941,7 @@ stopped or restarted; that is the caller's decision.
   target — otherwise `helper` with `kind: conflict` and `data.reason` `held`,
   `cloned`, `later_not_pre` or `later_bookmarks`. A target the dataset
   does not have is `not_found`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `dataset.rollback`.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
   "changelog" }`.
@@ -4073,7 +4189,7 @@ be destroyed, and reaped by `fs-dredge`.
     and authorized as for the other dataset tools, and the snapshot is looked
     up in that dataset's listing (`not_found` when absent). A tag the
     snapshot does not carry is `not_found`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`, for a release
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere), for a release
   too. Tier: write. Policy keys `snapshot.destroy` and `snapshot.release`.
 - **Returns:** destroy: `{ "node", "snapshot", "destroyed": true,
   "changelog" }`; release: `{ "node", "snapshot", "hold", "released": true,
@@ -4118,7 +4234,7 @@ volumes or networks.
 - **Args:** `node` (required), `unused_older_than_hours?` (1 to 8760; absent
   removes dangling images only, present removes every unused image older than
   that; anything else is `invalid_input`), `reason?`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `docker.image_prune`.
 - **Returns:** `{ "node", "deleted": [ids], "untagged": [references],
   "space_reclaimed": "<docker's text>", "changelog" }`.
@@ -4149,7 +4265,7 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `helper: false` is `not_found` with `data.reason: no_helper`, and is not contacted),
   `version?` (`X.Y.Z`, strict numeric; absent means this server's own version; anything else
   is `invalid_input`), `reason?`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `helper.update`; grant op key `helper.update` (target kind node).
 - **Returns**, `status` one of:
   - `updated`: `{ "node", "status", "platform": "debian"|"nixos", "action": "installed"|"started",
@@ -4312,9 +4428,10 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   process dockerd started in the container, and `note` says so. A killed client
   whose status could not be reaped is an error (`helper`, kind
   `limit_exceeded`) rather than a result.
-- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default, so an
-  operator is not prompted; a grant's `approval` map can set it for that grant
-  (`"homelab_docker_exec": "required"`). Tier: write. Policy key `docker.exec`, with `require_reason = true` by default; the
+- Mode `dynamic` by default (§Conventions, *Approval*): it carries no
+  `_meta["anthropic/requiresUserInteraction"]` flag, and a grant's `approval`
+  map can set it for that grant (`"homelab_docker_exec": "required"`). Tier:
+  write. Policy key `docker.exec`, with `require_reason = true` by default; the
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
@@ -4340,12 +4457,18 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   set: without them the server's own containers are exec-able, and startup
   logs a warning saying so. See `docs/operation-safety-architecture.md` §6,
   *Reach of `homelab_docker_exec`*.
-- **Approval.** The tool is unflagged by default; a grant's `approval` map can
-  flag it for that grant, and an interactive client then prompts on every call.
-  A grant principal has no interactive client: for it the map is advertised
-  metadata only, and nothing acts on it. The server has no approval gate of its
-  own (§Routes and principals, *Approval overrides*;
-  `docs/decisions/docker-exec-without-plan-binding.md`).
+- **Approval.** An operator's call into a container the node's helper judges
+  privileged (`docker.container_inspect`'s `privileged`: `--privileged`, a
+  root-equivalent capability, a host namespace, a device or a mount reaching
+  the daemon socket) asks for approval through the session's gate (trigger
+  `exec_privileged`), after the target resolves and the reason is checked and
+  before anything runs; the summary names the node, project, service,
+  container and argv. The inspection is made only when the trigger can fire
+  (an operator, mode not `never`, `exec_privileged: ask`, not the server's
+  own project). A grant is never asked: whether it may exec into a
+  privileged container is its rule's `exec_privileged` and the node's
+  helper. A grant's `approval` map is advertised metadata only (§Routes and
+  principals, *Approval overrides*).
 - **Output scrub, no argv allowlist.** The helper replaces known secret values
   in `stdout` and `stderr` with `<redacted>` before the output leaves the node
   (`redactions` counts the replacements). The scrubbed values are: the content
@@ -4424,7 +4547,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
   `unreachable`, `denied` (+`rule: exec_into_privileged`, `target`), `helper`
-  (e.g. kind `helper_unavailable`, `limit_exceeded`).
+  (e.g. kind `helper_unavailable`, `limit_exceeded`), and for an operator the
+  approval codes (`approval_required`, `approval_declined`,
+  `approval_unavailable`, `approval_stale`).
 - **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
   [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
   It runs the same core function as the tool (`node_ops::run_recorded_exec`
@@ -4530,9 +4655,14 @@ node whose helper predates it is `unsupported_operation` until it is updated
   the server: a secret the service gets from anywhere but `secrets/` (an
   inline `environment:` value, a `.env` interpolation) is not scrubbed.
   Best-effort, not a boundary; the argv is not filtered.
-- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default; a
-  grant's `approval` map can set it (`"homelab_compose_run": "required"`).
-  Tier: write. Policy key `compose.oneshot`, `require_reason = true` by
+- Mode `dynamic` by default (§Conventions, *Approval*): no
+  `_meta["anthropic/requiresUserInteraction"]` flag; a grant's `approval` map
+  can set it (`"homelab_compose_run": "required"`). An operator's call asks
+  for approval when the tool's mode is `always`; the `exec_privileged`
+  trigger needs the service's rendered compose items, which the node's
+  helper does not report yet, so a run into a privileged service is not
+  asked about until it does. A grant is never asked. Tier: write. Policy key
+  `compose.oneshot`, `require_reason = true` by
   default, resolved for the resolved project after resolution.
 - **Grants.** Grantable on a project or root target only: a container rule
   never covers it (the run creates a container no rule names), and a node rule
@@ -4756,6 +4886,10 @@ operation-key table of §Routes and principals. Defaults:
   shared:
     nodes:
       nas: {networks: [net-traefik, net-internet]}
+
+  approval:
+    gate:
+      clients: {claude-code-headless: approve_tool}
   ```
 
 - **`shared`: what every grant may use outside its projects.** Optional:
@@ -4776,6 +4910,42 @@ operation-key table of §Routes and principals. Defaults:
   inventory does not have is logged at `warn` at each load and reload, not
   refused. It is reloaded with the rest of the file. An operator (admin)
   call carries no allowance and is not limited by it.
+
+- **`approval`: how an operator's call is approved** (§Conventions,
+  *Approval*). Optional; every key has a default, and every level refuses an
+  unknown key:
+
+  ```yaml
+  approval:
+    gate:
+      default: auto              # auto | elicitation | approve_tool | link
+      honours_flag: [claude-code]
+      clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+      pending_ttl: 5m            # <n>s | <n>m | <n>h, 30s to 1h
+      link_ttl: 10m              # may not be shorter than pending_ttl
+    tools: {}                    # tool -> always | dynamic | never
+    triggers:
+      new_network: unshared      # unshared | any | never
+      new_bind: outside_project  # outside_project | any | never
+      elevated: ask              # ask | never (and so on)
+      write_outside_roots: ask
+      exec_privileged: ask
+      self_target: ask
+      root_itself: ask
+      other: ask
+  ```
+
+  `tools` sets a tool's mode over the compiled-in table: the sixteen tools
+  marked `*` in the tool index are `always`, the tools a trigger can fire for
+  are `dynamic`, every other tool `never`. A key that names no tool (a former
+  name, §Tool index, is read as its current one), two keys naming one tool,
+  and `homelab_approve` refuse the whole file. A mode applies to operators;
+  for a grant it is the base of its advertised approval flag (flagged when
+  `always`), under its `approval` maps. `triggers` decide what a `dynamic`
+  tool asks about; `exec_privileged` is the one in force (§Conventions,
+  *Approval*). A reload that changes the section sends every operator
+  session `notifications/tools/list_changed`; a held call keeps the
+  `pending_ttl` it was held with.
 
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
@@ -5456,12 +5626,14 @@ The `require_reason` policy (§Per-operation policy) applies to every
 principal, keyed on the resolved project.
 
 **Approval overrides.** The tool list is built per request from the caller's
-principal. For each tool it serves, `_meta["anthropic/requiresUserInteraction"]`
-is the tool's compiled-in default (§Conventions) unless the caller is a grant
-whose spec sets an approval for the tool, in its `approval` map or in the
-`approval` map of an allow rule: `required` sets the flag, `not_required`
-removes it. A grant can be given `homelab_compose_remove` with no prompt, or
-`homelab_logs` with one, while the operator's list keeps the defaults.
+principal. For a grant, each tool's `_meta["anthropic/requiresUserInteraction"]`
+starts from its mode (`server.yaml` `approval.tools` over the compiled-in
+table: flagged when `always`, §Conventions, *Approval*) unless its spec sets
+an approval for the tool, in its `approval` map or in the `approval` map of an
+allow rule: `required` sets the flag, `not_required` removes it. A grant can
+be given `homelab_compose_remove` with no prompt, or `homelab_logs` with one.
+An operator's flags follow its session's gate instead (§Conventions,
+*Approval*), never a grant's overrides.
 Overrides are validated when the grant is created (§Administration tools,
 `homelab_grant_create`).
 
@@ -5481,10 +5653,9 @@ default; with no rule-level entry anywhere, so does every tool. A rule-level
 `not_required` therefore removes the flag only when no other rule or op of the
 tool resolves to `required`.
 
-The flag is honoured by the client; whether a call is let through never
-depends on it. For a grant it is advertised metadata only, and a prompt that
-differs by target would need a server-side gate, which the server does not
-have.
+The flag is honoured by the client; whether a grant's call is let through
+never depends on it. For a grant it is advertised metadata only: the server
+never asks a tenant's approval, and confines its calls instead.
 A grant's `tools/call` is checked, in order: the tool is one it is served
 (else `tool not found`), it does not carry `changelog: false`, it gives the
 `reason` the tool declares (`reason_required`), then the tool authorizes the
@@ -5497,7 +5668,11 @@ advertises `capabilities.tools.listChanged: true` (and `prompts`, §Prompts).
 Each `tools/list` and `tools/call` a grant principal makes on `/mcp/grant`
 records that request's MCP session (`Mcp-Session-Id`) under the grant
 (`crates/hlctrl-mcp/src/sessions.rs`); a request without a session id is not
-recorded, and operator sessions never are. Once `homelab_grant_update` or
+recorded. An operator's requests on `/mcp` record its session apart (at most
+64, the oldest dropped), for one change only: a reload of `server.yaml` whose
+`approval` section changed sends every recorded operator session the
+notification, since its flags and `homelab_approve`'s listing follow that
+section. Once `homelab_grant_update` or
 `homelab_grant_revoke` has written its change, every recorded session of that
 grant, and no other, is sent `notifications/tools/list_changed` on the
 session's standalone stream (the `GET` of the streamable HTTP transport). A
@@ -5515,7 +5690,10 @@ changes which dataset, snapshot and sanoid tools every caller sees.
 every principal, leaves one row, written by `call_tool` after the tool ran
 (or was refused before running), and every line of `POST
 /mcp/grant/sandbox-agent/log` leaves one (`crates/hlctrl-mcp/src/audit.rs`).
-A liveness poll leaves none. A row:
+A liveness poll leaves none. Approval outcomes add rows of their own (op
+`approval`, §Conventions, *Approval*); a call the server's up-front gate did
+not let through is a `deny` row with reason `not approved: the call did not
+run`. A row:
 
 ```json
 { "id": 42, "at": "2026-10-13T12:00:00Z",
@@ -5683,6 +5861,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |
 | `homelab_usage` | `usage.read` | global | yes (every grant, listed or not) |
+| `homelab_approve` | `approval.approve` | global | **no** (operators) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update`, `grant.schema`, `grant.validate` | global | **no** (admin) |
@@ -5690,7 +5869,7 @@ registered tool has no entry or an entry names no tool.
 
 The list tools (`homelab_which`, `homelab_status`, `homelab_nodes`,
 `homelab_dataset_list`) have the target kind of the items they list. Besides `secret.set`, every key in the
-`grant`, `sandbox` and `audit` categories is ungrantable.
+`grant`, `sandbox`, `audit` and `approval` categories is ungrantable.
 
 ### OAuth
 
