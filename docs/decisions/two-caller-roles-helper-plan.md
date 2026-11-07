@@ -13,8 +13,10 @@ unless stated otherwise.
   baseline elevated item survives a tenant run only while the service's canonical
   definition, minus the image tag and digest, is unchanged. That covers `privileged`,
   root-equivalent caps, `pid: host`, unconfined `security_opt`, rw docker socket or
-  `docker/system`, block or overlay volumes, `use_api_socket`, `build.privileged`, shared
-  propagation and writable recursive binds.
+  `docker/system`, a write-tier socket proxy (`Item::SocketProxy` of tier `write`, which
+  forwards writes to the docker API and is root-equivalent; added to `fn elevated` in C4),
+  block or overlay volumes, `use_api_socket`, `build.privileged`, shared propagation and
+  writable recursive binds.
   - A service that builds its image never qualifies.
   - A grant allowance that names the elevated item itself (for example
     `privileged: true` for that service) lifts the pin. The owner then granted it

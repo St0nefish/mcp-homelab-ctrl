@@ -5,60 +5,62 @@
 //! each capability as one [`Judged`] entry of kind
 //! [`HostPathKind::Capability`] ([`super::judge`]): `OutOfScope`, with the
 //! [`Item`] it is, or `Keep` for a `network_mode: service:` chain that
-//! names no service or loops. A decider ([`super::legacy::LegacyDecider`])
-//! then gives each its verdict against the node's `compose.grants`, so
-//! `compose.run` (`up`, `rebuild`, `start`, `restart`) refuses on any
-//! violation (`bind_denied`) and `compose.config` reports every verdict,
-//! both from the same reports. Each capability's `path` names it:
+//! names no service or loops. The deciders ([`super::decide`]) then give
+//! each its verdict for the caller, so `compose.run` (`up`, `rebuild`,
+//! `start`, `restart`) refuses on any violation (`bind_denied`) and
+//! `compose.config` reports every verdict, both from the same decision.
 //!
-//! | Service sets | `path` | Granted by | Refused as |
+//! - **Admin:** every capability is admitted; only the `Keep` chain is
+//!   refused. Elevated items ([`crate::baseline::item::elevated`]) are what
+//!   the server may ask the owner about; the helper does not.
+//! - **Tenant:** each is refused unless its grant's allowance names it (the
+//!   field below, from the allowance's `all` and the service's own entry),
+//!   or the project's baseline holds it.
+//!
+//! Each capability's `path` names it:
+//!
+//! | Service sets | `path` | Tenant allowance field | Refused as |
 //! |---|---|---|---|
 //! | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
 //! | a `post_start`/`pre_stop` hook with `privileged: true` | `<hook>[<i>].privileged` | `privileged` | `capability:privileged` |
 //! | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
 //! | `network_mode: host`, `container:<name>`, or `service:<name>` whose chain ends at either; an attachment to a network whose docker name is `host` | `network_mode:<value>` | `host_network` | `capability:host_network` |
-//! | `network_mode: service:<name>` naming no service of the project, or a chain that loops | `network_mode:<value>` | nothing | `capability:host_network` |
-//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`/`host_ipc`/`host_uts`/`host_cgroup`/`host_userns` | `capability:host_namespace` |
-//! | a `security_opt` entry other than [`super::extract::CONFINING_SECURITY_OPTS`] | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
-//! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
+//! | `network_mode: service:<name>` naming no service of the project, or a chain that loops | `network_mode:<value>` | nothing (every caller) | `capability:host_network` |
+//! | `pid`/`ipc`/`uts`/`cgroup`/`userns_mode: host`, `container:<name>` or `service:<name>` | `<key>:<value>` | the namespace in `host_namespaces` | `capability:host_namespace` |
+//! | a `security_opt` entry other than [`super::extract::CONFINING_SECURITY_OPTS`] | `security_opt:<entry>` | that entry in `security_opt` | `capability:unconfined` |
+//! | a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | that rule in `device_cgroup_rules` | `capability:device_cgroup_rules` |
 //! | a `gpus` or `deploy.resources.reservations.devices` entry naming its devices ([`named_devices`]) | `<field>:<name>`, per device | `gpu`, or that name in `devices` | `capability:devices` |
 //! | any other entry of those (any device) | the field | `gpu` | `capability:gpu` |
 //! | a `devices` entry that is a CDI name | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
 //! | a `runtime` other than `runc` | `runtime:<value>` | `gpu` | `capability:gpu` |
 //! | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
 //! | an `annotations` key | `annotations:<key>` | `annotations` | `capability:annotations` |
-//! | a `logging` driver other than [`super::extract::LOCAL_LOG_DRIVERS`], or an option outside its driver's harmless ones | `logging.driver:<d>`, `logging.options.<key>` | `logging` | `capability:logging` |
+//! | a `logging` driver other than [`super::extract::LOCAL_LOG_DRIVERS`], or an option outside its driver's harmless ones | `logging.driver:<d>`, `logging.options.<key>` | the driver in `log_drivers` (an option: any `log_drivers` entry) | `capability:logging` |
 //! | a negative `oom_score_adj`, `oom_kill_disable: true` | `oom_score_adj:<n>`, `oom_kill_disable` | `oom` | `capability:oom` |
 //!
-//! A capability is allowed (`compose_grant`) only by the grant keyed on
-//! exactly this `project/service`; there is no project-wide or global grant.
-//! A `cap_add` entry matches a granted name as docker reads it (any case,
-//! with or without `CAP_`); `ALL` matches none. Sharing another container's
-//! namespace (`container:<name>`, any container on the node) needs the same
-//! grant as sharing the host's, since that container may itself share the
-//! host's. `network_mode: service:<name>` is followed through the rendered
-//! project's `service:` chain: ending at a service with a network of its
-//! own, it is no capability and gets no report; ending at a `host` or
-//! `container:` network, it needs the sharing service's own `host_network`
-//! grant, as if it had set that value itself (a grant on the service it
-//! names admits only that service). A chain that names a service the
-//! project does not have, or loops, is refused whatever the grant. Any
-//! `service:` value of the other keys is judged like `host`: it needs the
-//! sharing service's own matching grant. A grant that pins `image`
-//! admits nothing unless the rendered `image` equals the pin and the service
-//! has no `build` section: each capability it would admit is then
-//! `capability:image_mismatch`; and nothing unless the image qualifies
-//! ([`super::image`]: no service of the project builds an image of its
-//! repository, and the helper pinned the run to the digest the registry
-//! served for the pinned name), since a tag is a name any local build or tag
-//! can take: each is then `capability:image_unverified`. A service that sets
-//! none of these gets no report.
+//! A `cap_add` entry matches an allowance name as docker reads it (any case,
+//! with or without `CAP_`); `ALL` matches none, since an allowance cannot
+//! name `ALL`. Sharing another container's namespace (`container:<name>`,
+//! any container on the node) is judged like sharing the host's, since that
+//! container may itself share the host's. `network_mode: service:<name>` is
+//! followed through the rendered project's `service:` chain: ending at a
+//! service with a network of its own, it is no capability and gets no
+//! report; ending at a `host` or `container:` network, it is the sharing
+//! service's own `host_network`, as if it had set that value itself. A
+//! chain that names a service the project does not have, or loops, is
+//! refused for every caller. Any `service:` value of the other keys is
+//! judged like `host`. A tenant allowance that pins `image` admits nothing
+//! unless the rendered `image` equals the pin, the service has no `build`
+//! section and the image qualifies ([`super::image`]): otherwise each item
+//! it would admit is `capability:image_mismatch` or
+//! `capability:image_unverified`. A service that sets none of these gets no
+//! report.
 //!
 //! [`volumes`] names the named volumes a service mounts that are not its
-//! project's own, judged under the same grant; [`networks`] the existing
-//! networks it attaches to that are not its project's own or not a plain
-//! bridge, which the node-level `compose.networks` list also admits, for
-//! every service on the node.
+//! project's own (a tenant's allowance `volumes`, by name and mode);
+//! [`networks`] the existing networks it attaches to that are not its
+//! project's own or not a plain bridge (a tenant's allowance `networks`, by
+//! name, which also admits the network's driver).
 
 use std::collections::{BTreeMap, BTreeSet};
 
@@ -68,13 +70,6 @@ use crate::proto::role::NamespaceKind;
 
 use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
 use super::judge::{Class, Judged, Origin};
-
-/// The allow rule of a granted capability.
-pub const GRANTED: &str = "compose_grant";
-
-/// The allow rule of an existing network the node-level `compose.networks`
-/// list admits.
-pub const NODE_NETWORK: &str = "compose_network";
 
 /// Where a `network_mode: service:<target>` share ends, following the
 /// `service:` chain through the rendered project.
@@ -375,9 +370,8 @@ pub struct ForeignVolume {
 }
 
 /// Every [`ForeignVolume`], `OutOfScope` as an [`Item::Volume`]: kind
-/// `volume_existing`, `path` the volume's name. The node policy admits one
-/// (`compose_grant`) only when the service's grant's `volumes` names it,
-/// under the grant's `image` pin like any capability.
+/// `volume_existing`, `path` the volume's name. A tenant's allowance admits
+/// one by its `volumes` (name, and `rw` for a writable mount).
 pub fn volumes(foreign: &[ForeignVolume]) -> Vec<Judged> {
     foreign
         .iter()
@@ -418,13 +412,11 @@ pub struct ForeignNetwork {
 
 /// Every [`ForeignNetwork`], `OutOfScope` as an [`Item::Network`]: kind
 /// `capability`, `path` `network:<name>` (with `:<what>` for a driver
-/// refusal). The node policy admits one (`compose_network`) when the
-/// node-level `compose.networks` list names it, for every service on the
-/// node whatever its grant; else (`compose_grant`) when the service's
-/// grant's `networks` names it, under the grant's `image` pin like any
-/// capability. Either waives the same refusals (`network_driver`,
-/// `other_project_network`, `unowned_network`); neither reaches host
-/// networking, which is never a [`ForeignNetwork`].
+/// refusal). A tenant's allowance admits one by its `networks` (the grant's
+/// own and the server's `shared` set, resolved by the controller), which
+/// waives each of these refusals (`network_driver`, `other_project_network`,
+/// `unowned_network`); none reaches host networking, which is never a
+/// [`ForeignNetwork`].
 pub fn networks(foreign: &[ForeignNetwork]) -> Vec<Judged> {
     foreign
         .iter()

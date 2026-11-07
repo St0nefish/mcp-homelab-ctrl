@@ -16,7 +16,6 @@
 mod compose_ops;
 mod dataset_destroy;
 mod node_cmds;
-mod policy_audit;
 mod privileges;
 
 /// Who every command runs for: the `hlctrl` CLI is the owner at a terminal,
@@ -367,12 +366,6 @@ enum Cmd {
     /// (`file-remove`, `dataset-create`, `lock-status`, ...).
     #[command(flatten)]
     Node(node_cmds::NodeCmd),
-
-    /// Node policy tools.
-    Policy {
-        #[command(subcommand)]
-        subcommand: policy_audit::PolicyCmd,
-    },
 
     /// Check that each node's `hlctrl-priv` helper answers.
     ///
@@ -1011,15 +1004,6 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 infra_missing,
             };
             node_cmds::run(cmd, &env, out).await?;
-        }
-
-        Cmd::Policy { subcommand } => {
-            let json = matches!(out, OutputFormat::Json);
-            let code =
-                policy_audit::run(&runner, &inv, &cfg.deploy_user, &subcommand, json).await?;
-            if code != 0 {
-                process::exit(code);
-            }
         }
 
         Cmd::Privileges {

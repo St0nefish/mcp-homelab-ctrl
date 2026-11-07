@@ -9,6 +9,10 @@
 //! the guest itself (as root, over the login user's SSH), never only against
 //! what the helper reported.
 //!
+//! Requests that take a role are sent as the admin (`helper_util::as_admin`): the
+//! admin is admitted every compose project and exec the node policy does not forbid,
+//! with no policy entry or allowance. Tenant cases are in `helper_adversarial`.
+//!
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   cargo test -p hlctrl-core --test integration helper_ -- --ignored --test-threads=1
 

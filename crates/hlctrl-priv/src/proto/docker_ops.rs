@@ -11,7 +11,7 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::floor::{FloorEffect, FloorRule};
+use crate::floor::FloorRule;
 
 use super::frame::limits;
 use super::method::Method;
@@ -1327,12 +1327,13 @@ pub enum HostPathKind {
     /// `docker inspect` shows to anyone who can list containers.
     LabelFile,
     /// `services.*.volumes_from[]` naming `container:<name>`: every mount of
-    /// a container outside the project. Always refused (`container_ref`).
+    /// a container outside the project (`container_ref`): admitted for an
+    /// admin; for a tenant, refused unless its baseline holds it.
     VolumesFrom,
     /// Not a path: a container capability a service sets (§10.10). The
     /// report's `path` names it (`privileged`, `cap_add:NET_ADMIN`,
-    /// `network_mode:host`, `gpus`, ...), and only the `compose.grants`
-    /// entry for that `project/service` admits it.
+    /// `network_mode:host`, `gpus`, ...). Admitted for an admin; for a tenant,
+    /// only by its allowance (or the project's baseline).
     Capability,
 }
 
@@ -1392,12 +1393,12 @@ pub struct HostPathReport {
     pub path: String,
     pub read_only: bool,
     pub allowed: bool,
-    /// The rule that allowed (`project_local`, `bind_allow`,
-    /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`],
-    /// `compose_network` for an existing network the node-level
-    /// `compose.networks` list admits)
-    /// or refused it (§10.3, §10.10).
+    /// The rule that allowed it or refused it (§10.3, §10.10). Allowed: what
+    /// the project may use on its own (`project_local`, `secrets_delivery`,
+    /// `socket_proxy:read`); for an admin, `admin` for anything else short of
+    /// the floor; for a tenant, `allowance:<field>` for what its grant's
+    /// allowance admits (`allowance:binds`, `allowance:networks`, ...).
+    /// Refused: a [`BindRule`] id.
     pub rule: String,
 }
 
@@ -1410,6 +1411,11 @@ pub struct BindViolation {
     pub kind: HostPathKind,
     pub path: String,
     pub rule: String,
+    /// For a tenant refused an item outside its project: the item, so the
+    /// refusal can name the grant allowance field that would admit it.
+    /// Absent for a refusal no allowance lifts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<crate::baseline::item::Item>,
 }
 
 /// A bind-policy refusal (§10.3): the one definition of every rule id a
@@ -1418,20 +1424,23 @@ pub struct BindViolation {
 /// it back with [`BindRule::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BindRule {
-    /// A refuse-everything floor (`floor:<id>`): only a [`FloorRule`] whose
-    /// effect is [`FloorEffect::Refuse`]. The write-only floors are never a
-    /// bind refusal of their own; a path holding a `secrets/` directory is
-    /// [`FixedBindRule::SecretDir`].
+    /// A floor path a bind may not reach without an allowance (`floor:<id>`):
+    /// only a [`FloorRule`] for which [`is_bind_floor`] holds. The write-only
+    /// floors are never a bind refusal of their own (a path holding a
+    /// `secrets/` directory is [`FixedBindRule::SecretDir`]), and a
+    /// `.zfs`/`.snapshots` path is judged as an ordinary bind source.
     Floor(FloorRule),
-    /// `read_only_required:<name>`: the class or profile `name` admits the
-    /// path only read-only. The name is never empty.
-    ReadOnlyRequired(String),
     /// A refusal whose id is fixed.
     Fixed(FixedBindRule),
 }
 
 crate::floor::id_enum! {
-    /// A bind refusal whose id carries no data.
+    /// A bind refusal whose id carries no data. Which caller each one
+    /// refuses is the compose judge's class of it
+    /// (`crate::compose::judge::class_of`): an admin is refused only what
+    /// cannot be judged at all; a tenant also what is outside its project
+    /// and its allowance ("not granted" below), and what the helper cannot
+    /// vouch for between the check and the verb.
     pub enum FixedBindRule {
         /// The project directory or a parent of it.
         ProjectDir => "floor:project_dir",
@@ -1474,7 +1483,7 @@ crate::floor::id_enum! {
         ContainerRef => "container_ref",
         /// No rule admits the path.
         NotAllowed => "not_allowed",
-        /// A write-tier socket proxy the policy does not opt in.
+        /// A write-tier socket proxy the tenant's allowance does not admit.
         SocketProxyWriteNotAllowed => "socket_proxy_write_not_allowed",
         /// The path cannot be resolved (empty, `~user`).
         InvalidPath => "invalid_path",
@@ -1498,7 +1507,7 @@ crate::floor::id_enum! {
         /// than `runc`, not granted.
         CapGpu => "capability:gpu",
         /// A named device (a CDI name in `devices`, or a `device_ids` entry
-        /// of a device request) that the grant's `devices` does not list.
+        /// of a device request) the tenant's allowance `devices` does not list.
         CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
@@ -1509,10 +1518,10 @@ crate::floor::id_enum! {
         CapLogging => "capability:logging",
         /// A negative `oom_score_adj` or `oom_kill_disable`, not granted.
         CapOom => "capability:oom",
-        /// The grant pins an `image` the service does not run as written,
+        /// The tenant's allowance pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
-        /// The grant pins an `image` that is built in the project, or that
+        /// The tenant's allowance pins an `image` that is built in the project, or that
         /// the helper did not pin the run to its registry digest (the render
         /// does not show the pin, or the name is no image reference).
         CapImageUnverified => "capability:image_unverified",
@@ -1521,11 +1530,11 @@ crate::floor::id_enum! {
         /// vetted proxy.
         SocketProxyUnverified => "socket_proxy_unverified",
         /// A rendered compose key (or a value of one) the check neither
-        /// judges nor knows to be harmless; never admitted.
+        /// judges nor knows to be harmless: out of a tenant's scope.
         UnjudgedKey => "unjudged_key",
         /// A named volume with a driver other than `local`, or `driver_opts`
         /// that are neither a bind the bind check judges nor a plain
-        /// `tmpfs`; never admitted.
+        /// `tmpfs`: out of a tenant's scope.
         VolumeDriver => "volume_driver",
         /// An existing volume labelled with another compose project.
         OtherProjectVolume => "other_project_volume",
@@ -1553,9 +1562,17 @@ impl From<FixedBindRule> for BindRule {
     }
 }
 
+/// Whether a [`FloorRule`] is a bind rule of its own (`floor:<id>`): the
+/// docker state and host secret store floors. No wildcard arm.
+pub const fn is_bind_floor(rule: FloorRule) -> bool {
+    match rule {
+        FloorRule::DockerSystem | FloorRule::RunSecrets => true,
+        FloorRule::SnapshotDir | FloorRule::SecretDir | FloorRule::SecretName => false,
+    }
+}
+
 impl BindRule {
     const FLOOR: &'static str = "floor:";
-    const READ_ONLY_REQUIRED: &'static str = "read_only_required:";
 
     /// The rule id as the wire carries it.
     pub fn id(&self) -> String {
@@ -1564,16 +1581,13 @@ impl BindRule {
 
     /// The rule a wire id names, or `None` for an id no variant produces.
     pub fn parse(id: &str) -> Option<BindRule> {
-        if let Some(name) = id.strip_prefix(Self::READ_ONLY_REQUIRED) {
-            return (!name.is_empty()).then(|| BindRule::ReadOnlyRequired(name.to_string()));
-        }
         if let Some(r) = FixedBindRule::ALL.iter().find(|r| r.id() == id) {
             return Some(BindRule::Fixed(*r));
         }
         let floor = id.strip_prefix(Self::FLOOR)?;
         FloorRule::ALL
             .iter()
-            .find(|r| r.effect() == FloorEffect::Refuse && r.id() == floor)
+            .find(|r| is_bind_floor(**r) && r.id() == floor)
             .map(|r| BindRule::Floor(*r))
     }
 }
@@ -1582,7 +1596,6 @@ impl fmt::Display for BindRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BindRule::Floor(r) => write!(f, "{}{}", Self::FLOOR, r.id()),
-            BindRule::ReadOnlyRequired(name) => write!(f, "{}{name}", Self::READ_ONLY_REQUIRED),
             BindRule::Fixed(r) => f.write_str(r.id()),
         }
     }
@@ -1923,8 +1936,7 @@ mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One of every rule: each fixed rule, each refuse-everything floor, and
-    /// one `read_only_required:<name>`.
+    /// One of every rule: each fixed rule and each bind floor.
     fn bind_rule_examples() -> Vec<BindRule> {
         FixedBindRule::ALL
             .iter()
@@ -1932,10 +1944,9 @@ mod tests {
             .chain(
                 FloorRule::ALL
                     .iter()
-                    .filter(|r| r.effect() == FloorEffect::Refuse)
+                    .filter(|r| is_bind_floor(**r))
                     .map(|r| BindRule::Floor(*r)),
             )
-            .chain([BindRule::ReadOnlyRequired("gpu".into())])
             .collect()
     }
 
@@ -1961,10 +1972,6 @@ mod tests {
             ("floor:other_project", BindRule::Fixed(F::OtherProject)),
             ("floor:foreign_secret", BindRule::Fixed(F::ForeignSecret)),
             ("floor:scan_limit", BindRule::Fixed(F::ScanLimit)),
-            (
-                "floor:snapshot_dir",
-                BindRule::Floor(FloorRule::SnapshotDir),
-            ),
             (
                 "floor:docker_system",
                 BindRule::Floor(FloorRule::DockerSystem),
@@ -2042,14 +2049,6 @@ mod tests {
                 BindRule::Fixed(F::OtherProjectNetwork),
             ),
             ("unowned_network", BindRule::Fixed(F::UnownedNetwork)),
-            (
-                "read_only_required:gpu",
-                BindRule::ReadOnlyRequired("gpu".into()),
-            ),
-            (
-                "read_only_required:host-metrics",
-                BindRule::ReadOnlyRequired("host-metrics".into()),
-            ),
         ];
         for (id, want) in &table {
             assert_eq!(BindRule::parse(id).as_ref(), Some(want), "{id}");
@@ -2071,8 +2070,9 @@ mod tests {
             "floor:",
             "floor:nope",
             "floor:secret_name",
+            "floor:snapshot_dir",
             "read_only_required",
-            "read_only_required:",
+            "read_only_required:gpu",
             "secret_dir",
             "secrets_delivery",
             "project_local",

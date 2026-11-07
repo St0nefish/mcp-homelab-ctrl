@@ -127,11 +127,21 @@ fs:
   allow_paths: ["/srv/**"]            # default-deny; the file tools may touch only these
 ```
 
-All bind, capability, image pull budget, snapshot and update options are documented in
-[`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). Start minimal and widen
-a node's policy only when a refusal tells you to. Shared networks that every service on the
-node joins (a reverse proxy's, an internet-access one) go in the node-level list
-`compose: {networks: [net-traefik, net-internet]}` (docker names), not in per-service grants.
+Node policy holds the node's own facts and the floor every caller shares, nothing per
+caller or per project: `version`, `peer_uid`, `roots`, `fs.*`, `compose.pull_budget_secs`,
+`update.*`, `snapshots.pre_ttl`, `sanoid` and `btrfs.subvolumes`, all documented in
+[`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). The compose content
+rules (binds, capabilities, networks, volumes) are compiled into the helper and judged per
+caller: an operator session or the CLI (admin) is refused only the floor, and a grant token
+(tenant) is held to its project plus its grant's allowance, which the server resolves from
+the grant's own fields and `server.yaml` `shared` (below).
+
+The keys `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are retired:
+a policy that sets them still loads, and each is ignored with a warning naming where its
+content lives now (a grant's allowance fields, or `server.yaml` `shared`). The warning is
+written to the helper's journal at load and on `policy.sync`, printed by `hlctrl-priv
+check-policy` (`warning: <key>: <message>`), and returned in `policy.sync`'s `warnings`.
+Every other unknown key still fails the load.
 
 Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
 project, the Loki URL, and the `shared` set; unknown keys are parse errors
@@ -151,9 +161,8 @@ It takes the allowance fields of a grant rule's `compose` ([`TOOLS.md`](TOOLS.md
 `homelab_grant_create`). An elevated item (`privileged`, `host_network`, host namespaces,
 `security_opt`, `socket_proxy: write`, `secret_mounts`, `image`, a root-equivalent capability)
 refuses the whole file: grant it in the one grant that needs it. A node name not in the
-inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by it.
-Until the node helper acts on the caller's role, the node policy's own
-`compose: {networks: ...}` above still decides what a service may join.
+inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by
+it: they need neither `shared` nor a grant.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).

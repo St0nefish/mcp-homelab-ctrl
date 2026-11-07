@@ -75,7 +75,10 @@ to:
   (`env_file`, compose `secrets:`) can of course reveal it through `docker.exec` (whose output scrub, §10.5, is best-effort);
 - create a setuid file, or make an existing file setuid;
 - reach `/etc/hlctrl/`, or any path through a symlink or hardlink;
-- mount a host path into a container that the bind policy (§10.3) does not allow;
+- as a tenant (a grant token), mount a host path into a container, or give a service a
+  capability, that its allowance does not admit (§10.3, §10.10). The asserted role (§4.7)
+  is trusted: whoever holds the key can assert `admin`, which the compose check refuses
+  only the floor, so a compromised controller's ceiling is the floor, not node policy;
 - mutate a dataset outside `allow_datasets` minus `block_datasets`, or under the floor;
 - destroy anything with `-R`, `-f`, or outside the locked hierarchy.
 
@@ -91,6 +94,7 @@ system bus, `systemd-userdb`, snapd) and opens no TCP connection from the node.
 The helper trusts:
 
 - root and the policy file;
+- the role the controller asserts (§4.7);
 - the programs it executes (§6.5);
 - the kernel's `openat2` and `SO_PEERCRED`.
 
@@ -99,14 +103,15 @@ The helper trusts:
 - **Compose content is policed for host paths and container capabilities only.** The helper
   checks every host path a container receives (§10.2) and every capability a service sets
   (`privileged`, `cap_add`, host namespaces, unconfined `security_opt`,
-  `device_cgroup_rules`, `group_add`, device requests; §10.10). A capability is refused unless
-  node policy grants it to that one `project/service`; the controller cannot write node policy,
-  so a compromised controller cannot widen those grants. It does not judge images in general,
-  environment, commands or anything else a service sets. **Residual risk:** compose files are
-  writable through the file ops, so a compromised controller can add content under a
-  `project/service` that already holds a grant: change its command, or swap its image for
-  one that abuses the granted capability. Pinning `image` in the grant (§10.10) limits the
-  second; nothing limits the first beyond what the grant itself allows.
+  `device_cgroup_rules`, `group_add`, device requests; §10.10), per the caller's role. An
+  admin is refused only what no caller gets past; a tenant is refused anything outside its
+  project unless its allowance admits it. The allowance is the server's, so a compromised
+  controller that asserts `admin` reaches the floor (§2.2). It does not judge images in
+  general, environment, commands or anything else a service sets. **Residual risk:** compose
+  files are writable through the file ops, so a tenant can change the content of a service
+  its allowance admits items for: change its command, or swap its image for one that abuses
+  the admitted capability. Pinning `image` in the allowance (§10.10) limits the second;
+  nothing limits the first beyond what the allowance itself admits.
 - **`deployer`, `hlctrl-deploy` and homelab-deployer are out of scope.** They keep their
   account, sudo grants, docker group, SSH shell, the mkdir deploy lock and their code paths.
   §15 lists where they touch this design.
@@ -711,12 +716,27 @@ shape see an op schema mismatch.
 - **Who sets it.** The controller asserts the role and the helper trusts it: whoever holds
   the controller's SSH key is already root-equivalent on the node. The `hlctrl` CLI is always
   `admin`. `hlctrl-mcp` maps an operator principal to `admin` and a grant principal to a
-  tenant confined to the call's projects with an empty allowance, never to `admin`.
+  tenant confined to the call's projects, never to `admin`; the tenant's allowance is the
+  `compose` allowance of every grant rule covering the project, narrowed by the rule's
+  `services`, with the node's `server.yaml` `shared` set added to every service, and
+  `exec_privileged` from an exec or one-shot rule that sets it (`hlctrl-mcp`
+  `role::resolve_allowance`).
   `hlctrl_core::caller::CallerRole` carries that choice from each edge to every request;
   there is no default.
 - **What the helper does with it.** Each handler converts the role once
-  (`ops::caller::Caller`). No handler decides anything on it yet: every op behaves as it
-  did before the role was added, for both roles.
+  (`ops::caller::Caller`). What differs per role, all compiled in (node policy has no
+  per-role section):
+  - the compose content check's verdicts (§10.3, §10.10): an admin is refused only what
+    no caller gets past; a tenant is held to its project plus its allowance;
+  - image pins (§10.3 "Vetted socket proxy", §10.10 "Pinned image"): only a tenant's run
+    pins and pulls;
+  - `stale_container` on `start`/`restart` (`ops::compose::refuse_stale`;
+    `docs/operation-safety-architecture.md` §8.5): tenant only;
+  - exec and one-shots into a privileged container (§10.5, §10.5.1, §10.6): an admin runs
+    them; a tenant needs `exec_privileged`;
+  - `docker.exec`, `docker.logs` and the `secret.*` ops: a tenant is refused a container
+    or project outside its `projects` (`denied`, rule `tenant_scope`).
+  The path guard and the floors (§6, §8) bind both roles alike.
 
 ## 5. Node policy
 
@@ -767,7 +787,6 @@ shape see an op schema mismatch.
 ```yaml
 version: 1                       # integer; must be 1
 peer_uid: 991                    # u32; the hlctrl account's uid; not 0; must exist in /etc/passwd
-exec_into_privileged: true       # bool; default true (§10.6)
 
 roots:
   docker:                        # key: RootName
@@ -787,47 +806,8 @@ fs:
       unmask_paths: []
       inline_secrets: allow      # allow | deny
 
-bind:
-  allow: [/pool1, /pool3, /pool4]          # [AbsPath]; subtree; any project
-  global_profiles: [hw-transcode]          # [ProfileName]; applied to every project
-  classes: [gpu, host-metrics, host-logs]  # [BindClass]; compiled-in, every project
-  write_proxies: [traefik/socket-proxy]    # [grant key]; write-tier socket proxies (§10.3)
-  profiles:
-    hw-transcode:                          # key: ProfileName
-      devices: [/dev/dri, /dev/kfd]        # [HostPathEntry]
-    host-metrics:
-      sources: [/, /proc, /sys, /var/lib/docker]  # [HostPathEntry]
-      read_only: true                      # bool, default false
-    docker-socket:
-      sources: [/var/run/docker.sock]
-    backup:
-      sources: [/pool1, /pool4, /pool3]
-      read_only: true
-      contains_secrets: true               # bool, default false; project/service grants only
-    alloy-docker-state:
-      sources: [/pool1/docker/system/containers]
-      read_only: true
-      docker_state: true                   # bool, default false; requires read_only
-  grants:                                  # key: "project" or "project/service"
-    monitoring: [host-metrics, docker-socket]
-    scrutiny/scrutiny: [raw-disks]
-    kopia/kopia: [backup]
-    monitoring/alloy: [alloy-docker-state]
-
-compose:                                   # §10.10; absent, no service may set a capability
-  grants:                                  # key: "project/service" only
-    media-curator/whisper:
-      image: ghcr.io/example/whisper:1.4@sha256:<hex>  # optional pin; exact match, no build
-      gpu: true                            # any device request (gpus, reservations, CDI devices), runtime other than runc
-      group_add: [video]                   # [group name or id], matched exactly
-    box/infer:
-      devices: [nvidia.com/gpu=0]          # [exact CDI name]: named device requests only
-      group_add: ["44"]                    # a numeric gid, quoted or a YAML integer
-    net/vpn:
-      cap_add: [NET_ADMIN]                 # [capability name, upper case, no CAP_, not ALL]
-      host_network: true                   # network_mode: host, container:<name>
-    # also: privileged, host_pid, host_ipc, host_uts, host_cgroup, host_userns,
-    # unconfined, device_cgroup_rules (bool, default false)
+compose:                         # optional (§10.10)
+  pull_budget_secs: 900          # 1 to 7200; default 900: all the image pulls of one tenant operation
 
 update:                          # optional; absent, helper.update is unavailable (§11.2)
   registry_url: https://git.example.org/api/packages/example-org/generic   # https only
@@ -845,6 +825,15 @@ btrfs:                           # optional; absent, no btrfs subvolume is creat
     - /srv/volumes
 ```
 
+**Retired keys.** `exec_into_privileged`, `bind` (every member), `compose.grants` and
+`compose.networks` are accepted and ignored (`policy::schema::Retired`, which reads any
+value and is never serialized). Each one set yields a `PolicyWarning {key, message}`
+(`PolicyFile::retired_warnings`) whose message names where its content is configured now:
+a tenant's grant allowance fields (DESIGN.md §6.1) or the server's `shared` set; an admin
+needs none of it. The warnings are logged to the journal at load and on `policy.sync`,
+printed by `hlctrl-priv check-policy` (`warning: <key>: <message>`), and returned in
+`policy.sync`'s `warnings` (§11.2). Every other unknown key still fails the load.
+
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
 pattern in the policy is absolute, so none begins with either. The `fs` mapping is `FsSection` (`crates/hlctrl-priv/src/policy/schema.rs`), redact fields included.
 
@@ -856,20 +845,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 | root `path` | Absolute, normalized (no `.`, `..`, empty or trailing component), at most 4096 bytes; an existing directory; no symlink component (opened with `openat2(RESOLVE_NO_SYMLINKS)` from `/`); not forbidden (§5.4) |
 | `PathPattern` | The grammar of the controller's `PathGuard` (`crates/hlctrl-core/src/fs/guard.rs`): allow entries take whole-component `*` and `**`; block entries also take in-component `*` and `?`. Every `allow_paths` entry must lie at or beneath some root, or the load fails |
 | `DatasetPattern` | The same grammar in the dataset namespace |
-| `bind.allow` entry | Absolute, normalized; passes the same forbidden-path test as a root (§5.4, with `/` equality-only). Paths outside it go through profiles |
-| `ProfileName` | `[a-z0-9][a-z0-9_-]{0,63}`. Every name in `global_profiles` and `grants` must be defined |
-| `HostPathEntry` | Absolute, normalized; matches **exactly**, or matches the whole subtree when it ends in `/**`. No other component may contain `*`. `devices` entries must be under `/dev` |
-| `contains_secrets` | A profile with `contains_secrets: true` may not be in `global_profiles`, and may be granted only to `project/service` keys, never to a bare project; the load fails otherwise (`PolicyError::ContainsSecrets`). It may be `read_only` or not: what it admits is §10.3's whole-pool exception, read-only mounts only when `read_only: true`, read-write mounts too otherwise. A read-write one lets that service write anywhere under its sources, other projects' directories and the `secrets/` directories inside them included, so grant it only to a service whose handling of secrets has been reviewed |
 | `fs.redact` entry | Carried verbatim to `meta.policy_get`. Its globs are validated by the controller, which is the only place they are evaluated (§5.5) |
-| grant key | A `ProjectName` (`[a-z0-9][a-z0-9_-]*`, at most 64 bytes), or `ProjectName/ServiceName` (a service is `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 64 bytes) |
-| `docker_state` | A profile with `docker_state: true` must also set `read_only: true`, may have no `devices` and not set `contains_secrets`, every `sources` entry must lie in docker's image or container state (`policy::is_docker_state_path`: the path has a `docker/system` pair of components, and every such pair is followed by `image` or `containers`), it may not be in `global_profiles`, and may be granted only to `project/service` keys; the load fails otherwise (`PolicyError::DockerState`). What it admits is §10.3's docker-state exception |
-| `BindClass` | One of the compiled-in class names `gpu`, `host-metrics`, `host-logs` (`policy::classes`, contents in §10.3); any other name fails the load (`PolicyError::UnknownClass`). Duplicates are ignored |
-| `write_proxies` entry | A grant key. Names the `project/service` (or every service of a `project`) whose vetted socket proxy may forward writes (§10.3) |
-| `compose.grants` key | A `project/service` grant key; a bare `project` fails the load (`PolicyError::ComposeGrant`). The grant key grammar admits no wildcard and there is no global entry. Unknown members of a grant are refused |
-| `compose.grants` `cap_add` entry | One of the Linux capability names (`policy::caps::CAPABILITIES`), upper case, without `CAP_`; `ALL` is refused (grant `privileged` instead). The load fails otherwise (`PolicyError::ComposeGrant`) |
-| `compose.grants` `group_add` entry | 1 to 32 of `[A-Za-z0-9_.-]`, not starting with `-`; a YAML integer reads as its decimal text |
-| `compose.grants` `devices` entry | A fully qualified CDI device name `vendor/class=name`, at most 255 bytes: the vendor of `[A-Za-z0-9_.-]` and the class of `[A-Za-z0-9_-]`, each starting with a letter; the name of `[A-Za-z0-9_.:-]`, starting with a letter or digit; each ending with a letter or digit. No wildcard; no entry twice; a `/dev` path is refused (a host device node is a bind profile's `devices`). The load fails otherwise (`PolicyError::ComposeGrant`) |
-| `compose.grants` `image` | 1 to 512 bytes, no whitespace, control character or `$`, not starting with `-`. Pin a digest (`name:tag@sha256:<hex>`): a tag alone can be repushed |
+| `compose.pull_budget_secs` | Optional; 1 to 7200 (`MAX_PULL_BUDGET_SECS`), else the load fails. The longest all the image pulls of one tenant compose operation may take together (§10.10 "Pinned image"); absent, 15 minutes (`DEFAULT_PULL_BUDGET`). It is part of `meta.policy_get` |
 | `update` | Optional; absent, `helper.update` is `unavailable` (feature `update`, reason `not_configured`). Unknown members are refused. It is not part of `meta.policy_get`. The section is required on NixOS as well: it is the node's opt-in to remote updates, though NixOS uses neither member |
 | `update.registry_url` | `https://` followed by a host of `[A-Za-z0-9.-]` (no leading or trailing `-` or `.`, no `..`), an optional numeric port of at most five digits and an optional path of non-empty components, none `.`, `..` or containing `:`; only `[A-Za-z0-9._~/:-]` anywhere, so no userinfo, query, fragment or escape; at most 512 bytes; no trailing `/` (`check_registry_url`, `crates/hlctrl-priv/src/policy/mod.rs`). The load fails otherwise (`PolicyError::Update`, field `registry_url`) |
 | `update.public_key` | Standard base64 of exactly 32 bytes, a raw Ed25519 public key (not PEM or DER); the load fails otherwise (`PolicyError::Update`, field `public_key`). A value that is 32 bytes but not a valid Ed25519 point loads and fails at the update (`validation_failed`, reason `public_key`). The key every release must be signed with (§11.2) |
@@ -885,8 +862,8 @@ pattern in the policy is absolute, so none begins with either. The `fs` mapping 
 
 - **No `fs` mapping:** nothing is readable or writable, because reads and writes both
   require `allow_paths`.
-- **No `bind` mapping:** only project-local host paths are allowed (§10.3).
-- **No `compose` mapping:** no service may set any capability §10.10 polices.
+- **No `compose` mapping:** a tenant operation's image pulls share a 900-second budget
+  (§10.3).
 - **Path semantics are deliberate.** `allow_paths` minus `block_paths` governs **both**
   reads and writes, and every path must also lie beneath a root. Root ownership of a file
   does not stop a read.
@@ -921,8 +898,8 @@ The helper refuses to serve when any of the following is true. It answers a root
 6. **Runtime directories.** `/run/hlctrl-priv/locks` or `/run/hlctrl-priv/holders` is
    missing, is not root-owned at mode 0700, or is a symlink; or `/run/hlctrl-priv/locks` is
    not on tmpfs (`LockDirs::check`, §9.1).
-7. **Bad policy.** Any validation in §5.2 fails, including an unknown key, an undefined
-   profile, a `peer_uid` absent from `/etc/passwd`, or a root that does not open as a
+7. **Bad policy.** Any validation in §5.2 fails, including an unknown key (a retired one
+   only warns, §5.2), a `peer_uid` absent from `/etc/passwd`, or a root that does not open as a
    directory without a symlink component.
 
 The checks run in the order 1, 2, 3, 6, 7 (4 and 5 are part of 7), and the first failure
@@ -1341,8 +1318,8 @@ resolution, on the real path from §6.1.
 |---|---|---|
 | `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects: true`: a `secrets` directory at any depth below a top-level directory (`floor::SECRETS_DIR`), because a project can lie at any depth (§10.1). A `secrets` name outside a projects root, or as a top-level directory itself, is ordinary | **Write-only.** `file.read` refuses. `dir.list` shows the name, kind, size and mtime only. Writes are allowed through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs` and `dir.create`; `secret.copy` also reads a source here, whose value never leaves the helper. `file.write` refuses, because secret content always goes through `secret.*` |
 | `secret_name` | File name `.htpasswd` or `acme.json`; extension `key`, `pem`, `p12` or `pfx`; name prefix `id_rsa`, `id_ecdsa` or `id_ed25519`, all case-insensitive (`floor::SECRET_FILE_NAMES`, `SECRET_EXTENSIONS`, `SECRET_NAME_PREFIXES`) | `file.read` refuses, and `dir.list` shows the name, kind, size and mtime only. `file.write` creates or replaces the file with `expect.absent` only (a sha256 to compare against would be a content oracle, so `expect.sha256` is `denied`), and its `stale_read.actual` is `present`, never a hash |
-| `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses |
-| `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. The bind check alone has one exception: a read-only mount of docker's image or container state for the one `project/service` granted a `docker_state` profile (§10.3) |
+| `snapshot_dir` | Any component `.zfs` or `.snapshots`, case-insensitive (`floor::SNAPSHOT_DIRS`) | Every path op refuses. It is no bind rule: the bind check judges a snapshot source like any other path (§10.3) |
+| `docker_system` | Path `/**/docker/system/**`; dataset `**/docker/system/**` (`guard::ALWAYS_BLOCKED`, evaluated with the policy rules, so the `denied` names rule `docker_system`) | Every op refuses. In the bind check it is the out-of-scope rule `floor:docker_system` (§10.3): admitted for an admin; for a tenant, admitted for a read-only mount of docker's image or container state with `docker_state` in its allowance's `bind_classes` |
 | `run_secrets` | `/run/secrets/**` | Every op refuses. This path is already unreachable, since `/run` is a forbidden root, and the entry stays as defence in depth |
 
 **Rename.** `file.rename` refuses when **either** side matches a read-floor rule
@@ -1359,41 +1336,41 @@ names all match case-insensitively (`SECRETS/`, `.ZFS`).
 
 **The floor in the bind check.** The secrets floor stops secret values from being returned
 to the caller through any helper op. Delivering a secret into a container is a different
-act: it is permitted from any project, and binding a `secrets/` directory is not. The bind
-check (§10.3) therefore applies these compiled-in rules, which no policy, profile or grant
-can widen:
+act: it is permitted from the project's own `secrets/`. The bind check (§10.3) applies
+these compiled-in rules; node policy cannot widen or narrow them, and each says which
+caller it binds:
 
-- **Secret delivery.** Service `env_file` entries and top-level compose `secrets:` and
-  `configs:` `file:` may name a regular file inside the `secrets/` directory of **any**
-  project under a `projects: true` root, reached with no symlink at all.
-- **No interpolation from `secrets/`.** A file compose interpolates the configuration from
-  (an `include[].env_file`, a `.env`) may not lie inside any `secrets` directory below a
-  top-level directory (`<root>/<dir>/…/secrets`): a value
+- **Secret delivery** (every caller, in scope). Service `env_file` entries and top-level
+  compose `secrets:` and `configs:` `file:` may name a regular file inside the project's
+  own top-level `secrets/` directory, reached with no symlink at all. Another `secrets/`
+  directory is `floor:foreign_secret`: admitted for an admin, refused to a tenant (no
+  allowance field admits it).
+- **No interpolation from `secrets/`** (every caller, admin included). A file compose
+  interpolates the configuration from (an `include[].env_file`, a `.env`) may not lie inside
+  any `secrets` directory below a top-level directory (`<root>/<dir>/…/secrets`): a value
   it supplies can be rendered into a host path, and host paths are returned by
-  `compose.config` and named in `bind_denied`.
-- **No mount of `secrets/`.** No bind mount, device, `driver_opts` or existing bind volume,
-  build context or other host path may be equal to or inside any `secrets` directory below
-  a top-level directory (`<root>/<dir>/…/secrets`) of a `projects: true` root, nor contain
-  one that exists. Containment is decided by
-  looking: a path at or above a projects root is scanned (the bounded walk of §10.3), and a
-  scan that cannot finish refuses. The project's own directory as a build context counts
-  when it has a `secrets/` now.
-- **No mount of another project.** Another project's directory itself, and the compose
-  files and `.env` directly in it, may not be named by any host path. A path beneath another
-  project's directory, outside its `secrets/`, is judged like any other path: `bind.allow`
-  or a profile admits it.
-- **No mount of the project directory.** A bind source, device, or bind volume may not be
-  the project directory or an ancestor of it, nor one of the project's `-f` compose files
-  or its `.env`. Bound directories are strict children of the project directory.
+  `compose.config` and named in `bind_denied` (`secrets_interpolation`).
+- **No mount of `secrets/`** (tenant). No bind mount, device, `driver_opts` or existing bind
+  volume, build context or other host path may be equal to or inside any `secrets` directory
+  below a top-level directory (`<root>/<dir>/…/secrets`) of a `projects: true` root, nor
+  contain one that exists. Containment is decided by looking: a path at or above a projects
+  root is scanned (the bounded walk of §10.3), and a scan that cannot finish refuses. The
+  project's own directory as a build context counts when it has a `secrets/` now.
+- **No mount of another project** (tenant). Another project's directory itself, and the
+  compose files and `.env` directly in it, may not be named by any host path unless the
+  allowance's `binds` covers it. A path beneath another project's directory, outside its
+  `secrets/`, is judged like any other path.
+- **No mount of the project directory** (tenant). A bind source, device, or bind volume may
+  not be the project directory or an ancestor of it, nor a writable mount of one of the
+  project's `-f` compose files or its `.env`. Bound directories are strict children of the
+  project directory.
 
-One exception is written in the node's policy and nowhere else: a mount admitted by a
-`contains_secrets` profile granted to a specific `project/service` (a backup service reading
-whole pools; a box manager writing the directories of the projects it creates) may contain
-`secrets/` directories and the project directory. It is read-only when the profile is
-`read_only`, and may be read-write when it is not; a read-write one lets that service write
-anywhere under the covered path, other projects' directories included. It may still not be
-inside a `secrets/` directory, another project's directory or files, or the project's own
-directory or files, and every other floor applies (§10.3).
+For an admin these mount rules are out-of-scope findings and are admitted. For a tenant the
+one exception is `secret_mounts` with a `binds` entry (§10.3 "Secret mounts"): such a mount
+may contain `secrets/` directories and the project directory, read-only for an `ro` entry,
+read-write for an `rw` one. It may still not be inside a `secrets/` directory, another
+project's directory or files, or the project's own directory or files, and every other
+floor applies.
 
 File names are not part of the bind check. `secret_name` governs what the helper itself
 returns (`file.read`, `dir.list`, hashes); an `acme.json`, `*.key` or `.htpasswd` inside a
@@ -1749,7 +1726,7 @@ verbatim.
     or collide with a discovery entry (`ambiguous`), and every bind it declares is judged by
     the bind checks, so it is not a way to widen access. The file carries **discovery hints only**: it is written with the file
     tools, so it never holds a setting that widens what the helper may do (roots, allowed
-    paths, floors, bind grants stay in the policy), and what it exposes is judged by the same
+    paths and floors stay in the policy, and a tenant's allowance in its grant), and what it exposes is judged by the same
     floors and bind checks;
   - **label:** a container in `docker ps -a` carries a valid `com.docker.compose.project`,
     and `…project.working_dir` names a directory beneath a projects root, at any depth.
@@ -1829,8 +1806,8 @@ Every compose invocation, whatever the op or verb, is preceded by the **pre-chec
 compose itself reads (below). `compose.run` then runs the full bind check for the
 container-creating verbs: `up` and `rebuild`, including their per-service forms.
 `compose.config` runs the same steps and only reports. Both are one function,
-`compose::bind::check`, which judges a list of host paths and returns a verdict for each;
-`hlctrl policy audit` reads those verdicts through `compose.config`.
+`compose::bind::check`, which judges a list of host paths into classed findings, and
+`compose::decide::decide`, which gives each its verdict for the request's role (§10.3).
 
 With the op's project lock held (EX for `compose.run`, SH for `compose.config`):
 
@@ -1902,7 +1879,7 @@ refused `invalid_path`.
 
 **Service scope.** A top-level secret, config or include entry is checked with `service =
 null` against the project-level rules. It is also checked once per service that references
-it, with that service's grants.
+it, with that service's allowance for a tenant.
 
 **What compose itself reads.** Compose runs as root, with the project directory as its cwd
 (§6.5), and opens files by path itself, following symlinks, before anything above runs. The
@@ -1924,7 +1901,7 @@ file on the node. The pre-check (step 1) therefore judges `.env`, the `-f` files
 build paths before `up --build`. A raw-YAML value holding `$` is interpolated by compose and
 cannot be judged beforehand: it is refused (`interpolated`).
 
-### 10.3 Profiles and grants
+### 10.3 Host-path rules per caller
 
 **Resolution.** Each `HostPath` is joined to its base and normalized lexically, as compose's
 own `filepath.Join` and `Clean` do. It is then walked from `/` one component at a time
@@ -1937,29 +1914,79 @@ root and every directory from `/` to it is owned by root and not group- or other
 reading it, at most 8 times per path, so the path judged is the real one. Both the lexical
 and the real path are judged.
 
-**Rules, in order** (`compose::bind::check`; the first that decides wins):
+**Classes and verdicts per caller** (`compose::judge`, `compose::decide`). The rules below
+name what each finding is, not whom it refuses. Each finding has one class, from one
+exhaustive match per rule with no wildcard (`judge::class_of` for the fixed rules,
+`judge::floor_class` for the `floor:<id>` ones), so a new rule cannot be added without
+choosing its class. The decider then gives every path its verdict for the request's role
+(§4.7):
+
+| Class | Rules | `admin` | `tenant` |
+|---|---|---|---|
+| Keep | `invalid_path`, `io`, `secrets_interpolation`; a `network_mode: service:` chain that names no service or loops (§10.10) | refused | refused |
+| Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file`, `socket_proxy_unverified` | admitted | refused, whatever the allowance holds |
+| OutOfScope | `container_ref`, `floor:docker_system`, `floor:run_secrets`, `floor:project_dir`, `floor:project_file`, `floor:secret_dir`, `floor:other_project`, `floor:foreign_secret`, `floor:scan_limit`, `outside_project`, `writable_contains_mount`, `writable_contains_compose_file`, `not_allowed`, `socket_proxy_write_not_allowed`; every `capability:*` rule; `unjudged_key`, `volume_driver`, `other_project_volume`, `unowned_volume`, `network_driver`, `other_project_network`, `unowned_network`, `stale_container` | admitted | refused unless the allowance admits the finding's item |
+| InScope | `project_local`, `secrets_delivery`, `socket_proxy:read` | admitted | admitted |
+
+- **Every caller.** `compose::decide::decide` refuses the Keep findings itself, before it
+  looks at the caller; neither role's decider is handed one.
+- **Admin** (`decide::admin`). Everything else is admitted, with no node-policy entry and no
+  grant. The decider takes the entries alone, so no tenant rule, allowance or baseline is
+  reachable from it. Whether the owner is asked first is the server's decision per call,
+  never the helper's; the elevated items (`baseline::item::elevated`) are what it may ask
+  about.
+- **Tenant** (`decide::tenant`). A Strict finding is refused. An OutOfScope finding names
+  its item (`baseline::item::Item`, tagged by `kind`: a bind's real source and `rw`, a
+  capability, a volume, a network, ...) and is refused unless the allowance's `all` entry
+  or the service's own entry admits that item, through the field `Fields::admits_path`
+  (host paths) or `Fields::admits` (capabilities, volumes, networks, drivers) names. The
+  project baseline (items an admin established) is not recorded yet, so a tenant's
+  out-of-scope items are admitted by its allowance alone.
+
+**Reports.** Each verdict is `{service?, kind, path, read_only, allowed, rule}`
+(`compose.config`'s `host_paths`), where `path` is the path made absolute against its base.
+An allowed entry's `rule` is its InScope rule (`project_local`, `secrets_delivery`,
+`socket_proxy:read`) when nothing on its trail reaches outside the project; otherwise
+`admin` for an admin, and `allowance:<field>` (`allowance:binds`, `allowance:networks`,
+...) for a tenant, naming the first allowance field that admitted it. A refused entry's
+`rule` is the rule id. Each violation is `{service?, kind, path, rule, item?}`; `item` is
+present on a tenant's refusal of an out-of-scope item, so the refusal can name the
+allowance field that would admit it, and absent where no allowance lifts the refusal. The
+`bind_denied` message names the service, the kind, the path and the rule for every
+violation. The unverified-proxy note (`socket_proxy_unverified`) is reported only beside a
+refused mount of the same service.
+
+**Rules, in order** (`compose::bind::check`). Phase A resolves the path (rules 0 and 1's
+resolution, the remote ref); phase B judges its scope (rules 1 to 7); rule 8 runs across
+paths. Phase B records every finding a path crosses, so an OutOfScope finding never hides
+a later Strict one.
 
 0. **Container refs.** A `volumes_from` entry `container:<name>` is `container_ref`: it
    gives the service every mount of a container outside the project, which nothing here
-   can judge.
-1. **Floor.** A path matching `snapshot_dir`, `docker_system` or `run_secrets` (§8) is
-   `floor:<rule id>`, with one exception for `docker_system` (the docker-state exception
-   below).
+   can judge. No allowance field admits it.
+1. **Floor paths.** A path matching `docker_system` or `run_secrets` (§8;
+   `proto::docker_ops::is_bind_floor` names the two) is `floor:<rule id>`. A path with a
+   `.zfs` or `.snapshots` component has no bind rule of its own: a snapshot is read-only,
+   so the source is judged like any other (the snapshot floor of the path guard, §8, still
+   refuses the file ops' writes there).
 2. **The project directory** (§8). A `volume_bind`, `volume_driver_opts`,
    `volume_existing` or `device` equal to the project directory or an ancestor of it is
-   `floor:project_dir`; one equal to a `-f` file or the project's `.env` is
-   `floor:project_file`.
+   `floor:project_dir`; a **writable** one equal to a `-f` file or the project's `.env` is
+   `floor:project_file`. A read-only mount of one cannot change the next render, and is
+   the project's own.
 3. **Secrets and other projects** (§8). Under each `projects: true` root, for every kind:
    - a path inside a `secrets` directory (any case) at any depth below `<root>/<dir>`, for
-     any `<dir>`, is allowed for
+     any `<dir>`, is in scope for
      `env_file`, `secret_file` and `config_file` (`secrets_delivery`), the kinds that
-     deliver a file into a container, when it is a regular file reached with no symlink at
-     all, and otherwise refused (`symlink`, `not_regular_file`) — except that an optional
-     `env_file` (`required: false`) may be missing, since compose then skips it;
+     deliver a file into a container, when it lies in the project's own top-level
+     `secrets/` and is a regular file reached with no symlink at all, and otherwise
+     `symlink` or `not_regular_file` — except that an optional `env_file`
+     (`required: false`) may be missing, since compose then skips it. Delivery from any
+     other `secrets/` directory is `floor:foreign_secret`, which no allowance field admits;
    - for `include_env_file` and `dotenv`, the files compose interpolates from, it is
-     `secrets_interpolation`: an interpolated value can be rendered into any field,
-     including a host path, and host paths leave the helper (`compose.config`'s
-     `host_paths`, `bind_denied`'s message and `data.violations`, `hlctrl policy audit`);
+     `secrets_interpolation` (Keep, every caller): an interpolated value can be rendered
+     into any field, including a host path, and host paths leave the helper
+     (`compose.config`'s `host_paths`, `bind_denied`'s message and `data.violations`);
    - for every other kind, `label_file` included (labels are public), it is
      `floor:secret_dir`;
    - another project's top-level directory `<root>/<dir>`, or a compose file (the four names
@@ -1973,62 +2000,74 @@ and the real path are judged.
      found is `floor:secret_dir`; a walk that cannot finish is `floor:scan_limit`.
      The walk also stops when 256 directories are queued (`SCAN_FDS_MAX`);
    - a path at or above another known project's `secrets/` (a project that is also a group
-     can lie above a nested one) is `floor:secret_dir` unless a `contains_secrets` profile
-     applies; the project's own `secrets/` is not counted;
+     can lie above a nested one) is `floor:secret_dir`; the project's own `secrets/` is not
+     counted;
 
    File names are not judged: a bound directory holding `acme.json` or `*.key` is decided by
    the rules below, as is a path beneath another project's directory and outside its
    `secrets/`.
 4. **Build context of the project directory.** A `build_context` or `additional_context`
    equal to the project directory is `floor:secret_dir` when the project has a `secrets`
-   entry. `.dockerignore` is not consulted.
+   entry. `.dockerignore` is not consulted. No allowance field admits it.
 5. **Compose-read files.** An `include` or `extends` path not strictly inside the project
-   directory is `outside_project`: the helper reads those files to find what they name, and
-   reads only beneath the project directory. An `env_file`, `include_env_file`,
-   `label_file`, `include`, `extends`, `compose_file` or `dotenv` reached through any symlink is `symlink`; an existing
-   `compose_file` or `dotenv` that is not a regular file is `not_regular_file`.
-6. **Allow.**
+   directory is `outside_project` (no allowance field admits it): the helper reads those
+   files to find what they name, and reads only beneath the project directory. An
+   `include` or `extends` that is not a plain local path is `remote_include`. An
+   `env_file`, `include_env_file`, `label_file`, `include`, `extends`, `compose_file` or
+   `dotenv` reached through any symlink is `symlink`; an existing `compose_file` or
+   `dotenv` that is not a regular file is `not_regular_file`.
+6. **Scope.** In scope:
    1. `project_local`: strictly beneath the project directory (a kind other than the mount
       kinds may also be the directory itself).
-   2. `bind_allow`: the kind is not `device`, and the real path is at or beneath a
-      `bind.allow` entry.
-   3. `socket_proxy:<read|write>`: the service is a **vetted socket proxy** (below), the
-      kind is `volume_bind`, `volume_driver_opts` or `volume_existing`, and the path is the
-      docker socket (`/var/run/docker.sock` or `/run/docker.sock`, matched as a profile entry
-      is). A `read` proxy needs no policy line; a `write` proxy needs its
-      `project/service`, or its bare `project`, in `bind.write_proxies`.
-   4. `class:<name>`: a class in `bind.classes` covers the path, as written, by its real
-      path, or by the real path of one of the class's fixed paths. `gpu` applies to the
-      `device` kind only; `host-metrics` and `host-logs` to `volume_bind`,
-      `volume_driver_opts` and `volume_existing` only, and need the mount read-only, or the
-      rule is `read_only_required:<class>`.
-   5. `profile:<name>`: an entry of a profile that applies covers the path (exact match, or
-      subtree for an entry ending in `/**`), as written, by its real path, or by the entry's
-      own real path (`/var/run/docker.sock` covers `/run/docker.sock`):
-      - devices match `devices`; every other kind matches `sources`;
-      - the profiles that apply are `global_profiles`, plus `grants[<project>]`, plus
-        `grants[<project>/<service>]`;
-      - when every matching profile has `read_only: true`, a mount kind must be read-only,
-        or the rule is `read_only_required:<profile>`.
-7. Otherwise, `socket_proxy_write_not_allowed` for a write-tier proxy's socket that no
-   profile admitted, else the first `read_only_required:<class or profile>`, else
-   `not_allowed`.
+   2. `socket_proxy:read`: the service is a **vetted socket proxy** (below) of the read
+      tier, the kind is `volume_bind`, `volume_driver_opts` or `volume_existing`, and the
+      path is the docker socket (`/var/run/docker.sock` or `/run/docker.sock`).
 
-**Bind classes** (`policy::classes`). Compiled in; a node enables them by name, and they
-apply to every project and service on it. Matching is component by component in code: there
-is no wildcard beyond what the table shows.
+   The docker socket mounted by a vetted proxy of the write tier is
+   `socket_proxy_write_not_allowed` (item `socket_proxy`, elevated); any other path is
+   `not_allowed`.
+7. **Tenant allowance.** For a tenant the decider admits an out-of-scope path by the
+   allowance:
+   - `binds`: an entry `{source, mode}` covers the source and everything beneath it, as
+     written, by the path's real path, or by the entry's own real path
+     (`/var/run/docker.sock` covers `/run/docker.sock`); its `mode` must admit the mount's
+     (`rw` admits `ro`; a writable mount needs `rw`);
+   - `bind_classes` (`policy::classes::BindClass`, table below): `gpu` admits devices
+     only, the others read-only non-device mounts only;
+   - `devices`: a device node by its lexical or real path;
+   - `socket_proxy: write`: a write-tier vetted proxy's socket.
+
+   The host-path secret checks (`floor:secret_dir`, `floor:scan_limit`,
+   `floor:project_dir`, `writable_contains_mount`, `writable_contains_compose_file`) are
+   never lifted by the item alone: only `secret_mounts` does, through the wide trail
+   (below). `floor:docker_system` is lifted only by the `docker_state` class, and no
+   allowance field lifts `floor:run_secrets`, a writable `floor:project_file`,
+   `container_ref`, `floor:foreign_secret` or `outside_project`.
+8. **Across paths.** A path rules 0 to 7 admit is still refused (to a tenant) when it is a
+   writable mount (`volume_bind`, `volume_driver_opts`, `volume_existing` without `:ro`)
+   whose lexical or real path is or contains a file compose reads (a `-f` file, `.env`,
+   and every `include`, `extends`, `env_file`, `label_file` and include `env_file` the
+   pre-check found or the render names): `writable_contains_compose_file`; or strictly
+   contains another mount source of the same check (a mount, or a `secret_file` or
+   `config_file`, which compose bind-mounts): `writable_contains_mount`. Two mounts of the
+   same source are not refused.
+
+**Bind classes** (`policy::classes`). Compiled in; a tenant's allowance names them in
+`bind_classes`. Matching is component by component in code: there is no wildcard beyond
+what the table shows.
 
 | Class | Kinds | Paths | Mount |
 |---|---|---|---|
 | `gpu` | `device` | `/dev/dri` and beneath, `/dev/kfd`, `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset`, `/dev/nvidia<digits>`, `/dev/nvidia-caps` and beneath | read-write |
-| `host-metrics` | non-device mounts | exactly `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`, `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile` | read-only |
-| `host-logs` | non-device mounts | exactly `/var/log/journal` | read-only |
+| `host_metrics` | non-device mounts | exactly `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`, `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile` | read-only |
+| `host_logs` | non-device mounts | exactly `/var/log/journal` | read-only |
+| `docker_state` | non-device mounts | docker's image or container state (below) | read-only |
 
 No class names a raw block device (`/dev/sd*`, `/dev/nvme*`, `/dev/disk/**`, …) or the
-docker socket; those stay single-service profile grants.
+docker socket; a tenant needs those in `devices` or `binds`.
 
-**Vetted socket proxy** (`compose::proxy`, `compose::bind::check_with`). A service of the
-rendered config is one when all of these hold:
+**Vetted socket proxy** (`compose::proxy`, `compose::bind::check_with`). For every caller,
+a service of the rendered config is one when all of these hold:
 
 - its `image` repository, with the tag and digest removed and compared case-insensitively,
   is `tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`, and its registry is
@@ -2054,64 +2093,48 @@ Its tier comes from the rendered service; one that cannot be determined is `writ
 The facts (`extract::ServiceFacts`) never leave the helper: the rendered environment can
 hold interpolated secrets. The pre-check (`compose::bind::check`) has no service facts, so
 no service is a proxy there; its paths are never mounts. Any other service mounting the
-socket is judged by rules 6.1, 6.2, 6.4 and 6.5 like any path. The image is matched by
-name: the helper does not verify the image's content.
+socket is judged by rules 6 and 7 like any path. The image is matched by name: the helper
+does not verify the image's content, so for a **tenant's** run it pins it
+(`compose::pin_candidates`, `compose::image`; the mechanics are in
+`docs/operation-safety-architecture.md` §8.5): no service of the project may build an image
+of the proxy's repository, the run pulls the tag and runs the digest the registry served,
+and a render that does not show the pin is no vetted proxy (`socket_proxy_unverified`,
+Strict, beside the socket's refusal). An **admin's** run pins and pulls nothing.
 
-**Whole-pool exception** (`contains_secrets`, §5.2). A `volume_bind`, `volume_driver_opts`
-or `volume_existing` mount covered by the `sources` of a `contains_secrets` profile granted
-to the scope's own `project/service` key, and read-only unless that profile is not
-`read_only`, skips three checks: the ancestor half of rule 2 (it may contain the project
-directory, though not equal it or one of its files), the scan of rule 3 (it may contain a
-`secrets` directory below `<root>/<dir>`, and `scan_limit` does not apply) and rule 3's
-check against other known projects' `secrets/` (it may lie above a nested project's
-`secrets/`, existing or not). Rule 1, the rest of rules 2 and 3 (inside a `secrets/`
-directory, another project's directory and files) and rules 4 and 5 still apply. The
-verdict is `profile:<name>`. A device, a build context or any other kind gets no exception,
-nor does a read-write mount under a `read_only` profile: that mount is judged by the rules
-as if the profile were not there, so a floor refuses it first and otherwise it is
-`read_only_required:<name>`. With `kopia/kopia: [backup]` (`read_only`), `kopia` may bind
-`/pool1:ro`; the same bind read-write, or `/pool1:ro` from any other service, is refused.
-With `ctl/manager: [boxes]` (not `read_only`, sources `<data>/boxes/**`), `manager` may bind
-`<data>/boxes` read-write although each box below it is a discovered project with a nominal
-`secrets/`; any other service, or the same profile granted to the bare project, may not. A
-read-write grant lets that service write anywhere under its sources, other projects'
-directories and the `secrets/` directories inside them included: it is for a service whose
-handling of secrets has been reviewed.
+**Secret mounts** (tenant). A `volume_bind`, `volume_driver_opts` or `volume_existing`
+mount the allowance admits by `binds`, with `secret_mounts` set in the same allowance, is
+judged by its **wide trail**, which skips four checks: the ancestor half of rule 2 (it may
+contain the project directory, though not equal it or one of its files), the scan of
+rule 3 (it may contain a `secrets` directory below `<root>/<dir>`, and `scan_limit` does
+not apply), rule 3's check against other known projects' `secrets/` (it may lie above a
+nested project's `secrets/`, existing or not) and rule 8 (it may contain other mounts'
+sources). Rule 1, the rest of rules 2 and 3 (inside a `secrets/` directory, another
+project's directory and files) and rules 4 and 5 still apply. A device, a build context or
+any other kind gets no exception, nor does a mount admitted by anything but `binds`. With
+`binds: [{source: /pool1, mode: ro}]` and `secret_mounts`, a backup service may bind
+`/pool1:ro`; the same bind read-write is refused. A read-write entry lets that service
+write anywhere under its source, other projects' directories and the `secrets/`
+directories inside them included: it is for a service whose handling of secrets has been
+reviewed.
 
-**Docker-state exception** (`docker_state`, §5.2). Rule 1's `docker_system` floor
-(`/**/docker/system/**`, docker's own data root) is set aside for one path when all of these
-hold: the kind is `volume_bind`, `volume_driver_opts` or `volume_existing`; the mount is
-read-only; both the lexical and the real path lie in docker's image or container state
-(every `docker/system` pair of components is followed by `image` or `containers`); and a
-`sources` entry of a `docker_state` profile granted to the scope's own `project/service`
-key covers the path. Only `docker_system` is set aside: `snapshot_dir`, `run_secrets` and
-rules 2 to 5 still apply, and an untrusted symlink is refused by the resolution first. The
-verdict is `profile:<name>` of that profile. Anything else under `docker/system`
-(`volumes`, `overlay2`, `buildkit`, `network`, `plugins`, `swarm`, `tmp`, the `system`
-directory itself), a read-write mount, a device, or another service stays
-`floor:docker_system`. This is the only way a `docker/system` path is ever mountable. It
-exists because a log collector (alloy) tails the per-container log files under
-`containers/`, and a container-metrics collector reads the image and container metadata
-there to attribute metrics when docker runs on the ZFS graph driver; both need read access
-only, and only for the one service granted it.
+**Docker state** (tenant). Rule 1's `docker_system` floor (`/**/docker/system/**`, docker's
+own data root) is set aside for one path when all of these hold: the kind is
+`volume_bind`, `volume_driver_opts` or `volume_existing`; the mount is read-only; both the
+lexical and the real path lie in docker's image or container state
+(`policy::is_docker_state_path`: every `docker/system` pair of components is followed by
+`image` or `containers`); and `docker_state` is in the allowance's `bind_classes`. Only
+`docker_system` is set aside: rules 2 to 5 still apply, and an untrusted symlink is refused
+by the resolution first. The verdict is `allowance:bind_classes`. Anything else under
+`docker/system` (`volumes`, `overlay2`, buildkit, `network`, `plugins`, `swarm`, `tmp`, the
+`system` directory itself), a read-write mount or a device stays `floor:docker_system` for
+the tenant. It exists because a log collector (alloy) tails the per-container log files
+under `containers/`, and a container-metrics collector reads the image and container
+metadata there to attribute metrics when docker runs on the ZFS graph driver; both need
+read access only.
 
-Grants, classes and write-proxy opt-ins live **only** in the policy. No compose label or
-field can grant anything (a proxy's image and settings only decide whether the policy's
-proxy rule applies), and nothing in rule 6 can widen rules 0 to 5 beyond the whole-pool
-and docker-state exceptions: symlink and floor refusals win over every class and proxy.
-
-Each verdict is `{service?, kind, path, read_only, allowed, rule}` (`compose.config`'s
-`host_paths`), where `path` is the path made absolute against its base. An allowed path's
-`rule` is `project_local`, `bind_allow`, `secrets_delivery`, `socket_proxy:<read|write>`,
-`class:<name>` or `profile:<name>`. Each violation is
-`{service?, kind, path, rule}`, where `rule` is one of `not_allowed`, `symlink`,
-`not_regular_file`, `interpolated`, `secrets_interpolation`, `outside_project`,
-`container_ref`, `invalid_path`, `io`, `read_only_required:<class or profile>`,
-`socket_proxy_write_not_allowed` or `floor:<id>` (`snapshot_dir`, `docker_system`,
-`run_secrets`, `secret_dir`, `other_project`, `scan_limit`, `project_dir`,
-`project_file`). The capability verdicts of §10.10 share this shape (kind `capability`,
-allowed rule `compose_grant`, refusals `capability:<class>`) and the same list. The
-`bind_denied` message names the service, the kind, the path and the rule for every violation.
+Nothing in a compose file can widen a tenant's allowance (a proxy's image and settings only
+decide whether the proxy rule applies), and no allowance lifts a Strict finding: symlink
+and resolution refusals win over every class, proxy and `binds` entry.
 
 **The race.** `config` and the verb read the files separately. Every writer that goes
 through the helper is excluded by the project lock. A root shell, or `hlctrl-deploy` acting
@@ -2198,8 +2221,9 @@ $DOCKER exec [-i] [-u <user>] [-w <workdir>] -- <full id> <argv…>
   (`inspect::secret_env_names`). `scrub_env` and `redactions` change the op's schema digest, so
   `PrivClient` refuses `docker.exec` against a helper that lacks them; the change is additive, so
   `PROTOCOL` is unchanged.
-- The exec is refused (`denied`, rule `exec_into_privileged`) when the target is privileged
-  (§10.6) and `exec_into_privileged = false`.
+- The exec is refused (`denied`, rule `exec_into_privileged`) when the caller is a tenant
+  whose allowance lacks `exec_privileged` and the target is privileged (§10.6). An admin's
+  exec is never refused this.
 
 ### 10.5.1 `compose.oneshot`
 
@@ -2220,7 +2244,8 @@ $DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>�
 - Every flag is a static fragment; no request field reaches a volume, port, env, env file,
   entrypoint, label, build, detach, TTY or privilege flag. The `--name` is the helper's own
   (`docker::args::OneshotName`, 8 bytes from `getrandom`), never a request's.
-- With `exec_into_privileged = false`, the rendered service is judged by the §10.6 rules
+- For a tenant whose allowance lacks `exec_privileged`, the rendered service is judged by
+  the §10.6 rules
   (`ops::compose::refuse_privileged_service`): `privileged`, `pid` or `network_mode: host`,
   a listed `cap_add` entry, `devices` or `device_cgroup_rules`, a mount (bind, or named
   volume binding a device) that reaches the socket, a writable mount of a listed host
@@ -2238,7 +2263,7 @@ $DOCKER compose -p <p> --project-directory . -f <file>… [--profile <profile>�
 
 ### 10.6 What "privileged" means
 
-For the exec toggle, a container is privileged when **any** of these holds in
+For a tenant's exec (§10.5, §10.5.1), a container is privileged when **any** of these holds in
 `docker inspect`:
 
 - `HostConfig.Privileged == true`;
@@ -2263,10 +2288,10 @@ A mount source the walk cannot judge (an untrusted symlink on the way, an I/O er
 neither: it does not make the container privileged, and is listed in `unjudged_mounts`.
 
 `docker.container_inspect` returns this as `privileged: bool` and `unjudged_mounts:
-[path]`. With `exec_into_privileged = false`, `docker.exec` refuses a privileged target
-(`denied`, rule `exec_into_privileged`) and a target with unjudged mounts (`denied`, rule
-`exec_into_privileged`, reason `unjudgeable_mount`, with the `mounts`); with `true`, both
-are allowed.
+[path]`. For a tenant whose allowance lacks `exec_privileged`, `docker.exec` refuses a
+privileged target (`denied`, rule `exec_into_privileged`) and a target with unjudged mounts
+(`denied`, rule `exec_into_privileged`, reason `unjudgeable_mount`, with the `mounts`); with
+`exec_privileged`, and for an admin, both are allowed.
 
 ### 10.7 Registry credentials
 
@@ -2296,106 +2321,61 @@ The client is `hlctrl_compose::registry`:
   secrets. Unset, every lookup is anonymous. Set but unreadable or malformed, every
   staleness check fails with `config`.
 
-### 10.9 `hlctrl policy audit`
+### 10.9 Retired node-policy compose keys
 
-`hlctrl policy audit (--node <n> | --all-nodes)` drafts a node's `bind:` mapping from what its
-projects mount. It adds no helper op and never writes a policy; it reads the verdicts of the
-one bind check (§10.2) through `compose.config`, so it cannot disagree with enforcement.
+Node policy holds no compose content rule and nothing per caller. The keys that once held
+per-project allowlists are retired (§5.2 "Retired keys"): they load, are ignored, and each
+yields a `PolicyWarning`.
 
-1. Calls `compose.discover`, then `compose.config` (no candidate) for every project, at most 4
-   at a time. `unreachable` fails the node. A project is **not audited** when its call fails
-   with any other helper error (the report carries the full error envelope), when compose
-   did not render it (`ok: false`; the pre-check's refusals are still listed), or when a
-   path could not be judged (`io`, a transient error). Every directory in
-   `compose.discover`'s `skipped` is reported with its reason; `hidden` and `ignored` are
-   informational, any other reason (`unopenable`, `no_project_name`, `bad_name`,
-   `not_utf8`) is a project that was not audited.
-2. Keeps every `host_paths` entry with `allowed: false` (the refused ones).
-3. Takes the node-level settings first, and drafts no grant for what they cover:
-   - a `not_allowed` path a bind class would admit (`policy::classes`, matched on the path
-     as reported: `gpu` for a `device`; `host-metrics` or `host-logs` for a read-only
-     non-device mount) adds that class to `classes`;
-   - a `socket_proxy_write_not_allowed` refusal adds its `project/service` to
-     `write_proxies`;
-   - a read-only, non-device mount refused `floor:docker_system` whose path is docker's
-     image or container state (`policy::is_docker_state_path`) is drafted into a
-     `<key>-docker-state` profile (`read_only: true`, `docker_state: true`) granted to that
-     `project/service` only. A read-write one is ungrantable with that reason.
-4. Sorts each remaining refusal. It is **grantable** when its `rule` is `not_allowed`, its path has no
-   control character and no `secrets` component (any case), its `project/service` (or bare
-   `project`, for an entry with no service) is a valid grant key, and its path is a valid
-   `Exact` `HostPathEntry` (its last component is not `**`; a device must lie under
-   `/dev`). Every other refusal is **ungrantable**: a `floor:*` rule, `symlink`,
-   `not_regular_file`, `interpolated`, `secrets_interpolation`, `outside_project`,
-   `container_ref`, `invalid_path`, `io`, `read_only_required:<profile>` (the mount needs to be read-only, or a read-write
-   profile granted explicitly), a `capability` refusal (§10.10: only a `compose.grants`
-   entry admits it, and the audit drafts none), or the exclusions above. Ungrantable entries are listed with service, kind, path, rule and reason, and never
-   appear in a profile.
-5. Drafts the grantable ones as the narrowest policy: no `bind.allow`; exact-path entries
-   (never `/**`); a grant to the `project/service` that mounts the path. A path needed by
-   more than one project is a profile `shared-<dev|ro|rw>-<path slug>` granted to each key,
-   unless it is **bespoke** (a raw block device or the docker socket), which is always
-   drafted per key.
-   Otherwise each key gets up to three profiles: `<key>` (read-write sources), `<key>-ro`
-   (sources whose every mount is read-only; `read_only: true`) and `<key>-dev` (devices).
-   A device kind goes under `devices`, every other kind under `sources`; a path used as both
-   is drafted in both. A top-level secret or config file is granted to the bare `project`
-   only, not again to each service that references it.
-6. Marks a bespoke entry (raw block device, docker socket, docker state) with
-   `# BESPOKE: … RISKY: <what it exposes>`, and any other known-risky source with a
-   `# RISKY: <what it exposes>` YAML comment on its entry:
-   `/`, `/etc`, `/proc`, `/sys`, `/root`, `/boot`, `/var/lib/docker`, `/dev`, `/dev/mem`,
-   `/dev/kmem`, `/home`, `/usr`, `/lib/modules`, `/var/lib/containerd`, the docker, containerd
-   and podman sockets, any `*.sock` or `*.socket` under `/run` or `/var/run`, the directories
-   containing them (`/run`, `/var/run`, `/var`, `/var/lib`), raw block devices (`/dev/sd*`,
-   `nvme*`, `vd*`, `xvd*`, `hd*`, `dm-*`, `md*`, `/dev/disk/**`, `/dev/mapper/**`), and
-   anything beneath the subtrees. The flags are judged on the paths as written, not on where
-   symlinks resolve; the YAML header says so.
+| Retired key | Where its content is configured |
+|---|---|
+| `exec_into_privileged` | Nowhere for an admin, who may exec into a privileged container (§10.5); a tenant needs `exec_privileged` in its grant's allowance |
+| `bind` (`allow`, `classes`, `profiles`, `global_profiles`, `grants`, `write_proxies`) | Nowhere for an admin; a tenant's allowance `binds`, `bind_classes`, `devices`, `socket_proxy` and `secret_mounts` (§10.3), or the server's `shared` set |
+| `compose.grants` | Nowhere for an admin; a tenant's allowance capability fields, `volumes`, `networks` and `image` (§10.10) |
+| `compose.networks` | Nowhere for an admin; a tenant's allowance `networks`, or the server's `shared` networks for every grant on the node |
 
-**Output.** YAML on stdout (with `--all-nodes`, one `# ===== node <n> =====` section per node;
-each section parses as a `bind:` mapping on its own, not as one document): a `bind:` mapping with
-`classes` and `write_proxies` first, then the profiles and grants, then the paths that cannot
-be granted as `#` comments. A summary on stderr, including one `exceptions:` line per node:
-the node-level settings (classes and write proxies), the single-service grants (and how many
-are `docker_state`), the project-level grants, and how many of the audited services (those
-compose rendered) need a single-service grant, as a count and a percentage. `--json` (or
-`--output json`) prints
-`{nodes: [{node, host, projects: [{project, ok, error?, error_code?, error_envelope?,
-not_audited?, services, host_paths, allowed, refused: [{service?, kind, path, read_only,
-rule}]}], skipped: [{root, name, reason}], draft: {classes, write_proxies, profiles:
-{<name>: {devices, sources: [{path, risk?, bespoke?}], read_only, docker_state?}}, grants,
-ungrantable}} | {node, error}]}`. The operator merges the draft into any existing `[bind]` by hand: profile
-names can clash.
-
-**Exit status.** 1 when a node, a project or a skipped directory was not audited (the typed
-error code is in the summary and the JSON), else 2 when anything is ungrantable, else 0.
+`meta.policy_get` serves none of them (§11.2).
 
 ### 10.10 Compose capabilities
 
 The bind check judges what a container can reach through host paths. The content check
-(`compose::content::check`) judges what a service sets that widens the container itself.
-It runs in `compose::full_check` right after the bind check, on the same rendered config,
-so `compose.run` (`up`, `rebuild`) and `compose.config` give the same verdict. Its reports
-join the bind check's: `compose.config` lists them in `host_paths`, `compose.run` refuses
-with `bind_denied` for any of them, and `hlctrl policy audit` lists them as ungrantable.
+(`compose::content::check`) judges what a service sets that widens the container itself,
+with no node policy and no caller. It runs in `compose::full_check` right after the bind
+check, on the same rendered config, so `compose.run` (`up`, `rebuild`, `start`, `restart`)
+and `compose.config` give the same verdict from the same decision (§10.3). Its reports join
+the bind check's: `compose.config` lists them in `host_paths`, and `compose.run` refuses
+with `bind_denied` for any refused one.
 
-Each capability a service sets is one report `{service, kind: capability, path, read_only:
-false, allowed, rule}`; a service that sets none gets no report:
+Each capability a service sets is one entry `{service, kind: capability, path, read_only:
+false, allowed, rule}`; a service that sets none gets no report. Every capability is
+OutOfScope, naming its item, except the broken `service:` chain, which is Keep:
 
-| Service sets | `path` | Admitted by grant field | Refused as |
+- **Admin:** every capability is admitted (rule `admin`); only the Keep chain is refused.
+  The elevated items (`baseline::item::elevated`: `privileged`, an unconfining
+  `security_opt`, `pid: host`, the capabilities `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
+  `SYS_RAWIO`) are what the server may ask the owner about; the helper does not ask.
+- **Tenant:** each is refused unless the allowance field in the table names it, from the
+  allowance's `all` entry or the service's own; an admitted one reports
+  `allowance:<field>`.
+
+| Service sets | `path` | Tenant allowance field | Refused as |
 |---|---|---|---|
 | `privileged: true` | `privileged` | `privileged` | `capability:privileged` |
+| a `post_start`/`pre_stop` hook with `privileged: true` | `<hook>[<i>].privileged` | `privileged` | `capability:privileged` |
 | a `cap_add` entry | `cap_add:<entry>` | that name in `cap_add` | `capability:cap_add` |
-| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose chain ends at either | `network_mode:<value>` | `host_network` | `capability:host_network` |
-| `network_mode`: `service:<name>` naming no service of the rendered project, or a chain that loops | `network_mode:<value>` | nothing | `capability:host_network` |
-| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | `host_pid`, `host_ipc`, `host_uts`, `host_cgroup`, `host_userns` | `capability:host_namespace` |
-| a `security_opt` entry holding `unconfined`, or `label=disable` / `label:disable` | `security_opt:<entry>` | `unconfined` | `capability:unconfined` |
-| a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | `device_cgroup_rules` | `capability:device_cgroup_rules` |
-| a `gpus` or `deploy.resources.reservations.devices` entry that names its devices (below) | `<field>:<name>`, one per device | `gpu`, or that name in `devices` | `capability:devices` |
+| `network_mode`: `host`, `container:<name>`, or `service:<name>` whose chain ends at either; an attachment to a network whose docker name is `host` | `network_mode:<value>` | `host_network` | `capability:host_network` |
+| `network_mode`: `service:<name>` naming no service of the rendered project, or a chain that loops | `network_mode:<value>` | nothing: every caller | `capability:host_network` |
+| `pid`, `ipc`, `uts`, `cgroup` or `userns_mode`: `host`, `container:<name>` or `service:<name>` | `<key>:<value>` | the namespace in `host_namespaces` | `capability:host_namespace` |
+| a `security_opt` entry other than `no-new-privileges`, `seccomp=builtin` or `apparmor=docker-default` (`extract::CONFINING_SECURITY_OPTS`) | `security_opt:<entry>` | that entry in `security_opt` | `capability:unconfined` |
+| a `device_cgroup_rules` entry | `device_cgroup_rules:<entry>` | that rule in `device_cgroup_rules` | `capability:device_cgroup_rules` |
+| a `gpus` or `deploy.resources.reservations.devices` entry that names its devices (below) | `<field>:<name>`, one per device | that name in `devices`, or `gpu` | `capability:devices` |
 | any other `gpus` or `deploy.resources.reservations.devices` entry (any device) | the field name | `gpu` | `capability:gpu` |
-| a `devices` entry whose source is not absolute (a CDI name) | `devices:<name>` | `gpu`, or that name in `devices` | `capability:devices` |
+| a `devices` entry whose source is not absolute (a CDI name) | `devices:<name>` | that name in `devices`, or `gpu` | `capability:devices` |
 | a `runtime` other than `runc` (`nvidia`, ...) | `runtime:<value>` | `gpu` | `capability:gpu` |
 | a `group_add` entry | `group_add:<entry>` | that entry in `group_add` | `capability:group_add` |
+| an `annotations` key | `annotations:<key>` | `annotations` | `capability:annotations` |
+| a `logging` driver other than `extract::LOCAL_LOG_DRIVERS`, or an option outside its driver's harmless ones | `logging.driver:<d>`, `logging.options.<key>` | the driver in `log_drivers` (an option: any `log_drivers` entry) | `capability:logging` |
+| a negative `oom_score_adj`, `oom_kill_disable: true` | `oom_score_adj:<n>`, `oom_kill_disable` | `oom` | `capability:oom` |
 
 **Device requests.** Each entry of `gpus` and of `deploy.resources.reservations.devices`
 (`{driver, count, device_ids, capabilities, options}`) is judged on its own. It names its
@@ -2404,55 +2384,60 @@ of `cdi`, `nvidia` or none (docker picks the `nvidia` driver for the `gpu` capab
 its names are then each id as written for `cdi`, and `nvidia.com/gpu=<id>` otherwise, the
 CDI name the NVIDIA toolkit gives that GPU. Any other entry asks for any device: `count:
 all` or `-1`, a positive `count`, no `device_ids`, another driver, `options`, or a shape
-the check does not read (`gpus: all` is one such entry). A named device is admitted by
-the grant's `gpu` or by the exact name in its `devices`; any-device entries and a
-`runtime` only by `gpu`. `capabilities` is not judged: it selects driver features, not
-devices.
+the check does not read (`gpus: all` is one such entry). For a tenant a named device is
+admitted by the exact name in `devices` or by `gpu`; any-device entries and a `runtime`
+only by `gpu`. `capabilities` is not judged: it selects driver features, not devices.
 
 Sharing another container's namespace (`container:<name>`, any container on the node) is
-judged exactly as sharing the host's, with the same grant field and rule: the content check
-does not follow that container, which may itself share the host's. A `network_mode:
+judged exactly as sharing the host's, with the same allowance field and rule: the content
+check does not follow that container, which may itself share the host's. A `network_mode:
 service:<name>` (as compose renders it) is followed through the rendered project's chain of
 `network_mode: service:` values. A chain that ends at a service with a network of its own is
 no capability and gets no report. A chain that ends at a `host` or `container:` network is
-judged as if the sharing service had set that value itself: it needs that service's own
-`host_network` grant (and its own `image` pin, if the grant has one); a grant on a service
-further along the chain admits only that service. A chain that names a service the rendered
-project does not have, or loops, is refused whatever the grant. A `service:<name>` value of
-`pid`, `ipc`, `uts`, `cgroup` or `userns_mode` is always judged like `host`, whatever it
-names: sharing another container's process, IPC or user namespace reaches that container's
-processes and, through `/proc`, its filesystem, so the sharing service needs its own matching
-grant. An empty or `runc` `runtime` is the default and is not reported.
-A list entry that is not a string is reported as its JSON text, and a field that is not a
-list counts as one entry, so an unexpected shape is still refused. A `devices` entry with an
-absolute source is not here: it is a host path the bind check judges (§10.3, the `gpu`
-class and profile `devices`). A per-service allowlist of exact device nodes is a profile
-listing them in `devices`, granted to that `project/service` in `bind.grants`, with `gpu`
-left out of `bind.classes` (the class admits its nodes to every project).
+judged as if the sharing service had set that value itself: for a tenant it needs that
+service's own `host_network` (and its own `image` pin, if its allowance has one); an
+allowance for a service further along the chain admits only that service. A chain that
+names a service the rendered project does not have, or loops, is refused for every caller.
+A `service:<name>` value of `pid`, `ipc`, `uts`, `cgroup` or `userns_mode` is always judged
+like `host`, whatever it names: sharing another container's process, IPC or user namespace
+reaches that container's processes and, through `/proc`, its filesystem. An empty or `runc`
+`runtime` is the default and is not reported. A list entry that is not a string is
+reported as its JSON text, and a field that is not a list counts as one entry, so an
+unexpected shape is still judged. A `devices` entry with an absolute source is not here: it
+is a host path the bind check judges (§10.3: `devices`, or the `gpu` class).
 
-**Grants.** Only `compose.grants` in node policy (§5.2) admits a capability, and only for
-the exact `project/service` its key names. There is no project-wide grant (the load refuses
-a bare-project key), no global grant, no wildcard and no flag that admits everything. An
-allowed capability's rule is `compose_grant`. A grant admits exactly what it lists: a
-`cap_add` entry matches a granted name as docker reads it (any case, with or without
-`CAP_`), so granting `NET_ADMIN` admits `cap_net_admin` but not `SYS_ADMIN`, and `ALL`
-matches no grant; a `group_add` entry must equal a granted one (compose renders a numeric
-`group_add` as its decimal text, and the policy may write it quoted or as a YAML integer);
-a named device must equal a `devices` entry. The grant lives in the node
-policy the controller cannot write: no MCP grant token or tool argument carries or widens it.
+**Matching (tenant).** The allowance admits exactly what it lists: a `cap_add` entry
+matches an allowance name as docker reads it (any case, with or without `CAP_`), so
+`NET_ADMIN` admits `cap_net_admin` but not `SYS_ADMIN`, and `ALL` matches nothing (an
+allowance cannot name it); a `group_add` entry must equal an allowance entry (compose
+renders a numeric `group_add` as its decimal text); a named device must equal a `devices`
+entry. The allowance is the server's (§4.7); no tool argument carries or widens it.
 
-**Pinned image.** A grant with `image` admits nothing unless the service's rendered `image`
-equals it exactly and the service has no `build` section; every capability the grant would
-otherwise admit is then `capability:image_mismatch`. Capabilities the grant does not list
-keep their own refusal.
+**Volumes and networks.** `content::volumes` names the named volumes a service mounts that
+are not its project's own (`other_project_volume`, `unowned_volume`; a tenant's `volumes`,
+by name and mode) and the volume definitions whose driver or options are not judged
+(`volume_driver`; a tenant's `volume_drivers`, `nfs` or `cifs`, for a `local` volume of
+that type); `content::networks` the existing networks a service attaches to that are not
+its project's own or not a plain bridge (`network_driver`, `other_project_network`,
+`unowned_network`; a tenant's `networks`, by name, which also admits the network's driver).
+All are admitted for an admin.
 
-**Residual risk.** The compose file is writable through the file ops, so whoever drives the
-controller can change a granted service's command, environment or mounts (the mounts are
-still bind-checked), or point its image elsewhere. The pinned `image` is the mitigation for
-the last: pin a digest (`name:tag@sha256:<hex>`), since a tag can be repushed. A granted
-capability in `PRIVILEGED_CAPS` (`policy::caps`, the set §10.6 reads), or `privileged`, a
-host PID or network namespace, makes the running container privileged for §10.6, so
-`docker.exec` into it follows `exec_into_privileged`.
+**Pinned image** (tenant). An allowance with `image` admits nothing unless the service's
+rendered `image` equals it exactly and the service has no `build` section (every item the
+allowance would admit is then `capability:image_mismatch`), and the image qualifies: no
+service of the project builds an image of its repository, and the run pins it as it pins a
+vetted proxy (§10.3), pulling the tag and running the digest the registry served through a
+helper-owned override file (`compose::image`, `compose::pin_candidates`), or each such item
+is `capability:image_unverified`. Items the allowance does not list keep their own refusal.
+Only a tenant's run pins; an admin's pins and pulls nothing.
+
+**Residual risk.** The compose file is writable through the file ops, so a tenant can
+change the command, environment or mounts (the mounts are still bind-checked) of a service
+its allowance admits items for, or point its image elsewhere. The pinned `image` is the
+mitigation for the last. An admitted capability in `PRIVILEGED_CAPS` (`policy::caps`, the
+set §10.6 reads), or `privileged`, a host PID or network namespace, makes the running
+container privileged for §10.6, so a tenant's `docker.exec` into it needs
+`exec_privileged`.
 
 ## 11. Operation catalogue
 
@@ -2496,14 +2481,14 @@ host PID or network namespace, makes the running container privileged for §10.6
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `meta.hello` | none | §4.6 | - | - | `PrivClient::hello` (`crates/hlctrl-core/src/priv_client.rs`), cached per pooled session and checked before every other call (§4.6), and called by `check_nodes` (`crates/hlctrl-cli/src/privileges.rs`) for `hlctrl privileges` (`Cmd::Privileges`, `crates/hlctrl-cli/src/main.rs`) | native | Read-only |
-| `meta.policy_get` | none | `{digest, roots: {name: {path, projects}}, fs: {allow_paths, block_paths, allow_datasets, block_datasets, redact}, bind, exec_into_privileged, peer_uid}` | - | - | `PrivClient::policy` (`crates/hlctrl-core/src/priv_client.rs`), which feeds `build_guard` (`crates/hlctrl-core/src/node_policy.rs`), `check_path` (`crates/hlctrl-core/src/files/target.rs`) and `build_storage_report` (`crates/hlctrl-core/src/fs/report.rs`) | native | Read-only. The controller redacts block lists before an agent sees them (§5.5) |
+| `meta.policy_get` | none | `{digest, peer_uid, roots: {name: {path, projects}}, fs: {allow_paths, block_paths, allow_datasets, block_datasets, redact}, compose?: {pull_budget_secs}}` (`PolicyGetResult`; `compose` omitted when the node sets no budget; no retired key) | - | - | `PrivClient::policy` (`crates/hlctrl-core/src/priv_client.rs`), which feeds `build_guard` (`crates/hlctrl-core/src/node_policy.rs`), `check_path` (`crates/hlctrl-core/src/files/target.rs`) and `build_storage_report` (`crates/hlctrl-core/src/fs/report.rs`) | native | Read-only. The controller redacts block lists before an agent sees them (§5.5) |
 
 `policy.sync` is the one op served when the current policy is broken, so a bad push can be
 repaired by a good one. It is registered outside the policy-dependent runtime, as `lock.*` is.
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
+| `policy.sync` | none | `{digest, warnings?}` (`digest`: `sha256:<hex>` of the node's policy file as read back after the checkout; `warnings`: one `{key, message}` per retired key the synced policy sets (§5.2), also logged to the journal, omitted when there is none) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
 `helper.update` and `helper.update_status` serve the helper's own binary. Both are registered
 in the policy-dependent runtime, so a broken policy makes them unavailable like any other op.
@@ -2896,7 +2881,7 @@ container that exits between the two is left out; docker being absent is
 | `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}` | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}]}`; `rule` is the rule that allowed or refused the path (§10.3). When the pre-check refuses, compose is not run: `ok` is false and `host_paths` holds the pre-check's verdicts | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --format json`, cwd `<fd:dir>` (§6.5). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up` and `rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target refusal stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
-| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then the privileged judgement of the rendered service under `exec_into_privileged = false`; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target refusal stays on the controller |
+| `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target refusal stays on the controller |
 | `compose.ps` | `project` | `[{name, service, state, image}]` | - | - | `check_project_with` (`crates/hlctrl-compose/src/checker.rs`), via `homelab_check` and `hlctrl compose check` (`check_report`, `crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… ps -a --format json`, cwd `<fd:dir>` (§6.5) | Read. The pre-check (§10.2 step 1) runs first. Both output shapes are read: one JSON array (older compose) or one object per line |
 
 **Compose's stderr is redacted** (`compose::redact`). compose reads every `env_file` itself,
@@ -3167,7 +3152,7 @@ adds them. The ops they expose:
 - per-service compose verbs (`services` on `homelab_compose`);
 - `lock.status`.
 
-The CLI gains the matching subcommands, plus `hlctrl lock-status` and `hlctrl policy audit`.
+The CLI gains the matching subcommands, plus `hlctrl lock-status`.
 The approval tiers for the new mutating tools are set per
 [operation-safety-architecture.md](../operation-safety-architecture.md) §6.
 
@@ -3378,7 +3363,8 @@ the release's `.sha256` file and not the signature.
 ### 14.1 Unit tests (in `hlctrl-priv`)
 
 - **Policy:** every field's validation; every §5.4 refusal (with injected stat results);
-  unknown keys; undefined profiles; forbidden roots, including descendants of `/etc`.
+  unknown keys; the retired keys loading with one warning each; forbidden roots, including
+  descendants of `/etc`.
 - **Newtypes:** `RelPath`, `SnapshotName` (`%`, `,`, `@` and `#` refused), `Account`,
   `ContainerRef`, `Since`, `ImageRef`, the exec `user` spec.
 - **Ownership:** defaults (§7.3) for every parent mode, including setgid and sticky parents;
@@ -3386,10 +3372,12 @@ the release's `.sha256` file and not the signature.
 - **Bind:** extraction from fixture `compose config --format json` outputs and raw YAML,
   covering every kind in §10.2, long and short volume syntax, relative and absolute paths;
   the §10.3 rules as one table (`compose::bind::tests::the_table`) against a fake
-  filesystem; each bind class (admitted, refused, read-only enforced, floors and symlinks
-  still winning), the vetted socket proxy (each disqualifier, read and write tiers, the
-  opt-in) and the docker-state exception against the same fake (`compose::bind::tests`,
-  `compose::proxy::tests`, `policy::classes::tests`); YAML tags (`!override`, `!reset`, an unknown one); the pre-check's base
+  filesystem; the verdicts per role (`compose::decide::tests`): each bind class as a
+  tenant allowance (admitted, refused, read-only enforced, Strict findings still winning),
+  the vetted socket proxy (each disqualifier, read and write tiers, the write tier as an
+  allowance), the docker-state class and `secret_mounts`, and the admin admitting every
+  out-of-scope finding (`compose::bind::tests`, `compose::proxy::tests`,
+  `policy::classes::tests`); YAML tags (`!override`, `!reset`, an unknown one); the pre-check's base
   directories (`-f sub/override.yml` with `env_file: ../x.env`, include with and without
   `project_directory`, an extends chain); the host-path walk against a tempdir, a trusted
   symlink followed (`/bin → usr/bin` where merged-/usr applies), and the `secrets/` scan
@@ -3397,7 +3385,7 @@ the release's `.sha256` file and not the signature.
   container); the stderr redaction; a socket directory counting as privileged.
 - **Docker and compose ops:** every op through the real server against a fake `docker`
   script (`Programs::for_tests`) that logs each argv and cwd: exact argv per op, the
-  `exec_into_privileged` refusal, `bind_denied` before the verb runs, the pre-check stopping
+  tenant's `exec_into_privileged` refusal, `bind_denied` before the verb runs, the pre-check stopping
   every verb (following include and extends), a probed override file, `volume_existing`
   from `docker volume ls`/`inspect`, candidate copies, that `compose.config` never returns a
   rendered value, and that a secret value quoted by compose's stderr never reaches any
@@ -3451,8 +3439,8 @@ below runs through the real relay channel, as `hlctrl`.
    `secrets/` shows names and sizes only. Renaming `secrets/x` to `x.txt` is refused.
 6. `compose.run up` with a bind of `/etc`, a `driver_opts` bind volume of `/root`, an
    `env_file: /etc/shadow`, an `include` of `/etc/x.yaml`, a build context of `/`, and a
-   device `/dev/sda`: each is refused with service, path and rule named. A granted profile
-   admits its paths.
+   device `/dev/sda`: each is refused to a tenant with service, path and rule named. A
+   tenant allowance's `binds` admits its paths.
 7. Reaching the policy: no root can resolve `/etc/hlctrl`; a policy that is group-writable,
    not root-owned, or a symlink stops the helper from serving.
 8. Oversized payloads: a request line over 2 MiB, a stream over its op limit, a `stream.data`
@@ -3577,26 +3565,30 @@ every op against a fake `docker`, so these cover what only the real CLI can show
   `compose.run stop` and `compose.ps`).
 - Admitted: `env_file` and compose `secrets:` from `web/secrets/` and from `db/secrets/`;
   a bind of `./data`; a bind of `./letsencrypt` holding `acme.json` and of `./certs` holding
-  `server.key`; a bind of `db/data` under `bind.allow`; `/dev/dri` through a global profile; `/var/run/docker.sock` through a
-  `project/service` grant (the `/var/run → /run` link is root's and is followed); a
-  `read_only` profile used `:ro`, and refused without it.
-- Node-level rules (`helper_judges_bind_classes_and_socket_proxies`, project `bindclass`):
-  `/proc` and `/sys` `:ro` admitted by the `host-metrics` class and `/proc` read-write
-  refused `read_only_required:host-metrics`; a tecnativa proxy mounting only the socket
-  admitted `socket_proxy:read`, one with `POST=1` refused `socket_proxy_write_not_allowed`
-  and admitted `socket_proxy:write` when in `write_proxies`, a `privileged` one and a plain
-  service refused `not_allowed` (the `privileged` one also `capability:privileged`);
+  `server.key`; for a tenant, a bind of `db/data` admitted by a `binds` entry, `/dev/dri` by
+  `devices` or the `gpu` class, `/var/run/docker.sock` by a `binds` entry (the
+  `/var/run → /run` link is root's and is followed); an `ro` entry used `:ro`, and refused
+  without it. **Unverified:** this bullet and the refusals bullet above have not been
+  checked against the current VM suite.
+- Bind classes and socket proxies as a tenant (`helper_judges_bind_classes_and_socket_proxies`,
+  project `bindclass`): with `bind_classes: [host_metrics]`, `/proc` and `/sys` `:ro` are
+  admitted (`allowance:bind_classes`) and `/proc` read-write is `not_allowed`; a tecnativa
+  proxy mounting only the socket is `socket_proxy:read`, one with `POST=1` is
+  `socket_proxy_write_not_allowed`, and admitted (`allowance:socket_proxy`) for the service
+  whose allowance sets `socket_proxy: write`; a `privileged` proxy and a plain service are
+  `not_allowed` (the `privileged` one also `capability:privileged`). With no allowance the
+  class and the write tier are refused and the read-tier proxy still admitted.
   `compose.run up` refuses with exactly those refusals.
-- Compose capabilities (`helper_judges_compose_capabilities`, projects `capdeny` and
-  `capok`, §10.10): a service granted `cap_add: [NET_ADMIN]` and `group_add: [video]` is
-  admitted both (`compose_grant`); a service granted only `NET_ADMIN` is refused its
-  `SYS_ADMIN` (`capability:cap_add`); a grant pinning `alpine:3.21` refuses
+- Compose capabilities as a tenant (`helper_judges_compose_capabilities`, projects
+  `capdeny` and `capok`, §10.10): a service whose allowance names `cap_add: [NET_ADMIN]` and
+  `group_add: [video]` is admitted both; one whose allowance names only `NET_ADMIN` is
+  refused its `SYS_ADMIN` (`capability:cap_add`); an allowance pinning `alpine:3.21` refuses
   `network_mode: host` on `alpine:3.20` (`capability:image_mismatch`); a service with no
-  grant is refused `privileged` and `network_mode: host`. `compose.run up` refuses
-  `capdeny` with exactly those and creates no container; `capok`, granted all it sets, comes
-  up and goes down.
+  allowance is refused `privileged` and `network_mode: host`; with an empty allowance every
+  one is refused. `compose.run up` refuses `capdeny` with exactly those and creates no
+  container; `capok`, whose allowance admits all it sets, comes up and goes down.
 - `docker.exec` with `stdin` into a running container round-trips bytes and returns the exit
-  code; with `exec_into_privileged = false` it is refused for a `privileged: true`
+  code; for a tenant without `exec_privileged` it is refused for a `privileged: true`
   container, a `pid: host` one and one binding `/var/run/docker.sock`, and allowed for a
   plain one.
 - `docker.logs --follow`: closing the client connection ends `docker logs` (no orphan in
@@ -3632,8 +3624,8 @@ every op against a fake `docker`, so these cover what only the real CLI can show
    - Full exclusion needs `hlctrl-deploy` to take the helper lock, which is out of scope here.
 3. **The compose interpolation environment.** Compose now runs with a cleared environment as
    root (§10.4). **Unverified:** whether any project interpolates a variable that came only
-   from `deployer`'s login environment. `policy audit` should list unresolved-variable
-   warnings from `compose config` so this can be checked before cut-over.
+   from `deployer`'s login environment; `compose config`'s unresolved-variable warnings are
+   where to check it before cut-over.
 4. **`RestrictAddressFamilies` and `zfs share`.** Verified in the VM suite (Ubuntu
    24.04 guest, OpenZFS from the distribution, `nfs-kernel-server`): through the packaged,
    socket-activated `hlctrl-priv@.service`, `zfs.create`, `zfs.share` (which runs `exportfs`),

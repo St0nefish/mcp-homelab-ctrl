@@ -112,10 +112,15 @@ short-lived candidate copies, which is why it stays root-only. No policy root ma
 Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
-packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`,
-`exec_into_privileged`, `roots`, `fs` allow and block lists and redact rules, `bind`,
-`compose` grants and pull budget, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
-rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
+packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, `roots`,
+`fs` allow and block lists and redact rules, the compose pull budget, and the optional
+`update`, `snapshots`, `sanoid` and `btrfs` sections) and the rules each field must satisfy
+are in `node-privileged-helper.md`. It holds the node's facts and the floor every caller
+shares, nothing per caller: the compose content rules are compiled into the helper and
+judged by the caller's role (an admin is refused only the floor; a tenant is held to its
+project plus the allowance the server resolved for its grant). The retired keys
+`exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` load and are ignored,
+each with a warning (journal, `check-policy`, `policy.sync`'s `warnings`). Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
 The helper refuses to serve, answering a root peer with `internal` (reason `policy`) and any
@@ -127,7 +132,7 @@ other peer with `unauthorized`, when:
    symlink, or (for `locks`) not on tmpfs;
 4. a root is `/`, or equals, contains or lies inside `/etc`, `/usr`, `/boot`, `/root`, `/run`,
    `/proc`, `/sys` or `/dev`; or two roots overlap;
-5. any other policy validation fails: an unknown key, an undefined profile, a `peer_uid`
+5. any other policy validation fails: an unknown key (a retired one only warns), a `peer_uid`
    not in `/etc/passwd`, a root that is not a directory reachable without a symlink.
 
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
@@ -209,7 +214,7 @@ and host check, not an authorization check: a node applies any valid policy that
 branch. Node policy therefore lives in its own repo, `homelab-ctrl-config`, which only the
 human admin writes. The server reads it with a read-only token (`HL_CONFIG_TOKEN`) and
 triggers `policy.sync`, but holds nothing that can push to it, so a compromised server cannot
-widen a node's `roots`, `allow_paths` or `exec_into_privileged` — the boundary is structural
+widen a node's `roots` or `allow_paths` — the boundary is structural
 (which repo a credential is authorized on), not a Gitea path pattern or pre-receive hook.
 The server's other credential, the state token (`HL_STATE_TOKEN`), can push changelog commits
 to `homelab-state`; it **must not be authorized on the config repo** (the server refuses to
@@ -493,6 +498,3 @@ op that differs, marking the ones the client refuses (`nfsd.clients (params; ref
 refused op does not affect the exit status. Whether a listed op succeeds on the node is not
 checked. The Ansible role asserts the sshd keywords with
 `sshd -T` at install time.
-
-`hlctrl policy audit` drafts the `bind` section of a node's policy from what its projects
-mount; see `TOOLS.md` and `node-privileged-helper.md`.

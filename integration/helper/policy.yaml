@@ -11,9 +11,13 @@
 #          /etc/shadow can be planted inside a root
 #   itest  the projects root of the compose, cli and mcp suites (owned by the login
 #          user, which seeds and removes their projects over plain SSH)
+#
+# The policy holds no compose content rules: what a compose project may mount, attach to
+# or run as is decided by the request's role. The suites send the admin, who is admitted
+# all of it with no entry here; each tenant case carries its allowance in the request's
+# `role` (see helper_adversarial.rs).
 version: 1
 peer_uid: 970
-exec_into_privileged: false
 
 roots:
   apps:
@@ -50,29 +54,3 @@ btrfs:
 sanoid:
   config: /etc/sanoid/sanoid.conf
 
-bind:
-  allow:
-    - /testpool/hl/files/shared
-  classes:
-    - host-metrics
-  write_proxies:
-    - bindclass/optedin
-
-compose:
-  # Node-level shared networks: the compose scheduler suite's consumer projects
-  # attach to a network another project of the suite creates (the dependency
-  # ordering and reverse-order down cases), as real stacks attach to a shared
-  # proxy or egress network.
-  networks: [hlctrl-itest-shared-dep-ord, hlctrl-itest-shared-dep-down]
-  grants:
-    capdeny/granted:
-      cap_add: [NET_ADMIN]
-      group_add: [video]
-    capdeny/wrongcap:
-      cap_add: [NET_ADMIN]
-    capdeny/pinned:
-      image: alpine:3.21
-      host_network: true
-    capok/app:
-      image: alpine:3.21
-      cap_add: [NET_ADMIN]

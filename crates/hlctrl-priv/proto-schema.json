@@ -13914,176 +13914,9 @@
       },
       "result": {
         "properties": {
-          "bind": {
-            "additionalProperties": false,
-            "properties": {
-              "allow": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "classes": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "global_profiles": {
-                "default": [],
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
-              "grants": {
-                "additionalProperties": {
-                  "items": {
-                    "type": "string"
-                  },
-                  "type": "array"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "profiles": {
-                "additionalProperties": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "contains_secrets": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "devices": {
-                      "default": [],
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "docker_state": {
-                      "type": "boolean"
-                    },
-                    "read_only": {
-                      "default": false,
-                      "type": "boolean"
-                    },
-                    "sources": {
-                      "default": [],
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    }
-                  },
-                  "type": "object"
-                },
-                "default": {},
-                "type": "object"
-              },
-              "write_proxies": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              }
-            },
-            "type": "object"
-          },
           "compose": {
             "additionalProperties": false,
             "properties": {
-              "grants": {
-                "additionalProperties": {
-                  "additionalProperties": false,
-                  "properties": {
-                    "annotations": {
-                      "type": "boolean"
-                    },
-                    "cap_add": {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "device_cgroup_rules": {
-                      "type": "boolean"
-                    },
-                    "devices": {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "gpu": {
-                      "type": "boolean"
-                    },
-                    "group_add": {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "host_cgroup": {
-                      "type": "boolean"
-                    },
-                    "host_ipc": {
-                      "type": "boolean"
-                    },
-                    "host_network": {
-                      "type": "boolean"
-                    },
-                    "host_pid": {
-                      "type": "boolean"
-                    },
-                    "host_userns": {
-                      "type": "boolean"
-                    },
-                    "host_uts": {
-                      "type": "boolean"
-                    },
-                    "image": {
-                      "type": [
-                        "string",
-                        "null"
-                      ]
-                    },
-                    "logging": {
-                      "type": "boolean"
-                    },
-                    "networks": {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    },
-                    "oom": {
-                      "type": "boolean"
-                    },
-                    "privileged": {
-                      "type": "boolean"
-                    },
-                    "unconfined": {
-                      "type": "boolean"
-                    },
-                    "volumes": {
-                      "items": {
-                        "type": "string"
-                      },
-                      "type": "array"
-                    }
-                  },
-                  "type": "object"
-                },
-                "type": "object"
-              },
-              "networks": {
-                "items": {
-                  "type": "string"
-                },
-                "type": "array"
-              },
               "pull_budget_secs": {
                 "format": "uint64",
                 "minimum": 0,
@@ -14097,9 +13930,6 @@
           },
           "digest": {
             "type": "string"
-          },
-          "exec_into_privileged": {
-            "type": "boolean"
           },
           "fs": {
             "additionalProperties": false,
@@ -14212,9 +14042,7 @@
           }
         },
         "required": [
-          "bind",
           "digest",
-          "exec_into_privileged",
           "fs",
           "peer_uid",
           "roots"
@@ -15635,6 +15463,25 @@
         "properties": {
           "digest": {
             "type": "string"
+          },
+          "warnings": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "key": {
+                  "type": "string"
+                },
+                "message": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "key",
+                "message"
+              ],
+              "type": "object"
+            },
+            "type": "array"
           }
         },
         "required": [

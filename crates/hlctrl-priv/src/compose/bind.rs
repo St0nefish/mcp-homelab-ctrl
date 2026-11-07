@@ -6,18 +6,20 @@
 //! container ref, the remote ref and rule 1, each `Keep` or `Strict` but the
 //! container ref), phase B judges its scope (rules 2 to 7) and rule 8 runs
 //! across paths. Phase B records every finding it crosses, so an
-//! `OutOfScope` one never hides a later `Strict` one. A decider
-//! ([`super::legacy::LegacyDecider`]) then gives each path its verdict:
-//! `compose.run` refuses on any violation (`bind_denied`), `compose.config`
-//! reports every verdict (`host_paths`), and `hlctrl policy audit` reads
-//! those reports. Nothing here runs a program; the filesystem is behind
-//! [`HostFs`].
+//! `OutOfScope` one never hides a later `Strict` one. The deciders
+//! ([`super::decide`]) then give each path its verdict for the caller:
+//! `compose.run` refuses on any violation (`bind_denied`), and
+//! `compose.config` reports every verdict (`host_paths`). Nothing here runs
+//! a program; the filesystem is behind [`HostFs`].
 //!
-//! The rules below are the verdicts the node policy gives. Rule 7's
-//! allowances (`bind_allow`, the write-tier proxy opt-in, classes and
-//! profiles) and the whole-pool and docker-state profile exemptions are the
-//! decider's: the judge ends a path that is not the project's own at
-//! `not_allowed` (or `socket_proxy_write_not_allowed`), and judges each
+//! The rules below name what each finding is, not whom it refuses. For an
+//! **admin** only what cannot be judged is refused (`invalid_path`, `io`,
+//! `secrets_interpolation`); every other finding is admitted. For a
+//! **tenant** a `Strict` finding is refused whatever it holds, and an
+//! out-of-scope one unless its grant's allowance admits it (rule 7's
+//! allowances, the docker-state class and `secret_mounts` exemptions are the
+//! tenant decider's): the judge ends a path that is not the project's own
+//! at `not_allowed` (or `socket_proxy_write_not_allowed`), and judges each
 //! service mount a second time as one admitted to hold secrets.
 //!
 //! # Rules, in order
@@ -29,21 +31,22 @@
 //!    as compose does. The path is then walked from `/` ([`HostFs`]): an
 //!    untrusted symlink is `symlink`. Both the lexical and the real path are
 //!    judged below.
-//! 2. **Floor (`floor:<id>`).** Every kind: `snapshot_dir`, `docker_system`,
-//!    `run_secrets` refuse. The one exception is **docker state**: a
-//!    read-only, non-device mount whose lexical and real paths both lie in
-//!    docker's image or container state
-//!    ([`crate::policy::is_docker_state_path`]: every `docker/system` pair is
-//!    followed by `image` or `containers`), covered by a `docker_state`
-//!    profile granted to this `project/service`, is not refused by
-//!    `docker_system`. Every other floor and rule still applies; the verdict
-//!    is that profile's (rule 7). This is the only way a `docker/system` path
-//!    is ever mountable.
+//! 2. **Floor paths (`floor:<id>`).** Every kind: a path under
+//!    `docker/system` (`docker_system`) or `/run/secrets` (`run_secrets`).
+//!    A `.zfs`/`.snapshots` path has no rule of its own: snapshots are
+//!    read-only, so it is judged as any other source. For a tenant, the
+//!    one way past `docker_system` is **docker state**: a read-only,
+//!    non-device mount whose lexical and real paths both lie in docker's
+//!    image or container state ([`crate::policy::is_docker_state_path`]:
+//!    every `docker/system` pair is followed by `image` or `containers`),
+//!    with `docker_state` in the allowance's `bind_classes`. Every other
+//!    rule still applies.
 //! 3. **The project directory (`floor:project_dir`, `floor:project_file`).**
 //!    A mount kind (`volume_bind`, `volume_driver_opts`, `volume_existing`,
 //!    `device`) may not be the project directory or an ancestor of it, nor
-//!    one of the project's compose files or its `.env`: bound directories are
-//!    strict children of the project directory.
+//!    a writable mount of one of the project's compose files or its `.env`
+//!    (a read-only one cannot change the next render, and is the project's
+//!    own): bound directories are strict children of the project directory.
 //! 4. **Secrets and other projects (`floor:secret_dir`,
 //!    `floor:other_project`, `floor:scan_limit`).** The secrets floor stops
 //!    secret values from being returned to the caller through any helper op;
@@ -86,28 +89,23 @@
 //!    regular files reached with no symlink (`symlink`, `not_regular_file`);
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
 //!    must be reached with no symlink.
-//! 7. **Allow.** The first of these that admits the path, in order:
+//! 7. **Scope.** What the project may use on its own is `InScope`:
 //!    - `project_local`: strictly beneath the project directory (a non-mount
 //!      kind may also be the directory itself);
-//!    - `bind_allow`: beneath a `bind.allow` entry (not a device);
-//!    - `socket_proxy:<tier>`: the docker socket (`/var/run/docker.sock`,
+//!    - `socket_proxy:read`: the docker socket (`/var/run/docker.sock`,
 //!      `/run/docker.sock`), mounted (not as a device) by a **vetted socket
-//!      proxy** of tier `read`, or of tier `write` when `bind.write_proxies`
-//!      names the `project/service` or its project;
-//!    - `class:<name>`: a path of a class the node enables
-//!      ([`crate::policy::classes`]); `gpu` admits devices only, the others
-//!      admit non-device mounts only and need them read-only, else
-//!      `read_only_required:<name>`;
-//!    - `profile:<name>`: a matching entry of a profile that applies (a
-//!      `read_only` profile needs a read-only mount, else
-//!      `read_only_required:<name>`).
+//!      proxy** of tier `read`.
 //!
-//!    An entry (profile, class path, socket) covers a path as written, by the
-//!    path's real path, or by the entry's own real path
-//!    (`/var/run/docker.sock` covers `/run/docker.sock`). Otherwise the
-//!    refusal is `socket_proxy_write_not_allowed` (a write-tier proxy's
-//!    socket, not opted in and not admitted by a profile), else the first
-//!    `read_only_required:<name>`, else `not_allowed`.
+//!    The docker socket mounted by a vetted proxy of tier `write` is
+//!    `socket_proxy_write_not_allowed`, the item
+//!    [`Item::SocketProxy`] (elevated); any other path is `not_allowed`.
+//!    For a tenant the decider then admits these by the allowance: `binds`
+//!    (the source and beneath it, `rw` subsuming `ro`), `bind_classes`
+//!    ([`crate::policy::classes`]: `gpu` admits devices only, the others
+//!    non-device read-only mounts), `devices`, `socket_proxy: write`. An
+//!    entry covers a path as written, by the path's real path, or by the
+//!    entry's own real path (`/var/run/docker.sock` covers
+//!    `/run/docker.sock`).
 //! 8. **Across paths.** A path rules 0–7 admit is still refused when it is
 //!    a writable mount (`volume_bind`, `volume_driver_opts`,
 //!    `volume_existing` without `:ro`) whose lexical or real path
@@ -132,22 +130,19 @@
 //! nothing else (an `env_file` or `label_file` aside). Its tier is read from
 //! its environment and command ([`super::proxy::tier`]); undetermined is
 //! `write`. Any other service mounting the socket is judged by the rest of
-//! rule 7 like any path. The proxy and class allowances are rule 7: every
-//! refusal of rules 0–6 (symlinks, floors) still wins over them.
+//! rule 7 like any path. For a tenant every refusal of rules 0–6
+//! (symlinks, floors) still wins over the proxy and the allowance.
 //!
-//! **Whole-pool exception.** A mount (not a device) covered by a
-//! `contains_secrets` profile granted to this `project/service` skips
-//! four checks: the ancestor half of rule 3 (it may contain the project
-//! directory, though not be it or one of its files), the scan of rule 4,
-//! the check against other projects' `secrets/` directories beneath a
-//! directory of this project (it may contain `secrets/` directories) and
-//! rule 8 (it may contain other mounts' sources). A
-//! `read_only` profile does this for a read-only mount only; a profile that
-//! is not `read_only` does it for a read-write mount too, which lets that
-//! service write anywhere beneath the source, other projects' directories
-//! included. Every other rule still applies, and the verdict is
-//! `profile:<name>`. The policy load guarantees such a profile is never
-//! global and never granted to a bare project.
+//! **Secret mounts (tenant).** A mount (not a device) a tenant's allowance
+//! admits by `binds`, with `secret_mounts` set in the same allowance, is
+//! judged by its wide trail, which skips four checks: the ancestor half of
+//! rule 3 (it may contain the project directory, though not be it or one of
+//! its files), the scan of rule 4, the check against other projects'
+//! `secrets/` directories beneath a directory of this project (it may
+//! contain `secrets/` directories) and rule 8 (it may contain other mounts'
+//! sources). A read-write grant lets that service write anywhere beneath
+//! the source, other projects' directories included. Every other rule still
+//! applies.
 
 use crate::baseline::item::Item;
 use crate::floor::{SECRETS_DIR, refusing_rules};
@@ -155,7 +150,7 @@ use crate::ops::project::COMPOSE_FILENAMES;
 use crate::path::NormPath;
 use crate::policy::{HostPathEntry, is_at_or_beneath};
 use crate::proto::docker_ops::{
-    BindRule, BindViolation, FixedBindRule as Fixed, HostPathKind, HostPathReport,
+    BindRule, BindViolation, FixedBindRule as Fixed, HostPathKind, is_bind_floor,
 };
 use crate::proto::role::ProxyTier;
 use crate::proto::types::{Kind, ProjectName};
@@ -486,14 +481,17 @@ fn phase_b(
     let item = || item_of(hp, real);
     let mut out = Vec::new();
 
-    // 2. Refuse-everything floor rules, as written and as real.
+    // 2. The floor paths a bind reaches only by an allowance, as written
+    // and as real. A snapshot path is judged as any other.
     for p in both {
-        for rule in refusing_rules(p) {
+        for rule in refusing_rules(p).into_iter().filter(|r| is_bind_floor(*r)) {
             out.push(Class::of(BindRule::Floor(rule), item()));
         }
     }
 
-    // 3. The project directory and its own files.
+    // 3. The project directory and its own files. A read-only mount of a
+    // compose file or `.env` cannot change the next render: it is the
+    // project's own.
     if kind.is_mount() {
         let over = if wide {
             both.contains(&scope.dir)
@@ -503,7 +501,7 @@ fn phase_b(
         if over {
             out.push(Class::of(Fixed::ProjectDir, item()));
         }
-        if both.iter().any(|p| scope.project_files.contains(p)) {
+        if !hp.read_only && both.iter().any(|p| scope.project_files.contains(p)) {
             out.push(Class::of(Fixed::ProjectFile, item()));
         }
     }
@@ -842,20 +840,6 @@ pub fn check_with(
         .collect()
 }
 
-/// The refusals among `reports`.
-pub fn violations(reports: &[HostPathReport]) -> Vec<BindViolation> {
-    reports
-        .iter()
-        .filter(|r| !r.allowed)
-        .map(|r| BindViolation {
-            service: r.service.clone(),
-            kind: r.kind,
-            path: r.path.clone(),
-            rule: r.rule.clone(),
-        })
-        .collect()
-}
-
 /// The `bind_denied` error (§4.5): every violation, each named in the
 /// message with its service, kind, path and rule.
 pub fn denied(violations: Vec<BindViolation>) -> crate::proto::error::HelperError {
@@ -877,7 +861,7 @@ pub fn denied(violations: Vec<BindViolation>) -> crate::proto::error::HelperErro
     let value = serde_json::to_value(&violations).unwrap_or_default();
     crate::proto::error::HelperError::new(
         crate::proto::error::ErrorKind::BindDenied,
-        format!("the bind policy refuses: {}", lines.join("; ")),
+        format!("the compose check refuses: {}", lines.join("; ")),
     )
     .with("violations", value)
 }

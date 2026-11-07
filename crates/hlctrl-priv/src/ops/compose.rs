@@ -6,13 +6,14 @@
 //! verbs that create or start containers (`up`, `rebuild`, `start`, `restart`) and
 //! `compose.build` also render the config and run
 //! the bind check (§10.2) under the same EX project lock as the verb
-//! (`start` and `restart` also refuse a container created from another
-//! config, `stale_container`), which
+//! (for a tenant, `start` and `restart` also refuse a container created
+//! from another config, `stale_container`), which
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label names them). So does `compose.oneshot`
 //! (§10.5.1), a `docker compose run --rm` of one service with static flags.
-//! A run that creates or starts containers first pulls each image that
-//! qualifies a service (a vetted socket proxy's, a grant's pinned image) and
+//! A tenant's run that creates or starts containers first pulls each image
+//! that qualifies a service (a vetted socket proxy's, its allowance's pinned
+//! `image`; an admin's run pins nothing) and
 //! judges and runs the project with a helper-owned override pinning those
 //! services to the digests the pulls returned (`compose::image`), passed as
 //! one more `-f` after the real files. Compose records it in the label too, as
@@ -20,7 +21,8 @@
 //! (`compose::ends_in_pin_override`), so every reader of the label sees the
 //! real files only.
 
-use super::caller::Caller;
+use super::caller::{Caller, CallerKind};
+use crate::baseline::Baseline;
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
@@ -145,18 +147,14 @@ fn config(
     let _scope = rt.locker.scope(ctx, &keys)?;
 
     let caller = Caller::of(&p.role);
-    let decider = compose::legacy_decider(rt, &o);
-    let pre = compose::precheck(
-        &caller,
-        &o,
-        candidate.as_ref().map(|(f, b)| (f, b.as_slice())),
-    )?
-    .decide(&decider);
+    let baseline = Baseline::empty();
+    let pre = compose::precheck(&o, candidate.as_ref().map(|(f, b)| (f, b.as_slice())))?
+        .decide(&caller, &baseline);
     if pre.refused() {
         return Ok(ConfigReport {
             ok: false,
             error: Some(pre.yaml_error.clone().unwrap_or_else(|| {
-                "the project's compose files read a path the bind policy refuses; compose was not run".into()
+                "the project's compose files read a path the compose check refuses for this caller; compose was not run".into()
             })),
             services: Vec::new(),
             host_paths: pre.reports,
@@ -196,11 +194,10 @@ fn config(
                     HelperError::internal(e.to_string()).with("reason", "unparsable_output")
                 })?
                 .facts;
-            let pins =
-                compose::predicted_pins(&compose::pin_candidates(rt, &o.project.name, &facts));
+            let pins = compose::predicted_pins(&compose::pin_candidates(&caller, &facts));
             let (services, findings) =
-                compose::full_check(rt, &caller, &o, &rendered, &pre.read_files, &pins)?;
-            let mut reports = compose::decide(&decider, &findings);
+                compose::full_check(rt, &o, &rendered, &pre.read_files, &pins)?;
+            let mut reports = compose::decide_for(&caller, &baseline, &findings).reports;
             let mut all = pre.reports;
             all.append(&mut reports);
             let mut seen = BTreeSet::new();
@@ -271,11 +268,16 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
         v if v.starts_containers() => Judge::Pin(Starts::Closure),
         _ => Judge::None,
     };
-    let prepared = prepare(rt, &Caller::of(&p.role), &o, p.services.as_deref(), judge)?;
+    let caller = Caller::of(&p.role);
+    let prepared = prepare(rt, &caller, &o, p.services.as_deref(), judge)?;
     let profiles = prepared.profiles;
     let files = Files::with_pins(prepared.pins.as_ref());
-    if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
-        // The containers of the services the verb starts are compared.
+    // A tenant's `start`/`restart` compares the containers of the services
+    // it starts: a stale one can hold an item the tenant may not bring back.
+    // An admin's runs what exists.
+    if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart)
+        && caller.kind() == CallerKind::Tenant
+    {
         refuse_stale(rt, &o, &files, &profiles, prepared.started.as_ref())?;
     }
 
@@ -296,11 +298,12 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     })
 }
 
-/// `start` and `restart` start containers that already exist, as they were
-/// created: the check judged the current file, so a container compose
-/// created from another config (an older file, or one judged by an older
-/// helper or policy) is refused (`stale_container`, [`compose::stale_containers`])
-/// and the caller runs `up`, which recreates it from the judged config.
+/// A tenant's `start` and `restart` start containers that already exist, as
+/// they were created: the check judged the current file, so a container
+/// compose created from another config (an older file, or one judged by an
+/// older helper) is refused (`stale_container`, [`compose::stale_containers`])
+/// and the tenant runs `up`, which recreates it from the judged config. An
+/// admin's `start` and `restart` run what exists.
 fn refuse_stale(
     rt: &Runtime,
     o: &compose::Opened<'_>,
@@ -315,8 +318,17 @@ fn refuse_stale(
         &rt.programs,
         &docker::args::LabelFilter::Project(o.project.name.clone()),
     )?;
-    let stale = compose::stale_containers(&hashes, &containers, services);
-    let v = bind::violations(&stale);
+    let v: Vec<crate::proto::docker_ops::BindViolation> =
+        compose::stale_containers(&hashes, &containers, services)
+            .into_iter()
+            .map(|r| crate::proto::docker_ops::BindViolation {
+                service: r.service,
+                kind: r.kind,
+                path: r.path,
+                rule: r.rule,
+                item: None,
+            })
+            .collect();
     if v.is_empty() {
         Ok(())
     } else {
@@ -558,7 +570,7 @@ fn refuse_privileged_service(
 /// - It maps a host device when a `devices:` entry is a host path
 ///   (`HostPathKind::Device`) or a `device_cgroup_rules` entry is set. A
 ///   `devices:` entry naming a CDI device is a device request
-///   (`compose.grants.devices`), not a mapping, and does not count.
+///   (a tenant allowance's `devices`), not a mapping, and does not count.
 /// - A `post_start`/`pre_stop` hook with `privileged: true` counts as
 ///   `privileged`; an attachment to the `host` network as host networking;
 ///   a named volume whose driver or `driver_opts` are not judged is an
@@ -679,9 +691,9 @@ fn prepare(
     judge: Judge,
 ) -> Result<Prepared, HelperError> {
     let creates = judge != Judge::None;
-    let decider = compose::legacy_decider(rt, o);
-    let read_files = compose::precheck(caller, o, None)?
-        .decide(&decider)
+    let baseline = Baseline::empty();
+    let read_files = compose::precheck(o, None)?
+        .decide(caller, &baseline)
         .into_result()?;
 
     // Each named service is a lookup key into the project's services with
@@ -749,7 +761,7 @@ fn prepare(
     let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
         .facts;
-    let candidates = compose::pin_candidates(rt, &o.project.name, &facts);
+    let candidates = compose::pin_candidates(caller, &facts);
     let started = match (judge, services) {
         (Judge::Pin(Starts::Named), Some(s)) => {
             Some(s.iter().map(|n| n.as_str().to_string()).collect())
@@ -777,10 +789,10 @@ fn prepare(
         (rendered, pins, dir)
     };
     pins.extend(compose::predicted_pins(&predicted));
-    let (_, findings) = compose::full_check(rt, caller, o, &rendered, &read_files, &pins)?;
-    let v = bind::violations(&compose::decide(&decider, &findings));
-    if !v.is_empty() {
-        return Err(bind::denied(v));
+    let (_, findings) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
+    let decision = compose::decide_for(caller, &baseline, &findings);
+    if decision.refused() {
+        return Err(bind::denied(decision.refusals));
     }
     Ok(Prepared {
         profiles,
@@ -942,8 +954,8 @@ fn default_profiles(
 
 fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
     let o = compose::open(rt, &p.project)?;
-    compose::precheck(&Caller::of(&p.role), &o, None)?
-        .decide(&compose::legacy_decider(rt, &o))
+    compose::precheck(&o, None)?
+        .decide(&Caller::of(&p.role), &Baseline::empty())
         .into_result()?;
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, false)?
@@ -1009,7 +1021,7 @@ mod tests {
     }
 
     /// A service whose only device is a CDI device (a device request, which
-    /// `compose.grants.devices` grants) maps no host device; a `/dev/` path
+    /// a tenant allowance's `devices` admits) maps no host device; a `/dev/` path
     /// or a device cgroup rule does.
     #[test]
     fn only_a_host_device_or_a_cgroup_rule_counts_as_a_device() {

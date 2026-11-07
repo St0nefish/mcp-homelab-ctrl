@@ -89,8 +89,8 @@ controller (hlctrl-mcp / hlctrl)                         node
 - **`hlctrl-cli`** (binary `hlctrl`) — thin: arg parsing → `hlctrl-core` /
   `hlctrl-compose` / `hlctrl-tui`. Compose surface in §5.1. Node surface: the
   helper-backed file, dataset, docker-image and lock commands (`file-list`,
-  `file-read`, `dataset-destroy`, `lock-status`, ...), `hlctrl policy audit`
-  and `hlctrl privileges --check | --update | --status`.
+  `file-read`, `dataset-destroy`, `lock-status`, ...) and
+  `hlctrl privileges --check | --update | --status`.
 - **`hlctrl-mcp`** (binary, MCP server) — thin: MCP protocol/transport → the
   *same* `hlctrl-core` calls.
 - **`hlctrl-test-harness`** — shared integration-test harness.
@@ -129,10 +129,12 @@ On every managed node:
 - **Node policy** is `/etc/hlctrl/policy.yaml`, written by the NixOS module or
   the Ansible role, root-owned, and not writable through the helper. It declares
   the roots the helper may touch, the path and dataset allow/block lists, the
-  redaction rules, the compose bind policy (`bind`: allowed subtrees,
-  node-level bind classes, write-tier socket-proxy opt-ins, profiles,
-  per-service grants) and `exec_into_privileged`. Unknown keys fail
-  the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
+  redaction rules, the compose pull budget and the update, snapshot, sanoid
+  and btrfs settings: the node's facts and the floor every caller shares,
+  nothing per caller. The compose content rules are compiled into the helper
+  and judged by the caller's role (§6.3). The retired keys
+  `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks`
+  load and are ignored with a warning; any other unknown key fails the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
   key fails to load.
 - **Locks** are `flock(2)` files under `/run/hlctrl-priv/locks` (tmpfs), held by
   the helper process and released by the kernel when it exits. Keys are
@@ -274,7 +276,7 @@ On every managed node:
   remains the way to update a helper that predates the op.
 - **Which nodes have a helper.** Every inventory node does unless it sets
   `helper: false` (default `true`). Multi-node docker and helper scans
-  (`which`, `status`, `privileges --check`, `policy audit`) skip such a node
+  (`which`, `status`, `privileges --check`) skip such a node
   and never contact it. An operation that names one node
   (`hlctrl_core::node_ops::node_client`: the docker image and exec tools, the lock status
   tool, the helper update and status tools, and their `hlctrl` commands) refuses such a node before contacting
@@ -579,8 +581,7 @@ hlctrl compose <op> [<SERVICE> | --node <NODE> | --all-nodes]
 
 Other CLI commands over the helper: `hlctrl file-list`, `file-read`,
 `compose-read`, `storage`, `dataset-destroy`, `lock-status`, the node-helper file,
-dataset and docker-image commands, `hlctrl policy audit` (drafts a node's
-`bind` policy from what its projects mount) and `hlctrl privileges --check`
+dataset and docker-image commands and `hlctrl privileges --check`
 (§2.3).
 
 ### 5.2 MCP read surface
@@ -1142,13 +1143,42 @@ controller decides:
   key reaches the socket only through the relay, and only from the `from=`
   ranges.
 - **What a call may touch.** Every op is checked against the node policy
-  (path and dataset allow minus block, bind policy, `exec_into_privileged`) and
-  the compiled-in secrets floor. A refusal is a typed `denied` naming the rule.
-- **What is not policed.** Compose content is checked for the host paths it
-  hands a container, not for `privileged: true`, `cap_add`, `network_mode: host`
-  or images. A caller who may write a compose file and run `compose.run up` can
-  start a privileged container, which is root on the host. Writing compose files
-  and running compose are both inside the op set on purpose.
+  (path and dataset allow minus block) and the compiled-in floors (secrets,
+  snapshots, docker's own state). A refusal is a typed `denied` naming the rule.
+- **Compose content, per caller.** `compose.run`, `compose.build`,
+  `compose.oneshot` and `compose.config` check the rendered project: every host
+  path it hands a container, and what each service sets that widens the
+  container (`privileged`, `cap_add`, host namespaces, devices, `security_opt`,
+  logging, networks and volumes outside the project, keys the check does not
+  judge). The rules are compiled into the helper (`hlctrl_priv::compose::judge`,
+  `compose::decide`) and decided by the request's `role`; node policy holds
+  none of them.
+  - **Admin** (operator sessions, the CLI): refused only what no caller gets
+    past (an unresolvable path, interpolation from `secrets/`, a broken
+    `network_mode: service:` chain). Everything else is admitted and reported
+    `admin`; an admin's run pins and pulls no image, and `start`/`restart`
+    runs the containers that exist. The owner is the one who decides about
+    elevated content, through the server's approval (§6.2), never through a
+    node-policy edit.
+  - **Tenant** (grant tokens): confined to its projects. What a project
+    reaches outside its own directory, secrets, networks and volumes is
+    refused unless the grant's allowance (the grant's fields merged with
+    `server.yaml` `shared`, resolved by the server, §6.1) admits the item,
+    reported `allowance:<field>`; a refusal's violation carries the item.
+    What the helper cannot vouch for between check and verb (symlinks, remote
+    includes, `$` paths, unverified socket proxies) is refused whatever the
+    allowance holds. A tenant's vetted socket proxies and allowance-pinned
+    images are pulled and pinned to their registry digest per run, and a
+    stale container is refused on `start`/`restart`.
+  - **Exec into a privileged container** (`docker.exec`, `compose.oneshot`):
+    an admin's runs; a tenant's needs `exec_privileged` in its allowance
+    (`denied`, rule `exec_into_privileged`).
+
+  The full rule set is in `operation-safety-architecture.md` §8.5–§8.6 and
+  `docs/decisions/node-privileged-helper.md` §10.3 and §10.10. Writing compose
+  files and running compose are both inside the op set on purpose: an admin
+  who writes `privileged: true` gets a privileged container, which is root on
+  the host.
 
 The adversary this design addresses is a mistake, not a hostile agent; the
 operator stays in the loop through §6.2. See
@@ -1175,7 +1205,8 @@ operator stays in the loop through §6.2. See
   project it resolved (`homelab_compose_run`), never on the host. The
   auth layer gates *callers*, not the container's own capability, so a compromise
   of the container **from inside the tailnet** yields every op on every node, as
-  policy allows. **Accepted** as a homelab risk given the internal-only posture.
+  policy allows, with the `admin` role the controller may assert: the compose
+  check then refuses only the floor (§6.3). **Accepted** as a homelab risk given the internal-only posture.
   - The `homelab` vault is the operator's general-purpose 1Password vault, so
     the token can read **every credential in it** — not only the secrets this
     server pushes to nodes. This widens the container's blast radius relative
@@ -1206,11 +1237,13 @@ operator stays in the loop through §6.2. See
   nor is `compose.oneshot`, whose container is the service as its definition
   renders it, with no flag that adds a mount, port, env, entrypoint or privilege.
 - A **grant principal** (§6.1) is bounded by its spec, checked on the server
-  against resolved targets; the node helper knows nothing of grants and
-  enforces only the node policy. A grant's reach is therefore at most what the
-  operator could do with the same ops on the same targets: a grant carrying
-  `file.write` and `compose.up` on a project can start a privileged container
-  from it (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
+  against resolved targets, and its calls reach the helper as a `tenant`
+  carrying its projects and resolved allowance, which the helper enforces as a
+  second check (§6.3). A grant's reach is therefore at most what the operator
+  could do with the same ops on the same targets, narrowed to its projects
+  plus its allowance: a grant carrying `file.write` and `compose.up` on a
+  project can start a privileged container from it only when its allowance
+  admits `privileged` (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
   `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only
   `secret.set` and the grant, sandbox and audit categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
@@ -1358,7 +1391,7 @@ node it meant to reach.
    `homelab_compose_remove`, `homelab_changelog_add`), gated by `require_reason`
    and client-enforced approval (§6.2).
 3. The node helper: `hlctrl-priv` with the typed op set, the relay transport,
-   node policy, flock locks, the secrets floor and the compose bind policy; the
+   node policy, flock locks, the secrets floor and the per-role compose check; the
    controller's `priv_client`/`node_policy`; every ctrl-surface node operation
    (files, secrets, datasets, docker, compose, locks) goes through it;
    `packaging/` (systemd units, sshd block, Ansible role, `flake.nix` module); a

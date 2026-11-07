@@ -5,7 +5,7 @@
 //! client's typed `call`.
 
 use hlctrl_core::HlError;
-use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+use hlctrl_core::priv_client::proto::docker_ops::{ComposeRun, DockerExec, ExecResult};
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileRead, FileReadResult, FileWrite, FileWriteResult,
 };
@@ -211,4 +211,60 @@ pub async fn exec(client: &PrivClient, v: Value) -> Result<(ExecResult, StreamBu
         .call_streaming::<DockerExec>(&params_for::<DockerExec>(v), None, &mut sink)
         .await?;
     Ok((r, sink))
+}
+
+/// `compose.run` with params `v` (a `role` member in `v` makes the caller a
+/// tenant); its result and the output streams it wrote.
+pub async fn compose_run(
+    client: &PrivClient,
+    v: Value,
+) -> Result<(<ComposeRun as Op>::Result, StreamBuffers), HlError> {
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<ComposeRun>(&params_for::<ComposeRun>(v), None, &mut sink)
+        .await?;
+    Ok((r, sink))
+}
+
+/// Every refusal a `bind_denied` error carries, as `(service, kind, path,
+/// rule)`, sorted. Panics on any other error.
+#[track_caller]
+pub fn bind_denied(e: &HlError) -> Vec<(String, String, String, String)> {
+    let d = crate::common::helper::expect_kind(e, "bind_denied");
+    let mut v: Vec<(String, String, String, String)> = d
+        .get("violations")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("violations: {e:?}"))
+        .iter()
+        .map(|v| {
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            (s("service"), s("kind"), s("path"), s("rule"))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The ids of every container (running or not) of compose project
+/// `project`, read on the guest; empty when there is none.
+pub fn project_containers(project: &str) -> String {
+    crate::common::helper::guest_root_ok(&format!(
+        "docker ps -a -q --filter label=com.docker.compose.project={project}"
+    ))
+    .trim()
+    .to_string()
+}
+
+/// Removes every container of a compose project on the guest when dropped, so
+/// a failed assertion leaves nothing a later case would trip over. Setup
+/// only, never the path under test.
+pub struct ProjectCleanup(pub &'static str);
+
+impl Drop for ProjectCleanup {
+    fn drop(&mut self) {
+        let _ = crate::common::helper::guest_root(&format!(
+            "docker ps -a -q --filter label=com.docker.compose.project={} | xargs -r docker rm -f",
+            self.0
+        ));
+    }
 }

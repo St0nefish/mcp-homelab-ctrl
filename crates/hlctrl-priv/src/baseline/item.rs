@@ -25,6 +25,7 @@ use crate::proto::role::{NamespaceKind, ProxyTier};
 
 /// One out-of-scope item.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(tag = "kind", rename_all = "snake_case")]
 pub enum Item {
     /// A host path mounted (or read by compose) outside the project: its
@@ -135,6 +136,8 @@ const PLAIN_VOLUME_TYPES: &[&str] = &["none", "bind", "tmpfs", "nfs", "nfs4", "c
 ///   `docker/system`;
 /// - a volume that mounts a block device or an overlay (a `driver_opts.type`
 ///   other than a bind, `tmpfs` or a network filesystem);
+/// - the docker socket mounted by a socket proxy that forwards writes (tier
+///   `write`): writes to the docker API are root on the host;
 /// - the unknown keys `use_api_socket` and `build.privileged`, bind
 ///   propagation `shared`/`rshared`, and bind `recursive: writable`.
 pub fn elevated(item: &Item) -> bool {
@@ -150,6 +153,7 @@ pub fn elevated(item: &Item) -> bool {
                     crate::floor::refusing_rules(&p).contains(&FloorRule::DockerSystem)
                 }))
         }
+        Item::SocketProxy { tier, .. } => *tier == ProxyTier::Write,
         Item::VolumeDef { fs_type, .. } => fs_type
             .as_deref()
             .is_some_and(|t| !PLAIN_VOLUME_TYPES.contains(&t)),
@@ -173,7 +177,6 @@ pub fn elevated(item: &Item) -> bool {
         | Item::Annotation { .. }
         | Item::LogDriver { .. }
         | Item::Oom { .. }
-        | Item::SocketProxy { .. }
         | Item::Include { .. }
         | Item::NetworkDef { .. }
         | Item::TopLevel { .. } => false,
@@ -312,6 +315,13 @@ mod tests {
                 Item::SocketProxy {
                     repo: s("tecnativa/docker-socket-proxy"),
                     tier: ProxyTier::Write,
+                },
+                true,
+            ),
+            (
+                Item::SocketProxy {
+                    repo: s("tecnativa/docker-socket-proxy"),
+                    tier: ProxyTier::Read,
                 },
                 false,
             ),

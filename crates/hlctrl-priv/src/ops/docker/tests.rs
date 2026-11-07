@@ -157,12 +157,12 @@ struct Run {
 }
 
 impl Fx {
-    fn new(exec_into_privileged: bool) -> Option<Fx> {
-        Self::with_policy(exec_into_privileged, "")
+    fn new() -> Option<Fx> {
+        Self::with_policy("")
     }
 
     /// As [`Fx::new`], with `extra` appended to the node policy.
-    fn with_policy(exec_into_privileged: bool, extra: &str) -> Option<Fx> {
+    fn with_policy(extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             crate::test_require::skip(
@@ -271,7 +271,6 @@ impl Fx {
             r#"
 version: 1
 peer_uid: {uid}
-exec_into_privileged: {exec_into_privileged}
 roots:
   apps:
     path: "{r}/apps"
@@ -420,6 +419,11 @@ fs:
         self.call_in(method, params, None).2
     }
 
+    /// One call as `role` (a tenant, or `"admin"`).
+    fn call_as(&self, method: &str, params: Value, role: &Value) -> Value {
+        self.call(method, as_role(params, role))
+    }
+
     fn runs(&self) -> Vec<Run> {
         let log = std::fs::read_to_string(self.path("argv.log")).unwrap_or_default();
         let mut runs = Vec::new();
@@ -493,6 +497,28 @@ fn tenant(projects: &[&str], exec_privileged: bool) -> Value {
     json!({"tenant": t})
 }
 
+/// The wire role of a tenant confined to `projects`, holding `allowance`
+/// (the wire `Allowance`: `all`, `services`, `exec_privileged`).
+fn tenant_allowance(projects: &[&str], allowance: Value) -> Value {
+    json!({"tenant": {"projects": projects, "allowance": allowance}})
+}
+
+/// As [`tenant_allowance`], for an allowance of only `all` fields.
+fn tenant_holding(projects: &[&str], all: Value) -> Value {
+    tenant_allowance(projects, json!({ "all": all }))
+}
+
+/// The tenant of project `web` with an empty allowance: refused whatever
+/// reaches outside its project.
+fn web_tenant() -> Value {
+    tenant(&["web"], false)
+}
+
+/// The admin role.
+fn admin() -> Value {
+    json!("admin")
+}
+
 /// `params` sent as `role`.
 fn as_role(mut params: Value, role: &Value) -> Value {
     params["role"] = role.clone();
@@ -516,7 +542,7 @@ fn strs(v: &[&str]) -> Vec<String> {
 /// so a same-build helper must list every one.
 #[test]
 fn a_full_helper_serves_every_catalogue_op() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let served = fx.server().ops();
     let missing: Vec<&str> = crate::proto::method::Method::ALL
         .iter()
@@ -532,7 +558,7 @@ fn a_full_helper_serves_every_catalogue_op() {
 
 #[test]
 fn ps_argv_and_filters() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("docker.ps", json!({"filter": {"project": "web"}}));
     assert_eq!(ok(&r).as_array().unwrap().len(), 2);
     assert_eq!(
@@ -563,7 +589,7 @@ fn ps_argv_and_filters() {
 
 #[test]
 fn container_inspect_resolves_through_ps() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("docker.container_inspect", json!({"container": "web-1"}));
     let i = ok(&r);
     assert_eq!(i["id"], id('a'));
@@ -605,7 +631,7 @@ fn container_inspect_resolves_through_ps() {
 /// (`fs.redact` masking is the controller's).
 #[test]
 fn container_detail_resolves_through_ps() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
     let d = ok(&r);
     assert_eq!(d["id"], id('a'));
@@ -642,7 +668,7 @@ fn container_detail_resolves_through_ps() {
 /// the helper: it comes back empty and `withheld`; the others are returned.
 #[test]
 fn container_detail_withholds_secret_env_values() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=other\n").unwrap();
     // Not an env file: never parsed, so its content cannot fail the scan.
@@ -664,7 +690,7 @@ fn container_detail_withholds_secret_env_values() {
 /// reported. A file that is not dotenv contributes no names.
 #[test]
 fn container_detail_scans_the_whole_secrets_tree() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub/deep")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/sub/deep/app.env"), "PW=other\n").unwrap();
     std::fs::write(fx.path("apps/web/secrets/sub/key.pem"), "-----BEGIN\nxx\n").unwrap();
@@ -695,7 +721,7 @@ fn container_detail_scans_the_whole_secrets_tree() {
 /// rather than withholding all.
 #[test]
 fn container_detail_reports_no_count_when_nothing_is_withheld() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/notes.txt"), "B='open\n").unwrap();
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
@@ -746,7 +772,7 @@ fn assert_exec_runs(fx: &Fx) {
 /// not UTF-8, at the top level or nested.
 #[test]
 fn container_detail_withholds_all_when_an_env_file_does_not_parse() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/db.env"), "A=1\nB='open\n").unwrap();
     assert_all_withheld(&fx);
@@ -773,7 +799,7 @@ fn mkfifo(path: &std::path::Path) {
 /// unaffected unless the skipped entry's name ends `.env`.
 #[test]
 fn nested_symlink_and_fifo_are_skipped_not_fatal() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/sub/link")).unwrap();
     mkfifo(&fx.path("apps/web/secrets/sub/pipe"));
@@ -793,7 +819,7 @@ fn nested_symlink_and_fifo_are_skipped_not_fatal() {
 /// file the detail withholds all.
 #[test]
 fn nested_oversized_file_is_skipped_and_an_env_one_withholds_all() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
     let big = vec![b'x'; (1 << 20) + 1];
     std::fs::write(fx.path("apps/web/secrets/sub/big.bin"), &big).unwrap();
@@ -807,7 +833,7 @@ fn nested_oversized_file_is_skipped_and_an_env_one_withholds_all() {
 /// the names are unknown, so the detail withholds all.
 #[test]
 fn secrets_file_cap_withholds_all_names_but_exec_continues() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
     for i in 0..super::super::secret::SECRET_SCAN_MAX {
@@ -828,7 +854,7 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
 /// out unscrubbed otherwise); the detail, which needs only names, still works.
 #[test]
 fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
     for i in 0..5u8 {
         let body = vec![b'a' + i; 1 << 20];
@@ -850,7 +876,7 @@ fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
 /// `docker.exec` rather than scrubbing nothing.
 #[test]
 fn exec_fails_when_a_resolved_project_dir_vanishes_but_not_when_unresolved() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::write(fx.path("fx/resolve_mode"), "missing").unwrap();
     assert_exec_runs(&fx);
     std::fs::write(fx.path("fx/resolve_mode"), "vanished").unwrap();
@@ -867,7 +893,7 @@ fn exec_fails_when_a_resolved_project_dir_vanishes_but_not_when_unresolved() {
 /// Nested past the depth cap: skipped, names unknown.
 #[test]
 fn secrets_depth_cap_withholds_all_names_but_exec_continues() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let mut deep = String::from("apps/web/secrets");
     for _ in 0..=super::super::secret::SECRET_WALK_DEPTH {
         deep.push_str("/d");
@@ -880,7 +906,7 @@ fn secrets_depth_cap_withholds_all_names_but_exec_continues() {
 /// A top-level symlink still fails `docker.exec`, as before.
 #[test]
 fn a_top_level_special_file_still_fails_exec() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
     let (_, _, r) = fx.call_in(
@@ -898,7 +924,7 @@ fn a_top_level_special_file_still_fails_exec() {
 /// so does the scan.
 #[test]
 fn container_detail_secret_scan_ignores_case() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/Secrets")).unwrap();
     std::fs::write(fx.path("apps/web/Secrets/DB.ENV"), "PW=x\n").unwrap();
     let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
@@ -914,7 +940,7 @@ fn container_detail_secret_scan_ignores_case() {
 /// safe: every one is withheld and the rest of the detail still answers.
 #[test]
 fn container_detail_withholds_every_value_when_secrets_are_unknown() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let all_withheld = |d: &Value| {
         assert_eq!(
             d["env"],
@@ -970,7 +996,7 @@ fn withhold_secret_env_matches_a_cut_name_by_prefix() {
 
 #[test]
 fn image_inspect_argv_and_not_found() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("docker.image_inspect", json!({"image": "nginx:1"}));
     assert_eq!(ok(&r)["repo_digests"][0], "nginx@sha256:cd");
     assert_eq!(
@@ -995,7 +1021,7 @@ fn image_inspect_argv_and_not_found() {
 
 #[test]
 fn logs_stream_both_outputs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let (out, err, r) = fx.call_in(
         "docker.logs",
         json!({"container": "web-1", "tail": 50, "since": "10m", "follow": true}),
@@ -1030,7 +1056,7 @@ fn logs_stream_both_outputs() {
 /// result says the output was cut, with exactly the cap streamed.
 #[test]
 fn logs_past_the_output_cap_end_truncated() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::write(fx.path("fx/logs.flood"), "").unwrap();
     let (out, _err, r) = fx.call_in(
         "docker.logs",
@@ -1082,7 +1108,7 @@ fn a_logs_read_that_hit_a_bound_is_a_result() {
 
 #[test]
 fn exec_pipes_stdin_and_reports_the_exit_code() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let (out, _err, r) = fx.call_in(
         "docker.exec",
         json!({"container": "web-1", "argv": ["cat", "--", "-n"], "user": "www-data", "workdir": "/app", "stdin": true}),
@@ -1128,7 +1154,7 @@ fn exec_pipes_stdin_and_reports_the_exit_code() {
 
 #[test]
 fn exec_reports_a_normal_exit_without_flags() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let (out, _, r) = fx.call_in(
         "docker.exec",
         json!({"container": "web-1", "argv": ["exact"], "max_output_bytes": 10}),
@@ -1148,7 +1174,7 @@ fn exec_reports_a_normal_exit_without_flags() {
 /// says how many it replaced.
 #[test]
 fn exec_scrubs_the_projects_secret_values_from_the_output() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(
         fx.path("apps/web/secrets/db.env"),
@@ -1183,7 +1209,7 @@ fn exec_scrubs_the_projects_secret_values_from_the_output() {
 /// here the container's `PW` is `hunter2` while the file holds another value.
 #[test]
 fn exec_scrubs_the_container_value_of_every_var_a_secrets_env_file_assigns() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=other\n").unwrap();
     std::fs::write(fx.path("fx/leak.out"), "pw is hunter2, a is 1\n").unwrap();
@@ -1203,7 +1229,7 @@ fn exec_scrubs_the_container_value_of_every_var_a_secrets_env_file_assigns() {
 /// that prints them is left alone, while the value next to them is not.
 #[test]
 fn exec_does_not_scrub_comments_or_pem_armor_from_secret_files() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(
         fx.path("apps/web/secrets/key.pem"),
@@ -1231,7 +1257,7 @@ fn exec_does_not_scrub_comments_or_pem_armor_from_secret_files() {
 /// on stderr.
 #[test]
 fn exec_scrubs_a_value_split_across_reads_on_both_streams() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=hunter22\n").unwrap();
     let (out, err, r) = fx.call_in(
@@ -1249,7 +1275,7 @@ fn exec_scrubs_a_value_split_across_reads_on_both_streams() {
 /// nothing, and the value is never in the request.
 #[test]
 fn exec_scrubs_the_values_of_the_env_vars_the_controller_names() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::write(fx.path("fx/leak.out"), "pw is hunter2, a is 1\n").unwrap();
     let (out, _, r) = fx.call_in(
         "docker.exec",
@@ -1275,7 +1301,7 @@ fn exec_scrubs_the_values_of_the_env_vars_the_controller_names() {
 /// safe: nothing runs.
 #[test]
 fn exec_is_refused_when_the_secrets_cannot_be_read() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/db.env")).unwrap();
     let before = fx.runs().len();
@@ -1297,7 +1323,7 @@ fn exec_is_refused_when_the_secrets_cannot_be_read() {
 
 #[test]
 fn exec_timeout_kills_the_run_and_says_so() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let started = std::time::Instant::now();
     let (_, _, r) = fx.call_in(
         "docker.exec",
@@ -1313,7 +1339,7 @@ fn exec_timeout_kills_the_run_and_says_so() {
 
 #[test]
 fn exec_output_cap_truncates_and_kills() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let (out, err, r) = fx.call_in(
         "docker.exec",
         json!({"container": "web-1", "argv": ["flood"], "max_output_bytes": 1000}),
@@ -1328,7 +1354,7 @@ fn exec_output_cap_truncates_and_kills() {
 
 #[test]
 fn exec_bounds_above_the_ceiling_are_schema_errors() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     for extra in [
         json!({"timeout_secs": crate::proto::frame::limits::EXEC_TIMEOUT_MAX_SECS + 1}),
         json!({"timeout_secs": 0}),
@@ -1361,13 +1387,12 @@ fn exec_bounds_above_the_ceiling_are_schema_errors() {
 }
 
 /// The privileged-exec check is the caller's: a tenant without
-/// `exec_privileged` is refused a privileged target, whatever the node
-/// policy's `exec_into_privileged` says; a tenant with it, and an admin, are
-/// not, and the target is then not inspected.
+/// `exec_privileged` is refused a privileged target; a tenant with it, and an
+/// admin, are not, and the target is then not inspected.
 #[test]
 fn exec_into_a_privileged_container_follows_the_role() {
-    // The policy allows it: a tenant without the allowance is still refused.
-    let Some(fx) = Fx::new(true) else { return };
+    // A tenant without the allowance is refused.
+    let Some(fx) = Fx::new() else { return };
     let plain = tenant(&["web"], false);
     std::fs::write(fx.path("fx/inspect.out"), web_inspect(true)).unwrap();
     let r = fx.call(
@@ -1389,8 +1414,8 @@ fn exec_into_a_privileged_container_follows_the_role() {
     );
     assert!(r.get("result").is_some(), "{r}");
 
-    // The policy forbids it: the allowance and the admin role still run.
-    let Some(fx) = Fx::new(false) else { return };
+    // The allowance and the admin role run.
+    let Some(fx) = Fx::new() else { return };
     std::fs::write(fx.path("fx/inspect.out"), web_inspect(true)).unwrap();
     for (who, params) in [
         (
@@ -1420,7 +1445,7 @@ fn exec_into_a_privileged_container_follows_the_role() {
 /// the lookup. An admin reaches every container.
 #[test]
 fn docker_ops_confine_a_tenant_to_its_projects() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let calls = |container: &str| {
         [
             (
@@ -1468,7 +1493,7 @@ fn docker_ops_confine_a_tenant_to_its_projects() {
 /// a tenant without `exec_privileged` is refused an exec into it.
 #[test]
 fn exec_refuses_every_privileged_shape_to_a_tenant() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let shapes = [
         (
             r#""bridge""#,
@@ -1525,7 +1550,7 @@ fn exec_refuses_every_privileged_shape_to_a_tenant() {
 #[test]
 fn an_unjudgeable_mount_is_reported_not_privileged() {
     for allow in [false, true] {
-        let Some(fx) = Fx::new(true) else { return };
+        let Some(fx) = Fx::new() else { return };
         std::os::unix::fs::symlink("/etc", fx.path("fx/link")).unwrap();
         let source = fx.path("fx/link/x").display().to_string();
         std::fs::write(
@@ -1561,7 +1586,7 @@ fn an_unjudgeable_mount_is_reported_not_privileged() {
 
 #[test]
 fn prune_ls_and_df() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("docker.image_prune", json!({"mode": "dangling"}));
     assert_eq!(ok(&r)["deleted"], json!(["sha256:ab"]));
     assert_eq!(ok(&r)["space_reclaimed"], "1GB");
@@ -1597,7 +1622,7 @@ fn prune_ls_and_df() {
 
 #[test]
 fn the_pid_map_for_mount_holders() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let map = crate::docker::pid_map(&fx.rt.programs).unwrap();
     assert_eq!(map.len(), 1);
     assert_eq!(map[&42].name, "web-1");
@@ -1636,7 +1661,7 @@ fn the_pid_map_for_mount_holders() {
 
 #[test]
 fn discover_and_locate() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     // A probe-only project, and a directory without a compose file yet.
     std::fs::create_dir(fx.path("apps/solo")).unwrap();
     std::fs::write(fx.path("apps/solo/docker-compose.yml"), "services: {}\n").unwrap();
@@ -1727,7 +1752,7 @@ fn discover_and_locate() {
 
 #[test]
 fn a_declared_compose_name_decides_the_project_name() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     // Both directories normalise to `arr`; the second declares `arr-test`,
     // as docker compose itself names it, so it does not contest `arr`.
     std::fs::create_dir(fx.path("apps/arr")).unwrap();
@@ -1782,7 +1807,7 @@ fn located(fx: &Fx, project: &str) -> Value {
 
 #[test]
 fn a_hlctrl_search_finds_projects_below_the_top_level() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     // Nothing below the top level is a project until a `.hlctrl.yaml` says
     // to search there.
     put(&fx, "games/valheim/compose.yml", "services: {}\n");
@@ -1808,7 +1833,7 @@ fn a_hlctrl_search_finds_projects_below_the_top_level() {
 
 #[test]
 fn a_hlctrl_search_goes_as_deep_as_its_depth_and_no_deeper() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     put(&fx, "g/a/compose.yml", "services: {}\n");
     put(&fx, "g/b/c/compose.yml", "services: {}\n");
     put(
@@ -1828,7 +1853,7 @@ fn a_hlctrl_search_goes_as_deep_as_its_depth_and_no_deeper() {
 
 #[test]
 fn a_search_path_starts_below_the_directory_and_each_path_has_its_own_depth() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     // The directory is itself a project and also a group.
     put(&fx, "ctl/compose.yml", "services: {}\n");
     put(&fx, "ctl/boxes/one/compose.yml", "services: {}\n");
@@ -1860,7 +1885,7 @@ fn a_search_path_starts_below_the_directory_and_each_path_has_its_own_depth() {
 
 #[test]
 fn ignored_paths_are_never_searched_and_inner_files_nest() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     put(&fx, "g/real/compose.yml", "services: {}\n");
     put(&fx, "g/_template/compose.yml", "name: tmpl\nservices: {}\n");
     put(&fx, "g/work/a/compose.yml", "services: {}\n");
@@ -1890,7 +1915,7 @@ fn ignored_paths_are_never_searched_and_inner_files_nest() {
 
 #[test]
 fn a_bad_hlctrl_file_applies_nothing_and_is_reported() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     put(&fx, "g/a/compose.yml", "services: {}\n");
     for bad in [
         "discover: [",
@@ -1912,7 +1937,7 @@ fn a_bad_hlctrl_file_applies_nothing_and_is_reported() {
 
 #[test]
 fn a_container_backed_project_outranks_a_scanned_one_of_the_same_name() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     // `apps/web` is the label-backed project the fixture provides; a copy
     // under a searched group declares the same name.
     put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
@@ -1925,7 +1950,7 @@ fn a_container_backed_project_outranks_a_scanned_one_of_the_same_name() {
 
 #[test]
 fn two_scanned_projects_of_one_name_are_ambiguous_and_named() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
     put(&fx, "g/one/compose.yml", "name: twin\nservices: {}\n");
     put(&fx, "g/two/compose.yml", "name: twin\nservices: {}\n");
@@ -1940,7 +1965,7 @@ fn two_scanned_projects_of_one_name_are_ambiguous_and_named() {
 
 #[test]
 fn a_label_names_a_project_at_any_depth() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(&fx, "deep/er/still/compose.yml", "services: {}\n");
     std::fs::write(
@@ -1964,7 +1989,7 @@ fn a_label_names_a_project_at_any_depth() {
 /// a `docker-compose.yml` that declares its own `name:` and a file secret.
 #[test]
 fn a_label_only_project_under_a_grouping_directory_resolves() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(
         &fx,
@@ -2001,7 +2026,7 @@ fn a_label_only_project_under_a_grouping_directory_resolves() {
 /// probe does not find) still resolves from it, to its real file.
 #[test]
 fn a_label_only_project_resolves_with_the_pin_override_entry() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(&fx, "g/odd/stack.yml", "services: {}\n");
     std::fs::write(
@@ -2023,7 +2048,7 @@ fn a_label_only_project_resolves_with_the_pin_override_entry() {
 /// (the probe alone would find only the default `compose.yaml`).
 #[test]
 fn a_multi_file_project_with_the_pin_override_entry_keeps_its_files() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(&fx, "multi/compose.yaml", "services: {}\n");
     put(&fx, "multi/compose.prod.yaml", "services: {}\n");
@@ -2055,7 +2080,7 @@ fn a_multi_file_project_with_the_pin_override_entry_keeps_its_files() {
 
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     std::fs::write(
         fx.path("fx/ps.out"),
@@ -2082,7 +2107,7 @@ fn a_label_naming_a_file_outside_the_directory_is_ignored() {
 /// label rejected for a `secrets` component.
 #[test]
 fn a_not_found_project_says_what_was_probed_and_why_labels_were_rejected() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
     put(&fx, "g/secrets/x/compose.yml", "services: {}\n");
@@ -2131,7 +2156,7 @@ fn compose_prefix(files: &[&str]) -> Vec<String> {
 
 #[test]
 fn run_up_checks_binds_then_runs_on_the_real_files() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         crate::test_require::skip("lock dir not on tmpfs");
         return;
@@ -2168,7 +2193,7 @@ fn run_up_checks_binds_then_runs_on_the_real_files() {
 
 #[test]
 fn build_runs_compose_build_with_static_flags() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2224,7 +2249,7 @@ fn build_runs_compose_build_with_static_flags() {
 
 #[test]
 fn build_refuses_bad_services_and_unknown_members_before_compose_runs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2239,7 +2264,7 @@ fn build_refuses_bad_services_and_unknown_members_before_compose_runs() {
 
 #[test]
 fn run_takes_no_build_options() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2259,7 +2284,7 @@ fn run_takes_no_build_options() {
 
 #[test]
 fn rebuild_runs_up_build_and_no_separate_build() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2307,7 +2332,7 @@ fn compose_children_are_bounded_by_verb() {
 
 #[test]
 fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2319,7 +2344,11 @@ fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
     ] {
         fx.set_config(config_json(&r, source));
         fx.clear_log();
-        let res = fx.call("compose.run", json!({"project": "web", "verb": "rebuild"}));
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": "rebuild"}),
+            &web_tenant(),
+        );
         assert_eq!(err_kind(&res), "bind_denied", "{source}: {res}");
         let v = &res["error"]["data"]["violations"][0];
         assert_eq!(v["rule"], rule, "{source}");
@@ -2329,11 +2358,30 @@ fn run_up_with_a_bad_bind_is_refused_before_compose_runs_the_verb() {
             !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
             "the verb never ran for {source}"
         );
+        // The admin is admitted all of them.
+        fx.clear_log();
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": "rebuild"}),
+            &admin(),
+        );
+        assert_eq!(ok(&res)["exit_code"], 0, "{source}: {res}");
+        assert!(
+            fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
+            "the verb ran for {source}"
+        );
     }
+    // A config compose cannot render is refused for every caller.
     std::fs::write(fx.path("fx/config.fail"), "").unwrap();
-    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(err_kind(&res), "validation_failed");
-    assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+    for role in [web_tenant(), admin()] {
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": "up"}),
+            &role,
+        );
+        assert_eq!(err_kind(&res), "validation_failed");
+        assert_eq!(res["error"]["data"]["stderr"], "invalid compose file\n");
+    }
 }
 
 /// The compose argv of every `compose.oneshot` child, before its `run`.
@@ -2367,7 +2415,7 @@ fn oneshot_name(run: &Run) -> String {
 
 #[test]
 fn oneshot_runs_the_service_with_static_flags_only() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2475,7 +2523,7 @@ fn oneshot_runs_the_service_with_static_flags_only() {
 
 #[test]
 fn oneshot_refuses_bad_input_and_holes_before_anything_runs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let many: Vec<String> = (0..65).map(|i| format!("a{i}")).collect();
     for params in [
         json!({"project": "web", "service": "web", "argv": []}),
@@ -2504,7 +2552,7 @@ fn oneshot_refuses_bad_input_and_holes_before_anything_runs() {
 
 #[test]
 fn oneshot_of_an_unknown_project_or_service_is_not_found() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2521,32 +2569,40 @@ fn oneshot_of_an_unknown_project_or_service_is_not_found() {
 
 #[test]
 fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
     let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
     fx.set_config(config_json(&root, "/etc"));
-    let r = fx.call(
-        "compose.oneshot",
-        json!({"project": "web", "service": "web", "argv": ["id"]}),
-    );
+    let r = fx.call_as("compose.oneshot", params.clone(), &web_tenant());
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     assert_eq!(r["error"]["data"]["violations"][0]["rule"], "not_allowed");
     assert!(oneshot_runs(&fx).is_empty());
+    // The admin runs it.
+    let r = fx.call_as("compose.oneshot", params.clone(), &admin());
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    assert_eq!(oneshot_runs(&fx).len(), 1);
 
+    fx.clear_log();
     let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
     cfg["services"]["web"]["privileged"] = json!(true);
     fx.set_config(cfg.to_string());
-    let r = fx.call(
-        "compose.oneshot",
-        json!({"project": "web", "service": "web", "argv": ["id"]}),
-    );
+    let r = fx.call_as("compose.oneshot", params.clone(), &web_tenant());
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     assert_eq!(
         r["error"]["data"]["violations"][0]["rule"],
         "capability:privileged"
     );
+    assert!(oneshot_runs(&fx).is_empty());
+    // A tenant whose allowance names `privileged` is past the check (and
+    // then refused the exec into a privileged container, which it was not
+    // granted).
+    let holder = tenant_holding(&["web"], json!({"privileged": true}));
+    let r = fx.call_as("compose.oneshot", params, &holder);
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
     assert!(oneshot_runs(&fx).is_empty());
 }
 
@@ -2556,7 +2612,7 @@ fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
 /// they run.
 #[test]
 fn compose_ops_confine_a_tenant_to_its_projects() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2588,57 +2644,50 @@ fn compose_ops_confine_a_tenant_to_its_projects() {
     }
 }
 
-/// A granted privileged service, or one granted the host's network, is
-/// still a privileged container: for a tenant without `exec_privileged` no
-/// command runs in it, whatever the node policy says; a tenant with it, and
-/// an admin, run.
+/// A privileged service, or one on the host's network, is still a
+/// privileged container: a tenant whose allowance admits it, but not
+/// `exec_privileged`, is refused any command in it; a tenant with
+/// `exec_privileged`, and an admin, run. A tenant whose allowance does not
+/// admit it is refused the service itself (`bind_denied`).
 #[test]
 fn oneshot_of_a_privileged_service_follows_the_role() {
-    let cases: [(&str, &str, Value); 3] = [
-        ("privileged: true", "privileged", json!(true)),
-        ("host_network: true", "network_mode", json!("host")),
+    let cases: [(Value, &str, Value); 3] = [
+        (json!({"privileged": true}), "privileged", json!(true)),
+        (json!({"host_network": true}), "network_mode", json!("host")),
         // A privileged lifecycle hook is a privileged process in it.
         (
-            "privileged: true",
+            json!({"privileged": true}),
             "post_start",
             json!([{"command": ["true"], "privileged": true}]),
         ),
     ];
-    let roles = [
-        (tenant(&["web"], false), false),
-        (tenant(&["web"], true), true),
-        (json!("admin"), true),
-    ];
-    for ((grant, key, value), (role, allowed)) in cases
-        .iter()
-        .flat_map(|c| roles.clone().map(|r| (c.clone(), r)))
-    {
-        let grant = format!("compose:\n  grants:\n    web/web:\n      {grant}\n");
-        // The policy key is not read: it allows what the role refuses, and
-        // forbids what the role allows.
-        let Some(fx) = Fx::with_policy(!allowed, &grant) else {
-            return;
-        };
-        if !fx.locks_ok {
-            return;
-        }
-        let root = fx.root.display().to_string();
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let root = fx.root.display().to_string();
+    let params = json!({"project": "web", "service": "web", "argv": ["id"]});
+    for (field, key, value) in cases {
         let mut cfg: Value = serde_json::from_str(&config_json(&root, "./data")).unwrap();
         cfg["services"]["web"][key] = value;
         fx.set_config(cfg.to_string());
-        let r = fx.call(
-            "compose.oneshot",
-            as_role(
-                json!({"project": "web", "service": "web", "argv": ["id"]}),
-                &role,
-            ),
-        );
-        if allowed {
-            assert_eq!(ok(&r)["exit_code"], 4, "{r}");
-        } else {
-            assert_eq!(err_kind(&r), "denied", "{r}");
-            assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
-            assert!(oneshot_runs(&fx).is_empty());
+        let holds = |exec_privileged: bool| {
+            tenant_allowance(
+                &["web"],
+                json!({"all": field.clone(), "exec_privileged": exec_privileged}),
+            )
+        };
+        fx.clear_log();
+        let r = fx.call_as("compose.oneshot", params.clone(), &web_tenant());
+        assert_eq!(err_kind(&r), "bind_denied", "{key}: {r}");
+        assert!(oneshot_runs(&fx).is_empty());
+        let r = fx.call_as("compose.oneshot", params.clone(), &holds(false));
+        assert_eq!(err_kind(&r), "denied", "{key}: {r}");
+        assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
+        assert!(oneshot_runs(&fx).is_empty());
+        for role in [holds(true), admin()] {
+            let r = fx.call_as("compose.oneshot", params.clone(), &role);
+            assert_eq!(ok(&r)["exit_code"], 4, "{key} {role}: {r}");
         }
     }
 }
@@ -2647,7 +2696,7 @@ fn oneshot_of_a_privileged_service_follows_the_role() {
 /// service's rendered value of a variable they assign, on either stream.
 #[test]
 fn oneshot_scrubs_secret_values_from_both_streams() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2685,7 +2734,7 @@ fn oneshot_scrubs_secret_values_from_both_streams() {
 /// the name the helper gave it; one that cannot be removed is reported.
 #[test]
 fn oneshot_timeout_kills_the_run_and_removes_its_container() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2711,7 +2760,7 @@ fn oneshot_timeout_kills_the_run_and_removes_its_container() {
 
 #[test]
 fn oneshot_output_cap_truncates_and_kills() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2730,7 +2779,7 @@ fn oneshot_output_cap_truncates_and_kills() {
 /// The run holds the project's EX lock while its child runs.
 #[test]
 fn oneshot_holds_the_project_lock_while_it_runs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2762,14 +2811,18 @@ fn oneshot_holds_the_project_lock_while_it_runs() {
 
 #[test]
 fn a_symlinked_env_stops_every_compose_invocation() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
     std::fs::remove_file(fx.path("apps/web/.env")).unwrap();
     std::os::unix::fs::symlink("/etc/passwd", fx.path("apps/web/.env")).unwrap();
     fx.clear_log();
-    let res = fx.call("compose.run", json!({"project": "web", "verb": "stop"}));
+    let res = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "stop"}),
+        &web_tenant(),
+    );
     assert_eq!(err_kind(&res), "bind_denied");
     assert_eq!(res["error"]["data"]["violations"][0]["kind"], "dotenv");
     assert_eq!(res["error"]["data"]["violations"][0]["rule"], "symlink");
@@ -2777,13 +2830,23 @@ fn a_symlinked_env_stops_every_compose_invocation() {
         !fx.runs().iter().any(|r| r.argv[0] == "compose"),
         "compose never ran"
     );
-    let res = fx.call("compose.ps", json!({"project": "web"}));
+    let res = fx.call_as("compose.ps", json!({"project": "web"}), &web_tenant());
     assert_eq!(err_kind(&res), "bind_denied");
+    // A tenant is refused it whatever its allowance holds; the admin is
+    // admitted it.
+    let holder = tenant_holding(
+        &["web"],
+        json!({"binds": [{"source": "/etc", "mode": "rw"}]}),
+    );
+    let res = fx.call_as("compose.ps", json!({"project": "web"}), &holder);
+    assert_eq!(err_kind(&res), "bind_denied");
+    let res = fx.call_as("compose.ps", json!({"project": "web"}), &admin());
+    assert!(res.get("result").is_some(), "{res}");
 }
 
 #[test]
 fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2793,7 +2856,8 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
     )
     .unwrap();
     fx.clear_log();
-    let res = fx.call("compose.run", json!({"project": "web", "verb": "restart"}));
+    let params = json!({"project": "web", "verb": "restart"});
+    let res = fx.call_as("compose.run", params.clone(), &web_tenant());
     assert_eq!(err_kind(&res), "bind_denied");
     let v = &res["error"]["data"]["violations"][0];
     assert_eq!(
@@ -2801,6 +2865,9 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
         (Some("env_file"), Some("/etc/shadow"))
     );
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    // The admin is admitted it.
+    let res = fx.call_as("compose.run", params, &admin());
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
 }
 
 /// A file the pre-check found compose reading (here an `include`, which the
@@ -2809,7 +2876,7 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
 /// pre-check's files.
 #[test]
 fn a_writable_bind_over_an_included_file_is_refused() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2822,7 +2889,11 @@ fn a_writable_bind_over_an_included_file_is_refused() {
     let r = fx.root.display().to_string();
     fx.set_config(config_json(&r, "./data"));
     fx.clear_log();
-    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let res = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &web_tenant(),
+    );
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
     let v = &res["error"]["data"]["violations"][0];
     assert_eq!(v["rule"], "writable_contains_compose_file", "{res}");
@@ -2831,21 +2902,34 @@ fn a_writable_bind_over_an_included_file_is_refused() {
         !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
         "the verb never ran"
     );
-    let res = fx.call("compose.config", json!({"project": "web"}));
-    let bind = ok(&res)["host_paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .find(|p| p["kind"] == "volume_bind")
-        .cloned()
-        .unwrap();
+    let bind_of = |role: &Value| {
+        let res = fx.call_as("compose.config", json!({"project": "web"}), role);
+        ok(&res)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|p| p["kind"] == "volume_bind")
+            .cloned()
+            .unwrap()
+    };
+    let bind = bind_of(&web_tenant());
     assert_eq!(bind["allowed"], false);
     assert_eq!(bind["rule"], "writable_contains_compose_file");
+    // The admin is admitted it.
+    let bind = bind_of(&admin());
+    assert_eq!(bind["allowed"], true);
+    assert_eq!(bind["rule"], "admin");
+    let res = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &admin(),
+    );
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
 }
 
 #[test]
 fn run_per_service_verbs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2903,7 +2987,7 @@ fn run_per_service_verbs() {
 /// verb.
 #[test]
 fn run_kill_signals_named_services_only() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -2964,7 +3048,7 @@ fn run_kill_signals_named_services_only() {
 /// enables none.
 #[test]
 fn a_named_service_behind_a_profile_runs_with_its_profile() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3071,7 +3155,7 @@ fn a_named_service_behind_a_profile_runs_with_its_profile() {
 /// did not enable stays disabled.
 #[test]
 fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3163,7 +3247,7 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
 /// verb that creates or starts containers, fail with the render's refusal.
 #[test]
 fn a_non_creating_run_survives_a_failing_render() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3207,7 +3291,7 @@ fn a_non_creating_run_survives_a_failing_render() {
 /// mounts every source again at each start.
 #[test]
 fn start_and_restart_are_refused_on_a_bad_bind() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3215,7 +3299,11 @@ fn start_and_restart_are_refused_on_a_bad_bind() {
     fx.set_config(config_json(&r, "/etc"));
     for verb in ["start", "restart"] {
         fx.clear_log();
-        let res = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &web_tenant(),
+        );
         assert_eq!(err_kind(&res), "bind_denied", "{verb}: {res}");
         assert_eq!(
             res["error"]["data"]["violations"][0]["rule"], "not_allowed",
@@ -3225,12 +3313,23 @@ fn start_and_restart_are_refused_on_a_bad_bind() {
             !fx.runs().iter().any(|r| r.argv.contains(&verb.to_string())),
             "{verb} never ran"
         );
+        // The admin's runs.
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &admin(),
+        );
+        assert_eq!(ok(&res)["exit_code"], 0, "{verb}: {res}");
+        assert!(
+            fx.runs().iter().any(|r| r.argv.contains(&verb.to_string())),
+            "{verb} ran"
+        );
     }
 }
 
 #[test]
 fn config_reports_host_paths_and_never_the_rendered_config() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3250,15 +3349,27 @@ fn config_reports_host_paths_and_never_the_rendered_config() {
             .any(|p| p["kind"] == "compose_file" && p["allowed"] == true)
     );
 
-    // A refused bind is reported, not refused.
+    // A refused bind is reported, not refused; the admin is admitted it,
+    // and a tenant whose allowance binds it.
     fx.set_config(config_json(&fx.root.display().to_string(), "/etc"));
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let paths = ok(&r)["host_paths"].as_array().unwrap().clone();
-    let bind = paths.iter().find(|p| p["kind"] == "volume_bind").unwrap();
-    assert_eq!(
-        (bind["allowed"].as_bool(), bind["rule"].as_str()),
-        (Some(false), Some("not_allowed"))
+    let holder = tenant_holding(
+        &["web"],
+        json!({"binds": [{"source": "/etc", "mode": "rw"}]}),
     );
+    for (role, allowed, rule) in [
+        (web_tenant(), false, "not_allowed"),
+        (holder, true, "allowance:binds"),
+        (admin(), true, "admin"),
+    ] {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &role);
+        let paths = ok(&r)["host_paths"].as_array().unwrap().clone();
+        let bind = paths.iter().find(|p| p["kind"] == "volume_bind").unwrap();
+        assert_eq!(
+            (bind["allowed"].as_bool(), bind["rule"].as_str()),
+            (Some(allowed), Some(rule)),
+            "{role}"
+        );
+    }
 
     std::fs::write(fx.path("fx/config.fail"), "").unwrap();
     let r = fx.call("compose.config", json!({"project": "web"}));
@@ -3268,7 +3379,7 @@ fn config_reports_host_paths_and_never_the_rendered_config() {
 
 #[test]
 fn config_with_a_candidate_uses_a_private_copy() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3315,7 +3426,7 @@ fn config_with_a_candidate_uses_a_private_copy() {
 
 #[test]
 fn compose_ps_argv() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.call("compose.ps", json!({"project": "web"}));
     assert_eq!(ok(&r)[0]["service"], "web");
     let want = strs(&[
@@ -3340,7 +3451,7 @@ fn compose_ps_argv() {
 /// `validation_failed`, `command_failed` or stream 2.
 #[test]
 fn compose_stderr_never_carries_a_secret_value() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3399,7 +3510,7 @@ fn compose_stderr_never_carries_a_secret_value() {
 /// `docker compose` does, and the pre-check reads the override too.
 #[test]
 fn a_probed_project_uses_and_checks_its_override_file() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/solo")).unwrap();
     std::fs::write(
         fx.path("apps/solo/compose.yml"),
@@ -3422,7 +3533,8 @@ fn a_probed_project_uses_and_checks_its_override_file() {
         return;
     }
     fx.clear_log();
-    let r = fx.call("compose.run", json!({"project": "solo", "verb": "stop"}));
+    let params = json!({"project": "solo", "verb": "stop"});
+    let r = fx.call_as("compose.run", params.clone(), &tenant(&["solo"], false));
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     let v = &r["error"]["data"]["violations"][0];
     assert_eq!(
@@ -3430,13 +3542,16 @@ fn a_probed_project_uses_and_checks_its_override_file() {
         (Some("env_file"), Some("/etc/shadow"))
     );
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    // The admin is admitted it.
+    let r = fx.call_as("compose.run", params, &admin());
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
 /// An existing named volume that binds a host path is judged
 /// (`volume_existing`), from `docker volume ls` and `inspect`.
 #[test]
 fn an_existing_bind_volume_is_judged() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3460,20 +3575,26 @@ fn an_existing_bind_volume_is_judged() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let paths = ok(&r)["host_paths"].as_array().unwrap();
-    let v = paths
-        .iter()
-        .find(|p| p["kind"] == "volume_existing")
-        .unwrap_or_else(|| panic!("{r}"));
-    assert_eq!(
-        (
-            v["path"].as_str(),
-            v["allowed"].as_bool(),
-            v["rule"].as_str()
-        ),
-        (Some("/etc"), Some(false), Some("not_allowed"))
-    );
+    for (role, allowed, rule) in [
+        (web_tenant(), false, "not_allowed"),
+        (admin(), true, "admin"),
+    ] {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &role);
+        let paths = ok(&r)["host_paths"].as_array().unwrap();
+        let v = paths
+            .iter()
+            .find(|p| p["kind"] == "volume_existing")
+            .unwrap_or_else(|| panic!("{r}"));
+        assert_eq!(
+            (
+                v["path"].as_str(),
+                v["allowed"].as_bool(),
+                v["rule"].as_str()
+            ),
+            (Some("/etc"), Some(allowed), Some(rule)),
+            "{role}"
+        );
+    }
     let inspect = fx
         .runs()
         .into_iter()
@@ -3483,7 +3604,11 @@ fn an_existing_bind_volume_is_judged() {
         inspect.argv.ends_with(&strs(&["--", "web_cache"])),
         "{inspect:?}"
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &web_tenant(),
+    );
     assert_eq!(err_kind(&r), "bind_denied");
     assert_eq!(
         r["error"]["data"]["violations"][0]["kind"],
@@ -3495,11 +3620,11 @@ fn an_existing_bind_volume_is_judged() {
 /// project's plain volume passes; a filesystem-mounting one and a plugin
 /// one are `volume_driver`; another project's is `other_project_volume`;
 /// an unlabelled one, and an external one that does not exist, are
-/// `unowned_volume`, unless the service's grant names them.
+/// `unowned_volume`, unless the tenant's allowance names them. The admin is
+/// admitted all of them.
 #[test]
 fn existing_volumes_are_judged_by_driver_and_owner() {
-    let grant = "compose:\n  grants:\n    web/web:\n      volumes: [granted]\n";
-    let Some(fx) = Fx::with_policy(true, grant) else {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
@@ -3548,48 +3673,69 @@ fn existing_volumes_are_judged_by_driver_and_owner() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let mut got: Vec<String> = ok(&r)["host_paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["kind"] == "volume_existing")
-        .map(|p| {
-            format!(
-                "{} {} {}",
-                p["kind"].as_str().unwrap(),
-                p["path"].as_str().unwrap(),
-                p["rule"].as_str().unwrap()
-            )
-        })
-        .collect();
-    got.sort();
-    assert_eq!(
-        got,
-        [
-            "volume_existing granted compose_grant",
-            "volume_existing loose unowned_volume",
-            "volume_existing nowhere unowned_volume",
-            "volume_existing plug:driver=rexray/ebs volume_driver",
-            "volume_existing theirs other_project_volume",
-            "volume_existing web_disk:driver_opts volume_driver",
-        ],
-        "{r}"
+    let report = |role: &Value| {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), role);
+        let mut got: Vec<String> = ok(&r)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["kind"] == "volume_existing")
+            .map(|p| {
+                format!(
+                    "{} {} {}",
+                    p["kind"].as_str().unwrap(),
+                    p["path"].as_str().unwrap(),
+                    p["rule"].as_str().unwrap()
+                )
+            })
+            .collect();
+        got.sort();
+        got
+    };
+    let holder = tenant_holding(
+        &["web"],
+        json!({"volumes": [{"name": "granted", "mode": "rw"}]}),
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let want = |granted: &str, other: &str, driver: &str| {
+        [
+            format!("volume_existing granted {granted}"),
+            format!("volume_existing loose {other}"),
+            format!("volume_existing nowhere {other}"),
+            format!("volume_existing plug:driver=rexray/ebs {driver}"),
+            "volume_existing theirs other_project_volume".to_string(),
+            format!("volume_existing web_disk:driver_opts {driver}"),
+        ]
+    };
+    assert_eq!(
+        report(&web_tenant()),
+        want("unowned_volume", "unowned_volume", "volume_driver")
+    );
+    assert_eq!(
+        report(&holder),
+        want("allowance:volumes", "unowned_volume", "volume_driver")
+    );
+    let admitted = report(&admin());
+    assert!(
+        admitted.iter().all(|l| l.ends_with(" admin")),
+        "{admitted:?}"
+    );
+    let up =
+        |role: &Value| fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
+    assert_eq!(err_kind(&up(&web_tenant())), "bind_denied");
+    assert_eq!(err_kind(&up(&holder)), "bind_denied");
+    assert_eq!(ok(&up(&admin()))["exit_code"], 0);
 }
 
 /// Existing networks are judged by driver, options and owner: this
 /// project's plain bridge passes; a macvlan one and a bridge on a named host
 /// bridge are `network_driver`; another project's is
 /// `other_project_network`; an unlabelled one, and an external one that does
-/// not exist, are `unowned_network`, unless the service's grant names them.
-/// Only the networks the services attach to are inspected.
+/// not exist, are `unowned_network`, unless the tenant's allowance names
+/// them. The admin is admitted all of them. Only the networks the services
+/// attach to are inspected.
 #[test]
 fn existing_networks_are_judged_by_driver_and_owner() {
-    let grant = "compose:\n  grants:\n    web/web:\n      networks: [granted]\n";
-    let Some(fx) = Fx::with_policy(true, grant) else {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
@@ -3644,32 +3790,27 @@ fn existing_networks_are_judged_by_driver_and_owner() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let mut got: Vec<String> = ok(&r)["host_paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
-        .map(|p| {
-            format!(
-                "{} {}",
-                p["path"].as_str().unwrap(),
-                p["rule"].as_str().unwrap()
-            )
-        })
-        .collect();
-    got.sort();
-    assert_eq!(
-        got,
+    let holder = tenant_holding(&["web"], json!({"networks": ["granted"]}));
+    let report = |role: &Value| {
+        network_reports(&fx.call_as("compose.config", json!({"project": "web"}), role))
+    };
+    let want = |granted: &str| {
         [
-            "network:br:driver_opts network_driver",
-            "network:granted:driver=macvlan compose_grant",
-            "network:lan:driver=macvlan network_driver",
-            "network:loose unowned_network",
-            "network:nowhere unowned_network",
-            "network:theirs other_project_network",
-        ],
-        "{r}"
+            "network:br:driver_opts network_driver".to_string(),
+            format!("network:granted:driver=macvlan {granted}"),
+            "network:lan:driver=macvlan network_driver".to_string(),
+            "network:loose unowned_network".to_string(),
+            "network:nowhere unowned_network".to_string(),
+            "network:theirs other_project_network".to_string(),
+        ]
+    };
+    assert_eq!(report(&web_tenant()), want("network_driver"));
+    assert_eq!(report(&holder), want("allowance:networks"));
+    let admitted = report(&admin());
+    assert_eq!(admitted.len(), 6);
+    assert!(
+        admitted.iter().all(|l| l.ends_with(" admin")),
+        "{admitted:?}"
     );
     let inspect = fx
         .runs()
@@ -3677,8 +3818,11 @@ fn existing_networks_are_judged_by_driver_and_owner() {
         .find(|r| r.argv[..2] == ["network", "inspect"])
         .unwrap();
     assert!(!inspect.argv.contains(&"unused".to_string()), "{inspect:?}");
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let up =
+        |role: &Value| fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
+    assert_eq!(err_kind(&up(&web_tenant())), "bind_denied");
+    assert_eq!(err_kind(&up(&holder)), "bind_denied");
+    assert_eq!(ok(&up(&admin()))["exit_code"], 0);
 }
 
 /// The `network:` reports of a `compose.config` call, as `<path> <rule>`,
@@ -3701,17 +3845,15 @@ fn network_reports(r: &Value) -> Vec<String> {
     got
 }
 
-/// The node-level `compose.networks` list admits an existing network for
-/// every service on the node, waiving what a grant's `networks` entry
-/// waives (`unowned_network`, `other_project_network`, `network_driver`)
-/// whatever the service's grant and its `image` pin (`compose_network`); a
-/// network neither it nor the grant lists is still refused, and a grant's
-/// list adds to it (a union).
+/// A tenant's allowance `networks` (`all`, plus the service's own entry: a
+/// union) admits an existing network, waiving what naming it waives
+/// (`unowned_network`, `other_project_network`, `network_driver`); a network
+/// no entry lists is still refused. An `image` pin on a service's entry gates
+/// everything the allowance admits for that service
+/// (`capability:image_mismatch`). The admin is admitted all of them.
 #[test]
-fn the_node_network_list_admits_a_network_for_every_service() {
-    let policy = "compose:\n  networks: [shared, theirs, plug, nowhere]\n  grants:\n    \
-                  web/pinned:\n      image: \"other:1\"\n      networks: [extra]\n";
-    let Some(fx) = Fx::with_policy(true, policy) else {
+fn an_allowance_networks_list_admits_a_network() {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
@@ -3754,32 +3896,36 @@ fn the_node_network_list_admits_a_network_for_every_service() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let holder = tenant_allowance(
+        &["web"],
+        json!({
+            "all": {"networks": ["shared", "theirs", "plug", "nowhere"]},
+            "services": {"pinned": {"image": "other:1", "networks": ["extra"]}}
+        }),
+    );
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &holder);
     let mut want = Vec::new();
-    // `pinned`'s grant pins another image: its own `networks` entry admits
-    // nothing (`image_mismatch`), the node list still does.
-    for (svc_extra, svc_loose) in [
-        ("unowned_network", "unowned_network"),
-        ("capability:image_mismatch", "unowned_network"),
+    // `free` is admitted what `all` lists. `pinned` is admitted the same
+    // and its own `extra`, but its entry pins another image than it runs:
+    // everything the allowance admits for it is `image_mismatch`.
+    for (svc_listed, svc_extra) in [
+        ("allowance:networks", "unowned_network"),
+        ("capability:image_mismatch", "capability:image_mismatch"),
     ] {
         want.extend([
             format!("network:extra {svc_extra}"),
-            format!("network:loose {svc_loose}"),
-            "network:nowhere compose_network".to_string(),
-            "network:plug:driver=macvlan compose_network".to_string(),
-            "network:shared compose_network".to_string(),
-            "network:theirs compose_network".to_string(),
+            "network:loose unowned_network".to_string(),
+            format!("network:nowhere {svc_listed}"),
+            format!("network:plug:driver=macvlan {svc_listed}"),
+            format!("network:shared {svc_listed}"),
+            format!("network:theirs {svc_listed}"),
         ]);
     }
     want.sort();
     assert_eq!(network_reports(&r), want, "{r}");
 
-    // Without the pin the grant's list and the node's are a union.
-    let policy =
-        "compose:\n  networks: [shared]\n  grants:\n    web/web:\n      networks: [extra]\n";
-    let Some(fx) = Fx::with_policy(true, policy) else {
-        return;
-    };
+    // The allowance's entries are a union: the service's list adds to `all`.
+    let Some(fx) = Fx::new() else { return };
     std::fs::write(
         fx.path("fx/network_ls.out"),
         "\"shared\"\n\"extra\"\n\"loose\"\n",
@@ -3803,27 +3949,46 @@ fn the_node_network_list_admits_a_network_for_every_service() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let holder = tenant_allowance(
+        &["web"],
+        json!({"all": {"networks": ["shared"]}, "services": {"web": {"networks": ["extra"]}}}),
+    );
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &holder);
     assert_eq!(
         network_reports(&r),
         [
-            "network:extra compose_grant",
+            "network:extra allowance:networks",
             "network:loose unowned_network",
-            "network:shared compose_network",
+            "network:shared allowance:networks",
         ],
         "{r}"
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let run =
+        |role: &Value| fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
+    assert_eq!(err_kind(&run(&holder)), "bind_denied");
+    // The admin is admitted all three.
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:extra admin",
+            "network:loose admin",
+            "network:shared admin",
+        ],
+        "{r}"
+    );
+    if fx.locks_ok {
+        assert_eq!(ok(&run(&admin()))["exit_code"], 0);
+    }
 }
 
-/// The node-level `compose.networks` list never reaches host networking:
+/// An allowance `networks` list never reaches host networking:
 /// `network_mode: host` and an attachment to the `host` network stay
 /// `capability:host_network` with a list that names every network the
-/// project uses.
+/// project uses, including `host`.
 #[test]
-fn the_node_network_list_does_not_admit_host_networking() {
-    let Some(fx) = Fx::with_policy(true, "compose:\n  networks: [shared]\n") else {
+fn an_allowance_networks_list_does_not_admit_host_networking() {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
@@ -3840,7 +4005,8 @@ fn the_node_network_list_does_not_admit_host_networking() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let holder = tenant_holding(&["web"], json!({"networks": ["shared", "host"]}));
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &holder);
     let mut got: Vec<String> = ok(&r)["host_paths"]
         .as_array()
         .unwrap()
@@ -3863,19 +4029,22 @@ fn the_node_network_list_does_not_admit_host_networking() {
         ],
         "{r}"
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let up =
+        |role: &Value| fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
+    assert_eq!(err_kind(&up(&holder)), "bind_denied");
+    // Host networking is the admin's to admit.
+    assert_eq!(ok(&up(&admin()))["exit_code"], 0);
 }
 
-/// An ordinary service behind a shared proxy passes the whole check with
-/// no grant at all, only the node-level `compose.networks` list: `traefik.*`
-/// labels, two external networks created by hand (`docker network create`,
-/// no compose label; one on a named host bridge) attached with the usual
-/// per-attachment keys, and the project's own default network.
+/// An ordinary service behind a shared proxy passes the whole check for a
+/// tenant whose allowance lists the shared networks and nothing else:
+/// `traefik.*` labels, two external networks created by hand (`docker
+/// network create`, no compose label; one on a named host bridge) attached
+/// with the usual per-attachment keys, and the project's own default
+/// network. The admin is admitted the same.
 #[test]
-fn a_service_on_node_listed_shared_networks_needs_no_grant() {
-    let policy = "compose:\n  networks: [net-traefik, net-internet]\n";
-    let Some(fx) = Fx::with_policy(true, policy) else {
+fn a_service_on_allowance_listed_shared_networks_needs_nothing_else() {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
@@ -3936,33 +4105,50 @@ fn a_service_on_node_listed_shared_networks_needs_no_grant() {
         })
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let refused: Vec<&Value> = ok(&r)["host_paths"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .filter(|p| p["allowed"] != true)
-        .collect();
-    assert!(refused.is_empty(), "{r}");
+    let holder = tenant_holding(
+        &["web"],
+        json!({"networks": ["net-traefik", "net-internet"]}),
+    );
+    for (role, rule) in [(&holder, "allowance:networks"), (&admin(), "admin")] {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), role);
+        let refused: Vec<&Value> = ok(&r)["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|p| p["allowed"] != true)
+            .collect();
+        assert!(refused.is_empty(), "{r}");
+        assert_eq!(
+            network_reports(&r),
+            [
+                format!("network:net-internet {rule}"),
+                format!("network:net-traefik:driver_opts {rule}"),
+            ],
+            "{r}"
+        );
+        let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), role);
+        assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    }
+    // Without the allowance a tenant is refused both.
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
     assert_eq!(
         network_reports(&r),
         [
-            "network:net-internet compose_network",
-            "network:net-traefik:driver_opts compose_network",
+            "network:net-internet unowned_network",
+            "network:net-traefik:driver_opts network_driver",
         ],
         "{r}"
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
-/// `start` and `restart` refuse a container compose created from another
-/// config than the one the check judged (`stale_container`), and run nothing;
-/// `up` is not affected, and a container whose hash matches starts. The
-/// containers are listed by the project's label, after the check.
+/// A tenant's `start` and `restart` refuse a container compose created from
+/// another config than the one the check judged (`stale_container`), and run
+/// nothing; `up` is not affected, and a container whose hash matches starts.
+/// The containers are listed by the project's label, after the check. An
+/// admin's `start` and `restart` run what exists.
 #[test]
 fn start_refuses_a_container_created_from_another_config() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -3975,7 +4161,11 @@ fn start_refuses_a_container_created_from_another_config() {
     };
     std::fs::write(fx.path("fx/hash_ps.out"), row("2222")).unwrap();
     for verb in ["start", "restart"] {
-        let r = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        let r = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &web_tenant(),
+        );
         assert_eq!(err_kind(&r), "bind_denied", "{verb}: {r}");
         let v = &r["error"]["data"]["violations"][0];
         assert_eq!(
@@ -3999,19 +4189,47 @@ fn start_refuses_a_container_created_from_another_config() {
             .contains(&"label=com.docker.compose.project=web".to_string()),
         "{hash_ps:?}"
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &web_tenant(),
+    );
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    // The admin's `start` and `restart` do not compare hashes.
+    fx.clear_log();
+    for verb in ["start", "restart"] {
+        let r = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &admin(),
+        );
+        assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
+        assert!(
+            fx.runs().iter().any(|c| c.argv.contains(&verb.to_string())),
+            "{verb} ran"
+        );
+    }
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|r| r.argv.iter().any(|a| a.contains("config-hash"))),
+        "an admin's run compares no hashes"
+    );
     std::fs::write(fx.path("fx/hash_ps.out"), row("1111")).unwrap();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "start"}),
+        &web_tenant(),
+    );
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
-/// `start <service>` also starts what it depends on, so a stale container
-/// of a dependency refuses it; `restart <service>` runs with `--no-deps` and
-/// judges only the named service.
+/// A tenant's `start <service>` also starts what it depends on, so a stale
+/// container of a dependency refuses it; `restart <service>` runs with
+/// `--no-deps` and judges only the named service. An admin's runs.
 #[test]
 fn a_named_start_refuses_a_stale_dependency() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -4032,9 +4250,10 @@ fn a_named_start_refuses_a_stale_dependency() {
         row("app", "aaa") + &row("db", "old"),
     )
     .unwrap();
-    let r = fx.call(
+    let r = fx.call_as(
         "compose.run",
         json!({"project": "web", "verb": "start", "services": ["app"]}),
+        &web_tenant(),
     );
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     let v = &r["error"]["data"]["violations"][0];
@@ -4048,9 +4267,16 @@ fn a_named_start_refuses_a_stale_dependency() {
             .iter()
             .any(|c| c.argv.contains(&"start".to_string()))
     );
-    let r = fx.call(
+    let r = fx.call_as(
         "compose.run",
         json!({"project": "web", "verb": "restart", "services": ["app"]}),
+        &web_tenant(),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "start", "services": ["app"]}),
+        &admin(),
     );
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
@@ -4091,19 +4317,21 @@ fn pins_seen(fx: &Fx) -> String {
     std::fs::read_to_string(fx.path("pins.seen")).unwrap_or_default()
 }
 
-/// A socket proxy is vetted as the image the helper pins: a report judges
-/// it as the run will pin it and pulls nothing; `up` pulls the tag, pins the
-/// service to the digest the registry served through a helper-owned override
+/// A tenant's socket proxy is vetted as the image the helper pins (an admin's
+/// run pins nothing, and its proxy is judged like any socket mount): a report
+/// judges it as the run will pin it and pulls nothing; `up` pulls the tag,
+/// pins the service to the digest the registry served through a helper-owned override
 /// passed after the project's files, judges the config rendered with it and
 /// runs with it. A render that does not show the pin, a failed pull and a
 /// pull with no digest all refuse, and nothing runs. A proxy whose
 /// repository the project builds is `socket_proxy_unverified`.
 #[test]
 fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
+    let web = web_tenant();
     let tag = "tecnativa/docker-socket-proxy:0.3";
     let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
@@ -4114,7 +4342,7 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
     );
 
     // The report: judged as pinned, nothing pulled.
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
     assert_eq!(
         verdicts_of(&r, "proxy"),
         ["/var/run/docker.sock socket_proxy:read"]
@@ -4124,7 +4352,7 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
     // `up` whose render shows the pin: pulled, judged, run with the override.
     set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
     fx.clear_log();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
     let runs = fx.runs();
     let pull = runs
@@ -4165,7 +4393,7 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
     // A render that does not show the pin: the proxy is not vetted.
     set_pinned_config(&fx, json!({"proxy": {"image": tag, "volumes": [sock]}}));
     fx.clear_log();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     let rules: Vec<&str> = r["error"]["data"]["violations"]
         .as_array()
@@ -4180,14 +4408,14 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
     set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
     std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
     fx.clear_log();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(err_kind(&r), "command_failed", "{r}");
     assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
     assert_eq!(r["error"]["data"]["image"], tag, "{r}");
     assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
     std::fs::remove_file(fx.path("fx/pull.fail")).unwrap();
     std::fs::write(fx.path("fx/pull.out"), "Status: Image is up to date\n").unwrap();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(r["error"]["data"]["reason"], "image_pull_digest", "{r}");
     assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
 
@@ -4199,7 +4427,7 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
                   "tags": ["tecnativa/docker-socket-proxy:dev"]}}}})
         .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
     assert_eq!(
         verdicts_of(&r, "proxy"),
         [
@@ -4207,17 +4435,37 @@ fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
             format!("image:{tag} socket_proxy_unverified"),
         ]
     );
+
+    // An admin pins nothing: the proxy's socket is admitted as the admin's
+    // own, `up` pulls nothing and runs with no override.
+    fx.set_config(
+        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+            .to_string(),
+    );
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
+    assert_eq!(verdicts_of(&r, "proxy"), ["/var/run/docker.sock admin"]);
+    fx.clear_log();
+    let _ = std::fs::remove_file(fx.path("pins.seen"));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &admin(),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
+    assert!(pins_seen(&fx).is_empty());
 }
 
-/// `start` and `restart` judge, and compare container hashes, with the pin
-/// override; `compose.oneshot` pulls before its `run --pull never` and runs
-/// with the override.
+/// A tenant's `start` and `restart` judge, and compare container hashes, with
+/// the pin override; `compose.oneshot` pulls before its `run --pull never` and
+/// runs with the override.
 #[test]
 fn start_and_oneshot_run_with_the_pin_override() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
+    let web = web_tenant();
     let tag = "tecnativa/docker-socket-proxy:0.3";
     let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
@@ -4227,7 +4475,11 @@ fn start_and_oneshot_run_with_the_pin_override() {
             .to_string(),
     );
     set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "start"}),
+        &web,
+    );
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
     let seen = pins_seen(&fx);
     let hashed = fx
@@ -4245,9 +4497,12 @@ fn start_and_oneshot_run_with_the_pin_override() {
     assert!(seen.lines().count() >= 3, "render, hash and start: {seen}");
 
     fx.clear_log();
-    let r = fx.call(
+    // The proxy mounts the docker socket: a privileged container, so the
+    // tenant needs `exec_privileged` to run in it.
+    let r = fx.call_as(
         "compose.oneshot",
         json!({"project": "web", "service": "proxy", "argv": ["true"]}),
+        &tenant(&["web"], true),
     );
     assert_eq!(ok(&r)["exit_code"], 4, "{r}");
     let runs = fx.runs();
@@ -4271,16 +4526,17 @@ fn start_and_oneshot_run_with_the_pin_override() {
     );
 }
 
-/// A run pulls only the candidates of the services it starts: `restart` the
+/// A tenant's run pulls only the candidates of the services it starts: `restart` the
 /// named ones, a one-shot the named service (both run `--no-deps`), `up` and
 /// `start` also what those depend on, and a run naming none every one. A candidate of a service it does not start is
 /// judged with its predicted pin, so its mount is not refused.
 #[test]
 fn a_run_pulls_only_the_images_of_the_services_it_starts() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
+    let web = web_tenant();
     let tag = "tecnativa/docker-socket-proxy:0.3";
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
@@ -4298,18 +4554,20 @@ fn a_run_pulls_only_the_images_of_the_services_it_starts() {
     let pulled = |fx: &Fx| fx.runs().iter().any(|r| r.argv[0] == "pull");
     for (verb, services) in [("restart", json!(["web"])), ("up", json!(["web"]))] {
         fx.clear_log();
-        let r = fx.call(
+        let r = fx.call_as(
             "compose.run",
             json!({"project": "web", "verb": verb, "services": services}),
+            &web,
         );
         assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
         assert!(!pulled(&fx), "{verb}");
         assert!(pins_seen(&fx).is_empty(), "{verb}: no override");
     }
     fx.clear_log();
-    let r = fx.call(
+    let r = fx.call_as(
         "compose.oneshot",
         json!({"project": "web", "service": "web", "argv": ["true"]}),
+        &web,
     );
     assert_eq!(ok(&r)["exit_code"], 4, "{r}");
     assert!(!pulled(&fx));
@@ -4323,27 +4581,34 @@ fn a_run_pulls_only_the_images_of_the_services_it_starts() {
         fx.clear_log();
         let mut params = p.clone();
         params["project"] = json!("web");
-        let r = fx.call("compose.run", params);
+        let r = fx.call_as("compose.run", params.clone(), &web);
         assert_eq!(
             r["error"]["data"]["reason"], "image_pull_failed",
             "{p}: {r}"
         );
         assert!(pulled(&fx), "{p}");
+        // An admin's run pins nothing, so it pulls nothing.
+        fx.clear_log();
+        let r = fx.call_as("compose.run", params, &admin());
+        assert_eq!(ok(&r)["exit_code"], 0, "{p}: {r}");
+        assert!(!pulled(&fx), "{p}: admin");
     }
     // A one-shot runs `--no-deps`: `app`'s own image is pinned by nothing, and
     // `proxy`, which it depends on but does not start, is not pulled.
     fx.clear_log();
-    let r = fx.call(
+    let r = fx.call_as(
         "compose.oneshot",
         json!({"project": "web", "service": "app", "argv": ["true"]}),
+        &web,
     );
     assert_eq!(ok(&r)["exit_code"], 4, "{r}");
     assert!(!pulled(&fx));
     // The one-shot of the proxy itself pulls (and is refused with the pull).
     fx.clear_log();
-    let r = fx.call(
+    let r = fx.call_as(
         "compose.oneshot",
         json!({"project": "web", "service": "proxy", "argv": ["true"]}),
+        &web,
     );
     assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
     assert!(pulled(&fx));
@@ -4355,7 +4620,7 @@ fn a_run_pulls_only_the_images_of_the_services_it_starts() {
 /// starts no pull.
 #[test]
 fn the_pulls_of_one_run_share_one_budget() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let refs =
         |names: &[&str]| -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageRef> {
             names
@@ -4404,7 +4669,7 @@ fn the_pulls_of_one_run_share_one_budget() {
     assert!(fx.runs().is_empty(), "no pull started");
 }
 
-/// The budget of a run's pulls is the policy's `compose.pull_budget_secs`
+/// The budget of a tenant's run's pulls is the policy's `compose.pull_budget_secs`
 /// (15 minutes when absent): a run whose pull outlasts a 1 s budget is refused
 /// `limit_exceeded` at 1000 ms, before compose runs, and the same pull
 /// completes under the default.
@@ -4415,7 +4680,7 @@ fn the_pull_budget_of_a_run_is_the_policys() {
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
     let up = |policy: &str| -> Option<(Fx, Value)> {
-        let fx = Fx::with_policy(true, policy)?;
+        let fx = Fx::with_policy(policy)?;
         if !fx.locks_ok {
             return None;
         }
@@ -4425,7 +4690,11 @@ fn the_pull_budget_of_a_run_is_the_policys() {
         );
         set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
         std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
-        let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+        let r = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": "up"}),
+            &web_tenant(),
+        );
         Some((fx, r))
     };
     let Some((fx, r)) = up("compose:\n  pull_budget_secs: 1\n") else {
@@ -4445,28 +4714,32 @@ fn the_pull_budget_of_a_run_is_the_policys() {
     assert_eq!(ok(&r)["exit_code"], 0, "default budget: {r}");
 }
 
-/// A grant's pinned image is judged as the helper pins it: admitted when
-/// the render shows the pin of the granted name (the report predicts it),
-/// `capability:image_unverified` when it does not.
+/// An allowance's pinned image is judged as the helper pins it: admitted
+/// when the render shows the pin of the named image (the report predicts it),
+/// `capability:image_unverified` when it does not. An admin has no pin: it is
+/// admitted `network_mode: host` as the admin, and pulls nothing.
 #[test]
-fn a_grant_pin_is_judged_as_the_digest_the_helper_pins() {
-    let grant = "compose:\n  grants:\n    web/web:\n      image: ghcr.io/example/relay:1\n      host_network: true\n";
-    let Some(fx) = Fx::with_policy(true, grant) else {
+fn an_allowance_pin_is_judged_as_the_digest_the_helper_pins() {
+    let Some(fx) = Fx::new() else {
         return;
     };
     if !fx.locks_ok {
         return;
     }
+    let web = tenant_allowance(
+        &["web"],
+        json!({"services": {"web": {"image": "ghcr.io/example/relay:1", "host_network": true}}}),
+    );
     let pin = "ghcr.io/example/relay:1";
     let pinned = format!("ghcr.io/example/relay@{PULLED}");
     fx.set_config(
         json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
             .to_string(),
     );
-    let r = fx.call("compose.config", json!({"project": "web"}));
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
     let v = verdicts_of(&r, "web");
     assert!(
-        v.contains(&"network_mode:host compose_grant".to_string()),
+        v.contains(&"network_mode:host allowance:host_network".to_string()),
         "{v:?}"
     );
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
@@ -4475,23 +4748,43 @@ fn a_grant_pin_is_judged_as_the_digest_the_helper_pins() {
         &fx,
         json!({"web": {"image": pinned, "network_mode": "host"}}),
     );
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
     assert!(pins_seen(&fx).contains(&pinned));
 
     set_pinned_config(&fx, json!({"web": {"image": pin, "network_mode": "host"}}));
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     assert_eq!(
         r["error"]["data"]["violations"][0]["rule"], "capability:image_unverified",
         "{r}"
     );
+
+    // The admin is admitted the host network with no pin and pulls nothing.
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
+            .to_string(),
+    );
+    fx.clear_log();
+    let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
+    assert!(
+        verdicts_of(&r, "web").contains(&"network_mode:host admin".to_string()),
+        "{r}"
+    );
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "up"}),
+        &admin(),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
 }
+
 /// The pre-check follows `include` and `extends` through the server, and
 /// judges what the followed files name.
 #[test]
 fn includes_and_extends_are_followed_before_compose_runs() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -4512,7 +4805,11 @@ fn includes_and_extends_are_followed_before_compose_runs() {
     )
     .unwrap();
     fx.clear_log();
-    let r = fx.call("compose.run", json!({"project": "web", "verb": "restart"}));
+    let r = fx.call_as(
+        "compose.run",
+        json!({"project": "web", "verb": "restart"}),
+        &web_tenant(),
+    );
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     let v = &r["error"]["data"]["violations"];
     assert!(
@@ -4547,7 +4844,7 @@ fn includes_and_extends_are_followed_before_compose_runs() {
 /// `secrets/` it is refused before compose runs (`secrets_interpolation`).
 #[test]
 fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
@@ -4627,7 +4924,7 @@ fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it()
 
 #[test]
 fn secret_ops_resolve_projects_through_the_enumeration() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let resolver = ComposeProjectResolver::new(fx.rt.programs.clone());
     use crate::ops::project::ProjectResolver as _;
     let web = resolver
@@ -4641,7 +4938,7 @@ fn secret_ops_resolve_projects_through_the_enumeration() {
 
 #[test]
 fn a_search_never_enters_secrets_hidden_or_ignored_directories() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     put(
         &fx,
         "g/.hlctrl.yaml",
@@ -4686,7 +4983,7 @@ fn a_search_never_enters_secrets_hidden_or_ignored_directories() {
 
 #[test]
 fn a_stopped_containers_label_does_not_outrank_a_scanned_project() {
-    let Some(fx) = Fx::new(true) else { return };
+    let Some(fx) = Fx::new() else { return };
     let r = fx.root.display().to_string();
     put(&fx, "g/.hlctrl.yaml", "discover: {}\n");
     put(&fx, "g/real/compose.yml", "name: dupe\nservices: {}\n");

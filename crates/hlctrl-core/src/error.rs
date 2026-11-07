@@ -1223,7 +1223,7 @@ mod tests {
             "not_allowed",
             "floor:secret_dir",
             "io",
-            "read_only_required:gpu",
+            "capability:privileged",
             "not_allowed",
         ]);
         let body = envelope(&e);
@@ -1241,7 +1241,7 @@ mod tests {
         // `io` has no hint; repeats collapse onto their first appearance.
         assert_eq!(
             rules,
-            ["floor:secret_dir", "not_allowed", "read_only_required:gpu"]
+            ["floor:secret_dir", "not_allowed", "capability:privileged"]
         );
         assert_eq!(body["hints"][0]["usage_section"], "secrets");
         assert_eq!(

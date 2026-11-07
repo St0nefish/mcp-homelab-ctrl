@@ -6,14 +6,17 @@
 //!
 //! - [`Class::Keep`]: what cannot be judged at all (a path that does not
 //!   resolve, an I/O error, a value compose interpolates from a `secrets/`
-//!   file). Refused for every caller.
+//!   file). Refused for every caller, admin included.
 //! - [`Class::Strict`]: what the helper cannot vouch for between the check
 //!   and the verb (a symlink, a remote `include`, an interpolated raw path,
-//!   a file that is not regular, an unverified socket proxy).
+//!   a file that is not regular, an unverified socket proxy). Refused for a
+//!   tenant whatever it holds; admitted for an admin.
 //! - [`Class::OutOfScope`]: what reaches outside the project, naming the
-//!   [`Item`] it reaches and whether that item is [`elevated`].
+//!   [`Item`] it reaches and whether that item is [`elevated`]. Admitted for
+//!   an admin; for a tenant only when its allowance (or the project's
+//!   baseline) admits the item.
 //! - [`Class::InScope`]: what the project may do on its own, with the rule
-//!   that admits it.
+//!   that admits it. Admitted for every caller.
 //!
 //! Which class a refusal rule has is [`class_of`] (and [`floor_class`] for
 //! the `floor:<id>` rules): one exhaustive table, so a new rule cannot be
@@ -24,8 +27,8 @@
 //! The judge reports every finding a path crosses, in the order it reaches
 //! them, not only the first ([`Judged::trail`]): an `OutOfScope` item a
 //! caller is admitted to must not hide a `Strict` or `Keep` finding behind
-//! it. [`Findings`] holds every [`Judged`], the `Keep` ones apart; a decider
-//! turns them into refusals for its caller.
+//! it. [`Findings`] holds every [`Judged`], the `Keep` ones apart; the
+//! deciders ([`super::decide`]) turn them into refusals for the caller.
 
 use std::collections::BTreeMap;
 
@@ -97,7 +100,9 @@ pub const fn class_of(rule: Fixed) -> RuleClass {
     }
 }
 
-/// The class of every `floor:<id>` bind rule. No wildcard arm.
+/// The class of every `floor:<id>` bind rule. No wildcard arm. Only the
+/// bind floors ([`crate::proto::docker_ops::is_bind_floor`]) are ever a bind
+/// finding; the others are classed here so the match stays exhaustive.
 pub const fn floor_class(rule: FloorRule) -> RuleClass {
     match rule {
         FloorRule::SnapshotDir
@@ -108,12 +113,10 @@ pub const fn floor_class(rule: FloorRule) -> RuleClass {
     }
 }
 
-/// The class of any bind rule. A `read_only_required:<name>` refusal is the
-/// node policy's own and is `OutOfScope`.
+/// The class of any bind rule.
 pub fn rule_class(rule: &BindRule) -> RuleClass {
     match rule {
         BindRule::Floor(f) => floor_class(*f),
-        BindRule::ReadOnlyRequired(_) => RuleClass::OutOfScope,
         BindRule::Fixed(f) => class_of(*f),
     }
 }
@@ -172,8 +175,9 @@ impl Class {
 
 /// What a finding came from, for the deciders that need more than its
 /// class: a host path (with its lexical and real path when they resolved),
-/// a service capability, volume or network, a refusal no node-policy entry
-/// lifts, or the socket-proxy note reported beside a refused mount.
+/// a service capability, volume or network, a rendered key or volume driver
+/// the judge does not know, or the socket-proxy note reported beside a
+/// refused mount.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Bind {
@@ -267,8 +271,7 @@ impl Judged {
     }
 }
 
-/// What a service's image is, for a decider that gates on it (the node
-/// policy's grant `image` pin).
+/// What a service's image is, for the tenant decider's `image` pin gate.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ImageFacts {
     /// The image the project names (the name the helper pinned from).
@@ -341,6 +344,16 @@ impl Findings {
     /// Every other entry.
     pub fn rest(&self) -> impl Iterator<Item = &Judged> {
         self.rest.iter().map(|(_, j)| j)
+    }
+
+    /// The entries refused for every caller, with their report positions.
+    pub(super) fn keep_entries(&self) -> &[(usize, Judged)] {
+        &self.keep
+    }
+
+    /// Every other entry, with its report position.
+    pub(super) fn rest_entries(&self) -> &[(usize, Judged)] {
+        &self.rest
     }
 
     pub fn images(&self) -> &BTreeMap<String, ImageFacts> {
@@ -430,10 +443,6 @@ mod tests {
             assert_eq!(floor_class(*f), OutOfScope, "floor:{}", f.id());
             assert_eq!(rule_class(&BindRule::Floor(*f)), OutOfScope);
         }
-        assert_eq!(
-            rule_class(&BindRule::ReadOnlyRequired("p".into())),
-            OutOfScope
-        );
     }
 
     /// `Class::of` follows the table, and an `OutOfScope` one carries its

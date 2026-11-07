@@ -227,6 +227,15 @@ install -d -o root -g root -m 0700 /testpool/hl/apps/oneshot/secrets
 printf 'ONESHOT_TOKEN=oneshot-secret-value\n' >/testpool/hl/apps/oneshot/secrets/app.env
 chmod 0400 /testpool/hl/apps/oneshot/secrets/app.env
 
+# A one-shot into a privileged service: a tenant needs the allowance's `privileged` to
+# run it at all and `exec_privileged` to run anything in it; an admin needs neither.
+project privshot 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    privileged: true
+'
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:
@@ -291,12 +300,23 @@ project remotescp 'services:
       file: deploy@git.example.org:infra/stack.yml
       service: base
 '
+# A value compose interpolates from a file in secrets/ (secrets_interpolation): refused for
+# every caller, the admin included.
+project keepinterp 'include:
+  - path: ./inc.yml
+    env_file: ./secrets/vars.env
+'
+printf 'services:\n  app:\n    image: alpine:3.21\n    command: ["sleep", "600"]\n' >/testpool/hl/apps/keepinterp/inc.yml
+install -d -o root -g root -m 0700 /testpool/hl/apps/keepinterp/secrets
+printf 'TAG=3.21\n' >/testpool/hl/apps/keepinterp/secrets/vars.env
+chmod 0400 /testpool/hl/apps/keepinterp/secrets/vars.env
 
-# Node-level bind rules (§10.3): the host-metrics class and vetted socket
-# proxies. Only rendered (compose.config) and refused (compose.run), never
-# started. The suite pulls tecnativa/docker-socket-proxy:latest and tags a
-# local alpine as tecnativa/docker-socket-proxy:hlctrl-local before it
-# judges them; hlctrl-absent never exists.
+# Bind rules (§10.3): the host-metrics class and vetted socket proxies, judged per
+# caller (a tenant needs an allowance for them, an admin none). Only rendered
+# (compose.config) and refused (compose.run), never started. The suite pulls
+# tecnativa/docker-socket-proxy:latest and tags a local alpine as
+# tecnativa/docker-socket-proxy:hlctrl-local before it judges them; hlctrl-absent never
+# exists.
 project bindclass 'services:
   metrics:
     image: alpine:3.21
@@ -338,7 +358,8 @@ project bindclass 'services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
-# A read-tier proxy the helper pins: up pulls the tag and runs the digest.
+# A read-tier proxy the helper pins for a tenant: up pulls the tag and runs the digest
+# (an admin run pins nothing and runs the tag).
 project proxypin 'services:
   readproxy:
     image: tecnativa/docker-socket-proxy:latest
@@ -348,8 +369,8 @@ project proxypin 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 # A read-tier proxy whose tag exists only as a local tag (the suite tags
-# alpine with it): the registry has no such tag, so the helper pull fails and
-# up is refused.
+# alpine with it): the registry has no such tag, so a tenant run's helper pull fails and
+# up is refused (an admin run pulls nothing and runs the local tag).
 project proxylocal 'services:
   localproxy:
     image: tecnativa/docker-socket-proxy:hlctrl-local
@@ -357,11 +378,12 @@ project proxylocal 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 
-# Compose capabilities (§10.10), against the policy's compose.grants. capdeny
-# is only rendered and refused (the suite creates the hand-made bridge
-# network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21, the image its grant pins:
-# each run pulls it and pins the run to the digest the registry serves).
+# Compose capabilities (§10.10), judged per caller: a tenant needs an allowance for each,
+# an admin none. capdeny is only rendered and refused (the suite creates the hand-made
+# bridge network hlctrl-loose that loosenet attaches to); capok, whose only service sets
+# one capability, is brought up and down (alpine:3.21, the image a tenant allowance pins:
+# a tenant run pulls it and pins the run to the digest the registry serves; an admin run
+# pins nothing).
 project capdeny 'networks:
   hostnet:
     external: true

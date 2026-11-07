@@ -1,0 +1,167 @@
+//! The compose check's verdicts, per caller: [`decide`] turns a check's
+//! [`Findings`] into the reports `compose.config` returns and the refusals
+//! `compose.run` fails with.
+//!
+//! The rules are compiled in; node policy holds none of them.
+//!
+//! - **Every caller:** a `Keep` finding (what cannot be judged at all) is
+//!   refused. [`decide`] refuses those entries itself, before it looks at the
+//!   caller, and neither role's decider is ever handed one.
+//! - **Admin** ([`admin::decide`]): everything else is admitted. Admitting it
+//!   needs no node-policy entry and no grant; the server decides per call
+//!   whether the owner is asked first.
+//! - **Tenant** ([`tenant::decide`]): a `Strict` finding is refused whatever
+//!   the tenant holds; an `OutOfScope` one is refused unless the grant's
+//!   allowance (or the project's baseline) admits its item.
+//!
+//! The admin decider takes the entries alone: it cannot reach a tenant's
+//! allowance, the baseline or the tenant rules.
+
+mod admin;
+mod tenant;
+
+use crate::baseline::Baseline;
+use crate::baseline::item::Item;
+use crate::ops::caller::Caller;
+use crate::proto::docker_ops::{BindRule, BindViolation, HostPathReport};
+
+use super::hostfs::HostFs;
+use super::judge::{Class, Findings, Judged, Origin};
+
+/// What a role's decider says of one entry: the rule that admits it, or the
+/// refusal.
+pub(super) type Verdict = Result<String, Refused>;
+
+/// One refusal: its rule, and for an out-of-scope item a tenant was refused,
+/// the item.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(super) struct Refused {
+    pub rule: BindRule,
+    pub item: Option<Item>,
+}
+
+impl Refused {
+    pub fn rule(rule: impl Into<BindRule>) -> Self {
+        Self {
+            rule: rule.into(),
+            item: None,
+        }
+    }
+
+    pub fn item(rule: impl Into<BindRule>, item: &Item) -> Self {
+        Self {
+            rule: rule.into(),
+            item: Some(item.clone()),
+        }
+    }
+}
+
+/// One entry decided: its report position, the entry and its verdict.
+pub(super) type Decided<'f> = (usize, &'f Judged, Verdict);
+
+/// A check decided for one caller.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct Decision {
+    /// Every entry's verdict, in report order, each `(service, kind, path)`
+    /// once (the first).
+    pub reports: Vec<HostPathReport>,
+    /// The refused entries among `reports`, with the item a tenant was
+    /// refused.
+    pub refusals: Vec<BindViolation>,
+}
+
+impl Decision {
+    pub fn refused(&self) -> bool {
+        !self.refusals.is_empty()
+    }
+}
+
+/// `findings` decided for `caller`. `baseline` is the project's, for a
+/// tenant; `fs` resolves the real paths of allowance entries.
+pub fn decide(
+    findings: &Findings,
+    caller: &Caller,
+    baseline: &Baseline,
+    fs: &dyn HostFs,
+) -> Decision {
+    // Refused for every caller, before the caller is looked at.
+    let mut all: Vec<Decided<'_>> = findings
+        .keep_entries()
+        .iter()
+        .map(|(at, j)| (*at, j, Err(keep_refusal(j))))
+        .collect();
+    let rest = findings.rest_entries();
+    all.extend(match caller {
+        Caller::Admin => admin::decide(rest),
+        Caller::Tenant(t) => tenant::decide(t, baseline, findings.images(), rest, fs),
+    });
+    all.sort_by_key(|(at, _, _)| *at);
+
+    let mut reports: Vec<(HostPathReport, Option<Item>)> = Vec::new();
+    for (_, j, verdict) in &all {
+        // The unverified-proxy note is reported only beside a refused mount
+        // of the same service: it says why that mount is no vetted proxy's.
+        if matches!(j.origin(), Origin::UnverifiedProxy) {
+            let refused_mount = all.iter().any(|(_, o, v)| {
+                v.is_err()
+                    && o.service == j.service
+                    && o.kind.is_mount()
+                    && !matches!(o.origin(), Origin::UnverifiedProxy)
+            });
+            if verdict.is_ok() || !refused_mount {
+                continue;
+            }
+        }
+        if reports
+            .iter()
+            .any(|(r, _)| r.service == j.service && r.kind == j.kind && r.path == j.path)
+        {
+            continue;
+        }
+        let (allowed, rule, item) = match verdict {
+            Ok(rule) => (true, rule.clone(), None),
+            Err(r) => (false, r.rule.id(), r.item.clone()),
+        };
+        reports.push((
+            HostPathReport {
+                service: j.service.clone(),
+                kind: j.kind,
+                path: j.path.clone(),
+                read_only: j.read_only,
+                allowed,
+                rule,
+            },
+            item,
+        ));
+    }
+    let refusals = reports
+        .iter()
+        .filter(|(r, _)| !r.allowed)
+        .map(|(r, item)| BindViolation {
+            service: r.service.clone(),
+            kind: r.kind,
+            path: r.path.clone(),
+            rule: r.rule.clone(),
+            item: item.clone(),
+        })
+        .collect();
+    Decision {
+        reports: reports.into_iter().map(|(r, _)| r).collect(),
+        refusals,
+    }
+}
+
+/// The refusal of an entry a `Keep` finding stands on: the first one on its
+/// trail.
+fn keep_refusal(j: &Judged) -> Refused {
+    j.trail()
+        .iter()
+        .find_map(|c| match c {
+            Class::Keep(r) => Some(Refused::rule(r.clone())),
+            _ => None,
+        })
+        .unwrap_or_else(|| Refused::rule(crate::proto::docker_ops::FixedBindRule::Io))
+}
+
+#[cfg(test)]
+mod tests;

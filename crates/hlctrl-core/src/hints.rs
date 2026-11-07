@@ -62,13 +62,36 @@ pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
     }
 }
 
+/// The hint of a `bind_denied` rule. Per role:
+///
+/// - An **admin** is refused only what no caller gets past (`invalid_path`,
+///   `io`, `secrets_interpolation`, a `network_mode: service:` chain that
+///   names no service or loops): those hints say what to change, for every
+///   caller.
+/// - Every other rule refuses only a **tenant** (a grant token). Its hint
+///   says how to stay inside the project, or names the grant allowance field
+///   that would admit the item, which only the owner sets; a tenant's scope
+///   is final.
 fn bind_hint(rule: &str) -> Option<Hint> {
     use BindRule as B;
     use FixedBindRule as F;
     // Exhaustive, no wildcard: a new `BindRule` (or `FloorRule`) fails the
     // build here until it is given a hint or an explicit `None`.
     match BindRule::parse(rule)? {
-        B::ReadOnlyRequired(_) => h("bind-mounts", "Add `:ro` to this mount."),
+        // Every caller.
+        B::Fixed(F::InvalidPath) => h(
+            "bind-mounts",
+            "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
+             resolved.",
+        ),
+        B::Fixed(F::SecretsInterpolation) => h(
+            "secrets",
+            "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
+             a container only through `env_file:`, `secrets:` or `configs:`.",
+        ),
+        // Not a policy refusal: the helper failed to inspect the path.
+        B::Fixed(F::Io) => None,
+        // A tenant: inside the project, or the grant field that admits it.
         B::Fixed(F::ProjectDir) => h(
             "bind-mounts",
             "Mount a subdirectory of the project (`./data`), never the project directory or a \
@@ -76,17 +99,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::ProjectFile) => h(
             "bind-mounts",
-            "Do not mount the compose file or `.env`; mount a subdirectory that holds only the \
-             service's data.",
+            "Mount the compose file or `.env` read-only (`:ro`), or a subdirectory that holds \
+             only the service's data.",
         ),
         B::Fixed(F::SecretDir) => h(
             "secrets",
-            "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind \
-             mount, and mount no path that contains a `secrets/` directory.",
+            "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding \
+             `secrets/` needs `secret_mounts` in the grant, which the owner sets.",
         ),
         B::Fixed(F::OtherProject) => h(
             "bind-mounts",
-            "Mount only paths inside this project; copy what it needs from the other project.",
+            "Mount only paths inside this project; another project's directory needs a grant \
+             `binds` entry, which only the owner adds.",
         ),
         B::Fixed(F::ForeignSecret) => h(
             "secrets",
@@ -95,22 +119,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
-            "Mount a narrower path; this one is too large to prove free of `secrets/` \
-             directories.",
-        ),
-        B::Floor(FloorRule::SnapshotDir) => h(
-            "bind-mounts",
-            "Mount the live path, not a `.zfs` or `.snapshots` directory.",
+            "Mount a narrower path; this one is too large to prove free of `secrets/` unless \
+             the grant's `binds` names it with `secret_mounts`.",
         ),
         B::Floor(FloorRule::DockerSystem) => h(
             "bind-mounts",
-            "Do not mount Docker's own state; only a profile in node policy admits it, so ask \
-             the human admin.",
+            "Do not mount Docker's own state; a read-only mount of its image or container state \
+             needs `docker_state` in the grant's `bind_classes`.",
         ),
         B::Floor(FloorRule::RunSecrets) => h(
             "secrets",
-            "Do not mount the host's `/run/secrets`; deliver the service's secrets with compose \
-             `secrets:`.",
+            "Deliver the service's secrets with compose `secrets:`; no grant admits the host's \
+             `/run/secrets`.",
         ),
         B::Fixed(F::Symlink) => h(
             "bind-mounts",
@@ -121,11 +141,6 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Point this entry at a regular file, not a directory or special file.",
         ),
         B::Fixed(F::Interpolated) => h("bind-mounts", "Write this path literally, without `$`."),
-        B::Fixed(F::SecretsInterpolation) => h(
-            "secrets",
-            "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
-             a container only through `env_file:`, `secrets:` or `configs:`.",
-        ),
         B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",
@@ -151,82 +166,75 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NotAllowed) => h(
             "bind-mounts",
-            "Mount a path inside the project instead; a shared host path is allowed only by \
-             node policy, which the human admin changes.",
+            "Mount a path inside the project, or ask the owner to add this source to the \
+             grant's `binds` (`devices` for a device).",
         ),
         B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
-            "Use the socket proxy's read tier; the write tier needs node policy, which the \
-             human admin changes.",
-        ),
-        B::Fixed(F::InvalidPath) => h(
-            "bind-mounts",
-            "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
-             resolved.",
+            "Use the socket proxy's read tier; the write tier needs `socket_proxy: write` in \
+             the grant, which only the owner sets.",
         ),
         B::Fixed(F::CapPrivileged) => h(
             "capabilities",
-            "Remove `privileged: true`; only a node-policy grant for this service admits it, so \
-             ask the human admin.",
+            "Remove `privileged: true`, or ask the owner for `privileged` in this service's \
+             grant allowance.",
         ),
         B::Fixed(F::CapAdd) => h(
             "capabilities",
-            "Remove this `cap_add` entry; only a node-policy grant naming it for this service \
-             admits it.",
+            "Remove this `cap_add` entry, or ask the owner to name it in the grant's `cap_add`.",
         ),
         B::Fixed(F::CapHostNetwork) => h(
             "capabilities",
-            "Remove `network_mode: host` and publish ports instead; only node policy grants \
-             host networking.",
+            "Remove `network_mode: host` and publish ports, or ask the owner for `host_network`; \
+             a `service:` chain to no service is never admitted.",
         ),
         B::Fixed(F::CapHostNamespace) => h(
             "capabilities",
-            "Remove the `host` namespace setting; only a node-policy grant for this service \
-             admits it.",
+            "Remove the shared namespace setting, or ask the owner to list it in the grant's \
+             `host_namespaces`.",
         ),
         B::Fixed(F::CapUnconfined) => h(
             "capabilities",
-            "Remove the unconfined `security_opt`; only a node-policy grant for this service \
-             admits it.",
+            "Remove the unconfined `security_opt`, or ask the owner to list it in the grant's \
+             `security_opt`.",
         ),
         B::Fixed(F::CapDeviceCgroupRules) => h(
             "capabilities",
-            "Remove `device_cgroup_rules`; only a node-policy grant for this service admits \
-             them.",
+            "Remove `device_cgroup_rules`, or ask the owner to list the rule in the grant's \
+             `device_cgroup_rules`.",
         ),
         B::Fixed(F::CapGpu) => h(
             "capabilities",
-            "Remove the GPU or device request; only a node-policy grant for this service \
-             admits one, so ask the human admin.",
+            "Remove the GPU or device request, or ask the owner for `gpu` in this service's \
+             grant allowance.",
         ),
         B::Fixed(F::CapDevices) => h(
             "capabilities",
-            "Remove this device, or name only devices the node-policy grant for this service \
-             lists in its `devices`; ask the human admin to add one.",
+            "Remove this device, or ask the owner to list it in the grant's `devices`.",
         ),
         B::Fixed(F::CapGroupAdd) => h(
             "capabilities",
-            "Remove this `group_add` entry; only a node-policy grant naming it for this service \
-             admits it.",
+            "Remove this `group_add` entry, or ask the owner to list it in the grant's \
+             `group_add`.",
         ),
         B::Fixed(F::CapAnnotations) => h(
             "capabilities",
-            "Remove `annotations`; only a node-policy grant for this service admits them, so \
-             ask the human admin.",
+            "Remove `annotations`, or ask the owner for `annotations` in this service's grant \
+             allowance.",
         ),
         B::Fixed(F::CapLogging) => h(
             "capabilities",
             "Use logging driver json-file, local, journald or none with size, file, tag and \
-             label options only; anything else needs a grant.",
+             label options, or ask for the driver in `log_drivers`.",
         ),
         B::Fixed(F::CapOom) => h(
             "capabilities",
-            "Remove the negative `oom_score_adj` or `oom_kill_disable`; only a node-policy \
-             grant for this service admits them.",
+            "Remove the negative `oom_score_adj` or `oom_kill_disable`, or ask the owner for \
+             `oom` in the grant.",
         ),
         B::Fixed(F::CapImageMismatch) => h(
             "capabilities",
-            "Set `image` to exactly the one this service's node-policy grant pins, with no \
+            "Set `image` to exactly the one this service's grant allowance pins, with no \
              `build`.",
         ),
         B::Fixed(F::CapImageUnverified) => h(
@@ -241,23 +249,23 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::UnjudgedKey) => h(
             "capabilities",
-            "Remove this compose key or value; the check does not judge it, so no node policy \
-             admits it.",
+            "Remove this compose key or value: the check does not judge it, so a grant cannot \
+             admit it.",
         ),
         B::Fixed(F::VolumeDriver) => h(
             "bind-mounts",
-            "Use a plain named volume or a bind mount; a volume with another driver or non-bind \
-             `driver_opts` is never admitted.",
+            "Use a plain named volume or a bind mount, or ask the owner for `nfs` or `cifs` in \
+             the grant's `volume_drivers`.",
         ),
         B::Fixed(F::OtherProjectVolume) => h(
             "bind-mounts",
-            "Use a volume of this project; another project's volume is admitted only by this \
-             service's node-policy grant, so ask the human admin.",
+            "Use a volume of this project, or ask the owner to list this one in the grant's \
+             `volumes`.",
         ),
         B::Fixed(F::UnownedVolume) => h(
             "bind-mounts",
-            "Let compose create the volume (drop `external` and `name`), or ask the human admin \
-             to grant it in this service's `volumes`.",
+            "Let compose create the volume (drop `external` and `name`), or ask the owner to \
+             list it in the grant's `volumes`.",
         ),
         B::Fixed(F::StaleContainer) => h(
             "compose-operations",
@@ -266,25 +274,24 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NetworkDriver) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else use a plain bridge of this project or this service's grant `networks`.",
+            "Use a plain bridge of this project, or ask the owner to list the network in the \
+             grant's `networks` or the server's `shared` set.",
         ),
         B::Fixed(F::OtherProjectNetwork) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else use a network of this project or this service's grant `networks`.",
+            "Use a network of this project, or ask the owner to list this one in the grant's \
+             `networks` or the server's `shared` set.",
         ),
         B::Fixed(F::UnownedNetwork) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else let compose create it (drop `external`) or grant it in `networks`.",
+            "Let compose create the network (drop `external`), or ask the owner to list it in \
+             the grant's `networks` or the `shared` set.",
         ),
-        // Not a policy refusal: the helper failed to inspect the path.
-        B::Fixed(F::Io) => None,
-        // Write-only floors: unreachable by construction, as `BindRule::parse`
-        // yields only refuse-everything floors (a `secrets/` refusal is
-        // `F::SecretDir`). Listed so the match stays wildcard-free.
-        B::Floor(FloorRule::SecretDir | FloorRule::SecretName) => None,
+        // Not bind rules: unreachable by construction, as `BindRule::parse`
+        // yields only the bind floors (a `secrets/` refusal is
+        // `F::SecretDir`, and a snapshot path is judged as any other).
+        // Listed so the match stays wildcard-free.
+        B::Floor(FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SnapshotDir) => None,
     }
 }
 
@@ -468,14 +475,13 @@ mod tests {
     fn every_bind_rule() -> Vec<String> {
         let floors = FloorRule::ALL
             .iter()
-            .filter(|r| r.effect() == hlctrl_priv::floor::FloorEffect::Refuse)
+            .filter(|r| hlctrl_priv::proto::docker_ops::is_bind_floor(**r))
             .map(|r| BindRule::Floor(*r));
         FixedBindRule::ALL
             .iter()
             .filter(|r| **r != FixedBindRule::Io)
             .map(|r| BindRule::Fixed(*r))
             .chain(floors)
-            .chain([BindRule::ReadOnlyRequired("gpu".into())])
             .map(|r| r.id())
             .collect()
     }
@@ -486,11 +492,30 @@ mod tests {
             assert!(hint(Refusal::BindDenied, &rule).is_some(), "{rule}");
         }
         assert_eq!(hint(Refusal::BindDenied, FixedBindRule::Io.id()), None);
-        for rule in ["read_only_required:host-metrics", "read_only_required:x"] {
-            assert_eq!(
-                hint(Refusal::BindDenied, rule),
-                hint(Refusal::BindDenied, "read_only_required:gpu")
-            );
+    }
+
+    /// A rule that refuses only a tenant names a way to stay in the project
+    /// or the grant allowance field that admits the item; the rules every
+    /// caller shares do not send an admin to a grant.
+    #[test]
+    fn tenant_hints_name_the_grant_field_and_shared_ones_do_not() {
+        for rule in ["invalid_path", "secrets_interpolation"] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(!h.text.contains("grant"), "{rule}: {}", h.text);
+        }
+        for (rule, field) in [
+            ("not_allowed", "`binds`"),
+            ("capability:privileged", "`privileged`"),
+            ("capability:cap_add", "`cap_add`"),
+            ("unowned_network", "`networks`"),
+            ("other_project_volume", "`volumes`"),
+            ("floor:docker_system", "`bind_classes`"),
+            ("socket_proxy_write_not_allowed", "`socket_proxy: write`"),
+            ("volume_driver", "`volume_drivers`"),
+        ] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(h.text.contains(field), "{rule}: {}", h.text);
+            assert!(!h.text.contains("node policy"), "{rule}: {}", h.text);
         }
     }
 
@@ -527,8 +552,9 @@ mod tests {
             "nope",
             "floor:",
             "floor:nope",
+            "floor:snapshot_dir",
             "read_only_required",
-            "read_only_required:",
+            "read_only_required:gpu",
             "io",
         ] {
             assert_eq!(hint(Refusal::BindDenied, rule), None, "{rule:?}");

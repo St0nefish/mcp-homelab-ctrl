@@ -617,7 +617,6 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
     PolicyGetResult {
         digest: "sha256:fake".to_string(),
         peer_uid: 991,
-        exec_into_privileged: true,
         roots: roots
             .iter()
             .map(|(name, path, projects)| {
@@ -631,7 +630,6 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
             })
             .collect(),
         fs,
-        bind: Default::default(),
         compose: Default::default(),
     }
 }
@@ -1048,6 +1046,7 @@ mod tests {
         h.on::<PolicySync, _>(|NoParams {}| {
             Ok(PolicySyncResult {
                 digest: "sha256:synced".into(),
+                warnings: Vec::new(),
             })
         });
         let c = h.client("box4");
@@ -1078,6 +1077,7 @@ mod tests {
             fixer.with_broken_policy("box4", false);
             Ok(PolicySyncResult {
                 digest: "sha256:good".into(),
+                warnings: Vec::new(),
             })
         });
         h.with_broken_policy("box4", true);

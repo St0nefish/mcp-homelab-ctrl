@@ -746,15 +746,13 @@ proptest! {
         ), "{yaml}");
     }
 
-    /// Unknown keys in the `fs` and `bind` sections are a parse error, never
-    /// ignored (the top level and `roots` are `unknown_yaml_fields_are_refused`).
+    /// Unknown keys in the `fs` section are a parse error, never ignored (the
+    /// top level and `roots` are `unknown_yaml_fields_are_refused`; the retired
+    /// `bind` section is ignored whole).
     #[test]
     fn unknown_section_fields_are_refused(key in "[a-z_]{1,14}") {
         prop_assume!(!["allow_paths", "block_paths", "allow_datasets", "block_datasets", "redact"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\nfs:\n  {key}: 1\n");
-        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
-        prop_assume!(!["allow", "global_profiles", "profiles", "grants", "classes", "write_proxies"].contains(&key.as_str()));
-        let yaml = format!("version: 1\npeer_uid: 1000\nbind:\n  {key}: 1\n");
         prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
     }
 }
@@ -946,12 +944,15 @@ snapshots:
     assert_eq!(file.roots.len(), 2);
     assert_eq!(file.fs.block_paths, ["/srv/**/secrets/**"]);
     assert_eq!(file.fs.block_datasets, ["tank/srv/keep"]);
-    assert_eq!(file.bind.classes, ["gpu"]);
-    assert_eq!(file.bind.profiles.len(), 1);
-    assert_eq!(file.bind.grants.len(), 1);
+    // The retired `bind` section and `exec_into_privileged` key load, are
+    // ignored with a warning each, and are not served back.
+    let mut retired: Vec<&str> = y.warnings().iter().map(|w| w.key.as_str()).collect();
+    retired.sort_unstable();
+    assert_eq!(retired, ["bind", "exec_into_privileged"]);
+    assert!(serde_json::to_value(file).unwrap().get("bind").is_none());
 }
 
-/// The repository's YAML policies parse.
+/// The repository's YAML policies parse, and set no retired key.
 #[test]
 fn the_repository_yaml_policies_parse() {
     for (name, text) in [
@@ -964,49 +965,26 @@ fn the_repository_yaml_policies_parse() {
             include_str!("../../../integration/helper/policy.yaml"),
         ),
     ] {
-        parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        let p = parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
+        assert!(p.warnings().is_empty(), "{name}: {:?}", p.warnings());
     }
 }
 
-/// A compose grant's `group_add` takes a numeric gid quoted or as a YAML
-/// integer, and its `devices` exact CDI names.
+/// A retired `compose.grants` section loads whatever its entries hold
+/// (they are no longer validated); an unknown key beside it still fails.
 #[test]
-fn compose_grant_devices_and_numeric_groups_in_yaml() {
-    let yaml = |grant: &str| {
-        format!("version: 1\npeer_uid: 1000\ncompose:\n  grants:\n    box/app:\n      {grant}\n")
-    };
-    for grant in ["group_add: [video, \"44\"]", "group_add: [video, 44]"] {
-        let p = parse_policy(&yaml(grant)).unwrap_or_else(|e| panic!("{grant}: {e}"));
-        let g = p
-            .compose()
-            .grant(
-                &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
-                &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
-            )
-            .unwrap();
-        assert_eq!(g.group_add, ["video", "44"], "{grant}");
+fn a_retired_compose_grants_section_loads_with_a_warning() {
+    let yaml = |body: &str| format!("version: 1\npeer_uid: 1000\ncompose:\n{body}");
+    for body in [
+        "  grants:\n    box/app:\n      group_add: [-1]\n",
+        "  grants:\n    box: {privileged: true}\n",
+        "  networks: [host]\n",
+    ] {
+        let p = parse_policy(&yaml(body)).unwrap_or_else(|e| panic!("{body}: {e}"));
+        assert_eq!(p.warnings().len(), 1, "{body}");
     }
-    let p = parse_policy(&yaml(
-        "devices: [nvidia.com/gpu=0, \"vendor.example/class=a:1\"]",
-    ))
-    .unwrap();
-    let g = p
-        .compose()
-        .grant(
-            &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
-            &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
-        )
-        .unwrap();
-    assert_eq!(g.devices, ["nvidia.com/gpu=0", "vendor.example/class=a:1"]);
-    // A negative id fails the group grammar; a nested list is no entry.
     assert!(matches!(
-        parse_policy(&yaml("group_add: [-1]")),
-        Err(LoadError::Policy {
-            source: PolicyError::ComposeGrant { .. }
-        })
-    ));
-    assert!(matches!(
-        parse_policy(&yaml("group_add: [[x]]")),
+        parse_policy(&yaml("  grant: {}\n")),
         Err(LoadError::Parse { .. })
     ));
 }

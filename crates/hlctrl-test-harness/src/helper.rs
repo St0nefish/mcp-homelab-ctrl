@@ -24,8 +24,6 @@ use crate::vm::{VmNode, vm_node};
 /// The policy's `peer_uid` (`integration/helper/policy.yaml`).
 pub const HLCTRL_UID: u32 = 970;
 
-/// The account the helper suites connect as: `VM_HELPER_USER`, default
-/// `hlctrl`.
 /// The `admin` role, as the CLI and an operator session send it.
 pub fn admin() -> hlctrl_core::priv_client::proto::Role {
     hlctrl_core::priv_client::proto::Role::Admin
@@ -46,6 +44,46 @@ pub fn tenant(projects: &[&str]) -> hlctrl_core::priv_client::proto::Role {
     Role::tenant(ProjectSet::try_from(names).expect("a project set"))
 }
 
+/// A tenant confined to `projects` and holding `allowance`, as a grant session
+/// with that allowance sends it.
+///
+/// # Panics
+///
+/// As [`tenant`].
+pub fn tenant_with(
+    projects: &[&str],
+    allowance: hlctrl_core::priv_client::proto::Allowance,
+) -> hlctrl_core::priv_client::proto::Role {
+    use hlctrl_core::priv_client::proto::{ProjectSet, Role, TenantRole, types::ProjectName};
+    let names: Vec<ProjectName> = projects
+        .iter()
+        .map(|p| ProjectName::parse(p).expect("a project name"))
+        .collect();
+    Role::Tenant(Box::new(TenantRole::new(
+        ProjectSet::try_from(names).expect("a project set"),
+        allowance,
+    )))
+}
+
+/// [`tenant_with`] for an allowance written as its wire JSON
+/// (`{"all": {..}, "services": {"web": {..}}, "exec_privileged": true}`), so a
+/// test reads like the request it sends.
+///
+/// # Panics
+///
+/// On JSON that is not an allowance (an unknown field, an invalid value): a
+/// test bug.
+pub fn tenant_allowing(
+    projects: &[&str],
+    allowance: Value,
+) -> hlctrl_core::priv_client::proto::Role {
+    let allowance = serde_json::from_value(allowance.clone())
+        .unwrap_or_else(|e| panic!("not an allowance ({e}): {allowance}"));
+    tenant_with(projects, allowance)
+}
+
+/// The account the helper suites connect as: `VM_HELPER_USER`, default
+/// `hlctrl`.
 pub fn helper_user() -> String {
     std::env::var("VM_HELPER_USER").unwrap_or_else(|_| "hlctrl".to_string())
 }

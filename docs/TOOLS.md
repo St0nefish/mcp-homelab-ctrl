@@ -463,8 +463,23 @@ and disagree resolve to `required`.
     its kind-specific fields. `kind` `helper_unavailable` means the helper is
     not installed or not listening on that node (never `unreachable`). A helper
     that dies after taking a request is `unreachable` with `outcome_unknown`.
-    Other kinds seen here: `bind_denied` (`data.violations`: a compose
-    project mounts a host path the node's bind policy does not allow),
+    Other kinds seen here: `bind_denied` (`data.violations`: the helper's
+    compose check refused the project for the caller's role; each violation
+    is `{service?, kind, path, rule, item?}`, `item` being, on a tenant's
+    refusal of an out-of-scope item, that item tagged by `kind` (`bind`,
+    `cap`, `network`, `volume`, ...), so the refusal can name the grant
+    allowance field that would admit it). The check is the helper's,
+    compiled in and decided by the caller's role. An operator session or the
+    CLI (admin) is refused only `invalid_path`, `io`, `secrets_interpolation`
+    and a `network_mode: service:` chain that names no service or loops;
+    everything else it is admitted. A grant token (tenant) is refused
+    `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
+    `socket_proxy_unverified` whatever its allowance holds, and every other
+    rule unless its allowance admits the item. In the helper's verdict
+    report (`compose.config`'s `host_paths`), an admitted out-of-scope entry's
+    rule is `admin` for an admin and `allowance:<field>` for a tenant.
+    The rules and their fixes per role are `homelab_usage` sections
+    `bind-mounts` and `capabilities`;
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
     docker absent on the node), `limit_exceeded` (`data.limit`),
     `command_failed` (`data.program`, `data.exit_code`) and `protocol`.
@@ -493,10 +508,10 @@ and disagree resolve to `required`.
 
     ```json
     { "error": "helper", "node": "box4", "kind": "bind_denied", "code": -32006,
-      "data": { "violations": [ … ] }, "message": "the bind policy refuses: …",
+      "data": { "violations": [ … ] }, "message": "the compose check refuses: …",
       "hints": [
         { "rule": "floor:secret_dir", "usage_section": "secrets",
-          "text": "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind mount, and mount no path that contains a `secrets/` directory." },
+          "text": "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding `secrets/` needs `secret_mounts` in the grant, which the owner sets." },
         { "rule": "not_allowed", "usage_section": "bind-mounts", "text": "…" } ],
       "hints_note": "This is a policy refusal, not a tool fault: apply each hint, then retry once; do not try another route to the same path." }
     ```
@@ -505,19 +520,19 @@ and disagree resolve to `required`.
     (`hlctrl_core::hints`): for `helper` with `kind` `bind_denied`, one entry
     per distinct `data.violations[].rule`, in the order the rules first
     appear; for `denied`, one entry for its `rule`. Each entry's `rule` is
-    the rule as sent (`read_only_required:<class>` whole), `text` one
+    the rule as sent, `text` one
     imperative sentence and `usage_section` the `homelab_usage` section that
     explains it. `hints_note` is said once per error. A rule without a known
     fix contributes no entry (`io` in a violation is the helper failing to
     inspect the path, not a policy refusal); with no entry at all, both
     fields are absent. The same fields travel wherever the envelope does: a
     compose result's `error`, a dataset destroy's cause. Covered: every
-    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|snapshot_dir|docker_system|run_secrets>`,
+    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|docker_system|run_secrets>`,
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `socket_proxy_unverified`,
-    `read_only_required:<class>`, `invalid_path`, `volume_driver`,
+    `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
     `other_project_network`, `unowned_network`, `stale_container`,
     `unjudged_key`, and the compose
@@ -2454,11 +2469,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `compose.oneshot` lets those ops reach a privileged container (default
   `false`); on any other rule it is `exec_privileged_unused`. Each of these
   is omitted from the stored spec when unset, so a spec written without them
-  is stored, and hashed, as it always was. *Status:* the server resolves the
-  allowance and sends it in the tenant role of every helper request; the
-  node helper does not act on it yet, so until it does the node's own policy
-  (`exec_into_privileged`, the bind and compose rules) still decides
-  (`docs/decisions/two-caller-roles-helper-plan.md`, C2 onward). At startup
+  is stored, and hashed, as it always was. The server resolves the
+  allowance and sends it in the tenant role of every helper request, and the
+  node helper judges the tenant's compose content by it (an out-of-scope item
+  the allowance admits reports `allowance:<field>`; one it does not is
+  refused with the item, see Errors, `bind_denied`); node policy holds no
+  per-caller rule. Operator sessions (admin) need no allowance. At startup
   the server logs at `warn` each rule of an active grant that lists
   `docker.exec` or `compose.oneshot` without `exec_privileged`.
 - **Project target with a root.** `{"type": "project", "node", "project",
@@ -2808,18 +2824,21 @@ Run a compose lifecycle operation against a service's stack through the target
 node's helper (`compose.run` with the project and the operation's verb; the
 helper locates the project's compose files and runs `docker compose`).
 Every verb that creates or starts containers (`up`, `rebuild`, `start`,
-`restart`) first renders the project and applies the node's bind policy and
-compose content check (`bind_denied`), since docker resolves bind sources again
-at each start; so `start` and `restart` also need a project that renders.
-`start` and `restart` also refuse, as `stale_container` (path
-`container:<name>`), an existing container whose compose config hash differs
+`restart`) first renders the project and applies the helper's compose check
+for the caller's role (`bind_denied`, see Errors), since docker resolves bind sources again at each
+start; so `start` and `restart` also need a project that renders.
+For a grant token (tenant), `start` and `restart` also refuse, as
+`stale_container` (path `container:<name>`), an existing container whose
+compose config hash differs
 from the judged render's: it was created from another config, which they
 would start unjudged; `up` recreates it. With `services`, `start` compares
 the containers of the named services and of every service they depend on
 (compose starts those too); `restart` runs `--no-deps` and compares only the
 named services'.
-For a service whose image qualifies it for something (a vetted socket proxy,
-or the image a node-policy grant pins) that the verb starts, those verbs
+An operator session's (admin's) `start` and `restart` start the containers
+that exist, and an admin's run pins and pulls no image.
+For a tenant, for a service whose image qualifies it for something (a vetted
+socket proxy, or the image the grant's allowance pins) that the verb starts, those verbs
 first run `docker pull` of the tag the compose file names and pin the run to
 the digest that pull printed: the helper renders, judges and runs the project
 with an extra helper-owned `-f` override setting
@@ -2828,7 +2847,7 @@ runs what the registry served for the tag. The services a verb starts are,
 with `services`, the named ones for `restart` and `compose.oneshot` (`--no-deps`) and the named ones
 plus every service they depend on for `up`, `rebuild` and `start`; without,
 every service. Such a service the verb does not start is pulled by nothing and
-judged as `homelab_compose_config` judges it. After an upstream tag moves, the
+judged as `compose.config` judges it. After an upstream tag moves, the
 pin names the new digest, so `start`/`restart` of that service (a
 whole-project one included) is `stale_container` until `up` recreates it.
 Compose records that override in the containers'
@@ -2861,7 +2880,7 @@ the tag. Any of these refuses the operation before compose runs.
     none is named. `rebuild` runs `docker compose up -d --build`: it rebuilds
     the images of services with a `build` section (layer cache in use, base
     images not refreshed) and recreates changed containers; like `up` it
-    renders the project and applies the node's bind policy first (the build
+    renders the project and applies the helper's compose check first (the build
     context included), and it brings the dependencies of the named services up
     with them. With `no_cache` and/or `pull` it first runs `docker compose
     build [--no-cache] [--pull]` (the named services with
@@ -3089,9 +3108,10 @@ the tag. Any of these refuses the operation before compose runs.
     `helper` with `kind: helper_unavailable` when the node has no helper
     listening; `denied` (+`rule`) when the helper's policy refuses the
     project; `not_found` for a project the helper does not know; `helper`
-    with its `kind` for anything else — notably `bind_denied` (the project
-    mounts a host path the node's bind policy refuses, `data.violations`
-    naming each service, path and rule); `validation_failed` when
+    with its `kind` for anything else — notably `bind_denied` (the helper's
+    compose check refused the project for the caller's role, `data.violations`
+    naming each service, path and rule, and for a tenant the refused `item`;
+    see Errors); `validation_failed` when
     `docker compose config` refuses the project. Compose-command output remains
     redacted to the server log; these are hlctrl's own diagnostics and are
     not.
@@ -4496,7 +4516,7 @@ node whose helper predates it is `unsupported_operation` until it is updated
   have is `not_found`.
 - **What runs.** Under the project's EX lock (held for the whole run), the
   helper runs the pre-check of what compose reads, renders the project as this
-  run renders it (with the image pins `up` makes, pulled first: see
+  run renders it (for a tenant, with the image pins `up` makes, pulled first: see
   `homelab_compose`), and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
   the `violations`, and nothing runs. For a tenant whose allowance lacks

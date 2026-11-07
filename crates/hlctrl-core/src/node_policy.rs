@@ -12,6 +12,12 @@
 //! - the redaction rules (`fs.redact`), which only the controller evaluates;
 //! - the mapping from an absolute path to a [`PathRef`] (`root` + `rel`),
 //!   which is how every path reaches the helper.
+//!
+//! The policy carries only the node's facts and the floor every caller
+//! shares (roots, `fs`, the pull budget). What a tenant may use outside its
+//! project is its grant's allowance, which the server holds; an admin needs
+//! no node-policy entry. So nothing here judges compose content, and no
+//! compose section can fail a node's calls.
 
 use std::collections::BTreeMap;
 
@@ -201,7 +207,6 @@ mod tests {
         PolicyGetResult {
             digest: "sha256:00".into(),
             peer_uid: 991,
-            exec_into_privileged: true,
             roots: roots
                 .iter()
                 .map(|(n, p, projects)| {
@@ -215,7 +220,6 @@ mod tests {
                 })
                 .collect(),
             fs,
-            bind: Default::default(),
             compose: Default::default(),
         }
     }

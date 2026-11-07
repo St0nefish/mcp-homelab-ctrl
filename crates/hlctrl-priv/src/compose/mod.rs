@@ -5,16 +5,16 @@
 //! - [`extract`] — host paths from the rendered config and the raw YAML.
 //! - [`hostfs`] — walking a host path from `/` without following an
 //!   untrusted symlink.
-//! - [`bind`] — the bind check (§10.3), one function for `compose.run`,
-//!   `compose.config` and `hlctrl policy audit`.
+//! - [`bind`] — the bind check (§10.3), one function for `compose.run` and
+//!   `compose.config`.
 //! - [`proxy`] — the service-level half of recognizing a vetted
 //!   docker-socket proxy.
 //! - [`content`] — the compose content check (§10.10): container
 //!   capabilities a service sets.
 //! - [`judge`] — what the checks find ([`judge::Findings`]), apart from
 //!   what any caller is allowed.
-//! - [`legacy`] — the node policy's verdicts on those findings
-//!   ([`legacy::LegacyDecider`]), the same for every caller.
+//! - [`decide`] — the verdicts on those findings for the caller: the
+//!   compiled-in admin and tenant rules ([`decide::decide`]).
 //! - [`keys`] — the rendered keys the checks judge or know to be harmless;
 //!   any other is refused (`unjudged_key`).
 //!
@@ -27,13 +27,13 @@
 
 pub mod bind;
 pub mod content;
+pub mod decide;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
 pub mod image;
 pub mod judge;
 pub mod keys;
-pub mod legacy;
 pub mod project;
 pub mod proxy;
 pub mod redact;
@@ -44,6 +44,7 @@ use std::path::Path;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
 
+use crate::baseline::Baseline;
 use crate::docker::{
     self,
     args::{ComposeFileArg, ProfileName},
@@ -59,10 +60,10 @@ use crate::proto::docker_ops::{HostPathKind, HostPathReport};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::types::RelPath;
 
+use decide::Decision;
 use extract::HostPath;
 use hostfs::RealHostFs;
 use judge::{Class, Findings, ImageFacts, Judged, Origin};
-use legacy::LegacyDecider;
 use project::Project;
 
 /// How deep `include` / `extends` files are followed (§10.2 step 2).
@@ -192,10 +193,12 @@ pub struct Precheck {
 }
 
 impl Precheck {
-    /// The pre-check decided.
-    pub fn decide(self, d: &LegacyDecider<'_>) -> Prechecked {
+    /// The pre-check decided for `caller`.
+    pub fn decide(self, caller: &Caller, baseline: &Baseline) -> Prechecked {
+        let d = decide::decide(&self.findings, caller, baseline, &RealHostFs);
         Prechecked {
-            reports: decide(d, &self.findings),
+            reports: d.reports,
+            refusals: d.refusals,
             yaml_error: self.yaml_error,
             read_files: self.read_files,
         }
@@ -205,6 +208,7 @@ impl Precheck {
 /// The pre-check's outcome: [`Precheck`] decided.
 pub struct Prechecked {
     pub reports: Vec<HostPathReport>,
+    pub refusals: Vec<crate::proto::docker_ops::BindViolation>,
     /// As [`Precheck::yaml_error`].
     pub yaml_error: Option<String>,
     /// As [`Precheck::read_files`].
@@ -213,7 +217,7 @@ pub struct Prechecked {
 
 impl Prechecked {
     pub fn refused(&self) -> bool {
-        self.yaml_error.is_some() || self.reports.iter().any(|r| !r.allowed)
+        self.yaml_error.is_some() || !self.refusals.is_empty()
     }
 
     /// The refusal a compose invocation fails with: `bind_denied` for any
@@ -225,9 +229,8 @@ impl Prechecked {
     ///
     /// As described.
     pub fn into_result(self) -> Result<Vec<NormPath>, HelperError> {
-        let v = bind::violations(&self.reports);
-        if !v.is_empty() {
-            return Err(bind::denied(v));
+        if !self.refusals.is_empty() {
+            return Err(bind::denied(self.refusals));
         }
         match self.yaml_error {
             Some(e) => Err(validation_failed(
@@ -243,14 +246,13 @@ impl Prechecked {
 /// file, and — from their raw YAML, following `include` and `extends`
 /// inside the project directory up to [`FOLLOW_DEPTH`] — every `env_file`,
 /// `include` and `extends` path, judged. `candidate` replaces one `-f`
-/// file's content. The findings are the same for every `caller`; what is
-/// refused is decided from them ([`Precheck::decide`]).
+/// file's content. The findings are the same for every caller; what is
+/// refused is decided from them for the caller ([`Precheck::decide`]).
 ///
 /// # Errors
 ///
 /// A filesystem error reading a project file.
 pub fn precheck(
-    _caller: &Caller,
     o: &Opened<'_>,
     candidate: Option<(&RelPath, &[u8])>,
 ) -> Result<Precheck, HelperError> {
@@ -285,15 +287,10 @@ pub fn precheck(
     })
 }
 
-/// The node policy's decider for a check of `o`'s project.
-pub fn legacy_decider<'a>(rt: &'a Runtime, o: &'a Opened<'_>) -> LegacyDecider<'a> {
-    LegacyDecider::new(&rt.policy, &o.project.name, &RealHostFs)
-}
-
-/// `findings` decided: one report per entry, each `(service, kind, path)`
-/// once (the first).
-pub fn decide(d: &LegacyDecider<'_>, findings: &Findings) -> Vec<HostPathReport> {
-    dedup(d.decide(findings))
+/// `findings` decided for `caller`: one report per entry, each
+/// `(service, kind, path)` once (the first), and the refusals among them.
+pub fn decide_for(caller: &Caller, baseline: &Baseline, findings: &Findings) -> Decision {
+    decide::decide(findings, caller, baseline, &RealHostFs)
 }
 
 /// Reads one compose file: `Ok(None)` when it does not exist, `Err` with
@@ -373,14 +370,6 @@ pub fn collect_refs(
         }
     }
     (paths, yaml_error)
-}
-
-fn dedup(reports: Vec<HostPathReport>) -> Vec<HostPathReport> {
-    let mut seen = BTreeSet::new();
-    reports
-        .into_iter()
-        .filter(|r| seen.insert((r.service.clone(), r.kind, r.path.clone())))
-        .collect()
 }
 
 /// A private copy of the project's compose files, one replaced by a
@@ -1077,8 +1066,9 @@ pub fn existing_networks(
 
 /// The `socket_proxy_unverified` findings: each service whose image is a
 /// recognized socket proxy ([`proxy::image_kind`]) that does not qualify
-/// ([`image::qualifies`]). It is no vetted proxy (§10.3); a decider reports
-/// why beside a refused mount of the service ([`Origin::UnverifiedProxy`]).
+/// ([`image::qualifies`]). It is no vetted proxy (§10.3); for a tenant, the
+/// decision reports why beside a refused mount of the service
+/// ([`Origin::UnverifiedProxy`]).
 fn unverified_proxies(facts: &BTreeMap<String, extract::ServiceFacts>) -> Vec<Judged> {
     use crate::proto::docker_ops::FixedBindRule as Fixed;
     facts
@@ -1106,27 +1096,35 @@ fn unverified_proxies(facts: &BTreeMap<String, extract::ServiceFacts>) -> Vec<Ju
 }
 
 /// The services of a render whose image the helper pins for a run
-/// ([`image`]), each with the image the project names: a recognized socket
-/// proxy's, and one a grant pins and the service runs as written. A service
-/// that runs an image of a repository the project builds is not pinned (it
-/// never qualifies), nor is one whose image is no
+/// ([`image`]), each with the image the project names. Only a tenant's run
+/// pins: a recognized socket proxy's image, and one the tenant's allowance
+/// pins (its `image`) and the service runs as written. An admin's run pins
+/// and pulls nothing: an admin is not held to a vetted proxy or a pin. A
+/// service that runs an image of a repository the project builds is not
+/// pinned (it never qualifies), nor is one whose image is no
 /// [`ImageRef`](crate::proto::docker_ops::ImageRef).
 pub fn pin_candidates(
-    rt: &Runtime,
-    project: &crate::proto::types::ProjectName,
+    caller: &Caller,
     facts: &BTreeMap<String, extract::ServiceFacts>,
 ) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
-    let compose = rt.policy.compose();
     let mut out = BTreeMap::new();
+    let Caller::Tenant(_) = caller else {
+        return out;
+    };
     for (svc, f) in facts {
         let Some(name) = f.image.as_deref() else {
             continue;
         };
         let pinned = crate::proto::types::ServiceName::parse(svc)
             .ok()
-            .and_then(|s| compose.grant(project, &s))
-            .and_then(|g| g.image.as_deref())
-            == Some(name);
+            .and_then(|s| caller.allowance_for(&s))
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .rev()
+                    .find_map(|a| a.image.as_ref())
+                    .is_some_and(|i| i.as_str() == name)
+            });
         if f.image_built || !(pinned || proxy::image_kind(name).is_some()) {
             continue;
         }
@@ -1283,13 +1281,13 @@ pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>,
 /// ([`content::check`]); the volumes that are not the project's own
 /// ([`content::volumes`]) and the existing networks that are not its own
 /// plain bridges ([`content::networks`]); each socket proxy whose image does
-/// not qualify; and what no node-policy entry admits ([`extract::Refused`]:
-/// unjudged keys and volume drivers). `pins` are the run's image pins
-/// ([`image::apply`]), and each service's image facts are recorded for a
-/// decider's image gate. `read_files` are the files the pre-check found
+/// not qualify; and the keys and volume drivers the judge does not know
+/// ([`extract::Refused`]). `pins` are the run's image pins
+/// ([`image::apply`]), and each service's image facts are recorded for the
+/// tenant's image gate. `read_files` are the files the pre-check found
 /// compose reading ([`Precheck::read_files`]); no writable mount may cover
-/// one. The findings are the same for every `caller`; what is refused is
-/// decided from them ([`decide`]).
+/// one. The findings are the same for every caller; what is refused is
+/// decided from them for the caller ([`decide_for`]).
 ///
 /// # Errors
 ///
@@ -1297,7 +1295,6 @@ pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>,
 /// lookup.
 pub fn full_check(
     rt: &Runtime,
-    _caller: &Caller,
     o: &Opened<'_>,
     rendered: &[u8],
     read_files: &[NormPath],

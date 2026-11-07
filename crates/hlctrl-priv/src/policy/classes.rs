@@ -1,6 +1,7 @@
-//! Bind classes (§10.3): compiled-in, node-level allowances a policy enables
-//! by name (`bind.classes`). A class applies to every project and
-//! service on the node.
+//! Bind classes (§10.3): compiled-in sets of host paths a tenant's grant
+//! allowance names (`bind_classes`), so a grant can admit "the GPU devices"
+//! or "the host metrics paths" without listing each one. An admin needs no
+//! class: the admin's binds are admitted anyway. Node policy names none.
 //!
 //! A class is a closed list of host paths, matched component by component in
 //! code. There is no wildcard grammar here: the one pattern beyond an exact
@@ -13,6 +14,11 @@
 //! | `gpu` | `device` | `/dev/dri/**`, `/dev/kfd`, `/dev/nvidiactl`, `/dev/nvidia-uvm`, `/dev/nvidia-uvm-tools`, `/dev/nvidia-modeset`, `/dev/nvidia<digits>`, `/dev/nvidia-caps/**` | read-write |
 //! | `host-metrics` | non-device mounts | `/proc`, `/sys`, `/sys/fs/cgroup`, `/run/udev`, `/etc/os-release`, `/etc/machine-id`, `/var/lib/node_exporter/textfile` (exact) | read-only |
 //! | `host-logs` | non-device mounts | `/var/log/journal` (exact) | read-only |
+//! | `docker-state` | non-device mounts | docker's image and container state ([`super::is_docker_state_path`]) | read-only |
+//!
+//! `docker-state` is the one way a tenant mounts anything under
+//! `docker/system` (a log shipper reading container logs): its paths match
+//! only when both the lexical and the real path are docker state.
 
 use std::fmt;
 
@@ -21,6 +27,7 @@ use crate::path::NormPath;
 /// A compiled-in bind class. Ordered by name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum BindClass {
+    DockerState,
     Gpu,
     HostLogs,
     HostMetrics,
@@ -50,11 +57,17 @@ const NVIDIA_EXACT: &[&str] = &[
 
 impl BindClass {
     /// Every class, in name order.
-    pub const ALL: [BindClass; 3] = [BindClass::Gpu, BindClass::HostLogs, BindClass::HostMetrics];
+    pub const ALL: [BindClass; 4] = [
+        BindClass::DockerState,
+        BindClass::Gpu,
+        BindClass::HostLogs,
+        BindClass::HostMetrics,
+    ];
 
-    /// The name a policy enables it by.
+    /// The class's name.
     pub const fn name(self) -> &'static str {
         match self {
+            BindClass::DockerState => "docker-state",
             BindClass::Gpu => "gpu",
             BindClass::HostMetrics => "host-metrics",
             BindClass::HostLogs => "host-logs",
@@ -91,6 +104,7 @@ impl BindClass {
             },
             BindClass::HostMetrics => exact(HOST_METRICS, path),
             BindClass::HostLogs => exact(HOST_LOGS, path),
+            BindClass::DockerState => super::is_docker_state_path(path),
         }
     }
 
@@ -110,6 +124,7 @@ impl BindClass {
             ],
             BindClass::HostMetrics => HOST_METRICS.iter().map(|p| (*p, false)).collect(),
             BindClass::HostLogs => HOST_LOGS.iter().map(|p| (*p, false)).collect(),
+            BindClass::DockerState => Vec::new(),
         }
     }
 }

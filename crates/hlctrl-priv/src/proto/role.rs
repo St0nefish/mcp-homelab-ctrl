@@ -272,8 +272,10 @@ pub struct AllowanceFields {
     pub annotations: bool,
     #[serde(default, skip_serializing_if = "is_false")]
     pub oom: bool,
-    /// The old `contains_secrets` exemptions, for a bind this same
-    /// allowance admits.
+    /// A bind this same allowance admits by `binds` skips the secret checks
+    /// (the project directory's ancestors, the `secrets/` scan, other
+    /// projects' `secrets/` directories, rule 8): a backup service reading
+    /// whole pools.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret_mounts: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]

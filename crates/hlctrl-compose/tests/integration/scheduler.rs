@@ -86,7 +86,9 @@ async fn drain_events(mut rx: tokio::sync::mpsc::Receiver<RunEvent>) -> Vec<RunE
 // The same logic applies to top-level `volumes:` entries.
 //
 // We use a Docker network named `hlctrl-itest-shared-<suffix>` so tests are
-// isolated from each other.  The owner project creates the network implicitly
+// isolated from each other.  The suite runs as the admin (`vm::compose_target`), who
+// is admitted a network the consumer does not own with no node policy entry and no
+// allowance.  The owner project creates the network implicitly
 // via `docker compose up` (compose creates non-external top-level networks).
 // The consumer references it as `external: true` so compose does NOT try to
 // create it; it must already exist when consumer's `up` runs.
