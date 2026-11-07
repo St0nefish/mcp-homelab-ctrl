@@ -27,6 +27,7 @@ pub mod guard;
 pub mod line;
 pub mod path;
 pub mod policy;
+pub mod privilege;
 pub mod proto;
 pub mod yaml_guard;
 

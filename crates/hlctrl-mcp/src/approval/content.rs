@@ -39,7 +39,6 @@ use hlctrl_core::approval_gate::{ContentGate, ContentJudge, WriteGate, item_key}
 use hlctrl_core::files::target::ResolvedFile;
 use hlctrl_core::files::validate::{RenderCheck, dry_run, project_dir};
 use hlctrl_core::types::ServiceMatch;
-use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::RenderItem;
 use hlctrl_priv::proto::role::{AllowanceFields, Role};
 use hlctrl_priv::proto::types::ProjectName;
@@ -252,11 +251,18 @@ impl crate::HomelabServer {
             check
                 .items
                 .retain(|i| i.service.as_deref().is_none_or(|s| s == service));
+            // The one privileged judgement (`hlctrl_priv::privilege`), as an
+            // exec into the service's container would meet it from the
+            // helper's inspect: a root-equivalent item asks, not only
+            // `privileged: true`.
             if cfg.triggers.exec_privileged == Ask::Ask
-                && check
-                    .items
-                    .iter()
-                    .any(|i| i.service.as_deref() == Some(service) && i.item == Item::Privileged)
+                && hlctrl_priv::privilege::items_privileged(
+                    check
+                        .items
+                        .iter()
+                        .filter(|i| i.service.as_deref() == Some(service))
+                        .map(|i| &i.item),
+                )
             {
                 reasons.push(Reason::ExecPrivileged {
                     container: format!("a new container of compose service {service}"),

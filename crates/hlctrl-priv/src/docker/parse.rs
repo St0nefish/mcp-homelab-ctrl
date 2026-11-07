@@ -323,67 +323,18 @@ struct InspectLine {
     labels: Option<BTreeMap<String, String>>,
 }
 
-/// The daemon sockets whose bind makes a container privileged (§10.6).
-/// `DOCKER_HOST` is never set for the helper's children (§6.5), so the
-/// daemon's socket is the default one.
-pub const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+/// The privileged judgement (§10.6) is shared with the controller, which
+/// applies it to a compose one-shot's rendered items
+/// ([`crate::privilege`]); it is re-exported here for the inspect parser.
+pub use crate::privilege::{
+    DOCKER_SOCKETS, MountFact, MountJudgement, PRIVILEGED_HOST_DIRS, PrivilegeFacts, SocketReach,
+    covers_host_dir, covers_socket, judge_mounts,
+};
 
 /// The privileged capabilities and their matcher (§10.6) live with the
 /// policy's capability vocabulary, which the compose content check (§10.4)
 /// reads too.
 pub use crate::policy::caps::{PRIVILEGED_CAPS, is_privileged_cap};
-
-/// Host directories a writable bind at, beneath or above which makes a
-/// container privileged (§10.6): the host's configuration and boot files
-/// (`/etc`, `/boot`, `/usr`), root's home, the runtime sockets (`/var/run`,
-/// `/run`), the kernel's interfaces (`/proc`, `/sys`, `/dev`) and the docker
-/// daemon's own state (`/var/lib/docker`). A writable bind of a directory
-/// above one (`/`, `/var`) reaches it too. [`covers_host_dir`] adds users'
-/// `.ssh` directories.
-pub const PRIVILEGED_HOST_DIRS: &[&str] = &[
-    "/etc",
-    "/root",
-    "/var/run",
-    "/run",
-    "/proc",
-    "/sys",
-    "/dev",
-    "/boot",
-    "/usr",
-    "/var/lib/docker",
-];
-
-/// The directory whose children are users' home directories: a writable
-/// bind of it, or of one home directory, reaches that user's `.ssh`.
-const HOME_DIR: &str = "/home";
-
-/// Whether a writable bind of `source`, as written, reaches a sensitive host
-/// directory: `source` is one of [`PRIVILEGED_HOST_DIRS`], beneath one or
-/// above one; or a path component of it is `.ssh`; or it is `/home` or one
-/// home directory directly beneath it (each holds a `.ssh`), or above
-/// `/home`. A source beneath a home directory that is not in a `.ssh`
-/// (`/home/u/media`) does not count. An unparsable source counts.
-pub fn covers_host_dir(source: &str) -> bool {
-    use crate::path::NormPath;
-    use crate::policy::is_at_or_beneath;
-    let Ok(src) = NormPath::parse(source) else {
-        return true;
-    };
-    let related = |d: &str| {
-        NormPath::parse(d)
-            .is_ok_and(|dir| is_at_or_beneath(&dir, &src) || is_at_or_beneath(&src, &dir))
-    };
-    if PRIVILEGED_HOST_DIRS.iter().any(|d| related(d)) {
-        return true;
-    }
-    if src.components().iter().any(|c| c == ".ssh") {
-        return true;
-    }
-    NormPath::parse(HOME_DIR).is_ok_and(|home| {
-        is_at_or_beneath(&home, &src)
-            || (is_at_or_beneath(&src, &home) && src.depth() <= home.depth() + 1)
-    })
-}
 
 /// Parse `docker inspect --format INSPECT_FORMAT` output for one container.
 ///
@@ -392,105 +343,6 @@ pub fn covers_host_dir(source: &str) -> bool {
 /// [`ParseError`] unless the output is exactly one template row.
 pub fn container_inspect(bytes: &[u8]) -> Result<ContainerInspect, ParseError> {
     container_inspect_with(bytes, &|_| SocketReach::No)
-}
-
-/// Whether a mount source reaches a daemon socket on the host.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum SocketReach {
-    No,
-    Yes,
-    /// The host walk could not tell (an untrusted symlink, an I/O error).
-    Unjudged,
-}
-
-/// Whether a bind source is a daemon socket or a directory holding one
-/// (`/var/run`, `/run`, `/var`, `/`), as written. An unparsable source
-/// counts.
-pub fn covers_socket(source: &str) -> bool {
-    let Ok(src) = crate::path::NormPath::parse(source) else {
-        return true;
-    };
-    DOCKER_SOCKETS.iter().any(|s| {
-        crate::path::NormPath::parse(s)
-            .is_ok_and(|sock| crate::policy::is_at_or_beneath(&sock, &src))
-    })
-}
-
-/// One mount, as the privileged judgement (§10.6) sees it: its host source,
-/// and whether it is a writable bind (only those are judged by the
-/// host-directory rule).
-#[derive(Debug, Clone, Copy)]
-pub struct MountFact<'a> {
-    pub source: &'a str,
-    pub writable_bind: bool,
-}
-
-/// What a container's mounts contribute to the privileged judgement.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct MountJudgement {
-    /// A mount is a daemon socket or a directory holding one.
-    pub socket: bool,
-    /// A writable bind reaches a privileged host directory.
-    pub host_dir: bool,
-    /// The sources whose reach to a daemon socket could not be judged.
-    pub unjudged: Vec<String>,
-}
-
-/// Judge `mounts` as [`container_inspect_with`] does: a mount, writable or
-/// not, that is a daemon socket or holds one ([`covers_socket`], or
-/// `exposes` says [`SocketReach::Yes`]); a writable bind reaching a
-/// privileged host directory ([`covers_host_dir`]); and the sources
-/// `exposes` could not judge. A mount with an empty source is skipped.
-pub fn judge_mounts<'a>(
-    mounts: impl IntoIterator<Item = MountFact<'a>>,
-    exposes: &dyn Fn(&str) -> SocketReach,
-) -> MountJudgement {
-    let mut j = MountJudgement::default();
-    for m in mounts.into_iter().filter(|m| !m.source.is_empty()) {
-        if m.writable_bind && covers_host_dir(m.source) {
-            j.host_dir = true;
-        }
-        if covers_socket(m.source) {
-            j.socket = true;
-            continue;
-        }
-        match exposes(m.source) {
-            SocketReach::Yes => j.socket = true,
-            SocketReach::Unjudged => j.unjudged.push(m.source.to_string()),
-            SocketReach::No => {}
-        }
-    }
-    j
-}
-
-/// The non-mount facts of the privileged judgement (§10.6), however they
-/// were learnt: from `docker inspect` of a container, or from a compose
-/// service's rendered definition before its container exists.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct PrivilegeFacts {
-    pub privileged: bool,
-    pub host_pid: bool,
-    pub host_network: bool,
-    /// A capability added is one of [`PRIVILEGED_CAPS`].
-    pub privileged_cap: bool,
-    /// A host device is mapped into the container. A CDI device request is
-    /// not a mapping. A compose service's facts also set this for a device
-    /// cgroup rule; `docker inspect` of a container does not report one, so
-    /// the one-shot judgement is the stricter of the two there.
-    pub devices: bool,
-}
-
-impl PrivilegeFacts {
-    /// Whether these facts and `mounts` make the container privileged.
-    pub fn is_privileged(&self, mounts: &MountJudgement) -> bool {
-        self.privileged
-            || self.host_pid
-            || self.host_network
-            || self.privileged_cap
-            || self.devices
-            || mounts.socket
-            || mounts.host_dir
-    }
 }
 
 /// As [`container_inspect`], with `exposes` deciding (beyond

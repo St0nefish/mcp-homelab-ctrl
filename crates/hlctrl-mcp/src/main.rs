@@ -21365,6 +21365,59 @@ nodes:
             }
         }
 
+        /// A one-shot of a root-equivalent service asks as an exec into its
+        /// container would: the same judgement (`hlctrl_priv::privilege`),
+        /// not only `privileged: true`. A service with none of those items
+        /// asks nothing.
+        #[tokio::test]
+        async fn compose_run_of_a_root_equivalent_service_asks_as_exec_would() {
+            use approval::elicit::Answer;
+            use hlctrl_priv::baseline::item::Item;
+            use hlctrl_priv::proto::docker_ops::{ConfigReport, ItemStatus, RenderItem};
+            use hlctrl_priv::proto::role::NamespaceKind;
+            let in_baseline = |item: Item| RenderItem {
+                service: Some("migrate".into()),
+                item,
+                elevated: true,
+                rule: "r".into(),
+                status: ItemStatus::InBaseline,
+            };
+            for item in [
+                Item::Bind {
+                    source: "/var/run/docker.sock".into(),
+                    rw: true,
+                },
+                Item::Cap {
+                    name: "SYS_ADMIN".into(),
+                },
+                Item::Namespace {
+                    namespace: NamespaceKind::Pid,
+                    target: "host".into(),
+                },
+            ] {
+                let (_d, server, h) = authelia();
+                on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+                h.with_config_report(ConfigReport {
+                    ok: true,
+                    items: vec![in_baseline(item.clone())],
+                    ..ConfigReport::default()
+                });
+                let (_, asked) = in_asking_session(
+                    "homelab_compose_run",
+                    &[Answer::Declined],
+                    server.homelab_compose_run(oneshot("authelia-whoami", "migrate", &["x"])),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{item:?}: {asked:?}");
+                assert!(asked[0].contains("privileged"), "{item:?}: {}", asked[0]);
+                assert!(
+                    h.calls_of(hlctrl_priv::proto::method::Method::ComposeOneshot)
+                        .is_empty(),
+                    "{item:?}"
+                );
+            }
+        }
+
         /// A killed run is a result, with a note on what is left behind.
         #[tokio::test]
         async fn compose_run_reports_a_kill_and_a_container_left() {

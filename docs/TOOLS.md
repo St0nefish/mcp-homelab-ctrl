@@ -178,7 +178,11 @@ and disagree resolve to `required`.
     `exec_privileged`: `homelab_docker_exec` into a container the node's
     helper judges privileged (`docker.container_inspect`'s `privileged`)
     asks, and so does `homelab_compose_run` of a service whose rendered
-    items hold `privileged` (baseline or not). `self_target`: a call on the
+    items (baseline or not) make it privileged by the same judgement
+    (`hlctrl_priv::privilege`: `privileged`, a host `pid` or network, a
+    root-equivalent capability, a host device or device cgroup rule, a mount of
+    the daemon socket or a socket proxy, a writable bind of a host system
+    directory). `self_target`: a call on the
     server's own compose project asks (§Configuration, *Self identity*,
     which also lists what stays refused). `root_itself`:
     `homelab_file_attrs` on a policy root itself asks. `write_outside_roots`:
@@ -4916,7 +4920,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   for approval when the tool's mode is `always`, and otherwise from the
   project's dry run (§Conventions, *Content approval*): the service's (and
   the project's) new items a trigger fires for, and `exec_privileged` when
-  the service's rendered items hold `privileged`, in one request. After an
+  the service's rendered items make it privileged (the judgement
+  `homelab_docker_exec` meets, §Conventions *Approval*), in one request. After an
   approved run with new items the body carries `baseline`. A grant is
   never asked. Tier: write. Policy key
   `compose.oneshot`, `require_reason = true` by
