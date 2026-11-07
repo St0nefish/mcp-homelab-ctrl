@@ -1,0 +1,304 @@
+//! Content-decided approval: an admin's compose-file write and compose op
+//! ask when, and only when, what compose would render adds an item nothing
+//! established yet and a trigger fires for it ([`super::triggers`]).
+//!
+//! - **The dry run** is the helper's `compose.config`, judged for the
+//!   admin, with every profile enabled and the server's `shared` set for the
+//!   node as `report_shared` (it only marks items `in_shared`). A write
+//!   renders its candidate (`hlctrl_core::approval_gate`, [`WriteJudge`]);
+//!   an op renders the project as it stands ([`HomelabServer::approve_compose_render`]).
+//! - **Asking** is [`HomelabServer::require_approval`] with a
+//!   [`Reason::NewItems`] listing exactly the items the triggers fired for,
+//!   in the summary the server builds.
+//! - **Remembering:** once the call succeeded, the approved items go to
+//!   `compose.baseline_add` ([`HomelabServer::record_approved`]), so the
+//!   next write or `up` does not ask again. A failure there is the
+//!   response's `baseline.error`; it never fails the call.
+//! - **A write's race:** the candidate renders again under the project lock,
+//!   and a new item outside what was let through is `approval_stale`. An
+//!   op's run has no such check (`compose.run` takes no gate): a compose
+//!   change landing between the dry run and the run is deployed unasked.
+//! - **What is not gated at write time:** a write to a file compose reads
+//!   that is not one of the project's compose files (the root `.env`, an
+//!   `env_file`, an `include` or `extends` source), and a rename onto a
+//!   compose file. The next `up`'s dry run asks about what they changed.
+//! - **Tenants** are never asked. A tenant's compose-file write is refused
+//!   by the render's `refusals` (`bind_denied`, each naming its item, so the
+//!   hint names the grant field); a tenant's op is refused by the helper's
+//!   own run, with the same structured refusal.
+
+use std::future::Future;
+use std::pin::Pin;
+use std::sync::Mutex;
+
+use hlctrl_core::HlError;
+use hlctrl_core::approval_gate::{ContentGate, ContentJudge, WriteGate, item_key};
+use hlctrl_core::files::target::ResolvedFile;
+use hlctrl_core::files::validate::{RenderCheck, dry_run, project_dir};
+use hlctrl_core::types::ServiceMatch;
+use hlctrl_priv::baseline::item::Item;
+use hlctrl_priv::proto::docker_ops::RenderItem;
+use hlctrl_priv::proto::role::{AllowanceFields, Role};
+use hlctrl_priv::proto::types::ProjectName;
+use serde_json::{Map, Value, json};
+
+use super::config::Ask;
+use super::{ApprovalRequest, Reason, ToolMode, already_approved, triggers};
+use crate::principal::Principal;
+
+/// Items an admin approved for a project, to record in its baseline once
+/// the call succeeded.
+#[derive(Debug, Clone)]
+pub struct Approved {
+    pub host: String,
+    pub user: String,
+    pub project: ProjectName,
+    pub items: Vec<RenderItem>,
+}
+
+/// The [`ContentJudge`] of an admin's compose-file write through the
+/// server: asks for the candidate's new items, and keeps what it asked so
+/// the handler can record them after the write.
+pub struct WriteJudge<'a> {
+    server: &'a crate::HomelabServer,
+    principal: &'a Principal,
+    tool: &'static str,
+    op: &'static str,
+    asked: Mutex<Vec<RenderItem>>,
+}
+
+impl<'a> WriteJudge<'a> {
+    pub fn new(
+        server: &'a crate::HomelabServer,
+        principal: &'a Principal,
+        tool: &'static str,
+        op: &'static str,
+    ) -> Self {
+        Self {
+            server,
+            principal,
+            tool,
+            op,
+            asked: Mutex::new(Vec::new()),
+        }
+    }
+
+    /// What the human approved for `resolved`'s project; `None` when
+    /// nothing was asked (or the file lies in no project).
+    pub fn approved(&self, resolved: &ResolvedFile) -> Option<Approved> {
+        let items = std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()));
+        let project = resolved.project.clone()?;
+        (!items.is_empty()).then(|| Approved {
+            host: resolved.host.clone(),
+            user: resolved.user.clone(),
+            project,
+            items,
+        })
+    }
+}
+
+impl ContentJudge for WriteJudge<'_> {
+    fn judge<'b>(
+        &'b self,
+        resolved: &'b ResolvedFile,
+        check: &'b RenderCheck,
+    ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<ContentGate>> + Send + 'b>> {
+        Box::pin(async move {
+            let target = json!({
+                "node": resolved.node,
+                "project": resolved.project.as_ref().map(ProjectName::as_str),
+                "path": resolved.path,
+            });
+            let asked = self
+                .server
+                .approve_render(
+                    self.principal,
+                    self.tool,
+                    self.op,
+                    target,
+                    check,
+                    Some(&resolved.service_dir),
+                    Vec::new(),
+                )
+                .await?;
+            *self.asked.lock().unwrap_or_else(|e| e.into_inner()) = asked;
+            // Every new item is let through (the ones no trigger fires for
+            // too); the in-lock render may add none.
+            Ok(ContentGate::Approved(
+                check.new_items().map(item_key).collect(),
+            ))
+        })
+    }
+}
+
+impl crate::HomelabServer {
+    /// The server's `shared` set on `node`, as a dry run reports against it.
+    pub(crate) fn report_shared(&self, node: &str) -> AllowanceFields {
+        self.policy.current().shared_for(node)
+    }
+
+    /// The gate of a compose-file write by `principal`: a tenant's refuses
+    /// the render's refusals; an admin's asks through `judge`.
+    pub(crate) fn write_gate<'a>(
+        principal: &Principal,
+        judge: &'a WriteJudge<'a>,
+        shared: &'a AllowanceFields,
+    ) -> WriteGate<'a> {
+        match principal {
+            Principal::Grant(_) => hlctrl_core::approval_gate::TENANT,
+            Principal::Operator { .. } => WriteGate::Judged {
+                report_shared: Some(shared),
+                judge,
+            },
+        }
+    }
+
+    /// Ask an admin about `check`'s items the triggers fire for, beside
+    /// `reasons` (asked even with no item), for the call of `tool` (`op`)
+    /// on `target`; `project_dir` decides `new_bind: outside_project`. The
+    /// items asked about and approved; none when nothing was asked, the
+    /// tool's mode is `never`, or a gate already approved the call (its
+    /// approval covers the rest of the call).
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn approve_render(
+        &self,
+        principal: &Principal,
+        tool: &'static str,
+        op: &'static str,
+        target: Value,
+        check: &RenderCheck,
+        project_dir: Option<&str>,
+        mut reasons: Vec<Reason>,
+    ) -> Result<Vec<RenderItem>, HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(Vec::new());
+        }
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        if cfg.tool_mode(tool) == ToolMode::Never || already_approved() {
+            return Ok(Vec::new());
+        }
+        let items = triggers::evaluate(&check.items, &cfg.triggers, project_dir);
+        if !items.is_empty() {
+            reasons.push(Reason::NewItems {
+                items: items.clone(),
+            });
+        }
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: tool.to_string(),
+                op: op.to_string(),
+                target_label: "Target",
+                target: match target {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                },
+                reasons,
+            },
+        )
+        .await?;
+        Ok(items)
+    }
+
+    /// The approval of an admin's compose op `op` of `tool` on project `m`
+    /// (`up`, `start`, `restart`, `rebuild`, or with `oneshot` the one-shot
+    /// run of that compose service): the project's dry run as it stands,
+    /// then [`Self::approve_render`] with `reasons`. For a one-shot only
+    /// that service's items and the project's count, and a `privileged`
+    /// service adds `exec_privileged`. What was approved, for
+    /// [`Self::record_approved`] once the op succeeded; `None` when nothing
+    /// was asked. A tenant asks nothing and renders nothing: the helper's
+    /// run refuses what its role may not run.
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn approve_compose_render(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        m: &ServiceMatch,
+        tool: &'static str,
+        op: &'static str,
+        target: Value,
+        oneshot: Option<&str>,
+        mut reasons: Vec<Reason>,
+    ) -> Result<Option<Approved>, HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(None);
+        }
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        if cfg.tool_mode(tool) == ToolMode::Never || already_approved() {
+            return Ok(None);
+        }
+        let entry = crate::authz::node_entry(inv, &m.node)?;
+        let project = ProjectName::parse(&m.project).map_err(|e| HlError::InvalidInput {
+            message: format!("project {:?}: {e}", m.project),
+        })?;
+        let user = self.cfg.deploy_user.clone();
+        let shared = policy.shared_for(&m.node);
+        let mut check = dry_run(
+            self.runner.as_ref(),
+            &entry.ssh_host,
+            &user,
+            &project,
+            Role::Admin,
+            Some(&shared),
+        )
+        .await?;
+        if let Some(service) = oneshot {
+            check
+                .items
+                .retain(|i| i.service.as_deref().is_none_or(|s| s == service));
+            if cfg.triggers.exec_privileged == Ask::Ask
+                && check
+                    .items
+                    .iter()
+                    .any(|i| i.service.as_deref() == Some(service) && i.item == Item::Privileged)
+            {
+                reasons.push(Reason::ExecPrivileged {
+                    container: format!("a new container of compose service {service}"),
+                });
+            }
+        }
+        let dir = if triggers::needs_project_dir(&check.items, &cfg.triggers) {
+            project_dir(self.runner.as_ref(), &entry.ssh_host, &user, &project).await?
+        } else {
+            None
+        };
+        let items = self
+            .approve_render(principal, tool, op, target, &check, dir.as_deref(), reasons)
+            .await?;
+        Ok((!items.is_empty()).then(|| Approved {
+            host: entry.ssh_host.clone(),
+            user,
+            project,
+            items,
+        }))
+    }
+
+    /// Record `approved` in its project's baseline (`compose.baseline_add`):
+    /// the response's `baseline` value, `{added, created}` or `{error}`
+    /// (the call itself already succeeded and is not failed by it); `None`
+    /// when nothing was approved.
+    pub(crate) async fn record_approved(&self, approved: Option<Approved>) -> Option<Value> {
+        let a = approved?;
+        Some(
+            match hlctrl_core::compose_baseline::add(
+                self.runner.as_ref(),
+                &a.host,
+                &a.user,
+                &a.project,
+                &a.items,
+            )
+            .await
+            {
+                Ok(r) => json!({"added": r.added, "created": r.created}),
+                Err(e) => {
+                    tracing::warn!(project = %a.project.as_str(), error = %e,
+                        "approved items were not recorded in the baseline");
+                    json!({"error": hlctrl_core::error::envelope(&e)})
+                }
+            },
+        )
+    }
+}

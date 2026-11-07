@@ -1093,12 +1093,18 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`, and
   the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
   `homelab_grant_extend` and `homelab_grant_update`;
-- `dynamic` asks when a trigger (`approval.triggers`) fires. The one in force
-  is `exec_privileged`: `homelab_docker_exec` into a container the helper
-  judges privileged (`docker.container_inspect`). The compose-content
-  triggers, which judge the items a compose render adds, and
-  `homelab_compose_run`'s privilege (from the service's rendered items) wait
-  on the helper reporting those items;
+- `dynamic` asks when a trigger (`approval.triggers`) fires:
+  `exec_privileged` (`homelab_docker_exec` into a container the helper judges
+  privileged, `docker.container_inspect`; `homelab_compose_run` of a service
+  whose rendered items hold `privileged`), `self_target`, and the
+  compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`).
+  Those read the helper's `compose.config` dry run before a compose-file
+  write and before `up`/`start`/`restart`/`rebuild`/`homelab_compose_run`:
+  the items nothing established yet (not in the project's baseline, not in
+  `shared`) that a trigger fires for are asked about once, and once approved
+  are added to the baseline (`compose.baseline_add`) so they do not ask again
+  (operation-safety-architecture.md §6, *Content approval*). A tenant is
+  refused those items instead;
 - `never` never asks.
 
 **Which gate asks** (`approval::gate::select`), per session:

@@ -174,16 +174,54 @@ and disagree resolve to `required`.
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`);
-    `never` never asks (every other tool). Two triggers are in force.
+    `never` never asks (every other tool). The triggers in force:
     `exec_privileged`: `homelab_docker_exec` into a container the node's
     helper judges privileged (`docker.container_inspect`'s `privileged`)
-    asks. For `homelab_compose_run` the new container's privilege is read
-    from the service's rendered compose items, which the node's helper does
-    not report yet: until it does, it asks only when its mode is `always`.
-    `self_target`: a call on the server's own compose project asks
-    (§Configuration, *Self identity*, which also lists what stays refused).
-    The compose-content triggers (`new_network`, `new_bind`, `elevated`,
-    `other`) and the rest are configuration only so far.
+    asks, and so does `homelab_compose_run` of a service whose rendered
+    items hold `privileged` (baseline or not). `self_target`: a call on the
+    server's own compose project asks (§Configuration, *Self identity*,
+    which also lists what stays refused). The compose-content triggers
+    (`new_network`, `new_bind`, `elevated`, `other`) are *Content
+    approval*, below. `write_outside_roots` and `root_itself` are
+    configuration only so far.
+  - **Content approval.** Before an operator's `homelab_file_write` or
+    `homelab_file_edit` of one of the project's compose files, and before
+    `homelab_compose` `up`, `start`, `restart` and `rebuild` and
+    `homelab_compose_run`, the server dry-runs the render with the node's
+    helper (`compose.config`: the candidate in place of the file, or the
+    project as it stands; every profile enabled; the server's `shared` set
+    for the node as `report_shared`). Of the render's items nothing admits
+    yet (status `new`: not in the project's baseline, not in `shared`), the
+    triggers pick what asks: `new_network` (`unshared`, default: a network
+    `shared` does not name; `any`: also a shared one; `never`), `new_bind`
+    (`outside_project`, default: a bind source outside the project
+    directory; `any`; `never`), `elevated` (`ask`: an item the helper marks
+    `elevated`, whatever its kind) and `other` (`ask`: every other new
+    item). If any fires, the call asks once, its summary listing exactly
+    those items (each quoted and escaped, an item several services carry
+    once). For `homelab_compose_run` only the run's service's items and the
+    project's count. Approved, the call runs and then sends the items to
+    `compose.baseline_add`, so the same items do not ask again; the
+    response's `baseline` says what that did (`{"added": n, "created":
+    bool}`, or `{"error": <envelope>}`: the call itself succeeded and is not
+    failed by it). It is absent when nothing was asked. Declined or
+    cancelled, nothing runs (`approval_declined`); a dry run that cannot
+    render is the call's error (`validation_failed`). A write renders its
+    candidate again under the project lock: a new item there that was not
+    let through is `approval_stale` and nothing is written. An op's run has
+    no such check: a compose change landing between the dry run and the run
+    is deployed unasked. A write to a file compose reads that is not one of
+    the project's compose files (the root `.env`, an `env_file`, an
+    `include` or `extends` source) and a `homelab_file_rename` onto a
+    compose file are not dry-run; the next `up` asks about what they
+    changed. On the server's own project the `self_target` approval covers
+    the call, new items included. A tenant is never asked: its compose-file
+    write is refused when the render's `refusals` are non-empty, as the
+    helper's own `bind_denied` (`error: "helper"`, `kind: "bind_denied"`,
+    `data.violations[]` each with its `item`, and a hint naming the grant
+    allowance field that admits it), and its compose ops are refused the
+    same way by the helper's run. A helper too old to serve `compose.config`
+    fails the gated call `unsupported_operation`.
   - **Which gate.** Chosen per session, in this order:
     `approval.gate.clients[<OAuth client_id>]`, then `approval.gate.default`
     unless `auto`, then `auto`: `elicitation` when the client declared form
@@ -1279,6 +1317,8 @@ its owner, group and mode.
   described above. `snapshot` is the list of pre-operation snapshot ids
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
+  `baseline` is present after an approved compose-file edit (§Conventions,
+  *Content approval*).
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
   "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
   `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
@@ -1353,6 +1393,11 @@ Write a file in full, creating it if needed; or create a directory.
   every profile the project declares enabled, on the node before the lock
   is taken and again under it. A compose file
   name in no project (root form) is `denied` (`unvalidated_compose`).
+- An operator's write of a compose file asks when the render adds new
+  out-of-scope items a trigger fires for, and a tenant's is refused
+  `bind_denied` when the render refuses (§Conventions, *Content approval*;
+  the same holds for `homelab_file_edit`). After an approved write the
+  response carries `baseline` (`{"added", "created"}` or `{"error"}`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
 - Content over the 1 MiB cap is refused before anything is sent, as a read
@@ -3267,6 +3312,15 @@ the tag. Any of these refuses the operation before compose runs.
   `compose.kill`); a rule names a `project`, `root` or `node` target, or a
   `container` target when the call names `services` (§Routes and principals,
   *Compose: a project or its services*). The tool carries no approval flag.
+- **Content approval.** An operator's `up`, `start`, `restart` and `rebuild`
+  dry-run the project first and ask about new out-of-scope items a trigger
+  fires for (§Conventions, *Content approval*); declined, nothing runs
+  (`approval_declined`). The run itself records its render in the
+  baseline; the approved items are then added on top (`compose.baseline_add`,
+  which also covers a profiled service the run did not enable), and the
+  success body carries `baseline` (`{"added", "created"}` or `{"error"}`).
+  `stop`, `kill` and `pull` render nothing. A tenant's run is judged by the
+  helper alone.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
@@ -4767,10 +4821,12 @@ node whose helper predates it is `unsupported_operation` until it is updated
 - Mode `dynamic` by default (§Conventions, *Approval*): no
   `_meta["anthropic/requiresUserInteraction"]` flag; a grant's `approval` map
   can set it (`"homelab_compose_run": "required"`). An operator's call asks
-  for approval when the tool's mode is `always`; the `exec_privileged`
-  trigger needs the service's rendered compose items, which the node's
-  helper does not report yet, so a run into a privileged service is not
-  asked about until it does. A grant is never asked. Tier: write. Policy key
+  for approval when the tool's mode is `always`, and otherwise from the
+  project's dry run (§Conventions, *Content approval*): the service's (and
+  the project's) new items a trigger fires for, and `exec_privileged` when
+  the service's rendered items hold `privileged`, in one request. After an
+  approved run with new items the body carries `baseline`. A grant is
+  never asked. Tier: write. Policy key
   `compose.oneshot`, `require_reason = true` by
   default, resolved for the resolved project after resolution.
 - **Grants.** Grantable on a project or root target only: a container rule

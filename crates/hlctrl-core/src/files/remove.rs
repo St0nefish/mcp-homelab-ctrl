@@ -344,7 +344,7 @@ pub async fn rename_file(
                 actual: model::content_hash(&now),
             });
         }
-        validate_compose_in(&mut session, to, content).await?;
+        validate_compose_in(&mut session, to, content, None).await?;
     }
     let moved = session
         .call::<FileRename>(&FileRenameParams {

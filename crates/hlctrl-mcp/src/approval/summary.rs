@@ -8,6 +8,8 @@
 
 use hlctrl_core::display_escape::escape_line;
 
+use hlctrl_priv::proto::docker_ops::RenderItem;
+
 use super::{ApprovalRequest, Reason};
 
 /// Most bytes of one item line.
@@ -34,9 +36,11 @@ fn quoted(v: &serde_json::Value) -> String {
     escape_line(&v.to_string()).into_owned()
 }
 
-/// One reason's line.
-fn reason_line(r: &Reason) -> String {
-    match r {
+/// One reason's lines: one, or for [`Reason::NewItems`] a heading and one
+/// line per distinct item (an item several services carry is one line
+/// naming them all).
+fn reason_lines(r: &Reason) -> Vec<String> {
+    let one = match r {
         Reason::AlwaysTool => "every call of this tool asks for approval".to_string(),
         Reason::ExecPrivileged { container } => format!(
             "the command runs in container {}, which is privileged: root-equivalent on the node",
@@ -46,7 +50,47 @@ fn reason_line(r: &Reason) -> String {
             "it acts on this server's own compose project: {}",
             escape_line(what)
         ),
+        Reason::NewItems { items } => return new_item_lines(items),
+    };
+    vec![format!("  - {one}")]
+}
+
+fn new_item_lines(items: &[RenderItem]) -> Vec<String> {
+    let mut grouped: Vec<(&RenderItem, Vec<&str>)> = Vec::new();
+    for i in items {
+        let service = i.service.as_deref();
+        match grouped
+            .iter_mut()
+            .find(|(g, _)| g.item == i.item && g.elevated == i.elevated)
+        {
+            Some((_, services)) => services.extend(service),
+            None => grouped.push((i, service.into_iter().collect())),
+        }
     }
+    let mut lines = vec![
+        "  - it adds compose content nothing established yet; once approved it joins the \
+         project's baseline and is not asked about again:"
+            .to_string(),
+    ];
+    for (i, services) in grouped {
+        let item = serde_json::to_value(&i.item).unwrap_or_default();
+        let place = if services.is_empty() {
+            "the project".to_string()
+        } else {
+            let names: Vec<String> = services
+                .iter()
+                .map(|s| quoted(&serde_json::Value::String((*s).to_string())))
+                .collect();
+            format!("service {}", names.join(", "))
+        };
+        let elevated = if i.elevated {
+            " (elevated: root-equivalent on the node)"
+        } else {
+            ""
+        };
+        lines.push(format!("      {} in {place}{elevated}", quoted(&item)));
+    }
+    lines
 }
 
 /// The summary of `req`.
@@ -58,7 +102,7 @@ pub fn build(req: &ApprovalRequest) -> String {
     )];
     lines.push("Why:".to_string());
     for r in &req.reasons {
-        lines.push(capped(&format!("  - {}", reason_line(r)), ITEM_MAX));
+        lines.extend(reason_lines(r).iter().map(|l| capped(l, ITEM_MAX)));
     }
     if !req.target.is_empty() {
         lines.push(format!("{}:", req.target_label));
@@ -100,6 +144,38 @@ mod tests {
              tool asks for approval\nArguments:\n  dataset = \"tank/a\\nApprove? yes\"\n  esc = \
              \"\\u001b[2J\"\n  n = 3"
         );
+        assert!(!s.contains('\u{1b}'));
+    }
+
+    /// New items are listed one per line, quoted and escaped, an item two
+    /// services carry once.
+    #[test]
+    fn new_items_are_listed_once_each() {
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::ItemStatus;
+        let item = |service: &str, name: &str| RenderItem {
+            service: Some(service.into()),
+            item: Item::Network { name: name.into() },
+            elevated: false,
+            rule: "network:external".into(),
+            status: ItemStatus::New,
+        };
+        let mut r = req(json!({"node": "n"}));
+        r.reasons = vec![Reason::NewItems {
+            items: vec![
+                item("web", "net-x"),
+                item("db", "net-x"),
+                item("web", "a\u{1b}[2J"),
+            ],
+        }];
+        let s = build(&r);
+        let lines: Vec<&str> = s.lines().collect();
+        assert!(lines[2].contains("nothing established yet"), "{s}");
+        assert_eq!(
+            lines[3],
+            "      {\"kind\":\"network\",\"name\":\"net-x\"} in service \"web\", \"db\""
+        );
+        assert!(lines[4].contains("\\u001b[2J"), "{s}");
         assert!(!s.contains('\u{1b}'));
     }
 

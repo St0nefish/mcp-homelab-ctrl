@@ -7,10 +7,12 @@
 //! helper's `compose.config`), which catches what a YAML parse cannot.
 
 use hlctrl_priv::proto::docker_ops::{
-    BaselineSource, BindViolation, Candidate, ComposeConfig, ConfigParams, ConfigReport,
-    ItemStatus, RenderItem,
+    BaselineSource, BindViolation, Candidate, ComposeConfig, ComposeLocate, ConfigParams,
+    ConfigReport, ItemStatus, ProjectParams, RenderItem,
 };
+use hlctrl_priv::proto::role::{AllowanceFields, Role};
 use hlctrl_priv::proto::stream::StreamIn;
+use hlctrl_priv::proto::types::ProjectName;
 pub use hlctrl_validate::{ContentKind, kind_for};
 
 use crate::error::{HlError, Result};
@@ -41,7 +43,14 @@ pub fn validate_local(kind: ContentKind, content: &str) -> Result<()> {
 /// sibling `.env`, relative `env_file` and `build.context` paths and the
 /// other `-f` files are all resolved as a deploy would resolve them, and the
 /// bind policy's pre-check runs on the result.
-pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<ConfigParams> {
+///
+/// `report_shared` is the server's `shared` set for the node: items it would
+/// admit are reported `in_shared` (it admits nothing).
+pub fn compose_candidate(
+    resolved: &ResolvedFile,
+    candidate: &str,
+    report_shared: Option<&AllowanceFields>,
+) -> Option<ConfigParams> {
     let file = resolved.compose_file()?;
     Some(ConfigParams {
         role: resolved.role(),
@@ -50,7 +59,7 @@ pub fn compose_candidate(resolved: &ResolvedFile, candidate: &str) -> Option<Con
             file,
             content: StreamIn::for_bytes(candidate.as_bytes()),
         }),
-        report_shared: None,
+        report_shared: report_shared.cloned(),
     })
 }
 
@@ -112,7 +121,22 @@ pub async fn validate_compose(
     resolved: &ResolvedFile,
     candidate: &str,
 ) -> Result<Option<RenderCheck>> {
-    let Some(params) = compose_candidate(resolved, candidate) else {
+    validate_compose_shared(runner, resolved, candidate, None).await
+}
+
+/// [`validate_compose`] with the server's `shared` set reported against
+/// ([`compose_candidate`]).
+///
+/// # Errors
+///
+/// As [`validate_compose`].
+pub async fn validate_compose_shared(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+    candidate: &str,
+    report_shared: Option<&AllowanceFields>,
+) -> Result<Option<RenderCheck>> {
+    let Some(params) = compose_candidate(resolved, candidate, report_shared) else {
         return Ok(None);
     };
     let mut input = candidate.as_bytes();
@@ -133,8 +157,9 @@ pub async fn validate_compose_in(
     session: &mut impl HelperCall,
     resolved: &ResolvedFile,
     candidate: &str,
+    report_shared: Option<&AllowanceFields>,
 ) -> Result<Option<RenderCheck>> {
-    let Some(params) = compose_candidate(resolved, candidate) else {
+    let Some(params) = compose_candidate(resolved, candidate, report_shared) else {
         return Ok(None);
     };
     let mut input = candidate.as_bytes();
@@ -142,6 +167,61 @@ pub async fn validate_compose_in(
         .call_streaming::<ComposeConfig>(&params, Some(&mut input), &mut StreamBuffers::default())
         .await?;
     check_config_report(&report).map(Some)
+}
+
+/// The dry run of a compose op: `project` on the node at `host` rendered
+/// as it stands (no candidate, every profile enabled), judged for `role`,
+/// with `report_shared` marking what the server's `shared` set would admit.
+/// Nothing is written and nothing runs; the server decides from the result
+/// whether an admin's `up` asks, and what a tenant's would be refused.
+///
+/// # Errors
+///
+/// [`HlError::ValidationFailed`] when compose cannot render the project;
+/// the helper's error (or a transport failure) as it came.
+pub async fn dry_run(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    project: &ProjectName,
+    role: Role,
+    report_shared: Option<&AllowanceFields>,
+) -> Result<RenderCheck> {
+    let params = ConfigParams {
+        project: project.clone(),
+        candidate: None,
+        role,
+        report_shared: report_shared.cloned(),
+    };
+    let report = runner
+        .priv_client(host, user)
+        .call::<ComposeConfig>(&params)
+        .await?;
+    check_config_report(&report)
+}
+
+/// The directory of `project` on the node at `host`, as an absolute path
+/// (`compose.locate`, through the node's policy roots): what a dry run's
+/// bind sources are compared with. `None` when the root is not in the
+/// policy the helper reported.
+///
+/// # Errors
+///
+/// The helper's error (`not_found` for a project it does not define), or
+/// a transport failure.
+pub async fn project_dir(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    project: &ProjectName,
+) -> Result<Option<String>> {
+    let client = runner.priv_client(host, user);
+    let located = client
+        .call::<ComposeLocate>(&ProjectParams {
+            project: project.clone(),
+        })
+        .await?;
+    Ok(client.policy().await?.abs_path(&located.dir))
 }
 
 #[cfg(test)]

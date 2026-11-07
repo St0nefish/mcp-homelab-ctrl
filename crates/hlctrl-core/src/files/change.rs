@@ -11,12 +11,13 @@
 //! ([`crate::changelog::log_change`]) once the change is made; its outcome is
 //! passed to the renderers.
 
+use crate::approval_gate::WriteGate;
 use hlctrl_priv::proto::ops::Holder;
 use serde_json::{Value, json};
 
 use crate::error::{HlError, Result, envelope};
 use crate::files::apply::{
-    FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file,
+    FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file_gated,
 };
 use crate::files::attrs::{AttrRequest, AttrWarning, Attrs};
 use crate::files::edit::{Edit, unified_diff};
@@ -182,6 +183,7 @@ async fn write_validated(
     attrs: &AttrRequest,
     holder: Holder,
     replacements: Option<usize>,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     // A parser's or `docker compose config`'s message can quote the content
     // it choked on, so for a redacted file only the fact of the failure is
@@ -209,7 +211,7 @@ async fn write_validated(
         Precondition::Absent
     };
     let WriteOutcome { snapshot, commit } =
-        write_file(runner, entry, resolved, expect, after, attrs, holder)
+        write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
             .await
             .map_err(withhold)?;
 
@@ -258,6 +260,7 @@ pub async fn edit_file(
     edit: &FileEdit,
     attrs: &AttrRequest,
     holder: Holder,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     let prepared = prepare_edit(runner, resolved, read_sha256, edit).await?;
     write_validated(
@@ -269,6 +272,7 @@ pub async fn edit_file(
         attrs,
         holder,
         prepared.replacements,
+        gate,
     )
     .await
 }
@@ -285,6 +289,7 @@ pub async fn edit_file(
 /// carry every secret the caller was never shown);
 /// [`HlError::InvalidInput`] for a missing or superfluous `read_sha256`; as
 /// [`read_fresh`] and [`write_file`].
+#[allow(clippy::too_many_arguments)]
 pub async fn write_whole(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -293,6 +298,7 @@ pub async fn write_whole(
     content: &str,
     attrs: &AttrRequest,
     holder: Holder,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     if resolved.redaction.is_some() {
         return Err(HlError::denied_by(
@@ -327,7 +333,7 @@ pub async fn write_whole(
         String::new()
     };
     write_validated(
-        runner, entry, resolved, &before, content, attrs, holder, None,
+        runner, entry, resolved, &before, content, attrs, holder, None, gate,
     )
     .await
 }
@@ -442,6 +448,7 @@ mod tests {
             &edit,
             &no_attrs(),
             holder("file.edit"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap();
@@ -475,6 +482,7 @@ mod tests {
             &FileEdit::Overwrite("a: [unclosed\n".into()),
             &no_attrs(),
             holder("file.edit"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();
@@ -495,6 +503,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();
@@ -507,6 +516,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap();
@@ -523,6 +533,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();

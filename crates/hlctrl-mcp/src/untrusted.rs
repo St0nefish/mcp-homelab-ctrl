@@ -115,8 +115,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_file_read",
         &["/content", "/entries/*/path", "/entries/*/link_target"],
     ),
-    ("homelab_file_edit", &["/diff"]),
-    ("homelab_file_write", &["/diff"]),
+    // `baseline.error`: a failed `compose.baseline_add` after an approval
+    // (`approval::content`), whose envelope quotes the helper.
+    ("homelab_file_edit", &["/diff", "/baseline/error"]),
+    ("homelab_file_write", &["/diff", "/baseline/error"]),
     ("homelab_file_attrs", &[]),
     ("homelab_secret_list", &[]),
     ("homelab_secret_set", &[]),
@@ -152,7 +154,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
-    ("homelab_compose_run", &["/stdout", "/stderr"]),
+    (
+        "homelab_compose_run",
+        &["/stdout", "/stderr", "/baseline/error"],
+    ),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
@@ -166,7 +171,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_usage", &[]),
     // Answers what the call it runs answers, marked as that tool's.
     ("homelab_approve", &[]),
-    ("homelab_compose", &["/stdout", "/containers/*/reported"]),
+    (
+        "homelab_compose",
+        &["/stdout", "/containers/*/reported", "/baseline/error"],
+    ),
     (
         "homelab_compose_remove",
         &["/stdout", "/containers/*/reported"],
@@ -976,7 +984,15 @@ mod tests {
             change_warnings: vec![],
             replacements: Some(1),
         };
-        assert_paths_resolve("homelab_file_edit", &c.to_edit_value(json!(null)));
-        assert_paths_resolve("homelab_file_write", &c.to_value(json!(null)));
+        // After an approval whose `compose.baseline_add` failed, the
+        // handler adds `baseline: {error: <envelope>}`.
+        let with_baseline = |mut v: Value| {
+            v["baseline"] = json!({"error": {"error": "helper", "message": "m"}});
+            v
+        };
+        let edit = c.to_edit_value(json!(null));
+        assert_paths_resolve_in("homelab_file_edit", &[edit.clone(), with_baseline(edit)]);
+        let write = c.to_value(json!(null));
+        assert_paths_resolve_in("homelab_file_write", &[write.clone(), with_baseline(write)]);
     }
 }

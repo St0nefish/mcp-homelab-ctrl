@@ -666,10 +666,17 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   server, in a session whose client asks on it (interactive Claude Code);
   elsewhere the server asks itself, by form elicitation or by
   `approval_required` and `homelab_approve`.
-- **The file tools' triggers.** The compose-content triggers that would ask
-  about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
-  need the rendered items the node helper does not report yet; until then a
-  file write or edit asks nothing.
+- **The file tools' triggers.** A write or edit of one of the project's
+  compose files renders the candidate first (`compose.config`, every profile,
+  the server's `shared` set as `report_shared`); the compose-content triggers
+  (`new_network`, `new_bind`, `elevated`, `other`) fire for its new items and
+  the write asks once before the lock is taken. The candidate renders again
+  under the lock and must add nothing that was not let through
+  (`approval_stale`); once written, the approved items join the project's
+  baseline (`compose.baseline_add`, the response's `baseline`). A tenant's
+  write is refused by the render's `refusals` (`bind_denied`) instead. Other
+  files compose reads (`.env`, `env_file`, `include`, `extends`) are not
+  rendered at write time; the next `up` asks about them.
 - **`require_reason` is separate and server-enforced.** No op requires a
   `reason` from an admin by default; an op `server.yaml` opts in does, and a
   grant's change always does, checked before anything else runs,

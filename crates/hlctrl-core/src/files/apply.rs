@@ -37,7 +37,7 @@ use crate::files::model::{self, MAX_FILE_BYTES};
 use crate::files::read::{ensure_fresh_served, read_file, served_digest};
 use crate::files::snapshot::capture_pre_write;
 use crate::files::target::ResolvedFile;
-use crate::files::validate::{validate_compose, validate_compose_in};
+use crate::files::validate::{validate_compose_in, validate_compose_shared};
 use crate::inventory::NodeEntry;
 use crate::priv_client::{HelperCall, StreamBuffers};
 use crate::ssh::SshRunner;
@@ -493,14 +493,56 @@ pub async fn write_file(
     request: &AttrRequest,
     holder: Holder,
 ) -> Result<WriteOutcome> {
+    write_file_gated(
+        runner,
+        entry,
+        resolved,
+        expect,
+        after,
+        request,
+        holder,
+        crate::approval_gate::ADMIN,
+    )
+    .await
+}
+
+/// [`write_file`], with the compose render of a compose file gated by
+/// `gate` ([`crate::approval_gate`]): the out-of-lock render decides the
+/// gate (the server asks its human there, before any lock is taken), and the
+/// in-lock render must pass it. A file that is not one of the project's
+/// compose files is not rendered and not gated.
+///
+/// # Errors
+///
+/// As [`write_file`]; the gate's refusal (`approval_*`, `bind_denied`).
+#[allow(clippy::too_many_arguments)]
+pub async fn write_file_gated(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    expect: Precondition<'_>,
+    after: &str,
+    request: &AttrRequest,
+    holder: Holder,
+    gate: crate::approval_gate::WriteGate<'_>,
+) -> Result<WriteOutcome> {
     check_size(&resolved.node, after)?;
-    validate_compose(runner, resolved, after).await?;
+    let shared = gate.report_shared();
+    let content_gate = match validate_compose_shared(runner, resolved, after, shared).await? {
+        Some(check) => Some(gate.decide(resolved, &check).await?),
+        None => None,
+    };
 
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
-    validate_compose_in(&mut session, resolved, after).await?;
+    if let Some(check) = validate_compose_in(&mut session, resolved, after, shared).await? {
+        content_gate
+            .as_ref()
+            .unwrap_or(&crate::approval_gate::ContentGate::Admin)
+            .check(&resolved.node, &check)?;
+    }
     let commit = commit(&mut session, resolved, expect, after, request).await?;
     drop(session);
 

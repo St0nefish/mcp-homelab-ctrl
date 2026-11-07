@@ -183,6 +183,30 @@ approval:
              root_itself: ask, other: ask}
 ```
 
+The compose triggers decide what an operator's compose-file write, `up`, `start`,
+`restart`, `rebuild` and `homelab_compose_run` ask about. The server dry-runs the render
+on the node and looks only at the items nothing established yet: not in the project's
+baseline (what earlier admin runs and approvals recorded on the node), not admitted by
+`shared`.
+
+- `new_network`: `unshared` asks for a network `shared` does not name, `any` for every
+  new network (shared ones too), `never` for none.
+- `new_bind`: `outside_project` asks for a bind source outside the project directory,
+  `any` for every new bind, `never` for none.
+- `elevated`: `ask` for any item the node's helper marks root-equivalent (privileged,
+  `SYS_ADMIN` and the like, `pid: host`, an unconfining `security_opt`, a writable docker
+  socket), whatever its kind; it wins over the other three.
+- `other`: `ask` for every other new item (a capability, a device, a foreign volume, an
+  unknown key, ...).
+- `exec_privileged` also asks before `homelab_compose_run` of a privileged service, and
+  `self_target` before a call on the server's own project.
+
+What is approved is added to the project's baseline, so it asks once. A write to a file
+compose reads besides the compose files (the root `.env`, an `env_file`, an `include` or
+`extends` source) is not dry-run: the next `up` asks about what it changed. Grants are
+never asked; the same items are refused for them unless their allowance or the baseline
+admits them.
+
 Under `auto`, interactive Claude Code gets form elicitation (a dialog in the session) and
 keeps the approval flag on the destructive tools. Headless Claude Code (`claude -p`)
 declares elicitation too but cancels it at once, so it can never approve under `auto`, and

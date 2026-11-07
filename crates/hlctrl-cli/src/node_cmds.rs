@@ -1457,6 +1457,8 @@ pub async fn execute(
                 &edit,
                 &attrs,
                 holder,
+                // The CLI is the admin at a terminal: nothing to ask.
+                hlctrl_core::approval_gate::ADMIN,
             )
             .await?;
             let changelog = log_file_change(
@@ -1497,6 +1499,7 @@ pub async fn execute(
                 &content,
                 &attrs,
                 holder,
+                hlctrl_core::approval_gate::ADMIN,
             )
             .await?;
             let changelog = log_file_change(

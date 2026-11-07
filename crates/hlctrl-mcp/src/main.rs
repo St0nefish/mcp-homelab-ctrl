@@ -2910,13 +2910,20 @@ impl HomelabServer {
         // A redacted file is edited as it was read — masked — and secrets
         // cannot be touched by an edit; see `apply_edits_redacted`.
         let holder = write_holder(HolderTool::Mcp, "file.edit", p.reason.as_deref());
+        // A compose file's candidate is rendered first: an admin is asked
+        // about what it adds, a tenant refused it (`approval::content`).
+        let judge =
+            approval::content::WriteJudge::new(self, &principal, TOOL_FILE_EDIT, "file.edit");
+        let shared = self.report_shared(&resolved.node);
+        let gate = Self::write_gate(&principal, &judge, &shared);
         let change = match self
-            .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder)
+            .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder, gate)
             .await
         {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let baseline = self.record_approved(judge.approved(&resolved)).await;
         let changelog = self
             .log_file_change(
                 "file.edit",
@@ -2926,7 +2933,11 @@ impl HomelabServer {
                 p.changelog,
             )
             .await;
-        Json(ToolOutput::ok(change.to_edit_value(changelog)))
+        let mut body = change.to_edit_value(changelog);
+        if let Some(b) = baseline {
+            body["baseline"] = b;
+        }
+        Json(ToolOutput::ok(body))
     }
 
     #[tool(
@@ -3010,6 +3021,10 @@ impl HomelabServer {
         // A redacted file is refused, and a read hash is required exactly
         // when the file exists; see `hlctrl_core::files::change::write_whole`.
         let holder = write_holder(HolderTool::Mcp, "file.write", p.reason.as_deref());
+        let judge =
+            approval::content::WriteJudge::new(self, &principal, TOOL_FILE_WRITE, "file.write");
+        let shared = self.report_shared(&resolved.node);
+        let gate = Self::write_gate(&principal, &judge, &shared);
         let change = match self
             .write_whole_of(
                 &inv,
@@ -3018,12 +3033,14 @@ impl HomelabServer {
                 &content,
                 &attrs,
                 holder,
+                gate,
             )
             .await
         {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
+        let baseline = self.record_approved(judge.approved(&resolved)).await;
         let changelog = self
             .log_file_change(
                 "file.write",
@@ -3033,7 +3050,11 @@ impl HomelabServer {
                 p.changelog,
             )
             .await;
-        Json(ToolOutput::ok(change.to_value(changelog)))
+        let mut body = change.to_value(changelog);
+        if let Some(b) = baseline {
+            body["baseline"] = b;
+        }
+        Json(ToolOutput::ok(body))
     }
 
     #[tool(
@@ -4462,9 +4483,16 @@ impl HomelabServer {
                 .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
-            self.approve_oneshot(&principal, &project.0, compose_service.as_str(), &p.argv)
+            let approved = self
+                .approve_oneshot(
+                    &principal,
+                    &inv,
+                    &project.0,
+                    compose_service.as_str(),
+                    &p.argv,
+                )
                 .await?;
-            node_ops::run_recorded_exec(
+            let mut body = node_ops::run_recorded_exec(
                 &self.cfg,
                 &self.state_git(),
                 &self.state_guard,
@@ -4476,7 +4504,11 @@ impl HomelabServer {
                 p.reason.as_deref(),
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
-            .await
+            .await?;
+            if let Some(b) = self.record_approved(approved).await {
+                body["baseline"] = b;
+            }
+            Ok(body)
         }
         .await;
         reply(result)
@@ -4768,7 +4800,42 @@ impl HomelabServer {
             Err(e) => return Json(ToolOutput::err(&e)),
         };
 
-        // ---- Step 4: run the compose operation ----
+        // ---- Step 4: the content approval ----
+        //
+        // An admin's verb that creates or starts containers renders the
+        // project as it stands first and asks about what nothing
+        // established yet (`approval::content`); a tenant's is judged by the
+        // helper's own run.
+        let approved = if matches!(
+            p.operation,
+            ComposeOperation::Up
+                | ComposeOperation::Start
+                | ComposeOperation::Restart
+                | ComposeOperation::Rebuild
+        ) {
+            let target = json!({"node": auth.project.node, "project": auth.project.project,
+                                "operation": op_str(&p.operation), "services": p.services});
+            match self
+                .approve_compose_render(
+                    &principal,
+                    &inv,
+                    &auth.project,
+                    TOOL_COMPOSE,
+                    op,
+                    target,
+                    None,
+                    Vec::new(),
+                )
+                .await
+            {
+                Ok(a) => a,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        } else {
+            None
+        };
+
+        // ---- Step 5: run the compose operation ----
         let run = match self
             .compose_run(
                 &inv,
@@ -4884,7 +4951,7 @@ impl HomelabServer {
             return Json(ToolOutput::ok(body));
         }
 
-        // ---- Step 5: synchronous changelog (non-fatal on failure) ----
+        // ---- Step 6: synchronous changelog (non-fatal on failure) ----
         //
         // changelog_add builds its commit out of tree and pushes it, so it no
         // longer mutates the local checkout.  The write guard is kept because
@@ -4905,6 +4972,12 @@ impl HomelabServer {
         let mut body =
             build_compose_success(op_str, &p.service, &target_node, &result, changelog_result);
         echo_request(&mut body, &p, result.stage);
+        // The run recorded the render it ran in the baseline already (R11);
+        // the approved items are added on top, so an item of a service the
+        // run did not enable (a profile) is not asked about again either.
+        if let Some(b) = self.record_approved(approved).await {
+            body["baseline"] = b;
+        }
         Json(ToolOutput::ok(body))
     }
 
@@ -5205,6 +5278,11 @@ fn grant_changelog_opt_out(
 /// "don't ask again", and does not let an allow rule suppress it. In
 /// `dontAsk` mode, and headless, the call is denied rather than prompted. It
 /// requires Claude Code v2.1.199 or later; older clients ignore it.
+/// The tools whose calls the content approval names (`approval::content`).
+const TOOL_COMPOSE: &str = "homelab_compose";
+const TOOL_FILE_WRITE: &str = "homelab_file_write";
+const TOOL_FILE_EDIT: &str = "homelab_file_edit";
+
 const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 
 /// Set or clear `tool`'s approval flag, as advertised to `principal` in a
@@ -9761,6 +9839,15 @@ mod tests {
     /// A helper whose `docker.ps` answers the service-label filter with
     /// `rows` (the project-label filter finds nothing), and whose
     /// `compose.run` exits 0.
+    /// A `compose.config` report of a project that renders with nothing
+    /// out of scope.
+    fn rendered_clean() -> hlctrl_priv::proto::docker_ops::ConfigReport {
+        hlctrl_priv::proto::docker_ops::ConfigReport {
+            ok: true,
+            ..Default::default()
+        }
+    }
+
     fn compose_helper(
         rows: Vec<hlctrl_priv::proto::docker_ops::ContainerRow>,
     ) -> hlctrl_core::priv_client::testing::FakeHelper {
@@ -9777,6 +9864,9 @@ mod tests {
             })
         });
         h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        // The dry run an admin's up/start/restart/rebuild renders first:
+        // nothing out of scope, so nothing asks.
+        h.with_config_report(rendered_clean());
         h.on::<hlctrl_priv::proto::docker_ops::ComposeBuild, _>(|_| {
             Ok(ExitResult { exit_code: 0 })
         });
@@ -17301,6 +17391,395 @@ nodes:
     // project.
     // -----------------------------------------------------------------------
 
+    /// Content-decided approval (`approval::content`): what a compose-file
+    /// write or an `up` adds is asked about once, then remembered.
+    mod content_approval {
+        use super::*;
+        use approval::elicit::Answer;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            BaselineAddResult, BindViolation, ComposeBaselineAdd, ComposeConfig, ConfigReport,
+            HostPathKind, ItemStatus, RenderItem,
+        };
+        use std::sync::Mutex;
+
+        fn net(service: &str, name: &str, status: ItemStatus) -> RenderItem {
+            RenderItem {
+                service: Some(service.into()),
+                item: Item::Network { name: name.into() },
+                elevated: false,
+                rule: "network:external".into(),
+                status,
+            }
+        }
+
+        /// `h` renders `items` and, like the helper, reports an item `new`
+        /// one is `in_baseline` once `compose.baseline_add` added it. The
+        /// added items, as the helper received them.
+        fn serve_render(h: &FakeHelper, items: Vec<RenderItem>) -> Arc<Mutex<Vec<Value>>> {
+            let added: Arc<Mutex<Vec<Value>>> = Arc::default();
+            let seen = added.clone();
+            h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+                if let Some(c) = &p.candidate {
+                    ctx.read_input(&c.content)?;
+                }
+                let have = seen.lock().unwrap().clone();
+                let items = items
+                    .iter()
+                    .cloned()
+                    .map(|mut i| {
+                        let v = json!({"service": i.service, "item": i.item});
+                        if i.status == ItemStatus::New && have.contains(&v) {
+                            i.status = ItemStatus::InBaseline;
+                        }
+                        i
+                    })
+                    .collect();
+                Ok(ConfigReport {
+                    ok: true,
+                    items,
+                    ..ConfigReport::default()
+                })
+            });
+            let rec = added.clone();
+            h.on::<ComposeBaselineAdd, _>(move |p| {
+                let n = p.items.len();
+                for i in p.items {
+                    rec.lock()
+                        .unwrap()
+                        .push(json!({"service": i.service, "item": i.item}));
+                }
+                Ok(BaselineAddResult {
+                    created: false,
+                    added: n,
+                })
+            });
+            added
+        }
+
+        fn write_compose(
+            content: &str,
+            read_sha256: Option<String>,
+        ) -> Parameters<FileWriteParams> {
+            Parameters(FileWriteParams {
+                changelog: false,
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: "compose.yaml".to_string(),
+                kind: EntryKind::File,
+                content: Some(content.to_string()),
+                read_sha256,
+                owner: None,
+                group: None,
+                mode: None,
+                reason: None,
+            })
+        }
+
+        fn sha_of_initial() -> Option<String> {
+            Some(hlctrl_core::files::model::content_hash("services: {}\n"))
+        }
+
+        const WITH_ENV: &str =
+            "services:\n  web:\n    image: nginx\n    environment:\n      A: \"1\"\n";
+
+        /// An edit that adds an env var renders nothing new: no prompt, the
+        /// file is written, nothing is recorded.
+        #[tokio::test]
+        async fn an_env_var_only_edit_asks_nothing() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            let added = serve_render(
+                &n.helper,
+                vec![net("web", "net-old", ItemStatus::InBaseline)],
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_edit",
+                &[],
+                n.server.homelab_file_edit(Parameters(FileEditParams {
+                    changelog: false,
+                    service: Some("myapp".to_string()),
+                    root: None,
+                    node: Some("box4".to_string()),
+                    path: Some("compose.yaml".to_string()),
+                    target: None,
+                    edits: None,
+                    content: Some(WITH_ENV.to_string()),
+                    read_sha256: sha_of_initial().unwrap(),
+                    owner: None,
+                    group: None,
+                    mode: None,
+                    reason: None,
+                })),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                WITH_ENV
+            );
+            assert!(out.0.get("baseline").is_none(), "{}", out.0);
+            assert!(added.lock().unwrap().is_empty());
+        }
+
+        /// A new external network asks; approved, the file is written and
+        /// the network joins the baseline, so the same write asks no more.
+        /// The server's shared set for the node goes with both renders.
+        #[tokio::test]
+        async fn an_external_network_asks_once_then_is_remembered() {
+            let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "shared:\n  nodes:\n    box4: {networks: [net-traefik]}\n",
+                )
+                .unwrap(),
+            );
+            let added = serve_render(&n.helper, vec![net("web", "net-ext", ItemStatus::New)]);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_write",
+                &[Answer::Approved],
+                n.server
+                    .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("net-ext"), "{}", asked[0]);
+            assert!(asked[0].contains("\"web\""), "{}", asked[0]);
+            assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
+            assert_eq!(
+                *added.lock().unwrap(),
+                [json!({"service": "web", "item": {"kind": "network", "name": "net-ext"}})]
+            );
+            for c in n.helper.calls_of(Method::ComposeConfig) {
+                assert_eq!(
+                    c.params["report_shared"]["networks"],
+                    json!(["net-traefik"])
+                );
+            }
+
+            let sha = Some(hlctrl_core::files::model::content_hash(WITH_ENV));
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                n.server
+                    .homelab_file_write(write_compose("services: {}\n", sha)),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+
+        /// A network the shared set admits (`in_shared`) asks nothing.
+        #[tokio::test]
+        async fn a_shared_network_asks_nothing() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            let added = serve_render(
+                &n.helper,
+                vec![net("web", "net-traefik", ItemStatus::InShared)],
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_write",
+                &[],
+                n.server
+                    .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(added.lock().unwrap().is_empty());
+        }
+
+        /// Declined, nothing is written and nothing recorded.
+        #[tokio::test]
+        async fn a_declined_write_writes_nothing() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            let added = serve_render(&n.helper, vec![net("web", "net-ext", ItemStatus::New)]);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_write",
+                &[Answer::Declined],
+                n.server
+                    .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            assert!(n.helper.sessions().is_empty(), "no lock was taken");
+            assert!(added.lock().unwrap().is_empty());
+        }
+
+        /// A tenant's write the render refuses is `bind_denied`, naming the
+        /// item (the hint names the grant field); it is never asked.
+        #[tokio::test]
+        async fn a_tenant_write_is_refused_by_item_and_never_asks() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            n.helper.with_config_report(ConfigReport {
+                ok: true,
+                items: vec![net("web", "net-ext", ItemStatus::New)],
+                refusals: vec![BindViolation {
+                    service: Some("web".into()),
+                    kind: HostPathKind::Capability,
+                    path: "network:net-ext".into(),
+                    rule: "network:external".into(),
+                    item: Some(Item::Network {
+                        name: "net-ext".into(),
+                    }),
+                }],
+                ..ConfigReport::default()
+            });
+            let tenant = grant_with(json!({"allow": [{"ops": ["file.write"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_write",
+                &[Answer::Approved],
+                principal::scope(
+                    tenant,
+                    n.server
+                        .homelab_file_write(write_compose(WITH_ENV, sha_of_initial())),
+                ),
+            )
+            .await;
+            // The helper's own `bind_denied` shape, as a run's refusal.
+            assert_eq!(out.0["error"], "helper", "{}", out.0);
+            assert_eq!(out.0["kind"], "bind_denied", "{}", out.0);
+            assert_eq!(
+                out.0["data"]["violations"][0]["item"]["name"], "net-ext",
+                "{}",
+                out.0
+            );
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            assert!(n.helper.calls_of(Method::ComposeBaselineAdd).is_empty());
+        }
+
+        /// An `up` whose render adds a network asks; approved, it runs and
+        /// the network is recorded, and the next `up` asks nothing.
+        #[tokio::test]
+        async fn an_approved_up_is_remembered() {
+            let (_d, server, h) = compose_server_fixture();
+            let added = serve_render(&h, vec![net("web", "net-ext", ItemStatus::New)]);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("net-ext"), "{}", asked[0]);
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+            assert_eq!(out.0["baseline"]["added"], 1, "{}", out.0);
+            assert_eq!(added.lock().unwrap().len(), 1);
+            let dry = &h.calls_of(Method::ComposeConfig)[0].params;
+            assert_eq!(dry.get("candidate"), None, "{dry}");
+            assert_eq!(dry["role"], "admin", "{dry}");
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 2);
+            assert!(out.0.get("baseline").is_none(), "{}", out.0);
+        }
+
+        /// Declined, the `up` does not run.
+        #[tokio::test]
+        async fn a_declined_up_runs_nothing() {
+            let (_d, server, h) = compose_server_fixture();
+            let added = serve_render(&h, vec![net("web", "net-ext", ItemStatus::New)]);
+            let (Json(out), _) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Declined],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+            assert!(added.lock().unwrap().is_empty());
+            // A verb that starts nothing renders nothing.
+            let Json(out) = server
+                .homelab_compose(compose_params(ComposeLifecycleOperation::Stop, &[], None))
+                .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeConfig).len(), 1);
+        }
+
+        /// The dry run renders every profile: a new item of a profiled
+        /// service asks on an `up` of another service, and is recorded
+        /// under its own service.
+        #[tokio::test]
+        async fn a_profiled_services_item_is_included() {
+            let (_d, server, h) = compose_server_fixture();
+            let added = serve_render(&h, vec![net("debug", "net-lab", ItemStatus::New)]);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(
+                    ComposeLifecycleOperation::Up,
+                    &["web"],
+                    None,
+                )),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("\"debug\""), "{}", asked[0]);
+            assert_eq!(
+                *added.lock().unwrap(),
+                [json!({"service": "debug", "item": {"kind": "network", "name": "net-lab"}})]
+            );
+        }
+
+        /// A tenant's `up` renders nothing on the server and asks nothing:
+        /// the helper's run judges it.
+        #[tokio::test]
+        async fn a_tenant_up_is_left_to_the_helper() {
+            let (_d, server, h) = compose_server_fixture();
+            serve_render(&h, vec![net("web", "net-ext", ItemStatus::New)]);
+            let tenant = grant_with(json!({"allow": [{"ops": ["compose.up"],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}));
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                principal::scope(
+                    tenant,
+                    server.homelab_compose(compose_params(
+                        ComposeLifecycleOperation::Up,
+                        &[],
+                        None,
+                    )),
+                ),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(h.calls_of(Method::ComposeConfig).is_empty());
+            assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+        }
+    }
+
     mod grant_enforcement {
         use super::*;
         use hlctrl_core::priv_client::proto::docker_ops::{ContainerRow, DockerPs, PsFilter};
@@ -18237,6 +18716,7 @@ nodes:
         /// project is defined on disk (`compose.locate` is `not_found`).
         fn authelia() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
             let h = FakeHelper::new();
+            h.with_config_report(rendered_clean());
             h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
                 Err(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::NotFound,
@@ -20426,6 +20906,62 @@ nodes:
             assert_eq!(t["argv"], json!(["manage", "--", "-x"]), "{t}");
             assert_eq!(t["exit_code"], 3, "{t}");
             assert_eq!(t["container_left"], false, "{t}");
+        }
+
+        /// An admin's one-shot of a `privileged` service asks
+        /// (`exec_privileged`, from the dry run's items, baseline or not),
+        /// and only that service's items count; declined, nothing runs.
+        #[tokio::test]
+        async fn compose_run_of_a_privileged_service_asks() {
+            use approval::elicit::Answer;
+            use hlctrl_priv::baseline::item::Item;
+            use hlctrl_priv::proto::docker_ops::{ConfigReport, ItemStatus, RenderItem};
+            let (_d, server, h) = authelia();
+            on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
+            let item = |service: &str, item: Item, elevated: bool| RenderItem {
+                service: Some(service.into()),
+                item,
+                elevated,
+                rule: "r".into(),
+                status: ItemStatus::InBaseline,
+            };
+            h.with_config_report(ConfigReport {
+                ok: true,
+                items: vec![
+                    item("migrate", Item::Privileged, true),
+                    RenderItem {
+                        status: ItemStatus::New,
+                        ..item(
+                            "other",
+                            Item::Network {
+                                name: "net-x".into(),
+                            },
+                            false,
+                        )
+                    },
+                ],
+                ..ConfigReport::default()
+            });
+            for (answer, runs) in [(Answer::Declined, 0), (Answer::Approved, 1)] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_compose_run",
+                    &[answer],
+                    server.homelab_compose_run(oneshot("authelia-whoami", "migrate", &["x"])),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("privileged"), "{}", asked[0]);
+                assert!(!asked[0].contains("net-x"), "{}", asked[0]);
+                assert_eq!(
+                    h.calls_of(hlctrl_priv::proto::method::Method::ComposeOneshot)
+                        .len(),
+                    runs,
+                    "{}",
+                    out.0
+                );
+                // Nothing new was approved, so nothing is recorded.
+                assert!(out.0.get("baseline").is_none(), "{}", out.0);
+            }
         }
 
         /// A killed run is a result, with a note on what is left behind.

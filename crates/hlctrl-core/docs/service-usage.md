@@ -44,7 +44,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
 - A refusal lists every violation at once and runs nothing. Read all of them, fix all of
   them, then retry once.
 - In an operator (admin) session the server may ask the user to approve a call before it
-  runs: every call of a destructive tool, and an exec into a privileged container. The
+  runs: every call of a destructive tool, an exec into a privileged container, and a
+  compose change that adds something new outside the project (**compose-operations**). The
   client shows the question, or the call answers `approval_required`: then call
   `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
   the user approves that call. A decline is final: do not retry the call to ask again
@@ -375,6 +376,24 @@ name, judged here.
 
 ## compose-operations
 
+- What asks and what is refused depends on the caller. Before a compose-file write
+  (`homelab_file_write`, `homelab_file_edit`) and before `up`, `start`, `restart`,
+  `rebuild` and `homelab_compose_run`, the server renders the project (every profile
+  enabled) and looks at what nothing set up yet: items outside the project that are not
+  in its baseline and not in the server's `shared` set.
+  - **admin:** a change that adds a new network outside `shared`, a bind outside the
+    project directory, an elevated item (`privileged`, a root-equivalent capability, `pid:
+    host`, a writable docker socket, ...) or another new item asks the user once, listing
+    exactly those items; once approved it runs and the items join the baseline, so the
+    same change never asks again (the response's `baseline` says so). An env var, an
+    image tag, a port or a bind inside the project asks nothing. A decline is final and
+    nothing runs or is written (`approval_declined`). A write to the root `.env`, an
+    `env_file`, an `include` or `extends` source is not checked when written: the next
+    `up` asks about what it changed.
+  - **tenant:** never asked. The same items are refused (`bind_denied`, with each item),
+    and each refusal's hint names the grant field that would admit it (`networks`,
+    `binds`, `cap_add`, ...), which only the owner sets. A refused compose-file write
+    writes nothing.
 - `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
   The exception, for a tenant only, is a vetted socket proxy's image and an image the
@@ -455,8 +474,9 @@ a tenant's runs with it.
 
 - **Admin:** every `up`, `rebuild`, `start`, `restart`, build or one-shot of a project
   records its baseline: what the run's compose files hand each service outside the
-  project, after the check passes and before compose runs. Nothing else is needed; a
-  later admin run replaces it.
+  project, after the check passes and before compose runs. A later admin run replaces
+  it. What the user approved (a compose-file write or a run that added new items) is
+  added to it as well, a profiled service the run did not start included.
 - **Tenant:**
   - **What the owner set up stays usable.** An item the baseline holds for a service is
     admitted with no allowance field (reported `baseline`), so editing an unrelated part

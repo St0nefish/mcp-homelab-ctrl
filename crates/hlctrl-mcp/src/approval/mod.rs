@@ -6,9 +6,9 @@
 //!   their per-grant approval flags ([`crate::grants::GrantSpec::advertises_approval`]).
 //! - **Which calls:** per tool, a [`ToolMode`] from `server.yaml`
 //!   `approval.tools` over [`DEFAULT_MODES`]. `always` asks on every call;
-//!   `dynamic` only when a trigger fires (here `exec_privileged`; the compose
-//!   content items are S6's, whose hook is the `Reason` list a handler
-//!   builds); `never` never asks.
+//!   `dynamic` only when a trigger fires (`exec_privileged`, `self_target`,
+//!   and for compose content the items a dry run reports that nothing
+//!   established yet: [`content`], [`triggers`]); `never` never asks.
 //! - **The flag (F7):** an `always` tool keeps `anthropic/requiresUserInteraction`
 //!   and gets no server gate when the session gate is `approve_tool`, or is
 //!   `elicitation` chosen by `auto` for a client whose `clientInfo.name` is in
@@ -28,10 +28,12 @@
 //!   stale, mismatched or unavailable (op `approval`), beside the call's own.
 
 pub mod config;
+pub mod content;
 pub mod elicit;
 pub mod gate;
 pub mod pending;
 pub mod summary;
+pub mod triggers;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -136,6 +138,11 @@ pub enum Reason {
     /// `self_target`: the call acts on this server's own compose project;
     /// `what` says how, in the server's words.
     SelfTarget { what: String },
+    /// `new_network`, `new_bind`, `elevated`, `other`: compose items the
+    /// render reports that nothing establishes yet ([`triggers::evaluate`]).
+    NewItems {
+        items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+    },
 }
 
 impl Reason {
@@ -145,6 +152,7 @@ impl Reason {
             Reason::AlwaysTool => "always_tool",
             Reason::ExecPrivileged { .. } => "exec_privileged",
             Reason::SelfTarget { .. } => "self_target",
+            Reason::NewItems { .. } => "new_items",
         }
     }
 
@@ -155,6 +163,7 @@ impl Reason {
                 json!({"kind": self.kind(), "container": container})
             }
             Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
+            Reason::NewItems { items } => json!({"kind": self.kind(), "items": items}),
         }
     }
 }
@@ -169,6 +178,14 @@ pub struct ApprovalRequest {
     /// What the call acts on, as the server resolved it.
     pub target: Map<String, Value>,
     pub reasons: Vec<Reason>,
+}
+
+/// Whether a gate already approved the call being served (an earlier gate
+/// point of it, or the up-front gate of an `always` tool): a later gate
+/// point then lets it through unasked.
+pub fn already_approved() -> bool {
+    CALL.try_with(|c| c.approved.load(Ordering::SeqCst))
+        .unwrap_or(false)
 }
 
 /// `v` with every object's keys sorted, so equal values serialize equally.
@@ -602,21 +619,22 @@ impl crate::HomelabServer {
     }
 
     /// The approval of an admin's `compose.oneshot` of `service` in
-    /// `project`: asks when `project` is this server's own (trigger
+    /// `project`: the project's dry run, judged for the service
+    /// ([`Self::approve_compose_render`]): its new items (and the project's)
+    /// the triggers fire for, a `privileged` service (trigger
+    /// `exec_privileged`), the project being this server's own (trigger
     /// `self_target`: the new container runs with this server's credentials
-    /// and secrets) or the tool's mode is `always`. Whether the new
-    /// container would be privileged comes from the service's rendered
-    /// items (`compose.config`), which the helper reports from C6 on; S6
-    /// adds the `exec_privileged` reason here, with the content-decided
-    /// compose approval. A grant asks nothing (`oneshot_target` refuses its
-    /// run in this server's own project).
+    /// and secrets), or the tool's mode being `always`, in one request. What
+    /// was approved, to record once the run succeeded. A grant asks nothing
+    /// (`oneshot_target` refuses its run in this server's own project).
     pub(crate) async fn approve_oneshot(
         &self,
         principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
         project: &hlctrl_core::types::ServiceMatch,
         service: &str,
         argv: &[String],
-    ) -> Result<(), HlError> {
+    ) -> Result<Option<content::Approved>, HlError> {
         let target = json!({
             "node": project.node,
             "project": project.project,
@@ -635,15 +653,15 @@ impl crate::HomelabServer {
                 ),
             });
         }
-        self.require_approval(
+        self.approve_compose_render(
             principal,
-            ApprovalRequest {
-                tool: "homelab_compose_run".to_string(),
-                op: "compose.oneshot".to_string(),
-                target_label: "Target",
-                target: target.as_object().cloned().unwrap_or_default(),
-                reasons,
-            },
+            inv,
+            project,
+            "homelab_compose_run",
+            "compose.oneshot",
+            target,
+            Some(service),
+            reasons,
         )
         .await
     }

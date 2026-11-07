@@ -2418,6 +2418,7 @@ impl HomelabServer {
     }
 
     /// Edit the authorized file (`file.edit`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn edit_file_of(
         &self,
         inv: &Inventory,
@@ -2426,6 +2427,7 @@ impl HomelabServer {
         edit: &FileEdit,
         attrs: &AttrRequest,
         holder: Holder,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
     ) -> Result<FileChange, HlError> {
         auth.require("file.edit")?;
         let entry = node_entry(inv, &auth.node)?;
@@ -2437,11 +2439,13 @@ impl HomelabServer {
             edit,
             attrs,
             holder,
+            gate,
         )
         .await
     }
 
     /// Write the authorized file in full (`file.write`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_whole_of(
         &self,
         inv: &Inventory,
@@ -2450,6 +2454,7 @@ impl HomelabServer {
         content: &str,
         attrs: &AttrRequest,
         holder: Holder,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
     ) -> Result<FileChange, HlError> {
         auth.require("file.write")?;
         let entry = node_entry(inv, &auth.node)?;
@@ -2461,6 +2466,7 @@ impl HomelabServer {
             content,
             attrs,
             holder,
+            gate,
         )
         .await
     }
@@ -3737,7 +3743,7 @@ pub(crate) struct ComposeRun {
 
 /// The inventory entry of `node`, which the call resolved to: a miss means
 /// the inventory changed under the call.
-fn node_entry<'a>(
+pub(crate) fn node_entry<'a>(
     inv: &'a Inventory,
     node: &str,
 ) -> Result<&'a hlctrl_core::inventory::NodeEntry, HlError> {
