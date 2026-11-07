@@ -9,6 +9,7 @@
 //!     clients: {}                # oauth client_id -> elicitation | approve_tool | link
 //!     pending_ttl: 5m
 //!     link_ttl: 10m
+//!     unavailable: allow         # allow | refuse: a call no gate can ask for
 //!   tools: {}                    # tool -> always | dynamic | never (over the compiled-in table)
 //!   triggers:
 //!     new_network: unshared      # unshared | any | never
@@ -76,6 +77,20 @@ impl fmt::Display for GateKind {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         f.write_str(self.as_str())
     }
+}
+
+/// `approval.gate.unavailable`: what a call that needs approval does when
+/// no gate can ask in its session (`link` selected, which is not served, or
+/// needs an OAuth subject the caller lacks).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum UnavailableGate {
+    /// The call runs unasked: an audit row `no_gate_available` lists what it
+    /// would have asked about, and the result carries `approval_warning`.
+    #[default]
+    Allow,
+    /// The call is refused (`approval_unavailable`).
+    Refuse,
 }
 
 /// When an admin's call of a tool asks for approval.
@@ -182,6 +197,8 @@ pub struct GateSection {
     pub pending_ttl: ApprovalTtl,
     /// How long an approval link stays usable.
     pub link_ttl: ApprovalTtl,
+    /// What a call does when no gate can ask in its session.
+    pub unavailable: UnavailableGate,
 }
 
 impl Default for GateSection {
@@ -192,6 +209,7 @@ impl Default for GateSection {
             clients: BTreeMap::new(),
             pending_ttl: ApprovalTtl(Duration::from_secs(300)),
             link_ttl: ApprovalTtl(Duration::from_secs(600)),
+            unavailable: UnavailableGate::Allow,
         }
     }
 }
@@ -299,6 +317,7 @@ mod tests {
         assert!(a.gate.clients.is_empty());
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(300));
         assert_eq!(a.gate.link_ttl.duration(), Duration::from_secs(600));
+        assert_eq!(a.gate.unavailable, UnavailableGate::Allow);
         let t = a.triggers;
         assert_eq!(t.new_network, NetworkTrigger::Unshared);
         assert_eq!(t.new_bind, BindTrigger::OutsideProject);
@@ -319,7 +338,7 @@ mod tests {
     fn every_key_parses() {
         let a = parse(
             "gate: {default: approve_tool, honours_flag: [], clients: {cc-headless: link, \
-             cc: elicitation}, pending_ttl: 90s, link_ttl: 1h}\n\
+             cc: elicitation}, pending_ttl: 90s, link_ttl: 1h, unavailable: refuse}\n\
              tools: {homelab_dataset_destroy: never, homelab_docker_exec: always}\n\
              triggers: {new_network: any, new_bind: never, elevated: never, other: never}\n",
         )
@@ -328,6 +347,7 @@ mod tests {
         assert!(a.gate.honours_flag.is_empty());
         assert_eq!(a.gate.clients["cc-headless"], GateKind::Link);
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(90));
+        assert_eq!(a.gate.unavailable, UnavailableGate::Refuse);
         assert_eq!(a.tool_mode("homelab_dataset_destroy"), ToolMode::Never);
         assert_eq!(a.tool_mode("homelab_docker_exec"), ToolMode::Always);
         assert_eq!(a.tool_mode("homelab_compose_remove"), ToolMode::Always);
@@ -352,6 +372,7 @@ mod tests {
             ("gate: {pending_ttl: -5m}", "not <n>s"),
             ("gate: {clients: {cc: auto}}", "unknown variant"),
             ("gate: {default: sometimes}", "unknown variant"),
+            ("gate: {unavailable: ask}", "unknown variant"),
             ("tools: {homelab_compose: sometimes}", "unknown variant"),
             ("triggers: {exec_privileged: maybe}", "unknown variant"),
             ("triggers: {unknown: ask}", "unknown field"),

@@ -1119,7 +1119,24 @@ impl HomelabServer {
         .await
     }
 
+    /// Its `self_target` approval is asked when it ends, beside the tool's
+    /// `always` reason, unless the caller gathers itself.
     async fn project_target_guarded(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        refuse_self: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        self.gathered(
+            principal,
+            self.project_target_gathering(principal, op, service, node, refuse_self),
+        )
+        .await
+    }
+
+    async fn project_target_gathering(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1323,7 +1340,26 @@ impl HomelabServer {
     /// (`self_target`). For an admin, [`Self::self_compose_gate`] decides
     /// once the project resolved to it: a lifecycle verb touching the
     /// server's own service is refused, anything else asks for approval.
+    ///
+    /// Its `self_target` approval is asked when it ends, beside the tool's
+    /// `always` reason, unless the caller gathers itself (`homelab_compose`
+    /// asks it with its dry run's items).
     pub(crate) async fn compose_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        services: &[String],
+    ) -> Result<(Inventory, Authorized<Compose>), HlError> {
+        self.gathered(
+            principal,
+            self.compose_target_gathering(principal, op, service, node, services),
+        )
+        .await
+    }
+
+    async fn compose_target_gathering(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1590,7 +1626,28 @@ impl HomelabServer {
     /// of the first target's project is then applied once. Any refusal
     /// refuses the whole call. The targets come back in the order of
     /// `selectors`.
+    ///
+    /// Its approvals (a `self_target` per path, `write_outside_roots`) are
+    /// gathered and asked once when it ends, beside the tool's `always`
+    /// reason ([`Self::gathered`]); a caller gathering itself
+    /// ([`crate::approval::deferring`]) asks them where it settles.
     pub(crate) async fn file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        address: &FileAddress,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        self.gathered(
+            principal,
+            self.file_targets_gathering(principal, op, address, selectors, guard_op, reason),
+        )
+        .await
+    }
+
+    async fn file_targets_gathering(
         &self,
         principal: &Principal,
         op: &'static str,

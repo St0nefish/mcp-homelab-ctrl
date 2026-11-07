@@ -237,6 +237,19 @@ Further rules:
   gate.
 - **Changing a client's gate is config only.** If elicitation misbehaves in practice,
   switching that client to `approve_tool` needs no release.
+- **One call, one prompt.** A call gathers every reason it needs (the tool's `always`
+  mode, `self_target`, `exec_privileged`, `write_outside_roots`, `root_itself`, new
+  compose items) and asks once, listing them all, before it acts. The approval covers
+  exactly what it listed, and every listed item joins the baseline. A tool whose call can
+  find a reason of its own is never advertised with the approval flag, so the client's
+  flag prompt never comes beside the server's; the flag stands for the server's gate only
+  on the `always` tools that have no other reason. Flagging depends on the tool and the
+  session, never on the call, so `tools/list` stays consistent.
+- **No usable gate** (`link` selected, which is not served, or `link` without an OAuth
+  subject, as for the static token): `approval.gate.unavailable` decides (owner decision
+  D13). `allow`, the default, runs the call unasked with an audit row `no_gate_available`
+  listing the reasons and an `approval_warning` in the result naming the key; `refuse`
+  answers `approval_unavailable`.
 
 ### Approval configuration (`server.yaml`)
 
@@ -250,6 +263,7 @@ approval:
     clients: {}                # oauth client_id -> gate
     pending_ttl: 5m
     link_ttl: 10m
+    unavailable: allow         # allow | refuse: a call no gate can ask for (D13)
   tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
     homelab_dataset_destroy: always
     homelab_dataset_rollback: always

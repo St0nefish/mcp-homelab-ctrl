@@ -177,6 +177,7 @@ approval:
     clients: {}                # OAuth client_id -> elicitation | approve_tool | link
     pending_ttl: 5m
     link_ttl: 10m
+    unavailable: allow         # allow | refuse: a call that needs approval where no gate can ask
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
@@ -201,6 +202,10 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
 - `exec_privileged` also asks before `homelab_compose_run` of a privileged service, and
   `self_target` before a call on the server's own project.
 
+A call asks at most once: every reason it needs (the tool's `always` mode, `self_target`,
+`exec_privileged`, `write_outside_roots`, `root_itself`, new compose items) is gathered and
+listed in one prompt, and the tools whose calls can find such a reason of their own are not
+advertised with the approval flag, so Claude Code never asks on the flag beside the server.
 What is approved is added to the project's baseline, so it asks once. A write to a file
 compose reads besides the compose files (the root `.env`, an `env_file`, an `include` or
 `extends` source) is not dry-run: the next `up` asks about what it changed. Grants are
@@ -222,8 +227,13 @@ approval:
 ```
 
 A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
-which this version does not serve: its approval-gated calls answer `approval_unavailable`
-naming the setting to change. A `tools` key that names no tool, or `link_ttl` under
+which this version does not serve, so no gate can ask in its sessions; nor can one in a
+`link` session of the static token or the unauthenticated mode. `gate.unavailable` decides
+those calls: `allow` (the default) runs them unasked, writes an audit row
+`no_gate_available` listing what they would have asked about, and adds an
+`approval_warning` to the result naming the key; `refuse` answers `approval_unavailable`
+naming the gate setting to change. Set `refuse` where an unasked admin call is not
+acceptable, or map such clients to a gate that asks. A `tools` key that names no tool, or `link_ttl` under
 `pending_ttl`, refuses the whole file. Held approvals live in memory; a restart drops them.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as

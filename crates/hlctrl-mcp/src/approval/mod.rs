@@ -10,23 +10,39 @@
 //!   `secret_delete`, `root_itself`, `write_outside_roots`, and for compose
 //!   content the items a dry run reports that nothing
 //!   established yet: [`content`], [`triggers`]); `never` never asks.
+//! - **One call, one prompt:** a call's gate points gather their reasons
+//!   ([`CallCtx`]) and the call asks once, for all of them, before it acts:
+//!   the target resolution of a tool runs gathering ([`deferring`],
+//!   [`crate::HomelabServer::gathered`]) and the call asks where it settles
+//!   (the end of its resolution, a compose-file write's render, a compose
+//!   op's dry run). An approval covers exactly the reasons it listed; a
+//!   reason it did not list is asked, never let through.
 //! - **The flag (F7):** an `always` tool keeps `anthropic/requiresUserInteraction`
 //!   and gets no server gate when the session gate is `approve_tool`, or is
 //!   `elicitation` chosen by `auto` for a client whose `clientInfo.name` is in
 //!   `honours_flag`: the client already asks, and the server would only ask
-//!   twice. Otherwise the flag is stripped and the server gates the call.
+//!   twice. Otherwise the flag is stripped and the server gates the call. A
+//!   tool whose handler can find a reason of its own ([`HANDLER_GATED`])
+//!   never carries the flag: the server asks once for the `always` reason
+//!   and the others together, so the client's flag prompt never comes on
+//!   top of the server's.
+//! - **No usable gate:** `approval.gate.unavailable` decides. `allow` (the
+//!   default) runs the call unasked, with an audit row `no_gate_available`
+//!   listing the reasons and an `approval_warning` in the result; `refuse`
+//!   answers `approval_unavailable`.
 //! - **Gates:** [`gate::select`]. `elicitation` asks inside the call
 //!   ([`elicit`]); `approve_tool` holds the call ([`pending`]) and answers
 //!   `approval_required`, and `homelab_approve {approval_id, summary}`
 //!   (flagged, listed only in `approve_tool` sessions) replays it once its
-//!   summary matches; `link` is not served yet and answers
-//!   `approval_unavailable`. A refusal never falls through to another gate.
+//!   summary matches; `link` is not served yet, so a `link` session has no
+//!   usable gate. A refusal never falls through to another gate.
 //! - **Replay:** the replayed call runs again from the top (it re-resolves
 //!   its target) inside [`CallCtx::pre_approved`]; the gate it reaches must
 //!   ask exactly what was approved ([`ApprovalRequest::digest`]), else
 //!   `approval_stale`.
 //! - **Audit:** a row per approval asked, approved, declined, expired,
-//!   stale, mismatched or unavailable (op `approval`), beside the call's own.
+//!   stale, mismatched, unavailable or let through with no gate
+//!   (`no_gate_available`; op `approval`), beside the call's own.
 
 pub mod config;
 pub mod content;
@@ -36,8 +52,9 @@ pub mod pending;
 pub mod summary;
 pub mod triggers;
 
-use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::future::Future;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 
 use hlctrl_core::HlError;
 use rmcp::model::CallToolRequestParams;
@@ -51,10 +68,27 @@ use gate::{Selected, SessionView};
 /// The tool that runs a call the `approve_tool` gate holds.
 pub const APPROVE_TOOL: &str = "homelab_approve";
 
-/// The tools that build their own [`ApprovalRequest`] after resolving their
-/// target (their `always` reason included), so `call_tool` does not gate
-/// them up front.
-pub const HANDLER_GATED: &[&str] = &["homelab_docker_exec", "homelab_compose_run"];
+/// The tools whose handler can find a reason to ask of its own (a trigger),
+/// so `call_tool` does not gate them up front: the handler asks once, its
+/// `always` reason with the rest, where it settles. They never carry the
+/// approval flag (F7), which would make the client ask beside the server.
+/// Every path of these handlers settles before it acts.
+pub const HANDLER_GATED: &[&str] = &[
+    "homelab_docker_exec",
+    "homelab_compose_run",
+    "homelab_compose",
+    "homelab_compose_remove",
+    "homelab_file_edit",
+    "homelab_file_write",
+    "homelab_file_attrs",
+    "homelab_file_remove",
+    "homelab_file_rename",
+    "homelab_secret_set",
+    "homelab_secret_generate",
+    "homelab_secret_copy",
+    "homelab_secret_delete",
+    "homelab_secret_wire",
+];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
 /// gated anything, plus `homelab_dataset_share`, is `always`; the tools a
@@ -202,14 +236,6 @@ pub struct ApprovalRequest {
     pub reasons: Vec<Reason>,
 }
 
-/// Whether a gate already approved the call being served (an earlier gate
-/// point of it, or the up-front gate of an `always` tool): a later gate
-/// point then lets it through unasked.
-pub fn already_approved() -> bool {
-    CALL.try_with(|c| c.approved.load(Ordering::SeqCst))
-        .unwrap_or(false)
-}
-
 /// `v` with every object's keys sorted, so equal values serialize equally.
 fn canonical(v: &Value) -> Value {
     match v {
@@ -234,7 +260,7 @@ impl ApprovalRequest {
         Self {
             tool: tool.to_string(),
             op: crate::ops::for_tool(tool).map_or_else(String::new, |e| e.ops.join(",")),
-            target_label: "Arguments",
+            target_label: ARGUMENTS,
             target: arguments.cloned().unwrap_or_default(),
             reasons: Vec::new(),
         }
@@ -256,13 +282,93 @@ impl ApprovalRequest {
     fn reason_kinds(&self) -> Vec<&'static str> {
         self.reasons.iter().map(Reason::kind).collect()
     }
+
+    /// Fold `other`, a later gate point of the same call, into this one
+    /// request: its ops and reasons are added (each once), and its target
+    /// keys merged; a key both name with different values holds both. A
+    /// resolved target replaces the arguments as given.
+    fn merge(&mut self, other: ApprovalRequest) {
+        for op in other.op.split(',').filter(|o| !o.is_empty()) {
+            if !self.op.split(',').any(|o| o == op) {
+                if !self.op.is_empty() {
+                    self.op.push(',');
+                }
+                self.op.push_str(op);
+            }
+        }
+        for r in other.reasons {
+            if !self.reasons.contains(&r) {
+                self.reasons.push(r);
+            }
+        }
+        if other.target.is_empty()
+            || other.target_label == ARGUMENTS && self.target_label != ARGUMENTS
+        {
+            return;
+        }
+        if self.target_label == ARGUMENTS && other.target_label != ARGUMENTS {
+            self.target = Map::new();
+            self.target_label = other.target_label;
+        }
+        for (k, v) in other.target {
+            match self.target.get_mut(&k) {
+                None => {
+                    self.target.insert(k, v);
+                }
+                Some(cur) if *cur == v => {}
+                Some(Value::Array(both)) if both.len() > 1 && !both.contains(&v) => both.push(v),
+                Some(Value::Array(both)) if both.contains(&v) => {}
+                Some(cur) => *cur = json!([cur.take(), v]),
+            }
+        }
+    }
 }
+
+/// The label of a target that is the call's arguments as given.
+const ARGUMENTS: &str = "Arguments";
 
 /// The approval a replayed call runs under: the held call's id and digest.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct PreApproved {
     pub approval_id: String,
     pub digest: String,
+}
+
+/// A call that ran unasked because no gate could ask in its session
+/// (`approval.gate.unavailable: allow`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unasked {
+    /// Why no gate could ask (`link_unavailable`, `no_subject`).
+    pub why: &'static str,
+    /// The reasons it would have asked about.
+    pub reasons: Vec<&'static str>,
+}
+
+impl Unasked {
+    /// The result's `approval_warning`.
+    pub fn warning(&self) -> String {
+        format!(
+            "the owner was not asked: no approval gate can ask in this session ({}), so the \
+             call ran unasked under approval.gate.unavailable: allow (it would have asked \
+             about: {})",
+            self.why,
+            self.reasons.join(", ")
+        )
+    }
+}
+
+/// What the call being served gathered and was answered.
+#[derive(Default)]
+struct CallState {
+    /// The reasons gathered and not asked yet, as one request.
+    pending: Option<ApprovalRequest>,
+    /// The reasons an answer of this call covers: approved, or let through
+    /// with no usable gate. A later gate point with one of them does not
+    /// ask it again; one with another reason asks.
+    covered: Vec<Reason>,
+    /// The replay's approval was spent on an ask of this call.
+    pre_spent: bool,
+    unasked: Option<Unasked>,
 }
 
 /// The call being served, as the gates need it.
@@ -275,9 +381,59 @@ pub struct CallCtx {
     /// The call as received, held by `approve_tool`.
     pub request: CallToolRequestParams,
     pub pre_approved: Option<PreApproved>,
-    /// A gate already approved this call: a second gate point in it does
-    /// not ask again.
-    pub approved: AtomicBool,
+    /// How many gathering scopes ([`deferring`]) are open: a gate point
+    /// inside one gathers its reasons instead of asking.
+    gathering: AtomicUsize,
+    state: Mutex<CallState>,
+}
+
+impl CallCtx {
+    pub fn new(
+        asker: Arc<dyn elicit::Asker>,
+        session: Option<String>,
+        view: SessionView,
+        request: CallToolRequestParams,
+        pre_approved: Option<PreApproved>,
+    ) -> Self {
+        Self {
+            asker,
+            session,
+            view,
+            request,
+            pre_approved,
+            gathering: AtomicUsize::new(0),
+            state: Mutex::new(CallState::default()),
+        }
+    }
+
+    fn state(&self) -> std::sync::MutexGuard<'_, CallState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Fold `req` into what the call has to ask, without the reasons an
+    /// answer of it already covers.
+    fn gather(&self, mut req: ApprovalRequest) {
+        let mut st = self.state();
+        req.reasons.retain(|r| !st.covered.contains(r));
+        match &mut st.pending {
+            Some(p) => p.merge(req),
+            None => st.pending = Some(req),
+        }
+    }
+
+    /// The call ran unasked: what its result warns about.
+    pub fn unasked(&self) -> Option<Unasked> {
+        self.state().unasked.clone()
+    }
+
+    /// The reasons gathered and never asked: none once the call settled.
+    pub fn unsettled(&self) -> Vec<&'static str> {
+        self.state()
+            .pending
+            .as_ref()
+            .map(ApprovalRequest::reason_kinds)
+            .unwrap_or_default()
+    }
 }
 
 tokio::task_local! {
@@ -285,8 +441,42 @@ tokio::task_local! {
 }
 
 /// Run `fut` as the call `ctx` describes.
-pub async fn scope<F: std::future::Future>(ctx: Arc<CallCtx>, fut: F) -> F::Output {
+pub async fn scope<F: Future>(ctx: Arc<CallCtx>, fut: F) -> F::Output {
     CALL.scope(ctx, fut).await
+}
+
+/// Closes a gathering scope however its future ends.
+struct Gathering(Arc<CallCtx>);
+
+impl Drop for Gathering {
+    fn drop(&mut self) {
+        self.0.gathering.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Run `fut` gathering: a gate point inside it adds its reasons to the
+/// call's one request instead of asking. The caller settles afterwards
+/// ([`crate::HomelabServer::settle_approval`], or a later gate point
+/// outside any scope), before it acts. `fut` must not act on a node.
+pub async fn deferring<F: Future>(fut: F) -> F::Output {
+    let _open = CALL.try_with(Arc::clone).ok().map(|c| {
+        c.gathering.fetch_add(1, Ordering::SeqCst);
+        Gathering(c)
+    });
+    fut.await
+}
+
+/// The result's `approval_warning` when the call ran unasked.
+pub fn warn_result(ctx: &CallCtx, r: &mut rmcp::model::CallToolResult) {
+    let Some(unasked) = ctx.unasked() else {
+        return;
+    };
+    let Some(Value::Object(body)) = r.structured_content.as_mut() else {
+        return;
+    };
+    body.insert("approval_warning".to_string(), json!(unasked.warning()));
+    let text = Value::Object(body.clone()).to_string();
+    r.content = vec![rmcp::model::Content::text(text)];
 }
 
 /// The tool of the call being served (the held call's, on a replay);
@@ -307,6 +497,18 @@ pub fn flag_carries(selected: &Selected, view: &SessionView, cfg: &config::GateS
     }
 }
 
+/// Whether the client's flag stands for the server's gate on `tool`, an
+/// `always` tool: [`flag_carries`], and the tool finds no reason of its own
+/// ([`HANDLER_GATED`]), so the flag prompt is the call's one prompt.
+fn flag_stands_in(
+    tool: &str,
+    selected: &Selected,
+    view: &SessionView,
+    cfg: &config::GateSection,
+) -> bool {
+    !HANDLER_GATED.contains(&tool) && flag_carries(selected, view, cfg)
+}
+
 /// Whether an operator in a session with gate `selected` is advertised
 /// `tool` with the approval flag.
 pub fn operator_flag(
@@ -318,7 +520,7 @@ pub fn operator_flag(
     if tool == APPROVE_TOOL {
         return selected.kind == GateKind::ApproveTool;
     }
-    cfg.tool_mode(tool) == ToolMode::Always && flag_carries(selected, view, &cfg.gate)
+    cfg.tool_mode(tool) == ToolMode::Always && flag_stands_in(tool, selected, view, &cfg.gate)
 }
 
 /// The key a held call is bound to.
@@ -376,13 +578,13 @@ impl crate::HomelabServer {
         }
     }
 
-    /// Ask for `req` if it needs asking, through the gate of the call
-    /// being served. `Ok` lets the call run; every refusal is final for
-    /// this call.
+    /// Gather `req` into the call's one request and, unless a gathering
+    /// scope is open ([`deferring`]), ask for everything gathered. `Ok`
+    /// lets the call go on; every refusal is final for this call.
     pub(crate) async fn require_approval(
         &self,
         principal: &Principal,
-        mut req: ApprovalRequest,
+        req: ApprovalRequest,
     ) -> Result<(), HlError> {
         // Tenants never prompt.
         if matches!(principal, Principal::Grant(_)) {
@@ -394,44 +596,119 @@ impl crate::HomelabServer {
         if mode == ToolMode::Never {
             return Ok(());
         }
-        let ctx = CALL.try_with(Arc::clone).ok();
-        let view = ctx.as_ref().map(|c| c.view.clone()).unwrap_or_default();
-        let selected = gate::select(principal.client_id(), &view, &cfg.gate);
-        if mode == ToolMode::Always
-            && !flag_carries(&selected, &view, &cfg.gate)
-            && !req.reasons.contains(&Reason::AlwaysTool)
-        {
-            req.reasons.insert(0, Reason::AlwaysTool);
-        }
-        if mode == ToolMode::Always && flag_carries(&selected, &view, &cfg.gate) {
-            req.reasons.retain(|r| *r != Reason::AlwaysTool);
-        }
-        if req.reasons.is_empty() {
-            return Ok(());
-        }
-        let digest = req.digest();
-        let kinds = req.reason_kinds();
-        let Some(ctx) = ctx else {
-            let e = HlError::ApprovalUnavailable {
+        let Ok(ctx) = CALL.try_with(Arc::clone) else {
+            let selected = gate::select(principal.client_id(), &SessionView::default(), &cfg.gate);
+            let always = mode == ToolMode::Always
+                && !flag_stands_in(&req.tool, &selected, &SessionView::default(), &cfg.gate);
+            if req.reasons.is_empty() && !always {
+                return Ok(());
+            }
+            let mut req = req;
+            if always && !req.reasons.contains(&Reason::AlwaysTool) {
+                req.reasons.insert(0, Reason::AlwaysTool);
+            }
+            self.audit_approval(
+                principal,
+                &req.tool,
+                audit_target(
+                    None,
+                    None,
+                    &req.tool,
+                    &req.op,
+                    &req.digest(),
+                    &req.reason_kinds(),
+                ),
+                false,
+                "unavailable (no_session)".to_string(),
+            )
+            .await;
+            return Err(HlError::ApprovalUnavailable {
                 reason: "no_session",
                 message: "this call needs approval and was not made in an MCP session that \
                           can be asked"
                     .to_string(),
                 config: None,
-            };
-            self.audit_approval(
-                principal,
-                &req.tool,
-                audit_target(None, None, &req.tool, &req.op, &digest, &kinds),
-                false,
-                "unavailable (no_session)".to_string(),
-            )
-            .await;
-            return Err(e);
+            });
         };
-        if ctx.approved.load(Ordering::SeqCst) {
+        ctx.gather(req);
+        if ctx.gathering.load(Ordering::SeqCst) > 0 {
             return Ok(());
         }
+        self.ask_gathered(principal, &ctx).await
+    }
+
+    /// Ask for what the call being served gathered, unless a gathering
+    /// scope is still open: where a call settles before it acts. Nothing
+    /// to ask outside a call or for a grant.
+    pub(crate) async fn settle_approval(&self, principal: &Principal) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        let Ok(ctx) = CALL.try_with(Arc::clone) else {
+            return Ok(());
+        };
+        if ctx.gathering.load(Ordering::SeqCst) > 0 {
+            return Ok(());
+        }
+        self.ask_gathered(principal, &ctx).await
+    }
+
+    /// `fut` run gathering ([`deferring`]), then settled: a target
+    /// resolution's gate points ask once, together, when it ends (or, inside
+    /// a caller's own gathering scope, where that caller settles).
+    pub(crate) async fn gathered<T>(
+        &self,
+        principal: &Principal,
+        fut: impl Future<Output = Result<T, HlError>>,
+    ) -> Result<T, HlError> {
+        let out = deferring(fut).await?;
+        self.settle_approval(principal).await?;
+        Ok(out)
+    }
+
+    /// Ask, once, for every reason the call gathered (its tool's `always`
+    /// reason with them), through the call's gate.
+    async fn ask_gathered(&self, principal: &Principal, ctx: &CallCtx) -> Result<(), HlError> {
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        let selected = gate::select(principal.client_id(), &ctx.view, &cfg.gate);
+        let req = {
+            let mut st = ctx.state();
+            let tool = st
+                .pending
+                .as_ref()
+                .map_or_else(|| ctx.request.name.to_string(), |p| p.tool.clone());
+            let mode = cfg.tool_mode(&tool);
+            let mut req = st.pending.take();
+            if mode == ToolMode::Never {
+                return Ok(());
+            }
+            if mode == ToolMode::Always
+                && !flag_stands_in(&tool, &selected, &ctx.view, &cfg.gate)
+                && !st.covered.contains(&Reason::AlwaysTool)
+            {
+                let r = req.get_or_insert_with(|| {
+                    ApprovalRequest::always(&tool, ctx.request.arguments.as_ref())
+                });
+                if !r.reasons.contains(&Reason::AlwaysTool) {
+                    r.reasons.insert(0, Reason::AlwaysTool);
+                }
+            }
+            match req {
+                Some(r) if !r.reasons.is_empty() => r,
+                // Nothing to ask yet: what was gathered (its target) waits
+                // for a later gate point.
+                other => {
+                    st.pending = other;
+                    return Ok(());
+                }
+            }
+        };
+        let digest = req.digest();
+        let kinds = req.reason_kinds();
+        let covered = |ctx: &CallCtx, req: ApprovalRequest| {
+            ctx.state().covered.extend(req.reasons);
+        };
         if let Some(pre) = &ctx.pre_approved {
             let target = audit_target(
                 Some(&pre.approval_id),
@@ -441,8 +718,9 @@ impl crate::HomelabServer {
                 &digest,
                 &kinds,
             );
-            if pre.digest == digest {
-                ctx.approved.store(true, Ordering::SeqCst);
+            let spent = std::mem::replace(&mut ctx.state().pre_spent, true);
+            if !spent && pre.digest == digest {
+                covered(ctx, req);
                 return Ok(());
             }
             self.audit_approval(principal, &req.tool, target, false, "stale".to_string())
@@ -456,6 +734,7 @@ impl crate::HomelabServer {
         let gate_kind = match selected.usable(principal.client_id(), has_sub(principal)) {
             Ok(g) => g,
             Err(u) => {
+                let allow = cfg.gate.unavailable == config::UnavailableGate::Allow;
                 self.audit_approval(
                     principal,
                     &req.tool,
@@ -467,15 +746,37 @@ impl crate::HomelabServer {
                         &digest,
                         &kinds,
                     ),
-                    false,
-                    format!("unavailable ({})", u.reason),
+                    allow,
+                    if allow {
+                        format!("no_gate_available ({})", u.reason)
+                    } else {
+                        format!("unavailable ({})", u.reason)
+                    },
                 )
                 .await;
-                return Err(HlError::ApprovalUnavailable {
-                    reason: u.reason,
-                    message: u.message,
-                    config: u.config,
+                if !allow {
+                    return Err(HlError::ApprovalUnavailable {
+                        reason: u.reason,
+                        message: format!(
+                            "{}; or set approval.gate.unavailable to allow, to run such calls \
+                             unasked",
+                            u.message
+                        ),
+                        config: u.config,
+                    });
+                }
+                let mut st = ctx.state();
+                let unasked = st.unasked.get_or_insert(Unasked {
+                    why: u.reason,
+                    reasons: Vec::new(),
                 });
+                for k in &kinds {
+                    if !unasked.reasons.contains(k) {
+                        unasked.reasons.push(k);
+                    }
+                }
+                st.covered.extend(req.reasons);
+                return Ok(());
             }
         };
         let summary = summary::build(&req);
@@ -498,7 +799,7 @@ impl crate::HomelabServer {
                 )
                 .await;
                 if approved {
-                    ctx.approved.store(true, Ordering::SeqCst);
+                    covered(ctx, req);
                     Ok(())
                 } else {
                     Err(HlError::ApprovalDeclined {
