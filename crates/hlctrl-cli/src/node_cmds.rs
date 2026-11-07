@@ -6349,13 +6349,10 @@ mod tests {
 
     /// A resolver whose `op` prints `value`, written into `dir`.
     fn stub_resolver(dir: &std::path::Path, value: &str) -> Arc<OpResolver> {
-        use std::os::unix::fs::PermissionsExt;
-        let file = dir.join("op-value");
-        std::fs::write(&file, value).unwrap();
-        let path = dir.join("op-stub");
-        std::fs::write(&path, format!("#!/bin/sh\nexec cat '{}'\n", file.display())).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        Arc::new(OpResolver::new("token".to_string()).with_program(path))
+        Arc::new(hlctrl_core::resolver::test_stub::value_resolver(
+            dir,
+            Some(value),
+        ))
     }
 
     async fn run_secret_cmd(

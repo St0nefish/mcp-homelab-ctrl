@@ -79,22 +79,10 @@ pub async fn secret_check(
 mod tests {
     use super::*;
     use crate::error::HlError;
+    use crate::resolver::test_stub::value_resolver;
 
-    /// A resolver whose `op` prints `value`, or exits 1 when `None`.
     fn resolver(dir: &std::path::Path, value: Option<&str>) -> OpResolver {
-        use std::os::unix::fs::PermissionsExt;
-        let path = dir.join("op-stub");
-        let script = match value {
-            Some(v) => {
-                let file = dir.join("op-value");
-                std::fs::write(&file, v).unwrap();
-                format!("#!/bin/sh\nexec cat '{}'\n", file.display())
-            }
-            None => "#!/bin/sh\nexit 1\n".to_string(),
-        };
-        std::fs::write(&path, script).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        OpResolver::new("token".to_string()).with_program(path)
+        value_resolver(dir, value)
     }
 
     fn op_ref() -> OpRef {

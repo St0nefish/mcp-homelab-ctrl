@@ -2071,21 +2071,8 @@ mod helper_tests {
         t.join(APPS).join("myapp/secrets")
     }
 
-    /// A resolver whose `op` prints `value`, or fails when `None` — so a
-    /// test can tell whether the reference was resolved at all.
     fn resolver(dir: &std::path::Path, value: Option<&str>) -> OpResolver {
-        let body = match value {
-            Some(v) => {
-                let file = dir.join("op-value");
-                std::fs::write(&file, v).unwrap();
-                format!("exec cat '{}'", file.display())
-            }
-            None => "echo 'resolver must not be called' >&2; exit 1".to_string(),
-        };
-        let path = dir.join("op-stub");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        OpResolver::new("token".to_string()).with_program(path)
+        crate::resolver::test_stub::value_resolver(dir, value)
     }
 
     async fn set(

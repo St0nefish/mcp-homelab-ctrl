@@ -353,6 +353,7 @@ fn classify_failure(err: &[u8]) -> HlError {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::resolver::test_stub::script_stub;
 
     fn op_ref(s: &str) -> OpRef {
         OpRef::parse(s).expect("valid reference")
@@ -390,36 +391,6 @@ mod tests {
             !rendered.contains("op://"),
             "error text leaked the reference: {rendered}"
         );
-    }
-
-    /// Writes an executable stub that ignores its arguments and runs `body`.
-    ///
-    /// `/bin/sleep` cannot stand in directly: it would receive `read` as its
-    /// duration and exit immediately instead of blocking.
-    ///
-    /// The file is written by a short-lived `/bin/sh`, never by this process.
-    /// Tests run on many threads and every spawn forks the process: a child
-    /// forked while a write fd is open keeps a copy of it until its own exec
-    /// (CLOEXEC does not help before then), and exec of a file with a writer
-    /// anywhere fails with `ETXTBSY` ("Text file busy"). The shell's fd table
-    /// is never copied by a test thread, and the file is complete and closed
-    /// once this returns.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test fixture writer, not an operation's child"
-    )]
-    fn script_stub(dir: &std::path::Path, body: &str) -> std::path::PathBuf {
-        let path = dir.join("op-stub");
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#)
-            .arg("sh")
-            .arg(body)
-            .arg(&path)
-            .status()
-            .expect("spawn the stub writer");
-        assert!(status.success(), "writing {path:?} failed: {status}");
-        path
     }
 
     #[tokio::test]

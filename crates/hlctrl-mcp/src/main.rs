@@ -12465,18 +12465,8 @@ mod tests {
 
         /// The server, with a 1Password CLI that prints `value`.
         fn resolving_to(mut self, value: &str) -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let op = self.data.path().join("fake-op");
-            let value_file = self.data.path().join("fake-op-value");
-            std::fs::write(&value_file, value).unwrap();
-            std::fs::write(
-                &op,
-                format!("#!/bin/sh\nexec cat '{}'\n", value_file.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
             self.server.resolver = Some(Arc::new(
-                OpResolver::new("test-token".to_string()).with_program(op),
+                hlctrl_core::resolver::test_stub::value_resolver(self.data.path(), Some(value)),
             ));
             self
         }

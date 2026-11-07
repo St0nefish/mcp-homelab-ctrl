@@ -16,6 +16,8 @@
 //!   hash) without the plaintext leaving a [`SecretValue`].
 
 pub mod op_cli;
+#[cfg(any(test, feature = "test-support"))]
+pub mod test_stub;
 pub mod transform;
 
 use zeroize::Zeroizing;

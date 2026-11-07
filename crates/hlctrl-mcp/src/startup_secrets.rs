@@ -344,6 +344,7 @@ fn write_key(base: &Path, key: &SecretValue) -> anyhow::Result<PathBuf> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use hlctrl_core::resolver::test_stub::script_stub;
     use std::collections::HashMap;
 
     fn env_of(vars: &[(&str, &str)]) -> impl Fn(&str) -> Option<String> {
@@ -431,26 +432,6 @@ mod tests {
     }
 
     // ---- fetching, against a stub `op` ------------------------------------
-
-    /// Writes an executable stub that runs `body`; see the same helper in
-    /// `hlctrl_core::resolver::op_cli` for why a shell writes the file.
-    #[allow(
-        clippy::disallowed_methods,
-        reason = "a test fixture writer, not an operation's child"
-    )]
-    fn script_stub(dir: &Path, body: &str) -> PathBuf {
-        let path = dir.join("op-stub");
-        let status = std::process::Command::new("/bin/sh")
-            .arg("-c")
-            .arg(r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#)
-            .arg("sh")
-            .arg(body)
-            .arg(&path)
-            .status()
-            .expect("spawn the stub writer");
-        assert!(status.success(), "writing {path:?} failed: {status}");
-        path
-    }
 
     fn resolver(stub: &Path) -> OpResolver {
         OpResolver::new("ops_token".to_string()).with_program(stub)
