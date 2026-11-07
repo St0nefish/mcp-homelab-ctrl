@@ -5378,6 +5378,12 @@ The flag is honoured by the client; whether a call is let through never
 depends on it. For a grant it is advertised metadata only, and a prompt that
 differs by target would need a server-side gate, which the server does not
 have.
+A grant's `tools/call` is checked, in order: the tool is one it is served
+(else `tool not found`), it does not carry `changelog: false`, it gives the
+`reason` the tool declares (`reason_required`), then the tool authorizes the
+call against the grant's rules (`forbidden_by_grant`) and refuses this server's
+own project (`self_target`); a rule's or the grant's `approval` takes part in
+none of these steps.
 
 **Tool-list change notifications.** The server's `initialize` answer
 advertises `capabilities.tools.listChanged: true` (and `prompts`, §Prompts).
