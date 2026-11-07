@@ -144,7 +144,7 @@ service.
 
 Approval is decided by the server per call, from the content, not per tool. The server
 renders the project before and after the change (`docker compose config`) and computes
-what is new against `grant_defaults` + baseline.
+what is new against `shared` + baseline.
 
 - **Nothing new out of scope:** the call runs, with no prompt (for example, adding an env var).
 - **New item, admin:** asks for approval. On approval the item joins the baseline, so later
