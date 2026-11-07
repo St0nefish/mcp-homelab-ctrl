@@ -346,15 +346,19 @@ name, judged here.
   overwritten or renamed, and is removed only without `read_sha256`. Certificates
   (`*.pem`, `*.crt` holding only `CERTIFICATE` blocks) and public keys (`*.pub`) read
   normally.
-- Files named `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` (any case) are refused by name
-  everywhere, not only in `secrets/` (`secret_name`).
+- Files named `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
+  `*.pfx`, or `id_*` other than `id_*.pub` (any case) are refused by name everywhere, not
+  only in `secrets/` (`secret_name`): key formats a content check cannot read.
+- A snapshot's copy of a file (under `.zfs` or `.snapshots`, above a root or inside one)
+  is refused or masked exactly as the live file is.
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
   scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
   in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
   takes secrets as `{{ secret "..." }}` references. A redacted file holding an inline
-  private key reads masked; it is not refused as `secret_content`.
+  private key as a masked value reads masked; one that still holds a key once masked (a
+  commented-out key, a value the rule leaves unmasked) is refused (`secret_content`).
 
 ## env-and-interpolation
 
@@ -432,6 +436,20 @@ name, judged here.
   inherits one, otherwise its own (the node's policy, default `14d`). It is reaped once
   that has passed, unless held; roll back within that window. A write's snapshot takes no
   TTL from the caller; `homelab_snapshot_create` with `ttl` (e.g. `30d`) stamps its own.
+- Dataset properties, rollbacks and snapshot destroys, by role:
+  - **admin:** `homelab_dataset_set` (which asks approval) also sets the `dredge:`
+    properties (a `dredge:ttl` is a retention such as `30d`), `mountpoint` (beneath a
+    policy root, onto an absent or empty directory, or `none`/`legacy`), `readonly`,
+    `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize`, and a
+    `sharenfs` that exports widely (`on`, a `/0` network, a host wildcard, IPv6).
+    `homelab_dataset_rollback` and `homelab_snapshot_destroy` take any snapshot, not only
+    a `pre-` one. `homelab_dataset_create` takes only the tenant's property set, for
+    every caller: set the rest afterwards. `encryption` is never settable.
+  - **tenant:** the properties a grant may set; `pre-` snapshots only for a rollback or
+    a snapshot destroy; a `dredge:` property is refused (`reserved_property`).
+  - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
+    `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
+    destroy, an unmount and a property change (`helper_integrity`).
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares
   enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`

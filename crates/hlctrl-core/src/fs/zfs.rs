@@ -108,6 +108,11 @@ impl ZfsManager {
 
     /// The wire role of this manager's mutations: no dataset lies in a
     /// project, so a tenant is confined to none.
+    /// The kind of caller this manager's mutations are made for.
+    pub(crate) fn caller_kind(&self) -> hlctrl_priv::proto::role::CallerKind {
+        self.caller.kind()
+    }
+
     pub(crate) fn role(&self) -> Role {
         self.caller.role_outside_projects()
     }

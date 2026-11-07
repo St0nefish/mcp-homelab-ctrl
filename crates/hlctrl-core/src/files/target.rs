@@ -684,7 +684,7 @@ pub async fn resolve_absolute_file(
         )
         .await;
     }
-    check_outside_roots(policy.guard(), &requested, op)?;
+    check_outside_roots(&policy, &requested, op)?;
     let resolved = client
         .call::<PathResolve>(&PathResolveParams {
             role: caller.role_outside_projects(),
@@ -701,7 +701,7 @@ pub async fn resolve_absolute_file(
         ));
     }
     let path = resolved.abs_path;
-    check_outside_roots(policy.guard(), &path, op)?;
+    check_outside_roots(&policy, &path, op)?;
     if op == Operation::Mutate && is_compose_name(abs.rel()) {
         return Err(HlError::denied_by(
             UNVALIDATED_COMPOSE_RULE,
@@ -783,12 +783,16 @@ fn root_containing(policy: &NodePolicy, path: &NormPath) -> Option<(RootName, St
 /// names (`secret_name`), a write inside a snapshot directory
 /// (`snapshot_dir`), and the guard's outside-the-roots rule
 /// ([`PathGuard::evaluate_outside_roots`]: every block, no allow entry
-/// needed). The helper judges the same rules again and is authoritative.
+/// needed). A path inside a snapshot directory is also judged as each live
+/// path it may be a copy of (`hlctrl_priv::floor::snapshot_live_paths`), with
+/// that live path's own root, so a copy of a project's `secrets/` above the
+/// roots is `secret_dir` as the live file is. The helper judges the same
+/// rules again and is authoritative.
 ///
 /// # Errors
 ///
-/// [`HlError::Denied`] naming the rule.
-pub fn check_outside_roots(guard: &PathGuard, path: &str, op: Operation) -> Result<()> {
+/// [`HlError::Denied`] naming the rule (`data.rule`).
+pub fn check_outside_roots(policy: &NodePolicy, path: &str, op: Operation) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
     })?;
@@ -806,13 +810,56 @@ pub fn check_outside_roots(guard: &PathGuard, path: &str, op: Operation) -> Resu
             format!("{path} is a secret path ({reason})"),
         ));
     }
-    match guard.evaluate_outside_roots(Target::Path(&norm), op) {
-        Decision::Allow => Ok(()),
-        Decision::Deny(reason) => Err(HlError::Denied {
-            data: Default::default(),
-            message: reason.to_string(),
-        }),
+    for live in hlctrl_priv::floor::snapshot_live_paths(&norm) {
+        let (root_path, projects) = live_root(policy, &live);
+        let live_s = live.to_string();
+        if let Some((rule, reason)) =
+            crate::files::secrets::read_denied(&root_path, projects, &live_s, op, CallerKind::Admin)
+        {
+            return Err(HlError::denied_by(
+                rule.id(),
+                format!("{path} is a snapshot copy of {live_s}, a secret path ({reason})"),
+            ));
+        }
     }
+    match policy
+        .guard()
+        .evaluate_outside_roots(Target::Path(&norm), op)
+    {
+        Decision::Allow => Ok(()),
+        Decision::Deny(reason) => Err(HlError::denied_by(
+            reason.path_rule_id(),
+            reason.to_string(),
+        )),
+    }
+}
+
+/// The policy root `live` lies at or beneath, matched case-insensitively
+/// (over-matching is the safe direction for a floor test), as `live`'s own
+/// spelling of its path and whether it holds projects; `("/", false)` beneath
+/// none.
+fn live_root(policy: &NodePolicy, live: &NormPath) -> (String, bool) {
+    let comps = live.components();
+    policy
+        .roots()
+        .values()
+        .find(|root| {
+            let base = root.path.components();
+            comps.len() >= base.len()
+                && comps
+                    .iter()
+                    .zip(base)
+                    .all(|(a, b)| a.eq_ignore_ascii_case(b))
+        })
+        .map_or_else(
+            || ("/".to_string(), false),
+            |root| {
+                (
+                    format!("/{}", comps[..root.path.depth()].join("/")),
+                    root.projects,
+                )
+            },
+        )
 }
 
 /// The denial rule of a compose file written outside any compose project.
@@ -1534,6 +1581,83 @@ mod tests {
         );
         assert!(h.calls_of(Method::LockSession).is_empty());
         assert!(h.calls_of(Method::FileWrite).iter().all(|c| !c.in_session));
+    }
+
+    /// The rule id of a controller `denied`, as the envelope would carry it.
+    fn denied_rule(e: &HlError) -> Option<String> {
+        match e {
+            HlError::Denied { data, .. } => data
+                .get("rule")
+                .and_then(|r| r.as_str())
+                .map(str::to_string),
+            _ => None,
+        }
+    }
+
+    /// An admin's path outside the roots keeps the rule id of whatever
+    /// refuses it, and a snapshot copy above the roots is held to its live
+    /// path's secret floor.
+    #[test]
+    fn a_refusal_outside_the_roots_names_its_rule_and_follows_snapshot_copies() {
+        let policy = NodePolicy::from_result(
+            "box4",
+            crate::priv_client::testing::policy(
+                &[
+                    ("docker", "/srv/docker", true),
+                    ("media", "/srv/media", false),
+                ],
+                hlctrl_priv::policy::schema::FsSection {
+                    allow_paths: vec!["/srv/docker/**".into()],
+                    block_paths: vec!["/etc/blocked/**".into()],
+                    ..Default::default()
+                },
+            ),
+        )
+        .unwrap();
+        let rule = |path: &str, op: Operation| {
+            check_outside_roots(&policy, path, op)
+                .err()
+                .and_then(|e| denied_rule(&e))
+        };
+        assert_eq!(
+            rule("/etc/blocked/x", Operation::Read).as_deref(),
+            Some("block_paths")
+        );
+        assert_eq!(
+            rule("/run/secrets/db", Operation::Read).as_deref(),
+            Some("run_secrets")
+        );
+        assert_eq!(
+            rule("/var/lib/docker/system/x", Operation::Mutate).as_deref(),
+            Some("docker_system")
+        );
+        for copy in [
+            "/.zfs/snapshot/s/srv/docker/app/secrets/db",
+            "/srv/.zfs/snapshot/s/docker/app/secrets/db",
+            "/.snapshots/3/snapshot/srv/docker/app/secrets/db",
+        ] {
+            assert_eq!(
+                rule(copy, Operation::Read).as_deref(),
+                Some("secret_dir"),
+                "{copy}"
+            );
+        }
+        // Not a projects root: no secrets directory there, live or copied.
+        assert_eq!(
+            rule("/.zfs/snapshot/s/srv/media/app/secrets/db", Operation::Read),
+            None
+        );
+        assert_eq!(
+            rule(
+                "/.zfs/snapshot/s/srv/docker/app/compose.yml",
+                Operation::Read
+            ),
+            None
+        );
+        assert_eq!(
+            rule("/.zfs/snapshot/s/etc/blocked/x", Operation::Read).as_deref(),
+            Some("block_paths")
+        );
     }
 
     #[test]

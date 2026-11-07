@@ -23,7 +23,7 @@ use crate::env::{
     remove_env_key, splice_env_value,
 };
 use crate::exec::scrub::{SCRUB_MIN_LEN, SCRUB_VALUES_MAX};
-use crate::floor::{SECRETS_DIR, holds_private_key};
+use crate::floor::{SECRETS_DIR, holds_private_key, is_key_file_name};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, new_object_attrs, validate_mode};
 use crate::fsops::create::create_dir;
@@ -1099,7 +1099,7 @@ fn secret_info(
         }
         return info;
     }
-    info.kind = if holds_private_key(&bytes) {
+    info.kind = if holds_private_key(&bytes) || is_key_file_name(&info.name) {
         SecretKind::PrivateKey
     } else {
         SecretKind::File

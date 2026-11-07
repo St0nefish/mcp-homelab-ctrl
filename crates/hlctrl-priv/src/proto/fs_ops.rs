@@ -658,8 +658,9 @@ pub enum SecretKind {
     Env,
     /// Any other regular file: one value, delivered whole.
     File,
-    /// A regular file, not an env file, holding a PEM private-key block
-    /// (`floor::holds_private_key`).
+    /// A regular file, not an env file, holding a private key: by content
+    /// (`floor::holds_private_key`), or by a key file's name
+    /// (`floor::is_key_file_name`) for the formats no sniff reads.
     PrivateKey,
     /// Not a regular file (a directory, a symlink, a special file), or a
     /// regular file the helper cannot read whole (hardlinked, or over 1 MiB).

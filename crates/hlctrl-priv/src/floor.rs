@@ -9,8 +9,8 @@
 //! | rule | match | effect | binds |
 //! |---|---|---|---|
 //! | `secret_dir` | `<project>/secrets/**` | write-only | every caller, every op |
-//! | `secret_name` | `.htpasswd`, `acme.json`, `*.p12`, `*.pfx` | write-only | every caller, every op |
-//! | `secret_content` | a file holding a PEM private-key block | write-only | every caller, every op |
+//! | `secret_name` | `.htpasswd`, `acme.json`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`, `*.pfx`, `id_*` but not `id_*.pub` | write-only | every caller, every op |
+//! | `secret_content` | a file holding a PEM or RFC 4716 private-key block, or a PuTTY key | write-only | every caller, every op |
 //! | `snapshot_dir` | any component `.zfs` or `.snapshots` | refuse | writes: every caller; reads: tenants only |
 //! | `docker_system` | `/**/docker/system/**` | refuse | mutations: every caller; reads: tenants only |
 //! | `run_secrets` | `/run/secrets/**` | refuse | every caller, every op |
@@ -57,10 +57,19 @@ pub const SECRETS_DIR: &str = "secrets";
 /// password hashes).
 pub const SECRET_FILE_NAMES: &[&str] = &[".htpasswd", "acme.json"];
 
-/// Extensions of PKCS#12 key stores. They are binary DER, which
-/// [`holds_private_key`] does not parse, and they hold a private key by
-/// design, so they stay secret by name.
-pub const SECRET_EXTENSIONS: &[&str] = &["p12", "pfx"];
+/// Extensions of key files whose content [`holds_private_key`] cannot judge,
+/// so they stay secret by name: the binary PKCS#12 stores (`p12`, `pfx`),
+/// the Java key stores (`jks`, `keystore`), PuTTY keys (`ppk`), and `key`, a
+/// private key in DER (binary, which no sniff reads) as often as in PEM.
+pub const SECRET_EXTENSIONS: &[&str] = &["key", "ppk", "jks", "keystore", "p12", "pfx"];
+
+/// The name prefix of an SSH identity (`id_rsa`, `id_ed25519`,
+/// `id_ecdsa_sk`, ...). Such a file is a private key by name, whatever its
+/// format; its public half ends in [`PUBLIC_KEY_EXTENSION`] and is public.
+pub const SSH_IDENTITY_PREFIX: &str = "id_";
+
+/// The extension of an SSH public key (`id_ed25519.pub`): public material.
+pub const PUBLIC_KEY_EXTENSION: &str = "pub";
 
 /// The most bytes a content sniff reads: 1 MiB. It equals the largest file
 /// any helper op returns whole (`file.read`'s `max_bytes` bound, and the
@@ -232,51 +241,77 @@ pub enum FloorEffect {
     Refuse,
 }
 
-/// Whether `name` is a well-known secret file name (`secret_name`, §8).
+/// Whether `name` is a well-known secret file name (`secret_name`, §8):
+/// [`SECRET_FILE_NAMES`], an extension in [`SECRET_EXTENSIONS`], or an SSH
+/// identity ([`SSH_IDENTITY_PREFIX`]) that is not its `.pub` half.
 /// Case-insensitive. The controller calls this same function, so the two
 /// sides cannot disagree on a name.
 pub fn is_secret_file_name(name: &str) -> bool {
-    if SECRET_FILE_NAMES
+    SECRET_FILE_NAMES
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name))
-    {
-        return true;
-    }
-    if let Some((_, ext)) = name.rsplit_once('.')
+        || is_key_file_name(name)
+}
+
+/// Whether `name` is a key file by name: an extension in
+/// [`SECRET_EXTENSIONS`], or an SSH identity ([`SSH_IDENTITY_PREFIX`]) that
+/// is not its `.pub` half. Case-insensitive. The part of
+/// [`is_secret_file_name`] that names a private key, for the formats
+/// [`holds_private_key`] cannot read.
+pub fn is_key_file_name(name: &str) -> bool {
+    let ext = name.rsplit_once('.').map(|(_, ext)| ext);
+    if let Some(ext) = ext
         && SECRET_EXTENSIONS
             .iter()
             .any(|s| s.eq_ignore_ascii_case(ext))
     {
         return true;
     }
-    false
+    name.get(..SSH_IDENTITY_PREFIX.len())
+        .is_some_and(|p| p.eq_ignore_ascii_case(SSH_IDENTITY_PREFIX))
+        && !ext.is_some_and(|e| e.eq_ignore_ascii_case(PUBLIC_KEY_EXTENSION))
 }
 
-/// Whether `bytes` hold a PEM private-key block (`secret_content`, §8): a
-/// `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY`. That
-/// covers every variant (`PRIVATE KEY`, `RSA`, `EC`, `DSA`, `OPENSSH`,
-/// `ENCRYPTED`, and PGP's `PRIVATE KEY BLOCK`) and a key at any offset, so a
-/// certificate chain with a key appended is caught. Case-insensitive, and
-/// lenient on spacing: a near-PEM header is judged secret rather than missed.
-/// A file holding only `CERTIFICATE` or `PUBLIC KEY` blocks is not secret.
+/// Whether `bytes` hold a private key in a text format (`secret_content`,
+/// §8):
+///
+/// - a PEM block: a `-----BEGIN <label>-----` line whose label contains
+///   `PRIVATE KEY`. That covers every variant (`PRIVATE KEY`, `RSA`, `EC`,
+///   `DSA`, `OPENSSH`, `ENCRYPTED`, and PGP's `PRIVATE KEY BLOCK`);
+/// - an RFC 4716 block: a `---- BEGIN <label> ----` line whose label
+///   contains `PRIVATE KEY` (`SSH2 ENCRYPTED PRIVATE KEY`);
+/// - a PuTTY key file: a `PuTTY-User-Key-File-` header.
+///
+/// A key at any offset counts, so a certificate chain with a key appended is
+/// caught. Case-insensitive, and lenient on spacing: a near-PEM header is
+/// judged secret rather than missed. A file holding only `CERTIFICATE` or
+/// `PUBLIC KEY` blocks (`SSH2 PUBLIC KEY` among them) is not secret. A binary
+/// key (DER, PKCS#12, a Java key store) is not sniffed; its name floors it
+/// ([`is_secret_file_name`]).
 ///
 /// The caller bounds `bytes` by [`SNIFF_MAX_BYTES`].
 pub fn holds_private_key(bytes: &[u8]) -> bool {
-    const BEGIN: &[u8] = b"-----BEGIN";
+    const BEGINS: &[&[u8]] = &[b"-----BEGIN", b"---- BEGIN"];
     const NEEDLE: &[u8] = b"PRIVATE KEY";
-    let mut rest = bytes;
-    while let Some(at) = find_ignore_case(rest, BEGIN) {
-        rest = &rest[at + BEGIN.len()..];
-        let line_end = rest
-            .iter()
-            .take(PEM_LABEL_MAX + 5)
-            .position(|&b| b == b'\n')
-            .unwrap_or(rest.len().min(PEM_LABEL_MAX + 5));
-        if find_ignore_case(&rest[..line_end], NEEDLE).is_some() {
-            return true;
-        }
+    const PUTTY: &[u8] = b"PuTTY-User-Key-File-";
+    if find_ignore_case(bytes, PUTTY).is_some() {
+        return true;
     }
-    false
+    BEGINS.iter().any(|begin| {
+        let mut rest = bytes;
+        while let Some(at) = find_ignore_case(rest, begin) {
+            rest = &rest[at + begin.len()..];
+            let line_end = rest
+                .iter()
+                .take(PEM_LABEL_MAX + 5)
+                .position(|&b| b == b'\n')
+                .unwrap_or(rest.len().min(PEM_LABEL_MAX + 5));
+            if find_ignore_case(&rest[..line_end], NEEDLE).is_some() {
+                return true;
+            }
+        }
+        false
+    })
 }
 
 /// The offset of the first ASCII-case-insensitive occurrence of `needle`.
@@ -381,6 +416,20 @@ pub fn floor_binding(
         .find(|&rule| refuses(rule, op, caller))
 }
 
+/// The more restrictive of two judgements: a `Refuse` rule over a
+/// `WriteOnly` one, and either over none. Between two of one effect, `a`.
+pub fn stricter(a: Option<FloorRule>, b: Option<FloorRule>) -> Option<FloorRule> {
+    match (a, b) {
+        (Some(x), Some(y))
+            if x.effect() != FloorEffect::Refuse && y.effect() == FloorEffect::Refuse =>
+        {
+            Some(y)
+        }
+        (Some(x), _) => Some(x),
+        (None, y) => y,
+    }
+}
+
 /// Every floor rule matching `abs`, most restrictive first: the
 /// refuse-everything rules ([`refusing_rules`]), then the write-only ones
 /// (`secret_dir`, `secret_name`).
@@ -457,22 +506,34 @@ mod tests {
             "ACME.JSON",
             "x.p12",
             "x.PFX",
+            // Key formats no sniff can read are secret by name.
+            "server.key",
+            "SERVER.KEY",
+            "putty.ppk",
+            "trust.jks",
+            "app.keystore",
+            "id_rsa",
+            "id_ed25519",
+            "ID_ED25519_x",
+            "id_ecdsa_sk",
+            "id_rsa.old",
         ] {
             assert!(is_secret_file_name(n), "{n}");
         }
-        // Key and certificate names are judged by content now, not by name.
+        // Public material and certificates are judged by content.
         for n in [
             "compose.yaml",
             ".env",
             "keys.txt",
-            "server.key",
+            "key",
+            "keystore.txt",
             "ca.PEM",
             "fullchain.pem",
             "server.crt",
-            "id_rsa",
             "id_rsa.pub",
-            "id_ed25519.pub",
-            "ID_ED25519_x",
+            "ID_ED25519.PUB",
+            "hid_x",
+            "id",
         ] {
             assert!(!is_secret_file_name(n), "{n}");
         }
@@ -496,6 +557,25 @@ mod tests {
             let lower = pem.to_ascii_lowercase().replace('\n', "\r\n");
             assert!(holds_private_key(lower.as_bytes()), "{label} lowercase");
         }
+    }
+
+    /// The text key formats beside PEM: RFC 4716 and PuTTY.
+    #[test]
+    fn rfc4716_and_putty_private_keys_are_secret_content() {
+        for key in [
+            "---- BEGIN SSH2 ENCRYPTED PRIVATE KEY ----\nComment: \"x\"\nP2/56w==\n\
+             ---- END SSH2 ENCRYPTED PRIVATE KEY ----\n",
+            "PuTTY-User-Key-File-3: ssh-ed25519\nEncryption: none\nPrivate-Lines: 1\nAAAA\n",
+            "PuTTY-User-Key-File-2: ssh-rsa\nEncryption: aes256-cbc\n",
+        ] {
+            assert!(holds_private_key(key.as_bytes()), "{key}");
+            assert!(
+                holds_private_key(key.to_ascii_lowercase().as_bytes()),
+                "{key}"
+            );
+        }
+        let public = "---- BEGIN SSH2 PUBLIC KEY ----\nAAAAB3Nza\n---- END SSH2 PUBLIC KEY ----\n";
+        assert!(!holds_private_key(public.as_bytes()));
     }
 
     #[test]
@@ -603,8 +683,14 @@ mod tests {
             floor_for(&p("/pool3/app/acme.json"), None),
             Some(FloorRule::SecretName)
         );
-        // A key's name no longer floors it; its content does (`file.read`).
-        assert_eq!(floor_for(&p("/pool3/app/server.key"), None), None);
+        // A key format no sniff reads is floored by its name.
+        assert_eq!(
+            floor_for(&p("/pool3/app/server.key"), None),
+            Some(FloorRule::SecretName)
+        );
+        // A certificate's name does not floor it; a key inside it would
+        // (`file.read` sniffs the content).
+        assert_eq!(floor_for(&p("/pool3/app/fullchain.pem"), None), None);
         assert_eq!(floor_for(&p("/pool3/app/.env"), None), None);
     }
 

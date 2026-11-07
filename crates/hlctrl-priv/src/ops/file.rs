@@ -98,6 +98,17 @@ fn read(
             &target,
         ));
     }
+    // A second name for the inode is refused, as for every other file op:
+    // a hard link under a plain name to a floored file (`secrets/db`,
+    // `acme.json`) would otherwise read it past the floor its own name holds.
+    if st.st_nlink > 1 {
+        return Err(helper_error(
+            FsOpError::Hardlinked {
+                nlink: crate::fsops::stat::nlink(&st),
+            },
+            &target,
+        ));
+    }
     let max = u64::from(p.max_bytes.get());
     let size = u64::try_from(st.st_size).unwrap_or(u64::MAX);
     if size > max {

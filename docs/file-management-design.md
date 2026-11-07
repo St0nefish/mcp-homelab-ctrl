@@ -129,11 +129,16 @@ two match on case and depth; content is the helper's alone to judge:
 - `/run/secrets/**`
 - a filename floor (`secret_name`) for credential stores a sniff cannot tell
   from public material: `.htpasswd`, `acme.json` (the ACME account key, as
-  JSON), and the binary PKCS#12 stores `*.p12` and `*.pfx`; any case
+  JSON), and the key formats no sniff reads: `*.key` (DER as often as PEM),
+  PuTTY's `*.ppk`, the Java stores `*.jks` and `*.keystore`, the binary
+  PKCS#12 stores `*.p12` and `*.pfx`, and an SSH identity `id_*` other than
+  its `id_*.pub`; any case
 - a content floor (`secret_content`), judged by the helper on the file's
   bytes: a file holding a PEM private-key block (`-----BEGIN … PRIVATE
   KEY-----`: plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's
-  `PRIVATE KEY BLOCK`), whatever it is called and wherever it sits. The sniff
+  `PRIVATE KEY BLOCK`), an RFC 4716 one (`---- BEGIN SSH2 ENCRYPTED PRIVATE
+  KEY ----`) or a PuTTY key (`PuTTY-User-Key-File-`), whatever it is called
+  and wherever it sits. The sniff
   reads at most 1 MiB, the largest file any op returns whole. `file.read`
   refuses such a file; `file.write` will not replace it (a comparison against
   it would be a content oracle); `file.remove` takes it only without a read
