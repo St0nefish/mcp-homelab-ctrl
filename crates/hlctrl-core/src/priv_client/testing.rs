@@ -137,6 +137,26 @@ impl FakeHelper {
         Self::default()
     }
 
+    /// Answer `docker.container_inspect` for any container with
+    /// `privileged` (§10.6), the read the MCP server's `exec_privileged`
+    /// approval trigger makes before an admin's `docker.exec`.
+    pub fn with_container_privileged(&self, privileged: bool) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{ContainerInspect, DockerContainerInspect};
+        self.on::<DockerContainerInspect, _>(move |p| {
+            Ok(ContainerInspect {
+                id: "0".repeat(64),
+                name: p.container.as_str().into(),
+                image_id: format!("sha256:{}", "1".repeat(64)),
+                image_ref: "img:latest".into(),
+                state: "running".into(),
+                pid: 1,
+                privileged,
+                unjudged_mounts: vec![],
+                labels: Default::default(),
+            })
+        })
+    }
+
     /// Answer `docker.container_detail` with a running container that has
     /// `env` (every value whole, none withheld) and no compose labels, for
     /// code that reads a container's env before it acts on it

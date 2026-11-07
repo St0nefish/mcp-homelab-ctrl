@@ -302,6 +302,14 @@ fn pref(root: &str, rel: &str) -> Value {
     json!({"path": {"root": root, "rel": rel}})
 }
 
+/// A PEM private key, as a test file's content (`secret_content`).
+fn key_pem(label: &str) -> String {
+    format!("-----BEGIN {label}-----\nMHcCAQEEIA==\n-----END {label}-----\n")
+}
+
+/// A PEM certificate: public material.
+const CERT_PEM: &str = "-----BEGIN CERTIFICATE-----\nMIIBszCCAVmg\n-----END CERTIFICATE-----\n";
+
 fn sha(bytes: &[u8]) -> String {
     Sha256Hex::of(bytes).to_string()
 }
@@ -987,10 +995,16 @@ fn secrets_never_leave_through_read_rename_or_hashed_remove() {
     let Some(fx) = Fx::new() else { return };
     mkdir(&fx.path("apps/web/secrets"), 0o700);
     std::fs::write(fx.path("apps/web/secrets/pw"), b"hunter2").unwrap();
-    std::fs::write(fx.path("apps/web/id_rsa"), b"key").unwrap();
-    std::fs::write(fx.path("apps/web/thing.pem"), b"pem").unwrap();
+    std::fs::write(fx.path("apps/web/id_rsa"), key_pem("OPENSSH PRIVATE KEY")).unwrap();
+    std::fs::write(fx.path("apps/web/thing.pem"), key_pem("PRIVATE KEY")).unwrap();
+    std::fs::write(fx.path("apps/web/acme.json"), b"{}").unwrap();
 
-    for rel in ["web/secrets/pw", "web/id_rsa", "web/thing.pem"] {
+    for rel in [
+        "web/secrets/pw",
+        "web/id_rsa",
+        "web/thing.pem",
+        "web/acme.json",
+    ] {
         let r = fx.call(
             "file.read",
             json!({"path": {"root": "apps", "rel": rel}, "max_bytes": 100}),
@@ -1015,6 +1029,107 @@ fn secrets_never_leave_through_read_rename_or_hashed_remove() {
     );
     assert!(r.get("result").is_some(), "{r}");
     assert!(!fx.path("apps/web/secrets/pw").exists());
+    // A key outside `secrets/`: a hashed remove is a content oracle too, and
+    // `any` removes it.
+    let key = key_pem("PRIVATE KEY");
+    let r = fx.call("file.remove", json!({"path": {"root": "apps", "rel": "web/thing.pem"}, "expect": {"sha256": sha(key.as_bytes())}}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_content");
+    assert!(!r.to_string().contains(&sha(key.as_bytes())), "{r}");
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "apps", "rel": "web/thing.pem"}, "expect": {"any": true}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+/// `secret_content`: a private key is judged by its bytes, whatever the file
+/// is called; public material is readable under any name.
+#[test]
+fn private_keys_are_refused_by_content_and_public_material_reads() {
+    let Some(fx) = Fx::new() else { return };
+    let read = |rel: &str| {
+        fx.call(
+            "file.read",
+            json!({"path": {"root": "apps", "rel": rel}, "max_bytes": 4096}),
+        )
+    };
+    for (i, label) in [
+        "PRIVATE KEY",
+        "RSA PRIVATE KEY",
+        "EC PRIVATE KEY",
+        "DSA PRIVATE KEY",
+        "OPENSSH PRIVATE KEY",
+        "ENCRYPTED PRIVATE KEY",
+    ]
+    .into_iter()
+    .enumerate()
+    {
+        // A name that says nothing: the content decides.
+        let rel = format!("web/notes-{i}.txt");
+        std::fs::write(fx.path("apps").join(&rel), key_pem(label)).unwrap();
+        let r = read(&rel);
+        assert_eq!(kind(&r), "denied", "{label}: {r}");
+        assert_eq!(data(&r, "rule"), "secret_content", "{label}");
+        assert!(!r.to_string().contains("MHcCAQEEIA"), "{label}: {r}");
+    }
+    // A certificate chain with its key appended.
+    std::fs::write(
+        fx.path("apps/web/bundle.pem"),
+        format!("{CERT_PEM}{}", key_pem("EC PRIVATE KEY")),
+    )
+    .unwrap();
+    let r = read("web/bundle.pem");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_content");
+
+    // Public material reads: a cert-only `.pem` and `.crt`, and `.pub` keys.
+    let ssh_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAAI user@host\n";
+    let public = [
+        ("web/fullchain.pem", format!("{CERT_PEM}{CERT_PEM}")),
+        ("web/server.crt", CERT_PEM.to_string()),
+        ("web/id_ed25519.pub", ssh_pub.to_string()),
+        ("web/ID_RSA.PUB", ssh_pub.to_string()),
+    ];
+    for (rel, content) in &public {
+        std::fs::write(fx.path("apps").join(rel), content).unwrap();
+        let r = read(rel);
+        assert!(r.get("result").is_some(), "{rel}: {r}");
+    }
+}
+
+/// `file.write` on an existing key never compares against it, so no hash of
+/// it leaves; a cert is edited as any file.
+#[test]
+fn write_over_a_private_key_is_refused_without_a_hash() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let key = key_pem("RSA PRIVATE KEY");
+    std::fs::write(fx.path("apps/web/server.crt"), &key).unwrap();
+    for expect in [
+        json!({"sha256": sha(key.as_bytes())}),
+        json!({"sha256": sha(b"guess")}),
+        json!({"absent": true}),
+    ] {
+        let r = fx.write("apps", "web/server.crt", b"new", expect);
+        assert_eq!(kind(&r), "denied", "{r}");
+        assert_eq!(data(&r, "rule"), "secret_content");
+        assert!(!r.to_string().contains(&sha(key.as_bytes())), "{r}");
+    }
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/server.crt")).unwrap(),
+        key.as_bytes()
+    );
+    std::fs::write(fx.path("apps/web/ca.pem"), CERT_PEM).unwrap();
+    let r = fx.write(
+        "apps",
+        "web/ca.pem",
+        b"x",
+        json!({"sha256": sha(CERT_PEM.as_bytes())}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
 }
 
 // ---------------------------------------------------------------------------
@@ -1771,7 +1886,14 @@ fn rename_never_touches_a_floored_path_on_either_side() {
     mkdir(&fx.path("apps/web/secrets"), 0o700);
     std::fs::write(fx.path("apps/web/secrets/tls.key"), b"PEM").unwrap();
     std::fs::write(fx.path("apps/web/plain"), b"p").unwrap();
-    std::fs::write(fx.path("apps/web/other.pem"), b"pem").unwrap();
+    std::fs::write(fx.path("apps/web/other.pem"), key_pem("PRIVATE KEY")).unwrap();
+    mkdir(&fx.path("apps/web/tls"), 0o755);
+    std::fs::write(
+        fx.path("apps/web/tls/server.key"),
+        key_pem("EC PRIVATE KEY"),
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/tls/ca.pem"), CERT_PEM).unwrap();
     let mv = |from: &str, to: &str| {
         fx.call(
             "file.rename",
@@ -1787,17 +1909,35 @@ fn rename_never_touches_a_floored_path_on_either_side() {
     let r = mv("web/plain", "web/secrets/plain");
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_dir");
-    let r = mv("web/plain", "web/plain.pem");
+    let r = mv("web/plain", "web/acme.json");
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "secret_name");
-    // From a secret_name to a plain name.
+    // A key, by its content, to a readable name: refused, wherever it is.
     let r = mv("web/other.pem", "web/other.txt");
     assert_eq!(kind(&r), "denied", "{r}");
-    assert_eq!(data(&r, "rule"), "secret_name");
-    for p in ["web/secrets/tls.key", "web/plain", "web/other.pem"] {
+    assert_eq!(data(&r, "rule"), "secret_content");
+    let r = mv("web/tls/server.key", "web/server.txt");
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "secret_content");
+    for p in [
+        "web/secrets/tls.key",
+        "web/plain",
+        "web/other.pem",
+        "web/tls/server.key",
+    ] {
         assert!(fx.path("apps").join(p).exists(), "{p} untouched");
     }
-    assert!(!fx.path("apps/web/secrets/tls.key.env").exists());
+    for p in [
+        "web/secrets/tls.key.env",
+        "web/acme.json",
+        "web/other.txt",
+        "web/server.txt",
+    ] {
+        assert!(!fx.path("apps").join(p).exists(), "{p} not created");
+    }
+    // A certificate is renamed as any file.
+    let r = mv("web/tls/ca.pem", "web/tls/ca.crt");
+    assert!(r.get("result").is_some(), "{r}");
 }
 
 #[test]
@@ -2090,11 +2230,11 @@ fn write_on_a_secret_name_path_never_discloses_a_hash() {
     if !fx.locks_ok {
         return;
     }
-    std::fs::write(fx.path("apps/web/server.key"), b"PEM").unwrap();
-    std::fs::write(fx.path("data/x.pem"), b"pem").unwrap();
+    std::fs::write(fx.path("apps/web/acme.json"), b"{}").unwrap();
+    std::fs::write(fx.path("data/.htpasswd"), b"u:h").unwrap();
     for (root, rel, content) in [
-        ("apps", "web/server.key", b"PEM" as &[u8]),
-        ("data", "x.pem", b"pem"),
+        ("apps", "web/acme.json", b"{}" as &[u8]),
+        ("data", ".htpasswd", b"u:h"),
     ] {
         // A sha256 to compare against is a content oracle: refused.
         for h in [sha(content), sha(b"guess")] {
@@ -2112,7 +2252,7 @@ fn write_on_a_secret_name_path_never_discloses_a_hash() {
     }
     // Creating a new secret_name file with `absent` still works, and the
     // result's sha256 is of the content the caller sent.
-    let r = fx.write("data", "new.key", b"k", json!({"absent": true}));
+    let r = fx.write("data", "new.p12", b"k", json!({"absent": true}));
     assert_eq!(result(&r)["created"], true, "{r}");
     assert_eq!(result(&r)["sha256"], sha(b"k"));
 }

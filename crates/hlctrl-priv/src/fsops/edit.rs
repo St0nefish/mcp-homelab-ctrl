@@ -13,7 +13,8 @@ use crate::proto::stream::Sha256Hex;
 use crate::proto::types::Kind;
 
 /// The most a file the helper reads whole may hold: 1 MiB (`MAX_FILE_BYTES`).
-pub const MAX_FILE_BYTES: u64 = 1024 * 1024;
+/// It is the content sniff's bound, so every whole read can be judged.
+pub const MAX_FILE_BYTES: u64 = crate::floor::SNIFF_MAX_BYTES;
 
 /// How long [`Verified::lock_exclusive`] sleeps between attempts.
 const FILE_LOCK_POLL: std::time::Duration = std::time::Duration::from_millis(10);

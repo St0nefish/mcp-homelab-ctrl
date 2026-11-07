@@ -29,15 +29,16 @@
 //! target before acting.
 //!
 //! The administration tools (grants, the audit log; `admin.rs`) are served
-//! only to an operator whose OAuth token carries `hlctrl:grants`, and every
+//! only to an operator signed in with OAuth, whatever its scopes, and every
 //! tool call is written to the audit log (`audit.rs`) when the state
 //! directory is configured.
 //!
 //! # Approval
-//! Write tools are approved client-side, via the per-tool
-//! `_meta["anthropic/requiresUserInteraction"]` flag the client honours —
-//! there is no server-side gate. The flag is a tool's default; a grant's
-//! `approval` map sets or clears it in the list served to that grant.
+//! An operator's call is approved as the server decides (`approval`): per
+//! tool mode from `server.yaml`, asked through the session's gate, or by the
+//! client on the `_meta["anthropic/requiresUserInteraction"]` flag where the
+//! client asks on it. A grant is never asked; its `approval` map sets or
+//! clears the flag in the list served to that grant.
 //! `require_reason` is a separate, server-enforced mechanism (see `policy.rs`): certain operations must carry
 //! a non-empty `reason` before they run at all.
 //!
@@ -74,6 +75,7 @@ use serde_json::{Value, json};
 use tracing::{error, info, warn};
 
 mod admin;
+mod approval;
 mod audit;
 mod authz;
 mod descriptions;
@@ -222,9 +224,9 @@ struct HomelabServer {
     state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
-    /// Per-operation approval policy (`server.yaml`). Decides, for
-    /// every tool, whether it needs a reason. Approval itself is enforced
-    /// client-side, not here. Shared with the webhook, which swaps it when a
+    /// The server policy (`server.yaml`): for every tool, whether it needs a
+    /// reason, and how an operator's call is approved (its `approval`
+    /// section, `approval`). Shared with the webhook, which swaps it when a
     /// push changes the file.
     policy: policy::SharedPolicy,
     /// The credential every git command on the state clone carries
@@ -244,14 +246,20 @@ struct HomelabServer {
     /// working on a deployment that does not write secrets.
     resolver: Option<Arc<OpResolver>>,
     /// The compose project this server itself runs in, from
-    /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
-    /// resolving to it are refused (`self_target`): recreating or stopping the
-    /// container would kill the process carrying out the operation. So is
-    /// `homelab_docker_exec` into one of its containers, and
-    /// `homelab_compose_run` in a service of it: the command would run with
-    /// this server's credentials and secrets. So are the secret writes, and
-    /// every file tool's change to a path in it (a read only inside its
-    /// `secrets/`; `authz`'s `refuse_self_file`).
+    /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`, and optionally its
+    /// own compose service (`HLCTRL_MCP_SELF_SERVICE`). For a grant, every
+    /// call acting on that project is refused (`self_target`). For an admin
+    /// it asks for approval (trigger `self_target`): `homelab_docker_exec`
+    /// into one of its containers and `homelab_compose_run` in a service of
+    /// it (the command runs with this server's credentials and secrets), the
+    /// secret writes, every file tool's change to a path in it, `pull`, and
+    /// the lifecycle verbs on its other services. A lifecycle verb that
+    /// touches the server's own service stays refused for every caller, as
+    /// does every lifecycle verb on the project while the service is not
+    /// configured: stopping or recreating the container kills the process
+    /// carrying out the operation, whose dropped channel then makes the
+    /// helper kill compose half-way. A read inside its `secrets/` is refused
+    /// for every caller (`authz`'s `self_file_gate`).
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -283,22 +291,35 @@ struct HomelabServer {
     /// startup and after every config-repo pull (`fleet.rs`). A tool whose
     /// [`ops::ToolOps::fs_need`] no node has is hidden from every caller.
     fleet: fleet::LiveFleet,
+    /// The live MCP sessions of operators, told when the `approval` section
+    /// of `server.yaml` changes what their tool list advertises.
+    operator_sessions: sessions::OperatorSessions,
+    /// The calls the `approve_tool` gate holds for `homelab_approve`
+    /// (`approval::pending`). Shared by every clone of the server.
+    pending: approval::pending::PendingStore,
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
-/// server. Configured, never taken from a request.
+/// server, and when configured the compose service of it the server runs
+/// as. Configured, never taken from a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelfIdentity {
     project: String,
     node: String,
+    /// `HLCTRL_MCP_SELF_SERVICE`: without it, which services of the project
+    /// are the server's own is not known, so every lifecycle verb on the
+    /// project is refused.
+    service: Option<String>,
 }
 
 impl SelfIdentity {
     const PROJECT_VAR: &'static str = "HLCTRL_MCP_SELF_PROJECT";
     const NODE_VAR: &'static str = "HLCTRL_MCP_SELF_NODE";
+    const SERVICE_VAR: &'static str = "HLCTRL_MCP_SELF_SERVICE";
 
-    /// Read the identity through `get`. Both variables or neither: one alone is
-    /// an error rather than a silently disabled guard. These are configured
+    /// Read the identity through `get`. Project and node both or neither:
+    /// one alone is an error rather than a silently disabled guard; the
+    /// service is optional, and an error without them. These are configured
     /// values, so surrounding whitespace is noise and a blank value is unset.
     fn from_getter(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
         let read = |var: &str| {
@@ -306,8 +327,19 @@ impl SelfIdentity {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let service = read(Self::SERVICE_VAR);
         match (read(Self::PROJECT_VAR), read(Self::NODE_VAR)) {
-            (Some(project), Some(node)) => Ok(Some(Self { project, node })),
+            (Some(project), Some(node)) => Ok(Some(Self {
+                project,
+                node,
+                service,
+            })),
+            (None, None) if service.is_some() => anyhow::bail!(
+                "{} is set but {} and {} are not — the service names one of that project's",
+                Self::SERVICE_VAR,
+                Self::PROJECT_VAR,
+                Self::NODE_VAR
+            ),
             (None, None) => Ok(None),
             (Some(_), None) => anyhow::bail!(
                 "{} is set but {} is not — set both or neither",
@@ -358,6 +390,8 @@ impl HomelabServer {
             sessions: sessions::GrantSessions::default(),
             helper_update_opts: TOOL_UPDATE_OPTS,
             fleet: fleet::LiveFleet::default(),
+            operator_sessions: sessions::OperatorSessions::default(),
+            pending: approval::pending::PendingStore::default(),
         })
     }
 
@@ -493,7 +527,6 @@ impl HomelabServer {
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }),
             #[cfg(not(test))]
             None => Err(HlError::denied(
@@ -507,9 +540,9 @@ impl HomelabServer {
     /// caller's string), so a per-project override applies however the
     /// caller named the service.
     ///
-    /// Approval (whether a human is prompted before this write runs) is
-    /// enforced client-side and has no representation here — this only
-    /// checks whether `op` requires a non-empty `reason`.
+    /// Approval (whether a human is asked before this write runs) is
+    /// `approval`'s — this only checks whether `op` requires a non-empty
+    /// `reason`.
     fn enforce_policy(
         &self,
         op: &str,
@@ -711,9 +744,8 @@ wrote, and unlisted fields are not thereby trusted.
 A `reason` you pass to a tool is recorded in the changelog; call homelab_changelog_add only \
 for a change no tool made.
 
-Where a tool is flagged as needing approval, the client asks the user; the server has no \
-approval gate of its own. Destructive operations are irreversible: run the matching preflight \
-(for example homelab_dataset_destroy_preflight) before destroying anything.";
+A call needing approval asks the user, or answers approval_required: call homelab_approve \
+to run it once approved. Destructive operations are irreversible: run the matching preflight (for example homelab_dataset_destroy_preflight) before destroying anything.";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -1546,7 +1578,8 @@ struct SanoidSetParams {
     #[serde(default)]
     process_children_only: Option<bool>,
     /// Why — recorded in the changelog with the section before and after.
-    reason: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1560,7 +1593,8 @@ struct SanoidRemoveParams {
     /// The `sha256` the last `homelab_sanoid_get` returned.
     expected_sha256: String,
     /// Why — recorded in the changelog with the section that was removed.
-    reason: String,
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1732,7 +1766,8 @@ struct DockerExecParams {
     /// the container may keep running.
     #[serde(default)]
     max_output_bytes: Option<u32>,
-    /// Why. Required unless server.yaml turns require_reason off for docker.exec; recorded in the changelog.
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1773,7 +1808,8 @@ struct ComposeRunParams {
     /// 1 to 16777216 (default 1048576); the node then removes the container.
     #[serde(default)]
     max_output_bytes: Option<u32>,
-    /// Why. Required unless server.yaml turns require_reason off for compose.oneshot; recorded in the changelog.
+    /// Why. Required where server.yaml's require_reason asks for one (for a
+    /// grant, always); recorded in the changelog.
     #[serde(default)]
     reason: Option<String>,
 }
@@ -1808,28 +1844,16 @@ struct LockStatusParams {
     datasets: Vec<String>,
 }
 
-/// The `_meta` that marks a tool as always requiring a human.
-///
-/// Claude Code shows this tool's permission prompt on **every** call — in
-/// `acceptEdits`, `auto` and `bypassPermissions` modes alike — offers no
-/// "don't ask again", and does not let an allow rule suppress it. In
-/// `dontAsk` mode the call is denied rather than prompted. It requires Claude
-/// Code v2.1.199 or later; older clients ignore it and apply their standard
-/// permission flow, which the server cannot detect or enforce.
-///
-/// There is no server-side approval gate, so this is the only thing keeping a
-/// human in the loop on the operations that carry it. See
-/// `docs/decisions/service-account-secrets-and-client-approval.md` §3.
-///
-/// This is a tool's default. A grant's `approval` map can set or clear it in
-/// the tool list served to that grant ([`advertise_approval`]).
-fn requires_user_interaction() -> rmcp::model::Meta {
-    let mut meta = serde_json::Map::new();
-    meta.insert(
-        REQUIRES_USER_INTERACTION.to_string(),
-        serde_json::Value::Bool(true),
-    );
-    rmcp::model::Meta(meta)
+/// `homelab_approve`'s arguments: the `approval_required` answer's
+/// `data.approval_id` and `data.summary`, exactly as given.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct ApproveParams {
+    /// The held call's id (`data.approval_id`).
+    approval_id: String,
+    /// The summary the server built (`data.summary`), byte for byte: it is
+    /// what the user is shown and approves.
+    summary: String,
 }
 
 // ---------------------------------------------------------------------------
@@ -1996,8 +2020,9 @@ struct ComposeLifecycleParams {
     /// (default false). Refused for any other operation.
     #[serde(default)]
     pull: bool,
-    /// Human-readable reason for the operation.  Required for `up`; for any
-    /// operation, a reason is written as a changelog entry on success.
+    /// Human-readable reason for the operation, written as a changelog entry
+    /// on success. Required where server.yaml's require_reason asks for one
+    /// (for a grant, always).
     #[serde(default)]
     reason: Option<String>,
     /// `false` writes no changelog entry for this call (the response's
@@ -2027,7 +2052,8 @@ struct ComposeRemoveParams {
     #[serde(default)]
     services: Vec<String>,
     /// Human-readable reason, written as a changelog entry on success.
-    /// Required for `down`.
+    /// Required where server.yaml's require_reason asks for one (for a
+    /// grant, always).
     #[serde(default)]
     reason: Option<String>,
     /// `false` writes no changelog entry for this call (the response's
@@ -2220,9 +2246,9 @@ impl HomelabServer {
     /// Image-staleness check for one service.
     ///
     /// Read-only, and therefore deliberately its own tool rather than another
-    /// `homelab_compose` operation: `homelab_compose` prompts for approval
-    /// client-side, and putting a read behind that prompt would force one just
-    /// to *look* at whether an update is pending.  It asks the node's helper
+    /// `homelab_compose` operation: `homelab_compose` can ask for approval,
+    /// and putting a read behind that would force a prompt just to *look* at
+    /// whether an update is pending.  It asks the node's helper
     /// only `compose.ps` / `docker.container_inspect` /
     /// `docker.image_inspect`, and (with `registry`) the image's registry for
     /// its manifest, from this server.
@@ -2500,8 +2526,7 @@ impl HomelabServer {
                        blocker of \
                        homelab_dataset_destroy_preflight stands (`conflict`, reason \
                        `blocked`, `data.blockers`); nothing is remediated for you, and \
-                       `release_holds` is `invalid_input`.",
-        meta = requires_user_interaction()
+                       `release_holds` is `invalid_input`."
     )]
     async fn homelab_dataset_destroy(
         &self,
@@ -3086,8 +3111,7 @@ impl HomelabServer {
                        that is empty or holds ' \\ NUL CR LF, a file with a repeated key or an \
                        unclosed quote, or a key whose current value spans lines. \
                        Returns secret_backend_unavailable if no service-account token is \
-                       configured.",
-        meta = requires_user_interaction()
+                       configured."
     )]
     async fn homelab_secret_set(
         &self,
@@ -3335,8 +3359,7 @@ impl HomelabServer {
                        (`stale_read` otherwise). kind `dir` (op dir.remove): a directory with \
                        any entry is refused (`conflict`, reason `not_empty`), as are a project \
                        directory holding a compose file and a mountpoint; read_sha256 is \
-                       refused.",
-        meta = requires_user_interaction()
+                       refused."
     )]
     async fn homelab_file_remove(
         &self,
@@ -3497,9 +3520,9 @@ impl HomelabServer {
                        destination that exists is refused (`conflict`, reason `exists`). Takes \
                        the project lock and a `pre-` snapshot first, as a write does. Refuses \
                        a file with more than one hard link, a move to another filesystem, a \
-                       secret path on either side, and a destination named as a compose or env \
-                       file (`denied`, rule `validated_name`: write such a file with \
-                       homelab_file_write, which validates it). Moving a compose file of the \
+                       secret path on either side. A destination named as a compose or env \
+                       file gets the validation a write there would (`validation_failed`, \
+                       nothing moved). Moving a compose file of the \
                        project away is allowed and reported in `warnings` \
                        (`compose_file_removed`)."
     )]
@@ -3633,11 +3656,9 @@ impl HomelabServer {
                        value it has. A grant may change only compression, recordsize, atime, \
                        relatime, quota, refquota, xattr and acltype. Returns the property \
                        before and after (value and source), so the change can be undone with \
-                       this tool. Flagged for user approval, which the client enforces (the \
-                       server has no approval gate): a reservation or quota can starve other \
+                       this tool. Asks for the user's approval: a reservation or quota can starve other \
                        datasets, sharenfs exports data to the network, and a user property \
-                       can switch other tooling off.",
-        meta = requires_user_interaction()
+                       can switch other tooling off."
     )]
     async fn homelab_dataset_set(
         &self,
@@ -3796,15 +3817,12 @@ impl HomelabServer {
                        `sanoid_check`, sanoid's output in `data.stderr`). Needs sanoid 2.1.0 or newer on the node (`unavailable`, reason \
                        `sanoid_too_old` or `sanoid_version_unknown`). Returns the section \
                        before and after, the new `sha256_after`, and `kept_keys`. A request \
-                       that changes nothing writes nothing (`changed: false`). `reason` is \
-                       required and recorded in the changelog with the section before and \
-                       after. The dataset must exist on the node. A grant may set \
+                       that changes nothing writes nothing (`changed: false`). A `reason` is \
+                       recorded in the changelog with the section before and after. The dataset must exist on the node. A grant may set \
                        `use_template`, `autosnap` and `autoprune` only, and not on a section \
                        that already has `recursive`, `process_children_only` or `skip_children` (a set would \
-                       drop it): `forbidden_by_grant`. Flagged for user approval, which the client enforces (the \
-                       server has no approval gate): turning snapshots or pruning off \
-                       or on changes what is kept.",
-        meta = requires_user_interaction()
+                       drop it): `forbidden_by_grant`. Asks for the user's approval: turning snapshots or pruning off \
+                       or on changes what is kept."
     )]
     async fn homelab_sanoid_set(
         &self,
@@ -3812,7 +3830,7 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "sanoid.set";
         let result = async {
-            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
             self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
@@ -3844,7 +3862,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_set_of(&auth, &req).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -3864,11 +3882,9 @@ impl HomelabServer {
                        Everything else in the file is kept byte for byte; the result is \
                        checked by sanoid before it replaces the file atomically (as for \
                        homelab_sanoid_set). Returns the section that was removed, the new \
-                       `sha256_after` and `kept_keys`. `reason` is required and recorded in \
-                       the changelog with the removed section. Flagged for user approval, \
-                       which the client enforces (the server has no approval gate): the \
-                       dataset may start or stop being snapshotted and pruned.",
-        meta = requires_user_interaction()
+                       `sha256_after` and `kept_keys`. A `reason` is recorded in the \
+                       changelog with the removed section. Asks for the user's approval: \
+                       the dataset may start or stop being snapshotted and pruned."
     )]
     async fn homelab_sanoid_remove(
         &self,
@@ -3876,7 +3892,7 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         const OP: &str = "sanoid.remove";
         let result = async {
-            self.enforce_policy(OP, None, Some(p.reason.as_str()))?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
             self.zfs_only(&Self::caller()?, OP, &p.dataset, p.node.as_deref())
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
@@ -3892,7 +3908,7 @@ impl HomelabServer {
                 .await?;
             let out = self.sanoid_remove_of(&auth, &p.expected_sha256).await?;
             let changelog = self
-                .sanoid_changelog(OP, &auth, &dataset, &out, &p.reason)
+                .sanoid_changelog(OP, &auth, &dataset, &out, p.reason.as_deref())
                 .await;
             Ok(node_body(&auth.node, &out, Some(changelog)))
         }
@@ -3910,8 +3926,7 @@ impl HomelabServer {
                        destroy_later is true, and then \
                        they must all be `pre-*`, unheld and uncloned. Containers using the \
                        dataset are not stopped or restarted — that is the caller's decision. \
-                       A successful rollback with a `reason` is recorded in the changelog.",
-        meta = requires_user_interaction()
+                       A successful rollback with a `reason` is recorded in the changelog."
     )]
     async fn homelab_dataset_rollback(
         &self,
@@ -4073,8 +4088,7 @@ impl HomelabServer {
                        btrfs node name the snapshot by its path, \
                        `<subvolume>/.snapshots/pre-...`: it must be a read-only snapshot of \
                        that subvolume, and nothing may mount or use it (`conflict`, reason \
-                       `blocked`); `release_hold` is `invalid_input`.",
-        meta = requires_user_interaction()
+                       `blocked`); `release_hold` is `invalid_input`."
     )]
     async fn homelab_snapshot_destroy(
         &self,
@@ -4175,8 +4189,7 @@ impl HomelabServer {
                        images only, or with unused_older_than_hours every unused image older \
                        than that. IRREVERSIBLE (a removed image must be pulled or rebuilt). \
                        Images only — never containers, volumes or networks. Returns the \
-                       deleted and untagged references and the space reclaimed.",
-        meta = requires_user_interaction()
+                       deleted and untagged references and the space reclaimed."
     )]
     async fn homelab_docker_image_prune(
         &self,
@@ -4219,8 +4232,7 @@ impl HomelabServer {
                        `update` section, else `unavailable`; an unverifiable release is \
                        `validation_failed`; a node marked `helper: false` is `not_found`. \
                        Needs approval. The helper restarts: the version is the one to expect \
-                       after.",
-        meta = requires_user_interaction()
+                       after."
     )]
     async fn homelab_helper_update(
         &self,
@@ -4287,8 +4299,8 @@ impl HomelabServer {
                        through the node helper. `argv` is an array, never a shell string: for \
                        a pipeline pass [\"sh\", \"-c\", \"...\"]. `service` is matched exactly \
                        (never a substring) to one compose service, then to its one running \
-                       container; a stopped service is not_found. Unknown arguments are refused. Requires \
-                       a reason, auto-logged as a changelog entry naming the container and \
+                       container; a stopped service is not_found. Unknown arguments are refused. A \
+                       reason is auto-logged as a changelog entry naming the container and \
                        the program (argv[0]) only. Returns exit_code, stdout, stderr, timed_out, \
                        truncated, redactions and duration_ms; a non-zero exit is a result, not \
                        an error. The run is killed at timeout_secs (default 60) or once stdout \
@@ -4319,6 +4331,8 @@ impl HomelabServer {
                 .exec_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&container.0.project), p.reason.as_deref())?;
+            self.approve_exec(&principal, &inv, &container, &p.argv)
+                .await?;
             // The run, its changelog entry (also for a failed call that may
             // have run) and the response body are the CLI's too.
             node_ops::run_recorded_exec(
@@ -4350,8 +4364,8 @@ impl HomelabServer {
                        must pass the same bind and capability checks as `up` (bind_denied \
                        otherwise; nothing runs). The image is never pulled: pull first with \
                        homelab_compose `pull`. Dependencies are not started. Takes the \
-                       project lock for the run. Unknown arguments are refused. Requires a \
-                       reason, auto-logged as a changelog entry naming the project, service \
+                       project lock for the run. Unknown arguments are refused. A reason is \
+                       auto-logged as a changelog entry naming the project, service \
                        and the program (argv[0]) only. Returns exit_code, stdout, stderr, \
                        timed_out, truncated, redactions, container_left and duration_ms; a \
                        non-zero exit is a result, not an error. The run is killed at \
@@ -4385,6 +4399,8 @@ impl HomelabServer {
                 .oneshot_target(&principal, OP, &p.service, p.node.as_deref())
                 .await?;
             self.enforce_policy(OP, Some(&project.0.project), p.reason.as_deref())?;
+            self.approve_oneshot(&principal, &project.0, compose_service.as_str(), &p.argv)
+                .await?;
             node_ops::run_recorded_exec(
                 &self.cfg,
                 &self.state_git(),
@@ -4493,6 +4509,36 @@ impl HomelabServer {
         reply(result)
     }
 
+    /// `homelab_approve`: served by `call_tool`, which takes the held call
+    /// and replays it (`approval::HomelabServer::take_approved`) before the
+    /// router is reached. This body answers only a call that bypassed that.
+    #[tool(
+        name = "homelab_approve",
+        description = "Run a call that answered `approval_required`, once the user approves it. \
+                       Pass that answer's `data.approval_id` and `data.summary` exactly as \
+                       given: the user is shown the summary and approves it, and a summary \
+                       that differs by one byte is `approval_mismatch`. The held call runs as \
+                       it was made (its target resolved again) and this call answers what it \
+                       answers. A held call is used once, by the caller and in the MCP session \
+                       that made it, within the server's `pending_ttl` (default 5 minutes): \
+                       after that, or after a server restart, the answer is `approval_expired` \
+                       and the call must be redone. If what the call would do changed since it \
+                       was held, the answer is `approval_stale` and nothing runs. Listed only \
+                       in sessions whose approval gate is approve_tool."
+    )]
+    async fn homelab_approve(&self, Parameters(p): Parameters<ApproveParams>) -> Json<ToolOutput> {
+        error!(
+            approval_id = %p.approval_id,
+            summary_bytes = p.summary.len(),
+            "homelab_approve reached the tool router: it is served by call_tool"
+        );
+        Json(ToolOutput::err(&HlError::ApprovalUnavailable {
+            reason: "no_session",
+            message: "homelab_approve is served only through an MCP session".to_string(),
+            config: None,
+        }))
+    }
+
     #[tool(
         name = "homelab_compose",
         description = "Run a docker compose operation (up/start/stop/restart/pull/rebuild/kill) \
@@ -4507,9 +4553,9 @@ impl HomelabServer {
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
-                       refused for any other operation. `up` \
-                       requires a reason; a reason given for any operation is auto-logged as \
-                       a changelog entry on success. To bring a service down or remove its \
+                       refused for any other operation. A \
+                       reason given for any operation is auto-logged as a changelog entry on \
+                       success. To bring a service down or remove its \
                        containers or images, use homelab_compose_remove. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: it may still be \
@@ -4556,7 +4602,7 @@ impl HomelabServer {
         description = "Take a service's compose project down or remove parts of it. operation \
                        `down` (op compose.down) runs `docker compose down`: it stops and removes \
                        the project's containers and networks; images and volumes are kept; it \
-                       requires a reason and refuses `services`. operation `rm` (op compose.rm) \
+                       refuses `services`. operation `rm` (op compose.rm) \
                        runs `docker compose rm -f`: it removes STOPPED containers (all of the \
                        project's, or only the named `services`) and keeps volumes. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
@@ -4566,8 +4612,7 @@ impl HomelabServer {
                        auto-logged as a changelog entry on success. Sends MCP progress \
                        notifications while it runs when the request carries a progress token. A \
                        client-side timeout does not mean the operation failed: check \
-                       homelab_status before retrying.",
-        meta = requires_user_interaction()
+                       homelab_status before retrying."
     )]
     async fn homelab_compose_remove(
         &self,
@@ -4881,7 +4926,7 @@ impl HomelabServer {
         settle(self.report_status(p).await)
     }
 
-    // ---- administration (operator with hlctrl:grants only; see admin.rs) ----
+    // ---- administration (OAuth operators only; see admin.rs) ----
 
     #[tool(
         name = "homelab_grant_create",
@@ -4893,9 +4938,8 @@ impl HomelabServer {
                        op, and homelab_grant_validate checks a draft without minting. Every \
                        node, project, container, root and dataset it names must exist now. \
                        Give exactly one of ttl_minutes (1-10080) or no_expiry: true (the \
-                       grant then lasts until it is revoked). Requires an operator OAuth \
-                       token with scope hlctrl:grants.",
-        meta = requires_user_interaction()
+                       grant then lasts until it is revoked). Requires an operator signed \
+                       in with OAuth."
     )]
     async fn homelab_grant_create(
         &self,
@@ -4908,7 +4952,7 @@ impl HomelabServer {
         name = "homelab_grant_list",
         description = "List grants, newest first: active ones, or all with include_inactive, \
                        each with its latest status report. Never returns token material. \
-                       Requires scope hlctrl:grants."
+                       Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_list(
         &self,
@@ -4920,7 +4964,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_show",
         description = "Show one grant by id, whatever its status, with its last 20 status \
-                       reports. Never returns token material. Requires scope hlctrl:grants."
+                       reports. Never returns token material. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_show(
         &self,
@@ -4932,8 +4976,7 @@ impl HomelabServer {
     #[tool(
         name = "homelab_grant_revoke",
         description = "Revoke a grant; its token stops working on the next request. Revoking \
-                       a revoked grant changes nothing. Requires scope hlctrl:grants.",
-        meta = requires_user_interaction()
+                       a revoked grant changes nothing. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_revoke(
         &self,
@@ -4946,8 +4989,7 @@ impl HomelabServer {
         name = "homelab_grant_extend",
         description = "Move an active grant's expiry later by by_minutes (the new expiry at \
                        most 7 days from now). A grant without an expiry has none to move \
-                       (no_expiry). Requires scope hlctrl:grants.",
-        meta = requires_user_interaction()
+                       (no_expiry). Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_extend(
         &self,
@@ -4966,8 +5008,7 @@ impl HomelabServer {
                        by the server to the stored spec; expected_spec_hash optional). A grant \
                        whose spec has changed since is refused (spec_changed). The result is \
                        validated and checked as for homelab_grant_create; \
-                       homelab_grant_validate previews it. Requires scope hlctrl:grants.",
-        meta = requires_user_interaction()
+                       homelab_grant_validate previews it. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_update(
         &self,
@@ -4982,7 +5023,7 @@ impl HomelabServer {
                        target type and its fields, every grantable op with its tool, the target \
                        types a rule listing it may name and its default approval, the patch \
                        shape, value grammars, limits and refusal codes, with a schema_hash \
-                       that changes when any of it does. Requires scope hlctrl:grants."
+                       that changes when any of it does. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_schema(
         &self,
@@ -4999,7 +5040,7 @@ impl HomelabServer {
                        nothing. Answers ok: false with the refusal those tools would give \
                        (code, message, index), or ok: true with the spec they would store, its \
                        spec_hash, the rules added and removed, the approval changes and a \
-                       plain-language description. Requires scope hlctrl:grants."
+                       plain-language description. Requires an operator signed in with OAuth."
     )]
     async fn homelab_grant_validate(
         &self,
@@ -5013,7 +5054,7 @@ impl HomelabServer {
         description = "Read the audit log, newest first: one row per tool call (principal, \
                        tool, op, resolved target, allow/deny, reason) and per forge request \
                        a sandbox sidecar reported. Filters: principal, tool, since; paged by \
-                       before_id. Requires scope hlctrl:grants."
+                       before_id. Requires an operator signed in with OAuth."
     )]
     async fn homelab_audit_list(
         &self,
@@ -5095,24 +5136,39 @@ fn grant_changelog_opt_out(
 }
 
 /// The `_meta` key of the client-side approval flag.
+///
+/// Claude Code shows a flagged tool's permission prompt on **every** call — in
+/// `acceptEdits`, `auto` and `bypassPermissions` modes alike — offers no
+/// "don't ask again", and does not let an allow rule suppress it. In
+/// `dontAsk` mode, and headless, the call is denied rather than prompted. It
+/// requires Claude Code v2.1.199 or later; older clients ignore it.
 const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 
-/// Set or clear `tool`'s approval flag for `principal`: what a grant's spec
-/// resolves for the tool ([`grants::GrantSpec::advertises_approval`]: its
-/// rules' overrides, then its `approval` map), otherwise the tool's
-/// compiled-in default, which an operator always gets.
-fn advertise_approval(tool: &mut rmcp::model::Tool, principal: &Principal) {
-    let Principal::Grant(g) = principal else {
-        return;
+/// Set or clear `tool`'s approval flag, as advertised to `principal` in a
+/// session with gate `selected` that declared `view`.
+///
+/// - A grant: what its spec resolves for the tool
+///   ([`grants::GrantSpec::advertises_approval`]: its rules' overrides, then
+///   its `approval` map) over the base `approval.tools` sets (flagged when
+///   the tool's mode is `always`). Tenants never meet a server gate, so the
+///   flag is all there is.
+/// - An operator: flagged when the tool's mode is `always` and the
+///   session's client asks on the flag (`approval::operator_flag`, F7);
+///   `homelab_approve` in an `approve_tool` session.
+fn advertise_approval(
+    tool: &mut rmcp::model::Tool,
+    principal: &Principal,
+    cfg: &approval::config::ApprovalSection,
+    selected: &approval::gate::Selected,
+    view: &approval::gate::SessionView,
+) {
+    let required = match principal {
+        Principal::Grant(g) => g.spec.advertises_approval(
+            &tool.name,
+            cfg.tool_mode(&tool.name) == approval::ToolMode::Always,
+        ),
+        Principal::Operator { .. } => approval::operator_flag(&tool.name, cfg, selected, view),
     };
-    let default_required = tool
-        .meta
-        .as_ref()
-        .is_some_and(|m| m.0.get(REQUIRES_USER_INTERACTION) == Some(&Value::Bool(true)));
-    let required = g.spec.advertises_approval(&tool.name, default_required);
-    if required == default_required {
-        return;
-    }
     if required {
         tool.meta
             .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
@@ -5274,17 +5330,30 @@ impl HomelabServer {
 impl HomelabServer {
     /// Whether `principal` sees `tool` in its tool list and may call it,
     /// and if not, why. A tool that needs the state database needs the
-    /// state directory; a tool with a required scope ([`ops::ToolOps::scope`],
-    /// the administration tools' [`principal::GRANT_SCOPE`]), an operator
-    /// whose OAuth token carries it, which no grant, static token or
-    /// unauthenticated caller does; an infra-issue tool, the Gitea
+    /// state directory; an administration tool ([`ops::ToolOps::admin`]), an
+    /// operator signed in with OAuth, which no grant, static token or
+    /// unauthenticated caller is; an infra-issue tool, the Gitea
     /// configuration; a grant-only tool, a grant; a storage tool
     /// ([`ops::ToolOps::fs_need`]), an enabled node whose filesystem has its
     /// capability. Otherwise an operator sees
     /// every tool, and a grant the tools whose ops one of its allow rules
     /// lists, and `homelab_usage`, which every grant sees
     /// ([`ops::grant_sees`]).
-    fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
+    ///
+    /// `homelab_approve` is seen only by an operator whose session gate
+    /// (`selected`) is `approve_tool`; with no session, by no one.
+    fn tool_visibility_in(
+        &self,
+        principal: &Principal,
+        tool: &str,
+        selected: Option<&approval::gate::Selected>,
+    ) -> Result<(), &'static str> {
+        if tool == approval::APPROVE_TOOL
+            && !(matches!(principal, Principal::Operator { .. })
+                && selected.is_some_and(|s| s.kind == approval::GateKind::ApproveTool))
+        {
+            return Err("homelab_approve is listed only in sessions whose gate is approve_tool");
+        }
         let entry = ops::for_tool(tool);
         if entry.is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
             return Err("infra issues are not configured");
@@ -5297,10 +5366,8 @@ impl HomelabServer {
         if entry.is_some_and(|e| e.needs_store) && self.store.is_none() {
             return Err("the state directory is not configured");
         }
-        if let Some(scope) = entry.and_then(|e| e.scope)
-            && !principal.has_scope(scope)
-        {
-            return Err(principal::scope_refusal(scope));
+        if entry.is_some_and(|e| e.admin) && !principal.is_oauth_operator() {
+            return Err(principal::ADMIN_REFUSAL);
         }
         match principal {
             Principal::Operator { .. } if entry.is_some_and(|e| e.grant_only) => {
@@ -5312,21 +5379,52 @@ impl HomelabServer {
         }
     }
 
-    /// The tool list `principal` is served: the tools it may call
-    /// ([`Self::tool_visibility`]), each with the approval flag advertised
-    /// to it ([`advertise_approval`]) and the deployment's description
-    /// overrides applied ([`descriptions::Descriptions::apply_tool`]).
-    fn tools_for(&self, principal: &Principal) -> Vec<rmcp::model::Tool> {
+    /// [`Self::tool_visibility_in`] outside any session.
+    #[cfg(test)]
+    fn tool_visibility(&self, principal: &Principal, tool: &str) -> Result<(), &'static str> {
+        self.tool_visibility_in(principal, tool, None)
+    }
+
+    /// The tool list `principal` is served in a session that declared
+    /// `view`: the tools it may call ([`Self::tool_visibility_in`]), each
+    /// with the approval flag advertised to it ([`advertise_approval`]) and
+    /// the deployment's description overrides applied
+    /// ([`descriptions::Descriptions::apply_tool`]).
+    fn tools_for_in(
+        &self,
+        principal: &Principal,
+        view: &approval::gate::SessionView,
+    ) -> Vec<rmcp::model::Tool> {
+        let policy = self.policy.current();
+        let cfg = policy.approval();
+        let selected = approval::gate::select(principal.client_id(), view, &cfg.gate);
         Self::tool_router()
             .list_all()
             .into_iter()
-            .filter(|t| self.tool_visibility(principal, &t.name).is_ok())
+            .filter(|t| {
+                self.tool_visibility_in(principal, &t.name, Some(&selected))
+                    .is_ok()
+            })
             .map(|mut t| {
-                advertise_approval(&mut t, principal);
+                advertise_approval(&mut t, principal, cfg, &selected, view);
                 self.descriptions.apply_tool(&mut t);
                 t
             })
             .collect()
+    }
+
+    /// [`Self::tools_for_in`] in an interactive Claude Code session (form
+    /// elicitation declared, `clientInfo.name` `claude-code`): under the
+    /// default policy every `always` tool keeps its flag.
+    #[cfg(test)]
+    fn tools_for(&self, principal: &Principal) -> Vec<rmcp::model::Tool> {
+        self.tools_for_in(
+            principal,
+            &approval::gate::SessionView {
+                client_name: Some("claude-code".to_string()),
+                form_elicitation: true,
+            },
+        )
     }
 }
 
@@ -5336,8 +5434,13 @@ impl HomelabServer {
 /// and a call is refused before its tool runs when the caller may not call it
 /// at all. The tool itself then resolves its target and asks
 /// [`HomelabServer::authorize`] before acting, with the principal scoped
-/// around it ([`principal::scope`]). Whether a call is let through never
-/// depends on the approval flags, which only the client acts on.
+/// around it ([`principal::scope`]).
+///
+/// An operator's call of an `always` tool is gated here, before the tool
+/// runs, unless the session's client asks on the flag (`approval`, F7);
+/// `homelab_approve` is served here too: it takes the held call and replays
+/// it in place of itself. The other gate points are inside the tools that
+/// resolve what they ask about first (`approval::HANDLER_GATED`).
 ///
 /// Every call, let through or refused, leaves one audit row when the state
 /// directory is configured ([`audit`]).
@@ -5384,9 +5487,44 @@ impl rmcp::ServerHandler for HomelabServer {
         };
         self.record_session(&principal, &context);
         let audit = self.audit_log();
+        let session = sessions::session_id(&context).map(str::to_owned);
+        let view = approval::gate::SessionView::of(&context.peer);
+        let selected = approval::gate::select(
+            principal.client_id(),
+            &view,
+            &self.policy.current().approval().gate,
+        );
+        // `homelab_approve` answers for the call it runs: the held call
+        // replaces it, under the approval it was given.
+        let mut request = request;
+        let mut pre_approved = None;
+        if request.name == approval::APPROVE_TOOL {
+            if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
+                if let Some(audit) = &audit {
+                    audit
+                        .record(audit::AuditRecord::refused(&principal, &request.name, why))
+                        .await;
+                }
+                return Err(rmcp::ErrorData::invalid_params("tool not found", None));
+            }
+            match self
+                .take_approved(&principal, session.as_deref(), request.arguments.as_ref())
+                .await
+            {
+                Ok((held, pre)) => {
+                    request = held;
+                    pre_approved = Some(pre);
+                }
+                Err(e) => {
+                    return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                        Json(ToolOutput::err(&e)),
+                    );
+                }
+            }
+        }
         // A tool the caller does not see does not exist for it: the same
         // answer as an unknown tool name, given before anything resolves.
-        if let Err(why) = self.tool_visibility(&principal, &request.name) {
+        if let Err(why) = self.tool_visibility_in(&principal, &request.name, Some(&selected)) {
             if let Some(audit) = &audit {
                 audit
                     .record(audit::AuditRecord::refused(&principal, &request.name, why))
@@ -5419,17 +5557,52 @@ impl rmcp::ServerHandler for HomelabServer {
         let tool = request.name.to_string();
         // A long tool reports progress when the client asked for it.
         let progress = progress::from_context(&context, &tool);
-        let session = sessions::session_id(&context).map(str::to_owned);
-        let mut completion = CallCompletion::start(&tool, session);
+        let mut completion = CallCompletion::start(&tool, session.clone());
         // The session ends after `keepalive::SESSION_IDLE` without traffic,
-        // and most tools send none while they run: ping for as long as this
-        // call lasts, or a slow one loses its response.
+        // and most tools send none while they run (or wait on the human's
+        // answer): ping for as long as this call lasts, or a slow one loses
+        // its response.
         let _in_flight = keepalive::InFlight::start(context.peer.clone());
         let cancel = context.ct.clone();
+        let call_ctx = Arc::new(approval::CallCtx {
+            asker: Arc::new(approval::elicit::PeerAsker(context.peer.clone())),
+            session,
+            view,
+            request: request.clone(),
+            pre_approved,
+            approved: std::sync::atomic::AtomicBool::new(false),
+        });
+        // An `always` tool asks before it runs, whatever it would resolve to.
+        if !approval::HANDLER_GATED.contains(&tool.as_str()) {
+            let req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
+            let gated = approval::scope(
+                Arc::clone(&call_ctx),
+                self.require_approval(&principal, req),
+            )
+            .await;
+            if let Err(e) = gated {
+                completion.finish(false, cancel.is_cancelled());
+                if let Some(audit) = &audit {
+                    audit
+                        .record(audit::AuditRecord::refused(
+                            &principal,
+                            &tool,
+                            "not approved: the call did not run",
+                        ))
+                        .await;
+                }
+                return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                    Json(ToolOutput::err(&e)),
+                );
+            }
+        }
         let call = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
-        let (result, notes) = audit::collect(principal::scope(
-            principal.clone(),
-            progress::scope(progress, router.call(call)),
+        let (result, notes) = audit::collect(approval::scope(
+            call_ctx,
+            principal::scope(
+                principal.clone(),
+                progress::scope(progress, router.call(call)),
+            ),
         ))
         .await;
         let result = result.map(|mut r| {
@@ -5464,8 +5637,9 @@ impl rmcp::ServerHandler for HomelabServer {
             ));
         };
         self.record_session(principal, &context);
+        let view = approval::gate::SessionView::of(&context.peer);
         Ok(rmcp::model::ListToolsResult {
-            tools: self.tools_for(principal),
+            tools: self.tools_for_in(principal, &view),
             meta: None,
             next_cursor: None,
         })
@@ -5522,18 +5696,21 @@ impl rmcp::ServerHandler for HomelabServer {
 }
 
 impl HomelabServer {
-    /// Record the MCP session of a grant principal's request, for
-    /// `notifications/tools/list_changed` ([`sessions`]). An operator's
-    /// session, or a request with no session id, is not recorded.
+    /// Record the MCP session of a request, for
+    /// `notifications/tools/list_changed` ([`sessions`]): a grant's under
+    /// its grant, an operator's apart. A request with no session id is not
+    /// recorded.
     fn record_session(
         &self,
         principal: &Principal,
         context: &rmcp::service::RequestContext<rmcp::RoleServer>,
     ) {
-        if let Principal::Grant(g) = principal
-            && let Some(session) = sessions::session_id(context)
-        {
-            self.sessions.record(&g.id, session, &context.peer);
+        let Some(session) = sessions::session_id(context) else {
+            return;
+        };
+        match principal {
+            Principal::Grant(g) => self.sessions.record(&g.id, session, &context.peer),
+            Principal::Operator { .. } => self.operator_sessions.record(session, &context.peer),
         }
     }
 }
@@ -6760,10 +6937,8 @@ async fn main() -> anyhow::Result<()> {
     )
     .await?;
 
-    // Approval policy: which operations need a reason, from
-    // `server.yaml` in the config clone. Approval itself (whether a
-    // human is prompted before a write runs) is enforced client-side and has
-    // no representation here. A file that is absent starts the server on its
+    // The server policy: which operations need a reason and how an
+    // operator's call is approved, from `server.yaml` in the config clone. A file that is absent starts the server on its
     // last-good copy in the state directory when one was ever loaded, else on
     // the built-in defaults (logged); one that does not parse or read stops
     // the server here, while at run time (a push) it would keep the previous
@@ -6829,8 +7004,9 @@ async fn main() -> anyhow::Result<()> {
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     );
 
-    // Identity of the compose project hosting this server, so compose tools can
-    // refuse to act on it. A half-set pair aborts startup rather than silently
+    // Identity of the compose project hosting this server, so the tools can
+    // refuse a grant's call on it and ask an admin's approval. A half-set
+    // pair, or a service without them, aborts startup rather than silently
     // leaving the guard off.
     let self_identity = SelfIdentity::from_getter(|v| std::env::var(v).ok())
         .context("invalid self-identity configuration")?;
@@ -6838,12 +7014,18 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => info!(
             project = %id.project,
             node = %id.node,
-            "compose operations, docker exec and compose one-shots on this server's own \
-             project will be refused"
+            service = id.service.as_deref().unwrap_or("<unset>"),
+            "calls on this server's own project are refused for grants and ask an admin's \
+             approval; lifecycle verbs on {} are refused for every caller",
+            if id.service.is_some() {
+                "the server's own service"
+            } else {
+                "the project (HLCTRL_MCP_SELF_SERVICE is unset)"
+            }
         ),
         None => warn!(
             "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
-             will not refuse compose operations on its own project, nor homelab_docker_exec \
+             will not guard compose operations on its own project, nor homelab_docker_exec \
              into its own containers or homelab_compose_run in its services (a command \
              there runs with this server's credentials and secrets)"
         ),
@@ -6991,7 +7173,8 @@ async fn main() -> anyhow::Result<()> {
         },
         server.audit.clone(),
     )
-    .with_fleet(server.fleet.clone(), server.sessions.clone());
+    .with_fleet(server.fleet.clone(), server.sessions.clone())
+    .with_operator_sessions(server.operator_sessions.clone());
     let health_state = Arc::new(
         health_state
             .with_last_apply(propagator.last_apply())
@@ -8362,21 +8545,14 @@ mod tests {
             None => "none".to_string(),
             Some(Principal::Grant(g)) => format!("grant:{}:{}", g.id, g.label.as_str()),
             Some(Principal::Operator {
-                credential,
-                sub,
-                scopes,
-                ..
+                credential, sub, ..
             }) => {
                 let kind = match credential {
                     OperatorCredential::OAuth => "oauth",
                     OperatorCredential::StaticToken => "static",
                     OperatorCredential::Unauthenticated => "unauthenticated",
                 };
-                format!(
-                    "operator:{kind}:{}:{}",
-                    sub.as_deref().unwrap_or("-"),
-                    scopes.join(" ")
-                )
+                format!("operator:{kind}:{}", sub.as_deref().unwrap_or("-"))
             }
         }
     }
@@ -8518,22 +8694,22 @@ mod tests {
         // The static token alone is the operator, with no subject or scope.
         let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-");
 
         // With nothing configured every request is admitted — except one
         // carrying a grant token.
         let open = serve(app_with_grant_route(dir.path(), &f, test_auth(None, None))).await;
         let resp = get(&open, "/mcp", &[]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(resp.text().await.unwrap(), "operator:unauthenticated:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:unauthenticated:-");
         let resp = get(&open, "/mcp", &[("Authorization", &hlg_bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::UNAUTHORIZED);
     }
 
     // An OAuth caller on the operator route becomes an operator principal
-    // carrying the token's subject and scopes.
+    // carrying the token's subject.
     #[tokio::test]
-    async fn oauth_caller_is_an_operator_with_its_subject_and_scopes() {
+    async fn oauth_caller_is_an_operator_with_its_subject() {
         let jwks = oauth_testing::spawn_jwks_server("200 OK", oauth_testing::jwks_body()).await;
         let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
         let server = serve(apply_auth_layer(
@@ -8545,10 +8721,7 @@ mod tests {
         let bearer = format!("Bearer {}", oauth_testing::valid_token());
         let resp = get(&server, "/mcp", &[("Authorization", &bearer)]).await;
         assert_eq!(resp.status(), reqwest::StatusCode::OK);
-        assert_eq!(
-            resp.text().await.unwrap(),
-            "operator:oauth:user-1:mcp:read mcp:write"
-        );
+        assert_eq!(resp.text().await.unwrap(), "operator:oauth:user-1");
     }
 
     // The grant route admits an active grant token, from either header, and
@@ -8633,7 +8806,7 @@ mod tests {
         // The operator route still takes the operator's token, and /healthz
         // stays open.
         let resp = get(&server, "/mcp", &[("Authorization", &static_bearer)]).await;
-        assert_eq!(resp.text().await.unwrap(), "operator:static:-:");
+        assert_eq!(resp.text().await.unwrap(), "operator:static:-");
         assert_eq!(
             get(&server, "/healthz", &[]).await.status(),
             reqwest::StatusCode::OK
@@ -8724,7 +8897,7 @@ mod tests {
 
         assert_eq!(
             list_tools("/mcp", TOKEN.to_string()).await,
-            "operator_static_-_"
+            "operator_static_-"
         );
         assert_eq!(
             list_tools(principal::GRANT_PATH, minted.token.expose().to_string()).await,
@@ -10077,20 +10250,15 @@ mod tests {
         assert!(h.methods().is_empty(), "{:?}", h.methods());
     }
 
-    /// `down` through `homelab_compose_remove` is op `compose.down`: its
-    /// reason is required by the policy, and with one it reaches the helper
-    /// as verb `down`.
+    /// `down` through `homelab_compose_remove` is op `compose.down`: an
+    /// admin needs no reason by default, and it reaches the helper as verb
+    /// `down`.
     #[tokio::test]
     async fn compose_remove_down_is_compose_down() {
         use hlctrl_priv::proto::method::Method;
         let (_d, server, h) = compose_server_fixture();
         let Json(out) = server
             .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
-            .await;
-        assert_eq!(out.0["error"], "reason_required", "{}", out.0);
-        assert!(h.calls_of(Method::ComposeRun).is_empty());
-        let Json(out) = server
-            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], Some("r")))
             .await;
         assert_eq!(out.0["ok"], true, "{}", out.0);
         assert_eq!(out.0["operation"], "down", "{}", out.0);
@@ -10142,8 +10310,49 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Self-target refusal (#113)
+    // Self-target: refused for a grant, behind approval for an admin
     // -----------------------------------------------------------------------
+
+    /// `fut` run as a call of `tool` in an operator session whose gate is
+    /// elicitation (a client outside `honours_flag` that declares form
+    /// elicitation), the human answering `answers` in turn; with the
+    /// summaries the human was shown.
+    async fn in_asking_session<F: std::future::Future>(
+        tool: &str,
+        answers: &[approval::elicit::Answer],
+        fut: F,
+    ) -> (F::Output, Vec<String>) {
+        let asker = Arc::new(approval::elicit::testing::FakeAsker::answering(answers));
+        let ctx = Arc::new(approval::CallCtx {
+            asker: asker.clone(),
+            session: Some("session-1".into()),
+            view: approval::gate::SessionView {
+                client_name: Some("other".into()),
+                form_elicitation: true,
+            },
+            request: rmcp::model::CallToolRequestParams::new(tool.to_string()),
+            pre_approved: None,
+            approved: std::sync::atomic::AtomicBool::new(false),
+        });
+        let out = approval::scope(ctx, fut).await;
+        let asked = asker.asked.lock().unwrap().clone();
+        (out, asked)
+    }
+
+    /// A grant whose spec is `spec`.
+    fn grant_with(spec: Value) -> Principal {
+        let now = chrono::Utc::now();
+        Principal::Grant(Arc::new(grants::Grant {
+            id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
+            label: grants::GrantLabel::parse("test").unwrap(),
+            spec: serde_json::from_value(spec).expect("spec"),
+            spec_hash: String::new(),
+            created_at: now,
+            created_by: "operator".into(),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked: None,
+        }))
+    }
 
     /// A server whose own project is `mcp-hl-ctrl` on `nodeA`, with `rows`
     /// answering the service-label discovery strategy.
@@ -10162,8 +10371,24 @@ mod tests {
         server.self_identity = Some(SelfIdentity {
             project: "mcp-hl-ctrl".into(),
             node: "nodeA".into(),
+            service: None,
         });
         (h, server)
+    }
+
+    /// Lifecycle params of `op` on `services` of the project of `mcp`.
+    fn self_lifecycle(op: ComposeLifecycleOperation, services: &[&str]) -> ComposeLifecycleParams {
+        ComposeLifecycleParams {
+            signal: None,
+            no_cache: false,
+            pull: false,
+            changelog: true,
+            service: "mcp".to_string(),
+            node: None,
+            operation: op,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: Some("test".into()),
+        }
     }
 
     fn assert_refused_without_mutation(
@@ -10179,14 +10404,17 @@ mod tests {
         );
     }
 
+    /// Without `HLCTRL_MCP_SELF_SERVICE`, every lifecycle verb on this
+    /// server's own project is refused for an admin, and nothing is asked:
+    /// the server cannot tell which service is its own.
     #[tokio::test]
     async fn compose_refuses_every_lifecycle_verb_on_own_project() {
+        use approval::elicit::Answer;
         for op in [
             ComposeLifecycleOperation::Up,
             ComposeLifecycleOperation::Start,
             ComposeLifecycleOperation::Stop,
             ComposeLifecycleOperation::Restart,
-            ComposeLifecycleOperation::Pull,
             ComposeLifecycleOperation::Rebuild,
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -10195,64 +10423,216 @@ mod tests {
                 &["nodeA"],
                 vec![compose_row("mcp-hl-ctrl", "mcp")],
             );
-            let Json(out) = server
-                .homelab_compose(Parameters(ComposeLifecycleParams {
-                    signal: None,
-                    no_cache: false,
-                    pull: false,
-                    changelog: true,
-                    service: "mcp".to_string(),
-                    node: None,
-                    operation: op,
-                    services: vec![],
-                    reason: Some("test".into()),
-                }))
-                .await;
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(op, &["web"]))),
+            )
+            .await;
             assert_refused_without_mutation(&out, &h);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("HLCTRL_MCP_SELF_SERVICE"),
+                "{}",
+                out.0
+            );
+            assert!(asked.is_empty(), "{asked:?}");
         }
     }
 
-    #[tokio::test]
-    async fn compose_down_refuses_own_project() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (h, server) = self_target_server(
-            dir.path(),
-            &["nodeA"],
-            vec![compose_row("mcp-hl-ctrl", "mcp")],
-        );
-        let Json(out) = server
-            .homelab_compose_remove(Parameters(ComposeRemoveParams {
-                changelog: true,
-                service: "mcp".to_string(),
-                node: None,
-                operation: ComposeRemoveOperation::Down,
-                services: vec![],
-                reason: Some("test".into()),
-            }))
-            .await;
-        assert_refused_without_mutation(&out, &h);
-    }
-
+    /// `down`, `rm` and `rmi` of this server's own project: refused for an
+    /// admin without the self service, and for `down`/`rmi` with it too
+    /// (they act on the whole project).
     #[tokio::test]
     async fn compose_remove_refuses_own_project() {
-        for op in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
+        use approval::elicit::Answer;
+        for (op, service) in [
+            (ComposeRemoveOperation::Down, None),
+            (ComposeRemoveOperation::Rm, None),
+            (ComposeRemoveOperation::Rmi, None),
+            (ComposeRemoveOperation::Down, Some("mcp")),
+            (ComposeRemoveOperation::Rmi, Some("mcp")),
+        ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (h, server) = self_target_server(
+            let (h, mut server) = self_target_server(
                 dir.path(),
                 &["nodeA"],
                 vec![compose_row("mcp-hl-ctrl", "mcp")],
             );
-            let Json(out) = server
-                .homelab_compose_remove(Parameters(ComposeRemoveParams {
+            if let Some(id) = server.self_identity.as_mut() {
+                id.service = service.map(str::to_string);
+            }
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[Answer::Approved, Answer::Approved],
+                server.homelab_compose_remove(Parameters(ComposeRemoveParams {
                     changelog: true,
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
                     services: vec![],
                     reason: Some("test".into()),
-                }))
-                .await;
+                })),
+            )
+            .await;
             assert_refused_without_mutation(&out, &h);
+            // The tool is `always`: its own prompt comes first, and nothing
+            // about self is asked.
+            assert!(asked.len() <= 1, "{asked:?}");
+        }
+    }
+
+    /// With the self service configured, a lifecycle verb that touches it
+    /// is refused for an admin: named, or the whole project.
+    #[tokio::test]
+    async fn compose_refuses_a_verb_on_the_servers_own_service() {
+        use approval::elicit::Answer;
+        for services in [&["mcp"][..], &[], &["web", "mcp"]] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    services,
+                ))),
+            )
+            .await;
+            assert_refused_without_mutation(&out, &h);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hlctrl compose"),
+                "{}",
+                out.0
+            );
+            assert!(asked.is_empty(), "{services:?}: {asked:?}");
+        }
+    }
+
+    /// A lifecycle verb on another service of this server's own project
+    /// asks an admin, and runs once approved; declined, nothing runs.
+    #[tokio::test]
+    async fn compose_asks_for_a_verb_on_another_service_of_own_project() {
+        use approval::elicit::Answer;
+        for (answer, runs) in [(Answer::Approved, 1), (Answer::Declined, 0)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[answer],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    &["web"],
+                ))),
+            )
+            .await;
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert!(asked[0].contains("web"), "{}", asked[0]);
+            assert_eq!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .len(),
+                runs,
+                "{}",
+                out.0
+            );
+            if runs == 0 {
+                assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            }
+        }
+    }
+
+    /// `pull` of this server's own project asks an admin, with or without
+    /// the self service; outside a session that can be asked it is
+    /// refused, never run.
+    #[tokio::test]
+    async fn compose_pull_of_own_project_asks() {
+        use approval::elicit::Answer;
+        for service in [None, Some("mcp")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = service.map(str::to_string);
+            let Json(out) = server
+                .homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Pull,
+                    &[],
+                )))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .is_empty()
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Pull,
+                    &[],
+                ))),
+            )
+            .await;
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("compose.pull"), "{}", asked[0]);
+            assert_eq!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .len(),
+                1,
+                "{}",
+                out.0
+            );
+        }
+    }
+
+    /// A grant is refused every verb on this server's own project, `pull`
+    /// included, and is never asked.
+    #[tokio::test]
+    async fn compose_refuses_a_grant_on_own_project() {
+        use approval::elicit::Answer;
+        let tenant = grant_with(json!({"allow": [{
+            "ops": ["compose.pull", "compose.restart"],
+            "target": {"type": "project", "node": "nodeA", "project": "mcp-hl-ctrl"}}]}));
+        for (op, services) in [
+            (ComposeLifecycleOperation::Pull, &[][..]),
+            (ComposeLifecycleOperation::Restart, &["web"][..]),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                principal::scope(
+                    tenant.clone(),
+                    server.homelab_compose(Parameters(self_lifecycle(op, services))),
+                ),
+            )
+            .await;
+            assert_refused_without_mutation(&out, &h);
+            assert!(asked.is_empty(), "{asked:?}");
         }
     }
 
@@ -10308,6 +10688,9 @@ mod tests {
         assert_ne!(out.0["error"], "self_target", "got: {}", out.0);
     }
 
+    /// An ambiguous name that includes this server's own project: a grant
+    /// is refused `self_target`; an admin gets the ambiguity, and nothing
+    /// runs either way.
     #[tokio::test]
     async fn compose_refuses_when_self_is_among_ambiguous_matches() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10333,7 +10716,17 @@ mod tests {
                 reason: Some("test".into()),
             }))
             .await;
-        assert_refused_without_mutation(&out, &h);
+        assert_eq!(out.0["error"], "ambiguous", "got: {}", out.0);
+        let tenant = grant_with(json!({"allow": [{"ops": ["compose.restart"],
+            "target": {"type": "node", "node": "nodeA"}}]}));
+        let mut params = self_lifecycle(ComposeLifecycleOperation::Restart, &[]);
+        params.service = "app".into();
+        let Json(out) = principal::scope(tenant, server.homelab_compose(Parameters(params))).await;
+        assert_eq!(out.0["error"], "self_target", "got: {}", out.0);
+        assert!(
+            h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -10354,9 +10747,25 @@ mod tests {
             .unwrap(),
             Some(SelfIdentity {
                 project: "mcp-hl-ctrl".into(),
-                node: "box1".into()
+                node: "box1".into(),
+                service: None,
             })
         );
+        assert_eq!(
+            SelfIdentity::from_getter(env(&[
+                ("HLCTRL_MCP_SELF_PROJECT", "mcp-hl-ctrl"),
+                ("HLCTRL_MCP_SELF_NODE", "box1"),
+                ("HLCTRL_MCP_SELF_SERVICE", " mcp "),
+            ]))
+            .unwrap(),
+            Some(SelfIdentity {
+                project: "mcp-hl-ctrl".into(),
+                node: "box1".into(),
+                service: Some("mcp".into()),
+            })
+        );
+        // The service alone names nothing.
+        assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_SERVICE", "mcp")])).is_err());
         assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_PROJECT", "p")])).is_err());
         assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_NODE", "n")])).is_err());
         // Blank counts as unset, so blank + set is still half-configured.
@@ -10436,6 +10845,8 @@ mod tests {
             // Every capability, as before an inventory is read: a test that
             // is about the fleet gate refreshes it from its inventory.
             fleet: fleet::LiveFleet::default(),
+            operator_sessions: sessions::OperatorSessions::default(),
+            pending: approval::pending::PendingStore::default(),
         }
     }
 
@@ -10495,7 +10906,6 @@ mod tests {
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }
         }
 
@@ -12585,21 +12995,68 @@ mod tests {
         assert!(mock.recorded_calls().is_empty());
     }
 
+    /// The administration tools are an OAuth operator's, whatever its
+    /// token's scopes; the static token and the unauthenticated mode name no
+    /// one and never see them.
+    #[tokio::test]
+    async fn admin_tools_are_for_oauth_operators_whatever_their_scopes() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dir.path(), Arc::new(MockSshRunner::new(vec![])));
+        server.store = Some(Arc::new(
+            store::Store::open(&dir.path().join("state"))
+                .await
+                .expect("store"),
+        ));
+        for (credential, sees) in [
+            (principal::OperatorCredential::OAuth, true),
+            (principal::OperatorCredential::StaticToken, false),
+            (principal::OperatorCredential::Unauthenticated, false),
+        ] {
+            let p = Principal::Operator {
+                credential,
+                sub: Some("me".into()),
+                client_id: None,
+            };
+            for tool in [
+                "homelab_grant_create",
+                "homelab_grant_list",
+                "homelab_audit_list",
+            ] {
+                let seen = server.tool_visibility(&p, tool);
+                assert_eq!(seen.is_ok(), sees, "{credential:?} {tool}");
+                if !sees {
+                    assert_eq!(seen, Err(principal::ADMIN_REFUSAL));
+                }
+            }
+        }
+    }
+
     // ---- approval flags ---------------------------------------------------------
 
     /// Exactly the destructive, secret-writing and property-changing
-    /// operations carry `requiresUserInteraction`, and they really reach
-    /// `tools/list`.
+    /// operations, and `homelab_dataset_share`, are `always` tools, and
+    /// they really reach an operator's `tools/list` flagged in a session
+    /// whose client asks on the flag (interactive Claude Code).
     ///
-    /// This is the whole human-in-the-loop control: there is no
-    /// server-side gate behind it. A refactor that drops the `meta` attribute
-    /// would leave `compose down` and `secret set` silently auto-approvable in
-    /// a session that allowlists the server, so the flag is asserted on the
-    /// generated tool list rather than trusted to the attribute.
-    #[test]
-    fn only_the_destructive_tools_require_user_interaction() {
-        let flagged: std::collections::BTreeSet<String> = HomelabServer::tool_router()
-            .list_all()
+    /// In such a session the flag is the gate (F7); a refactor that lost it
+    /// would leave `compose down` and `secret set` auto-approvable there, so
+    /// the flag is asserted on the served list.
+    #[tokio::test]
+    async fn only_the_destructive_tools_require_user_interaction() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let mut server = test_server(dir.path(), Arc::new(MockSshRunner::new(vec![])));
+        server.store = Some(Arc::new(
+            store::Store::open(&dir.path().join("state"))
+                .await
+                .expect("store"),
+        ));
+        let operator = Principal::Operator {
+            credential: principal::OperatorCredential::OAuth,
+            sub: None,
+            client_id: None,
+        };
+        let flagged: std::collections::BTreeSet<String> = server
+            .tools_for(&operator)
             .into_iter()
             .filter(|t| {
                 t.meta
@@ -12620,6 +13077,7 @@ mod tests {
             "homelab_helper_update",
             "homelab_file_remove",
             "homelab_dataset_set",
+            "homelab_dataset_share",
             "homelab_sanoid_set",
             "homelab_sanoid_remove",
             // Minting, revoking, extending or widening a credential.
@@ -12787,9 +13245,8 @@ mod tests {
     // ---- enforce_policy ordering -------------------------------------------
 
     /// A policy that requires a reason for an op returns `reason_required`
-    /// when none is supplied — approval itself is enforced client-side and
-    /// has no representation here, so this is the entirety of what
-    /// `enforce_policy` checks.
+    /// when none is supplied — approval is `approval`'s, so this is the
+    /// entirety of what `enforce_policy` checks.
     #[test]
     fn enforce_policy_requires_reason() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -13011,11 +13468,13 @@ nodes:
             }
         }
 
-        /// Every mutating file tool, and `homelab_secret_set`, refuses this
-        /// server's own project (`self_target`), addressed by service or by
-        /// root, before the helper changes anything; a read outside its
-        /// `secrets/` still works, and the same project on another node is
-        /// not this server.
+        /// Every mutating file tool, and `homelab_secret_set`, on this
+        /// server's own project, addressed by service or by root: an admin
+        /// outside a session that can be asked is refused
+        /// (`approval_unavailable`) and one asked runs once approved; a grant
+        /// is refused (`self_target`); before the helper changes anything. A
+        /// read outside its `secrets/` still works, and the same project on
+        /// another node is not this server.
         #[tokio::test]
         async fn file_tools_refuse_this_servers_own_project() {
             let Some(n) = FileNode::writable(layout, "") else {
@@ -13025,6 +13484,7 @@ nodes:
             n.server.self_identity = Some(SelfIdentity {
                 project: "myapp".into(),
                 node: "box4".into(),
+                service: None,
             });
             let write =
                 |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
@@ -13121,7 +13581,7 @@ nodes:
                     .await,
             ];
             for Json(out) in outs {
-                assert_eq!(out.0["error"], "self_target", "{}", out.0);
+                assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
             }
             for op in [
                 "file.write",
@@ -13146,9 +13606,47 @@ nodes:
                 .await;
             assert_eq!(out.0["content"], "a: 1\n", "{}", out.0);
 
+            // A grant is refused.
+            let tenant = grant_with(json!({"allow": [{"ops": ["file.write"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) = principal::scope(
+                tenant,
+                n.server.homelab_file_write(Parameters(write(
+                    Some("myapp"),
+                    None,
+                    "new.txt",
+                    EntryKind::File,
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(!n.app("new.txt").exists());
+
+            // An admin asked: declined, nothing changes; approved, it runs.
+            for (answer, written) in [
+                (approval::elicit::Answer::Declined, false),
+                (approval::elicit::Answer::Approved, true),
+            ] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_file_write",
+                    &[answer],
+                    n.server.homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "new.txt",
+                        EntryKind::File,
+                    ))),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+                assert_eq!(n.app("new.txt").exists(), written, "{}", out.0);
+            }
+
             n.server.self_identity = Some(SelfIdentity {
                 project: "myapp".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = n
                 .server
@@ -13460,7 +13958,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -13557,29 +14054,38 @@ nodes:
             assert!(!n.ran("file.rename"));
         }
 
-        /// A destination a write would validate is refused before any lock;
-        /// moving the compose file away goes through and says so.
+        /// A destination a write would validate gets that validation on the
+        /// content moved there: content that fails is not moved, content
+        /// that passes is; moving the compose file away goes through and
+        /// says so.
         #[tokio::test]
-        async fn file_rename_refuses_validated_names_and_reports_a_compose_file_moved_away() {
+        async fn file_rename_validates_a_validated_name_and_reports_a_compose_file_moved_away() {
             let Some(n) = FileNode::writable(layout, "") else {
                 return;
             };
-            for dest in [
-                "docker-compose.yml",
-                "conf/compose.yaml",
-                ".env",
-                "conf/x.env",
+            std::fs::write(n.app("conf/bad.yml"), "a: [1\n").unwrap();
+            std::fs::write(n.app("conf/vars"), "A=1\n").unwrap();
+            for (from, dest) in [
+                ("conf/bad.yml", "docker-compose.yml"),
+                ("conf/bad.yml", "conf/compose.yaml"),
+                ("conf/a.yml", ".env"),
+                ("conf/a.yml", "conf/x.env"),
             ] {
                 let Json(out) = n
                     .server
-                    .homelab_file_rename(Parameters(mv("conf/a.yml", dest)))
+                    .homelab_file_rename(Parameters(mv(from, dest)))
                     .await;
-                assert_eq!(out.0["error"], "denied", "{dest}: {:?}", out.0);
-                assert_eq!(out.0["rule"], "validated_name", "{dest}");
+                assert_eq!(out.0["error"], "validation_failed", "{dest}: {:?}", out.0);
                 assert!(!n.app(dest).exists(), "{dest}");
+                assert!(n.app(from).exists(), "{from}");
             }
-            assert!(n.helper.sessions().is_empty());
-            assert!(n.app("conf/a.yml").exists());
+            assert!(!n.ran("file.rename"));
+            let Json(out) = n
+                .server
+                .homelab_file_rename(Parameters(mv("conf/vars", "conf/x.env")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(n.app("conf/x.env").exists());
 
             let Json(out) = n
                 .server
@@ -13899,7 +14405,7 @@ nodes:
                 autoprune: None,
                 recursive: None,
                 process_children_only: None,
-                reason: "stop snapshots of the test dataset".into(),
+                reason: Some("stop snapshots of the test dataset".into()),
             }
         }
 
@@ -13995,25 +14501,21 @@ nodes:
                 set(&|p| p.recursive = Some("maybe".into())),
                 set(&|p| p.use_template = Some(vec!["a,b".into()])),
                 set(&|p| p.use_template = Some(vec![])),
-                set(&|p| p.reason = "   ".into()),
             ] {
                 let Json(out) = server.homelab_sanoid_set(Parameters(p)).await;
                 assert!(
-                    matches!(
-                        out.0["error"].as_str(),
-                        Some("invalid_input" | "reason_required")
-                    ),
+                    matches!(out.0["error"].as_str(), Some("invalid_input")),
                     "{:?}",
                     out.0
                 );
             }
-            for (sha, reason) in [("abc", "r"), (sanoid_sha('a').as_str(), "")] {
+            for (sha, reason) in [("abc", Some("r")), ("abc", None)] {
                 let Json(out) = server
                     .homelab_sanoid_remove(Parameters(SanoidRemoveParams {
                         dataset: "pool/app".into(),
                         node: None,
                         expected_sha256: sha.into(),
-                        reason: reason.into(),
+                        reason: reason.map(str::to_string),
                     }))
                     .await;
                 assert!(out.0.get("error").is_some(), "{:?}", out.0);
@@ -14042,7 +14544,7 @@ nodes:
                     dataset: "pool/app".into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
-                    reason: "no longer needed".into(),
+                    reason: Some("no longer needed".into()),
                 }))
                 .await;
             assert_eq!(
@@ -14091,7 +14593,7 @@ nodes:
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: sanoid_sha('a'),
-                    reason: "dataset is gone".into(),
+                    reason: Some("dataset is gone".into()),
                 })
             };
             let Json(out) = server.homelab_sanoid_remove(remove("pool/stale")).await;
@@ -15597,9 +16099,10 @@ nodes:
             );
         }
 
-        /// This server's own project is refused (`self_target`) as the
-        /// target of a generate and as either side of a copy, for an
-        /// operator too, before any secret op reaches the helper.
+        /// This server's own project, as the target of a generate and as
+        /// either side of a copy: a grant is refused (`self_target`), and an
+        /// admin is asked (outside a session that can be asked, refused),
+        /// before any secret op reaches the helper.
         #[tokio::test]
         async fn the_servers_own_project_is_refused_on_every_side() {
             for own in ["myapp", "seerr"] {
@@ -15607,23 +16110,73 @@ nodes:
                 n.server.self_identity = Some(SelfIdentity {
                     project: own.into(),
                     node: "box4".into(),
+                    service: None,
                 });
-                let Json(copy) = n
-                    .server
-                    .homelab_secret_copy(Parameters(copy_params(
+                let copy = || {
+                    n.server.homelab_secret_copy(Parameters(copy_params(
                         ("api_key", None),
                         ("api_key", None),
                     )))
-                    .await;
-                assert_eq!(copy.0["error"], "self_target", "{own}: {:?}", copy.0);
-                let mut generate = generate_params("token", None);
-                generate.service = own.into();
-                let Json(out) = n.server.homelab_secret_generate(Parameters(generate)).await;
+                };
+                let generate = || {
+                    let mut generate = generate_params("token", None);
+                    generate.service = own.into();
+                    n.server.homelab_secret_generate(Parameters(generate))
+                };
+                let mut rules = copy_rule(&["myapp", "seerr"]);
+                rules["allow"].as_array_mut().unwrap().push(json!({
+                    "ops": ["secret.generate"],
+                    "target": {"type": "project", "node": "box4", "project": own}}));
+                let tenant = grant(rules);
+                let Json(out) = principal::scope(tenant.clone(), copy()).await;
                 assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                let Json(out) = principal::scope(tenant, generate()).await;
+                assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                let Json(out) = copy().await;
+                assert_eq!(out.0["error"], "approval_unavailable", "{own}: {:?}", out.0);
+                let Json(out) = generate().await;
+                assert_eq!(out.0["error"], "approval_unavailable", "{own}: {:?}", out.0);
+                for tool in ["homelab_secret_copy", "homelab_secret_generate"] {
+                    let (Json(out), asked) =
+                        in_asking_session(tool, &[approval::elicit::Answer::Declined], async {
+                            if tool == "homelab_secret_copy" {
+                                copy().await
+                            } else {
+                                generate().await
+                            }
+                        })
+                        .await;
+                    assert_eq!(out.0["error"], "approval_declined", "{own}: {:?}", out.0);
+                    assert_eq!(asked.len(), 1, "{asked:?}");
+                    assert!(asked[0].contains("own credentials"), "{}", asked[0]);
+                }
                 assert!(!n.ran("secret.copy") && !n.ran("secret.generate"), "{own}");
                 assert!(n.helper.sessions().is_empty(), "{own}");
                 assert!(!seerr(&n, "secrets/api_key").exists());
             }
+        }
+
+        /// An admin's approved copy out of this server's own project runs.
+        #[tokio::test]
+        async fn an_approved_copy_from_the_servers_own_project_runs() {
+            let Some(mut n) = node() else { return };
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "box4".into(),
+                service: None,
+            });
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_copy",
+                &[approval::elicit::Answer::Approved],
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(seerr(&n, "secrets/api_key").exists());
         }
 
         /// A copy's audit row names both projects, never a value.
@@ -16612,11 +17165,15 @@ nodes:
         }
 
         /// `changelog: false` writes no entry and says so, whatever the
-        /// reason; a reason the policy requires (`up`) is still required
-        /// (#181).
+        /// reason; a reason the policy requires (`up`, opted in by
+        /// `server.yaml`) is still required (#181).
         #[tokio::test]
         async fn changelog_false_suppresses_the_entry_but_not_the_reason_gate() {
-            let (_d, server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let (_d, mut server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.up: {require_reason: true}}")
+                    .unwrap(),
+            );
             let mut p = restart("jellyfin");
             p.0.reason = Some("comment-only tweak".into());
             p.0.changelog = false;
@@ -16818,7 +17375,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             }
         }
 
@@ -17757,6 +18313,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
             let write = || {
                 Parameters(FileWriteParams {
@@ -17800,6 +18357,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_file_write(write()).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -17843,6 +18401,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
             let write = || {
                 Parameters(FileWriteParams {
@@ -17885,6 +18444,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_file_write(write()).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -18545,7 +19105,7 @@ nodes:
             use hlctrl_priv::proto::stream::{STREAM_ERR, STREAM_OUT};
             let (d, server, h) = authelia();
             // `docker.exec` is preceded by a read of the container's env.
-            h.with_container_env(&[]);
+            h.with_container_env(&[]).with_container_privileged(false);
             h.on_ctx::<DockerExec, _>(move |ctx, _| {
                 ctx.write_output(STREAM_OUT, out)?;
                 ctx.write_output(STREAM_ERR, err)?;
@@ -18582,7 +19142,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let (Json(out), notes) = audit::collect(principal::scope(
                 me.clone(),
@@ -18661,10 +19220,15 @@ nodes:
 
         /// An unknown service is `not_found`; bad argv, user, workdir or
         /// bounds are `invalid_input` before any node is asked; a missing
-        /// reason is `reason_required`. None reaches `docker.exec`.
+        /// reason, where `server.yaml` requires one, is `reason_required`.
+        /// None reaches `docker.exec`.
         #[tokio::test]
         async fn exec_refusals_never_reach_the_helper() {
-            let (_d, server, h) = exec_server(b"", b"", exited(0));
+            let (_d, mut server, h) = exec_server(b"", b"", exited(0));
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {docker.exec: {require_reason: true}}")
+                    .unwrap(),
+            );
             let Json(out) = server
                 .homelab_docker_exec(exec("nothing-here", &["id"]))
                 .await;
@@ -18809,7 +19373,7 @@ nodes:
         async fn exec_into_a_privileged_container_is_denied_with_its_rule() {
             use hlctrl_priv::proto::docker_ops::DockerExec;
             let (_d, server, h) = authelia();
-            h.with_container_env(&[]);
+            h.with_container_env(&[]).with_container_privileged(false);
             h.on::<DockerExec, _>(|_| {
                 Err(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Denied,
@@ -18832,18 +19396,51 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
-            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            // A grant: refused.
+            let tenant = grant(json!({"allow": [{"ops": ["docker.exec"],
+                "target": {"type": "container", "node": "box1", "container": "authelia"}}]}));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
             assert_eq!(out.0["error"], "self_target", "{}", out.0);
             assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            // An admin outside a session that can be asked: refused.
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            // An admin asked: declined, nothing runs; approved, it runs.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_exec",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_exec",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
 
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
-            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
+            assert_eq!(execs(&h).len(), 2, "{:?}", h.methods());
         }
 
         /// An argv past 1 KiB of JSON is recorded cut, so the audit row
@@ -18855,7 +19452,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let long = "x".repeat(4096);
             let argv: Vec<&str> = std::iter::repeat_n(long.as_str(), 3).collect();
@@ -18884,7 +19480,7 @@ nodes:
         async fn exec_failure_after_start_is_returned_and_counts_as_maybe_run() {
             use hlctrl_priv::proto::docker_ops::DockerExec;
             let (_d, server, h) = authelia();
-            h.with_container_env(&[]);
+            h.with_container_env(&[]).with_container_privileged(false);
             h.on::<DockerExec, _>(|_| {
                 Err(hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::ErrorKind::Internal,
@@ -19527,7 +20123,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             // `authelia-whoami` is a container of project `authelia`: the
             // project is what it resolves to.
@@ -19593,11 +20188,16 @@ nodes:
 
         /// Bad argv, compose service, user, workdir or bounds are
         /// `invalid_input` before any node is asked; an unknown project is
-        /// `not_found`, matched exactly; a missing reason is
-        /// `reason_required`. None reaches `compose.oneshot`.
+        /// `not_found`, matched exactly; a missing reason, where
+        /// `server.yaml` requires one, is `reason_required`. None reaches
+        /// `compose.oneshot`.
         #[tokio::test]
         async fn compose_run_refusals_never_reach_the_helper() {
-            let (_d, server, h) = authelia();
+            let (_d, mut server, h) = authelia();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("ops: {compose.oneshot: {require_reason: true}}")
+                    .unwrap(),
+            );
             on_oneshot(&h, b"", b"", oneshot_result(0, false, false));
             let asked = h.calls().len();
             let bad: [fn(&mut ComposeRunParams); 9] = [
@@ -19688,8 +20288,9 @@ nodes:
             assert!(!exec_may_have_run(&e), "{e:?}");
         }
 
-        /// A service of this server's own project is refused (`self_target`)
-        /// before the helper is asked.
+        /// A service of this server's own project is refused for a grant
+        /// (`self_target`) before the helper is asked; an admin is asked,
+        /// and the run happens only once approved.
         #[tokio::test]
         async fn compose_run_refuses_this_servers_own_project() {
             let (_d, mut server, h) = authelia();
@@ -19697,12 +20298,37 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
+            let tenant = grant(project_rule(&["compose.oneshot"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
             let Json(out) = server
                 .homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"]))
                 .await;
-            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_run",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("whoami"), "{asked:?}");
             assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), _) = in_asking_session(
+                "homelab_compose_run",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(oneshots(&h).len(), 1, "{:?}", h.methods());
         }
 
         /// A project rule covers its project; a root rule every project of
@@ -19869,10 +20495,11 @@ nodes:
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
             let grant_path = principal::GRANT_PATH;
 
-            // The static token is an operator without hlctrl:grants: every
+            // The static token is an operator not signed in with OAuth: every
             // tool except the administration tools, the grant-only tools
             // (and the infra-issue tools, with no Gitea repository
-            // configured).
+            // configured), and homelab_approve, which a session without an
+            // approve_tool gate (here: none, the stateless transport) lacks.
             let all = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
             assert_eq!(
                 all.len(),
@@ -19880,7 +20507,9 @@ nodes:
                     - admin_tool_count()
                     - grant_only_tool_count()
                     - infra_tool_count()
+                    - 1
             );
+            assert!(!all.iter().any(|t| t == approval::APPROVE_TOOL));
             assert!(!all.iter().any(|t| t.starts_with("homelab_grant_")));
             assert!(!all.iter().any(|t| t == "homelab_report_status"));
             assert_eq!(
@@ -20095,8 +20724,10 @@ nodes:
             ));
             // An operator never gets a grant's overrides.
             let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
+            // The operator's stateless session has no client that asks on
+            // the flag: its always tools are gated by the server, unflagged.
             assert!(!flagged(&operator, "homelab_compose"));
-            assert!(flagged(&operator, "homelab_compose_remove"));
+            assert!(!flagged(&operator, "homelab_compose_remove"));
         }
 
         /// A grant cannot hide its changes: a call carrying `changelog: false`
@@ -20143,7 +20774,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let router = HomelabServer::tool_router();
             let compose = router.get("homelab_compose");
@@ -20231,7 +20861,6 @@ nodes:
                 credential: principal::OperatorCredential::Unauthenticated,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let args = |v: Value| v.as_object().cloned();
             let mut changing: Vec<&str> = Vec::new();
@@ -20349,10 +20978,11 @@ nodes:
 
         /// A grant's `approval` map sets or clears the flag in the list
         /// served to that grant only; the operator keeps every default. The
-        /// administration tools are listed only to an operator holding
-        /// `hlctrl:grants`, with their own defaults.
+        /// administration tools are listed to every operator signed in with
+        /// OAuth, whatever its scopes, with their own defaults, and to no
+        /// static-token caller.
         #[tokio::test]
-        async fn approval_overrides_and_admin_scope_shape_the_tool_list() {
+        async fn approval_overrides_and_admin_tools_shape_the_tool_list() {
             let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
             let f = GrantFixture::new().await;
             let spec: grants::GrantSpec = serde_json::from_value(json!({
@@ -20396,16 +21026,17 @@ nodes:
             assert!(!flagged(&granted, "homelab_compose"));
             assert!(flagged(&granted, "homelab_logs"));
 
-            // The operator's list keeps the compiled-in defaults.
+            // The operator's list follows its session's gate, not the
+            // grant's overrides: stateless, no client asks on the flag, so
+            // its always tools are gated by the server, unflagged.
             let operator = rpc(&srv.base, "/mcp", TOKEN, list.clone()).await;
-            assert!(flagged(&operator, "homelab_compose_remove"));
+            assert!(!flagged(&operator, "homelab_compose_remove"));
             assert!(!flagged(&operator, "homelab_compose"));
             assert!(!flagged(&operator, "homelab_logs"));
             assert!(!tool_names(&operator).contains(&"homelab_grant_create".to_string()));
 
-            // An OAuth operator without the grant scope sees no admin tool,
-            // `hlctrl:admin` included; with it, all of them, with their
-            // defaults.
+            // Every OAuth operator sees every admin tool, with their
+            // defaults, whatever its token's scopes.
             let admin_tools: Vec<&str> = ops::TOOL_OPS
                 .iter()
                 .filter(|e| e.is_admin())
@@ -20413,72 +21044,66 @@ nodes:
                 .collect();
             assert_eq!(admin_tools.len(), 9);
             let plain = oauth_token("user-1", "mcp:read mcp:write");
-            let legacy = oauth_token("user-2", "mcp:read mcp:write hlctrl:admin");
-            for (token, who) in [(&plain, "plain"), (&legacy, "hlctrl:admin")] {
-                let names = tool_names(&rpc(&srv.base, "/mcp", token, list.clone()).await);
+            let legacy = oauth_token("admin-1", "mcp:read hlctrl:grants");
+            for token in [&plain, &legacy] {
+                let listed = rpc(&srv.base, "/mcp", token, list.clone()).await;
+                assert_eq!(
+                    tool_names(&listed).len(),
+                    HomelabServer::tool_router().list_all().len()
+                        - infra_tool_count()
+                        - grant_only_tool_count()
+                        - 1 // homelab_approve: no approve_tool gate in a stateless session
+                );
+                let names = tool_names(&listed);
                 for tool in &admin_tools {
-                    assert!(!names.iter().any(|n| n == tool), "{who} sees {tool}");
-                }
-            }
-            let admin = oauth_token("admin-1", "mcp:read hlctrl:grants");
-            let listed = rpc(&srv.base, "/mcp", &admin, list).await;
-            assert_eq!(
-                tool_names(&listed).len(),
-                HomelabServer::tool_router().list_all().len()
-                    - infra_tool_count()
-                    - grant_only_tool_count()
-            );
-            let names = tool_names(&listed);
-            for tool in &admin_tools {
-                assert!(names.iter().any(|n| n == tool), "grant scope misses {tool}");
-            }
-            assert!(flagged(&listed, "homelab_grant_create"));
-            assert!(flagged(&listed, "homelab_grant_revoke"));
-            assert!(flagged(&listed, "homelab_grant_extend"));
-            assert!(!flagged(&listed, "homelab_grant_list"));
-            assert!(!flagged(&listed, "homelab_grant_schema"));
-            assert!(!flagged(&listed, "homelab_grant_validate"));
-            assert!(!flagged(&listed, "homelab_audit_list"));
-
-            // Calling an admin tool without the grant scope, `hlctrl:admin`
-            // included: not there, and audited as refused.
-            for (token, sub) in [(&plain, "oauth:user-1"), (&legacy, "oauth:user-2")] {
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    token,
-                    call("homelab_audit_list", json!({})),
-                )
-                .await;
-                assert!(answer.get("error").is_some(), "{answer}");
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    token,
-                    call(
-                        "homelab_grant_create",
-                        json!({"label": "x", "spec": {"allow": []}, "ttl_minutes": 5}),
-                    ),
-                )
-                .await;
-                assert!(answer.get("error").is_some(), "{answer}");
-                let answer = rpc(
-                    &srv.base,
-                    "/mcp",
-                    &admin,
-                    call("homelab_audit_list", json!({"principal": sub})),
-                )
-                .await;
-                let body = tool_body(&answer);
-                let entries = body["entries"].as_array().expect("entries");
-                assert_eq!(entries.len(), 2, "{body}");
-                for entry in entries {
-                    assert_eq!(entry["decision"], "deny", "{body}");
-                    assert_eq!(
-                        entry["reason"], "needs an operator holding scope hlctrl:grants",
-                        "{body}"
+                    assert!(
+                        names.iter().any(|n| n == tool),
+                        "an OAuth operator misses {tool}"
                     );
                 }
+                // Stateless: no client asks on the flag, so the server gates
+                // the always tools and none is flagged.
+                for tool in [
+                    "homelab_grant_create",
+                    "homelab_grant_revoke",
+                    "homelab_grant_extend",
+                    "homelab_grant_list",
+                    "homelab_grant_schema",
+                    "homelab_grant_validate",
+                    "homelab_audit_list",
+                ] {
+                    assert!(!flagged(&listed, tool), "{tool}");
+                }
+            }
+
+            // The static token: not there, and audited as refused.
+            for (tool, args) in [
+                ("homelab_audit_list", json!({})),
+                (
+                    "homelab_grant_create",
+                    json!({"label": "x", "spec": {"allow": []}, "ttl_minutes": 5}),
+                ),
+            ] {
+                let answer = rpc(&srv.base, "/mcp", TOKEN, call(tool, args)).await;
+                assert!(answer.get("error").is_some(), "{answer}");
+            }
+            let answer = rpc(
+                &srv.base,
+                "/mcp",
+                &plain,
+                call("homelab_audit_list", json!({"principal": "static-token"})),
+            )
+            .await;
+            let body = tool_body(&answer);
+            let entries: Vec<&Value> = body["entries"]
+                .as_array()
+                .expect("entries")
+                .iter()
+                .filter(|e| e["decision"] == "deny")
+                .collect();
+            assert_eq!(entries.len(), 2, "{body}");
+            for entry in entries {
+                assert_eq!(entry["reason"], principal::ADMIN_REFUSAL, "{body}");
             }
         }
 
@@ -20528,7 +21153,6 @@ nodes:
                 credential: principal::OperatorCredential::OAuth,
                 sub: Some("admin-1".into()),
                 client_id: None,
-                scopes: vec!["mcp:read".into(), principal::GRANT_SCOPE.into()],
             }
         }
 
@@ -20584,7 +21208,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             let file_only = json!({"allow": [{"ops": ["issue.infra_file"],
                 "target": {"type": "global"}}]});
@@ -21703,12 +22326,12 @@ nodes:
                     dataset: dataset.into(),
                     node: None,
                     expected_sha256: "a".repeat(64),
-                    reason: "cleanup".into(),
+                    reason: Some("cleanup".into()),
                 })
             };
             let set = |dataset: &str| {
                 let mut p = super::node_op_tools::sanoid_set_params(dataset);
-                p.reason = "cleanup".into();
+                p.reason = Some("cleanup".into());
                 Parameters(p)
             };
             // Refused, and nothing reached the helper's mutation ops.
@@ -23388,10 +24011,17 @@ nodes:
         /// Through the MCP service: an update widens what the same grant
         /// token sees and may call, from its next request; the hash it was
         /// made against is then stale; the audit row carries both specs; an
-        /// operator without `hlctrl:grants` neither sees nor can call the tool.
+        /// static-token operator (not signed in with OAuth) neither sees nor
+        /// can call the tool.
         #[tokio::test]
         async fn grant_update_widens_the_same_token_on_its_next_request() {
-            let (_d, server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            // A stateless session has no gate that can ask: the update is
+            // made a tool that does not ask, as approval is not under test.
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("approval: {tools: {homelab_grant_update: never}}")
+                    .expect("policy"),
+            );
             let f = GrantFixture::new().await;
             let minted = f
                 .mint_spec(
@@ -23405,8 +24035,7 @@ nodes:
             let auth = test_auth(Some(TOKEN), Some(oauth_testing::resolved_config(&jwks.url)));
             let (_probe, srv) = mcp_app(server, &f, auth).await;
             let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
-            let admin_token = oauth_token("admin-1", "mcp:read hlctrl:grants");
-            let plain = oauth_token("user-1", "mcp:read mcp:write");
+            let admin_token = oauth_token("admin-1", "mcp:read");
             let grant_path = principal::GRANT_PATH;
 
             assert_eq!(
@@ -23414,8 +24043,9 @@ nodes:
                 ["homelab_compose", "homelab_usage"]
             );
             let admin_list = rpc(&srv.base, "/mcp", &admin_token, list.clone()).await;
-            assert!(flagged(&admin_list, "homelab_grant_update"));
-            let plain_list = tool_names(&rpc(&srv.base, "/mcp", &plain, list.clone()).await);
+            // Stateless: the server gates the always tool, unflagged.
+            assert!(!flagged(&admin_list, "homelab_grant_update"));
+            let plain_list = tool_names(&rpc(&srv.base, "/mcp", TOKEN, list.clone()).await);
             assert!(!plain_list.contains(&"homelab_grant_update".to_string()));
 
             let shown = tool_body(
@@ -23436,11 +24066,11 @@ nodes:
             let args = json!({"id": minted.grant.id, "spec": widened,
                               "expected_spec_hash": hash});
 
-            // Without the scope: not there.
+            // Not signed in with OAuth: not there.
             let answer = rpc(
                 &srv.base,
                 "/mcp",
-                &plain,
+                TOKEN,
                 call("homelab_grant_update", args.clone()),
             )
             .await;
@@ -24362,6 +24992,684 @@ nodes:
             assert!(text.contains("`homelab_compose`: `compose.up`"), "{text}");
             assert!(!text.contains("homelab_secret_set"), "{text}");
         }
+
+        /// Approval through the real rmcp service: a `HomelabServer` served
+        /// over an in-memory transport to an rmcp client that declares a
+        /// `clientInfo.name` and, or not, form elicitation, and answers each
+        /// elicitation from a script. The wrapper puts the principal and an
+        /// `Mcp-Session-Id` where the HTTP routes put them.
+        mod approval_flow {
+            use super::*;
+            use crate::approval::elicit::{Answer, testing::FakeAsker};
+            use rmcp::model::{
+                CallToolRequestParams, ClientCapabilities, ClientInfo,
+                CreateElicitationRequestParams, CreateElicitationResult, ElicitationAction,
+                ElicitationCapability, FormElicitationCapability, Implementation,
+            };
+            use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
+            use rmcp::{ClientHandler, ServerHandler, ServiceExt};
+            use std::sync::Mutex;
+            use std::sync::atomic::{AtomicUsize, Ordering};
+
+            const SESSION: &str = "session-1";
+
+            #[derive(Clone)]
+            struct AsPrincipal {
+                server: HomelabServer,
+                principal: Principal,
+                session: &'static str,
+            }
+
+            impl AsPrincipal {
+                fn parts(&self) -> axum::http::request::Parts {
+                    let mut req = axum::http::Request::builder()
+                        .header(
+                            rmcp::transport::common::http_header::HEADER_SESSION_ID,
+                            self.session,
+                        )
+                        .body(())
+                        .unwrap();
+                    req.extensions_mut().insert(self.principal.clone());
+                    req.into_parts().0
+                }
+            }
+
+            impl ServerHandler for AsPrincipal {
+                fn get_info(&self) -> rmcp::model::ServerInfo {
+                    self.server.get_info()
+                }
+
+                async fn call_tool(
+                    &self,
+                    request: CallToolRequestParams,
+                    mut context: RequestContext<rmcp::RoleServer>,
+                ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+                    context.extensions.insert(self.parts());
+                    self.server.call_tool(request, context).await
+                }
+
+                async fn list_tools(
+                    &self,
+                    request: Option<rmcp::model::PaginatedRequestParams>,
+                    mut context: RequestContext<rmcp::RoleServer>,
+                ) -> Result<rmcp::model::ListToolsResult, rmcp::ErrorData> {
+                    context.extensions.insert(self.parts());
+                    self.server.list_tools(request, context).await
+                }
+            }
+
+            /// The client: its name, whether it declares form elicitation,
+            /// the answers it gives (in order), what it was shown, and how
+            /// many `tools/list_changed` it got.
+            #[derive(Clone)]
+            struct Client {
+                name: &'static str,
+                elicitation: bool,
+                answers: Arc<Mutex<Vec<CreateElicitationResult>>>,
+                shown: Arc<Mutex<Vec<String>>>,
+                list_changed: Arc<AtomicUsize>,
+            }
+
+            impl Client {
+                fn new(name: &'static str, elicitation: bool) -> Self {
+                    Self {
+                        name,
+                        elicitation,
+                        answers: Arc::default(),
+                        shown: Arc::default(),
+                        list_changed: Arc::default(),
+                    }
+                }
+
+                fn answering(self, answers: Vec<CreateElicitationResult>) -> Self {
+                    *self.answers.lock().unwrap() = answers.into_iter().rev().collect();
+                    self
+                }
+            }
+
+            impl ClientHandler for Client {
+                fn get_info(&self) -> ClientInfo {
+                    let mut caps = ClientCapabilities::default();
+                    if self.elicitation {
+                        caps.elicitation = Some(ElicitationCapability {
+                            form: Some(FormElicitationCapability::default()),
+                            url: None,
+                        });
+                    }
+                    ClientInfo::new(caps, Implementation::new(self.name, "1"))
+                }
+
+                async fn create_elicitation(
+                    &self,
+                    request: CreateElicitationRequestParams,
+                    _context: RequestContext<RoleClient>,
+                ) -> Result<CreateElicitationResult, rmcp::ErrorData> {
+                    if let CreateElicitationRequestParams::FormElicitationParams {
+                        message, ..
+                    } = request
+                    {
+                        self.shown.lock().unwrap().push(message);
+                    }
+                    Ok(self
+                        .answers
+                        .lock()
+                        .unwrap()
+                        .pop()
+                        .unwrap_or(CreateElicitationResult {
+                            action: ElicitationAction::Cancel,
+                            content: None,
+                            meta: None,
+                        }))
+                }
+
+                async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
+                    self.list_changed.fetch_add(1, Ordering::SeqCst);
+                }
+            }
+
+            fn answer(
+                action: ElicitationAction,
+                content: Option<Value>,
+            ) -> CreateElicitationResult {
+                CreateElicitationResult {
+                    action,
+                    content,
+                    meta: None,
+                }
+            }
+
+            async fn connect(
+                server: &HomelabServer,
+                principal: Principal,
+                client: Client,
+            ) -> RunningService<RoleClient, Client> {
+                let (server_io, client_io) = tokio::io::duplex(1 << 20);
+                let wrapped = AsPrincipal {
+                    server: server.clone(),
+                    principal,
+                    session: SESSION,
+                };
+                tokio::spawn(async move {
+                    if let Ok(running) = wrapped.serve(server_io).await {
+                        let _ = running.waiting().await;
+                    }
+                });
+                client.serve(client_io).await.expect("client connects")
+            }
+
+            async fn call(
+                client: &RunningService<RoleClient, Client>,
+                tool: &str,
+                arguments: Value,
+            ) -> Value {
+                let params = CallToolRequestParams::new(tool.to_string())
+                    .with_arguments(arguments.as_object().unwrap().clone());
+                let out = client.call_tool(params).await.expect("tools/call");
+                if let Some(v) = out.structured_content {
+                    return v;
+                }
+                let text = &out.content[0].as_text().expect("text").text;
+                serde_json::from_str(text).expect("tool body is JSON")
+            }
+
+            fn oauth(sub: &str) -> Principal {
+                Principal::Operator {
+                    credential: principal::OperatorCredential::OAuth,
+                    sub: Some(sub.into()),
+                    client_id: Some("cc".into()),
+                }
+            }
+
+            fn exec_args() -> Value {
+                json!({"service": "authelia", "argv": ["id"], "reason": "debugging"})
+            }
+
+            /// [`exec_server`] whose container is privileged, with a store
+            /// for the audit rows.
+            async fn privileged_exec_server() -> (tempfile::TempDir, HomelabServer, FakeHelper) {
+                let (d, mut server, h) = exec_server(b"ok", b"", exited(0));
+                h.with_container_privileged(true);
+                server.store = Some(Arc::new(
+                    store::Store::open(&d.path().join("state"))
+                        .await
+                        .expect("store"),
+                ));
+                (d, server, h)
+            }
+
+            /// The approval rows, oldest first, as `(tool, decision, reason)`.
+            async fn approval_rows(server: &HomelabServer) -> Vec<(String, String, String)> {
+                let page = server
+                    .audit_log()
+                    .unwrap()
+                    .list(audit::AuditQuery {
+                        limit: 100,
+                        ..Default::default()
+                    })
+                    .await
+                    .unwrap();
+                let mut rows: Vec<_> = page
+                    .entries
+                    .into_iter()
+                    .filter(|e| e.record.op.as_deref() == Some("approval"))
+                    .map(|e| {
+                        let v = serde_json::to_value(&e.record).unwrap();
+                        (
+                            e.record.tool.clone(),
+                            v["decision"].as_str().unwrap_or_default().to_string(),
+                            e.record.reason.clone().unwrap_or_default(),
+                        )
+                    })
+                    .collect();
+                rows.reverse();
+                rows
+            }
+
+            fn flagged(tools: &[rmcp::model::Tool], name: &str) -> Option<bool> {
+                tools.iter().find(|t| t.name == name).map(|t| {
+                    t.meta
+                        .as_ref()
+                        .and_then(|m| m.0.get(REQUIRES_USER_INTERACTION))
+                        == Some(&Value::Bool(true))
+                })
+            }
+
+            /// approve_tool (claude-code without elicitation): the gated call
+            /// is held and answers approval_required; homelab_approve is
+            /// listed flagged, refuses a summary one byte off, then runs the
+            /// held call exactly once; the id is then gone. A row per step.
+            #[tokio::test]
+            async fn approve_tool_holds_the_call_and_homelab_approve_replays_it_once() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+
+                let tools = client.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), Some(true));
+                assert_eq!(flagged(&tools, "homelab_docker_exec"), Some(false));
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(true));
+
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                assert!(execs(&h).is_empty(), "nothing ran");
+                let id = held["data"]["approval_id"].as_str().unwrap().to_string();
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert_eq!(held["data"]["gate"], "approve_tool");
+                assert!(summary.contains("privileged"), "{summary}");
+                assert!(summary.contains("\"authelia\""), "{summary}");
+
+                let off = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": format!("{summary} ")}),
+                )
+                .await;
+                assert_eq!(off["error"], "approval_mismatch", "{off}");
+                assert!(execs(&h).is_empty());
+
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": summary}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(ran["stdout"], "ok");
+                assert_eq!(execs(&h).len(), 1);
+
+                let again = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": summary}),
+                )
+                .await;
+                assert_eq!(again["error"], "approval_expired", "{again}");
+                assert_eq!(execs(&h).len(), 1, "used once");
+
+                let rows = approval_rows(&server).await;
+                let reasons: Vec<&str> = rows.iter().map(|r| r.2.as_str()).collect();
+                assert_eq!(
+                    reasons,
+                    [
+                        "approval asked (approval_required)",
+                        "mismatch: the summary differs from the one the server built",
+                        "approved by homelab_approve",
+                    ]
+                );
+                assert_eq!(rows[2].1, "allow");
+                client.cancel().await.unwrap();
+            }
+
+            /// Self-target in an approve_tool session: an exec into a
+            /// privileged container of this server's own project is held
+            /// once, its summary naming both reasons, and the replay runs it.
+            #[tokio::test]
+            async fn a_self_target_exec_is_held_once_and_replays() {
+                let (_d, mut server, h) = privileged_exec_server().await;
+                server.self_identity = Some(SelfIdentity {
+                    project: "authelia".into(),
+                    node: "box1".into(),
+                    service: None,
+                });
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert!(summary.contains("privileged"), "{summary}");
+                assert!(summary.contains("own compose project"), "{summary}");
+                assert!(execs(&h).is_empty());
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"], "summary": summary}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(execs(&h).len(), 1);
+                client.cancel().await.unwrap();
+            }
+
+            /// Another session of the same caller cannot run the held call.
+            #[tokio::test]
+            async fn a_held_call_is_bound_to_its_session() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                let (id, summary) = (
+                    held["data"]["approval_id"].clone(),
+                    held["data"]["summary"].clone(),
+                );
+                let (sio, cio) = tokio::io::duplex(1 << 20);
+                let other = AsPrincipal {
+                    server: server.clone(),
+                    principal: oauth("me"),
+                    session: "session-2",
+                };
+                tokio::spawn(async move {
+                    if let Ok(r) = other.serve(sio).await {
+                        let _ = r.waiting().await;
+                    }
+                });
+                let second = Client::new("claude-code", false).serve(cio).await.unwrap();
+                let out = call(
+                    &second,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": summary}),
+                )
+                .await;
+                assert_eq!(out["error"], "approval_mismatch", "{out}");
+                assert!(execs(&h).is_empty());
+                let out = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": summary}),
+                )
+                .await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+            }
+
+            /// Elicitation: the client is shown the server's summary; only
+            /// accept with approve true runs the call; decline, cancel,
+            /// accept without content and approve false refuse it, finally.
+            #[tokio::test]
+            async fn the_elicitation_gate_runs_only_an_accepted_call() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = Client::new("claude-code", true).answering(vec![
+                    answer(ElicitationAction::Decline, None),
+                    answer(ElicitationAction::Cancel, None),
+                    answer(ElicitationAction::Accept, None),
+                    answer(ElicitationAction::Accept, Some(json!({"approve": false}))),
+                    answer(ElicitationAction::Accept, Some(json!({"approve": true}))),
+                ]);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let tools = client.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), None, "not listed");
+                for expected in ["declined", "cancelled", "no_content", "not_approved"] {
+                    let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                    assert_eq!(out["error"], "approval_declined", "{out}");
+                    assert_eq!(out["answer"], expected, "{out}");
+                    assert_eq!(out["gate"], "elicitation");
+                    assert!(execs(&h).is_empty());
+                }
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+                let shown = shown.lock().unwrap().clone();
+                assert_eq!(shown.len(), 5);
+                assert!(shown[0].starts_with("Approve homelab_docker_exec (docker.exec)?"));
+                let reasons: Vec<String> = approval_rows(&server)
+                    .await
+                    .into_iter()
+                    .map(|r| r.2)
+                    .collect();
+                assert_eq!(
+                    reasons,
+                    [
+                        "declined by elicitation",
+                        "cancelled by elicitation",
+                        "no_content by elicitation",
+                        "not_approved by elicitation",
+                        "approved by elicitation",
+                    ]
+                );
+            }
+
+            /// A container that is not privileged asks nothing under the
+            /// default `dynamic` mode; `never` does not even inspect.
+            #[tokio::test]
+            async fn an_unprivileged_exec_and_a_never_tool_ask_nothing() {
+                let (_d, mut server, h) = exec_server(b"ok", b"", exited(0));
+                let client = Client::new("other", true);
+                let shown = client.shown.clone();
+                let client = connect(&server, oauth("me"), client).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(h.calls_of(Method::DockerContainerInspect).len(), 1);
+                h.with_container_privileged(true);
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {tools: {homelab_docker_exec: never}}",
+                    )
+                    .unwrap(),
+                );
+                let client = connect(&server, oauth("me"), Client::new("other", true)).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(h.calls_of(Method::DockerContainerInspect).len(), 1);
+                assert_eq!(execs(&h).len(), 2);
+                assert!(shown.lock().unwrap().is_empty());
+            }
+
+            /// An `always` tool (here `homelab_usage`, made one) is gated up
+            /// front by the server unless the client asks on the flag (F7):
+            /// a Claude Code session (elicitation chosen by auto, name in
+            /// honours_flag) runs it unasked, flagged; another elicitation
+            /// client is asked; a forced elicitation gate asks even Claude
+            /// Code; a client with no gate gets approval_unavailable naming
+            /// the setting.
+            #[tokio::test]
+            async fn an_always_tool_is_gated_unless_the_client_asks_on_the_flag() {
+                let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
+                let set = |server: &mut HomelabServer, yaml: &str| {
+                    server.policy =
+                        policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(yaml).unwrap());
+                };
+                set(&mut server, "approval: {tools: {homelab_usage: always}}");
+                let usage = json!({});
+                let ok = |out: &Value| out.get("error").is_none();
+
+                let cc = Client::new("claude-code", true);
+                let cc_shown = cc.shown.clone();
+                let c = connect(&server, oauth("me"), cc).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_usage"), Some(true));
+                assert!(ok(&call(&c, "homelab_usage", usage.clone()).await));
+                assert!(cc_shown.lock().unwrap().is_empty(), "no server prompt");
+
+                let other = Client::new("other", true).answering(vec![answer(
+                    ElicitationAction::Accept,
+                    Some(json!({"approve": true})),
+                )]);
+                let other_shown = other.shown.clone();
+                let c = connect(&server, oauth("me"), other).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_usage"), Some(false));
+                assert!(ok(&call(&c, "homelab_usage", usage.clone()).await));
+                assert_eq!(other_shown.lock().unwrap().len(), 1);
+
+                set(
+                    &mut server,
+                    "approval: {gate: {default: elicitation}, tools: {homelab_usage: always}}",
+                );
+                let cc = Client::new("claude-code", true);
+                let cc_shown = cc.shown.clone();
+                let c = connect(&server, oauth("me"), cc).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_usage"), Some(false), "forced gate");
+                let out = call(&c, "homelab_usage", usage.clone()).await;
+                assert_eq!(out["error"], "approval_declined", "{out}");
+                assert_eq!(cc_shown.lock().unwrap().len(), 1);
+
+                set(&mut server, "approval: {tools: {homelab_usage: always}}");
+                let c = connect(&server, oauth("me"), Client::new("other", false)).await;
+                let out = call(&c, "homelab_usage", usage.clone()).await;
+                assert_eq!(out["error"], "approval_unavailable", "{out}");
+                assert_eq!(out["reason"], "link_unavailable");
+                assert_eq!(
+                    out["config"],
+                    "approval.gate.clients.cc or approval.gate.default"
+                );
+            }
+
+            /// Tenants never prompt: a grant's exec into a privileged
+            /// container is not asked about (the helper decides it) and its
+            /// tool list carries the per-grant flags only.
+            #[tokio::test]
+            async fn a_tenant_never_prompts() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let tenant = grant(json!({"allow": [{"ops": ["docker.exec"],
+                    "exec_privileged": true,
+                    "target": {"type": "container", "node": "box1", "container": "authelia"}}]}));
+                let client = Client::new("other", true);
+                let shown = client.shown.clone();
+                let client = connect(&server, tenant.clone(), client).await;
+                let out = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert_eq!(execs(&h).len(), 1);
+                assert!(shown.lock().unwrap().is_empty());
+                assert!(h.calls_of(Method::DockerContainerInspect).is_empty());
+                assert!(approval_rows(&server).await.is_empty());
+
+                // Directly: whatever the request, a grant is never asked.
+                let asker = Arc::new(FakeAsker::answering(&[Answer::Declined]));
+                let ctx = Arc::new(approval::CallCtx {
+                    asker: asker.clone(),
+                    session: Some(SESSION.into()),
+                    view: approval::gate::SessionView {
+                        client_name: Some("x".into()),
+                        form_elicitation: true,
+                    },
+                    request: CallToolRequestParams::new("homelab_dataset_destroy"),
+                    pre_approved: None,
+                    approved: std::sync::atomic::AtomicBool::new(false),
+                });
+                let req = approval::ApprovalRequest::always("homelab_dataset_destroy", None);
+                let r = approval::scope(ctx, server.require_approval(&tenant, req)).await;
+                assert!(r.is_ok());
+                assert!(asker.asked.lock().unwrap().is_empty());
+            }
+
+            /// A replay whose request no longer digests to what was
+            /// approved is stale, and nothing is asked.
+            #[tokio::test]
+            async fn a_changed_replay_is_stale() {
+                let (_d, server, _h) = exec_server(b"", b"", exited(0));
+                let asker = Arc::new(FakeAsker::answering(&[Answer::Approved]));
+                let ctx = |digest: String| {
+                    Arc::new(approval::CallCtx {
+                        asker: asker.clone(),
+                        session: None,
+                        view: approval::gate::SessionView::default(),
+                        request: CallToolRequestParams::new("homelab_dataset_destroy"),
+                        pre_approved: Some(approval::PreApproved {
+                            approval_id: "id".into(),
+                            digest,
+                        }),
+                        approved: std::sync::atomic::AtomicBool::new(false),
+                    })
+                };
+                let args = json!({"dataset": "tank/a"});
+                let req = || {
+                    approval::ApprovalRequest::always("homelab_dataset_destroy", args.as_object())
+                };
+                let mut approved = req();
+                approved.reasons.push(approval::Reason::AlwaysTool);
+                let r = approval::scope(
+                    ctx(approved.digest()),
+                    server.require_approval(&oauth("me"), req()),
+                )
+                .await;
+                assert!(r.is_ok(), "{r:?}");
+                let r = approval::scope(
+                    ctx("sha256:other".into()),
+                    server.require_approval(&oauth("me"), req()),
+                )
+                .await;
+                assert!(matches!(r, Err(HlError::ApprovalStale { .. })), "{r:?}");
+                assert!(asker.asked.lock().unwrap().is_empty());
+            }
+
+            /// The tool list per gate: which always tools are flagged, and
+            /// whether homelab_approve is listed (and flagged).
+            #[tokio::test]
+            async fn tools_list_advertising_per_gate() {
+                let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
+                let view = |name: Option<&str>, form| approval::gate::SessionView {
+                    client_name: name.map(str::to_string),
+                    form_elicitation: form,
+                };
+                let me = oauth("me");
+                for (v, destroy, approve) in [
+                    (view(Some("claude-code"), true), Some(true), None),
+                    (view(Some("claude-code"), false), Some(true), Some(true)),
+                    (view(Some("other"), true), Some(false), None),
+                    (view(None, false), Some(false), None),
+                ] {
+                    let tools = server.tools_for_in(&me, &v);
+                    assert_eq!(flagged(&tools, "homelab_dataset_destroy"), destroy, "{v:?}");
+                    assert_eq!(flagged(&tools, approval::APPROVE_TOOL), approve, "{v:?}");
+                    assert_eq!(flagged(&tools, "homelab_docker_exec"), Some(false));
+                }
+                // A grant: the mode is the base its overrides apply to.
+                let tenant = grant(
+                    json!({"allow": [{"ops": ["dataset.destroy", "dataset.list"],
+                    "target": {"type": "node", "node": "box1"}}]}),
+                );
+                let cc = view(Some("claude-code"), false);
+                let tools = server.tools_for_in(&tenant, &cc);
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(true));
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), None);
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {tools: {homelab_dataset_destroy: never}}",
+                    )
+                    .unwrap(),
+                );
+                let tools = server.tools_for_in(&tenant, &cc);
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(false));
+                let tools = server.tools_for_in(&me, &cc);
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(false));
+            }
+
+            /// An operator session is recorded, and told when the approval
+            /// section changes what it is advertised.
+            #[tokio::test]
+            async fn operator_sessions_are_told_of_an_approval_change() {
+                let (_d, server, _h) = exec_server(b"", b"", exited(0));
+                let client = Client::new("claude-code", true);
+                let changed = client.list_changed.clone();
+                let c = connect(&server, oauth("me"), client).await;
+                c.list_all_tools().await.unwrap();
+                assert_eq!(server.operator_sessions.count(), 1);
+                let n = server.operator_sessions.notify_tools_changed().await;
+                assert_eq!(n.sent, 1);
+                for _ in 0..100 {
+                    if changed.load(Ordering::SeqCst) == 1 {
+                        break;
+                    }
+                    tokio::time::sleep(std::time::Duration::from_millis(10)).await;
+                }
+                assert_eq!(changed.load(Ordering::SeqCst), 1);
+            }
+
+            /// `server.yaml` carries the section: a mode is read, and an
+            /// unknown tool refuses the whole file.
+            #[test]
+            fn the_server_policy_carries_the_approval_section() {
+                let p = policy::PolicyConfig::from_yaml(
+                    "approval:\n  tools: {homelab_compose: always}\n  triggers: {other: never}\n",
+                )
+                .unwrap();
+                assert_eq!(
+                    p.approval().tool_mode("homelab_compose"),
+                    approval::ToolMode::Always
+                );
+                assert_eq!(
+                    p.approval().tool_mode("homelab_dataset_share"),
+                    approval::ToolMode::Always
+                );
+                let e = policy::PolicyConfig::from_yaml(
+                    "approval: {tools: {homelab_snapshot_rollback: always}}",
+                )
+                .unwrap_err();
+                assert!(e.to_string().contains("no tool has this name"), "{e}");
+                assert_eq!(
+                    policy::PolicyConfig::defaults().approval(),
+                    &approval::config::ApprovalSection::default()
+                );
+            }
+        }
     }
 
     /// The dataset and snapshot tools on a btrfs node: a path starting with
@@ -24797,7 +26105,6 @@ nodes:
                 credential: principal::OperatorCredential::StaticToken,
                 sub: None,
                 client_id: None,
-                scopes: Vec::new(),
             };
             assert_eq!(
                 server.tool_visibility(&operator, "homelab_dataset_set"),

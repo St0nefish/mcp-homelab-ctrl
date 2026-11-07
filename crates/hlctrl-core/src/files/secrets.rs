@@ -1,11 +1,12 @@
 //! The secret storage pattern: where a service's Docker secrets live, what is
 //! never readable, listing, write-by-reference, and the drift lint.
 //!
-//! Secrets are separated from configuration by *location*, not by inspection:
-//! a secret is a file under a service's secret directory, declared in compose
-//! under top-level `secrets:` and delivered to the container at
-//! `/run/secrets/<name>`. That makes the deny rule unambiguous — no heuristics
-//! decide whether a given file is sensitive.
+//! Secrets are separated from configuration by *location*: a secret is a
+//! file under a service's secret directory, declared in compose under
+//! top-level `secrets:` and delivered to the container at
+//! `/run/secrets/<name>`. Two narrower floors sit beside it: credential stores
+//! by name (`acme.json`, `.htpasswd`, PKCS#12), and private keys by content,
+//! which the helper alone judges, since only it sees the bytes.
 //!
 //! `.env` is ordinary configuration and is readable. The drift lint exists to
 //! keep it that way.
@@ -49,70 +50,57 @@ use crate::resolver::transform::SecretTransform;
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 
-/// The directory, relative to a service's directory, holding its secrets.
-pub const SECRETS_DIR: &str = "secrets";
+/// The directory, relative to a service's directory, holding its secrets:
+/// the helper's own constant.
+pub const SECRETS_DIR: &str = hlctrl_priv::floor::SECRETS_DIR;
 
-/// File names that are never readable wherever they appear, regardless of the
-/// secret directory: private keys and credential stores that services keep
-/// beside their configuration.
-const SECRET_FILE_NAMES: &[&str] = &[".htpasswd", "acme.json"];
-
-/// Extensions that mark private key material.
-const SECRET_EXTENSIONS: &[&str] = &["key", "pem", "p12", "pfx"];
-
-/// Name prefixes that mark private key material.
-const SECRET_NAME_PREFIXES: &[&str] = &["id_rsa", "id_ecdsa", "id_ed25519"];
-
-/// Path components that open a filesystem's snapshot namespace: ZFS's
-/// `.zfs/snapshot/<snap>/…` and btrfs/snapper's `.snapshots/<n>/…`. A file
-/// reached through one is a past copy of a live file at a different path, so
-/// every per-path rule for the live file — a block, a redaction — misses it.
-/// Matched case-insensitively.
-const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
-
-/// Why `path` is refused because it reaches into a snapshot namespace, or
-/// `None`.
+/// Why `path` is refused because it reaches into a snapshot namespace
+/// (`.zfs`, `.snapshots`, in any case), or `None`. A file reached through one
+/// is a past copy of a live file at a different path, so every per-path rule
+/// for the live file (a block, a redaction) misses it. The helper's own
+/// component rule.
 pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
-    path.split('/')
-        .any(|c| SNAPSHOT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
+    hlctrl_priv::floor::has_snapshot_component(path.split('/'))
         .then_some("inside a filesystem snapshot directory")
 }
 
-/// Why a path is refused for reading — the floor rule (the helper's own id
-/// for it) and the reason as text — or `None` if it is not secret material.
+/// Why `path`, beneath the policy root at `root_path`, is refused by its
+/// *path* — the floor rule (the helper's own id for it) and the reason as
+/// text — or `None`.
 ///
-/// This is the floor that applies to every read by every tool, and to every
-/// entry a listing shows. The path guard separately blocks `/run/secrets/**`
-/// and whatever the node's `fs_rules` block; this covers the per-service
-/// secret directory, well-known secret file names, and snapshot directories
-/// (`.zfs`, `.snapshots`), which the guard cannot express generically.
-pub fn read_denied(path: &str) -> Option<(FloorRule, &'static str)> {
+/// This is the floor the controller applies to every op of every tool, and
+/// to every entry a listing shows, for every role. It is the helper's own
+/// rule, by the helper's own functions, so the two cannot drift on case or
+/// depth: a `secrets` directory below a project's top-level directory in a
+/// projects root (`projects`), `.htpasswd`, `acme.json`, `*.p12` and `*.pfx`,
+/// and snapshot directories. The path guard separately blocks
+/// `/run/secrets/**` and whatever the node's `fs_rules` block.
+///
+/// A private key elsewhere (`secret_content`) is judged on its bytes, which
+/// only the helper sees: `file.read` refuses it, `file.write` will not replace
+/// it, `file.remove` takes it with `expect.any` only and `file.rename`
+/// refuses to move it.
+pub fn read_denied(
+    root_path: &str,
+    projects: bool,
+    path: &str,
+) -> Option<(FloorRule, &'static str)> {
     if let Some(reason) = snapshot_path_denied(path) {
         return Some((FloorRule::SnapshotDir, reason));
     }
-    if path.split('/').any(|c| c == SECRETS_DIR) {
-        return Some((FloorRule::SecretDir, "in a service secret directory"));
+    if projects {
+        let rel = path
+            .strip_prefix(root_path.trim_end_matches('/'))
+            .and_then(|r| r.strip_prefix('/'));
+        if let Some(rel) = rel
+            && hlctrl_priv::floor::in_secrets_dir(&rel.split('/').collect::<Vec<_>>())
+        {
+            return Some((FloorRule::SecretDir, "in a service secret directory"));
+        }
     }
-
     let name = path.rsplit('/').next().unwrap_or(path);
-
-    let reason = if SECRET_FILE_NAMES
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(name))
-    {
-        "well-known secret file"
-    } else if SECRET_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        "private key"
-    } else if let Some(ext) = name.rsplit_once('.').map(|(_, e)| e)
-        && SECRET_EXTENSIONS
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(ext))
-    {
-        "private key material"
-    } else {
-        return None;
-    };
-    Some((FloorRule::SecretName, reason))
+    hlctrl_priv::floor::is_secret_file_name(name)
+        .then_some((FloorRule::SecretName, "well-known secret file"))
 }
 
 /// The secret directory for a service directory.
@@ -1460,17 +1448,63 @@ mod secret_op_tests {
 mod tests {
     use super::*;
 
+    const ROOT: &str = "/pool1/docker/data";
+
+    /// [`read_denied`] beneath the projects root [`ROOT`].
+    fn denied(path: &str) -> Option<(FloorRule, &'static str)> {
+        read_denied(ROOT, true, path)
+    }
+
     #[test]
-    fn secret_directory_is_denied_at_any_depth() {
-        assert!(read_denied("/pool1/docker/data/authentik/secrets/pg-pass").is_some());
-        assert!(read_denied("/pool1/docker/data/app/secrets/nested/token").is_some());
+    fn secret_directory_is_denied_at_any_depth_below_the_project() {
+        assert!(denied("/pool1/docker/data/authentik/secrets/pg-pass").is_some());
+        assert!(denied("/pool1/docker/data/app/secrets/nested/token").is_some());
+        assert!(denied("/pool1/docker/data/games/valheim/secrets/pw").is_some());
+        // The top-level directory itself is not a secrets directory, and a
+        // root that holds no projects has none: the helper's own rule.
+        assert!(denied("/pool1/docker/data/secrets/x").is_none());
+        assert!(read_denied("/pool3", false, "/pool3/app/secrets/db").is_none());
+    }
+
+    /// The controller's path floor is the helper's, by the helper's own
+    /// functions: every case variant of a component or a name answers the
+    /// same on both sides.
+    #[test]
+    fn case_variants_match_the_helper_floor() {
+        use hlctrl_priv::floor::floor_for;
+        use hlctrl_priv::path::NormPath;
+        for rel in [
+            "app/secrets/x",
+            "app/SECRETS/x",
+            "app/Secrets/nested/x",
+            "app/conf/sEcReTs/x",
+            "secrets/x",
+            "app/ACME.JSON",
+            "app/Acme.Json",
+            "app/.HTPASSWD",
+            "app/store.P12",
+            "app/store.Pfx",
+            "app/.ZFS/snapshot/s/x",
+            "app/.Snapshots/1/x",
+            "app/server.KEY",
+            "app/ID_RSA",
+            "app/id_ed25519.PUB",
+            "app/fullchain.PEM",
+            "app/compose.yaml",
+        ] {
+            let abs = format!("{ROOT}/{rel}");
+            let comps: Vec<&str> = rel.split('/').collect();
+            let helper = floor_for(&NormPath::parse(&abs).unwrap(), Some(&comps));
+            let controller = denied(&abs).map(|(r, _)| r);
+            assert_eq!(controller, helper, "{rel}");
+        }
     }
 
     /// Each refusal names the helper's floor rule, so the controller's
     /// `denied` carries the same `rule` the helper's would.
     #[test]
     fn a_read_denial_names_its_floor_rule() {
-        let rule = |p: &str| read_denied(p).map(|(r, _)| r);
+        let rule = |p: &str| denied(p).map(|(r, _)| r);
         let d = "/pool1/docker/data/app";
         assert_eq!(rule(&format!("{d}/secrets/x")), Some(FloorRule::SecretDir));
         assert_eq!(
@@ -1481,7 +1515,7 @@ mod tests {
             rule(&format!("{d}/secrets/.zfs")),
             Some(FloorRule::SnapshotDir)
         );
-        for name in ["acme.json", "id_rsa", "tls.key"] {
+        for name in ["acme.json", ".htpasswd", "x.p12", "x.pfx"] {
             assert_eq!(
                 rule(&format!("{d}/{name}")),
                 Some(FloorRule::SecretName),
@@ -1500,41 +1534,41 @@ mod tests {
             "/data/app/.snapshots/12/snapshot/config.yml",
             "/data/app/.snapshots",
         ] {
-            assert!(read_denied(p).is_some(), "{p}");
+            assert!(denied(p).is_some(), "{p}");
         }
         // Only whole components: a file merely named like one is ordinary.
-        assert!(read_denied("/pool1/docker/data/app/my.zfs").is_none());
-        assert!(read_denied("/pool1/docker/data/app/.snapshots.yml").is_none());
+        assert!(denied("/pool1/docker/data/app/my.zfs").is_none());
+        assert!(denied("/pool1/docker/data/app/.snapshots.yml").is_none());
     }
 
     #[test]
     fn ordinary_config_is_allowed() {
-        assert!(read_denied("/pool1/docker/data/traefik/compose.yaml").is_none());
-        assert!(read_denied("/pool1/docker/data/traefik/.env").is_none());
-        assert!(read_denied("/pool1/docker/data/homepage/services.yaml").is_none());
+        assert!(denied("/pool1/docker/data/traefik/compose.yaml").is_none());
+        assert!(denied("/pool1/docker/data/traefik/.env").is_none());
+        assert!(denied("/pool1/docker/data/homepage/services.yaml").is_none());
     }
 
     #[test]
     fn well_known_secret_files_are_denied_outside_the_secret_dir() {
         // Traefik's ACME store holds private keys and lives beside the config.
-        assert!(read_denied("/pool1/docker/data/traefik/acme.json").is_some());
-        assert!(read_denied("/pool1/docker/data/app/.htpasswd").is_some());
+        assert!(denied("/pool1/docker/data/traefik/acme.json").is_some());
+        assert!(denied("/pool1/docker/data/app/.htpasswd").is_some());
     }
 
+    /// Keys and certificates are judged by content, in the helper; their
+    /// names floor nothing here, so public material is reachable.
     #[test]
-    fn key_material_is_denied_by_name_and_extension() {
-        assert!(read_denied("/pool1/docker/data/app/tls/server.key").is_some());
-        assert!(read_denied("/pool1/docker/data/app/tls/fullchain.pem").is_some());
-        assert!(read_denied("/pool1/docker/data/app/ssh/id_ed25519").is_some());
-        // A near-miss must not be swept up: `.keys` is not `.key`.
-        assert!(read_denied("/pool1/docker/data/app/authorized.keys").is_none());
-    }
-
-    #[test]
-    fn a_directory_merely_named_like_a_secret_file_is_not_matched() {
-        // Matching is on the final component, so a directory called `keys`
-        // does not hide everything beneath it.
-        assert!(read_denied("/pool1/docker/data/app/keys/readme.md").is_none());
+    fn key_and_certificate_names_are_left_to_the_content_floor() {
+        for p in [
+            "/pool1/docker/data/app/tls/server.key",
+            "/pool1/docker/data/app/tls/fullchain.pem",
+            "/pool1/docker/data/app/tls/server.crt",
+            "/pool1/docker/data/app/ssh/id_ed25519",
+            "/pool1/docker/data/app/ssh/id_ed25519.pub",
+            "/pool1/docker/data/app/authorized.keys",
+        ] {
+            assert!(denied(p).is_none(), "{p}");
+        }
     }
 
     #[test]

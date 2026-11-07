@@ -109,7 +109,8 @@ pub const fn floor_class(rule: FloorRule) -> RuleClass {
         | FloorRule::DockerSystem
         | FloorRule::RunSecrets
         | FloorRule::SecretDir
-        | FloorRule::SecretName => RuleClass::OutOfScope,
+        | FloorRule::SecretName
+        | FloorRule::SecretContent => RuleClass::OutOfScope,
     }
 }
 
@@ -438,7 +439,7 @@ mod tests {
             assert_eq!(class_of(*r), want, "{}", r.id());
             assert_eq!(rule_class(&BindRule::Fixed(*r)), want, "{}", r.id());
         }
-        assert_eq!(FloorRule::ALL.len(), 5);
+        assert_eq!(FloorRule::ALL.len(), 6);
         for f in FloorRule::ALL {
             assert_eq!(floor_class(*f), OutOfScope, "floor:{}", f.id());
             assert_eq!(rule_class(&BindRule::Floor(*f)), OutOfScope);

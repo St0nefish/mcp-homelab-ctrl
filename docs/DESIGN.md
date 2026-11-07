@@ -347,8 +347,9 @@ What the container holds (the standing credentials of §6.5):
   `loki_unavailable`. The controller calls Loki directly over HTTP
   (typically an internal URL such as `http://loki:3100`), read-only, not
   through the node helper;
-- **policy:** the per-op `require_reason` table has built-in defaults
-  (`crates/hlctrl-mcp/src/policy.rs`) but is operator-configurable via
+- **policy:** the per-op `require_reason` table (`crates/hlctrl-mcp/src/policy.rs`)
+  defaults to no reason anywhere for an admin (a grant's change always needs
+  one) and is operator-configurable via
   `server.yaml` in the config clone, with global and per-project
   overrides, validated and swapped at run time on a push (below); the same file
   holds the optional, non-secret `loki` section (Loki's URL), validated with
@@ -364,8 +365,8 @@ What the container holds (the standing credentials of §6.5):
   define it refuses the file, an `hlctrl` that does not reads no Loki
   setting; every write tool, including `homelab_compose` and
   `homelab_changelog_add`, resolves its gate through this policy engine.
-  Approval (whether a write prompts the human before it runs) is a separate,
-  client-enforced mechanism and is not part of this policy file (§6.2).
+  Its `approval` section decides how an admin's call is approved (§6.2);
+  `require_reason` is enforced separately.
 - **descriptions:** the server instructions and the tool and parameter
   descriptions have shipped text (`SERVER_INSTRUCTIONS`, the `#[tool]`
   attributes and parameter doc comments in `crates/hlctrl-mcp/src/main.rs`)
@@ -637,36 +638,38 @@ Gated only by base server auth (§6.1). No approval prompt.
 ### 5.3 MCP write surface
 
 Every mutating tool is server-gated by `require_reason` where configured
-(§6.1's policy engine) and, for eleven of them, by a client-enforced approval
-prompt (§6.2):
+(§6.1's policy engine) and, for an admin, by the approval of §6.2 where the
+tool's mode asks:
 
 - `homelab_compose` — a bounded `operation` enum (`up`, `start`, `stop`,
   `restart`, `pull`, `rebuild`, `kill`), optionally limited to named services. No
   per-container verbs, no generic passthrough — the enum is the allowlist,
-  args are bounded values. `up` requires a `reason`; a `reason` given for any
+  args are bounded values. A `reason` given for any
   operation auto-writes a changelog entry (§7).
 - `homelab_compose_remove` — `down`, `rm` (stopped containers) or `rmi`
   (containers, networks and all images of the project's services), split out
   from `homelab_compose` so it can carry the approval flag independently
   (§6.2); `down` and `rmi` act on the whole project, and the tool is never
-  grantable on a `container` rule. `down` requires a `reason`.
+  grantable on a `container` rule. For an admin no op requires a `reason`
+  unless `server.yaml` opts it in; a grant's change always does.
 - `homelab_file_edit` / `homelab_file_write` / `homelab_file_attrs` /
   `homelab_file_rename` / `homelab_file_remove` —
   guarded edit, whole-file write or create (or, `kind: dir`, a directory), owner/group/mode change, rename,
   directory creation and removal under a node's policy roots. Writes are in place and keep the
-  file's owner, group and mode unless explicitly changed. A path that resolves
-  into the server's own project is refused (`self_target`), however it was
-  addressed.
+  file's owner, group and mode unless explicitly changed. A change to a path
+  that resolves into the server's own project, however it was addressed, is
+  refused for a tenant (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
-  never replaced whole. The server's own project is refused (`self_target`).
+  never replaced whole. The server's own project is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
   node's helper draws, or one service's secret copied to another's on the
   same node by the helper; the value never leaves the node. Both are
   grantable; a copy needs both projects in scope and is never on a `node`
-  rule. The server's own project, on either side, is refused
-  (`self_target`).
+  rule. The server's own project, on either side, is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
@@ -696,8 +699,9 @@ prompt (§6.2):
   running container resolved through discovery by exact name, bounded by a
   helper-side timeout and output cap; not undoable. Unflagged: the helper
   scrubs known secret values (the project's `secrets/` files, container env
-  values the controller names) from the output, best-effort. The server's own container
-  is refused (`self_target`) when the self identity is configured. Its
+  values the controller names) from the output, best-effort. When the self
+  identity is configured, the server's own container is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5). Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
 - `homelab_compose_run` — an argv array run in a new container of one compose
@@ -706,8 +710,9 @@ prompt (§6.2):
   name and the service by the helper against the project's own config. The
   service definition passes the bind and capability checks of `up` first;
   bounded, scrubbed and recorded as `homelab_docker_exec` is, the helper
-  removing a killed run's container. The server's own project is refused
-  (`self_target`). Grantable on a project or root rule only.
+  removing a killed run's container. The server's own project is refused for
+  a tenant (`self_target`) and asks an admin's approval (§6.5). Grantable on a
+  project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -752,8 +757,8 @@ checklist, not a server guarantee.
   `_destroy`: dataset mutations, two of them irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
   `_update`, `_schema`, `_validate`, `homelab_audit_list`: minting and managing grants, reading the
-  audit log. *Enforced*: ungrantable, and served only to an operator whose
-  OAuth token carries `hlctrl:grants` (§6.1).
+  audit log. *Enforced*: ungrantable, and served only to an operator signed
+  in with OAuth (§6.1); the mutating ones ask for approval (`always`).
 
 What the read surface (§5.2) exposes, to check before granting a read op:
 
@@ -816,8 +821,8 @@ these to discover how to authenticate, so they cannot themselves require a
 credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
 sent as `Authorization: Bearer` (or, transitionally, the static token); the
-write surface additionally carries the client-enforced approval prompt of §6.2
-for eleven of its tools, and four administration tools carry it too. Never
+write surface additionally asks an admin's approval (§6.2) for its `always`
+tools and when a trigger fires. Never
 per-call, never in the transcript.
 
 **OAuth 2.1 is the primary mechanism; the static token is transitional.**
@@ -868,19 +873,19 @@ message, an optional link), stored against its own grant only and served only
 to grant principals; the operator reads the reports through
 `homelab_grant_list` and `_show`.
 
-**Administration and `hlctrl:grants`.** Grants are minted, listed, shown,
+**Administration.** Grants are minted, listed, shown,
 revoked, extended and updated, and the audit log read, by the administration
 tools (`homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
 `_update`, `_schema`, `_validate`, `homelab_audit_list`; `admin.rs`). They exist only with
-`HOMELAB_MCP_STATE_DIR` and only for an operator whose OAuth access token
-carries the scope `hlctrl:grants`; that is the server's one per-tool scope,
-recorded as data in `ops::TOOL_OPS` (`ToolOps::scope`) and enforced at the one
-choke point for `tools/list` and `tools/call`
-(`HomelabServer::tool_visibility`), with the refusal audited. It is issued
-only to the client meant to mint grants, never to a personal operator
-session, and no other scope (`hlctrl:admin` included) unlocks these tools. The
-static token and the unauthenticated mode carry no scope, and a grant
-principal none at all, so none of them can ever administer grants. No
+`HOMELAB_MCP_STATE_DIR` and only for an operator signed in with OAuth,
+whatever its token's scopes: the owner's own interactive session administers
+grants. This is recorded as data in `ops::TOOL_OPS` (`ToolOps::admin`) and
+enforced at the one choke point for `tools/list` and `tools/call`
+(`HomelabServer::tool_visibility`), with the refusal audited. The mutating
+ones (`homelab_grant_create`, `_revoke`, `_extend`, `_update`) are `always`
+tools, so each call asks the owner (§6.2). The static token and the
+unauthenticated mode name no one, and a grant principal is a tenant, so none
+of them can ever administer grants. No
 administration op is grantable. `homelab_grant_create`
 checks that every node, project, container and dataset a spec names exists at
 that moment (inventory and the node's helper, exact names), and is the only
@@ -1051,11 +1056,11 @@ write tool.
   allows until its grant expires or is revoked.
 - `requiresUserInteraction` (§6.2) is a vendor `_meta` flag honoured by Claude
   Code; curl and custom clients ignore it.
-- Per-tool OAuth scope enforcement exists only for the administration tools
-  (`hlctrl:grants`); every other tool is open to any operator token, since every
-  client is issued a write-capable token. Per-tool restriction of the other
-  tools exists only for grant principals, through their spec.
-- A leaked `hlctrl:grants` token can mint grants, including grants with no
+- There is no per-tool OAuth scope: every tool but the administration tools
+  is open to any operator token, and those to any OAuth operator token.
+  Per-tool restriction exists only for grant principals, through their spec.
+- A leaked operator OAuth token can mint grants (each mint asking for
+  approval through the session's gate), including grants with no
   expiry, and widen the spec of any active one in place, and those grants
   outlive it until they expire (at most 7 days, extendable) or, for a grant
   without an expiry, until they are revoked.
@@ -1065,27 +1070,78 @@ write tool.
   access tokens (lifetime configured on the identity provider's client; not verified
   here), and central revocation at the identity provider.
 
-### 6.2 Approval — client-enforced
+### 6.2 Approval: server-decided, client- or server-asked
 
-Mutating tools carry no server-side approval gate. Instead, exactly eleven tools
-— `homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
-`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-`homelab_sanoid_set` and `homelab_sanoid_remove` — set
-`_meta["anthropic/requiresUserInteraction"]: true` in the `tools/list`
-response (`crates/hlctrl-mcp/src/main.rs`, `requires_user_interaction()`), as
-do the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
-`homelab_grant_extend` and `homelab_grant_update`.
+The server decides, per call, whether an **admin** (operator) call needs the
+human's approval, and asks through the session's gate
+(`crates/hlctrl-mcp/src/approval/`). A **tenant** (grant) is never asked: its
+calls are confined by its rules and by the node's helper (§6.1, §6.3), and
+its tool list carries only the advertised per-grant flags below.
 
-These are defaults, and the operator always gets them. A grant's spec may
-carry an `approval` map, tool name to `required` or `not_required`, which the
-list served to that grant applies (`advertise_approval`): a devbox grant can
-run `homelab_compose_remove` without a prompt, or be prompted for
-`homelab_logs`. Keys must be tools the grant can call; the override is per
-tool, not per operation. A key naming a former tool (TOOLS.md §Tool
-index) is read as the tool that replaced it, and never relaxes it: its
-`not_required` is dropped unless former names cover every op of that tool. Like the flag itself it is advertised, not
-enforced: whether a call is let through never depends on it.
+**Which calls ask.** Each tool has a mode, `server.yaml` `approval.tools`
+over the compiled-in table (`approval::DEFAULT_MODES`):
+
+- `always` asks on every call: `homelab_compose_remove`, `homelab_secret_set`,
+  `homelab_dataset_destroy`, `homelab_dataset_rollback`,
+  `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+  `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
+  `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`, and
+  the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
+  `homelab_grant_extend` and `homelab_grant_update`;
+- `dynamic` asks when a trigger (`approval.triggers`) fires. The one in force
+  is `exec_privileged`: `homelab_docker_exec` into a container the helper
+  judges privileged (`docker.container_inspect`). The compose-content
+  triggers, which judge the items a compose render adds, and
+  `homelab_compose_run`'s privilege (from the service's rendered items) wait
+  on the helper reporting those items;
+- `never` never asks.
+
+**Which gate asks** (`approval::gate::select`), per session:
+`approval.gate.clients[<OAuth client_id>]`, then `approval.gate.default`
+unless `auto`, then `auto`: form elicitation if the client declared it at
+`initialize`, else `approve_tool` if its self-declared `clientInfo.name` is in
+`honours_flag`, else `link`. The self-declared name only chooses among gates;
+the OAuth `client_id` is the only client identity Authelia vouches for.
+
+- **`elicitation`:** one form elicitation from inside the tool call, the
+  server-built summary as its message and one required boolean. Only
+  `accept` with `true` approves; a decline, a cancel, a missing `content` and
+  a timeout (`pending_ttl`) refuse, and a refusal never falls through to
+  another gate. The in-flight keep-alive pings the session while it waits.
+- **`approve_tool`:** the call is held in memory (`approval::pending`) under
+  a random id for `pending_ttl`, bound to the caller and the MCP session,
+  and answers `approval_required` with the id and the summary.
+  `homelab_approve {approval_id, summary}`, flagged
+  `requiresUserInteraction` and listed only in these sessions, is served in
+  `call_tool`: with the summary byte for byte, it removes the entry and
+  replays the held call, which re-resolves its target; the gate it reaches
+  must digest to what was approved (`approval_stale` otherwise).
+- **`link`:** the server's own approval page, which needs an OIDC login the
+  server does not have yet: until it is built, a `link` session's approvals
+  are `approval_unavailable`, naming the setting to change.
+
+**The flag on `always` tools.** An `always` tool keeps
+`_meta["anthropic/requiresUserInteraction"]: true` and gets no server gate
+when the session gate is `approve_tool`, or `elicitation` chosen by `auto` for
+a name in `honours_flag`: the client asks on the flag, on the same trust basis
+as `homelab_approve`'s, and a server prompt would ask twice. Otherwise
+(another client, or a gate forced to `elicitation`) the flag is not
+advertised and `call_tool` gates the call before the tool runs. The tool list
+is therefore built per session; a reload that changes `approval` sends every
+operator session `notifications/tools/list_changed`
+(`sessions::OperatorSessions`). Every approval asked, approved, declined,
+expired, mismatched, stale or unavailable is an audit row (op `approval`).
+
+**Grants.** For a grant the mode is the base of an advertised flag: flagged
+when `always`. A grant's spec may carry an `approval` map, tool name to
+`required` or `not_required`, which the list served to that grant applies
+(`advertise_approval`): a devbox grant can run `homelab_compose_remove`
+without a prompt, or be prompted for `homelab_logs`. Keys must be tools the
+grant can call; the override is per tool, not per operation. A key naming a
+former tool (TOOLS.md §Tool index) is read as the tool that replaced it, and
+never relaxes it: its `not_required` is dropped unless former names cover
+every op of that tool. It is advertised, not enforced: whether a grant's call
+is let through never depends on it.
 
 An allow rule may carry its own `approval` map, keyed by an op key the rule
 lists or by the name of a tool one of its ops belongs to (a key naming
@@ -1094,15 +1150,14 @@ so it cannot differ by target, project or node within a tool; the rules are
 folded into it (`GrantSpec::advertises_approval`). For each op of the tool
 that a rule lists and that takes effect, the value is the first present of:
 the rule's entry for the op key, the rule's entry for the tool name, the
-grant-level `approval[tool]`, the tool's compiled-in default. The tool is
+grant-level `approval[tool]`, the tool's mode default. The tool is
 flagged when any such value is `required`, so across rules and ops the
 stricter setting wins. A tool no rule lists (one served to every grant) takes
 the grant-level entry, else the default, as does every tool when no rule
-carries an entry. Operators are unaffected. A prompt that differs by target
-needs a server-side gate (#171), which is not built.
-`require_reason` (`policy.rs`, TOOLS.md §Configuration) is unaffected and
-stays server-enforced: it is a separate mechanism that a call fails before
-anything runs, independent of whether the tool is approval-flagged.
+carries an entry. Operators are unaffected.
+`require_reason` (`policy.rs`, TOOLS.md §Configuration) is a separate,
+server-enforced mechanism: a call without a required `reason` fails before
+anything runs, approval or not.
 
 **What the flag guarantees in Claude Code:**
 
@@ -1116,9 +1171,9 @@ anything runs, independent of whether the tool is approval-flagged.
 It requires Claude Code **v2.1.199 or later**; an older client ignores the
 flag and applies its standard permission flow.
 
-**What it does not guarantee.** The flag is honoured by Claude Code's client
-logic, not enforced by the server, so it protects against nothing outside
-that one client:
+**What it does not guarantee.** Where the flag stands for the gate (above), it
+is honoured by Claude Code's client logic, not enforced by the server, so it
+protects against nothing outside that one client:
 
 - A different MCP client that doesn't read `_meta["anthropic/…"]` at all.
 - A direct HTTP request carrying the bearer token, bypassing any MCP client.
@@ -1248,9 +1303,23 @@ operator stays in the loop through §6.2. See
     service-account token can be revoked only in the 1Password web UI (the
     `op service-account` CLI has no list or revoke command), and the activity
     log that would attribute reads to it is a Business-tier feature.
-  - Approval is not server-enforced (§6.2): a caller holding the bearer
-    token can drive every write tool with no gate at all through a client, or
-    a client version, that does not honour the approval flag.
+  - Approval is server-decided but, in a session whose gate is the client's
+    own flag (§6.2), client-enforced: a caller holding the bearer token and
+    declaring itself a flag-honouring client (`clientInfo.name` is
+    self-declared) can drive the `always` tools unasked. Mapping its OAuth
+    `client_id` to a gate in `approval.gate.clients` removes that choice.
+- **Self-targeting.** The server knows its own compose project from
+  configuration (`HLCTRL_MCP_SELF_PROJECT`, `HLCTRL_MCP_SELF_NODE`, and the
+  optional `HLCTRL_MCP_SELF_SERVICE`), never from a request. A tenant's call on
+  it (compose, exec, one-shot, secret writes, file changes) is refused
+  (`self_target`). An admin's asks for approval (trigger `self_target`, §6.2):
+  the owner may change the server's own files and secrets as they would by ssh.
+  A lifecycle verb that touches the server's own service stays refused for
+  every caller, and every lifecycle verb on the project does while the service
+  is unset: the server would be killed mid-call, its SSH channel would drop,
+  and the helper would kill compose half-way. The owner redeploys it with
+  `hlctrl compose` or by release. Reads of its `secrets/` are refused for both
+  (`docs/operation-safety-architecture.md` §4.5).
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
   one: it runs an argv in a resolved container only, with no flag that widens it;
@@ -1441,8 +1510,8 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Client-enforced, via per-tool `_meta["anthropic/requiresUserInteraction"]` on the tools of §6.2, overridable per tool in a grant's spec, by its `approval` map or a rule's (the flag is one per tool, so it never differs by target; the stricter setting wins across rules). A grant principal has no interactive client, so for it the `approval` maps are advertised metadata only and nothing gates its calls (#171); `homelab_docker_exec` is unflagged by default; its output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. A server-enforced single-use credential is not built (`docs/decisions/docker-exec-without-plan-binding.md`, proposed). |
-| Grant administration | Operator OAuth token with scope `hlctrl:grants` only; the static token can never mint a grant. Audit row per tool call, written at the one `call_tool` choke point. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate (form elicitation, or `approval_required` + `homelab_approve`; the `link` page is not built and answers `approval_unavailable`). In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |
 | `require_reason` policy | Per-op, config-file-overridable, 4-level precedence (`policy.rs`). |

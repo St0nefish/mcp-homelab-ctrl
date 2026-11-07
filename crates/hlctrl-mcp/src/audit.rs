@@ -282,6 +282,32 @@ impl AuditRecord {
         }
     }
 
+    /// One approval outcome for `principal`'s call of `tool`: op `approval`,
+    /// `target` the approval (`{approval_id?, gate, tool, op, digest,
+    /// reasons}`), `approved` false a `deny`, `reason` what happened
+    /// (`approved by elicitation`, `declined by elicitation`, `approval
+    /// asked (approval_required)`, `approved by homelab_approve`, `expired`,
+    /// `stale`, `mismatch: ...`, `unavailable (...)`).
+    pub fn approval(
+        principal: &Principal,
+        tool: &str,
+        target: Value,
+        approved: bool,
+        reason: String,
+    ) -> Self {
+        Self {
+            op: Some("approval".to_string()),
+            target: Some(target),
+            decision: if approved {
+                AuditDecision::Allow
+            } else {
+                AuditDecision::Deny
+            },
+            reason: Some(reason),
+            ..Self::base(principal, tool)
+        }
+    }
+
     /// A call refused before its tool ran, for `reason`.
     pub fn refused(principal: &Principal, tool: &str, reason: &str) -> Self {
         Self {
@@ -1224,7 +1250,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some(sub),
             client_id: None,
-            scopes: vec![],
         };
         let full = p.audit_name();
         assert!(full.chars().count() > MAX_TEXT_CHARS + 1);
@@ -1267,7 +1292,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("op".into()),
             client_id: None,
-            scopes: vec![],
         }
     }
 
@@ -1286,7 +1310,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("agent".into()),
             client_id: Some("courier".into()),
-            scopes: vec![],
         };
         assert_eq!(courier.client_id(), Some("courier"));
         assert_eq!(grant().client_id(), None);
@@ -1327,7 +1350,6 @@ mod tests {
             credential: OperatorCredential::OAuth,
             sub: Some("agent".into()),
             client_id: Some("c".repeat(MAX_TEXT_CHARS * 4)),
-            scopes: vec![],
         };
         log.record(AuditRecord::for_call(&p, "homelab_status", &[]))
             .await;

@@ -43,21 +43,10 @@ use crate::grants::{Grant, GrantError, GrantStore, TOKEN_PREFIX};
 /// Path of the grant-token MCP endpoint.
 pub const GRANT_PATH: &str = "/mcp/grant";
 
-/// The OAuth scope that admits an operator to the administration tools
-/// (minting and managing grants, the audit log). Only an OAuth access token
-/// carries scopes, so the static token and the unauthenticated mode never
-/// hold it, and a grant principal has no scopes at all. It is issued to the
-/// clients meant to mint grants, not to a personal operator session.
-pub const GRANT_SCOPE: &str = "hlctrl:grants";
-
 /// The reason `tools/list` and `tools/call` give, and the audit row records,
-/// when a caller lacks the OAuth scope a tool requires (`ops::ToolOps::scope`).
-pub fn scope_refusal(scope: &str) -> &'static str {
-    match scope {
-        GRANT_SCOPE => "needs an operator holding scope hlctrl:grants",
-        _ => "needs an operator holding the OAuth scope this tool requires",
-    }
-}
+/// when a caller that is not an OAuth operator reaches an administration tool
+/// (`ops::ToolOps::admin`).
+pub const ADMIN_REFUSAL: &str = "needs an operator signed in with OAuth";
 
 /// How an operator principal authenticated.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -73,15 +62,14 @@ pub enum OperatorCredential {
 /// The caller of one MCP request.
 #[derive(Debug, Clone)]
 pub enum Principal {
-    /// The operator, on `/mcp`. `sub`, `client_id` and `scopes` come from an
-    /// OAuth access token; the static token and the unauthenticated mode carry
-    /// no subject, no client and no scope.
+    /// The operator, on `/mcp`. `sub` and `client_id` come from an OAuth
+    /// access token; the static token and the unauthenticated mode carry no
+    /// subject and no client.
     Operator {
         credential: OperatorCredential,
         sub: Option<String>,
         /// The OAuth client the access token was issued to.
         client_id: Option<String>,
-        scopes: Vec<String>,
     },
     /// A grant, on `/mcp/grant`: active (neither expired nor revoked) when the
     /// request arrived.
@@ -111,13 +99,18 @@ impl Principal {
         }
     }
 
-    /// Whether this caller holds the OAuth scope `scope`: an operator whose
-    /// OAuth access token carries it. A grant principal holds no scope.
-    pub fn has_scope(&self, scope: &str) -> bool {
-        match self {
-            Principal::Operator { scopes, .. } => scopes.iter().any(|s| s == scope),
-            Principal::Grant(_) => false,
-        }
+    /// Whether this caller is an operator signed in with an OAuth access
+    /// token (whatever its scopes): who the administration tools (grants,
+    /// the audit log) serve. The static token and the unauthenticated mode
+    /// name no one, and a grant is a tenant.
+    pub fn is_oauth_operator(&self) -> bool {
+        matches!(
+            self,
+            Principal::Operator {
+                credential: OperatorCredential::OAuth,
+                ..
+            }
+        )
     }
 
     /// The OAuth client this caller's access token was issued to; `None` for
@@ -271,19 +264,16 @@ pub async fn operator_principal(
             credential: OperatorCredential::OAuth,
             sub: token.subject.clone(),
             client_id: token.client_id.clone(),
-            scopes: token.scopes.clone(),
         },
         Some(Credential::StaticToken) => Principal::Operator {
             credential: OperatorCredential::StaticToken,
             sub: None,
             client_id: None,
-            scopes: Vec::new(),
         },
         None if unauthenticated => Principal::Operator {
             credential: OperatorCredential::Unauthenticated,
             sub: None,
             client_id: None,
-            scopes: Vec::new(),
         },
         other => {
             error!(

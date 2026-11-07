@@ -434,7 +434,14 @@ pub(crate) async fn resolve_matched(
 
     // Containment and the guard first, on the requested path: a path outside
     // the tree is refused before the node is asked about it.
-    check(&policy, &project_root, &requested, op, in_secret_area)?;
+    check(
+        &policy,
+        &project_root,
+        projects_root,
+        &requested,
+        op,
+        in_secret_area,
+    )?;
     let path_ref = policy.path_ref_str(&requested)?;
     let resolved = client
         .call::<PathResolve>(&PathResolveParams {
@@ -452,7 +459,14 @@ pub(crate) async fn resolve_matched(
         ));
     }
     let path = resolved.abs_path;
-    check(&policy, &project_root, &path, op, in_secret_area)?;
+    check(
+        &policy,
+        &project_root,
+        projects_root,
+        &path,
+        op,
+        in_secret_area,
+    )?;
 
     // The secret area is never served, masked or otherwise; only a path that
     // cleared `check_path` (and so `read_denied`) can carry a redaction.
@@ -489,6 +503,7 @@ pub(crate) async fn resolve_matched(
 fn check(
     policy: &NodePolicy,
     root_path: &str,
+    projects: bool,
     path: &str,
     op: Operation,
     in_secret_area: bool,
@@ -496,7 +511,7 @@ fn check(
     if in_secret_area {
         check_path_in_secret_area(policy.guard(), root_path, path, op)
     } else {
-        check_path(policy.guard(), root_path, path, op)
+        check_path(policy.guard(), root_path, projects, path, op)
     }
 }
 
@@ -606,7 +621,7 @@ pub async fn resolve_root_file(
             format!("{root_path} is policy root {root_name} itself, which is never changed"),
         ));
     }
-    check(&policy, &root_path, &requested, op, false)?;
+    check(&policy, &root_path, projects_root, &requested, op, false)?;
     let path_ref = if itself {
         PathRef {
             root: root_name.clone(),
@@ -638,7 +653,7 @@ pub async fn resolve_root_file(
         ));
     }
     let path = resolved.abs_path;
-    check(&policy, &root_path, &path, op, false)?;
+    check(&policy, &root_path, projects_root, &path, op, false)?;
 
     let enclosing = if projects_root && !path_ref.rel.is_root() {
         enclosing_project(&client, &root_name, &path_ref.rel).await?
@@ -811,11 +826,19 @@ pub fn dir_selector(rel: Option<&str>) -> FileSelector {
     FileSelector::Relative(rel.unwrap_or(".").to_string())
 }
 
-/// Apply containment, the guard, and the secret-read floor to a resolved path.
+/// Apply containment, the guard, and the secret-read floor to a resolved path
+/// beneath the policy root at `root_path` (`projects`: whether that root
+/// holds projects, which decides the `secret_dir` rule as in the helper).
 ///
 /// Public so a caller that has already resolved one path (a listing walking
 /// its entries) can check further paths without re-resolving.
-pub fn check_path(guard: &PathGuard, root_path: &str, path: &str, op: Operation) -> Result<()> {
+pub fn check_path(
+    guard: &PathGuard,
+    root_path: &str,
+    projects: bool,
+    path: &str,
+    op: Operation,
+) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
     })?;
@@ -829,7 +852,7 @@ pub fn check_path(guard: &PathGuard, root_path: &str, path: &str, op: Operation)
         });
     }
 
-    if let Some((rule, reason)) = crate::files::secrets::read_denied(path) {
+    if let Some((rule, reason)) = crate::files::secrets::read_denied(root_path, projects, path) {
         return Err(HlError::denied_by(
             rule.id(),
             format!("{path} is a secret path ({reason})"),
@@ -1263,7 +1286,7 @@ mod tests {
     #[tokio::test]
     async fn a_secret_path_is_refused_through_a_root() {
         let h = testing::canned_helper();
-        for rel in ["myapp/secrets/token", "other/tls/server.key"] {
+        for rel in ["myapp/secrets/token", "other/acme.json"] {
             let err = testing::resolve_root(&h, "apps", rel, Operation::Read)
                 .await
                 .unwrap_err();
@@ -1437,7 +1460,7 @@ mod tests {
             )
             .unwrap()
             .build();
-        let err = check_path(&guard, "/pool1/docker/data", path, Operation::Read)
+        let err = check_path(&guard, "/pool1/docker/data", true, path, Operation::Read)
             .expect_err("secret floor must win");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
@@ -1467,7 +1490,7 @@ mod tests {
             "/pool1/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
         ] {
             for op in [Operation::Read, Operation::Enumerate, Operation::Mutate] {
-                let err = check_path(&guard, "/pool1/docker/data", path, op)
+                let err = check_path(&guard, "/pool1/docker/data", true, path, op)
                     .expect_err("snapshot path must be refused");
                 assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
             }
@@ -1476,7 +1499,7 @@ mod tests {
                     .expect_err("snapshot path must be refused in the secret area too");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
-        check_path(&guard, "/pool1/docker/data", live, Operation::Read).expect("live file");
+        check_path(&guard, "/pool1/docker/data", true, live, Operation::Read).expect("live file");
     }
 
     // ---- containment -------------------------------------------------------
@@ -1488,6 +1511,7 @@ mod tests {
         let err = check_path(
             &guard,
             "/pool1/docker/data",
+            true,
             "/pool1/docker/data-old/traefik/compose.yaml",
             Operation::Read,
         )
@@ -1516,8 +1540,14 @@ mod tests {
         assert_eq!(r.project_root, testing::CANNED_ROOT);
         assert_eq!(r.path, format!("{}/.hlctrl.yaml", r.service_dir));
         // The root still bounds it: a path outside that root is refused.
-        let err = check_path(r.guard(), &r.project_root, "/etc/passwd", Operation::Read)
-            .expect_err("outside the project's root");
+        let err = check_path(
+            r.guard(),
+            &r.project_root,
+            true,
+            "/etc/passwd",
+            Operation::Read,
+        )
+        .expect_err("outside the project's root");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
@@ -1527,6 +1557,7 @@ mod tests {
         check_path(
             &guard,
             "/pool1/docker/data",
+            true,
             "/pool1/docker/data/traefik/dynamic/routers.yaml",
             Operation::Read,
         )
@@ -1536,8 +1567,14 @@ mod tests {
     #[test]
     fn escape_outside_root_is_refused() {
         let guard = guard_allowing("/pool1/docker/data");
-        let err = check_path(&guard, "/pool1/docker/data", "/etc/passwd", Operation::Read)
-            .expect_err("outside root must be refused");
+        let err = check_path(
+            &guard,
+            "/pool1/docker/data",
+            true,
+            "/etc/passwd",
+            Operation::Read,
+        )
+        .expect_err("outside root must be refused");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
@@ -1547,9 +1584,9 @@ mod tests {
         // policy allows nothing must not be writable.
         let empty = PathGuard::new();
         let path = "/pool1/docker/data/traefik/compose.yaml";
-        check_path(&empty, "/pool1/docker/data", path, Operation::Read)
+        check_path(&empty, "/pool1/docker/data", true, path, Operation::Read)
             .expect("read falls through to allow");
-        let err = check_path(&empty, "/pool1/docker/data", path, Operation::Mutate)
+        let err = check_path(&empty, "/pool1/docker/data", true, path, Operation::Mutate)
             .expect_err("mutation must be default-denied");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
@@ -1566,6 +1603,7 @@ mod tests {
             let err = check_path(
                 &guard,
                 "/pool1/docker/data",
+                true,
                 "/pool1/docker/data/authentik/secrets/postgres-password",
                 op,
             )
@@ -1583,9 +1621,9 @@ mod tests {
         for path in [
             "/pool1/docker/data/traefik/acme.json",
             "/pool1/docker/data/app/.htpasswd",
-            "/pool1/docker/data/app/tls/server.key",
+            "/pool1/docker/data/app/tls/store.p12",
         ] {
-            let err = check_path(&guard, "/pool1/docker/data", path, Operation::Mutate)
+            let err = check_path(&guard, "/pool1/docker/data", true, path, Operation::Mutate)
                 .expect_err("secret material must not be writable through the file tools");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
@@ -1616,6 +1654,7 @@ mod tests {
         let err = check_path(
             &guard,
             "/pool1/docker/data",
+            true,
             "/pool1/docker/data/authentik/secrets/postgres-password",
             Operation::Read,
         )

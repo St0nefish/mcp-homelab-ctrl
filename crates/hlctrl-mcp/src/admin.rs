@@ -49,7 +49,7 @@ use crate::grants::{
     self, Grant, GrantError, GrantId, GrantLabel, GrantPatch, GrantSpec, GrantStatus, GrantStore,
     InvalidGrant, NewGrant, SpecHash, SpecRefusal, Target,
 };
-use crate::principal::{self, GRANT_SCOPE, Principal};
+use crate::principal::{self, Principal};
 use crate::{HomelabServer, err_json};
 
 /// Longest lifetime a grant may be created with, or extended to from now.
@@ -418,13 +418,14 @@ fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration
 // ---------------------------------------------------------------------------
 
 impl HomelabServer {
-    /// The caller, when it is an operator holding [`GRANT_SCOPE`].
+    /// The caller, when it is an operator signed in with OAuth
+    /// ([`Principal::is_oauth_operator`]).
     fn admin_caller() -> Result<Principal, Value> {
         let p = Self::caller().map_err(|e| err_json(&e))?;
-        if !p.has_scope(GRANT_SCOPE) {
-            return Err(err_json(&HlError::denied(format!(
-                "administration tools need an operator OAuth token with scope {GRANT_SCOPE}"
-            ))));
+        if !p.is_oauth_operator() {
+            return Err(err_json(&HlError::denied(
+                "administration tools need an operator signed in with OAuth",
+            )));
         }
         Ok(p)
     }
@@ -898,25 +899,22 @@ impl HomelabServer {
         })
     }
 
-    /// The tools carrying the approval flag by default: the compiled-in
-    /// `_meta` of the tool router, before any grant's overrides.
-    fn default_flagged_tools() -> std::collections::BTreeSet<String> {
+    /// The tools a grant is advertised the approval flag for by default:
+    /// those whose mode (`server.yaml` `approval.tools`, over
+    /// `approval::DEFAULT_MODES`) is `always`, before any grant's overrides.
+    fn default_flagged_tools(&self) -> std::collections::BTreeSet<String> {
+        let policy = self.policy.current();
         Self::tool_router()
             .list_all()
             .into_iter()
-            .filter(|t| {
-                t.meta
-                    .as_ref()
-                    .and_then(|m| m.0.get(crate::REQUIRES_USER_INTERACTION))
-                    == Some(&Value::Bool(true))
-            })
             .map(|t| t.name.to_string())
+            .filter(|t| policy.approval().tool_mode(t) == crate::approval::ToolMode::Always)
             .collect()
     }
 
     pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
         Self::admin_caller()?;
-        let flagged = Self::default_flagged_tools();
+        let flagged = self.default_flagged_tools();
         Ok(grants::schema(
             |tool| flagged.contains(tool),
             MAX_TTL_MINUTES,
@@ -970,7 +968,7 @@ impl HomelabServer {
             }
             Ok((base, spec)) => {
                 let diff = grants::diff_specs(base.as_ref().map(|g| &g.spec), &spec);
-                let flagged = Self::default_flagged_tools();
+                let flagged = self.default_flagged_tools();
                 let advertised =
                     grants::advertised_changes(base.as_ref().map(|g| &g.spec), &spec, |tool| {
                         flagged.contains(tool)

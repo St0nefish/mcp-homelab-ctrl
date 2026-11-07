@@ -92,14 +92,28 @@ configuration only.
 
 ### 3.2 Deny rules
 
-Compiled into the guard's floor; they apply to every tool and every operation
-except the secret tools' own entry points (`homelab_secret_list`,
-`homelab_secret_set`):
+Compiled into the guard's floor; they apply to every tool, every operation and
+every caller role alike, admin and tenant, except the secret tools' own entry
+points (`homelab_secret_list`, `homelab_secret_set`). The controller applies
+the path rules with the helper's own functions (`hlctrl_priv::floor`), so the
+two match on case and depth; content is the helper's alone to judge:
 
 - the per-service secrets path
 - `/run/secrets/**`
-- a filename floor for well-known secret material: `.htpasswd`, `acme.json`,
-  `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`
+- a filename floor (`secret_name`) for credential stores a sniff cannot tell
+  from public material: `.htpasswd`, `acme.json` (the ACME account key, as
+  JSON), and the binary PKCS#12 stores `*.p12` and `*.pfx`; any case
+- a content floor (`secret_content`), judged by the helper on the file's
+  bytes: a file holding a PEM private-key block (`-----BEGIN … PRIVATE
+  KEY-----`: plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's
+  `PRIVATE KEY BLOCK`), whatever it is called and wherever it sits. The sniff
+  reads at most 1 MiB, the largest file any op returns whole. `file.read`
+  refuses such a file; `file.write` will not replace it (a comparison against
+  it would be a content oracle); `file.remove` takes it only without a read
+  token (`expect.any`); `file.rename` refuses to move it. A listing does not
+  sniff, so it shows the file's metadata. Public material is readable: a
+  `.pem` or `.crt` holding only `CERTIFICATE` blocks, a `PUBLIC KEY`, an
+  `id_*.pub`.
 - any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
   btrfs/snapper snapshots), matched case-insensitively. A file reached through
   a snapshot is a past copy of a live file under a different path, so every
@@ -134,10 +148,15 @@ raw puts the secrets in the transcript. A file matched by a node's
 replaced by `<redacted>`, and everything else is byte-identical.
 Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
 
-**Precedence.** Redaction sits behind the path guard and the §3.2 floor
+**Precedence.** Redaction sits behind the path guard and the §3.2 path floor
 (`read_denied`): a redact rule on a path under `secrets/` or matching the
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
+The content floor (`secret_content`) is the one exception: a file a redact
+rule covers is exempt from it, for `file.read` and `file.write`, because an
+inline private key in a service config is what redaction exists for and the
+controller masks the key before anything is shown. `file.remove` and
+`file.rename` of such a file still sniff it. This holds for every role.
 
 **Config.** `redact` is the list of `fs.redact` entries in the node policy,
 `/etc/hlctrl/policy.yaml`; the helper stores and validates the rule and the
@@ -444,8 +463,8 @@ Change the owner, group, or mode of an existing file.
 
 ### `homelab_secret_set`
 
-Write a Docker secret by reference. Carries
-`_meta["anthropic/requiresUserInteraction"]: true` (§7).
+Write a Docker secret by reference. An `always` tool: it asks for approval
+(§7).
 
 - **Args:** `service`, `node?`, `name`, `key?`, `op_ref`
   (`op://vault/item/field`), `transform?` (`none` | `argon2id`, §6.3), `owner?`,
@@ -614,30 +633,34 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 
 ---
 
-## 7. Approval — client-enforced
+## 7. Approval
 
-Approval is enforced by the MCP client, not the server, through the per-tool
-`_meta["anthropic/requiresUserInteraction"]` flag, set on exactly
-`homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
-`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-`homelab_sanoid_set` and `homelab_sanoid_remove` (and the four grant
-administration tools; `DESIGN.md` §6.2).
+Approval of an admin (operator) call is decided by the server and asked
+through the session's gate; a grant is never asked (`DESIGN.md` §6.2,
+`docs/TOOLS.md` Conventions, *Approval*). Each tool has a mode from
+`server.yaml` `approval.tools`: `always` (by default `homelab_compose_remove`,
+`homelab_secret_set`, `homelab_file_remove`, the dataset, snapshot and sanoid
+changes, `homelab_docker_image_prune`, `homelab_helper_update` and the four
+grant administration tools), `dynamic` (the file writes and edits, compose,
+exec and the secret generate and copy, which ask when a trigger fires) or
+`never`.
 
-- **Claude Code v2.1.199+** prompts for a flagged tool on every call, in every
-  permission mode including `bypassPermissions`, offers no "don't ask again",
-  and honours no allow rule that would suppress it.
-- **The server cannot detect or enforce this.** A different MCP client, a
-  direct HTTP call carrying the bearer token, or a Claude Code older than
-  v2.1.199 is not prompted at all and drives the flagged tools with no gate.
-- **`require_reason` is unaffected and stays server-enforced.** `compose.up`
-  and `compose.down` still require a `reason`, checked before anything else
-  runs, independently of the client-side prompt.
-- **The server originates no one-time codes.** It does not mint, fetch or
-  verify them. Any future server-side code is resolver-only: the server
-  resolves a code the operator supplies and never originates one.
-- **Every other write tool is unflagged** — an ordinary permission prompt, or
-  no prompt at all where the operator has allowlisted the tool.
+- **The flag.** An `always` tool carries
+  `_meta["anthropic/requiresUserInteraction"]: true`, and is not gated by the
+  server, in a session whose client asks on it (interactive Claude Code);
+  elsewhere the server asks itself, by form elicitation or by
+  `approval_required` and `homelab_approve`.
+- **The file tools' triggers.** The compose-content triggers that would ask
+  about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
+  need the rendered items the node helper does not report yet; until then a
+  file write or edit asks nothing.
+- **`require_reason` is separate and server-enforced.** No op requires a
+  `reason` from an admin by default; an op `server.yaml` opts in does, and a
+  grant's change always does, checked before anything else runs,
+  independently of approval.
+- **No one-time codes.** An `approve_tool` approval is a random id the server
+  holds for a short time, bound to the caller and the session, and used once;
+  the user approves the summary the server built, never a code.
 
 ---
 

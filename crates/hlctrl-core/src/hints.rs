@@ -291,7 +291,12 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         // yields only the bind floors (a `secrets/` refusal is
         // `F::SecretDir`, and a snapshot path is judged as any other).
         // Listed so the match stays wildcard-free.
-        B::Floor(FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SnapshotDir) => None,
+        B::Floor(
+            FloorRule::SecretDir
+            | FloorRule::SecretName
+            | FloorRule::SecretContent
+            | FloorRule::SnapshotDir,
+        ) => None,
     }
 }
 
@@ -304,8 +309,13 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "secret_name" => h(
             "secrets",
-            "Leave key and credential files to the service; the file tools cannot read, \
+            "Leave credential stores to the service; the file tools cannot read, \
              overwrite or rename them.",
+        ),
+        "secret_content" => h(
+            "secrets",
+            "Leave private keys to the service; the file tools cannot read, overwrite or \
+             rename a file holding one, and remove it only without a read token.",
         ),
         "snapshot_dir" => h(
             "limits",
@@ -314,11 +324,6 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         "symlink" => h(
             "layout",
             "Name the symlink's target; the file tools never follow a symlink.",
-        ),
-        "validated_name" => h(
-            "editing-files",
-            "Write the content to that name with `homelab_file_write` instead of renaming onto \
-             it.",
         ),
         "unvalidated_compose" => h(
             "editing-files",
@@ -453,13 +458,13 @@ mod tests {
     use super::*;
 
     /// `denied` rules with a hint: the floor ids, the guard's, and the
-    /// controller's own (`validated_name`, `redacted`).
+    /// controller's own (`redacted`).
     const DENIED_RULES: &[&str] = &[
         "secret_dir",
         "secret_name",
+        "secret_content",
         "snapshot_dir",
         "symlink",
-        "validated_name",
         "unvalidated_compose",
         "root_itself",
         "redacted",

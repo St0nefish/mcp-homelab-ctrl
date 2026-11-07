@@ -144,7 +144,7 @@ check-policy` (`warning: <key>: <message>`), and returned in `policy.sync`'s `wa
 Every other unknown key still fails the load.
 
 Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
-project, the Loki URL, and the `shared` set; unknown keys are parse errors
+project, the Loki URL, the `shared` set and the `approval` section; unknown keys are parse errors
 ([`TOOLS.md`](TOOLS.md), Configuration).
 
 `shared` is what every grant (a tenant) may use outside its projects without its spec naming
@@ -163,6 +163,43 @@ It takes the allowance fields of a grant rule's `compose` ([`TOOLS.md`](TOOLS.md
 refuses the whole file: grant it in the one grant that needs it. A node name not in the
 inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by
 it: they need neither `shared` nor a grant.
+
+`approval` decides how an operator session's calls are approved ([`TOOLS.md`](TOOLS.md),
+Conventions, *Approval*). Grants are never asked. The defaults, which an absent section
+gives:
+
+```yaml
+approval:
+  gate:
+    default: auto              # auto | elicitation | approve_tool | link
+    honours_flag: [claude-code]
+    clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+    pending_ttl: 5m
+    link_ttl: 10m
+  tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
+  triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
+             write_outside_roots: ask, exec_privileged: ask, self_target: ask,
+             root_itself: ask, other: ask}
+```
+
+Under `auto`, interactive Claude Code gets form elicitation (a dialog in the session) and
+keeps the approval flag on the destructive tools. Headless Claude Code (`claude -p`)
+declares elicitation too but cancels it at once, so it can never approve under `auto`, and
+it shares its `client_id` with the interactive client. Give headless use its own OAuth
+client id in Authelia and map it to `approve_tool` (the agent then calls
+`homelab_approve`, which a headless session denies too) or keep such sessions off the
+approval-gated tools:
+
+```yaml
+approval:
+  gate:
+    clients: {claude-code-headless: approve_tool}
+```
+
+A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
+which this version does not serve: its approval-gated calls answer `approval_unavailable`
+naming the setting to change. A `tools` key that names no tool, or `link_ttl` under
+`pending_ttl`, refuses the whole file. Held approvals live in memory; a restart drops them.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
@@ -486,8 +523,19 @@ Notes:
   limit, which must not be lower.
 - `HOMELAB_MCP_STATE_DIR` enables grants, the audit log and the `/mcp/grant` route; leave it
   unset if you do not need them.
-- Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither) to protect the
-  server's own compose project from being stopped through its own tools.
+- Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither), and
+  optionally `HLCTRL_MCP_SELF_SERVICE` (the compose service the server runs as, e.g. `mcp`),
+  to guard the server's own compose project. One of the pair alone, or the service without
+  them, stops startup; neither set, startup only warns. Per role:
+  - **tenant:** every call on the project (compose, exec, one-shot, secret writes, file
+    changes) is refused (`self_target`).
+  - **admin:** those calls ask for approval (trigger `approval.triggers.self_target`),
+    except a lifecycle verb (`up`, `start`, `stop`, `restart`, `rebuild`, `kill`, `rm`,
+    `down`, `rmi`) that touches the server's own service, which stays refused: the server
+    would kill itself mid-call and the helper would kill compose half-way. Without
+    `HLCTRL_MCP_SELF_SERVICE` every lifecycle verb on the project is refused; `pull` still
+    asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
+  - **both:** reads of the project's `secrets/` are refused.
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
 - A tool response is a `text/event-stream` held open for as long as the call runs (minutes
@@ -642,9 +690,9 @@ First-session smoke test, in order:
    served on a `filesystem: directory` node. **HUMAN:** on `node1` run
    `install -d -m 0755 /srv/hello`. Then write its first `compose.yaml` with
    `homelab_file_write` and bring it up with
-   `homelab_compose` (`up`; it requires a `reason` by default). Then `homelab_which hello`,
-   `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which needs the
-   client's approval.
+   `homelab_compose` (`up`; a `reason` is optional for you and recorded when given). Then `homelab_which hello`,
+   `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which asks for
+   your approval (a dialog in interactive Claude Code).
 
 Gate: step 2 shows `node1` reachable, and step 3's project is running and then removed.
 
@@ -658,14 +706,15 @@ endpoint and posts to `/mcp/grant/sandbox-agent/log`. Everything else in this ru
 To enable grants on this server:
 
 1. Set `HOMELAB_MCP_STATE_DIR` (Stage 3.3).
-2. Configure OAuth (Stage 4). Minting grants uses `homelab_grant_create`, which needs a token
-   with the `hlctrl:grants` scope; the static bearer cannot mint grants.
+2. Configure OAuth (Stage 4). Minting grants uses `homelab_grant_create`, which any operator
+   signed in with OAuth may call (it asks for your approval); no extra scope is configured,
+   and the static bearer cannot mint grants.
 3. Mint a grant limited to the ops and nodes the sandbox needs, then give the token to the
    sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox repository, covers
    the rest, including registering the `controller` MCP route in the box.
 
 See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
-[`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (`hlctrl:grants`).
+[`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (administration).
 
 ## Limits and sharp edges
 

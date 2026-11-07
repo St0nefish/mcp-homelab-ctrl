@@ -329,6 +329,49 @@ pub enum HlError {
     /// step that failed. Its code is its cause's (`From<DestroyError>`).
     #[error("{0}")]
     Destroy(#[source] Box<crate::fs::destroy::DestroyError>),
+    /// An admin call needs the human's approval before it runs, and the
+    /// session's gate is `approve_tool`: nothing ran. The call is held
+    /// under `approval_id` until it expires; `homelab_approve` with this id
+    /// and `summary` (byte for byte) runs it. `gate` names the gate; `url`
+    /// is the approval page of a `link` gate.
+    #[error("approval_required: {approval_id}: {summary}")]
+    ApprovalRequired {
+        approval_id: String,
+        summary: String,
+        gate: &'static str,
+        url: Option<String>,
+    },
+    /// The human did not approve the call: `answer` is how (`declined`,
+    /// `cancelled`, `no_content`, `not_approved`, `timeout`, `failed`). The
+    /// answer is final: no other gate is tried. Nothing ran.
+    #[error("approval_declined: {gate}: {answer}")]
+    ApprovalDeclined {
+        gate: &'static str,
+        answer: &'static str,
+    },
+    /// The held call is gone: it expired, was used, or the server restarted
+    /// since it was held. Nothing ran; redo the call.
+    #[error("approval_expired: {message}")]
+    ApprovalExpired { message: String },
+    /// The approved call no longer asks the same thing (what it would act on
+    /// changed between the approval and its run). Nothing ran; redo the call.
+    #[error("approval_stale: {message}")]
+    ApprovalStale { message: String },
+    /// `homelab_approve` named a held call it may not run: the summary
+    /// differs from the one the server built, or the call was held for
+    /// another caller or session. The held call stays held.
+    #[error("approval_mismatch: {message}")]
+    ApprovalMismatch { message: String },
+    /// The call needs approval and this session has no gate that can ask
+    /// for it. `reason` is a code (`link_unavailable`, `no_subject`,
+    /// `no_session`, `too_many_pending`); `config` names the setting that
+    /// changes the answer, when one does. Nothing ran.
+    #[error("approval_unavailable: {reason}: {message}")]
+    ApprovalUnavailable {
+        reason: &'static str,
+        message: String,
+        config: Option<String>,
+    },
 }
 
 impl HlError {
@@ -783,6 +826,62 @@ fn body(e: &HlError) -> Value {
             "error": "loki_unavailable",
             "message": message,
         }),
+        HlError::ApprovalRequired {
+            approval_id,
+            summary,
+            gate,
+            url,
+        } => {
+            let mut data = json!({
+                "approval_id": approval_id,
+                "summary": summary,
+                "gate": gate,
+            });
+            if let Some(url) = url {
+                data["url"] = json!(url);
+            }
+            json!({
+                "error": "approval_required",
+                "message": "this call needs the human's approval: call homelab_approve with \
+                            data.approval_id and data.summary exactly as given",
+                "data": data,
+            })
+        }
+        HlError::ApprovalDeclined { gate, answer } => json!({
+            "error": "approval_declined",
+            "gate": gate,
+            "answer": answer,
+            "message": format!(
+                "the approval asked by {gate} was not given ({answer}); nothing ran"
+            ),
+        }),
+        HlError::ApprovalExpired { message } => json!({
+            "error": "approval_expired",
+            "message": message,
+        }),
+        HlError::ApprovalStale { message } => json!({
+            "error": "approval_stale",
+            "message": message,
+        }),
+        HlError::ApprovalMismatch { message } => json!({
+            "error": "approval_mismatch",
+            "message": message,
+        }),
+        HlError::ApprovalUnavailable {
+            reason,
+            message,
+            config,
+        } => {
+            let mut body = json!({
+                "error": "approval_unavailable",
+                "reason": reason,
+                "message": message,
+            });
+            if let Some(config) = config {
+                body["config"] = json!(config);
+            }
+            body
+        }
         HlError::Git(msg) => json!({
             "error": "git",
             "message": msg,

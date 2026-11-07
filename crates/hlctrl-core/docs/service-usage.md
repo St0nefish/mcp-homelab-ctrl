@@ -43,6 +43,13 @@ server's `shared` set (`server.yaml`); the owner changes both.
   file tool (`denied`, rule `docker_system`); use the compose and docker tools instead.
 - A refusal lists every violation at once and runs nothing. Read all of them, fix all of
   them, then retry once.
+- In an operator (admin) session the server may ask the user to approve a call before it
+  runs: every call of a destructive tool, and an exec into a privileged container. The
+  client shows the question, or the call answers `approval_required`: then call
+  `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
+  the user approves that call. A decline is final: do not retry the call to ask again
+  unless the user says so. A grant (tenant) session is never asked; what it may not do is
+  refused instead.
 
 ## layout
 
@@ -286,15 +293,21 @@ name, judged here.
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
-- Files named `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`,
-  `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
-  in `secrets/`.
+- These rules hold for every caller, admin and tenant alike.
+- A file holding a PEM private key (`-----BEGIN ... PRIVATE KEY-----`, any variant) is
+  refused wherever it is and whatever it is called (`secret_content`): it cannot be read,
+  overwritten or renamed, and is removed only without `read_sha256`. Certificates
+  (`*.pem`, `*.crt` holding only `CERTIFICATE` blocks) and public keys (`*.pub`) read
+  normally.
+- Files named `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` (any case) are refused by name
+  everywhere, not only in `secrets/` (`secret_name`).
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
   scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
   in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
-  takes secrets as `{{ secret "..." }}` references.
+  takes secrets as `{{ secret "..." }}` references. A redacted file holding an inline
+  private key reads masked; it is not refused as `secret_content`.
 
 ## env-and-interpolation
 
@@ -343,9 +356,11 @@ name, judged here.
   unchanged. A brand-new first compose file is checked as YAML only; the render and
   bind checks happen at its first `up`.
 - Content is limited to 1 MiB of UTF-8 with no NUL.
-- You cannot rename onto a validated name (`compose.yaml`, `.env`, `*.env`); write it.
-- Pass `reason` where the tool accepts it; it is recorded in the changelog and some
-  operations require it.
+- A rename onto a validated name (`compose.yaml`, `.env`, `*.env`) validates the content
+  moved there as a write would; failing content is `validation_failed` and is not moved.
+- Pass `reason` where the tool accepts it; it is recorded in the changelog.
+  - **admin:** a reason is optional unless the server's policy asks for one.
+  - **tenant:** every change needs a non-empty `reason` (`reason_required`).
 
 ## compose-operations
 
@@ -370,7 +385,8 @@ name, judged here.
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
   killed container stays for `start` or `up`. Each container's state afterwards is in
   the result.
-  `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and needs approval.
+  `homelab_compose_remove` (`down`, `rm`, `rmi`) is destructive and asks for approval in
+  an operator session.
 - `start` and `restart` start existing containers as they were created. For an admin
   that is all they do. For a tenant, a container created from another config than the
   current file renders (compose's config hash differs) is refused as `stale_container`,
@@ -404,12 +420,19 @@ name, judged here.
 - Exec (`homelab_docker_exec`) and one-shots (`homelab_compose_run`) into a privileged
   container or service (privileged mode, the host's pid or network namespace, a
   privileged capability, a device, a docker socket, a writable bind of a host system
-  directory) depend on the caller. An operator session (admin) runs them. A grant token
-  (tenant) is refused (`denied`, rule `exec_into_privileged`) unless its grant's allowance
-  sets `exec_privileged`; ask the owner for it rather than working around it.
-- The MCP server's own project cannot be operated on (`self_target`): no compose
-  operation, exec, one-shot, secret write or file change reaches it, and its `secrets/`
-  cannot be read. Change it on its node directly.
+  directory) depend on the caller. An operator session (admin) runs them; an exec into a
+  privileged container asks the user for approval first. A grant token (tenant) is
+  refused (`denied`, rule `exec_into_privileged`) unless its grant's allowance sets
+  `exec_privileged`; ask the owner for it rather than working around it.
+- The MCP server's own project (`self_target`):
+  - **admin:** a compose operation, exec, one-shot, secret write or file change on it
+    asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
+    `rebuild`, `kill`, `rm`, `down`, `rmi`) that touches the server's own service is
+    refused, and so is every lifecycle verb on the project when the server does not know
+    which service is its own: the server would stop itself mid-call. The user redeploys
+    it with `hlctrl compose` from a workstation. `pull` asks.
+  - **tenant:** nothing reaches it; the refusal is final.
+  - **both:** its `secrets/` cannot be read.
 - For why something is down, look before changing anything.
 
 ### The baseline
@@ -483,8 +506,13 @@ document that explains it.
 | `not_found` | No such project, service or file; `reason` may say `no_compose_file`. | Check **discovery**. | Same. |
 | `invalid_input` | A malformed argument. | Fix the argument; the message names it. | Same. |
 | `limit_exceeded` | Content over 1 MiB. | Split the file. | Same. |
-| `reason_required` | Server policy requires a `reason`. | Pass one. | Same. |
+| `reason_required` | A grant's change, or an op the server's policy opts in, needs a `reason`. | Pass one. | Same. |
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
+| `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
+| `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
+| `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. | Never returned. |
+| `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. | Never returned. |
+| `approval_unavailable` | No gate can ask the user in this session; `config` names the setting. | Tell the user; the server's `approval` configuration has to change. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits

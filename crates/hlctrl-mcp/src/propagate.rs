@@ -94,7 +94,7 @@ use crate::audit::{
 };
 use crate::fleet::LiveFleet;
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
-use crate::sessions::GrantSessions;
+use crate::sessions::{GrantSessions, OperatorSessions};
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::ops::HelperVersion;
@@ -335,6 +335,10 @@ pub struct Propagator {
     /// every config pull, and the grant sessions told when they change
     /// (`notifications/tools/list_changed`). `None` refreshes nothing.
     fleet: Option<(LiveFleet, GrantSessions)>,
+    /// The operator sessions told (`notifications/tools/list_changed`)
+    /// when a reload of the server policy changes its `approval` section.
+    /// `None` tells no one.
+    operator_sessions: Option<OperatorSessions>,
 }
 
 /// What a node step works on: the node's name and its helper client.
@@ -366,7 +370,15 @@ impl Propagator {
             helper_target: hlctrl_core::helper_update::parse_target(None).ok(),
             update_opts: UpdateOpts::default(),
             fleet: None,
+            operator_sessions: None,
         }
+    }
+
+    /// This propagator telling `sessions` when a reload changes the
+    /// server policy's `approval` section.
+    pub fn with_operator_sessions(mut self, sessions: OperatorSessions) -> Self {
+        self.operator_sessions = Some(sessions);
+        self
     }
 
     /// This propagator refreshing `fleet` from the inventory after every
@@ -400,6 +412,29 @@ impl Propagator {
                 "fleet storage capabilities changed; grant sessions notified"
             );
         }
+    }
+
+    /// When the policy in force has another `approval` section than
+    /// `before`, send every recorded operator session
+    /// `notifications/tools/list_changed`: which tools carry the approval
+    /// flag, and whether `homelab_approve` is listed, follow it. Sent from a
+    /// task of its own, so a slow peer never holds the data guard.
+    fn notify_if_approval_changed(&self, before: &crate::approval::config::ApprovalSection) {
+        let Some(sessions) = &self.operator_sessions else {
+            return;
+        };
+        if self.policy.current().approval() == before {
+            return;
+        }
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let notified = sessions.notify_tools_changed().await;
+            info!(
+                sent = notified.sent,
+                pruned = notified.pruned,
+                "server.yaml approval section changed; operator sessions notified"
+            );
+        });
     }
 
     /// The last apply's report, shared with `/healthz`.
@@ -678,8 +713,12 @@ impl Propagator {
         // Checked after every pull, whatever the diff says: a broken file
         // stays reported until it is fixed.
         let path = self.cfg.server_config_path();
+        let approval_before = self.policy.current().approval().clone();
         match self.policy.reload_if_changed(&path) {
-            Ok(true) => steps.push(StepReport::new("server_config", None, Outcome::Ok)),
+            Ok(true) => {
+                steps.push(StepReport::new("server_config", None, Outcome::Ok));
+                self.notify_if_approval_changed(&approval_before);
+            }
             Ok(false) => {}
             Err(e) => {
                 steps.push(

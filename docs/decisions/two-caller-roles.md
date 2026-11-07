@@ -162,8 +162,6 @@ The other admin approvals are listed in section 3 of the disposition file, inclu
 - `file_attrs` on a root;
 - non-`pre-*` rollback/destroy.
 
-Separately, `server.yaml` gains an `operator_approval` override per tool.
-
 ### How the server asks
 
 It picks one gate per connection, from what the client declared at connect time. The admin
@@ -248,7 +246,7 @@ approval:
     link_ttl: 10m
   tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
     homelab_dataset_destroy: always
-    homelab_snapshot_rollback: always
+    homelab_dataset_rollback: always
     homelab_compose_remove: always
     homelab_compose: dynamic
     homelab_compose_run: dynamic

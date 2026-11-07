@@ -4,8 +4,11 @@
 //! A session is recorded when a grant principal lists or calls tools on
 //! `/mcp/grant` ([`GrantSessions::record`]), keyed by the grant's id and the
 //! request's `Mcp-Session-Id`; a request without a session id (stateless
-//! transport) is not recorded, since its peer ends with the request. Operator
-//! sessions are never recorded, so an operator is never notified.
+//! transport) is not recorded, since its peer ends with the request.
+//! Operator sessions are recorded apart ([`OperatorSessions`]), for the one
+//! change that alters an operator's tool list: the `approval` section of
+//! `server.yaml`, which decides which tools carry the approval flag and
+//! whether `homelab_approve` is listed.
 //!
 //! After `homelab_grant_update` or `homelab_grant_revoke` commits, the admin
 //! handler calls [`GrantSessions::notify_tools_changed`] (or
@@ -193,5 +196,70 @@ impl GrantSessions {
         let notified = self.notify_tools_changed(grant).await;
         self.lock().remove(grant);
         notified
+    }
+}
+
+/// Most operator sessions recorded; the oldest is dropped to admit a new one.
+pub const MAX_OPERATOR_SESSIONS: usize = 64;
+
+/// The live MCP sessions of operator principals, notified when a reload of
+/// `server.yaml` changes its `approval` section. Bounded and pruned like
+/// [`GrantSessions`]. Cheap to clone; every clone shares one registry.
+#[derive(Clone, Default)]
+pub struct OperatorSessions {
+    inner: Arc<Mutex<Vec<Entry>>>,
+}
+
+impl OperatorSessions {
+    fn lock(&self) -> MutexGuard<'_, Vec<Entry>> {
+        self.inner.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    /// Record `peer` as session `session`; closed transports are dropped
+    /// first, and the oldest session when the registry is full.
+    pub fn record(&self, session: &str, peer: &Peer<RoleServer>) {
+        let mut entries = self.lock();
+        entries.retain(|e| !e.peer.is_transport_closed() && e.session != session);
+        if entries.len() >= MAX_OPERATOR_SESSIONS {
+            entries.remove(0);
+        }
+        entries.push(Entry {
+            session: session.to_string(),
+            peer: peer.clone(),
+        });
+    }
+
+    /// Sessions recorded, whatever the state of their transport.
+    #[cfg(test)]
+    pub fn count(&self) -> usize {
+        self.lock().len()
+    }
+
+    /// Send `notifications/tools/list_changed` to every recorded operator
+    /// session, and drop each one that could not take it.
+    pub async fn notify_tools_changed(&self) -> Notified {
+        let peers: Vec<(String, Peer<RoleServer>)> = self
+            .lock()
+            .iter()
+            .map(|e| (e.session.clone(), e.peer.clone()))
+            .collect();
+        let mut result = Notified::default();
+        let mut failed = Vec::new();
+        for (session, peer) in peers {
+            let sent = !peer.is_transport_closed()
+                && tokio::time::timeout(NOTIFY_TIMEOUT, peer.notify_tool_list_changed())
+                    .await
+                    .is_ok_and(|r| r.is_ok());
+            if sent {
+                result.sent += 1;
+            } else {
+                failed.push(session);
+            }
+        }
+        result.pruned = failed.len();
+        if !failed.is_empty() {
+            self.lock().retain(|e| !failed.contains(&e.session));
+        }
+        result
     }
 }
