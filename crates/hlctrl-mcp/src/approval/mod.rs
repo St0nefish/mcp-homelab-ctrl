@@ -75,6 +75,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_file_rename", Dynamic),
         ("homelab_secret_list", Never),
         ("homelab_secret_set", Always),
+        ("homelab_secret_check", Never),
         ("homelab_secret_generate", Dynamic),
         ("homelab_secret_copy", Dynamic),
         ("homelab_dataset_list", Never),

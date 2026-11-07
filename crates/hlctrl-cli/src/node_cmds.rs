@@ -62,6 +62,7 @@ use hlctrl_core::files::attrs::AttrRequest;
 use hlctrl_core::files::change::{self, FileTarget};
 use hlctrl_core::files::edit::Edit;
 use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secret_check::secret_check;
 use hlctrl_core::files::secrets::{
     CopyRequest, EnvKey, GenerateRequest, SecretAlphabet, SecretTarget, SecretWrite,
     check_copy_shape, check_secret_name, secret_bytes, secret_copy_matched,
@@ -671,6 +672,29 @@ pub enum NodeCmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
+    },
+
+    /// Check a 1Password reference without writing anything
+    /// (`homelab_secret_check`).
+    ///
+    /// Resolves `--op-ref` with the service-account token in
+    /// `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `..._FILE`) and prints
+    /// whether it resolved, its length in bytes and whether it is a single
+    /// line; never the value. With `--key` and `--transform` it applies what
+    /// `secret-set` would, so a passing check means that set will not fail
+    /// on the value. Touches no node.
+    #[command(name = "secret-check")]
+    SecretCheck {
+        /// The 1Password reference, `op://vault/item/field`.
+        #[arg(long)]
+        op_ref: String,
+        /// The env-file key a later `secret-set` would set: the value is
+        /// checked to be one that call can write as `KEY='value'`.
+        #[arg(long)]
+        key: Option<String>,
+        /// The transform a later `secret-set` would apply.
+        #[arg(long, value_enum)]
+        transform: Option<SecretTransformArg>,
     },
 
     /// Write a docker secret from a 1Password reference (`op://vault/item/field`).
@@ -1294,7 +1318,7 @@ fn cli_identity() -> String {
 }
 
 /// The resolver `cmd` needs: the one the environment configures for
-/// `secret-set`, and `None` for every other command (so a misconfigured token
+/// `secret-set` and `secret-check`, and `None` for every other command (so a misconfigured token
 /// breaks nothing else).
 ///
 /// # Errors
@@ -1302,7 +1326,7 @@ fn cli_identity() -> String {
 /// [`HlError::SecretBackendUnavailable`] when the token's variables are
 /// unusable (set both ways, or an unreadable file).
 pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
-    if !matches!(cmd, NodeCmd::SecretSet { .. }) {
+    if !matches!(cmd, NodeCmd::SecretSet { .. } | NodeCmd::SecretCheck { .. }) {
         return Ok(None);
     }
     let resolver = OpResolver::from_env().map_err(|e| HlError::SecretBackendUnavailable {
@@ -1672,6 +1696,29 @@ pub async fn execute(
             )
             .await?;
             Ok(serde_json::to_value(listed).unwrap_or_else(|_| json!({})))
+        }
+
+        NodeCmd::SecretCheck {
+            op_ref,
+            key,
+            transform,
+        } => {
+            let op_ref = OpRef::parse(&op_ref)?;
+            let key = env_key_arg(key.as_deref())?;
+            let resolver =
+                env.op_resolver
+                    .as_ref()
+                    .ok_or_else(|| HlError::SecretBackendUnavailable {
+                        message: "no 1Password service-account token is configured".to_string(),
+                    })?;
+            let checked = secret_check(
+                resolver.as_ref(),
+                &op_ref,
+                key.as_ref(),
+                transform.map_or(SecretTransform::None, SecretTransform::from),
+            )
+            .await?;
+            Ok(serde_json::to_value(checked).unwrap_or_else(|_| json!({})))
         }
 
         NodeCmd::SecretSet {
@@ -3222,6 +3269,15 @@ mod tests {
                 "why",
             ],
             &["secret-list", "myapp", "--node", "box4"],
+            &[
+                "secret-check",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "DB_PASSWORD",
+                "--transform",
+                "argon2id",
+            ],
             &[
                 "secret-generate",
                 "myapp",
@@ -6355,6 +6411,106 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(seen.lock().unwrap().len(), 2);
+    }
+
+    #[tokio::test]
+    async fn secret_check_reports_metadata_only_and_touches_no_node() {
+        let (h, inv) = file_helper();
+        let dir = tempfile::tempdir().unwrap();
+        let resolver = stub_resolver(dir.path(), "CANARY-s3cret");
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            Some(resolver),
+            &["secret-check", "--op-ref", "op://vault/item/field"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            out,
+            json!({"resolved": true, "length": 13, "single_line": true})
+        );
+        let rendered = out.to_string();
+        assert!(
+            !rendered.contains("CANARY") && !rendered.contains("op://"),
+            "{rendered}"
+        );
+        assert!(h.sessions().is_empty());
+        assert!(h.calls().is_empty());
+        assert!(h.logged().is_empty());
+
+        // The key and transform are judged as `secret-set` judges them.
+        let multi = stub_resolver(dir.path(), "CANARY\nlines");
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            Some(multi.clone()),
+            &[
+                "secret-check",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "DB_PASSWORD",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(!format!("{e:?}").contains("CANARY"), "{e:?}");
+        let out = run_secret_cmd(
+            &h,
+            &inv,
+            Some(multi),
+            &[
+                "secret-check",
+                "--op-ref",
+                "op://v/i/f",
+                "--key",
+                "DB_PASSWORD",
+                "--transform",
+                "argon2id",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["single_line"], false);
+        assert_eq!(out["length"], 12);
+    }
+
+    #[tokio::test]
+    async fn secret_check_without_a_token_or_with_bad_input_is_refused() {
+        let (h, inv) = file_helper();
+        let e = run_secret_cmd(
+            &h,
+            &inv,
+            None,
+            &["secret-check", "--op-ref", "op://v/i/f"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert_eq!(error_json(&e)["error"], "secret_backend_unavailable");
+
+        let dir = tempfile::tempdir().unwrap();
+        for args in [
+            &["secret-check", "--op-ref", "plain"][..],
+            &["secret-check", "--op-ref", "op://v/i/f", "--key", "1BAD"],
+        ] {
+            let e = run_secret_cmd(
+                &h,
+                &inv,
+                Some(stub_resolver(dir.path(), "x")),
+                args,
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        }
+        assert!(h.sessions().is_empty() && h.calls().is_empty());
     }
 
     #[tokio::test]

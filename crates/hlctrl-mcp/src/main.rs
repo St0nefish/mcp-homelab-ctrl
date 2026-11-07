@@ -1188,6 +1188,24 @@ struct SecretSetParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 #[serde(deny_unknown_fields)]
+struct SecretCheckParams {
+    /// A 1Password reference, `op://vault/item/field`. The server resolves it
+    /// with its own service account; nothing is written and the value is
+    /// never returned.
+    op_ref: String,
+    /// The env-file key a later `homelab_secret_set` would set
+    /// (`[A-Za-z_][A-Za-z0-9_]*`). The value is then checked to be one that
+    /// call can write as `KEY='value'`.
+    #[serde(default)]
+    key: Option<String>,
+    /// The transform a later `homelab_secret_set` would apply: `none`
+    /// (default) or `argon2id`.
+    #[serde(default)]
+    transform: Option<SecretTransformParam>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
 struct SecretGenerateParams {
     /// Service name.
     service: String,
@@ -3192,6 +3210,51 @@ impl HomelabServer {
             )
             .await;
         Json(ToolOutput::ok(written.to_value(changelog)))
+    }
+
+    #[tool(
+        name = "homelab_secret_check",
+        description = "Dry run of homelab_secret_set: resolve a 1Password reference \
+                       (op://vault/item/field) with the server's own service account and report \
+                       whether it resolved, its length in bytes and whether it is a single line. \
+                       Writes nothing and touches no node; the value is never returned, logged \
+                       or recorded. With `key` and `transform` it applies what homelab_secret_set \
+                       would, so a check that passes means that set will not fail on the value \
+                       (an env-file key refuses an empty value, or one holding ' \\ NUL CR LF). \
+                       Admin sessions only; not grantable. Returns secret_backend_unavailable if \
+                       no service-account token is configured."
+    )]
+    async fn homelab_secret_check(
+        &self,
+        Parameters(p): Parameters<SecretCheckParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            let op_ref = OpRef::parse(&p.op_ref)?;
+            let key = env_key_param(p.key.as_deref())?;
+            let auth = self.global(&principal, "secret.check")?;
+            // The backend is checked after the arguments, as for the set.
+            let resolver =
+                self.resolver
+                    .as_deref()
+                    .ok_or_else(|| HlError::SecretBackendUnavailable {
+                        message: "no 1Password service-account token is configured on this \
+                                  server"
+                            .to_string(),
+                    })?;
+            let checked = self
+                .secret_check_of(
+                    &auth,
+                    resolver,
+                    &op_ref,
+                    key.as_ref(),
+                    secret_transform(p.transform),
+                )
+                .await?;
+            Ok(checked)
+        }
+        .await;
+        reply(result)
     }
 
     #[tool(
@@ -15859,6 +15922,206 @@ nodes:
                 assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
             }
             assert_eq!(h.calls().len(), before, "a bad name costs no round trip");
+        }
+    }
+
+    /// `homelab_secret_check`: the dry run of a set. Operator route only, no
+    /// node, and nothing of the value in the answer, the logs or the audit.
+    mod secret_check_tool {
+        use super::*;
+
+        const CANARY: &str = "CANARY-hunter2-s3cret";
+
+        /// A server whose 1Password CLI prints `value`.
+        fn server_resolving_to(dir: &std::path::Path, value: &str) -> HomelabServer {
+            use std::os::unix::fs::PermissionsExt;
+            let op = dir.join("fake-op");
+            let value_file = dir.join("fake-op-value");
+            std::fs::write(&value_file, value).unwrap();
+            std::fs::write(
+                &op,
+                format!("#!/bin/sh\nexec cat '{}'\n", value_file.display()),
+            )
+            .unwrap();
+            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
+            let mock = Arc::new(MockSshRunner::new(vec![]));
+            let runner: Arc<dyn SshRunner> = mock;
+            let mut server = test_server(dir, runner);
+            server.resolver = Some(Arc::new(
+                OpResolver::new("test-token".to_string()).with_program(op),
+            ));
+            server
+        }
+
+        fn params(key: Option<&str>, transform: Option<SecretTransformParam>) -> SecretCheckParams {
+            SecretCheckParams {
+                op_ref: "op://vault/item/field".to_string(),
+                key: key.map(str::to_string),
+                transform,
+            }
+        }
+
+        fn grant() -> Principal {
+            let now = chrono::Utc::now();
+            Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000ae").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(json!({"allow": [{"ops": ["secret.list"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }))
+        }
+
+        /// The answer is the length and the line shape, and the value is in
+        /// neither the answer, the logs nor the audit row of the call.
+        #[tokio::test]
+        async fn answers_metadata_and_the_value_reaches_no_output() {
+            let logs = LogBuf::default();
+            let subscriber = tracing_subscriber::fmt()
+                .with_writer(logs.clone())
+                .with_ansi(false)
+                .with_max_level(tracing::Level::TRACE)
+                .finish();
+            let _guard = tracing::subscriber::set_default(subscriber);
+
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_resolving_to(dir.path(), CANARY);
+            let me = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+            };
+            let (Json(out), notes) = audit::collect(principal::scope(
+                me.clone(),
+                server.homelab_secret_check(Parameters(params(None, None))),
+            ))
+            .await;
+            assert_eq!(
+                out.0,
+                json!({"resolved": true, "length": CANARY.len(), "single_line": true}),
+                "{:?}",
+                out.0
+            );
+            let row = audit::AuditRecord::for_call(&me, "homelab_secret_check", &notes);
+            assert_eq!(row.op.as_deref(), Some("secret.check"));
+            assert_eq!(row.decision, audit::AuditDecision::Allow);
+
+            let rendered = [
+                serde_json::to_string(&out.0).unwrap(),
+                serde_json::to_string(&row).unwrap(),
+                String::from_utf8_lossy(&logs.0.lock().unwrap()).into_owned(),
+            ];
+            for text in &rendered {
+                assert!(!text.contains("CANARY"), "the value leaked: {text}");
+            }
+        }
+
+        /// A refusal on the value carries neither the value nor the
+        /// reference, and `key`/`transform` are judged as the set judges them.
+        #[tokio::test]
+        async fn a_key_and_transform_are_judged_like_the_set_and_refuse_without_the_value() {
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_resolving_to(dir.path(), &format!("{CANARY}'quote\nline"));
+            let Json(out) = server
+                .homelab_secret_check(Parameters(params(Some("DB_PASSWORD"), None)))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            let rendered = out.0.to_string();
+            assert!(
+                !rendered.contains("CANARY") && !rendered.contains("op://"),
+                "{rendered}"
+            );
+            // Hashed, the stored value is one an env file holds.
+            let Json(out) = server
+                .homelab_secret_check(Parameters(params(
+                    Some("DB_PASSWORD"),
+                    Some(SecretTransformParam::Argon2id),
+                )))
+                .await;
+            assert_eq!(out.0["resolved"], true, "{:?}", out.0);
+            assert_eq!(out.0["single_line"], false);
+            // A bad key or reference is refused before the resolver runs.
+            for bad in [
+                params(Some("1BAD"), None),
+                SecretCheckParams {
+                    op_ref: "plain".to_string(),
+                    ..params(None, None)
+                },
+            ] {
+                let Json(out) = server.homelab_secret_check(Parameters(bad)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+        }
+
+        /// With no service-account token the tool answers
+        /// `secret_backend_unavailable` and touches no node.
+        #[tokio::test]
+        async fn without_a_backend_it_is_unavailable_and_issues_no_ssh() {
+            let dir = tempfile::tempdir().unwrap();
+            let mock = Arc::new(MockSshRunner::new(vec![]));
+            let runner: Arc<dyn SshRunner> = mock.clone();
+            let server = test_server(dir.path(), runner);
+            let Json(out) = server
+                .homelab_secret_check(Parameters(params(None, None)))
+                .await;
+            assert_eq!(out.0["error"], "secret_backend_unavailable", "{:?}", out.0);
+            assert!(mock.recorded_calls().is_empty());
+        }
+
+        /// A grant cannot name the op, is not served the tool, and is refused
+        /// the call before the resolver is reached.
+        #[tokio::test]
+        async fn a_grant_cannot_carry_see_or_call_it() {
+            let spec = json!({"allow": [{"ops": ["secret.check"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]});
+            assert!(serde_json::from_value::<grants::GrantSpec>(spec).is_err());
+            let entry = ops::for_tool("homelab_secret_check").expect("an entry");
+            assert!(!entry.grantable && !entry.is_admin());
+            assert_eq!(entry.ops, ["secret.check"]);
+
+            let dir = tempfile::tempdir().unwrap();
+            let server = server_resolving_to(dir.path(), CANARY);
+            assert!(
+                server
+                    .tool_visibility(&grant(), "homelab_secret_check")
+                    .is_err()
+            );
+            let operator = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+            };
+            assert!(
+                server
+                    .tool_visibility(&operator, "homelab_secret_check")
+                    .is_ok()
+            );
+            let Json(out) = principal::scope(
+                grant(),
+                server.homelab_secret_check(Parameters(params(None, None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(!out.0.to_string().contains("CANARY"));
+        }
+
+        /// The tool is never gated: a dry run is exactly what is run before
+        /// the flagged set.
+        #[test]
+        fn it_is_never_flagged_for_approval() {
+            assert_eq!(
+                approval::default_mode("homelab_secret_check"),
+                approval::ToolMode::Never
+            );
+            assert_eq!(
+                approval::default_mode("homelab_secret_set"),
+                approval::ToolMode::Always
+            );
         }
     }
 

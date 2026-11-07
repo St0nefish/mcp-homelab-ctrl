@@ -80,11 +80,12 @@ const MAX_NAME_LEN: usize = 255;
 const MAX_PATH_LEN: usize = 4096;
 const MAX_LABEL_LEN: usize = 128;
 
-/// Op keys that no grant may carry: secret writes and the administration of
-/// grants and the audit log stay with the operator. The `sandbox` category is
-/// reserved the same way, so no grant can ever carry a sandbox lifecycle op,
-/// and so is `approval`: running an approved call is the operator's own.
-const UNGRANTABLE_OPS: &[&str] = &["secret.set"];
+/// Op keys that no grant may carry: secret writes from 1Password (and their
+/// dry run) and the administration of grants and the audit log stay with the
+/// operator. The `sandbox` category is reserved the same way, so no grant can
+/// ever carry a sandbox lifecycle op, and so is `approval`: running an approved
+/// call is the operator's own.
+const UNGRANTABLE_OPS: &[&str] = &["secret.set", "secret.check"];
 const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit", "approval"];
 
 // ---------------------------------------------------------------------------

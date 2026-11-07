@@ -659,6 +659,11 @@ tool's mode asks:
   file's owner, group and mode unless explicitly changed. A change to a path
   that resolves into the server's own project, however it was addressed, is
   refused for a tenant (`self_target`) and asks an admin's approval (§6.5).
+- `homelab_secret_check` — the dry run of `homelab_secret_set` (admin sessions
+  only, not grantable): resolve an `op://` reference with the server's own
+  1Password account and answer its length and whether it is a single line,
+  never the value; with `key` and `transform` it applies the set's own value
+  checks. It writes nothing and reaches no node.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
@@ -1334,7 +1339,7 @@ operator stays in the loop through §6.2. See
   project can start a privileged container from it only when its allowance
   admits `privileged` (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
   `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only
-  `secret.set` and the grant, sandbox and audit categories are not. Every
+  `secret.set`, its dry run `secret.check` and the grant, sandbox and audit categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
   `pool3/test/devbox-a`), the file ops by a `path` rule, the compose ops by a

@@ -495,6 +495,22 @@ Write a Docker secret by reference. An `always` tool: it asks for approval
 - **Returns:** `{ node, service, name, key?, path, size, mtime, attr_warnings,
   changelog }` (`size` is the whole file's when `key` is set)
 
+### `homelab_secret_check`
+
+The dry run of `homelab_secret_set`: admin sessions only, not grantable
+(`secret.check`), mode `never` (§7).
+
+- **Args:** `op_ref`, `key?`, `transform?` (as for `homelab_secret_set`).
+- Resolves `op_ref` through the same resolver (§6) and applies the same
+  `transform` and, with `key`, the same single-quoted-value check, then drops
+  the value. It reaches no node, takes no lock and writes no changelog entry.
+- **Returns:** `{ resolved, length, single_line }`: the value's byte length and
+  whether it holds no CR or LF. Never the value, a hash or a prefix. An
+  unresolvable reference is the resolver's error (§6.2), an unusable value
+  `invalid_input`, and a grant principal is refused `forbidden_by_grant`.
+- An admin session checks, then sets, then delivers the secret to the
+  container through the service's compose file.
+
 ---
 
 ## 5. Write mechanics

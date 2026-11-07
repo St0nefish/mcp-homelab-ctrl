@@ -78,7 +78,8 @@ You need:
 
 You do **not** need any of the owner's CI and release machinery: Gitea Actions, Watchtower,
 the KVM integration host, a signing key, the cargo registry, the `nixbump` job. Optional
-features that are off until configured: 1Password (`homelab_secret_set` only), the infra-issue
+features that are off until configured: 1Password (`homelab_secret_set` and
+`homelab_secret_check` only), the infra-issue
 tools (need a Gitea API token), Loki log queries, and helper self-update.
 
 Gate: on each node, `uname -m` prints `x86_64`, `uname -r` is 5.11 or newer,
