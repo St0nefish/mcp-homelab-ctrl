@@ -34,8 +34,8 @@
 #                               config repo
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519);
-#                               owned by uid 10001, mode 0400 (ssh ignores a key of its
-#                               own uid that group or others can read)
+#                               owned by the server's uid (PUID, default 10001), mode 0400
+#                               (ssh ignores a key of its own uid that group or others can read)
 #   SSH_PORT                    SSH port for node connections (default: 22)
 #   HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN
 #                               1Password service-account token used to resolve op://
@@ -82,6 +82,13 @@
 #   HOMELAB_MCP_OAUTH_REQUIRED_SCOPE    Scope required on every request (optional; default
 #                                       mcp:read)
 #   HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED  Scopes advertised in metadata, whitespace-separated (optional)
+#   PUID / PGID                 uid and gid the server runs as (default: the build's
+#                               HLCTRL_UID / HLCTRL_GID, 10001). Decimal, 1..2147483647; 0 and
+#                               any invalid value stop the container, as does a PUID another
+#                               user of the image holds; a PGID another group holds (e.g.
+#                               100, users) becomes the user's primary group. Read by the entrypoint
+#                               (docker/mcp/entrypoint.sh) when the container starts as root;
+#                               ignored when it starts as another user (`user:`)
 #   HLCTRL_MCP_GIT_SHA          Build-time short git TREE hash of the build (set via
 #                               build-arg below), reported as `sha` by the unauthenticated
 #                               GET /healthz route (the "unknown" default reports as null)
@@ -94,8 +101,8 @@
 # rather than setting env vars, so the _FILE form is what a compose deployment
 # should use. Values are trimmed (a secret file ends with a newline). Setting
 # both forms of one variable is an error and the container refuses to start.
-# The server runs as uid 10001 (USER below), and a compose `file:` secret is a bind
-# mount that keeps the host file's owner and mode, so each secret file must be
+# The server runs as PUID (default 10001; ENTRYPOINT below), and a compose `file:` secret
+# is a bind mount that keeps the host file's owner and mode, so each secret file must be
 # readable by that uid on the host (docs/setup.md, Stage 3.2).
 #
 # OAuth 2.1 resource-server support (oauth-resource-server crate): OAuth is on
@@ -272,6 +279,9 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 #   git-crypt       — a repo may be git-crypt'd
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug
+#   shadow          — groupmod / usermod: the entrypoint moves the hlctrl-mcp user to
+#                     PUID / PGID (BusyBox has neither)
+#   su-exec         — the entrypoint drops root and execs the server in its place
 #   1password-cli   — resolves op:// references for homelab_secret_set, authenticated
 #                     by HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN. This is the only local
 #                     subprocess the server runs; see
@@ -292,7 +302,9 @@ RUN apk add --no-cache \
     git \
     git-crypt \
     ca-certificates \
-    curl
+    curl \
+    shadow \
+    su-exec
 
 # 1Password CLI, from 1Password's own Alpine repository. The signing key is
 # fetched into /etc/apk/keys so the package is verified like any other; the
@@ -305,17 +317,24 @@ RUN echo "https://downloads.1password.com/linux/alpinelinux/stable/" >> /etc/apk
     apk add --no-cache 1password-cli && \
     op --version
 
-# The server runs as the unprivileged user hlctrl-mcp, uid and gid 10001, fixed so a
-# deployment can chown its secrets and volumes to it (docs/setup.md, Stage 3.2). A
-# passwd entry is required, not only a uid: ssh refuses to run for a uid it cannot look
-# up, and git takes the commit author's name from the GECOS field. Its HOME,
-# /home/hlctrl-mcp, holds the default config and state clones
-# ($HOME/.local/share/hlctrl/), the 1Password CLI's config directory and ~/.ssh.
-RUN addgroup -S -g 10001 hlctrl-mcp && \
-    adduser -S -D -u 10001 -G hlctrl-mcp -h /home/hlctrl-mcp -s /sbin/nologin \
+# The server runs as the unprivileged user hlctrl-mcp, never as root. Its ids are built in
+# as HLCTRL_UID / HLCTRL_GID (default 10001; decimal, not 0) and moved at start to PUID /
+# PGID by the entrypoint (docker/mcp/entrypoint.sh). A passwd entry is required, not only a
+# uid: ssh refuses to run for a uid it cannot look up, and git takes the commit author's
+# name from the GECOS field. Its HOME, /home/hlctrl-mcp, holds the default config and state
+# clones ($HOME/.local/share/hlctrl/), the 1Password CLI's config directory and ~/.ssh.
+ARG HLCTRL_UID=10001
+ARG HLCTRL_GID=10001
+RUN for id in "${HLCTRL_UID}" "${HLCTRL_GID}"; do \
+      case "$id" in \
+        '' | *[!0-9]* | 0*) echo "HLCTRL_UID / HLCTRL_GID must be decimal and not 0, got '${id}'" >&2; exit 1 ;; \
+      esac; \
+    done && \
+    addgroup -S -g "${HLCTRL_GID}" hlctrl-mcp && \
+    adduser -S -D -u "${HLCTRL_UID}" -G hlctrl-mcp -h /home/hlctrl-mcp -s /sbin/nologin \
         -g hlctrl-mcp hlctrl-mcp && \
     mkdir -p /home/hlctrl-mcp/.ssh /var/lib/hlctrl-mcp && \
-    chown -R 10001:10001 /home/hlctrl-mcp /var/lib/hlctrl-mcp && \
+    chown -R "${HLCTRL_UID}:${HLCTRL_GID}" /home/hlctrl-mcp /var/lib/hlctrl-mcp && \
     chmod 700 /home/hlctrl-mcp /home/hlctrl-mcp/.ssh /var/lib/hlctrl-mcp
 
 # /home/hlctrl-mcp/.ssh holds known_hosts, the SSH trust store.  Without a volume it
@@ -328,13 +347,13 @@ RUN addgroup -S -g 10001 hlctrl-mcp && \
 # or a prune.  A durable deployment MUST bind-mount a host path or a named
 # volume here, or point SSH_KNOWN_HOSTS_FILE at a persistent path elsewhere.
 # A new named volume starts with this directory's owner and mode; a bind mount or
-# an existing volume keeps its own, which must be uid 10001.
+# an existing volume keeps its own, which the entrypoint hands to PUID:PGID at start.
 # ControlMaster sockets live under /tmp, not here, so this path carries
 # known_hosts (and the mounted key) only.  See DESIGN.md §6.6.
 VOLUME ["/home/hlctrl-mcp/.ssh"]
 
 # Server state (SQLite: grants, audit log, sandboxes) for HOMELAB_MCP_STATE_DIR,
-# created above owned by uid 10001, mode 0700.
+# created above owned by HLCTRL_UID:HLCTRL_GID, mode 0700.
 # The variable is not set here: the features stay off until a deployment sets
 # HOMELAB_MCP_STATE_DIR=/var/lib/hlctrl-mcp and bind-mounts a host path or a
 # named volume on it. As with ~/.ssh, an anonymous volume does not survive
@@ -342,6 +361,8 @@ VOLUME ["/home/hlctrl-mcp/.ssh"]
 VOLUME ["/var/lib/hlctrl-mcp"]
 
 COPY --from=builder /usr/local/bin/hlctrl-mcp /usr/local/bin/hlctrl-mcp
+COPY --chmod=0644 docker/mcp/entrypoint-lib.sh /usr/local/lib/hlctrl-mcp/entrypoint-lib.sh
+COPY --chmod=0755 docker/mcp/entrypoint.sh /usr/local/bin/hlctrl-mcp-entrypoint
 
 WORKDIR /workspace
 
@@ -356,15 +377,19 @@ ENV HLCTRL_MCP_GIT_SHA=${HLCTRL_MCP_GIT_SHA}
 
 EXPOSE 8080
 
-# Numeric, so a runtime that checks `runAsNonRoot` can verify it without the passwd file.
-USER 10001:10001
+# No USER: the container starts as root only so the entrypoint can apply PUID / PGID and
+# own the image's directories, then su-exec replaces it with hlctrl-mcp as that user (PID 1,
+# signals delivered directly). `user:` / `--user` (e.g. HLCTRL_UID:HLCTRL_GID, for a runtime
+# that enforces runAsNonRoot) still works: the entrypoint then execs the server unchanged,
+# and the ids must be the image's own (ssh needs their passwd entry).
 
 # Liveness probe against the unauthenticated /healthz route. Always 200 while the
 # process serves HTTP; degraded config (missing config or state clone, no secret backend) is
 # reported in the body, not the status. Hardcodes 127.0.0.1:8080 — a deployment
 # that overrides MCP_BIND to a different port or a non-loopback address must
-# override this HEALTHCHECK in compose to match, or every probe reports unhealthy.
+# override this HEALTHCHECK in compose to match, or every probe reports unhealthy. The
+# probe runs as the container's start user (root unless `user:` is set); it only runs curl.
 HEALTHCHECK --interval=30s --timeout=5s --start-period=10s --retries=3 \
   CMD curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1
 
-ENTRYPOINT ["hlctrl-mcp"]
+ENTRYPOINT ["hlctrl-mcp-entrypoint"]
