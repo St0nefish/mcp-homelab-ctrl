@@ -32,6 +32,14 @@ pub mod yaml_guard;
 
 #[cfg(feature = "server")]
 pub mod baseline;
+/// Without `server`, the baseline's [`Item`](baseline::item::Item) alone: the
+/// `compose.config` and `compose.baseline*` wire types name it, and the
+/// protocol builds without the helper.
+#[cfg(not(feature = "server"))]
+pub mod baseline {
+    #[path = "item.rs"]
+    pub mod item;
+}
 #[cfg(feature = "server")]
 pub mod compose;
 #[cfg(feature = "server")]
