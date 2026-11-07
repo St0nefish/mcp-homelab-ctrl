@@ -4880,16 +4880,15 @@ impl HomelabServer {
 
         // ---- Step 4: the content approval ----
         //
-        // An admin's verb that creates or starts containers renders the
-        // project as it stands first and asks about what nothing
-        // established yet (`approval::content`); a tenant's is judged by the
-        // helper's own run.
+        // An admin's verb that deploys the project's content (`up`,
+        // `rebuild`) renders the project as it stands first and asks about
+        // what nothing established yet (`approval::content`); a tenant's is
+        // judged by the helper's own run. `start` and `restart` run the
+        // containers that exist and deploy nothing new: they ask nothing and
+        // record nothing.
         let approved = if matches!(
             p.operation,
-            ComposeOperation::Up
-                | ComposeOperation::Start
-                | ComposeOperation::Restart
-                | ComposeOperation::Rebuild
+            ComposeOperation::Up | ComposeOperation::Rebuild
         ) {
             let target = json!({"node": auth.project.node, "project": auth.project.project,
                                 "operation": op_str(&p.operation), "services": p.services});
@@ -17781,16 +17780,29 @@ nodes:
         const WITH_ENV: &str =
             "services:\n  web:\n    image: nginx\n    environment:\n      A: \"1\"\n";
 
-        /// An edit that adds an env var renders nothing new: no prompt, the
-        /// file is written, nothing is recorded.
+        /// An edit that adds an env var renders nothing new, on a service
+        /// with an elevated item too: no prompt, the file is written,
+        /// nothing is recorded.
         #[tokio::test]
         async fn an_env_var_only_edit_asks_nothing() {
             let Some(n) = FileNode::writable(|_| {}, "") else {
                 return;
             };
+            // The service holds an elevated item the admin established: an
+            // env var changes its definition, and for the admin it stays
+            // established (the definition pin is a tenant protection).
             let added = serve_render(
                 &n.helper,
-                vec![net("web", "net-old", ItemStatus::InBaseline)],
+                vec![
+                    net("web", "net-old", ItemStatus::InBaseline),
+                    RenderItem {
+                        service: Some("web".into()),
+                        item: Item::Privileged,
+                        elevated: true,
+                        rule: "capability:privileged".into(),
+                        status: ItemStatus::InBaseline,
+                    },
+                ],
             );
             let (Json(out), asked) = in_asking_session(
                 "homelab_file_edit",
@@ -18021,6 +18033,31 @@ nodes:
                 .await;
             assert_eq!(out.0["ok"], true, "{}", out.0);
             assert_eq!(h.calls_of(Method::ComposeConfig).len(), 1);
+        }
+
+        /// `start` and `restart` deploy nothing new: they render nothing,
+        /// ask nothing and record nothing, whatever the project holds.
+        #[tokio::test]
+        async fn a_start_or_restart_asks_nothing() {
+            for op in [
+                ComposeLifecycleOperation::Start,
+                ComposeLifecycleOperation::Restart,
+            ] {
+                let (_d, server, h) = compose_server_fixture();
+                let added = serve_render(&h, vec![net("web", "net-ext", ItemStatus::New)]);
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_compose",
+                    &[Answer::Approved],
+                    server.homelab_compose(compose_params(op, &[], None)),
+                )
+                .await;
+                assert_eq!(out.0["ok"], true, "{op:?}: {}", out.0);
+                assert!(asked.is_empty(), "{op:?}: {asked:?}");
+                assert!(h.calls_of(Method::ComposeConfig).is_empty(), "{op:?}");
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 1, "{op:?}");
+                assert!(out.0.get("baseline").is_none(), "{op:?}: {}", out.0);
+                assert!(added.lock().unwrap().is_empty(), "{op:?}");
+            }
         }
 
         /// The dry run renders every profile: a new item of a profiled
