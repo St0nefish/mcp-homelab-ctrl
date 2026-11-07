@@ -4835,8 +4835,12 @@ The server-side surface is startup configuration only: there is no MCP tool or
   while 1Password is unreachable does not come up.
 - **`SSH_IDENTITY_OP_REF`** writes the key to
   `$HOMELAB_MCP_SECRET_DIR/hlctrl-mcp-secrets/ssh-identity` (directory 0700,
-  file 0600, a key from an earlier run is replaced) and uses that path as
-  `SSH_IDENTITY_FILE`. `HOMELAB_MCP_SECRET_DIR` defaults to `/dev/shm`; the
+  file 0600) and uses that path as `SSH_IDENTITY_FILE`. A key left there by
+  an earlier run of the same uid is replaced. The `hlctrl-mcp-secrets`
+  directory must belong to the server's uid with mode 0700 (and not be a
+  symlink); one owned by another uid (an earlier run as root, a changed `PUID`,
+  another user of a shared `/dev/shm`) stops startup, and the fix is to remove
+  that directory. `HOMELAB_MCP_SECRET_DIR` defaults to `/dev/shm`; the
   directory must be tmpfs or ramfs, otherwise startup stops. A trailing newline
   is added when the stored field has none, since OpenSSH rejects a key without one.
 - No fetched value is placed in the server's environment, and no error carries
