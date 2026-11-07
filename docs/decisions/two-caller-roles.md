@@ -1,6 +1,6 @@
 # Two caller roles: admin and tenant
 
-Status: **design agreed in direction; open points marked.** Written 2026-11-07,
+Status: **being implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
 against master 0.4.0 (`9863c21`). 0.4.0 is not released, and it will not be released
 until this lands. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
@@ -43,7 +43,7 @@ controller asserts:
 - **`tenant`**: grant tokens (`hlg_`). *(Decision D5: name `tenant`; `worker` also
   acceptable.)*
   - The request also carries the grant's resolved allowance: the grant fields merged with
-    `server.yaml` `grant_defaults`.
+    `server.yaml` `shared`.
   - It carries the grant's project set too, so the helper also refuses exec, logs and
     `secret.*` outside it. That is a second check behind the server's.
   - Inside its project a tenant may do anything: edit, deploy, update, restart, rebuild.
@@ -88,7 +88,7 @@ outside the roots, `/etc` included, are allowed outright.
 - `compose.grants`
 - `compose.networks`
 
-Their content moves to grant fields and `server.yaml` `grant_defaults`.
+Their content moves to grant fields and `server.yaml` `shared`.
 
 **Kept (node facts and the shared floor):**
 
@@ -131,7 +131,7 @@ Granularity:
 - **Why per service:** with per-project granularity, a tenant could add a new service to the
   admin's traefik network or give it the admin's `NET_ADMIN`.
 - **The shared-network case is a grant default instead:** a new service behind traefik is
-  covered by `server.yaml` `grant_defaults.nodes.<node>.networks`. For example,
+  covered by `server.yaml` `shared.nodes.<node>.networks`. For example,
   `[net-traefik, net-internet]`.
 - **Renaming a service drops its baseline.** The tenant is then refused until an admin run
   or a grant field restores it.
@@ -200,7 +200,126 @@ Spec churn:
 - **The current MCP revision (2026-07-28)** replaces server-initiated `elicitation/create`
   with a multi-round-trip retry.
 - **Claude Code negotiated 2025-11-25** in the test.
-- **rmcp 1.8.0 (the server's SDK):** support for either form is **unverified**.
+- **rmcp 1.8.0 (the server's SDK)** supports server-initiated elicitation from a tool
+  handler, which is what this design uses:
+  - `Peer<RoleServer>::create_elicitation` and the typed `elicit` / `elicit_url`, behind
+    cargo feature `elicitation`;
+  - `Peer::supported_elicitation_modes()`, which reports the modes the client declared.
+- **1.8.0 negotiates up to 2025-11-25.** The 2026-07-28 multi-round-trip form needs rmcp
+  3.x, a major upgrade done separately.
+- **Waiting is safe.** Nothing times out a tool call that waits on an elicitation, and the
+  in-flight keep-alive (15 s pings) keeps the session alive. A proxy in front may still cut
+  a long request; this is unverified.
+
+### Choosing the gate
+
+The server decides once per session, in this order:
+
+1. **`approval.gate.clients[<oauth client_id>]`**, if set. The OAuth `client_id` is the only
+   client identity the server can trust, since Authelia issues it.
+2. **`approval.gate.default`**, if not `auto`.
+3. **`auto`:**
+   - `elicitation`, if the client declared form elicitation at `initialize`;
+   - otherwise `approve_tool`, if the client's self-declared `clientInfo.name` is in
+     `honours_flag`;
+   - otherwise `link`.
+
+   The self-declared name only selects among gates. It never skips one.
+
+Further rules:
+
+- **`homelab_approve` is listed only in sessions whose gate is `approve_tool`.**
+- **No fallthrough:** a decline or cancel is final, and it never falls through to another
+  gate.
+- **Changing a client's gate is config only.** If elicitation misbehaves in practice,
+  switching that client to `approve_tool` needs no release.
+
+### Approval configuration (`server.yaml`)
+
+The proposed defaults are still to be agreed with the owner:
+
+```yaml
+approval:
+  gate:
+    default: auto              # auto | elicitation | approve_tool | link
+    honours_flag: [claude-code]
+    clients: {}                # oauth client_id -> gate
+    pending_ttl: 5m
+    link_ttl: 10m
+  tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
+    homelab_dataset_destroy: always
+    homelab_snapshot_rollback: always
+    homelab_compose_remove: always
+    homelab_compose: dynamic
+    homelab_compose_run: dynamic
+    homelab_docker_exec: dynamic
+    homelab_file_write: dynamic
+    homelab_file_edit: dynamic
+  triggers:                    # what `dynamic` asks about (admin; for a tenant these are refusals)
+    new_network: unshared      # a network not in `shared` and not in the baseline
+    new_bind: outside_project  # once per new bind source outside the project dir
+    elevated: ask              # privileged, root-equivalent caps, host pid/net, rw docker.sock, devices
+    write_outside_roots: ask
+    exec_privileged: ask
+    self_target: ask
+shared:                        # one "typically allowed" set: the admin isn't asked; tenants may attach
+  nodes:
+    nas: {networks: [net-traefik, net-internet]}
+```
+
+- **`always`** advertises `requiresUserInteraction` on the tool, and on a client without the
+  flag it routes every call through the session's gate.
+- **`dynamic`** asks only when a trigger fires.
+- **`never`** doesn't ask.
+- **Each approved item joins the baseline,** so it asks once.
+- **`shared` replaces the separate `grant_defaults` idea:** one list serves both roles.
+
+## Secrets
+
+The rule for every role: **no tool returns a secret value.** The admin does full secret
+administration without seeing one. Public material is readable. Today:
+
+- **Nothing scrubs values compose interpolated.** The `secrets_interpolation` refusal stands
+  in for that.
+- **The only value scrub covers exec and oneshot output** (`exec/scrub.rs` `SecretSet`).
+- **`homelab_logs` and the `compose.run` stdout are unscrubbed.**
+- **The filename floor blocks public material:** `*.pem` certs, `id_*.pub`.
+- **The controller's copy of the floor list matches case-sensitively,** while the helper's
+  does not.
+
+Planned:
+
+1. **One exact-match scrub over all tool output:** logs, compose run output, the
+   `compose.config` errors and `host_paths`, inspect (env, health, labels) and file reads.
+   Its values come from:
+   - `secrets/**`;
+   - the values of env vars assigned in `secrets/*.env`;
+   - the values compose interpolates from `secrets/.env`.
+
+   Once it exists, `secrets_interpolation` stops being a refusal for both roles (Q11).
+   The scrub stays best effort against re-encoded output; the real guarantee is that no
+   tool has a read path for a value.
+2. **Content sniffing replaces filename rules:** a file holding a `PRIVATE KEY` block is
+   secret, and certs and `.pub` files are readable. `acme.json` stays secret. This also
+   fixes the case drift between the helper and the controller.
+3. **Secret admin without values:**
+   - `homelab_secret_list` gains value length, mode/owner and kind. Whether to add a hash
+     prefix or fingerprint is still to decide.
+   - A new `secret.delete`, for a whole file or one env key, taken with a snapshot.
+   - `homelab_secret_set` from `op://` gains a dry run that returns only the length.
+   - An env-wiring op writes `X_FILE` or an `env_file` entry, so a value is never
+     interpolated into a compose file.
+
+## Tenant exec into a privileged container
+
+Grant field `exec_privileged`:
+
+- **Default `false`, settable `true`,** since some containers need it.
+- **Why that's acceptable:** the ratchet and the grant scope keep the container itself from
+  gaining new host reach (binds such as `/etc`, new capabilities), so a privileged
+  container stays confined to what the admin set up.
+- **Migration:** today's node default (`exec_into_privileged: true`) changes for tenants, so
+  the upgrade record lists the grants that need the field.
 
 ## Docs to change with the code
 
@@ -217,15 +336,17 @@ Spec churn:
 
 ## Open
 
-- **Q5, secret values in admin transcripts.** Proposed: keep values out of transcripts for
-  both roles; narrow the filename rule so that public certs and `.pub` files are readable.
-- **Q7, exec into a privileged container.** The grant field `exec_privileged` would default to
-  `false`. Today `exec_into_privileged` defaults to `true` for everyone, so existing grants
-  that rely on it break until the field is set.
-- **Q11, a tenant running a project whose compose interpolates from `secrets/.env`.**
-  Proposed: scrub the values from the returned render instead of refusing.
-- **The live-stack audit is pending** (`/home/user/handoff-live-stack-audit.md`): what the
-  real nodes use, to check the floor, `grant_defaults` and the elevated set.
-- **rmcp elicitation support**, and which protocol revision the server negotiates.
-- **The 0.4.0 upgrade record** (`security-review-upgrade-steps.md`) and the handoff are
-  superseded for the node-policy parts once this lands. Rewrite them then.
+- **The approval defaults above** are to be agreed with the owner.
+- **A hash prefix or fingerprint in `homelab_secret_list`.**
+- **The live-stack audit** (`/home/user/handoff-live-stack-audit.md`): what the real nodes
+  use, to check the floor, `shared` and the elevated set.
+- **The 0.4.0 release is abandoned** and will not be cut. This work lands before the next
+  release, and the upgrade record (`security-review-upgrade-steps.md`) is rewritten for the
+  combined change.
+
+Settled with the owner on 2026-11-07:
+
+- **Q5:** secret values stay hidden for both roles, and public keys and certs are readable.
+- **Q7:** `exec_privileged` defaults to false and can be allowed.
+- **Q11:** values are scrubbed instead of refused.
+- **Elicitation:** both gates are built, and the owner chooses in practice.

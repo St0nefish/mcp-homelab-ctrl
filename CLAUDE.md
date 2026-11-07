@@ -4,10 +4,21 @@ Rust workspace implementing the control plane for the homelab: SSH-driven
 Docker Compose operations, service discovery, a changelog subsystem, and an
 MCP server that lets agents drive homelab ops.
 
-## Who This Tool Serves (read before adding any restriction)
+## Who This Tool Serves (project-wide, non-negotiable; read before adding any restriction)
 
-There are two callers. Support both in full, and never design for one at the
-other's expense.
+There are two callers, and the order matters.
+
+- **The admin is the first-class case.** The tool exists to give the owner
+  better sysadmin control than ssh does.
+- **The tenant is a close second, never at the admin's expense.**
+- **Usability is a requirement, not a trade-off.** A design that makes the admin
+  path awkward is wrong even if it is "more secure". Locking things down past
+  the point of usability gets the tool bypassed, which is the least secure
+  outcome there is.
+
+Every change, and every doc, states which caller a behaviour applies to. A
+change that alters either caller's experience updates every doc that describes
+it, in the same PR (see **Docs Stay In Sync With The Code**).
 
 **1. The owner, as sysadmin (primary).** The owner drives the homelab through
 interactive Claude sessions (the OAuth operator tier of `hlctrl-mcp`) and the
@@ -427,6 +438,13 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   definition, and `hints` matches it exhaustively). Other documentation (a
   knowledge base, a deployment's runbooks) points at this tool and does not copy
   its rules.
+
+**Every doc is written for both callers** (see **Who This Tool Serves**). A
+refusal, approval or limit is documented with the role it applies to: `admin`,
+`tenant`, or the floor that binds both. Never write a rule as though every
+caller were an untrusted agent. The usage text served to agents
+(`service-usage.md`) tells an admin session that anything short of the floor
+can be approved, and tells a tenant that its scope is final.
 
 Two rules for how, not just whether:
 
