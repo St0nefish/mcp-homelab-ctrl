@@ -274,6 +274,13 @@ agent's context. The value is resolved before the lock session opens, held in a
 zeroizing buffer, and streamed to the helper (`secret.set` / `secret.env_set`);
 the helper never returns it.
 
+`homelab_secret_check` is the dry run of that write (admin sessions only, not
+grantable, mode `never`): it resolves the reference the same way, applies the
+same transform and env-value check, and returns the value's length and whether
+it is a single line, with no node call, no lock and no write. The value is
+dropped inside the shared function and appears in no response, log, error or
+audit row.
+
 `homelab_secret_generate` and `homelab_secret_copy` take no value at all: the
 helper draws a random value (`secret.generate`, from `getrandom`) or reads one
 project's secret and writes it to another's on the same node (`secret.copy`),

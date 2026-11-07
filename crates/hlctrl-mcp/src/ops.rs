@@ -60,7 +60,7 @@
 //! a grant lists it on a project or root rule covering each side.
 //!
 //! An ungrantable op is reserved to operator principals: `secret.set` (a value
-//! from the server's 1Password account), and
+//! from the server's 1Password account) and `secret.check` (its dry run), and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator signed in with OAuth, whatever its scopes ([`ToolOps::admin`]).
@@ -369,6 +369,9 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // projects (each authorized on its own) and never a whole node.
     entry("homelab_secret_list", &["secret.list"], Project, true),
     entry("homelab_secret_set", &["secret.set"], Project, false),
+    // The dry run of a set: resolves a reference with the same account, so it
+    // is as ungrantable as the set, and it names no project.
+    entry("homelab_secret_check", &["secret.check"], Global, false),
     entry(
         "homelab_secret_generate",
         &["secret.generate"],

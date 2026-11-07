@@ -34,6 +34,8 @@
 //!   written.
 //! - `remove` — remove a file or an empty directory, rename a file, or create a
 //!   directory, in the write's lock session after its pre-write snapshot.
+//! - `secret_check` — the dry run of a write by reference: resolve an `op://`
+//!   reference and report its length and shape, writing nothing.
 //! - `secrets` — the secret storage pattern, listing, write-by-reference, and
 //!   the drift lint.
 //! - `snapshot` — pre-write snapshots: the ZFS dataset or btrfs subvolume
@@ -48,6 +50,7 @@ pub mod model;
 pub mod read;
 pub mod redact;
 pub mod remove;
+pub mod secret_check;
 pub mod secrets;
 pub mod snapshot;
 pub mod target;

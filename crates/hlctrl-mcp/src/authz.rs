@@ -67,8 +67,9 @@ use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_fil
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
 use hlctrl_core::files::secrets::{
-    CopyRequest, GenerateRequest, SecretWrite, list_secrets, secret_copy_matched,
+    CopyRequest, EnvKey, GenerateRequest, SecretWrite, list_secrets, secret_copy_matched,
     secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
@@ -94,6 +95,9 @@ use hlctrl_core::priv_client::proto::types::RootName;
 use hlctrl_core::priv_client::proto::zfs_ops::{
     Dataset, HoldTag, SetProp, SnapshotName, ZfsDepthN,
 };
+use hlctrl_core::resolver::OpRef;
+use hlctrl_core::resolver::op_cli::OpResolver;
+use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
 use serde_json::{Value, json};
@@ -2549,6 +2553,20 @@ impl HomelabServer {
             req,
         )
         .await
+    }
+
+    /// The dry run of `secret.set`: resolves the reference and reports its
+    /// metadata. Reaches no node and writes nothing.
+    pub(crate) async fn secret_check_of(
+        &self,
+        auth: &Authorized<Global>,
+        resolver: &OpResolver,
+        op_ref: &OpRef,
+        key: Option<&EnvKey>,
+        transform: SecretTransform,
+    ) -> Result<SecretCheck, HlError> {
+        auth.require("secret.check")?;
+        secret_check(resolver, op_ref, key, transform).await
     }
 
     pub(crate) async fn secret_generate_of(

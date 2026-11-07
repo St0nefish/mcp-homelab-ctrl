@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-55 tools: 19 base, 27 write, 9 admin. `*` marks an `always` tool
+56 tools: 20 base, 27 write, 9 admin. `*` marks an `always` tool
 (§Conventions, *Approval*): the sixteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
@@ -46,7 +46,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -1513,6 +1513,8 @@ Conventions section and DESIGN.md.
   `reason?`, `changelog?` (as for `homelab_file_edit`).
 - **Not grantable:** `secret.set` is not a grantable operation key, so a grant
   principal cannot call this tool (§Routes and principals, *Operation keys*).
+- Check the reference first with `homelab_secret_check` (same `op_ref`, `key` and
+  `transform`): it writes nothing, reaches no node and needs no approval.
 - A secret file is always mode `0400`: a new one is created so, and an
   existing one is set back to `0400` after it is replaced (a failure of that
   step is an `attr_warnings` entry). A new one takes the secret directory's
@@ -1574,6 +1576,54 @@ Conventions section and DESIGN.md.
   for no confirmation (`--yes` is accepted and ignored). The reference is resolved from
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]`; without a token the command
   fails `secret_backend_unavailable` before any node is contacted.
+
+### `homelab_secret_check`
+
+Resolve a 1Password reference and report what it is, **without writing
+anything**: the dry run to make before `homelab_secret_set`. It exists so an
+admin session learns that a reference resolves (and that the value suits the
+key and transform of the set to come) before it spends a flagged
+`homelab_secret_set` approval on a write that was going to fail. No approval
+flag, no `reason`, no changelog entry. Tier: base.
+
+- **Admin sessions only.** Role `admin`: an operator route call. `secret.check`
+  is not a grantable operation key (the server's own 1Password account is used,
+  as for `secret.set`), so a grant principal is not served the tool and a call
+  by one is refused `forbidden_by_grant` before the resolver is reached
+  (§Routes and principals, *Operation keys*). Its mode is `never`
+  (§Conventions, *Approval*).
+- **Args:** `op_ref` (`op://vault/item/field`), `key?` (an environment variable
+  name, `[A-Za-z_][A-Za-z0-9_]*`: the env-file key the set will set),
+  `transform?` (`none` | `argon2id`). An unknown argument is refused. No
+  `service`: the tool reaches no node, takes no lock and resolves no project.
+- It validates `op_ref`, `key` and `transform` exactly as `homelab_secret_set`
+  does, and then runs the same steps the set runs between fetching the value and
+  writing it: the transform is applied, and with a `key` the value that would be
+  stored must be one a single-quoted env value holds (not empty, no `'`, `\`,
+  NUL, CR or LF; otherwise `invalid_input`, naming the key and never the value).
+  A check that passes means the set will not fail on the reference, the key or
+  the transform. It does not see the name/key pairing (`name` ending `.env`
+  needs a `key`), the target file or the node: those are the set's own checks.
+- **Returns:** `{ "resolved": true, "length": 32, "single_line": true }`.
+  `length` is the value's byte length as 1Password returned it (before the
+  transform; a whole-secret value of length 0 is reported, as the set would
+  write it). `single_line` is true when the value holds no CR and no LF. Never
+  the value, a hash, a prefix or a fingerprint of it: the response, the logs, the
+  audit row and every error are free of it, and the reference is not echoed in an
+  error. A reference that does not resolve is an error, not `resolved: false`.
+- **Errors:** `invalid_input` (a malformed `op_ref`, a bad `key`, or with a
+  `key` a value that cannot be written as `KEY='value'`),
+  `secret_backend_unavailable` (no service-account token is configured, or `op`
+  rejected it), `secret_backend_timeout`, `secret_backend_failed` (the
+  `homelab_secret_set` rows above apply unchanged), `forbidden_by_grant` (a
+  grant principal).
+- **Audit.** The call's audit row is `secret.check` on the global target. It
+  records no argument: neither the reference nor anything about the value.
+- **CLI.** `hlctrl secret-check --op-ref REF [--key K] [--transform
+  none|argon2id]`: the same function (`secret_check`) and rules, printing the
+  same fields (`-o json` is the tool's body). The reference is resolved from
+  `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` as for `secret-set`; without a
+  token the command fails `secret_backend_unavailable`. It touches no node.
 
 ### `homelab_secret_generate`
 
@@ -4783,7 +4833,8 @@ CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
 `HOMELAB_MCP_OP_TIMEOUT_SECS` environment the server reads, and without a token
 fails `secret_backend_unavailable` before touching a node; neither the
-reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
+reference nor the value is printed or recorded. `secret-check` takes `--op-ref`, `--key` and `--transform` and the same
+environment, and prints the length and line shape only. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`.
 `hlctrl compose kill <service> --services a,b [--signal SIG]` is
 `homelab_compose`'s `kill`: the same signal names and default, `--services`
@@ -5107,12 +5158,12 @@ server.
 
 Environment variables read once at startup
 (`crates/hlctrl-mcp/src/main.rs`, `main()`) that configure how
-`homelab_secret_set` resolves `op://` references, and the startup fetch below:
+`homelab_secret_set` and `homelab_secret_check` resolve `op://` references, and the startup fetch below:
 
 - **`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`** (or `_FILE`) — the 1Password
   service-account token the server passes to the `op` CLI subprocess. Unset
-  means `homelab_secret_set` reports `secret_backend_unavailable` on every
-  call; every other tool works normally.
+  means `homelab_secret_set` and `homelab_secret_check` report
+  `secret_backend_unavailable` on every call; every other tool works normally.
 - **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
   `op read` subprocess; a slower response is `secret_backend_timeout`. A
   value that is not a positive whole number of seconds (including `0`) is
@@ -5886,6 +5937,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
+| `homelab_secret_check` | `secret.check` | global | **no** (operators) |
 | `homelab_secret_generate` | `secret.generate` | project | yes |
 | `homelab_secret_copy` | `secret.copy` | project (both the source's and the destination's) | yes (never on a `node` rule) |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
@@ -5916,7 +5968,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 
 The list tools (`homelab_which`, `homelab_status`, `homelab_nodes`,
-`homelab_dataset_list`) have the target kind of the items they list. Besides `secret.set`, every key in the
+`homelab_dataset_list`) have the target kind of the items they list. Besides `secret.set` and `secret.check`, every key in the
 `grant`, `sandbox`, `audit` and `approval` categories is ungrantable.
 
 ### OAuth

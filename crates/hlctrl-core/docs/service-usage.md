@@ -188,6 +188,16 @@ grant as sharing the host's.
   `homelab_secret_set` (an `op://vault/item/field` reference; the value never passes
   through you) and list names with `homelab_secret_list`. There is no way to read a
   value back, so verify a secret by checking that the service authenticates.
+- **Admin session: check, then set, then deliver.** Before `homelab_secret_set`, call
+  `homelab_secret_check` with the same `op_ref`, and the `key` and `transform` you will
+  set with. It resolves the reference with the server's 1Password account and answers
+  `{resolved, length, single_line}`: never the value, and it writes nothing, touches no
+  node and asks for no approval. A pass means the set will not fail on the reference, the
+  key or the transform (an env-file `key` refuses an empty value, or one holding `'`, `\`,
+  NUL, CR or LF). Then set it (the set is the call that asks the user), then deliver it to
+  the container as below. A failed check is the answer: fix the reference or the key
+  instead of asking for a set. `homelab_secret_check` is for an admin session only; a
+  tenant (grant token) is not served it and sets no 1Password secret.
 - Two tools write a secret without any value passing through you or the server:
   - `homelab_secret_generate` makes a random one on the node (`bytes` 16 to 64,
     default 32; `alphabet` `hex` or `base64url`) for a password, key or token a
