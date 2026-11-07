@@ -7,8 +7,14 @@
 > `docs/operation-safety-architecture.md`, `docs/TOOLS.md`,
 > `crates/hlctrl-core/docs/service-usage.md`) describe the resulting system.
 
-Order: forge settings first (CI needs them), then node policy and the compose
-project checks, then the helper update on every node, then the `hlctrl-mcp` image.
+Order: forge settings and controller configuration first, then the `hlctrl-mcp`
+image preparation (it must work on the old image too, since the release's
+Watchtower redeploy reuses the container config), then the release, whose new
+server updates the helper on every node with an `update:` policy section at
+startup. Section 3's policy fields are accepted only by a 0.4.0 helper (the
+older helper's policy schema rejects unknown fields, and the server syncs node
+policy before it updates helpers), so commit a node's section-3 additions only
+after that node's helper runs 0.4.0.
 
 ## 1. Forge and CI settings
 
