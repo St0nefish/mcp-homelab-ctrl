@@ -71,7 +71,10 @@ jq '. + {auths: {"r.example": {auth: "dTpw"}}}' "${dc}/config.json" >"${dc}/c.tm
 mv -f "${dc}/c.tmp" "${dc}/config.json"
 DOCKER_CONFIG="$dc" REGISTRY=r.example PATH="/nonexistent:/usr/bin:/bin" \
   "${scripts}/docker-config.sh" cleanup >/dev/null
-if jq -e 'has("auths") | not' "${dc}/config.json" >/dev/null &&
+# A runner with docker on /usr/bin runs the real `docker logout`, which leaves an
+# empty `auths` map; without docker the script drops the key. Either holds no
+# credential.
+if jq -e '(.auths // {}) == {}' "${dc}/config.json" >/dev/null &&
   [[ "$(jq -r .currentContext "${dc}/config.json")" == runner-ctx ]]; then
   ok "docker-config cleanup: credentials removed, context kept"
 else

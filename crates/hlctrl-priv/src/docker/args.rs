@@ -69,11 +69,7 @@ pub struct VolumeName(String);
 
 impl VolumeName {
     pub fn parse(s: &str) -> Option<Self> {
-        let mut chars = s.chars();
-        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && s.len() <= 255
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-        ok.then(|| Self(s.to_string()))
+        crate::proto::types::is_docker_object_name(s).then(|| Self(s.to_string()))
     }
 
     pub fn as_str(&self) -> &str {

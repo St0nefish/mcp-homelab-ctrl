@@ -551,7 +551,7 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
         let mut seen = BTreeSet::new();
         for volume in &g.volumes {
             let field = format!(".volumes entry {volume:?}");
-            if crate::docker::args::VolumeName::parse(volume).is_none() {
+            if !crate::proto::types::is_docker_object_name(volume) {
                 return Err(refuse(
                     field,
                     "must be a docker volume name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
@@ -565,7 +565,7 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
         let mut seen = BTreeSet::new();
         for network in &g.networks {
             let field = format!(".networks entry {network:?}");
-            if crate::docker::args::NetworkName::parse(network).is_none() {
+            if !crate::proto::types::is_docker_object_name(network) {
                 return Err(refuse(
                     field,
                     "must be a docker network name: 1 to 255 of [A-Za-z0-9_.-], starting with a \

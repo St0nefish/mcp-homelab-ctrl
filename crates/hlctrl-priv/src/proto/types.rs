@@ -296,6 +296,18 @@ string_newtype!(
     }
 );
 
+/// Whether `s` is a docker object name (volume or network) as docker lists one:
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 255 bytes. The one definition of the
+/// rule: the helper's `VolumeName`/`NetworkName` and the node policy's grant
+/// `volumes`/`networks` entries both use it, so it lives outside the
+/// `server`-only modules.
+pub fn is_docker_object_name(s: &str) -> bool {
+    let mut chars = s.chars();
+    chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
+        && s.len() <= 255
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'))
+}
+
 // ---------------------------------------------------------------------------
 // RelPath and PathRef (§6.1)
 // ---------------------------------------------------------------------------
