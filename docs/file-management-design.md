@@ -42,8 +42,9 @@ project: under a projects root it is locked by its top-level directory (the
 key the helper takes there), in a root that holds no projects it takes no
 lock, and a compose file name there is refused for writes (`denied`, rule
 `unvalidated_compose`). The root itself is read-only for a tenant
-(`root_itself`); the node's helper lets an admin change its owner, group or
-mode, and no caller creates, renames or removes it.
+(`root_itself`); an admin may change its owner, group or mode
+(`homelab_file_attrs`, behind approval, trigger `root_itself`, §7), and no
+caller creates, renames or removes it.
 
 Out of scope:
 
@@ -170,6 +171,10 @@ Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redact
 (`read_denied`): a redact rule on a path under `secrets/` or matching the
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
+A rule written for a live path also masks its snapshot copies, which an
+admin may read (§3.2): `PathGuard::redaction_for` tries the live paths a
+snapshot path may copy (`hlctrl_priv::floor::snapshot_live_paths`) when the
+path itself matches no rule, in the read, the edit and a listing's size.
 The content floor (`secret_content`) is the one exception: a file a redact
 rule covers is exempt from it, for `file.read` and `file.write`, because an
 inline private key in a service config is what redaction exists for and the
@@ -469,6 +474,8 @@ Change the owner, group, or mode of an existing file.
 
 - **Args:** `service`, `node?`, `path`, `owner?`, `group?`, `mode?`, `reason?` —
   validated as in §5 step 1 (no setuid or sticky mode).
+- **The root itself** (`root` + `node`, `path: "."`): a tenant is refused
+  (`root_itself`); an admin is asked first (trigger `root_itself`, §7).
 
 ### `homelab_secret_list`
 
@@ -684,6 +691,9 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   server, in a session whose client asks on it (interactive Claude Code);
   elsewhere the server asks itself, by form elicitation or by
   `approval_required` and `homelab_approve`.
+- **`root_itself`.** `homelab_file_attrs` on a policy root itself asks an
+  admin (trigger `root_itself`; `never` lets it run unasked): a root's owner
+  and mode decide who reaches everything under it. A tenant is refused it.
 - **The file tools' triggers.** The compose-content triggers that would ask
   about a compose file write (`new_network`, `new_bind`, `elevated`, `other`)
   need the rendered items the node helper does not report yet; until then a

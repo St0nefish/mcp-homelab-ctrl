@@ -136,6 +136,8 @@ pub enum Reason {
     /// `self_target`: the call acts on this server's own compose project;
     /// `what` says how, in the server's words.
     SelfTarget { what: String },
+    /// `root_itself`: the call changes policy root `path` itself.
+    RootItself { path: String },
 }
 
 impl Reason {
@@ -145,6 +147,7 @@ impl Reason {
             Reason::AlwaysTool => "always_tool",
             Reason::ExecPrivileged { .. } => "exec_privileged",
             Reason::SelfTarget { .. } => "self_target",
+            Reason::RootItself { .. } => "root_itself",
         }
     }
 
@@ -155,6 +158,7 @@ impl Reason {
                 json!({"kind": self.kind(), "container": container})
             }
             Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
+            Reason::RootItself { path } => json!({"kind": self.kind(), "path": path}),
         }
     }
 }
@@ -688,6 +692,44 @@ impl crate::HomelabServer {
                     _ => Map::new(),
                 },
                 reasons: vec![Reason::SelfTarget { what }],
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `homelab_file_attrs` on policy root `path`
+    /// of `node` itself (trigger `root_itself`): the owner, group and mode of
+    /// a root decide who reaches everything under it. `attrs` is what the
+    /// call sets, as given. `root_itself: never` lets it run unasked. A grant
+    /// is never asked: its change of a root itself is refused (`denied`,
+    /// rule `root_itself`) before this.
+    pub(crate) async fn approve_root_itself(
+        &self,
+        principal: &Principal,
+        node: &str,
+        path: &str,
+        attrs: Map<String, Value>,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self.policy.current().approval().triggers.root_itself == config::Ask::Never {
+            return Ok(());
+        }
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("path".to_string(), json!(path));
+        target.extend(attrs);
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_file_attrs".to_string(),
+                op: "file.attrs".to_string(),
+                target_label: "Target",
+                target,
+                reasons: vec![Reason::RootItself {
+                    path: path.to_string(),
+                }],
             },
         )
         .await

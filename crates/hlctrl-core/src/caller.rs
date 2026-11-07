@@ -23,7 +23,7 @@
 
 use std::sync::Arc;
 
-use hlctrl_priv::proto::role::{Allowance, ProjectSet, Role, TenantRole};
+use hlctrl_priv::proto::role::{Allowance, CallerKind, ProjectSet, Role, TenantRole};
 use hlctrl_priv::proto::types::ProjectName;
 
 /// The caller an operation runs for.
@@ -58,6 +58,15 @@ impl TenantAllowance {
 }
 
 impl CallerRole {
+    /// Which kind of caller this is, without its scope: what the shared
+    /// floor table (`hlctrl_priv::floor::refuses`) is keyed on.
+    pub fn kind(&self) -> CallerKind {
+        match self {
+            CallerRole::Admin => CallerKind::Admin,
+            CallerRole::Tenant(_) => CallerKind::Tenant,
+        }
+    }
+
     /// The wire role of a call concerning `projects`: `admin`, or a tenant
     /// confined to exactly those projects with its allowance.
     pub fn role_for<'a>(&self, projects: impl IntoIterator<Item = &'a ProjectName>) -> Role {

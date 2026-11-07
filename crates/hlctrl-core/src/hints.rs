@@ -319,7 +319,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "snapshot_dir" => h(
             "limits",
-            "Use the live path; reach a snapshot with the snapshot and rollback tools.",
+            "Use the live path: a snapshot directory is never written, and only an admin \
+             reads inside one; reach a snapshot with the snapshot and rollback tools.",
         ),
         "symlink" => h(
             "layout",
@@ -332,7 +333,7 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "root_itself" => h(
             "editing-files",
-            "Name a path inside the root; a policy root itself is only read or listed.",
+            "Name a path inside the root; a grant only reads or lists a policy root itself.",
         ),
         "redacted" => h(
             "secrets",
@@ -341,7 +342,8 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "docker_system" => h(
             "principles",
-            "Leave Docker's own state alone; use the compose and docker tools instead.",
+            "Leave Docker's own state alone: it is never written, and only an admin reads it; \
+             use the compose and docker tools instead.",
         ),
         "run_secrets" => h(
             "secrets",

@@ -25,7 +25,7 @@
 //! [`crate::files::secrets`].
 
 use crate::caller::CallerRole;
-use hlctrl_priv::proto::role::Role;
+use hlctrl_priv::proto::role::{CallerKind, Role};
 use std::sync::Arc;
 
 use hlctrl_priv::proto::ErrorKind;
@@ -440,6 +440,7 @@ pub(crate) async fn resolve_matched(
         projects_root,
         &requested,
         op,
+        caller.kind(),
         in_secret_area,
     )?;
     let path_ref = policy.path_ref_str(&requested)?;
@@ -465,6 +466,7 @@ pub(crate) async fn resolve_matched(
         projects_root,
         &path,
         op,
+        caller.kind(),
         in_secret_area,
     )?;
 
@@ -500,18 +502,23 @@ pub(crate) async fn resolve_matched(
     })
 }
 
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the caller's kind is one of the check's own inputs, beside the path's"
+)]
 fn check(
     policy: &NodePolicy,
     root_path: &str,
     projects: bool,
     path: &str,
     op: Operation,
+    caller: CallerKind,
     in_secret_area: bool,
 ) -> Result<()> {
     if in_secret_area {
-        check_path_in_secret_area(policy.guard(), root_path, path, op)
+        check_path_in_secret_area(policy.guard(), root_path, path, op, caller)
     } else {
-        check_path(policy.guard(), root_path, projects, path, op)
+        check_path(policy.guard(), root_path, projects, path, op, caller)
     }
 }
 
@@ -558,7 +565,11 @@ pub const UNVALIDATED_COMPOSE_RULE: &str = "unvalidated_compose";
 /// its policy, and the policy's own name and path are used from there on.
 /// Only a relative path is taken (`..` and an absolute path are refused);
 /// the `compose` and `env` keywords name a service's files and are refused.
-/// The root itself may be read or listed, never mutated (`root_itself`).
+/// The root itself may be read or listed; a tenant never mutates it
+/// (`root_itself`). An admin's mutation of it is passed to the helper, which
+/// changes its attributes (`file.attrs`, which `homelab_file_attrs` asks
+/// approval for) and refuses every other op: no op can create, rename or
+/// remove a root.
 ///
 /// In a projects root the project enclosing the path, as `compose.discover`
 /// reports it, is the path's project: its lock, its compose files (so a
@@ -615,13 +626,21 @@ pub async fn resolve_root_file(
 
     let requested = join_relative(&root_path, rel)?;
     let itself = requested == root_path;
-    if itself && op == Operation::Mutate {
+    if itself && op.is_mutating() && caller.kind() == CallerKind::Tenant {
         return Err(HlError::denied_by(
             "root_itself",
             format!("{root_path} is policy root {root_name} itself, which is never changed"),
         ));
     }
-    check(&policy, &root_path, projects_root, &requested, op, false)?;
+    check(
+        &policy,
+        &root_path,
+        projects_root,
+        &requested,
+        op,
+        caller.kind(),
+        false,
+    )?;
     let path_ref = if itself {
         PathRef {
             root: root_name.clone(),
@@ -653,7 +672,15 @@ pub async fn resolve_root_file(
         ));
     }
     let path = resolved.abs_path;
-    check(&policy, &root_path, projects_root, &path, op, false)?;
+    check(
+        &policy,
+        &root_path,
+        projects_root,
+        &path,
+        op,
+        caller.kind(),
+        false,
+    )?;
 
     let enclosing = if projects_root && !path_ref.rel.is_root() {
         enclosing_project(&client, &root_name, &path_ref.rel).await?
@@ -828,7 +855,10 @@ pub fn dir_selector(rel: Option<&str>) -> FileSelector {
 
 /// Apply containment, the guard, and the secret-read floor to a resolved path
 /// beneath the policy root at `root_path` (`projects`: whether that root
-/// holds projects, which decides the `secret_dir` rule as in the helper).
+/// holds projects, which decides the `secret_dir` rule as in the helper), for
+/// `op` by a `caller` of this kind: an admin's read is judged as the helper
+/// judges it ([`PathGuard::evaluate_for`], [`crate::files::secrets::read_denied`]),
+/// so it reads inside a snapshot directory and `docker/system`.
 ///
 /// Public so a caller that has already resolved one path (a listing walking
 /// its entries) can check further paths without re-resolving.
@@ -838,6 +868,7 @@ pub fn check_path(
     projects: bool,
     path: &str,
     op: Operation,
+    caller: CallerKind,
 ) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
@@ -852,14 +883,16 @@ pub fn check_path(
         });
     }
 
-    if let Some((rule, reason)) = crate::files::secrets::read_denied(root_path, projects, path) {
+    if let Some((rule, reason)) =
+        crate::files::secrets::read_denied(root_path, projects, path, op, caller)
+    {
         return Err(HlError::denied_by(
             rule.id(),
             format!("{path} is a secret path ({reason})"),
         ));
     }
 
-    check_contained(guard, &norm, op)
+    check_contained(guard, &norm, op, caller)
 }
 
 /// Like [`check_path`], but without the secret floor — containment and the
@@ -884,6 +917,7 @@ pub(crate) fn check_path_in_secret_area(
     root_path: &str,
     path: &str,
     op: Operation,
+    caller: CallerKind,
 ) -> Result<()> {
     let norm = NormPath::parse(path).map_err(|e| HlError::InvalidInput {
         message: format!("invalid path {path}: {e}"),
@@ -899,20 +933,27 @@ pub(crate) fn check_path_in_secret_area(
     }
 
     // The secret area skips the secret-directory floor, never the snapshot
-    // one: a snapshot is a copy of a path no rule was written for.
-    if let Some(reason) = crate::files::secrets::snapshot_path_denied(path) {
+    // one, which binds every mutation and a tenant's read.
+    if let Some(reason) = crate::files::secrets::snapshot_path_denied(path)
+        && hlctrl_priv::floor::refuses(hlctrl_priv::floor::FloorRule::SnapshotDir, op, caller)
+    {
         return Err(HlError::denied_by(
             hlctrl_priv::floor::FloorRule::SnapshotDir.id(),
             format!("{path} is refused ({reason})"),
         ));
     }
 
-    check_contained(guard, &norm, op)
+    check_contained(guard, &norm, op, caller)
 }
 
 /// The guard evaluation shared by both entry points above.
-fn check_contained(guard: &PathGuard, norm: &NormPath, op: Operation) -> Result<()> {
-    match guard.evaluate(Target::Path(norm), op) {
+fn check_contained(
+    guard: &PathGuard,
+    norm: &NormPath,
+    op: Operation,
+    caller: CallerKind,
+) -> Result<()> {
+    match guard.evaluate_for(Target::Path(norm), op, caller) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(HlError::Denied {
             data: Default::default(),
@@ -1164,22 +1205,31 @@ mod tests {
         assert!(h.calls_of(Method::ComposeDiscover).is_empty());
     }
 
-    /// The root itself is read and listed, never mutated.
+    /// The root itself is read and listed by every caller, never mutated by
+    /// a tenant; an admin's mutation resolves (the helper then admits
+    /// `file.attrs` alone, and the server asks approval for it).
     #[tokio::test]
-    async fn the_root_itself_is_read_only() {
+    async fn the_root_itself_is_read_only_for_a_tenant() {
         let Some(fx) = testing::roots_fixture(|_| {}) else {
             return;
         };
         let h = fx.helper();
-        let r = testing::resolve_root(&h, "work", ".", Operation::Enumerate)
-            .await
-            .expect("the root lists");
-        assert!(r.path_ref.rel.is_root());
-        assert_eq!(r.path, format!("{}/{WORK}", fx.path().display()));
-        let err = testing::resolve_root(&h, "work", "", Operation::Mutate)
+        let tenant = || crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        for caller in [crate::caller::CallerRole::Admin, tenant()] {
+            let r = testing::resolve_root_as(&h, caller, "work", ".", Operation::Enumerate)
+                .await
+                .expect("the root lists");
+            assert!(r.path_ref.rel.is_root());
+            assert_eq!(r.path, format!("{}/{WORK}", fx.path().display()));
+        }
+        let err = testing::resolve_root_as(&h, tenant(), "work", "", Operation::Mutate)
             .await
             .unwrap_err();
         assert_eq!(rule_of(&err), Some("root_itself"), "{err:?}");
+        let r = testing::resolve_root(&h, "work", "", Operation::Mutate)
+            .await
+            .expect("an admin's change of the root resolves");
+        assert!(r.path_ref.rel.is_root());
     }
 
     /// A write under a plain root runs without a session: there is no lock
@@ -1460,16 +1510,23 @@ mod tests {
             )
             .unwrap()
             .build();
-        let err = check_path(&guard, "/pool1/docker/data", true, path, Operation::Read)
-            .expect_err("secret floor must win");
+        let err = check_path(
+            &guard,
+            "/pool1/docker/data",
+            true,
+            path,
+            Operation::Read,
+            CallerKind::Tenant,
+        )
+        .expect_err("secret floor must win");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
     /// A redacted file reached through a snapshot directory is a different
-    /// path, so neither its redaction nor a block on it applies: the floor
-    /// refuses it for every operation, and in the secret area too.
+    /// path: for a tenant the floor refuses it for every operation, and in
+    /// the secret area too.
     #[test]
-    fn snapshot_paths_are_refused_for_every_operation() {
+    fn snapshot_paths_are_refused_to_a_tenant_for_every_operation() {
         let live = "/pool1/docker/data/authelia/config/configuration.yml";
         let guard = PathGuardBuilder::new()
             .allow_literal(Namespace::Path, "/pool1/docker/data")
@@ -1490,16 +1547,143 @@ mod tests {
             "/pool1/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
         ] {
             for op in [Operation::Read, Operation::Enumerate, Operation::Mutate] {
-                let err = check_path(&guard, "/pool1/docker/data", true, path, op)
-                    .expect_err("snapshot path must be refused");
+                let err = check_path(
+                    &guard,
+                    "/pool1/docker/data",
+                    true,
+                    path,
+                    op,
+                    CallerKind::Tenant,
+                )
+                .expect_err("snapshot path must be refused");
                 assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
             }
-            let err =
-                check_path_in_secret_area(&guard, "/pool1/docker/data", path, Operation::Mutate)
-                    .expect_err("snapshot path must be refused in the secret area too");
+            let err = check_path_in_secret_area(
+                &guard,
+                "/pool1/docker/data",
+                path,
+                Operation::Mutate,
+                CallerKind::Tenant,
+            )
+            .expect_err("snapshot path must be refused in the secret area too");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
-        check_path(&guard, "/pool1/docker/data", true, live, Operation::Read).expect("live file");
+        check_path(
+            &guard,
+            "/pool1/docker/data",
+            true,
+            live,
+            Operation::Read,
+            CallerKind::Tenant,
+        )
+        .expect("live file");
+    }
+
+    /// An admin reads and lists inside a snapshot directory, as the helper
+    /// admits: the redaction and the blocks of the live path follow the copy,
+    /// the secret floors still refuse, and no write is admitted.
+    #[test]
+    fn an_admin_reads_snapshot_paths_and_writes_none() {
+        let live = "/pool1/docker/data/authelia/config/configuration.yml";
+        let guard = PathGuardBuilder::new()
+            .allow_literal(Namespace::Path, "/pool1/docker/data")
+            .expect("allow")
+            .block_literal(Namespace::Path, "/pool1/docker/data/authelia/private")
+            .expect("block")
+            .redact(
+                live,
+                RedactSpec::from_rule(&crate::inventory::RedactRule {
+                    path: live.into(),
+                    ..crate::inventory::RedactRule::default()
+                })
+                .unwrap(),
+            )
+            .unwrap()
+            .build();
+        let root = "/pool1/docker/data";
+        let copy = "/pool1/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml";
+        for path in [
+            copy,
+            "/pool1/docker/data/authelia/.zfs",
+            "/pool1/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
+        ] {
+            for op in [Operation::Read, Operation::Enumerate] {
+                check_path(&guard, root, true, path, op, CallerKind::Admin)
+                    .unwrap_or_else(|e| panic!("{path} {op}: {e:?}"));
+            }
+            let err = check_path(
+                &guard,
+                root,
+                true,
+                path,
+                Operation::Mutate,
+                CallerKind::Admin,
+            )
+            .expect_err("no write inside a snapshot");
+            assert_eq!(rule_of(&err), Some("snapshot_dir"), "{path}: {err:?}");
+            let err =
+                check_path_in_secret_area(&guard, root, path, Operation::Mutate, CallerKind::Admin)
+                    .expect_err("no write inside a snapshot, in the secret area either");
+            assert_eq!(rule_of(&err), Some("snapshot_dir"), "{path}: {err:?}");
+        }
+        // The live path's redaction masks the copy.
+        let norm = NormPath::parse(copy).unwrap();
+        assert!(guard.redaction_for(&norm).is_some());
+        // The live path's block covers the copy.
+        let blocked = "/pool1/docker/data/authelia/.zfs/snapshot/pre-x/private/key.txt";
+        let err = check_path(
+            &guard,
+            root,
+            true,
+            blocked,
+            Operation::Read,
+            CallerKind::Admin,
+        )
+        .expect_err("a block on the live path covers its copy");
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
+        // A secret in a snapshot is still a secret.
+        let err = check_path(
+            &guard,
+            root,
+            true,
+            "/pool1/docker/data/authelia/.zfs/snapshot/pre-x/secrets/jwt",
+            Operation::Read,
+            CallerKind::Admin,
+        )
+        .expect_err("secret_dir binds an admin");
+        assert_eq!(rule_of(&err), Some("secret_dir"), "{err:?}");
+    }
+
+    /// dockerd's tree: an admin reads and lists it, a tenant does not, and
+    /// no caller writes there. `/run/secrets` binds both.
+    #[test]
+    fn an_admin_reads_docker_state_and_writes_none() {
+        let guard = guard_allowing("/pool1");
+        let root = "/pool1";
+        let state = "/pool1/docker/system/image/overlay2/repositories.json";
+        for op in [Operation::Read, Operation::Enumerate] {
+            check_path(&guard, root, false, state, op, CallerKind::Admin)
+                .unwrap_or_else(|e| panic!("{op}: {e:?}"));
+            let err = check_path(&guard, root, false, state, op, CallerKind::Tenant)
+                .expect_err("a tenant never reads docker state");
+            assert!(matches!(err, HlError::Denied { .. }), "{op}: {err:?}");
+        }
+        for caller in [CallerKind::Admin, CallerKind::Tenant] {
+            let err = check_path(&guard, root, false, state, Operation::Mutate, caller)
+                .expect_err("no write to docker state");
+            assert!(matches!(err, HlError::Denied { .. }), "{caller:?}: {err:?}");
+        }
+        let guard = guard_allowing("/run");
+        let err = check_path(
+            &guard,
+            "/run",
+            false,
+            "/run/secrets/db",
+            Operation::Read,
+            CallerKind::Admin,
+        )
+        .expect_err("run_secrets binds an admin");
+        assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
     }
 
     // ---- containment -------------------------------------------------------
@@ -1514,6 +1698,7 @@ mod tests {
             true,
             "/pool1/docker/data-old/traefik/compose.yaml",
             Operation::Read,
+            CallerKind::Tenant,
         )
         .expect_err("sibling must be refused");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
@@ -1546,6 +1731,7 @@ mod tests {
             true,
             "/etc/passwd",
             Operation::Read,
+            CallerKind::Tenant,
         )
         .expect_err("outside the project's root");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
@@ -1560,6 +1746,7 @@ mod tests {
             true,
             "/pool1/docker/data/traefik/dynamic/routers.yaml",
             Operation::Read,
+            CallerKind::Tenant,
         )
         .expect("contained path is allowed");
     }
@@ -1573,6 +1760,7 @@ mod tests {
             true,
             "/etc/passwd",
             Operation::Read,
+            CallerKind::Tenant,
         )
         .expect_err("outside root must be refused");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
@@ -1584,10 +1772,24 @@ mod tests {
         // policy allows nothing must not be writable.
         let empty = PathGuard::new();
         let path = "/pool1/docker/data/traefik/compose.yaml";
-        check_path(&empty, "/pool1/docker/data", true, path, Operation::Read)
-            .expect("read falls through to allow");
-        let err = check_path(&empty, "/pool1/docker/data", true, path, Operation::Mutate)
-            .expect_err("mutation must be default-denied");
+        check_path(
+            &empty,
+            "/pool1/docker/data",
+            true,
+            path,
+            Operation::Read,
+            CallerKind::Tenant,
+        )
+        .expect("read falls through to allow");
+        let err = check_path(
+            &empty,
+            "/pool1/docker/data",
+            true,
+            path,
+            Operation::Mutate,
+            CallerKind::Tenant,
+        )
+        .expect_err("mutation must be default-denied");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
@@ -1606,6 +1808,7 @@ mod tests {
                 true,
                 "/pool1/docker/data/authentik/secrets/postgres-password",
                 op,
+                CallerKind::Tenant,
             )
             .expect_err("a secret path must be refused for every operation");
             assert!(matches!(err, HlError::Denied { .. }), "{op:?}: {err:?}");
@@ -1623,8 +1826,15 @@ mod tests {
             "/pool1/docker/data/app/.htpasswd",
             "/pool1/docker/data/app/tls/store.p12",
         ] {
-            let err = check_path(&guard, "/pool1/docker/data", true, path, Operation::Mutate)
-                .expect_err("secret material must not be writable through the file tools");
+            let err = check_path(
+                &guard,
+                "/pool1/docker/data",
+                true,
+                path,
+                Operation::Mutate,
+                CallerKind::Tenant,
+            )
+            .expect_err("secret material must not be writable through the file tools");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
     }
@@ -1635,14 +1845,21 @@ mod tests {
     fn the_secret_area_check_admits_what_check_path_refuses() {
         let guard = guard_allowing("/pool1/docker/data");
         let path = "/pool1/docker/data/authentik/secrets/postgres-password";
-        check_path_in_secret_area(&guard, "/pool1/docker/data", path, Operation::Mutate)
-            .expect("secret_set must still be able to write a secret");
+        check_path_in_secret_area(
+            &guard,
+            "/pool1/docker/data",
+            path,
+            Operation::Mutate,
+            CallerKind::Tenant,
+        )
+        .expect("secret_set must still be able to write a secret");
         // Containment is not waived by the secret-area entry point.
         let err = check_path_in_secret_area(
             &guard,
             "/pool1/docker/data",
             "/etc/shadow",
             Operation::Mutate,
+            CallerKind::Tenant,
         )
         .expect_err("containment still applies");
         assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
@@ -1657,6 +1874,7 @@ mod tests {
             true,
             "/pool1/docker/data/authentik/secrets/postgres-password",
             Operation::Read,
+            CallerKind::Tenant,
         )
         .expect_err("secret read must be refused");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");

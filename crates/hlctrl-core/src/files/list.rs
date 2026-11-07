@@ -56,6 +56,7 @@ pub async fn list_dir(
             resolved.projects_root,
             &path,
             Operation::Enumerate,
+            resolved.caller.kind(),
         )
         .is_err();
         if hidden {
@@ -123,8 +124,18 @@ mod tests {
         }
     }
 
-    /// A canned listing of the service directory.
+    /// A canned listing of the service directory, for an admin.
     async fn list_canned(
+        entries: Vec<DirEntry>,
+        hidden: u32,
+        depth: Option<u32>,
+    ) -> (ListResult, crate::priv_client::testing::FakeHelper) {
+        list_canned_as(crate::caller::CallerRole::Admin, entries, hidden, depth).await
+    }
+
+    /// [`list_canned`] for `caller`.
+    async fn list_canned_as(
+        caller: crate::caller::CallerRole,
         entries: Vec<DirEntry>,
         hidden: u32,
         depth: Option<u32>,
@@ -137,9 +148,10 @@ mod tests {
                 truncated: false,
             })
         });
-        let r = testing::resolve_canned(&h, &dir_selector(None), Operation::Enumerate)
+        let mut r = testing::resolve_canned(&h, &dir_selector(None), Operation::Enumerate)
             .await
             .unwrap();
+        r.caller = caller;
         (list_dir(&h, &r, depth).await.expect("list"), h)
     }
 
@@ -180,23 +192,32 @@ mod tests {
     }
 
     /// What the helper hid and what the controller's floor hides are one
-    /// count; neither is named.
+    /// count; neither is named. A snapshot entry is hidden from a tenant and
+    /// shown to an admin; the secret floors hide from both.
     #[tokio::test]
     async fn hidden_entries_are_counted_never_named() {
-        let (result, _) = list_canned(
-            vec![
-                entry("secrets/pg-pass", Kind::File, 1),
-                entry(".zfs/snapshot/s1/config.yml", Kind::File, 1),
-                entry("acme.json", Kind::File, 1),
-                entry("ok.yaml", Kind::File, 2),
-            ],
-            2,
-            None,
-        )
-        .await;
-        assert_eq!(result.hidden_count, 5);
+        let entries = vec![
+            entry("secrets/pg-pass", Kind::File, 1),
+            entry(".zfs/snapshot/s1/config.yml", Kind::File, 1),
+            entry(".zfs/snapshot/s1/secrets/pg-pass", Kind::File, 1),
+            entry("acme.json", Kind::File, 1),
+            entry("ok.yaml", Kind::File, 2),
+        ];
+        let tenant = crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let (result, _) = list_canned_as(tenant, entries.clone(), 2, None).await;
+        assert_eq!(result.hidden_count, 6);
         assert_eq!(result.entries.len(), 1);
         assert!(result.entries[0].path.ends_with("/ok.yaml"));
+
+        let (result, _) = list_canned(entries, 2, None).await;
+        assert_eq!(result.hidden_count, 5);
+        let paths: Vec<&str> = result.entries.iter().map(|e| e.path.as_str()).collect();
+        assert_eq!(paths.len(), 2, "{paths:?}");
+        assert!(
+            paths[0].ends_with("/.zfs/snapshot/s1/config.yml"),
+            "{paths:?}"
+        );
+        assert!(paths[1].ends_with("/ok.yaml"), "{paths:?}");
     }
 
     #[tokio::test]

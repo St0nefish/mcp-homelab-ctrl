@@ -838,8 +838,11 @@ policy roots also needs no `fs.allow_paths` entry (`block_paths` and
 (`floor::snapshot_live_paths`). A certificate (`CERTIFICATE` blocks only), a
 `PUBLIC KEY` and an `id_*.pub` are not on the floor. The controller applies the
 path rules (`secret_dir`, `secret_name`, `snapshot_dir`) with the helper's own
-functions (`hlctrl_core::files::secrets::read_denied` over `hlctrl_priv::floor`),
-so the two sides agree on case and depth.
+functions and role table (`hlctrl_core::files::secrets::read_denied` over
+`hlctrl_priv::floor`), and an admin's read with the helper's own evaluation
+(`PathGuard::evaluate_for` over `RuleSet::evaluate_read_admin`), so the two
+sides agree on case, depth and role. A snapshot copy also takes its live
+path's `fs.redact` rule on the controller (`PathGuard::redaction_for`).
 `<project>/.env` is not on the floor: it is readable, writable through
 `file.write`, and masked by redaction when a rule covers it.
 

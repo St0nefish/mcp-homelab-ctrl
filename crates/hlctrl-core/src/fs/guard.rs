@@ -23,6 +23,7 @@
 use crate::files::redact::RedactSpec;
 use crate::fs::error::FsError;
 use crate::fs::path::{DatasetName, NormPath};
+use hlctrl_priv::proto::role::CallerKind;
 
 pub use hlctrl_priv::guard::{
     ALWAYS_BLOCKED, CaseFold, Decision, DenialEffect, DenyReason, DenySource, HardBlock,
@@ -95,12 +96,22 @@ impl PathGuard {
         Self::default()
     }
 
-    /// The redaction that applies to `path`, first configured match wins.
+    /// The redaction that applies to `path`, first configured match wins. A
+    /// path inside a snapshot directory also takes the redaction of a live
+    /// path it may be a copy of (`hlctrl_priv::floor::snapshot_live_paths`):
+    /// an admin reading `.zfs/snapshot/<s>/x` sees `x` masked as it is.
     pub fn redaction_for(&self, path: &NormPath) -> Option<&RedactSpec> {
-        self.redactions
-            .iter()
-            .find(|(pattern, _)| pattern.matches(Target::Path(path), CaseFold::Insensitive))
-            .map(|(_, spec)| spec)
+        let find = |p: &NormPath| {
+            self.redactions
+                .iter()
+                .find(|(pattern, _)| pattern.matches(Target::Path(p), CaseFold::Insensitive))
+                .map(|(_, spec)| spec)
+        };
+        find(path).or_else(|| {
+            hlctrl_priv::floor::snapshot_live_paths(path)
+                .iter()
+                .find_map(find)
+        })
     }
 
     /// Start building a configured guard.
@@ -112,6 +123,17 @@ impl PathGuard {
     /// controller's fallthrough (reads broad, mutations closed).
     pub fn evaluate(&self, target: Target<'_>, op: Operation) -> Decision {
         self.rules.evaluate(target, op)
+    }
+
+    /// [`evaluate`](Self::evaluate) for a caller of kind `caller`: an admin's
+    /// read is [`RuleSet::evaluate_read_admin`], the helper's own rule (no
+    /// `docker/system` hard block, and a snapshot copy held to the blocks on
+    /// its live path); everything else is [`evaluate`](Self::evaluate).
+    pub fn evaluate_for(&self, target: Target<'_>, op: Operation, caller: CallerKind) -> Decision {
+        match (caller, op.is_mutating()) {
+            (CallerKind::Admin, false) => self.rules.evaluate_read_admin(target, op),
+            (CallerKind::Admin, true) | (CallerKind::Tenant, _) => self.evaluate(target, op),
+        }
     }
 
     /// [`evaluate`](Self::evaluate) with [`Operation::denial_effect`] applied.

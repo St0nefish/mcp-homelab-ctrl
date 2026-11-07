@@ -69,12 +69,23 @@ pub async fn resolve_root(
     rel: &str,
     op: Operation,
 ) -> Result<ResolvedFile> {
+    resolve_root_as(h, crate::caller::CallerRole::Admin, root, rel, op).await
+}
+
+/// [`resolve_root`] for `caller`.
+pub async fn resolve_root_as(
+    h: &FakeHelper,
+    caller: crate::caller::CallerRole,
+    root: &str,
+    rel: &str,
+    op: Operation,
+) -> Result<ResolvedFile> {
     let inv = inventory("/unused", None);
     resolve_root_file(
         h,
         &inv,
         &cfg(),
-        crate::caller::CallerRole::Admin,
+        caller,
         "box4",
         &RootName::parse(root).expect("a root name"),
         &FileSelector::Relative(rel.into()),

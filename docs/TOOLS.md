@@ -174,7 +174,7 @@ and disagree resolve to `required`.
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`);
-    `never` never asks (every other tool). Two triggers are in force.
+    `never` never asks (every other tool). Three triggers are in force.
     `exec_privileged`: `homelab_docker_exec` into a container the node's
     helper judges privileged (`docker.container_inspect`'s `privileged`)
     asks. For `homelab_compose_run` the new container's privilege is read
@@ -182,6 +182,7 @@ and disagree resolve to `required`.
     not report yet: until it does, it asks only when its mode is `always`.
     `self_target`: a call on the server's own compose project asks
     (§Configuration, *Self identity*, which also lists what stays refused).
+    `root_itself`: `homelab_file_attrs` on a policy root itself asks.
     The compose-content triggers (`new_network`, `new_bind`, `elevated`,
     `other`) and the rest are configuration only so far.
   - **Which gate.** Chosen per session, in this order:
@@ -448,7 +449,8 @@ and disagree resolve to `required`.
     `allow_paths`, `symlink`) and its `data` (e.g. `target`). The server's
     own refusals name a `rule` too where one applies, with the helper's id
     for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
-    floor), `secret_content` (the helper's: a file holding a PEM private-key
+    floor; `snapshot_dir` refuses every write and a tenant's read, never an
+    admin's read), `secret_content` (the helper's: a file holding a PEM private-key
     block, judged on its bytes), `symlink` (a target that is a symbolic link) and `redacted` (a write to a
     redacted file that would overwrite it whole or disturb a masked value).
     `tenant_scope` is the helper's refusal of a grant token (tenant) outside
@@ -1082,7 +1084,10 @@ path is relative under either (an absolute path or a `..` component is
   its helper reports it: a name it does not list is `not_found`, one outside
   the root-name grammar `invalid_input`. The `compose` and `env` targets name
   a service's files and are `invalid_input` with `root`. The root itself is
-  read and listed but never changed (`denied`, rule `root_itself`).
+  read and listed by every caller. A grant never changes it (`denied`, rule
+  `root_itself`); an operator changes its owner, group or mode with
+  `homelab_file_attrs` (`path: "."`), behind approval (trigger
+  `root_itself`), and the node's helper refuses every other change of a root.
 
 Both, neither, or `root` without `node` is `invalid_input`, before anything
 is resolved. A root-addressed path in a projects root belongs to the
@@ -1193,11 +1198,15 @@ directory.
   `"redacted": true` (the real length would be a secret-length oracle); the file
   is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
-  named: naming what was hidden leaks it. The floor includes every path with a
-  `.zfs` or `.snapshots` component (snapshot directories), which every other
-  file tool refuses too. A listing judges paths only: a file holding a private
-  key is listed with its metadata, and refused when read. A symlink entry
-  carries `link_target`.
+  named: naming what was hidden leaks it. For a grant the floor includes every
+  path with a `.zfs` or `.snapshots` component (snapshot directories) or a
+  `docker/system` one (dockerd's state), which every other file tool refuses it
+  too. An operator is shown and may read them (writes are refused for every
+  caller); a snapshot copy keeps its live path's `block_paths` and `fs.redact`
+  rules, and the secret floors. An operator's read also needs no `allow_paths`
+  entry beneath a root; a grant's does. A listing judges paths only: a file
+  holding a private key is listed with its metadata, and refused when read. A
+  symlink entry carries `link_target`.
 
 **Reading a file** (op `file.read`):
 
@@ -1403,6 +1412,11 @@ Change owner, group or mode of an existing file. At least one must be given.
   the top of this section (no setuid or sticky bit).
 - The change is the helper's `file.attrs`, which takes the project lock
   itself and refuses a symlink or a hard-linked file.
+- **A policy root itself** (`root` + `node`, `path: "."`): a grant is refused
+  (`root_itself`, reported to a grant as `forbidden_by_grant`); an operator
+  is asked first (trigger `root_itself`, reason kind `root_itself` naming the
+  root; `root_itself: never` runs it unasked), since a root's owner and mode
+  decide who reaches everything under it. The CLI asks nothing.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
 - **CLI.** `hlctrl file-attrs (<service> | --root R) [--node N] --path P
@@ -5031,9 +5045,10 @@ grant's changes are always recorded*).
   and `homelab_approve` refuse the whole file. A mode applies to operators;
   for a grant it is the base of its advertised approval flag (flagged when
   `always`), under its `approval` maps. `triggers` decide what a `dynamic`
-  tool asks about; `exec_privileged` and `self_target` (*Self identity*) are
-  the ones in force (§Conventions, *Approval*); `self_target` asks on any
-  tool not set to `never`, an `always` one included. A reload that changes the section sends every operator
+  tool asks about; `exec_privileged`, `self_target` (*Self identity*) and
+  `root_itself` (`homelab_file_attrs` on a policy root itself) are the ones
+  in force (§Conventions, *Approval*); `self_target` asks on any tool not set
+  to `never`, an `always` one included. A reload that changes the section sends every operator
   session `notifications/tools/list_changed`; a held call keeps the
   `pending_ttl` it was held with.
 - **Per-project overrides.** Resolution walks

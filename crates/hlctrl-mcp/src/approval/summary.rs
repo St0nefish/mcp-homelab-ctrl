@@ -46,6 +46,11 @@ fn reason_line(r: &Reason) -> String {
             "it acts on this server's own compose project: {}",
             escape_line(what)
         ),
+        Reason::RootItself { path } => format!(
+            "it changes policy root {} itself: its owner, group and mode decide who reaches \
+             everything under it",
+            quoted(&serde_json::Value::String(path.clone()))
+        ),
     }
 }
 
@@ -101,6 +106,20 @@ mod tests {
              \"\\u001b[2J\"\n  n = 3"
         );
         assert!(!s.contains('\u{1b}'));
+    }
+
+    #[test]
+    fn a_root_itself_reason_names_the_root_quoted() {
+        let mut r = req(json!({"node": "box1", "mode": "0750"}));
+        r.reasons = vec![Reason::RootItself {
+            path: "/tank/apps\nyes".into(),
+        }];
+        let s = build(&r);
+        assert!(
+            s.contains("  - it changes policy root \"/tank/apps\\nyes\" itself"),
+            "{s}"
+        );
+        assert_eq!(r.reasons[0].kind(), "root_itself");
     }
 
     #[test]
