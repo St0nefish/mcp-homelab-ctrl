@@ -1,10 +1,24 @@
-//! The bind check (§10.3): one verdict per host path, against the
-//! compiled-in floors and the node's `bind` policy.
+//! The bind check (§10.3): every host path judged against the compiled-in
+//! floors, with no node policy and no caller.
 //!
-//! [`check`] is the one function every caller uses: `compose.run` refuses on
-//! any violation (`bind_denied`), `compose.config` reports every verdict
-//! (`host_paths`), and `hlctrl policy audit` reads those reports. It never
-//! runs a program; the filesystem is behind [`HostFs`].
+//! [`check`] and [`check_with`] judge every path of a check into a
+//! [`Judged`] entry ([`super::judge`]): phase A resolves the path (the
+//! container ref, the remote ref and rule 1, each `Keep` or `Strict` but the
+//! container ref), phase B judges its scope (rules 2 to 7) and rule 8 runs
+//! across paths. Phase B records every finding it crosses, so an
+//! `OutOfScope` one never hides a later `Strict` one. A decider
+//! ([`super::legacy::LegacyDecider`]) then gives each path its verdict:
+//! `compose.run` refuses on any violation (`bind_denied`), `compose.config`
+//! reports every verdict (`host_paths`), and `hlctrl policy audit` reads
+//! those reports. Nothing here runs a program; the filesystem is behind
+//! [`HostFs`].
+//!
+//! The rules below are the verdicts the node policy gives. Rule 7's
+//! allowances (`bind_allow`, the write-tier proxy opt-in, classes and
+//! profiles) and the whole-pool and docker-state profile exemptions are the
+//! decider's: the judge ends a path that is not the project's own at
+//! `not_allowed` (or `socket_proxy_write_not_allowed`), and judges each
+//! service mount a second time as one admitted to hold secrets.
 //!
 //! # Rules, in order
 //!
@@ -135,21 +149,22 @@
 //! `profile:<name>`. The policy load guarantees such a profile is never
 //! global and never granted to a bare project.
 
-use crate::floor::{FloorRule, SECRETS_DIR, refusing_rules};
+use crate::baseline::item::Item;
+use crate::floor::{SECRETS_DIR, refusing_rules};
 use crate::ops::project::COMPOSE_FILENAMES;
 use crate::path::NormPath;
-use crate::policy::classes::BindClass;
-use crate::policy::schema::GrantKey;
-use crate::policy::{Bind, HostPathEntry, Profile, is_at_or_beneath, is_docker_state_path};
+use crate::policy::{HostPathEntry, is_at_or_beneath};
 use crate::proto::docker_ops::{
     BindRule, BindViolation, FixedBindRule as Fixed, HostPathKind, HostPathReport,
 };
-use crate::proto::types::{Kind, ProfileName, ProjectName, ServiceName};
+use crate::proto::role::ProxyTier;
+use crate::proto::types::{Kind, ProjectName};
 
 use std::collections::BTreeMap;
 
 use super::extract::{HostPath, ServiceFacts};
 use super::hostfs::{Canonical, HostFs, HostFsError, Scan};
+use super::judge::{Class, Judged, Origin};
 use super::proxy::{self, Tier};
 
 /// The docker socket, as a vetted proxy may mount it.
@@ -274,35 +289,14 @@ fn strictly_beneath(p: &NormPath, base: &NormPath) -> bool {
     p.depth() > base.depth() && is_at_or_beneath(p, base)
 }
 
-/// The profiles that apply to `service` of the scope's project (§10.3).
-fn applicable_profiles<'b>(
-    bind: &'b Bind,
-    project: &ProjectName,
-    service: Option<&str>,
-) -> Vec<&'b ProfileName> {
-    let mut out: Vec<&ProfileName> = bind.global_profiles.iter().collect();
-    for (key, profiles) in &bind.grants {
-        let applies = match key {
-            GrantKey::Project(p) => p == project,
-            GrantKey::Service(p, s) => {
-                p == project
-                    && service
-                        .and_then(|s| ServiceName::parse(s).ok())
-                        .is_some_and(|svc| &svc == s)
-            }
-        };
-        if applies {
-            out.extend(profiles.iter());
-        }
-    }
-    out.sort();
-    out.dedup();
-    out
-}
-
-/// Whether a profile entry covers a path: as written, by the path's real
-/// path, or by the entry's own real path.
-fn entry_matches(e: &HostPathEntry, lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
+/// Whether a fixed entry covers a path: as written, by the path's real path,
+/// or by the entry's own real path.
+pub(super) fn entry_matches(
+    e: &HostPathEntry,
+    lex: &NormPath,
+    real: &NormPath,
+    fs: &dyn HostFs,
+) -> bool {
     if e.matches(lex) || e.matches(real) {
         return true;
     }
@@ -313,27 +307,6 @@ fn entry_matches(e: &HostPathEntry, lex: &NormPath, real: &NormPath, fs: &dyn Ho
         HostPathEntry::Exact(_) => &c.real == real,
         HostPathEntry::Subtree(_) => is_at_or_beneath(real, &c.real),
     }
-}
-
-/// Whether a class covers a path: as written, by the path's real path, or by
-/// one of the class's fixed paths' own real path.
-fn class_matches(class: BindClass, lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
-    if class.matches(lex) || class.matches(real) {
-        return true;
-    }
-    class.fixed_paths().into_iter().any(|(p, subtree)| {
-        let Ok(path) = NormPath::parse(p) else {
-            return false;
-        };
-        let Ok(c) = fs.canonicalize(&path) else {
-            return false;
-        };
-        if subtree {
-            is_at_or_beneath(real, &c.real)
-        } else {
-            &c.real == real
-        }
-    })
 }
 
 /// Whether a path (as written `lex`, real `real`) is the docker socket.
@@ -358,6 +331,13 @@ fn resolve(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Option<(NormPat
     Some((lex, real))
 }
 
+/// A vetted socket proxy: its tier, and the image it runs.
+#[derive(Debug, Clone)]
+struct Vetted {
+    tier: Tier,
+    image: String,
+}
+
 /// The vetted socket proxies among `facts` (§10.3), with their tiers: the
 /// service qualifies ([`proxy::candidate`]), and its host paths are the
 /// docker socket, mounted at least once, and nothing else but `env_file`
@@ -367,7 +347,7 @@ fn vetted_proxies<'f>(
     paths: &[HostPath],
     facts: &'f BTreeMap<String, ServiceFacts>,
     fs: &dyn HostFs,
-) -> BTreeMap<&'f str, Tier> {
+) -> BTreeMap<&'f str, Vetted> {
     use HostPathKind as K;
     let mut out = BTreeMap::new();
     for (svc, f) in facts {
@@ -389,126 +369,142 @@ fn vetted_proxies<'f>(
                 _ => false,
             });
         if only_the_socket && sockets > 0 {
-            out.insert(svc.as_str(), proxy::tier(kind, f));
+            out.insert(
+                svc.as_str(),
+                Vetted {
+                    tier: proxy::tier(kind, f),
+                    image: f.image.clone().unwrap_or_default(),
+                },
+            );
         }
     }
     out
 }
 
-/// The profile of the kind `which` picks (`contains_secrets`,
-/// `docker_state`) that admits this non-device mount, granted to the scope's
-/// `project/service` (never global, never a bare project: the policy load
-/// refuses those, and this looks at service grants only). A `read_only`
-/// profile admits a read-only mount only; a profile that is not admits
-/// either (the policy load makes every `docker_state` profile `read_only`).
-fn service_profile<'b>(
-    scope: &Scope<'_>,
-    bind: &'b Bind,
-    hp: &HostPath,
-    (lex, real): (&NormPath, &NormPath),
-    fs: &dyn HostFs,
-    which: fn(&Profile) -> bool,
-) -> Option<&'b ProfileName> {
-    if !(hp.kind.is_mount() && hp.kind != HostPathKind::Device) {
-        return None;
+/// The item a path names before it resolves: as written.
+fn written_item(hp: &HostPath) -> Item {
+    if hp.kind == HostPathKind::VolumesFrom {
+        let name = hp.path.strip_prefix("container:").unwrap_or(&hp.path);
+        let name = name.strip_suffix(":ro").unwrap_or(name);
+        return Item::ContainerRef {
+            name: name.to_string(),
+        };
     }
-    let service = hp
-        .service
-        .as_deref()
-        .and_then(|s| ServiceName::parse(s).ok())?;
-    bind.grants
-        .iter()
-        .filter(
-            |(k, _)| matches!(k, GrantKey::Service(p, s) if p == scope.project && *s == service),
-        )
-        .flat_map(|(_, names)| names)
-        .find(|n| {
-            bind.profiles.get(*n).is_some_and(|p| {
-                which(p)
-                    && (hp.read_only || !p.read_only)
-                    && p.sources.iter().any(|e| entry_matches(e, lex, real, fs))
-            })
-        })
+    Item::Bind {
+        source: hp.path.clone(),
+        rw: writable_mount(hp),
+    }
 }
 
-/// One path's verdict: `Ok(allow rule)` or `Err(refusal rule)`. `proxy` is
-/// the tier of the path's service when it is a vetted socket proxy.
-fn judge(
-    scope: &Scope<'_>,
-    bind: &Bind,
-    hp: &HostPath,
-    proxy: Option<Tier>,
-    fs: &dyn HostFs,
-) -> Result<String, BindRule> {
+/// The item a resolved path names: what it reaches, by its real path.
+fn item_of(hp: &HostPath, real: &NormPath) -> Item {
+    use HostPathKind as K;
+    let path = real.to_string();
+    match hp.kind {
+        K::BuildContext | K::AdditionalContext => Item::BuildContext { path },
+        K::Include | K::Extends => Item::Include { path },
+        K::Device => Item::Device { name: path },
+        _ => Item::Bind {
+            source: path,
+            rw: writable_mount(hp),
+        },
+    }
+}
+
+/// A path past phase A: as written (`lex`) and as walked.
+struct Resolved {
+    lex: NormPath,
+    canon: Canonical,
+}
+
+/// Phase A: what can be judged before the path's scope. `Err` is the one
+/// finding the judge ends on (a container ref, which has no host path to
+/// judge further, is `OutOfScope`; the rest are `Keep` or `Strict`).
+fn phase_a(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Result<Resolved, Class> {
     use HostPathKind as K;
     let kind = hp.kind;
+    let refuse = |rule: Fixed| Class::of(rule, written_item(hp));
 
     // Another container's mounts are outside anything the check can see.
     if kind == K::VolumesFrom {
-        return Err(Fixed::ContainerRef.into());
+        return Err(refuse(Fixed::ContainerRef));
     }
 
     // A remote `include` or `extends` (an OCI artifact, a git URL) is fetched
     // by compose itself: what it names cannot be pre-checked, and it can
     // change between the render and the verb.
     if is_remote_ref(hp) {
-        return Err(Fixed::RemoteInclude.into());
+        return Err(refuse(Fixed::RemoteInclude));
     }
 
     // 1. Resolution. A device is a host path only when absolute: anything
     // else is a CDI name, which the content check judges (§10.10), and never
     // resolves beneath the project directory.
     if kind == K::Device && !hp.path.starts_with('/') {
-        return Err(Fixed::InvalidPath.into());
+        return Err(refuse(Fixed::InvalidPath));
     }
     if hp.raw && hp.path.contains('$') {
-        return Err(Fixed::Interpolated.into());
+        return Err(refuse(Fixed::Interpolated));
     }
     let base = match &hp.base {
-        Some(b) => lexical(b, scope.dir).ok_or(Fixed::InvalidPath)?,
+        Some(b) => lexical(b, scope.dir).ok_or_else(|| refuse(Fixed::InvalidPath))?,
         None => scope.dir.clone(),
     };
-    let lex = lexical(&hp.path, &base).ok_or(Fixed::InvalidPath)?;
-    let canon: Canonical = match fs.canonicalize(&lex) {
+    let lex = lexical(&hp.path, &base).ok_or_else(|| refuse(Fixed::InvalidPath))?;
+    let canon = match fs.canonicalize(&lex) {
         Ok(c) => c,
-        Err(HostFsError::Symlink { .. }) => return Err(Fixed::Symlink.into()),
-        Err(HostFsError::Io(_)) => return Err(Fixed::Io.into()),
+        Err(HostFsError::Symlink { .. }) => return Err(refuse(Fixed::Symlink)),
+        Err(HostFsError::Io(_)) => return Err(refuse(Fixed::Io)),
     };
-    let real = &canon.real;
-    let both = [&lex, real];
+    Ok(Resolved { lex, canon })
+}
 
-    // 2. Refuse-everything floor rules. A read-only mount of docker's image
-    // or container state, admitted by a `docker_state` profile granted to
-    // this `project/service`, sets `docker_system` aside, and only it.
-    let state = if both.iter().all(|p| is_docker_state_path(p)) {
-        service_profile(scope, bind, hp, (&lex, real), fs, |p| p.docker_state)
-    } else {
-        None
-    };
+/// Phase B: the path's scope, every finding in the order reached. A `Keep`
+/// or `Strict` finding ends it; an `OutOfScope` one does not, so nothing
+/// after it is hidden. It ends at rule 7: `InScope` for a path the project
+/// may use on its own (`project_local`, `secrets_delivery`,
+/// `socket_proxy:read`), else `OutOfScope` (`socket_proxy_write_not_allowed`
+/// for a write-tier proxy's socket, `not_allowed` otherwise).
+///
+/// `wide` judges the path as a mount admitted to hold secrets: the ancestor
+/// half of rule 3, the scan of rule 4 and the check against other projects'
+/// `secrets/` directories are skipped.
+fn phase_b(
+    scope: &Scope<'_>,
+    hp: &HostPath,
+    r: &Resolved,
+    proxy: Option<&Vetted>,
+    wide: bool,
+    fs: &dyn HostFs,
+) -> Vec<Class> {
+    use HostPathKind as K;
+    let kind = hp.kind;
+    let lex = &r.lex;
+    let canon = &r.canon;
+    let real = &canon.real;
+    let both = [lex, real];
+    let item = || item_of(hp, real);
+    let mut out = Vec::new();
+
+    // 2. Refuse-everything floor rules, as written and as real.
     for p in both {
-        if let Some(rule) = refusing_rules(p)
-            .into_iter()
-            .find(|r| !(state.is_some() && *r == FloorRule::DockerSystem))
-        {
-            return Err(BindRule::Floor(rule));
+        for rule in refusing_rules(p) {
+            out.push(Class::of(BindRule::Floor(rule), item()));
         }
     }
-
-    // A mount admitted by a `contains_secrets` profile (read-only, unless
-    // the profile is not) may hold `secrets/` directories and the project
-    // directory (rules 3 and 4).
-    let whole = service_profile(scope, bind, hp, (&lex, real), fs, |p| p.contains_secrets);
 
     // 3. The project directory and its own files.
     if kind.is_mount() {
-        if both.contains(&scope.dir) {
-            return Err(Fixed::ProjectDir.into());
-        }
-        if whole.is_none() && both.iter().any(|p| is_at_or_beneath(scope.dir, p)) {
-            return Err(Fixed::ProjectDir.into());
+        let over = if wide {
+            both.contains(&scope.dir)
+        } else {
+            both.iter().any(|p| is_at_or_beneath(scope.dir, p))
+        };
+        if over {
+            out.push(Class::of(Fixed::ProjectDir, item()));
         }
         if both.iter().any(|p| scope.project_files.contains(p)) {
-            return Err(Fixed::ProjectFile.into());
+            out.push(Class::of(Fixed::ProjectFile, item()));
         }
     }
 
@@ -519,34 +515,53 @@ fn judge(
     // paths leave the helper.
     let delivery = matches!(kind, K::EnvFile | K::SecretFile | K::ConfigFile);
     let interpolation = matches!(kind, K::IncludeEnvFile | K::Dotenv);
-    match placement(&lex, scope).max(placement(real, scope)) {
+    match placement(lex, scope).max(placement(real, scope)) {
         Placement::Secrets if delivery => {
             // Only the project's own `secrets/` is delivered: it is what the
             // exec and inspect scrub covers, and another project's secrets
             // are that project's.
             if !both.iter().all(|p| in_own_secrets(p, scope)) {
-                return Err(Fixed::ForeignSecret.into());
+                out.push(Class::of(
+                    Fixed::ForeignSecret,
+                    Item::ForeignSecret {
+                        path: real.to_string(),
+                    },
+                ));
             }
             if canon.via_symlink {
-                return Err(Fixed::Symlink.into());
+                out.push(Class::of(Fixed::Symlink, item()));
+                return out;
             }
             // An optional env_file that is missing: compose skips it.
             let skipped = hp.optional && !canon.exists;
             if canon.kind != Some(Kind::File) && !skipped {
-                return Err(Fixed::NotRegularFile.into());
+                out.push(Class::of(Fixed::NotRegularFile, item()));
+                return out;
             }
-            return Ok("secrets_delivery".into());
+            out.push(Class::InScope("secrets_delivery".into()));
+            return out;
         }
-        Placement::Secrets if interpolation => return Err(Fixed::SecretsInterpolation.into()),
-        Placement::Secrets => return Err(Fixed::SecretDir.into()),
-        Placement::OtherDir | Placement::OtherFile => return Err(Fixed::OtherProject.into()),
-        Placement::Above if whole.is_some() => {}
+        Placement::Secrets if interpolation => {
+            out.push(Class::of(Fixed::SecretsInterpolation, item()));
+            return out;
+        }
+        Placement::Secrets => out.push(Class::of(Fixed::SecretDir, item())),
+        Placement::OtherDir | Placement::OtherFile => {
+            out.push(Class::of(Fixed::OtherProject, item()));
+        }
+        Placement::Above if wide => {}
         Placement::Above => match fs.scan_secrets_dirs(real, scope.projects_roots) {
             Ok(Scan::Clean) => {}
-            Ok(Scan::Found(_)) => return Err(Fixed::SecretDir.into()),
-            Ok(Scan::TooLarge) => return Err(Fixed::ScanLimit.into()),
-            Err(HostFsError::Symlink { .. }) => return Err(Fixed::Symlink.into()),
-            Err(HostFsError::Io(_)) => return Err(Fixed::Io.into()),
+            Ok(Scan::Found(_)) => out.push(Class::of(Fixed::SecretDir, item())),
+            Ok(Scan::TooLarge) => out.push(Class::of(Fixed::ScanLimit, item())),
+            Err(HostFsError::Symlink { .. }) => {
+                out.push(Class::of(Fixed::Symlink, item()));
+                return out;
+            }
+            Err(HostFsError::Io(_)) => {
+                out.push(Class::of(Fixed::Io, item()));
+                return out;
+            }
         },
         Placement::Elsewhere => {}
     }
@@ -556,7 +571,7 @@ fn judge(
     // along, exactly as a path above a projects root would. Judged against
     // the projects the helper knows, not by walking the tree, so a large
     // data directory costs nothing.
-    if whole.is_none()
+    if !wide
         && both.iter().any(|p| {
             scope
                 .secrets_dirs
@@ -564,7 +579,7 @@ fn judge(
                 .any(|sd| sd != *p && is_at_or_beneath(sd, p))
         })
     {
-        return Err(Fixed::SecretDir.into());
+        out.push(Class::of(Fixed::SecretDir, item()));
     }
 
     let local = strictly_beneath(real, scope.dir) || (!kind.is_mount() && real == scope.dir);
@@ -573,102 +588,60 @@ fn judge(
     if matches!(kind, K::BuildContext | K::AdditionalContext) && real == scope.dir {
         match fs.has_secrets_dir(scope.dir) {
             Ok(false) => {}
-            Ok(true) => return Err(Fixed::SecretDir.into()),
-            Err(_) => return Err(Fixed::Io.into()),
+            Ok(true) => out.push(Class::of(Fixed::SecretDir, item())),
+            Err(_) => {
+                out.push(Class::of(Fixed::Io, item()));
+                return out;
+            }
         }
     }
 
     // 6. Files compose reads.
-    match kind {
-        K::Include | K::Extends if !strictly_beneath(real, scope.dir) => {
-            return Err(Fixed::OutsideProject.into());
-        }
-        K::ComposeFile
-        | K::Dotenv
-        | K::EnvFile
-        | K::IncludeEnvFile
-        | K::LabelFile
-        | K::Include
-        | K::Extends
-            if canon.via_symlink =>
-        {
-            return Err(Fixed::Symlink.into());
-        }
-        K::ComposeFile | K::Dotenv if canon.exists && canon.kind != Some(Kind::File) => {
-            return Err(Fixed::NotRegularFile.into());
-        }
-        _ => {}
+    if matches!(kind, K::Include | K::Extends) && !strictly_beneath(real, scope.dir) {
+        out.push(Class::of(Fixed::OutsideProject, item()));
+    }
+    if read_by_compose(kind) && canon.via_symlink {
+        out.push(Class::of(Fixed::Symlink, item()));
+        return out;
+    }
+    if matches!(kind, K::ComposeFile | K::Dotenv) && canon.exists && canon.kind != Some(Kind::File)
+    {
+        out.push(Class::of(Fixed::NotRegularFile, item()));
+        return out;
     }
 
-    // 7. Allow. A path past the floor on a `docker_state` profile is that
-    // profile's.
-    if let Some(name) = whole.or(state) {
-        return Ok(format!("profile:{name}"));
-    }
+    // 7. What the project may use on its own; anything else is out of its
+    // scope.
     if local {
-        return Ok("project_local".into());
+        out.push(Class::InScope("project_local".into()));
+        return out;
     }
-    if kind != K::Device && bind.allow.iter().any(|a| is_at_or_beneath(real, a)) {
-        return Ok("bind_allow".into());
-    }
-    let mut proxy_refused = false;
-    if let Some(tier) = proxy
+    if let Some(v) = proxy
         && kind.is_mount()
         && kind != K::Device
-        && is_docker_socket(&lex, real, fs)
+        && is_docker_socket(lex, real, fs)
     {
-        let opted_in = hp
-            .service
-            .as_deref()
-            .and_then(|s| ServiceName::parse(s).ok())
-            .is_some_and(|s| bind.write_proxy_allowed(scope.project, &s));
-        match tier {
-            Tier::Read => return Ok("socket_proxy:read".into()),
-            Tier::Write if opted_in => return Ok("socket_proxy:write".into()),
-            Tier::Write => proxy_refused = true,
-        }
+        out.push(match v.tier {
+            Tier::Read => Class::InScope("socket_proxy:read".into()),
+            Tier::Write => Class::of(
+                Fixed::SocketProxyWriteNotAllowed,
+                Item::SocketProxy {
+                    repo: v.image.clone(),
+                    tier: ProxyTier::Write,
+                },
+            ),
+        });
+        return out;
     }
-    let mut ro_needed: Option<String> = None;
-    for class in &bind.classes {
-        let applies = if class.is_device() {
-            kind == K::Device
-        } else {
-            kind.is_mount() && kind != K::Device
-        };
-        if !applies || !class_matches(*class, &lex, real, fs) {
-            continue;
-        }
-        if class.read_only() && !hp.read_only {
-            ro_needed.get_or_insert_with(|| class.to_string());
-            continue;
-        }
-        return Ok(format!("class:{class}"));
-    }
-    for name in applicable_profiles(bind, scope.project, hp.service.as_deref()) {
-        let Some(profile) = bind.profiles.get(name) else {
-            continue;
-        };
-        let entries: &[HostPathEntry] = if kind == K::Device {
-            &profile.devices
-        } else {
-            &profile.sources
-        };
-        if !entries.iter().any(|e| entry_matches(e, &lex, real, fs)) {
-            continue;
-        }
-        if profile.read_only && kind.is_mount() && !hp.read_only {
-            ro_needed.get_or_insert_with(|| name.to_string());
-            continue;
-        }
-        return Ok(format!("profile:{name}"));
-    }
-    if proxy_refused {
-        return Err(Fixed::SocketProxyWriteNotAllowed.into());
-    }
-    if let Some(name) = ro_needed {
-        return Err(BindRule::ReadOnlyRequired(name));
-    }
-    Err(Fixed::NotAllowed.into())
+    out.push(Class::of(Fixed::NotAllowed, item()));
+    out
+}
+
+/// Whether a path may be admitted as a mount that holds secrets, which
+/// changes its phase B ([`phase_b`]'s `wide`) and skips rule 8: a service's
+/// non-device mount.
+fn secret_mount_candidate(hp: &HostPath) -> bool {
+    hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.service.is_some()
 }
 
 /// The mount kinds a container can write through.
@@ -708,7 +681,7 @@ fn read_by_compose(kind: HostPathKind) -> bool {
 }
 
 /// The real paths of the files among `paths` that compose reads (a path
-/// that cannot be resolved is refused by [`check`] and left out here), for
+/// that cannot be resolved is refused by [`judge`] and left out here), for
 /// [`Scope::compose_read`].
 pub fn compose_read(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> Vec<NormPath> {
     paths
@@ -730,31 +703,32 @@ pub fn compose_read(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> V
 /// resolves a source by path again at every start, its restart policy
 /// included, so a container that can write above another source could
 /// replace it with something else between the check and that start. A mount
-/// admitted by a `contains_secrets` profile is exempt, as it is from rule
-/// 3's ancestor half.
+/// admitted to hold secrets is exempt, as it is from rule 3's ancestor half
+/// (the wide trail carries no rule 8 finding).
 fn writable_over(
     scope: &Scope<'_>,
-    bind: &Bind,
     (hp, own): (&HostPath, Option<&(NormPath, NormPath)>),
     paths: &[HostPath],
     resolved: &[Option<(NormPath, NormPath)>],
-    fs: &dyn HostFs,
-) -> Result<(), BindRule> {
+) -> Vec<Class> {
+    let mut out = Vec::new();
     let Some((lex, real)) = own else {
-        return Ok(());
+        return out;
     };
-    if !writable_mount(hp)
-        || service_profile(scope, bind, hp, (lex, real), fs, |p| p.contains_secrets).is_some()
-    {
-        return Ok(());
+    if !writable_mount(hp) {
+        return out;
     }
+    let item = || Item::Bind {
+        source: real.to_string(),
+        rw: true,
+    };
     let covers = |f: &NormPath| is_at_or_beneath(f, real) || is_at_or_beneath(f, lex);
     let read_here = paths.iter().zip(resolved).any(|(other, res)| {
         read_by_compose(other.kind) && res.as_ref().is_some_and(|(l, r)| covers(l) || covers(r))
     });
     if read_here || scope.compose_read.iter().any(covers) || scope.project_files.iter().any(covers)
     {
-        return Err(Fixed::WritableContainsComposeFile.into());
+        out.push(Class::of(Fixed::WritableContainsComposeFile, item()));
     }
     let contains =
         |(l, r): &(NormPath, NormPath)| strictly_beneath(r, real) || strictly_beneath(l, lex);
@@ -763,34 +737,76 @@ fn writable_over(
         .zip(resolved)
         .any(|(other, res)| mounted_by_path(other.kind) && res.as_ref().is_some_and(contains))
     {
-        return Err(Fixed::WritableContainsMount.into());
+        out.push(Class::of(Fixed::WritableContainsMount, item()));
     }
-    Ok(())
+    out
+}
+
+/// One path judged: its trail, its wide trail when that differs, and its
+/// lexical and real path when phase A resolved it.
+struct PathJudged {
+    trail: Vec<Class>,
+    wide: Option<Vec<Class>>,
+    resolved: Option<(NormPath, NormPath)>,
+}
+
+/// Judge one path (§10.3): phase A, then phase B and rule 8, and phase B as
+/// a mount admitted to hold secrets when that differs. `resolved` is every
+/// path of the check resolved ([`resolve`]), for rule 8.
+fn judge(
+    scope: &Scope<'_>,
+    (i, hp): (usize, &HostPath),
+    paths: &[HostPath],
+    resolved: &[Option<(NormPath, NormPath)>],
+    proxy: Option<&Vetted>,
+    fs: &dyn HostFs,
+) -> PathJudged {
+    let r = match phase_a(scope, hp, fs) {
+        Ok(r) => r,
+        Err(c) => {
+            return PathJudged {
+                trail: vec![c],
+                wide: None,
+                resolved: None,
+            };
+        }
+    };
+    let mut trail = phase_b(scope, hp, &r, proxy, false, fs);
+    if !matches!(trail.last(), Some(Class::Keep(_) | Class::Strict(_))) {
+        trail.extend(writable_over(
+            scope,
+            (hp, resolved[i].as_ref()),
+            paths,
+            resolved,
+        ));
+    }
+    let wide = secret_mount_candidate(hp)
+        .then(|| phase_b(scope, hp, &r, proxy, true, fs))
+        .filter(|w| *w != trail);
+    PathJudged {
+        trail,
+        wide,
+        resolved: Some((r.lex, r.canon.real)),
+    }
 }
 
 /// Judge every host path (§10.3) with no service facts, so no service is a
 /// vetted socket proxy. The pre-check's paths (compose files, `.env`,
 /// `env_file`, `include`, `extends`, `label_file`) are never mounts, so
 /// nothing is lost for them.
-pub fn check(
-    scope: &Scope<'_>,
-    bind: &Bind,
-    paths: &[HostPath],
-    fs: &dyn HostFs,
-) -> Vec<HostPathReport> {
-    check_with(scope, bind, paths, &BTreeMap::new(), fs)
+pub fn check(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> Vec<Judged> {
+    check_with(scope, paths, &BTreeMap::new(), fs)
 }
 
 /// Judge every host path (§10.3), with the rendered services' facts for
-/// recognizing vetted socket proxies. The report's `path` is the path made
+/// recognizing vetted socket proxies. The entry's `path` is the path made
 /// absolute (lexically) against its base, or as written when it cannot be.
 pub fn check_with(
     scope: &Scope<'_>,
-    bind: &Bind,
     paths: &[HostPath],
     facts: &BTreeMap<String, ServiceFacts>,
     fs: &dyn HostFs,
-) -> Vec<HostPathReport> {
+) -> Vec<Judged> {
     let proxies = vetted_proxies(scope, paths, facts, fs);
     let resolved: Vec<Option<(NormPath, NormPath)>> =
         paths.iter().map(|hp| resolve(scope, hp, fs)).collect();
@@ -808,30 +824,20 @@ pub fn check_with(
                 .filter(|_| hp.kind != HostPathKind::VolumesFrom)
                 .filter(|_| !is_remote_ref(hp))
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
-            let tier = hp.service.as_deref().and_then(|s| proxies.get(s).copied());
-            let verdict = judge(scope, bind, hp, tier, fs).and_then(|ok| {
-                writable_over(
-                    scope,
-                    bind,
-                    (hp, resolved[i].as_ref()),
-                    paths,
-                    &resolved,
-                    fs,
-                )
-                .map(|()| ok)
-            });
-            let (allowed, rule) = match verdict {
-                Ok(r) => (true, r),
-                Err(r) => (false, r.id()),
-            };
-            HostPathReport {
-                service: hp.service.clone(),
-                kind: hp.kind,
-                path: shown,
-                read_only: hp.read_only,
-                allowed,
-                rule,
-            }
+            let proxy = hp.service.as_deref().and_then(|s| proxies.get(s));
+            let j = judge(scope, (i, hp), paths, &resolved, proxy, fs);
+            Judged::with_trail(
+                hp.service.clone(),
+                hp.kind,
+                shown,
+                hp.read_only,
+                j.trail,
+                j.wide,
+                Origin::Bind {
+                    hp: hp.clone(),
+                    resolved: j.resolved,
+                },
+            )
         })
         .collect()
 }

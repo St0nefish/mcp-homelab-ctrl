@@ -144,7 +144,14 @@ fn config(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Sh);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let pre = compose::precheck(rt, &o, candidate.as_ref().map(|(f, b)| (f, b.as_slice())))?;
+    let caller = Caller::of(&p.role);
+    let decider = compose::legacy_decider(rt, &o);
+    let pre = compose::precheck(
+        &caller,
+        &o,
+        candidate.as_ref().map(|(f, b)| (f, b.as_slice())),
+    )?
+    .decide(&decider);
     if pre.refused() {
         return Ok(ConfigReport {
             ok: false,
@@ -191,8 +198,9 @@ fn config(
                 .facts;
             let pins =
                 compose::predicted_pins(&compose::pin_candidates(rt, &o.project.name, &facts));
-            let (services, mut reports) =
-                compose::full_check(rt, &o, &rendered, &pre.read_files, &pins)?;
+            let (services, findings) =
+                compose::full_check(rt, &caller, &o, &rendered, &pre.read_files, &pins)?;
+            let mut reports = compose::decide(&decider, &findings);
             let mut all = pre.reports;
             all.append(&mut reports);
             let mut seen = BTreeSet::new();
@@ -263,7 +271,7 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
         v if v.starts_containers() => Judge::Pin(Starts::Closure),
         _ => Judge::None,
     };
-    let prepared = prepare(rt, &o, p.services.as_deref(), judge)?;
+    let prepared = prepare(rt, &Caller::of(&p.role), &o, p.services.as_deref(), judge)?;
     let profiles = prepared.profiles;
     let files = Files::with_pins(prepared.pins.as_ref());
     if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
@@ -340,7 +348,14 @@ fn build(
 
     // A build starts no container: the images the helper pins are judged as
     // the run that starts them will pin them, and nothing is pulled.
-    let profiles = prepare(rt, &o, p.services.as_deref(), Judge::Predict)?.profiles;
+    let profiles = prepare(
+        rt,
+        &Caller::of(&p.role),
+        &o,
+        p.services.as_deref(),
+        Judge::Predict,
+    )?
+    .profiles;
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -430,6 +445,7 @@ fn oneshot(
     // pull, pinned by digest in the override, has already fetched it.
     let prepared = prepare(
         rt,
+        caller,
         &o,
         Some(std::slice::from_ref(&p.service)),
         Judge::Pin(Starts::Named),
@@ -657,12 +673,16 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 /// with the image pins the helper pulled for the services the verb starts.
 fn prepare(
     rt: &Runtime,
+    caller: &Caller,
     o: &compose::Opened<'_>,
     services: Option<&[crate::proto::types::ServiceName]>,
     judge: Judge,
 ) -> Result<Prepared, HelperError> {
     let creates = judge != Judge::None;
-    let read_files = compose::precheck(rt, o, None)?.into_result()?;
+    let decider = compose::legacy_decider(rt, o);
+    let read_files = compose::precheck(caller, o, None)?
+        .decide(&decider)
+        .into_result()?;
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
@@ -757,8 +777,8 @@ fn prepare(
         (rendered, pins, dir)
     };
     pins.extend(compose::predicted_pins(&predicted));
-    let (_, reports) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
-    let v = bind::violations(&reports);
+    let (_, findings) = compose::full_check(rt, caller, o, &rendered, &read_files, &pins)?;
+    let v = bind::violations(&compose::decide(&decider, &findings));
     if !v.is_empty() {
         return Err(bind::denied(v));
     }
@@ -922,7 +942,9 @@ fn default_profiles(
 
 fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
     let o = compose::open(rt, &p.project)?;
-    compose::precheck(rt, &o, None)?.into_result()?;
+    compose::precheck(&Caller::of(&p.role), &o, None)?
+        .decide(&compose::legacy_decider(rt, &o))
+        .into_result()?;
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, false)?
         .lits(&["ps", "-a", "--format", "json"]);

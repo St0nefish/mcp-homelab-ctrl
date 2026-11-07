@@ -31,6 +31,8 @@ pub mod proto;
 pub mod yaml_guard;
 
 #[cfg(feature = "server")]
+pub mod baseline;
+#[cfg(feature = "server")]
 pub mod compose;
 #[cfg(feature = "server")]
 pub mod docker;

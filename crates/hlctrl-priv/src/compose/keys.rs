@@ -27,6 +27,8 @@ pub struct Unjudged {
     /// otherwise (`networks.lan.driver:macvlan`). A value that is refused
     /// follows a `:`.
     pub key: String,
+    /// The key's value as rendered.
+    pub value: Json,
 }
 
 /// Top-level keys.
@@ -334,10 +336,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn push(&mut self, key: String) {
+    fn push(&mut self, key: String, value: &Json) {
         self.out.push(Unjudged {
             service: self.service.map(str::to_string),
             key,
+            value: value.clone(),
         });
     }
 
@@ -350,11 +353,11 @@ impl Walk<'_> {
                 for (k, val) in m {
                     let known = known.contains(&k.as_str()) || k.starts_with("x-");
                     if !known && set(val) {
-                        self.push(format!("{prefix}{k}"));
+                        self.push(format!("{prefix}{k}"), val);
                     }
                 }
             }
-            other if set(other) => self.push(prefix.trim_end_matches('.').to_string()),
+            other if set(other) => self.push(prefix.trim_end_matches('.').to_string(), other),
             _ => {}
         }
     }
@@ -364,8 +367,8 @@ impl Walk<'_> {
         match v.get(key) {
             None => {}
             Some(Json::String(s)) if s.is_empty() || allowed.contains(&s.as_str()) => {}
-            Some(Json::String(s)) => self.push(format!("{prefix}{key}:{s}")),
-            Some(other) if set(other) => self.push(format!("{prefix}{key}:{other}")),
+            Some(j @ Json::String(s)) => self.push(format!("{prefix}{key}:{s}"), j),
+            Some(other) if set(other) => self.push(format!("{prefix}{key}:{other}"), other),
             Some(_) => {}
         }
     }
@@ -385,10 +388,10 @@ impl Walk<'_> {
                     Some(Json::Array(a)) => {
                         for e in a.iter().filter(|e| set(e) && !registry_cache(e)) {
                             let shown = e.as_str().map_or_else(|| e.to_string(), str::to_string);
-                            self.push(format!("build.{key}:{shown}"));
+                            self.push(format!("build.{key}:{shown}"), e);
                         }
                     }
-                    Some(other) if set(other) => self.push(format!("build.{key}")),
+                    Some(other) if set(other) => self.push(format!("build.{key}"), other),
                     _ => {}
                 }
             }
@@ -412,7 +415,7 @@ impl Walk<'_> {
                         self.keys(&format!("{hook}[{i}]."), e, HOOK);
                     }
                 }
-                Some(other) if set(other) => self.push(hook.to_string()),
+                Some(other) if set(other) => self.push(hook.to_string(), other),
                 _ => {}
             }
         }
@@ -470,11 +473,11 @@ pub fn unjudged(doc: &Json) -> Vec<Unjudged> {
             Some(Json::Object(m)) => {
                 for (k, v) in m {
                     if !NET_DRIVER_OPTS.contains(&k.as_str()) && set(v) {
-                        w.push(format!("{p}driver_opts.{k}"));
+                        w.push(format!("{p}driver_opts.{k}"), v);
                     }
                 }
             }
-            Some(other) if set(other) => w.push(format!("{p}driver_opts")),
+            Some(other) if set(other) => w.push(format!("{p}driver_opts"), other),
             _ => {}
         }
         if let Some(ipam) = n.get("ipam") {

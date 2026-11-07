@@ -10,7 +10,11 @@
 //! - [`proxy`] — the service-level half of recognizing a vetted
 //!   docker-socket proxy.
 //! - [`content`] — the compose content check (§10.10): container
-//!   capabilities a service sets, against the node's `compose.grants`.
+//!   capabilities a service sets.
+//! - [`judge`] — what the checks find ([`judge::Findings`]), apart from
+//!   what any caller is allowed.
+//! - [`legacy`] — the node policy's verdicts on those findings
+//!   ([`legacy::LegacyDecider`]), the same for every caller.
 //! - [`keys`] — the rendered keys the checks judge or know to be harmless;
 //!   any other is refused (`unjudged_key`).
 //!
@@ -27,7 +31,9 @@ pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
 pub mod image;
+pub mod judge;
 pub mod keys;
+pub mod legacy;
 pub mod project;
 pub mod proxy;
 pub mod redact;
@@ -47,6 +53,7 @@ use crate::exec::{Cmd, ResolvedProgram};
 use crate::fsops::edit::Verified;
 use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath};
 use crate::ops::Runtime;
+use crate::ops::caller::Caller;
 use crate::path::NormPath;
 use crate::proto::docker_ops::{HostPathKind, HostPathReport};
 use crate::proto::error::{ErrorKind, HelperError};
@@ -54,6 +61,8 @@ use crate::proto::types::RelPath;
 
 use extract::HostPath;
 use hostfs::RealHostFs;
+use judge::{Class, Findings, ImageFacts, Judged, Origin};
+use legacy::LegacyDecider;
 use project::Project;
 
 /// How deep `include` / `extends` files are followed (§10.2 step 2).
@@ -170,9 +179,9 @@ fn read_project_file(o: &Opened<'_>, rel: &str) -> Result<Option<Vec<u8>>, Helpe
     Ok(Some(bytes))
 }
 
-/// The pre-check's outcome.
+/// The pre-check's findings.
 pub struct Precheck {
-    pub reports: Vec<HostPathReport>,
+    pub findings: Findings,
     /// A compose file the helper could not parse as YAML.
     pub yaml_error: Option<String>,
     /// The real path of every file the pre-check found compose reading
@@ -183,6 +192,26 @@ pub struct Precheck {
 }
 
 impl Precheck {
+    /// The pre-check decided.
+    pub fn decide(self, d: &LegacyDecider<'_>) -> Prechecked {
+        Prechecked {
+            reports: decide(d, &self.findings),
+            yaml_error: self.yaml_error,
+            read_files: self.read_files,
+        }
+    }
+}
+
+/// The pre-check's outcome: [`Precheck`] decided.
+pub struct Prechecked {
+    pub reports: Vec<HostPathReport>,
+    /// As [`Precheck::yaml_error`].
+    pub yaml_error: Option<String>,
+    /// As [`Precheck::read_files`].
+    pub read_files: Vec<NormPath>,
+}
+
+impl Prechecked {
     pub fn refused(&self) -> bool {
         self.yaml_error.is_some() || self.reports.iter().any(|r| !r.allowed)
     }
@@ -213,14 +242,15 @@ impl Precheck {
 /// The paths compose reads before rendering (§10.2): `.env`, each `-f`
 /// file, and — from their raw YAML, following `include` and `extends`
 /// inside the project directory up to [`FOLLOW_DEPTH`] — every `env_file`,
-/// `include` and `extends` path. `candidate` replaces one `-f` file's
-/// content.
+/// `include` and `extends` path, judged. `candidate` replaces one `-f`
+/// file's content. The findings are the same for every `caller`; what is
+/// refused is decided from them ([`Precheck::decide`]).
 ///
 /// # Errors
 ///
 /// A filesystem error reading a project file.
 pub fn precheck(
-    rt: &Runtime,
+    _caller: &Caller,
     o: &Opened<'_>,
     candidate: Option<(&RelPath, &[u8])>,
 ) -> Result<Precheck, HelperError> {
@@ -246,13 +276,24 @@ pub fn precheck(
     });
     paths.append(&mut refs);
     let scope = o.scope();
-    let reports = dedup(bind::check(&scope, rt.policy.bind(), &paths, &RealHostFs));
+    let findings = Findings::new(bind::check(&scope, &paths, &RealHostFs));
     let read_files = bind::compose_read(&scope, &paths, &RealHostFs);
     Ok(Precheck {
-        reports,
+        findings,
         yaml_error,
         read_files,
     })
+}
+
+/// The node policy's decider for a check of `o`'s project.
+pub fn legacy_decider<'a>(rt: &'a Runtime, o: &'a Opened<'_>) -> LegacyDecider<'a> {
+    LegacyDecider::new(&rt.policy, &o.project.name, &RealHostFs)
+}
+
+/// `findings` decided: one report per entry, each `(service, kind, path)`
+/// once (the first).
+pub fn decide(d: &LegacyDecider<'_>, findings: &Findings) -> Vec<HostPathReport> {
+    dedup(d.decide(findings))
 }
 
 /// Reads one compose file: `Ok(None)` when it does not exist, `Err` with
@@ -909,7 +950,7 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
 #[derive(Debug, Default)]
 pub struct ExistingVolumes {
     pub host_paths: Vec<HostPath>,
-    pub refused: Vec<HostPathReport>,
+    pub refused: Vec<Judged>,
     pub foreign: Vec<content::ForeignVolume>,
 }
 
@@ -943,14 +984,28 @@ pub fn existing_volumes(
                 &device,
                 u.read_only || read_only,
             )),
-            extract::VolumeOpts::Unjudged(what) => out.refused.push(HostPathReport {
-                service: Some(u.service.clone()),
-                kind: HostPathKind::VolumeExisting,
-                path: format!("{}:{what}", u.name),
-                read_only: u.read_only,
-                allowed: false,
-                rule: Fixed::VolumeDriver.id().to_string(),
-            }),
+            extract::VolumeOpts::Unjudged(what) => {
+                let opts = info.options.as_ref().map(|m| {
+                    serde_json::Value::Object(
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                            .collect(),
+                    )
+                });
+                let item = extract::volume_def_item(
+                    &u.name,
+                    Some(&serde_json::Value::String(info.driver.clone())),
+                    opts.as_ref(),
+                );
+                out.refused.push(Judged::one(
+                    Some(u.service.clone()),
+                    HostPathKind::VolumeExisting,
+                    format!("{}:{what}", u.name),
+                    u.read_only,
+                    Class::of(Fixed::VolumeDriver, item),
+                    Origin::Fixed,
+                ));
+            }
         }
         let refusal = match info.compose_project() {
             Some(p) if p == project => continue,
@@ -1020,14 +1075,11 @@ pub fn existing_networks(
     out
 }
 
-/// The `socket_proxy_unverified` refusal: a service whose image is a
+/// The `socket_proxy_unverified` findings: each service whose image is a
 /// recognized socket proxy ([`proxy::image_kind`]) that does not qualify
-/// ([`image::qualifies`]) and that has a mount refused. It is no vetted
-/// proxy (§10.3); this says why beside the mount's own refusal.
-fn unverified_proxies(
-    facts: &BTreeMap<String, extract::ServiceFacts>,
-    reports: &[HostPathReport],
-) -> Vec<HostPathReport> {
+/// ([`image::qualifies`]). It is no vetted proxy (§10.3); a decider reports
+/// why beside a refused mount of the service ([`Origin::UnverifiedProxy`]).
+fn unverified_proxies(facts: &BTreeMap<String, extract::ServiceFacts>) -> Vec<Judged> {
     use crate::proto::docker_ops::FixedBindRule as Fixed;
     facts
         .iter()
@@ -1037,17 +1089,18 @@ fn unverified_proxies(
             if image::qualifies(f) {
                 return None;
             }
-            let refused_mount = reports.iter().any(|r| {
-                r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
-            });
-            refused_mount.then(|| HostPathReport {
-                service: Some(svc.clone()),
-                kind: HostPathKind::Capability,
-                path: format!("image:{image}"),
-                read_only: false,
-                allowed: false,
-                rule: Fixed::SocketProxyUnverified.id().to_string(),
-            })
+            let item = crate::baseline::item::Item::SocketProxy {
+                repo: image.to_string(),
+                tier: crate::proto::role::ProxyTier::None,
+            };
+            Some(Judged::one(
+                Some(svc.clone()),
+                HostPathKind::Capability,
+                format!("image:{image}"),
+                false,
+                Class::of(Fixed::SocketProxyUnverified, item),
+                Origin::UnverifiedProxy,
+            ))
         })
         .collect()
 }
@@ -1224,17 +1277,19 @@ pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>,
     .map(Some)
 }
 
-/// The rendered config's services and every verdict on it: each host path's
-/// (the bind check), including named volumes that already exist with bind
-/// options (`volume_existing`); every service capability's
+/// The rendered config's services and every finding on it: each host
+/// path's (the bind check), including named volumes that already exist with
+/// bind options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
 /// ([`content::volumes`]) and the existing networks that are not its own
-/// plain bridges ([`content::networks`]); whether each image a socket proxy or a
-/// grant's pin needs is pinned (`pins`, [`image::apply`]); and what is refused
-/// whatever the policy
-/// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
-/// the files the pre-check found compose reading ([`Precheck::read_files`]);
-/// no writable mount may cover one.
+/// plain bridges ([`content::networks`]); each socket proxy whose image does
+/// not qualify; and what no node-policy entry admits ([`extract::Refused`]:
+/// unjudged keys and volume drivers). `pins` are the run's image pins
+/// ([`image::apply`]), and each service's image facts are recorded for a
+/// decider's image gate. `read_files` are the files the pre-check found
+/// compose reading ([`Precheck::read_files`]); no writable mount may cover
+/// one. The findings are the same for every `caller`; what is refused is
+/// decided from them ([`decide`]).
 ///
 /// # Errors
 ///
@@ -1242,11 +1297,12 @@ pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>,
 /// lookup.
 pub fn full_check(
     rt: &Runtime,
+    _caller: &Caller,
     o: &Opened<'_>,
     rendered: &[u8],
     read_files: &[NormPath],
     pins: &image::Pins,
-) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
+) -> Result<(Vec<String>, Findings), HelperError> {
     let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     image::apply(&mut r.facts, pins);
@@ -1266,21 +1322,12 @@ pub fn full_check(
         compose_read: read_files,
         ..o.scope()
     };
-    let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
-    let unverified = unverified_proxies(&r.facts, &reports);
-    reports.extend(unverified);
-    reports.extend(content::check(
-        &o.project.name,
-        rt.policy.compose(),
-        &r.facts,
-    ));
-    reports.extend(content::volumes(
-        &o.project.name,
-        rt.policy.compose(),
-        &r.facts,
-        &existing.foreign,
-    ));
-    reports.extend(existing.refused);
+    let mut findings = Findings::new(bind::check_with(&scope, &paths, &r.facts, &RealHostFs))
+        .with_images(ImageFacts::all(&r.facts));
+    findings.extend(unverified_proxies(&r.facts));
+    findings.extend(content::check(&r.facts));
+    findings.extend(content::volumes(&existing.foreign));
+    findings.extend(existing.refused);
     if !r.named_networks.is_empty() {
         let names = docker::network_names(&rt.programs)?;
         let used: Vec<&docker::args::NetworkName> = names
@@ -1289,22 +1336,10 @@ pub fn full_check(
             .collect();
         let infos = docker::network_inspect(&rt.programs, &used)?;
         let foreign = existing_networks(o.project.name.as_str(), &r.named_networks, &infos);
-        reports.extend(content::networks(
-            &o.project.name,
-            rt.policy.compose(),
-            &r.facts,
-            &foreign,
-        ));
+        findings.extend(content::networks(&foreign));
     }
-    reports.extend(r.refused.into_iter().map(|x| HostPathReport {
-        service: x.service,
-        kind: x.kind,
-        path: x.path,
-        read_only: false,
-        allowed: false,
-        rule: x.rule.id().to_string(),
-    }));
-    Ok((r.services, dedup(reports)))
+    findings.extend(r.refused.into_iter().map(extract::Refused::judged));
+    Ok((r.services, findings))
 }
 
 #[cfg(test)]

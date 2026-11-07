@@ -4,7 +4,10 @@ use serde_json::json;
 
 use super::*;
 use crate::compose::extract::Rendered;
+use crate::compose::legacy::{content_check as check, content_volumes as volumes};
+use crate::policy::Compose;
 use crate::policy::load::parse_policy;
+use crate::proto::types::ProjectName;
 
 /// The rendered config, every image in it as if the helper pinned it (what
 /// `full_check` finds for a service whose image a run pinned).

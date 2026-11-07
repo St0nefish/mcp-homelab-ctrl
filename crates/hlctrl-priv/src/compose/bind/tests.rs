@@ -4,7 +4,11 @@ use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
 use crate::compose::hostfs::Canonical;
+use crate::compose::legacy::{bind_check as check, bind_check_with as check_with};
+use crate::policy::Bind;
+use crate::policy::classes::BindClass;
 use crate::policy::load::parse_policy;
+use crate::policy::schema::GrantKey;
 
 /// A filesystem described by tables. Every path is absolute.
 #[derive(Default)]
@@ -2464,4 +2468,40 @@ fn a_remote_include_or_extends_is_refused() {
         one(&b, K::Include, "inc/a@b:c.yml", true, &fs),
         "ok:project_local"
     );
+}
+
+/// The judge records every finding a path crosses: an `env_file` reached
+/// through a symlink into another project's `.env` is `OutOfScope`
+/// (`floor:other_project`) and then `Strict` (`symlink`), so admitting the
+/// first cannot hide the second. The node policy reports the first, as it
+/// always has.
+#[test]
+fn a_strict_finding_is_not_hidden_behind_an_out_of_scope_one() {
+    let mut fs = fs();
+    fs.trusted
+        .insert("/pool1/docker/web/db.env", "/pool1/docker/db/.env");
+    let project = ProjectName::parse("web").unwrap();
+    let dir = NormPath::parse("/pool1/docker/web").unwrap();
+    let files = [NormPath::parse("/pool1/docker/web/compose.yml").unwrap()];
+    let roots = [NormPath::parse("/pool1/docker").unwrap()];
+    let scope = Scope {
+        project: &project,
+        dir: &dir,
+        project_files: &files,
+        projects_roots: &roots,
+        secrets_dirs: &[],
+        compose_read: &[],
+    };
+    let hp = HostPath::new(Some("app"), HostPathKind::EnvFile, "./db.env", true);
+    let judged = super::check(&scope, std::slice::from_ref(&hp), &fs).remove(0);
+    let rules: Vec<String> = judged
+        .trail()
+        .iter()
+        .map(|c| c.rule().map_or_else(|| "in_scope".into(), BindRule::id))
+        .collect();
+    assert_eq!(rules, ["floor:other_project", "symlink"]);
+    assert!(matches!(judged.class(), Class::OutOfScope { .. }));
+    assert!(matches!(judged.trail()[1], Class::Strict(_)));
+    let r = check(&scope, &bind(), &[hp], &fs).remove(0);
+    assert_eq!((r.allowed, r.rule.as_str()), (false, "floor:other_project"));
 }

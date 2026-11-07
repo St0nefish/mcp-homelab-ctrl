@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as Json;
 use serde_yaml_ng::Value as Yaml;
 
+use crate::baseline::item::Item;
 use crate::proto::docker_ops::{FixedBindRule, HostPathKind};
+
+use super::judge::{Class, Judged, Origin};
 
 /// One host path a container gets or compose reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -77,10 +80,11 @@ pub struct NamedNetworkUse {
     pub external: bool,
 }
 
-/// An entry of the rendered config refused outright, whatever the policy:
-/// an [`super::keys::Unjudged`] key (`unjudged_key`, kind
+/// An entry of the rendered config that no node-policy entry admits: an
+/// [`super::keys::Unjudged`] key (`unjudged_key`, kind
 /// [`HostPathKind::Capability`]) or a volume whose driver or options are not
-/// judged (`volume_driver`, kind [`HostPathKind::VolumeDriverOpts`]).
+/// judged (`volume_driver`, kind [`HostPathKind::VolumeDriverOpts`]). Its
+/// judged form ([`Refused::judged`]) is `OutOfScope`, naming `item`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub service: Option<String>,
@@ -88,6 +92,49 @@ pub struct Refused {
     /// What is refused: the key's path, or `<volume name>:<what>`.
     pub path: String,
     pub rule: FixedBindRule,
+    /// What it reaches: an [`Item::UnknownKey`] (a service key) or
+    /// [`Item::TopLevel`] (a top-level one), or an [`Item::VolumeDef`].
+    pub item: Item,
+}
+
+impl Refused {
+    /// The entry judged ([`super::judge`]).
+    pub fn judged(self) -> Judged {
+        Judged::one(
+            self.service,
+            self.kind,
+            self.path,
+            false,
+            Class::of(self.rule, self.item),
+            Origin::Fixed,
+        )
+    }
+}
+
+/// The item an [`super::keys::Unjudged`] key is.
+fn unjudged_item(u: &super::keys::Unjudged) -> Item {
+    let value = crate::proto::digest::canonical_json(&u.value);
+    match u.service {
+        Some(_) => Item::UnknownKey {
+            path: u.key.clone(),
+            value,
+        },
+        None => Item::TopLevel {
+            path: u.key.clone(),
+            value,
+        },
+    }
+}
+
+/// The item a volume of docker name `name` is whose driver or options are
+/// not judged: its `driver` and its `driver_opts.type`, as strings.
+pub fn volume_def_item(name: &str, driver: Option<&Json>, opts: Option<&Json>) -> Item {
+    let text = |v: &Json| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    Item::VolumeDef {
+        name: name.to_string(),
+        driver: driver.filter(|d| !d.is_null()).map(text),
+        fs_type: opts.and_then(|o| o.get("type")).map(text),
+    }
 }
 
 /// What the rendered config yields.
@@ -101,7 +148,7 @@ pub struct Rendered {
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
     pub facts: BTreeMap<String, ServiceFacts>,
-    /// What the check refuses whatever the policy ([`Refused`]).
+    /// What no node-policy entry admits ([`Refused`]).
     pub refused: Vec<Refused>,
 }
 
@@ -913,13 +960,23 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
     let top_networks = doc.get("networks").and_then(Json::as_object);
     let mut out = Rendered::default();
     for u in super::keys::unjudged(&doc) {
+        let item = unjudged_item(&u);
         out.refused.push(Refused {
             service: u.service,
             kind: HostPathKind::Capability,
             path: u.key,
             rule: FixedBindRule::UnjudgedKey,
+            item,
         });
     }
+    let volume_def = |key: &str, name: &str| {
+        let top = top_volumes.and_then(|t| t.get(key));
+        volume_def_item(
+            name,
+            top.and_then(|t| t.get("driver")),
+            top.and_then(|t| t.get("driver_opts")),
+        )
+    };
     // Each top-level volume's driver and options, judged once.
     let volume_verdict = |key: &str| -> VolumeOpts {
         let top = top_volumes.and_then(|t| t.get(key));
@@ -959,11 +1016,13 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         if let VolumeOpts::Unjudged(what) = volume_verdict(key)
             && !mounted.contains(key.as_str())
         {
+            let name = volume_name(top_volumes, key, project).0;
             out.refused.push(Refused {
                 service: None,
                 kind: HostPathKind::VolumeDriverOpts,
-                path: format!("{}:{what}", volume_name(top_volumes, key, project).0),
+                path: format!("{name}:{what}"),
                 rule: FixedBindRule::VolumeDriver,
+                item: volume_def(key, &name),
             });
         }
     }
@@ -1135,6 +1194,7 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
                                 kind: HostPathKind::VolumeDriverOpts,
                                 path: format!("{name}:{what}"),
                                 rule: FixedBindRule::VolumeDriver,
+                                item: volume_def(&source, &name),
                             });
                             if let Some(f) = out.facts.get_mut(svc) {
                                 f.unjudged_volumes.push(name.clone());
@@ -1992,6 +2052,10 @@ mod tests {
                 kind: HostPathKind::Capability,
                 path: "use_api_socket".into(),
                 rule: FixedBindRule::UnjudgedKey,
+                item: Item::UnknownKey {
+                    path: "use_api_socket".into(),
+                    value: "true".into(),
+                },
             }]
         );
     }
