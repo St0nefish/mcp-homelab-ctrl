@@ -348,6 +348,11 @@ RUN for id in "${HLCTRL_UID}" "${HLCTRL_GID}"; do \
     chown -R "${HLCTRL_UID}:${HLCTRL_GID}" /home/hlctrl-mcp /var/lib/hlctrl-mcp && \
     chmod 700 /home/hlctrl-mcp /home/hlctrl-mcp/.ssh /var/lib/hlctrl-mcp
 
+# The entrypoint's library directory exists, mode 0755, before the COPY below:
+# BuildKit's `COPY --chmod` gives a parent directory it has to create the file's
+# mode, which would leave it untraversable for a `user:` start.
+RUN install -d -m 0755 /usr/local/lib/hlctrl-mcp
+
 # /home/hlctrl-mcp/.ssh holds known_hosts, the SSH trust store.  Without a volume it
 # lives in the container's writable layer and is discarded on every image
 # update, at which point the default accept-new policy silently re-TOFUs
