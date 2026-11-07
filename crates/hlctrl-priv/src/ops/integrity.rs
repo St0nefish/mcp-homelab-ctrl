@@ -239,6 +239,17 @@ impl HelperFiles {
             })
     }
 
+    /// Whether a filesystem mounted at `dir` holds one of the protected
+    /// paths: `dir` is a protected path, lies inside a protected tree, or is
+    /// a directory above one. A dataset op that changes what a mount holds
+    /// (a rollback, a destroy, an unmount, a property change) is refused
+    /// there for every role, as a file op on the path itself would be.
+    pub fn within_mount(&self, dir: &NormPath) -> bool {
+        self.entries
+            .iter()
+            .any(|e| e.covers(dir) || e.below(dir) || same(dir.components(), e.path.components()))
+    }
+
     /// [`judge`](Self::judge) of `abs` alone.
     fn judge_one(
         &self,
@@ -447,6 +458,33 @@ mod tests {
             judge("/.zfs/snapshot/s/srv/app/x", Operation::Read, Admin),
             None
         );
+    }
+
+    #[test]
+    fn a_mount_holding_a_protected_path_is_within_the_set() {
+        for dir in [
+            "/",
+            "/var",
+            "/var/lib",
+            "/var/lib/hlctrl-priv",
+            "/var/lib/hlctrl-priv/baseline",
+            "/etc",
+            "/etc/hlctrl",
+            "/root",
+            "/usr/local/libexec",
+            "/opt/hl/bin",
+        ] {
+            assert!(set().within_mount(&p(dir)), "{dir}");
+        }
+        for dir in [
+            "/srv",
+            "/srv/docker",
+            "/var/lib/docker",
+            "/home",
+            "/etc/nginx",
+        ] {
+            assert!(!set().within_mount(&p(dir)), "{dir}");
+        }
     }
 
     #[test]

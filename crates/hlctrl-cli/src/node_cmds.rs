@@ -923,11 +923,13 @@ pub enum NodeCmd {
         dataset: String,
         /// Property: compression, recordsize, atime, relatime, quota,
         /// refquota, reservation, refreservation, xattr, acltype, sharenfs,
-        /// or `ns:name`.
+        /// mountpoint (beneath a policy root, or none/legacy), readonly,
+        /// canmount, snapdir, copies, sync, primarycache, volsize, or
+        /// `ns:name` (the reserved `dredge:` namespace included).
         prop: String,
-        /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`
-        /// or NFS options such as `rw=@10.0.0.0/8,no_root_squash` (must name
-        /// clients with rw= or ro=)).
+        /// New value (sizes in plain decimal bytes, or `none`; sharenfs `off`,
+        /// `on` or NFS options such as `rw=@10.0.0.0/8,no_root_squash`; a
+        /// `dredge:ttl` a retention such as `30d`).
         value: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
@@ -977,7 +979,7 @@ pub enum NodeCmd {
         reason: Option<String>,
     },
 
-    /// Roll a ZFS dataset back to a `pre-*` snapshot. IRREVERSIBLE:
+    /// Roll a ZFS dataset back to any of its snapshots. IRREVERSIBLE:
     /// everything written since is lost and every newer snapshot is
     /// destroyed.
     ///
@@ -987,13 +989,13 @@ pub enum NodeCmd {
     /// recorded in the changelog.
     #[command(name = "dataset-rollback")]
     DatasetRollback {
-        /// Snapshot to roll back to, `pool/dataset@pre-...`.
+        /// Snapshot to roll back to, `pool/dataset@...`.
         snapshot: String,
         /// Node hosting the pool [default: the one node hosting it].
         #[arg(long)]
         node: Option<String>,
         /// Agree to destroy the snapshots newer than the target (all must be
-        /// `pre-*`, unheld and uncloned).
+        /// unheld and uncloned).
         #[arg(long)]
         destroy_later: bool,
         /// Why; recorded in the changelog.
@@ -1004,9 +1006,9 @@ pub enum NodeCmd {
         yes: bool,
     },
 
-    /// Destroy one `pre-*` ZFS snapshot. IRREVERSIBLE. With
+    /// Destroy one ZFS snapshot (any, not only `pre-*`). IRREVERSIBLE. With
     /// `--release-hold TAG` nothing is destroyed: that one user hold is
-    /// released from the snapshot (any snapshot, not only `pre-*`). The
+    /// released from the snapshot. The
     /// snapshot name must be retyped to confirm, unless `--yes`. `--reason`
     /// is recorded in the changelog.
     ///
@@ -2285,7 +2287,7 @@ pub async fn execute(
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let (prop, parsed) = zfs_mutate::parse_set(&prop, &value)?;
+            let (prop, parsed) = zfs_mutate::parse_set(&prop, &value, crate::CLI_CALLER.kind())?;
             let (_, mgr, node) = dataset_target(
                 env,
                 &dataset.to_string(),
@@ -2322,7 +2324,7 @@ pub async fn execute(
         } => {
             zfs_only(env, &dataset, node.as_deref(), Capability::Properties)?;
             let dataset = zfs_mutate::parse_dataset(&dataset)?;
-            let prop = zfs_mutate::parse_prop(&prop)?;
+            let prop = zfs_mutate::parse_prop(&prop, crate::CLI_CALLER.kind())?;
             let (_, mgr, node) = dataset_target(
                 env,
                 &dataset.to_string(),
@@ -3663,9 +3665,12 @@ mod tests {
             &["dataset-create", "pool/x", "--prop", "noequals"],
             &["dataset-create", "pool/x", "--mode", "4755"],
             &["dataset-set", "pool/x", "atime", "maybe"],
-            &["dataset-set", "pool/x", "sharenfs", "rw=*"],
-            &["dataset-set", "pool/x", "mountpoint", "/x"],
-            &["dataset-inherit", "pool/x", "canmount"],
+            // The CLI is the owner: its wider set still has a grammar.
+            &["dataset-set", "pool/x", "sharenfs", "rw=a b"],
+            &["dataset-set", "pool/x", "mountpoint", "/a/../b"],
+            &["dataset-set", "pool/x", "dredge:ttl", "soon"],
+            &["dataset-set", "pool/x", "encryption", "on"],
+            &["dataset-inherit", "pool/x", "encryption"],
             &["dataset-share", "pool//x"],
             &["dataset-rollback", "pool/x@", "--yes"],
             &["snapshot-destroy", "pool/x@pre-a,b", "--yes"],

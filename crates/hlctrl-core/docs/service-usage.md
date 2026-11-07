@@ -400,6 +400,20 @@ name, judged here.
   inherits one, otherwise its own (the node's policy, default `14d`). It is reaped once
   that has passed, unless held; roll back within that window. A write's snapshot takes no
   TTL from the caller; `homelab_snapshot_create` with `ttl` (e.g. `30d`) stamps its own.
+- Dataset properties, rollbacks and snapshot destroys, by role:
+  - **admin:** `homelab_dataset_set` (which asks approval) also sets the `dredge:`
+    properties (a `dredge:ttl` is a retention such as `30d`), `mountpoint` (beneath a
+    policy root, onto an absent or empty directory, or `none`/`legacy`), `readonly`,
+    `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize`, and a
+    `sharenfs` that exports widely (`on`, a `/0` network, a host wildcard, IPv6).
+    `homelab_dataset_rollback` and `homelab_snapshot_destroy` take any snapshot, not only
+    a `pre-` one. `homelab_dataset_create` takes only the tenant's property set, for
+    every caller: set the rest afterwards. `encryption` is never settable.
+  - **tenant:** the properties a grant may set; `pre-` snapshots only for a rollback or
+    a snapshot destroy; a `dredge:` property is refused (`reserved_property`).
+  - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
+    `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
+    destroy, an unmount and a property change (`helper_integrity`).
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares
   enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`

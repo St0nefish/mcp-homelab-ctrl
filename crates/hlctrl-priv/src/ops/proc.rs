@@ -2,7 +2,6 @@
 //! mount table and `/proc/fs/nfsd`, which is why the helper runs in the host
 //! mount namespace (§3.3).
 
-use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
@@ -54,18 +53,15 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
             let e = env.clone();
             d.register::<$op, _>(move |ctx, p| $f(&e, ctx, p));
         }};
-        (role $op:ty, $f:expr) => {{
-            let e = env.clone();
-            d.register::<$op, _>(move |ctx, p| {
-                let _caller = Caller::of(&p.role);
-                $f(&e, ctx, p)
-            });
-        }};
     }
     reg!(ProcMounts, mounts);
-    reg!(role ProcMountHolders, mount_holders);
+    // `proc.mount_holders` and `nfsd.unlock_filesystem` carry a `role`, but
+    // no rule of theirs differs by role (H5.17 keeps the feature probe for
+    // every caller): both are judged by the dataset policy and the destroy
+    // session alone.
+    reg!(ProcMountHolders, mount_holders);
     reg!(NfsdClients, clients);
-    reg!(role NfsdUnlockFilesystem, unlock_filesystem);
+    reg!(NfsdUnlockFilesystem, unlock_filesystem);
 }
 
 fn mounts(

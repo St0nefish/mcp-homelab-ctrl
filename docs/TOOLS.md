@@ -3594,7 +3594,10 @@ emitted.
   read-only `zfs.pools`), before the preflight reads anything, and before
   anything is changed. A *descendant* the guard refuses or hides is a
   `guard_denied` blocker no remediation covers, so the call is refused with `fs`
-  and that blocker.
+  and that blocker. A hierarchy any of whose datasets is mounted where the
+  helper's own files are (`/`, `/etc`, `/var/lib`, the helper's state, policy or
+  binary directory) is refused by the helper's dry run, unmount and destroy with
+  `denied`, `rule: helper_integrity`, for every caller.
 - **Sequence** (the order of `steps`; the server logs the request, each step as
   it runs and the outcome at `info` level, a failure at `warn`):
   1. The guard is asked for `Destroy` on the dataset (`denied` if it refuses);
@@ -3940,10 +3943,12 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   property's rule — sizes are plain decimal bytes, `none` where the property
   takes it, `sharenfs` as in `homelab_dataset_set`), `reason?`.
 - A property outside that set (`mountpoint`, `canmount`,
-  `readonly`, `encryption`, …) is `invalid_input`. A user property in the
-  reserved `dredge:` namespace is `denied` with `rule: reserved_property`
-  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets a
-  dataset's with `zfs` directly). A mountpoint that already exists must be an empty
+  `readonly`, `encryption`, …) is `invalid_input`, and `sharenfs` takes the
+  grant's grammar of `homelab_dataset_set`, for every caller: this tool asks no
+  approval, so the owner's wider set is `homelab_dataset_set`'s. A user
+  property in the reserved `dredge:` namespace is `denied` with `rule:
+  reserved_property` (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the
+  owner sets a dataset's with `homelab_dataset_set` after the create). A mountpoint that already exists must be an empty
   directory, otherwise `helper` with `kind: conflict`, `data.reason:
   mountpoint_not_empty` and `data.path`; the check runs under the lock of the
   project the mountpoint lies in, if any. If a step after the create
@@ -3977,6 +3982,19 @@ node.
   `false`), `reason?` — `prop` one of the properties `homelab_dataset_create`
   takes (`sharenfs` included), `value` checked by its rule and required
   unless `inherit` is true.
+- The owner (an OAuth operator session, the CLI) may also name, behind this
+  tool's approval: a `dredge:*` property (a `dredge:ttl` value is a retention,
+  1 to 6 digits and one unit of `s`, `m`, `h`, `d`, `w` or `y`, e.g. `30d`);
+  `mountpoint` (`none`, `legacy`, or a normalized absolute path that must lie
+  strictly beneath a policy root, be allowed by `fs.allow_paths`, and be absent
+  or an empty directory: otherwise `denied` or `helper` with `kind: conflict`,
+  `data.reason: mountpoint_not_empty`; an inherit is checked against the
+  mountpoint it would inherit; the check runs under the lock of the project the
+  new mountpoint lies in); `readonly` (`on`/`off`); `canmount`
+  (`on`/`off`/`noauto`); `snapdir` (`hidden`/`visible`/`disabled`); `copies`
+  (`1`..`3`); `sync` (`standard`/`always`/`disabled`); `primarycache`
+  (`all`/`none`/`metadata`); `volsize` (plain decimal bytes); and the wider
+  `sharenfs` grammar below. `encryption` is settable by no one.
 - A `sharenfs` value is `off`, or comma-separated options that name their
   clients: at least one `ro=`/`rw=` with `:`-separated clients (each a host
   name, an IPv4 address or an IPv4 network `a.b.c.d/1`..`/32`, optionally
@@ -3992,8 +4010,19 @@ node.
   rewritten. `no_root_squash` with an explicit client list (as in
   `rw=192.0.2.5:192.0.2.10,no_root_squash`) is accepted. The node's helper applies the same grammar. Setting
   `sharenfs` shares (or unshares) the dataset at once.
-- A `dredge:*` property is `denied` (`rule: reserved_property`), as for
-  `homelab_dataset_create`.
+- The owner's `sharenfs` grammar adds what exports to every host or many: `on`,
+  a bare `ro` or `rw`, a `/0` network, a host name with `*`/`?` wildcards (`*`
+  alone among them), and IPv6 clients (bracket-free, an optional `/0`..`/128`
+  prefix). The option set is the same closed one; a space, a quote or an
+  unknown option is `invalid_input` for every caller.
+- For a grant, a `dredge:*` property is `denied` (`rule: reserved_property`),
+  and the owner-only properties above are `invalid_input`.
+- A dataset that is mounted (by its `mountpoint`, or by a live `legacy`
+  mount) where the helper's own files are — `/`, `/etc`, `/var/lib`,
+  `/var/lib/hlctrl-priv`, the policy directory, the binary's directory, … — or
+  that has a child mounted there, is `denied` with `rule: helper_integrity`
+  for every caller: those files change only through the config repo and
+  `helper.update`.
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): a native
   property (`reservation`, `quota`) can starve other datasets, and a user
   property (`com.sun:auto-snapshot`) can switch off other tooling;
@@ -4177,23 +4206,28 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
 
 ### `homelab_dataset_rollback`
 
-Roll a dataset back to one of its `pre-*` snapshots (`zfs rollback`).
+Roll a dataset back to one of its snapshots (`zfs rollback`): a `pre-*` one
+for a grant, any for the owner.
 **IRREVERSIBLE**: everything written to the dataset since the snapshot is lost
 and every newer snapshot is destroyed. Containers using the dataset are not
 stopped or restarted; that is the caller's decision.
 
-- **Args:** `snapshot` (`pool/ds@pre-…`; a snapshot that is not `pre-*` is
-  `invalid_input`), `node?`, `destroy_later` (bool, default `false`), `reason?`.
+- **Args:** `snapshot` (`pool/ds@…`; for a grant, a snapshot that is not
+  `pre-*` is `invalid_input`; the owner may roll back to any snapshot, behind
+  this tool's approval), `node?`, `destroy_later` (bool, default `false`),
+  `reason?`.
 - The tool lists the dataset's snapshots and takes those newer than the target
   (by `createtxg`). If there are any and `destroy_later` is false the call is
   `helper` with `kind: conflict`, `data.reason: later_snapshots` and
   `data.later` naming them, and nothing is sent; the helper answers the same
   when the set changed between the listing and the call (re-issue). With
   `destroy_later` it sends exactly that set; the helper destroys them only if
-  all are `pre-*`, unheld and uncloned, and no bookmark is newer than the
-  target — otherwise `helper` with `kind: conflict` and `data.reason` `held`,
-  `cloned`, `later_not_pre` or `later_bookmarks`. A target the dataset
-  does not have is `not_found`.
+  all are unheld and uncloned (and, for a grant, `pre-*`), and no bookmark is
+  newer than the target — otherwise `helper` with `kind: conflict` and
+  `data.reason` `held`, `cloned`, `later_not_pre` (a grant only) or
+  `later_bookmarks`. A target the dataset does not have is `not_found`. A
+  dataset mounted where the helper's own files are is `denied` with `rule:
+  helper_integrity`, for every caller (as in `homelab_dataset_set`).
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `dataset.rollback`.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
@@ -4423,8 +4457,9 @@ destroy, nor `fs-dredge` — until every hold on it is released
 
 On a btrfs node it takes a snapshot path instead (§btrfs subvolumes).
 
-Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
-`-d`). **IRREVERSIBLE**.
+Destroy one snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or `-d`): a
+`pre-*` one for a grant, any for the owner, behind this tool's approval.
+**IRREVERSIBLE**.
 
 With `release_hold` it destroys nothing: it releases one user hold from the
 snapshot (`zfs release`, never `-r`), so a snapshot with no other hold can then
@@ -4433,8 +4468,8 @@ be destroyed, and reaped by `fs-dredge`.
 - **Args:** `snapshot`, `release_hold?`, `node?`, `reason?`. The op is picked
   from `release_hold` before policy and grant are checked: absent,
   `snapshot.destroy`; present, `snapshot.release`.
-  - Destroy: a snapshot that is not `pre-*` is `invalid_input`; one with a
-    user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
+  - Destroy: for a grant, a snapshot that is not `pre-*` is `invalid_input`;
+    one with a user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
     clones `data.reason: cloned`.
   - Release: `release_hold` is the tag to release, with the rules of
     `homelab_snapshot_create`'s `hold` (`invalid_input` otherwise).

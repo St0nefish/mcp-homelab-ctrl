@@ -1657,14 +1657,15 @@ struct DatasetShareParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct DatasetRollbackParams {
-    /// The `pre-*` snapshot to roll back to, `pool/dataset@pre-...`, as
-    /// returned in a write's `snapshot`. Wildcards are rejected.
+    /// The snapshot to roll back to, `pool/dataset@...`: a `pre-*` one (as
+    /// returned in a write's `snapshot`) for a grant, any for the owner.
+    /// Wildcards are rejected.
     snapshot: String,
     /// Node hosting the pool. When omitted, resolved from the pool.
     #[serde(default)]
     node: Option<String>,
     /// Agree to destroy every snapshot newer than the target (they must all be
-    /// `pre-*`, unheld and uncloned). Without it, a rollback past newer
+    /// unheld and uncloned, and for a grant `pre-*`). Without it, a rollback past newer
     /// snapshots is refused (`conflict`, `later_snapshots`), naming them.
     #[serde(default)]
     destroy_later: bool,
@@ -1714,8 +1715,8 @@ struct SnapshotCreateParams {
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SnapshotDestroyParams {
-    /// The `pre-*` snapshot to destroy, `pool/dataset@pre-...` (with
-    /// `release_hold`, any snapshot), or a btrfs one,
+    /// The snapshot to destroy, `pool/dataset@...`: a `pre-*` one for a grant,
+    /// any for the owner (with `release_hold`, any snapshot), or a btrfs one,
     /// `<subvolume>/.snapshots/pre-...`. Wildcards are rejected.
     snapshot: String,
     /// Release the user hold with this tag from the snapshot instead of
@@ -3712,7 +3713,9 @@ impl HomelabServer {
                        node's policy must allow the dataset \
                        (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
                        an empty directory (`conflict`, reason `mountpoint_not_empty`); a \
-                       `dredge:` property is `denied` (rule `reserved_property`). If anything \
+                       `dredge:` property is `denied` (rule `reserved_property`), and the \
+                       owner-only properties of homelab_dataset_set are `invalid_input` here \
+                       for every caller (set them afterwards with homelab_dataset_set). If anything \
                        fails after the dataset was created, the helper destroys it again and \
                        says so. A grant may give a mountpoint only where a node rule or a path \
                        rule listing dataset.create covers it, and only the properties \
@@ -3771,15 +3774,21 @@ impl HomelabServer {
                        with neither, or both, is `invalid_input`. Use it to tune a dataset or \
                        to NFS-export one: compression, recordsize, atime, relatime, quota, \
                        refquota, reservation, refreservation, xattr, acltype, sharenfs, or a \
-                       user property `ns:name`. Not mountpoint, canmount, readonly or \
-                       encryption, and nothing in the reserved `dredge:` namespace (`denied`, \
-                       rule `reserved_property`). A sharenfs value is `off`, or \
+                       user property `ns:name`. The owner may also set mountpoint (beneath a \
+                       policy root, onto an absent or empty directory, or none/legacy), \
+                       readonly, canmount, snapdir, copies, sync, primarycache, volsize and \
+                       the reserved `dredge:` namespace (a `dredge:ttl` is a retention such \
+                       as `30d`); a grant is refused those (`dredge:` is `denied`, rule \
+                       `reserved_property`). encryption is never settable. A dataset mounted \
+                       where the helper's own files are is `denied` (rule \
+                       `helper_integrity`). A sharenfs value is `off`, or \
                        comma-separated NFS options with at least one ro=/rw=<clients> \
                        (plus sec=, anonuid=, anongid=, sync, no_root_squash, ...) whose \
                        clients are host names or IPv4 addresses (`@10.0.0.0/8` style \
                        allowed), `:`-separated; `on`, bare ro/rw, a `/0` network, a wildcard \
                        or any other character is `invalid_input`, so every export names its \
-                       clients. Setting sharenfs \
+                       clients; the owner may also export with `on`, bare ro/rw, a `/0` \
+                       network, a `*`/`?` host wildcard or IPv6 clients. Setting sharenfs \
                        shares the dataset at once; homelab_dataset_share re-shares it under the \
                        value it has. A grant may change only compression, recordsize, atime, \
                        relatime, quota, refquota, xattr and acltype. Returns the property \
@@ -3817,14 +3826,15 @@ impl HomelabServer {
             self.zfs_only(&Self::caller()?, op, &p.dataset, p.node.as_deref())
                 .await?;
             let dataset = zfs_mutate::parse_dataset(&p.dataset)?;
+            let principal = Self::caller()?;
+            let kind = principal.caller_role().kind();
             let (prop, value) = match p.value.as_deref() {
                 Some(v) => {
-                    let (prop, value) = zfs_mutate::parse_set(&p.prop, v)?;
+                    let (prop, value) = zfs_mutate::parse_set(&p.prop, v, kind)?;
                     (prop, Some(value))
                 }
-                None => (zfs_mutate::parse_prop(&p.prop)?, None),
+                None => (zfs_mutate::parse_prop(&p.prop, kind)?, None),
             };
-            let principal = Self::caller()?;
             // A grant may change only the properties a grant may set,
             // decided by name before anything is asked.
             if matches!(principal, Principal::Grant(_)) && !authz::grant_may_set(&prop) {
@@ -4046,13 +4056,15 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_dataset_rollback",
-        description = "Roll a ZFS dataset back to one of its `pre-*` snapshots (`zfs \
-                       rollback`). IRREVERSIBLE: everything written to the dataset since the \
+        description = "Roll a ZFS dataset back to one of its snapshots (`zfs rollback`): a \
+                       `pre-*` one for a grant, any for the owner. IRREVERSIBLE: everything written to the dataset since the \
                        snapshot is lost, and every newer snapshot is destroyed. Newer snapshots \
                        are never destroyed silently: if any exist the call is refused \
                        (`conflict`, reason `later_snapshots`, `data.later` naming them) unless \
                        destroy_later is true, and then \
-                       they must all be `pre-*`, unheld and uncloned. Containers using the \
+                       they must all be unheld and uncloned (for a grant, `pre-*` too). A \
+                       dataset mounted where the helper's own files are is `denied` (rule \
+                       `helper_integrity`). Containers using the \
                        dataset are not stopped or restarted — that is the caller's decision. \
                        A successful rollback with a `reason` is recorded in the changelog."
     )]
@@ -4206,10 +4218,11 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_snapshot_destroy",
-        description = "Destroy one `pre-*` ZFS snapshot (`zfs destroy pool/ds@snap`, never `-r`, \
-                       `-R` or `-d`). IRREVERSIBLE. A snapshot with a user hold is refused \
-                       (`conflict`, reason `held`) and so is one with clones (`cloned`); a \
-                       snapshot that is not `pre-*` is `invalid_input`. With `release_hold` \
+        description = "Destroy one ZFS snapshot (`zfs destroy pool/ds@snap`, never `-r`, \
+                       `-R` or `-d`): a `pre-*` one for a grant, any for the owner. \
+                       IRREVERSIBLE. A snapshot with a user hold is refused \
+                       (`conflict`, reason `held`) and so is one with clones (`cloned`); for a \
+                       grant, a snapshot that is not `pre-*` is `invalid_input`. With `release_hold` \
                        nothing is destroyed: the user hold with that tag is released from the \
                        snapshot (any snapshot, op snapshot.release), so it can be destroyed \
                        once it has no other hold; a tag it does not carry is `not_found`. On a \
@@ -14731,18 +14744,17 @@ nodes:
         async fn dataset_set_and_inherit_validate_property_and_value() {
             let h = app_node(&["pool/*"]);
             let (_dir, server) = zfs_server(&h);
+            // An operator is the owner: `mountpoint`, `readonly`, `canmount`
+            // and a wide `sharenfs` are its to set (H5.6, H5.7), so only what
+            // no caller may set is refused here. A grant's narrower set is
+            // judged by `authz::grant_may_set` and the helper.
             for (prop, value) in [
-                ("mountpoint", "/x"),
-                ("canmount", "off"),
-                ("readonly", "on"),
+                ("mountpoint", "/a/../b"),
+                ("canmount", "maybe"),
                 ("encryption", "on"),
-                ("sharenfs", "rw=*"),
                 ("sharenfs", "rw=@10.0.0.0/8;reboot"),
-                ("sharenfs", "rw=host?"),
-                // An export with no client list is to every host.
-                ("sharenfs", "on"),
-                ("sharenfs", "rw,no_root_squash"),
-                ("sharenfs", "rw=@0.0.0.0/0"),
+                ("sharenfs", "rw=a b"),
+                ("dredge:ttl", "soon"),
                 ("atime", "maybe"),
                 ("recordsize", "1000"),
                 ("quota", "10G"),
@@ -14756,7 +14768,7 @@ nodes:
                     out.0
                 );
             }
-            for prop in ["mountpoint", "canmount"] {
+            for prop in ["encryption", "sharesmb"] {
                 let Json(out) = server
                     .homelab_dataset_set(Parameters(set_params("pool/app", prop, None)))
                     .await;
@@ -15366,18 +15378,15 @@ nodes:
         }
 
         #[tokio::test]
-        async fn dataset_rollback_refuses_bad_names_non_pre_snapshots_and_a_held_lock() {
+        async fn dataset_rollback_refuses_bad_names_and_a_held_lock() {
             let h = rollback_node(vec![
                 snap_row("pool/app@pre-a", 1),
                 snap_row("pool/app@manual", 2),
             ]);
             let (_dir, server) = zfs_server(&h);
-            for bad in [
-                "pool/app",
-                "pool/*@pre-a",
-                "pool/app@pre-a,pre-b",
-                "pool/app@manual",
-            ] {
+            // An operator may roll back to any snapshot (H5.8); a name that
+            // is not one is still refused before anything is sent.
+            for bad in ["pool/app", "pool/*@pre-a", "pool/app@pre-a,pre-b"] {
                 let Json(out) = server
                     .homelab_dataset_rollback(Parameters(rollback_params(bad, true)))
                     .await;
@@ -15741,7 +15750,7 @@ nodes:
         }
 
         #[tokio::test]
-        async fn snapshot_destroy_is_pre_only_and_surfaces_held() {
+        async fn snapshot_destroy_refuses_bad_names_and_surfaces_held() {
             let h = app_node(&["pool/*"]);
             h.on::<ZfsDestroySnapshot, _>(|_| Ok(Default::default()));
             let (_dir, server) = zfs_server(&h);
@@ -15751,18 +15760,19 @@ nodes:
                 .await;
             assert_eq!(out.0["destroyed"], true, "{:?}", out.0);
             assert_eq!(out.0["snapshot"], "pool/app@pre-a");
-            for bad in [
-                "pool/app@manual",
-                "pool/app@pre-a%pre-b",
-                "pool/app@",
-                "pool/*@pre-a",
-            ] {
+            for bad in ["pool/app@pre-a%pre-b", "pool/app@", "pool/*@pre-a"] {
                 let Json(out) = server
                     .homelab_snapshot_destroy(Parameters(params(bad)))
                     .await;
                 assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
             }
             assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+            // An operator destroys any snapshot, not only a `pre-*` one (H5.8).
+            let Json(out) = server
+                .homelab_snapshot_destroy(Parameters(params("pool/app@manual")))
+                .await;
+            assert_eq!(out.0["destroyed"], true, "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 2);
 
             h.on::<ZfsDestroySnapshot, _>(|_| {
                 Err(HelperError::new(ErrorKind::Conflict, "has holds").with("reason", "held"))

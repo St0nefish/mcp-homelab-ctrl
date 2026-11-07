@@ -76,8 +76,9 @@ fn fail(argv: &str, err: &str) -> Case {
 
 /// The fake zfs's last cases: the mount properties of any datasets a test
 /// did not answer for are `-` (no mountpoint: nothing by property, as for
-/// a volume); any other argv is an error.
-const FALLBACK_CASES: &str = "get\\ -Hp\\ -o\\ name,property,value\\ --\\ mountpoint,canmount\\ *) shift 6; for d in \"$@\"; do printf '%s\\tmountpoint\\t-\\n%s\\tcanmount\\t-\\n' \"$d\" \"$d\"; done; exit 0;;\n*) printf 'unexpected argv: %s\\n' \"$*\" >&2; exit 99;;\nesac\n";
+/// a volume); a tree a test did not answer for is the dataset alone; any
+/// other argv is an error.
+const FALLBACK_CASES: &str = "get\\ -Hp\\ -o\\ name,property,value\\ --\\ mountpoint,canmount\\ *) shift 6; for d in \"$@\"; do printf '%s\\tmountpoint\\t-\\n%s\\tcanmount\\t-\\n' \"$d\" \"$d\"; done; exit 0;;\nlist\\ -Hp\\ -t\\ filesystem,volume\\ -r\\ -o\\ name\\ --\\ *) shift 8; printf '%s\\n' \"$1\"; exit 0;;\n*) printf 'unexpected argv: %s\\n' \"$*\" >&2; exit 99;;\nesac\n";
 
 fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -158,6 +159,13 @@ impl Fx {
         std::fs::create_dir_all(shm.path().join("holders")).unwrap();
         std::fs::set_permissions(t.join("apps"), std::fs::Permissions::from_mode(0o2755)).unwrap();
         std::fs::write(t.join("proc/self/ns/mnt"), b"").unwrap();
+        // The host's mount table: the root filesystem alone, until a test
+        // writes its own (`Fx::mounts`).
+        std::fs::write(
+            t.join("proc/self/mountinfo"),
+            "1 0 0:1 / / rw shared:1 - ext4 /dev/sda1 rw\n",
+        )
+        .unwrap();
         let dev = DevId::from_dev_t(std::fs::metadata(t).unwrap().dev());
 
         // The fake zfs/pool4.
@@ -412,6 +420,12 @@ fn req(id: u64, method: &str, params: Value) -> Vec<u8> {
             .cloned(),
     }
     .to_line()
+}
+
+/// `params` as a tenant's request: confined to no project.
+fn as_tenant(mut params: Value) -> Value {
+    params["role"] = json!({"tenant": {"projects": []}});
+    params
 }
 
 fn kind(v: &Value) -> &str {
@@ -1300,8 +1314,30 @@ fn create_refusals() {
             "schema",
         ),
         (
-            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "1s"}}),
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "1s"}})),
             "denied",
+        ),
+        (
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"readonly": "on"}})),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"mountpoint": "/x"}}),
+            "schema",
+        ),
+        // An admin's create is held to the same rule: its relaxations are
+        // `zfs.set`'s.
+        (
+            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "7d"}}),
+            "denied",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"readonly": "on"}}),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"sharenfs": "on"}}),
+            "schema",
         ),
         (json!({"dataset": "tank/data/x", "mode": 0o4755}), "denied"),
         (
@@ -1435,19 +1471,36 @@ fn set_and_inherit_report_before_and_after() {
             .iter()
             .any(|a| a == &["inherit", "--", "com.example:note", "tank/data"])
     );
+    // The admin-only properties are refused to a tenant, as unsettable.
     for (prop, value) in [
         ("mountpoint", "/x"),
         ("readonly", "on"),
         ("canmount", "off"),
+        ("snapdir", "visible"),
+        ("copies", "2"),
+        ("sync", "disabled"),
+        ("primarycache", "metadata"),
+        ("volsize", "1048576"),
     ] {
         let r = fx.call(
             "zfs.set",
-            json!({"dataset": "tank/data", "prop": prop, "value": value}),
+            as_tenant(json!({"dataset": "tank/data", "prop": prop, "value": value})),
         );
-        assert_eq!(kind(&r), "schema", "{prop}");
+        assert_eq!(kind(&r), "schema", "{prop}: {r}");
+        let r = fx.call(
+            "zfs.inherit",
+            as_tenant(json!({"dataset": "tank/data", "prop": prop})),
+        );
+        assert_eq!(kind(&r), "schema", "{prop}: {r}");
     }
-    // The `dredge:` namespace is reserved: neither set nor inherited, and
-    // `zfs` is never run for it.
+    // `encryption` is settable by no one.
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "encryption", "value": "on"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    // The `dredge:` namespace is reserved to the owner: a tenant neither sets
+    // nor inherits it, and `zfs` is never run for it.
     for (method, params) in [
         (
             "zfs.set",
@@ -1458,7 +1511,7 @@ fn set_and_inherit_report_before_and_after() {
             json!({"dataset": "tank/data", "prop": "dredge:ttl"}),
         ),
     ] {
-        let r = fx.call(method, params);
+        let r = fx.call(method, as_tenant(params));
         assert_eq!(kind(&r), "denied", "{method}: {r}");
         assert_eq!(data(&r, "rule"), "reserved_property");
         assert_eq!(data(&r, "prop"), "dredge:ttl");
@@ -1535,8 +1588,12 @@ fn rollback_requires_exactly_the_later_snapshots() {
     assert!(r.get("result").is_some(), "{r}");
     assert_eq!(fx.argvs().last().unwrap(), &["rollback", "--", B]);
 
-    // Only pre-* targets; destroy_later of another dataset is schema.
-    let r = fx.call("zfs.rollback", json!({"snapshot": "tank/data@manual"}));
+    // A tenant names pre-* targets only; destroy_later of another dataset is
+    // schema for every caller.
+    let r = fx.call(
+        "zfs.rollback",
+        as_tenant(json!({"snapshot": "tank/data@manual"})),
+    );
     assert_eq!(kind(&r), "schema");
     let r = fx.call(
         "zfs.rollback",
@@ -1574,7 +1631,7 @@ fn rollback_refuses_held_cloned_foreign_and_bookmarked_later_snapshots() {
         fx.mounts(&[]);
         let r = fx.call(
             "zfs.rollback",
-            json!({"snapshot": A, "destroy_later": [later]}),
+            as_tenant(json!({"snapshot": A, "destroy_later": [later]})),
         );
         assert_eq!(kind(&r), "conflict", "{reason}: {r}");
         assert_eq!(data(&r, "reason"), reason);
@@ -1608,7 +1665,7 @@ fn destroy_snapshot_prechecks_holds_and_clones() {
     assert_eq!(kind(&r), "not_found");
     let r = fx.call(
         "zfs.destroy_snapshot",
-        json!({"snapshot": "tank/data@manual"}),
+        as_tenant(json!({"snapshot": "tank/data@manual"})),
     );
     assert_eq!(kind(&r), "schema");
     for bad in [
@@ -2694,7 +2751,7 @@ fn project_dirs_over_the_bound_refuse_the_rollback() {
     );
     assert_eq!(kind(&r), "internal", "{r}");
     assert_eq!(data(&r, "reason"), "project_dirs_max");
-    assert!(fx.argvs().is_empty());
+    assert!(!fx.ran("rollback"), "{:?}", fx.argvs());
 }
 
 // ---------------------------------------------------------------------------
@@ -2934,4 +2991,250 @@ fn a_truncated_holder_scan_says_so() {
     assert_eq!(cut.holders.len(), 2);
     // The bound is far above a real node's process count.
     const { assert!(crate::zfs::holders::MAX_PIDS >= 1 << 20) };
+}
+
+// ---------------------------------------------------------------------------
+// helper_integrity on dataset ops, and the admin's relaxations (H5.5-H5.9)
+// ---------------------------------------------------------------------------
+
+/// `tank/data/x` mounts at `mp` by its property.
+fn mounted_at(mp: &str) -> Case {
+    ok(
+        "get -Hp -o name,property,value -- mountpoint,canmount tank/data/x",
+        &format!("tank/data/x\tmountpoint\t{mp}\ntank/data/x\tcanmount\ton\n"),
+    )
+}
+
+/// An op that changes what a dataset holds is refused, for every role,
+/// when the dataset mounts where the helper's own files are: by its
+/// property, or by a live mount (a `legacy` one) in the host's table.
+#[test]
+fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
+    let snap = "tank/data/x@pre-a-20260101T000000";
+    let ops = || {
+        [
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+            ),
+            (
+                "zfs.inherit",
+                json!({"dataset": "tank/data/x", "prop": "atime"}),
+            ),
+            ("zfs.rollback", json!({"snapshot": snap})),
+            (
+                "zfs.destroy",
+                json!({"dataset": "tank/data/x", "dry_run": true}),
+            ),
+        ]
+    };
+    for mp in ["/var/lib", "/", "/etc/hlctrl", "/var/lib/hlctrl-priv/sub"] {
+        let Some(fx) = Fx::new(vec![mounted_at(mp)]) else {
+            return;
+        };
+        for (method, params) in ops() {
+            for params in [params.clone(), as_tenant(params)] {
+                let r = fx.call(method, params.clone());
+                assert_eq!(kind(&r), "denied", "{mp} {method} {params}: {r}");
+                assert_eq!(data(&r, "rule"), "helper_integrity", "{mp} {method}");
+            }
+        }
+        for verb in ["set", "inherit", "rollback", "destroy"] {
+            assert!(!fx.ran(verb), "{mp}: {verb} ran: {:?}", fx.argvs());
+        }
+        // An unmount in a destroy session too.
+        let mut c = fx.conn();
+        assert!(c.session(DESTROY_KEYS).get("result").is_some());
+        let r = c.call("zfs.unmount", json!({"dataset": "tank/data/x"}));
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{mp}: {r}");
+        assert!(!fx.ran("unmount"));
+    }
+    // A legacy mount, seen in the mount table only.
+    let Some(fx) = Fx::new(vec![mounted_at("legacy")]) else {
+        return;
+    };
+    fx.mounts(&[("tank/data/x", "/etc", fx.dev)]);
+    for (method, params) in ops() {
+        let r = fx.call(method, params);
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{method}: {r}");
+    }
+    // A dataset mounted elsewhere is judged as before.
+    let Some(fx) = Fx::new(vec![
+        mounted_at("/srv/media"),
+        ok("set -- atime=off tank/data/x", ""),
+        ok(
+            "get -Hp -o property,value,source -- atime tank/data/x",
+            "atime\ton\tdefault\n",
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+/// An admin sets the properties a tenant may not, behind the approval its
+/// tools ask: the `dredge:` namespace, the admin-only natives, a wider
+/// `sharenfs`. A mountpoint still lands beneath a policy root, empty.
+#[test]
+fn an_admin_sets_reserved_and_admin_only_properties() {
+    let get = |prop: &str, value: &str| {
+        ok(
+            &format!("get -Hp -o property,value,source -- {prop} tank/data"),
+            &format!("{prop}\t{value}\tlocal\n"),
+        )
+    };
+    let Some(fx) = Fx::new(vec![
+        get("dredge:ttl", "-"),
+        get("readonly", "off"),
+        get("sharenfs", "off"),
+        get("snapdir", "hidden"),
+        get("mountpoint", "/old"),
+        ok("set -- dredge:ttl=30d tank/data", ""),
+        ok("inherit -- dredge:ttl tank/data", ""),
+        ok("set -- readonly=on tank/data", ""),
+        ok("set -- sharenfs=on tank/data", ""),
+        ok(
+            "set -- sharenfs=rw=*.lan:@fd00::/8,ro=10.0.0.0/0 tank/data",
+            "",
+        ),
+        ok("set -- snapdir=visible tank/data", ""),
+    ]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp_in_root = format!("{td}/data/new");
+    std::fs::create_dir_all(&mp_in_root).unwrap();
+    for (prop, value) in [
+        ("dredge:ttl", "30d"),
+        ("readonly", "on"),
+        ("sharenfs", "on"),
+        ("sharenfs", "rw=*.lan:@fd00::/8,ro=10.0.0.0/0"),
+        ("snapdir", "visible"),
+    ] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": prop, "value": value}),
+        );
+        assert!(r.get("result").is_some(), "{prop}={value}: {r}");
+        let set = ["set", "--", &format!("{prop}={value}"), "tank/data"];
+        assert!(fx.argvs().iter().any(|a| a == &set), "{:?}", fx.argvs());
+        // The same value is refused to a tenant.
+        let r = fx.call(
+            "zfs.set",
+            as_tenant(json!({"dataset": "tank/data", "prop": prop, "value": value})),
+        );
+        assert!(r.get("error").is_some(), "tenant {prop}={value}: {r}");
+    }
+    let r = fx.call(
+        "zfs.inherit",
+        json!({"dataset": "tank/data", "prop": "dredge:ttl"}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    // A retention that is not a TTL is refused, for an admin too.
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "dredge:ttl", "value": "1 second"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    // A mountpoint beneath a root reaches `zfs set` (the fake has no answer
+    // for the tempdir path, so the run itself fails); outside every root it
+    // is refused before `zfs` runs.
+    fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "mountpoint", "value": mp_in_root}),
+    );
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &[
+            "set",
+            "--",
+            &format!("mountpoint={mp_in_root}"),
+            "tank/data"
+        ]
+    );
+    let runs = fx.argvs().len();
+    for outside in ["/etc/x", "/x"] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": "mountpoint", "value": outside}),
+        );
+        assert_eq!(kind(&r), "denied", "{outside}: {r}");
+    }
+    assert!(
+        !fx.argvs()[runs..]
+            .iter()
+            .any(|a| a.first().is_some_and(|v| v == "set")),
+        "{:?}",
+        fx.argvs()
+    );
+    // A mountpoint over a non-empty directory hides it: refused.
+    std::fs::create_dir_all(fx.path("data/busy")).unwrap();
+    std::fs::write(fx.path("data/busy/f"), b"x").unwrap();
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "mountpoint", "value": format!("{td}/data/busy")}),
+    );
+    assert_eq!(data(&r, "reason"), "mountpoint_not_empty", "{r}");
+    // A sharenfs value outside the option set is refused for an admin too.
+    for bad in ["rw=a b", "rw=host,evil=1", "rw=\"x\""] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": "sharenfs", "value": bad}),
+        );
+        assert_eq!(kind(&r), "schema", "{bad}: {r}");
+    }
+}
+
+/// An admin rolls back to, and destroys, any snapshot; a tenant only a
+/// `pre-*` one (H5.8, H5.9).
+#[test]
+fn an_admin_rolls_back_to_and_destroys_any_snapshot() {
+    let manual = "tank/data@manual";
+    let row = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg --";
+    let Some(fx) = Fx::new(vec![
+        ok(
+            SNAPS_DATA,
+            &format!("{manual}\t0\t-\t1\t10\ntank/data@daily\t0\t-\t2\t20\n"),
+        ),
+        ok(
+            "list -Hp -t bookmark -o name,createtxg -d 1 -- tank/data",
+            "",
+        ),
+        ok(&format!("rollback -r -- {manual}"), ""),
+        ok(
+            &format!("{row} {manual}"),
+            &format!("{manual}\t0\t-\t1\t10\n"),
+        ),
+        ok(&format!("destroy -- {manual}"), ""),
+    ]) else {
+        return;
+    };
+    fx.mounts(&[]);
+    let r = fx.call(
+        "zfs.rollback",
+        as_tenant(json!({"snapshot": manual, "destroy_later": ["tank/data@daily"]})),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call(
+        "zfs.rollback",
+        json!({"snapshot": manual, "destroy_later": ["tank/data@daily"]}),
+    );
+    assert_eq!(result(&r)["destroyed"], json!(["tank/data@daily"]));
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &["rollback", "-r", "--", manual]
+    );
+
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        as_tenant(json!({"snapshot": manual})),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call("zfs.destroy_snapshot", json!({"snapshot": manual}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["destroy", "--", manual]);
 }

@@ -191,8 +191,14 @@ On every managed node:
   an empty allowance (`Principal::caller_role`).
   `hlctrl_core::caller::CallerRole` threads that choice from each edge to
   every params constructor; a code path that does not know its caller does
-  not compile. The helper decodes the role and does not yet judge on it:
-  both roles get the same behaviour.
+  not compile. The helper judges on the role: a tenant is held to its
+  projects and allowance (compose, exec, logs, `secret.*`), to the floor's
+  tenant-only rules on paths and files (reads of snapshot directories,
+  `docker/system`, the helper's own files; no absolute path), and to the
+  strict ZFS rules (no `dredge:` or owner-only property, `pre-*` snapshots
+  only for a rollback or snapshot destroy); an admin meets the floor alone.
+  The ops whose rules do not differ by role (`proc.*`, `nfsd.*`, the destroy
+  session's steps) decode the role and judge both alike.
 - **Node policy on the controller.** `PrivClient::policy()` fetches the node
   policy with `meta.policy_get`, re-validates it with the helper's own loader,
   and caches it beside the `meta.hello` result for the pooled session; a changed

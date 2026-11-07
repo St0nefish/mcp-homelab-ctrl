@@ -55,6 +55,24 @@ impl PropAssign {
         })
     }
 
+    /// [`new`](Self::new), with `value` checked by the rule of a caller of
+    /// kind `caller` ([`SetProp::check_value_for`]).
+    ///
+    /// # Errors
+    ///
+    /// The rule `value` broke for `prop`.
+    pub fn new_for(
+        prop: SetProp,
+        value: &str,
+        caller: crate::proto::role::CallerKind,
+    ) -> Result<Self, &'static str> {
+        prop.check_value_for(value, caller)?;
+        Ok(Self {
+            prop,
+            value: value.to_string(),
+        })
+    }
+
     pub fn prop(&self) -> &SetProp {
         &self.prop
     }
@@ -269,7 +287,7 @@ pub fn mount_props<'a>(zfs: Cmd<'a>, datasets: &[DatasetName]) -> Result<Cmd<'a>
 
 /// The user property a pre-op snapshot's retention is stamped in
 /// (`fs-dredge`'s; in [`RESERVED_PROP_NS`](crate::proto::zfs_ops::RESERVED_PROP_NS)).
-pub const DREDGE_TTL_PROP: &str = "dredge:ttl";
+pub const DREDGE_TTL_PROP: &str = crate::proto::zfs_ops::DREDGE_TTL;
 
 /// `dredge:ttl=<ttl>` for `zfs snapshot -o`, built only from a validated
 /// [`SnapshotTtl`] (the policy's or a `zfs.snapshot` caller's).
