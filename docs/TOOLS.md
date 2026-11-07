@@ -361,6 +361,11 @@ and disagree resolve to `required`.
     floor), `symlink` (a target that is a symbolic link), `validated_name`
     (a rename onto a compose or env file name) and `redacted` (a write to a
     redacted file that would overwrite it whole or disturb a masked value).
+    `tenant_scope` is the helper's refusal of a grant token (tenant) outside
+    its projects: the project of a compose operation or a secret op (both
+    ends of a copy), or the compose project label of the container of an
+    exec, logs read or container inspect. An operator session (admin) is
+    never refused it.
     A mutation of a path no `allow_paths` entry allows is refused this way
     too — writes are default-deny.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
@@ -523,7 +528,8 @@ and disagree resolve to `required`.
     `socket_proxy_unverified`)
     and the `denied` rules `secret_dir`, `secret_name`,
     `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
-    `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
+    `docker_system`, `run_secrets`, `block_paths`, `allow_paths` and
+    `tenant_scope` (usage section `refusals`); and, for
     `unsupported_operation`, the op itself as the rule (every op: the
     node's helper is older than this server, and the hint says to update it
     with `homelab_helper_update` / `hlctrl privileges --update`, except for
@@ -4306,13 +4312,17 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   is scrubbed only as the first 4096 bytes. It is best-effort, not a boundary. The
   argv is not filtered. Helper design `docs/decisions/node-privileged-helper.md`
   §10.5.
-- **Node policy.** `exec_into_privileged` defaults to **`true`**: unless a
-  node's policy sets it to `false`, the helper execs into a privileged
-  container as into any other, and a privileged container is root on the
-  host. With `exec_into_privileged = false` the helper refuses an exec into a
-  privileged container (`denied`, `rule: exec_into_privileged`), and one with
-  a mount whose reach to the docker socket cannot be judged the same way, with
-  `reason: unjudgeable_mount` and the `mounts`. A container is privileged when
+- **Privileged containers, by role.** An operator session (admin) execs into
+  a privileged container as into any other, and a privileged container is
+  root on the host. A grant token (tenant) is refused an exec into a
+  privileged container (`denied`, `rule: exec_into_privileged`) unless its
+  allowance carries `exec_privileged`, and one with a mount whose reach to the
+  docker socket cannot be judged the same way, with `reason:
+  unjudgeable_mount` and the `mounts`. The node policy's `exec_into_privileged`
+  key is not read for this decision. A tenant is also confined to its
+  projects: a container whose `com.docker.compose.project` label names none of
+  them (or that has no label) is `denied`, `rule: tenant_scope`, before
+  anything runs; the same holds for `homelab_logs` and `homelab_inspect`. A container is privileged when
   any of these holds: `HostConfig.Privileged`; `pid: host`; `network_mode:
   host`; an added capability among `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`,
   `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` and `ALL`
@@ -4347,8 +4357,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   failed)` appended.
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
-  `unreachable`, `denied` (+`rule: exec_into_privileged`, `target`), `helper`
-  (e.g. kind `helper_unavailable`, `limit_exceeded`).
+  `unreachable`, `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
+  `target`), `helper` (e.g. kind `helper_unavailable`, `limit_exceeded`).
 - **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
   [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
   It runs the same core function as the tool (`node_ops::run_recorded_exec`
@@ -4413,9 +4423,10 @@ node whose helper predates it is `unsupported_operation` until it is updated
   run renders it (with the image pins `up` makes, pulled first: see
   `homelab_compose`), and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
-  the `violations`, and nothing runs. With the node policy's
-  `exec_into_privileged: false`, the rendered service is judged as
-  `homelab_docker_exec` judges a container (*Node policy* there: privileged,
+  the `violations`, and nothing runs. For a tenant whose allowance lacks
+  `exec_privileged` (an admin is never judged; the node policy's
+  `exec_into_privileged` is not read), the rendered service is judged as
+  `homelab_docker_exec` judges a container (*Privileged containers, by role* there: privileged,
   `pid`/`network_mode: host`, a listed capability, a host device (a `devices`
   host path or a `device_cgroup_rules` entry; a CDI device is not one), a
   mount reaching the docker socket (a bind, a device-binding volume, or a
@@ -4483,7 +4494,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
   `locked`, `validation_failed` (compose refused to render the project),
   `unreachable`, `unsupported_operation` (a helper that does not serve
-  `compose.oneshot`), `denied` (+`rule: exec_into_privileged`), `helper` (kind
+  `compose.oneshot`), `denied` (+`rule: exec_into_privileged` or
+  `tenant_scope`), `helper` (kind
   `bind_denied` + `violations`, `helper_unavailable`, `limit_exceeded`).
 - **CLI.** `hlctrl compose-run <service> <compose_service> [--node N] [--user
   U] [--workdir W] [--timeout-secs N] [--max-output-bytes N] --reason R

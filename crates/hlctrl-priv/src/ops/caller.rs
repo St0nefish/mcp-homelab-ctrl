@@ -61,6 +61,48 @@ impl Caller {
         }
     }
 
+    /// Fail unless this caller may touch the container `target` whose
+    /// compose project label (`com.docker.compose.project`) is `label`: an
+    /// admin always may, a tenant only when the label names one of its
+    /// projects. A container with no label, or one that is not a project
+    /// name, belongs to no project a tenant holds (`denied`, rule
+    /// `tenant_scope`).
+    pub fn require_container_project(
+        &self,
+        label: Option<&str>,
+        target: &str,
+    ) -> Result<(), HelperError> {
+        let Caller::Tenant(t) = self else {
+            return Ok(());
+        };
+        match label.filter(|l| !l.is_empty()) {
+            Some(l) if ProjectName::parse(l).is_ok_and(|p| t.projects().contains(&p)) => Ok(()),
+            Some(l) => Err(denied(
+                TENANT_SCOPE,
+                target,
+                format!(
+                    "container {target} belongs to compose project {l:?}, outside this caller's projects"
+                ),
+            )
+            .with("project", l)),
+            None => Err(denied(
+                TENANT_SCOPE,
+                target,
+                format!("container {target} belongs to no compose project this caller holds"),
+            )),
+        }
+    }
+
+    /// Whether an exec into (or a one-shot of) a privileged container is
+    /// refused for this caller: for a tenant whose allowance lacks
+    /// `exec_privileged`. An admin is never refused it.
+    pub fn refuses_privileged_exec(&self) -> bool {
+        match self {
+            Caller::Admin => false,
+            Caller::Tenant(t) => !t.allowance().exec_privileged,
+        }
+    }
+
     /// The allowance fields that apply to `service` for a tenant (`all`,
     /// then the service's own entry); `None` for an admin, who needs none.
     pub fn allowance_for(&self, service: &ServiceName) -> Option<Vec<&AllowanceFields>> {
@@ -111,5 +153,37 @@ mod tests {
             .allowance_for(&ServiceName::parse("web").unwrap())
             .unwrap();
         assert!(fields.iter().all(|f| f.is_empty()));
+    }
+
+    #[test]
+    fn a_tenant_touches_only_containers_of_its_projects() {
+        let admin = Caller::of(&Role::Admin);
+        for label in [Some("app"), Some("other"), Some(""), None] {
+            assert!(admin.require_container_project(label, "c").is_ok());
+        }
+        let c = Caller::of(&Role::tenant(ProjectSet::one(p("app"))));
+        assert!(c.require_container_project(Some("app"), "c").is_ok());
+        for label in [Some("other"), Some("Not A Project"), Some(""), None] {
+            let e = c.require_container_project(label, "c").unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Denied, "{label:?}");
+            assert_eq!(e.data["rule"], TENANT_SCOPE, "{label:?}");
+            assert_eq!(e.data["target"], "c", "{label:?}");
+        }
+    }
+
+    #[test]
+    fn privileged_exec_is_refused_only_to_a_tenant_without_the_allowance() {
+        assert!(!Caller::of(&Role::Admin).refuses_privileged_exec());
+        let plain = Caller::of(&Role::tenant(ProjectSet::one(p("app"))));
+        assert!(plain.refuses_privileged_exec());
+        let allowance = crate::proto::role::Allowance {
+            exec_privileged: true,
+            ..Default::default()
+        };
+        let allowed = Caller::of(&Role::Tenant(Box::new(TenantRole::new(
+            ProjectSet::one(p("app")),
+            allowance,
+        ))));
+        assert!(!allowed.refuses_privileged_exec());
     }
 }

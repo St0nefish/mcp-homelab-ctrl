@@ -48,28 +48,31 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<ComposeLocate, _>(move |_ctx, p| locate(&r, &p));
     let r = rt.clone();
+    // A tenant reaches only its own projects (`tenant_scope`), checked
+    // before anything is opened or run.
     d.register::<ComposeConfig, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         config(&r, ctx, p)
     });
     let r = rt.clone();
     d.register::<ComposeRun, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         run(&r, ctx, &p)
     });
     let r = rt.clone();
     d.register::<ComposeBuild, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         build(&r, ctx, &p)
     });
     let r = rt.clone();
     d.register::<ComposeOneshot, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        oneshot(&r, ctx, &p)
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        oneshot(&r, ctx, &caller, &p)
     });
     let r = rt.clone();
     d.register::<ComposePs, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         ps(&r, &p)
     });
 }
@@ -401,15 +404,16 @@ pub fn oneshot_cmd<'a>(
 /// project's EX lock. Before anything runs, the service is resolved against
 /// the project's own services (a profiled one included, its profiles
 /// enabled) and the config this run renders passes the bind and capability
-/// checks `up` makes (`bind_denied` otherwise); under `exec_into_privileged:
-/// false` the rendered service is judged as `docker.exec` judges a container
-/// ([`refuse_privileged_service`]). The output is scrubbed of the project's `secrets/` values and
+/// checks `up` makes (`bind_denied` otherwise); for a tenant whose allowance
+/// lacks `exec_privileged` the rendered service is judged as `docker.exec`
+/// judges a container ([`refuse_privileged_service`]); an admin is not judged. The output is scrubbed of the project's `secrets/` values and
 /// of the service's rendered values of the env vars those files assign.
 /// A run killed at its timeout or output cap is a result, and its one-off
 /// container is removed by the name the helper gave it.
 fn oneshot(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
+    caller: &Caller,
     p: &OneshotParams,
 ) -> Result<OneshotResult, HelperError> {
     if p.argv.is_empty() || p.argv.len() > EXEC_ARGV_MAX {
@@ -448,7 +452,7 @@ fn oneshot(
         )
         .with("target", p.service.as_str())
     })?;
-    if !rt.policy.exec_into_privileged() {
+    if caller.refuses_privileged_exec() {
         refuse_privileged_service(&p.service, facts, &r.host_paths)?;
     }
     // Known secret values never leave the helper in the output. Built before
@@ -480,8 +484,8 @@ fn oneshot(
     })
 }
 
-/// `exec_into_privileged: false` (§10.6) for a container that does not yet
-/// exist: the service's rendered definition is judged by the predicate
+/// The privileged-exec refusal (§10.6) for a container that does not yet
+/// exist, applied to a tenant whose allowance lacks `exec_privileged`: the service's rendered definition is judged by the predicate
 /// `docker::parse::container_inspect_with` judges a container by
 /// ([`PrivilegeFacts`], [`judge_mounts`]), over the facts the container
 /// would have ([`service_privilege`]). Refused when it is privileged, shares
@@ -502,7 +506,7 @@ fn refuse_privileged_service(
             "exec_into_privileged",
             service.as_str(),
             format!(
-                "service {} is privileged and this node's policy sets exec_into_privileged = false",
+                "service {} is privileged and this caller's allowance lacks exec_privileged",
                 service.as_str()
             ),
         ));
@@ -514,7 +518,7 @@ fn refuse_privileged_service(
             service.as_str(),
             format!(
                 "service {} has mounts whose reach to the docker socket cannot be judged ({}), \
-                 and this node's policy sets exec_into_privileged = false",
+                 and this caller's allowance lacks exec_privileged",
                 service.as_str(),
                 unjudged.join(", ")
             ),

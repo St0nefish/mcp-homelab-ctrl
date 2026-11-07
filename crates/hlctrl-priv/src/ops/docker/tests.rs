@@ -483,6 +483,30 @@ fn err_kind(v: &Value) -> &str {
     v["error"]["data"]["kind"].as_str().unwrap_or("<none>")
 }
 
+/// The wire role of a tenant confined to `projects`, with `exec_privileged`
+/// in its allowance when asked.
+fn tenant(projects: &[&str], exec_privileged: bool) -> Value {
+    let mut t = json!({"projects": projects});
+    if exec_privileged {
+        t["allowance"] = json!({"exec_privileged": true});
+    }
+    json!({"tenant": t})
+}
+
+/// `params` sent as `role`.
+fn as_role(mut params: Value, role: &Value) -> Value {
+    params["role"] = role.clone();
+    params
+}
+
+/// The inspect fixture of `web-1` (project `web`), privileged or not.
+fn web_inspect(privileged: bool) -> String {
+    format!(
+        r#"{{"id":"{}","name":"/web-1","image":"sha256:1","config_image":"nginx","state":"running","pid":42,"privileged":{privileged},"pid_mode":"","network_mode":"bridge","cap_add":null,"devices":null,"mounts":[],"labels":{{"com.docker.compose.project":"web"}}}}"#,
+        id('a')
+    ) + "\n"
+}
+
 fn strs(v: &[&str]) -> Vec<String> {
     v.iter().map(|s| (*s).to_string()).collect()
 }
@@ -1336,47 +1360,115 @@ fn exec_bounds_above_the_ceiling_are_schema_errors() {
     assert_eq!(ok(&r)["exit_code"], 3);
 }
 
+/// The privileged-exec check is the caller's: a tenant without
+/// `exec_privileged` is refused a privileged target, whatever the node
+/// policy's `exec_into_privileged` says; a tenant with it, and an admin, are
+/// not, and the target is then not inspected.
 #[test]
-fn exec_into_a_privileged_container_follows_the_policy() {
-    let Some(fx) = Fx::new(false) else { return };
+fn exec_into_a_privileged_container_follows_the_role() {
+    // The policy allows it: a tenant without the allowance is still refused.
+    let Some(fx) = Fx::new(true) else { return };
+    let plain = tenant(&["web"], false);
+    std::fs::write(fx.path("fx/inspect.out"), web_inspect(true)).unwrap();
     let r = fx.call(
         "docker.exec",
-        json!({"container": "priv-1", "argv": ["sh"]}),
+        as_role(json!({"container": "web-1", "argv": ["sh"]}), &plain),
     );
-    assert_eq!(err_kind(&r), "denied");
+    assert_eq!(err_kind(&r), "denied", "{r}");
     assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
     assert!(
         !fx.runs().iter().any(|r| r.argv[0] == "exec"),
         "exec never ran"
     );
-    // An unprivileged target is fine under the same policy.
+    // An unprivileged target is fine for the same tenant.
+    std::fs::write(fx.path("fx/inspect.out"), web_inspect(false)).unwrap();
     let (_, _, r) = fx.call_in(
         "docker.exec",
-        json!({"container": "web-1", "argv": ["true"]}),
+        as_role(json!({"container": "web-1", "argv": ["true"]}), &plain),
         None,
     );
     assert!(r.get("result").is_some(), "{r}");
 
+    // The policy forbids it: the allowance and the admin role still run.
+    let Some(fx) = Fx::new(false) else { return };
+    std::fs::write(fx.path("fx/inspect.out"), web_inspect(true)).unwrap();
+    for (who, params) in [
+        (
+            "tenant with exec_privileged",
+            as_role(
+                json!({"container": "web-1", "argv": ["true"]}),
+                &tenant(&["web"], true),
+            ),
+        ),
+        ("admin", json!({"container": "priv-1", "argv": ["true"]})),
+    ] {
+        fx.clear_log();
+        let (_, _, r) = fx.call_in("docker.exec", params, None);
+        assert!(r.get("result").is_some(), "{who}: {r}");
+        assert!(
+            !fx.runs().iter().any(|r| r.argv[0] == "inspect"),
+            "{who}: the target is not inspected"
+        );
+        assert!(fx.runs().iter().any(|r| r.argv[0] == "exec"), "{who}");
+    }
+}
+
+/// A tenant reaches only containers whose compose project label names one
+/// of its projects: `docker.exec`, `docker.logs`, `docker.container_inspect`
+/// and `docker.container_detail` on any other (or on one with no project)
+/// are `denied` with rule `tenant_scope`, and docker is asked nothing past
+/// the lookup. An admin reaches every container.
+#[test]
+fn docker_ops_confine_a_tenant_to_its_projects() {
     let Some(fx) = Fx::new(true) else { return };
-    let (_, _, r) = fx.call_in(
-        "docker.exec",
-        json!({"container": "priv-1", "argv": ["true"]}),
-        None,
-    );
-    assert!(r.get("result").is_some(), "{r}");
-    assert!(
-        !fx.runs().iter().any(|r| r.argv[0] == "inspect"),
-        "with exec_into_privileged = true the target is not inspected"
-    );
+    let calls = |container: &str| {
+        [
+            (
+                "docker.exec",
+                json!({"container": container, "argv": ["true"]}),
+            ),
+            ("docker.logs", json!({"container": container, "tail": 1})),
+            ("docker.container_inspect", json!({"container": container})),
+            ("docker.container_detail", json!({"container": container})),
+        ]
+    };
+    for (container, role) in [
+        ("web-1", tenant(&["other"], true)),
+        ("priv-1", tenant(&["web"], true)),
+    ] {
+        for (method, params) in calls(container) {
+            fx.clear_log();
+            let (_, _, r) = fx.call_in(method, as_role(params, &role), None);
+            assert_eq!(err_kind(&r), "denied", "{method} {container}: {r}");
+            assert_eq!(
+                r["error"]["data"]["rule"], "tenant_scope",
+                "{method} {container}"
+            );
+            assert!(
+                fx.runs().iter().all(|r| r.argv[0] == "ps"),
+                "{method} {container}: {:?}",
+                fx.runs()
+            );
+        }
+    }
+    let own = tenant(&["web"], false);
+    for (method, params) in calls("web-1") {
+        let (_, _, r) = fx.call_in(method, as_role(params, &own), None);
+        assert!(r.get("result").is_some(), "tenant {method}: {r}");
+    }
+    for (method, params) in calls("priv-1") {
+        let (_, _, r) = fx.call_in(method, params, None);
+        assert!(r.get("result").is_some(), "admin {method}: {r}");
+    }
 }
 
 /// A container that is not in privileged mode but reaches the host another
 /// way (a listed capability, host networking, a device, a writable bind of
 /// `/etc` or beneath `/root`) is privileged too: `container_inspect` says so, and
-/// `exec_into_privileged = false` refuses an exec into it.
+/// a tenant without `exec_privileged` is refused an exec into it.
 #[test]
-fn exec_refuses_every_privileged_shape_under_the_policy() {
-    let Some(fx) = Fx::new(false) else { return };
+fn exec_refuses_every_privileged_shape_to_a_tenant() {
+    let Some(fx) = Fx::new(true) else { return };
     let shapes = [
         (
             r#""bridge""#,
@@ -1416,7 +1508,10 @@ fn exec_refuses_every_privileged_shape_under_the_policy() {
         fx.clear_log();
         let r = fx.call(
             "docker.exec",
-            json!({"container": "web-1", "argv": ["true"]}),
+            as_role(
+                json!({"container": "web-1", "argv": ["true"]}),
+                &tenant(&["web"], false),
+            ),
         );
         assert_eq!(err_kind(&r), "denied", "{net} {caps} {devices} {source}");
         assert_eq!(r["error"]["data"]["rule"], "exec_into_privileged");
@@ -1425,12 +1520,12 @@ fn exec_refuses_every_privileged_shape_under_the_policy() {
 }
 
 /// A mount source behind a user-owned symlink cannot be judged: it is not
-/// called privileged, but `exec_into_privileged = false` refuses it with
-/// its own reason, and `true` allows it.
+/// called privileged, but a tenant without `exec_privileged` is refused an
+/// exec into it with its own reason, and one with it is not.
 #[test]
 fn an_unjudgeable_mount_is_reported_not_privileged() {
     for allow in [false, true] {
-        let Some(fx) = Fx::new(allow) else { return };
+        let Some(fx) = Fx::new(true) else { return };
         std::os::unix::fs::symlink("/etc", fx.path("fx/link")).unwrap();
         let source = fx.path("fx/link/x").display().to_string();
         std::fs::write(
@@ -1446,7 +1541,10 @@ fn an_unjudgeable_mount_is_reported_not_privileged() {
         assert_eq!(ok(&r)["unjudged_mounts"], json!([source]));
         let (_, _, r) = fx.call_in(
             "docker.exec",
-            json!({"container": "web-1", "argv": ["true"]}),
+            as_role(
+                json!({"container": "web-1", "argv": ["true"]}),
+                &tenant(&["web"], allow),
+            ),
             None,
         );
         if allow {
@@ -2452,11 +2550,50 @@ fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
     assert!(oneshot_runs(&fx).is_empty());
 }
 
-/// A granted privileged service, or one granted the host's network, is
-/// still a privileged container: under `exec_into_privileged: false` no
-/// command runs in it.
+/// A tenant reaches only its own projects: compose config, run, build,
+/// oneshot and ps on another project are `denied` with rule `tenant_scope`
+/// before docker is asked anything. Inside its projects, and for an admin,
+/// they run.
 #[test]
-fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
+fn compose_ops_confine_a_tenant_to_its_projects() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let calls = [
+        ("compose.config", json!({"project": "web"})),
+        ("compose.run", json!({"project": "web", "verb": "up"})),
+        ("compose.build", json!({"project": "web"})),
+        (
+            "compose.oneshot",
+            json!({"project": "web", "service": "web", "argv": ["id"]}),
+        ),
+        ("compose.ps", json!({"project": "web"})),
+    ];
+    for role in [tenant(&["other"], true), tenant(&[], true)] {
+        for (method, params) in &calls {
+            fx.clear_log();
+            let (_, _, r) = fx.call_in(method, as_role(params.clone(), &role), None);
+            assert_eq!(err_kind(&r), "denied", "{method} {role}: {r}");
+            assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{method}");
+            assert_eq!(r["error"]["data"]["target"], "web", "{method}");
+            assert!(fx.runs().is_empty(), "{method}: {:?}", fx.runs());
+        }
+    }
+    for role in [tenant(&["web"], false), json!("admin")] {
+        for (method, params) in &calls {
+            let (_, _, r) = fx.call_in(method, as_role(params.clone(), &role), None);
+            assert!(r.get("result").is_some(), "{method} {role}: {r}");
+        }
+    }
+}
+
+/// A granted privileged service, or one granted the host's network, is
+/// still a privileged container: for a tenant without `exec_privileged` no
+/// command runs in it, whatever the node policy says; a tenant with it, and
+/// an admin, run.
+#[test]
+fn oneshot_of_a_privileged_service_follows_the_role() {
     let cases: [(&str, &str, Value); 3] = [
         ("privileged: true", "privileged", json!(true)),
         ("host_network: true", "network_mode", json!("host")),
@@ -2467,12 +2604,19 @@ fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
             json!([{"command": ["true"], "privileged": true}]),
         ),
     ];
-    for ((grant, key, value), allowed) in cases
+    let roles = [
+        (tenant(&["web"], false), false),
+        (tenant(&["web"], true), true),
+        (json!("admin"), true),
+    ];
+    for ((grant, key, value), (role, allowed)) in cases
         .iter()
-        .flat_map(|c| [false, true].map(|a| (c.clone(), a)))
+        .flat_map(|c| roles.clone().map(|r| (c.clone(), r)))
     {
         let grant = format!("compose:\n  grants:\n    web/web:\n      {grant}\n");
-        let Some(fx) = Fx::with_policy(allowed, &grant) else {
+        // The policy key is not read: it allows what the role refuses, and
+        // forbids what the role allows.
+        let Some(fx) = Fx::with_policy(!allowed, &grant) else {
             return;
         };
         if !fx.locks_ok {
@@ -2484,7 +2628,10 @@ fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
         fx.set_config(cfg.to_string());
         let r = fx.call(
             "compose.oneshot",
-            json!({"project": "web", "service": "web", "argv": ["id"]}),
+            as_role(
+                json!({"project": "web", "service": "web", "argv": ["id"]}),
+                &role,
+            ),
         );
         if allowed {
             assert_eq!(ok(&r)["exit_code"], 4, "{r}");

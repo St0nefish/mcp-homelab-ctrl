@@ -370,8 +370,10 @@ the run with a timeout (default 60 s, at most 3600 s) and an output cap on
 stdout and stderr together (default 1 MiB, at most 16 MiB). At either bound the
 helper kills the process group of the `docker exec` client, not the command
 dockerd started in the container, which may keep running. The helper execs
-into a privileged container (root on the host) unless the node policy sets
-`exec_into_privileged = false`; the default is `true` (§8). The call is not
+into a privileged container (root on the host) for an admin, and for a tenant
+only when its allowance carries `exec_privileged` (§8). A tenant reaches only
+a container whose compose project label names one of its projects (`denied`,
+rule `tenant_scope`); so do `docker.logs` and the container inspects. The call is not
 flagged for approval by default (§6) and requires `reason`. The audit row (local to the
 server) records the container, the argv (cut to 1 KiB), the exit code, the
 duration and the stdout and stderr sizes; the changelog entry (git-tracked)
@@ -413,9 +415,9 @@ service behind a profile is addressable and its profiles are enabled for the
 run. Under the project's EX lock the helper runs the pre-check and renders the
 project as this run would, and the bind check (§8.5) and the compose
 capability check (§8.6) judge it exactly as for `up`: any violation is
-`bind_denied` and nothing runs. With `exec_into_privileged = false` the
-rendered service is judged as `docker.exec` judges a container (§8) and a
-privileged one is refused. Then it runs `docker compose run --rm --no-deps -T
+`bind_denied` and nothing runs. For a tenant whose allowance lacks
+`exec_privileged` the rendered service is judged as `docker.exec` judges a
+container (§8) and a privileged one is refused; an admin's is not judged. Then it runs `docker compose run --rm --no-deps -T
 --pull never --name <its own> [-u <user>] [-w <workdir>] -- <service>
 <argv…>`: every flag is static or a typed value; no volume, port, env,
 entrypoint, label, build, detach, TTY or privilege flag is representable, so
@@ -686,11 +688,11 @@ self identity is configured; without it nothing distinguishes the server's
 container from any other, and startup logs a warning saying so. Exec also
 reaches a privileged container (privileged mode, host namespaces, a listed
 capability, a device, the docker socket or a writable bind of a sensitive host
-directory, §8), which is root on the node, on every node whose policy leaves
-`exec_into_privileged` at its default, `true`. The tool carries no approval
+directory, §8), which is root on the node, for an operator session (admin) and
+for a grant whose allowance carries `exec_privileged`. The tool carries no approval
 flag by default, so the controls on exec are `require_reason`, exact-name
-resolution, the self-target refusal, `exec_into_privileged`, the grant's
-scope and the output scrub (§4.4), not a prompt. A grant reaches exec only through
+resolution, the self-target refusal, the tenant's `exec_privileged` and project
+confinement (`tenant_scope`), the grant's scope and the output scrub (§4.4), not a prompt. A grant reaches exec only through
 a container, a project or a root rule; a node rule listing `docker.exec` is refused
 when a spec is created or replaced, and one a stored grant carries authorizes
 nothing.
@@ -701,7 +703,7 @@ definition renders it: its mounts, secrets, env and capabilities, which the bind
 and capability checks have already admitted for `up`. Its controls are those of
 exec: `require_reason`, exact-name resolution, the self-target refusal (the
 server's own project, whose services mount the token secret),
-`exec_into_privileged` applied to the rendered service, the grant's scope (a
+a tenant's `exec_privileged` applied to the rendered service, the grant's scope (a
 project or a root rule, never a container or a node rule) and the output scrub,
 not a prompt. A caller who may write the project's compose file can already
 change what `up` runs; the one-shot adds no flag that widens the service.
@@ -1207,12 +1209,13 @@ is root-owned and every directory above it is root-owned and not group- or
 other-writable), in which case it is followed and the real path is judged.
 `$`-interpolated paths cannot be judged beforehand and are refused.
 
-**Exec into a privileged container.** `exec_into_privileged` defaults to
-`true`: unless a node's policy sets it to `false`, `docker.exec` runs in a
-privileged container like any other, and a command there is root on the host.
-With `false`, `docker.exec` into a privileged container, or into one with a
-mount whose reach to the docker socket cannot be judged, is refused (`denied`,
-rule `exec_into_privileged`). The helper judges a container privileged
+**Exec into a privileged container.** The caller's role decides. For an admin,
+`docker.exec` runs in a privileged container like any other, and a command
+there is root on the host. For a tenant whose allowance lacks
+`exec_privileged`, `docker.exec` into a privileged container, or into one with
+a mount whose reach to the docker socket cannot be judged, is refused
+(`denied`, rule `exec_into_privileged`); with `exec_privileged` it runs. The
+node policy's `exec_into_privileged` key is not read for this. The helper judges a container privileged
 (`docker::parse::container_inspect_with`, from `docker inspect`) when any of
 these holds:
 
@@ -1690,7 +1693,7 @@ unless marked unverified.
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |
 | Compose capabilities | Done. `compose::content::check` refuses `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption unless a `compose.grants` entry for that `project/service` lists them (`gpu` for any device, `devices` for exact CDI names), with an optional pinned image that each run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pull_pins`); `content::volumes` and `content::networks` judge the existing volumes and networks that are not the project's own (`volumes`, `networks` grant lists; the node-level `compose.networks` list for networks any service may join); `start`/`restart` refuse a `stale_container`; `hlctrl policy audit` lists capability refusals as ungrantable and drafts no `compose` section. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
-| Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, with `exec_into_privileged: false`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
+| Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |
 | Pre-operation snapshots | Done for the file tools and the secret write tools (`homelab_secret_set`, `_generate`, `_copy`; `files::snapshot::capture_pre_write`): fail-closed, `Ok(None)` only when there is nothing to snapshot. Not taken for dataset operations, `homelab_compose` or `homelab_compose_remove`. No `RecoveryProof` type exists. Each ZFS `pre-` snapshot inherits the `dredge:ttl` its dataset sets or inherits, and is otherwise created with its own (`snapshots.pre_ttl`, default `14d`; btrfs snapshots carry none); one taken by `homelab_snapshot_create` / `hlctrl snapshot-create` with `ttl` is stamped with that instead (unit-tested with a fake `zfs`; the VM suite checks the stamp on real ZFS). `fs-dredge` lives in a separate repo; whether it reads the per-snapshot property is not verified here. |
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |

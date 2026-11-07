@@ -336,6 +336,13 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Leave the host's `/run/secrets` alone; a project's secrets are in its `secrets/` \
              and set with `homelab_secret_set`.",
         ),
+        // Only a tenant (a grant token) is refused this: an admin is never
+        // confined to projects.
+        "tenant_scope" => h(
+            "refusals",
+            "Work only in the projects your grant names; another project needs a grant that \
+             covers it, which only the owner issues.",
+        ),
         "block_paths" | "allow_paths" => h(
             "refusals",
             "Choose a path inside the project; the node policy that refused this one is changed \
@@ -453,6 +460,7 @@ mod tests {
         "run_secrets",
         "block_paths",
         "allow_paths",
+        "tenant_scope",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each

@@ -48,29 +48,33 @@ const SECRET_FILE_MODE: u32 = 0o400;
 const ENV_FILE_MODE: u32 = 0o600;
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
+    // A tenant reaches only its own projects' secrets (`tenant_scope`), both
+    // ends of a copy, checked before any path is resolved.
     let r = rt.clone();
     d.register::<SecretSet, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         set(&r, ctx, p)
     });
     let r = rt.clone();
     d.register::<SecretEnvKeys, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         env_keys_op(&r, p)
     });
     let r = rt.clone();
     d.register::<SecretEnvSet, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         env_set(&r, ctx, p)
     });
     let r = rt.clone();
     d.register::<SecretGenerate, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        Caller::of(&p.role).require_project(&p.project)?;
         generate(&r, ctx, p)
     });
     let r = rt.clone();
     d.register::<SecretCopy, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.from.project)?;
+        caller.require_project(&p.to.project)?;
         copy(&r, ctx, p)
     });
 }

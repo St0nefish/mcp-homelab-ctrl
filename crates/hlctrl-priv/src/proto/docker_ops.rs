@@ -718,8 +718,8 @@ pub struct ContainerInspect {
     pub privileged: bool,
     /// Mount sources whose reach to the daemon socket could not be judged
     /// (an untrusted symlink on the way, an I/O error), §10.6. Not counted
-    /// as privileged; `docker.exec` refuses them under
-    /// `exec_into_privileged = false`.
+    /// as privileged; `docker.exec` refuses them to a tenant whose allowance
+    /// lacks `exec_privileged`.
     #[serde(default)]
     pub unjudged_mounts: Vec<String>,
     /// The `com.docker.compose.*` labels only.

@@ -342,6 +342,13 @@ grant as sharing the host's.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
+- Exec (`homelab_docker_exec`) and one-shots (`homelab_compose_run`) into a privileged
+  container or service (privileged mode, the host's pid or network namespace, a
+  privileged capability, a device, a docker socket, a writable bind of a host system
+  directory) depend on the caller. An operator session (admin) runs them. A grant token
+  (tenant) is refused (`denied`, rule `exec_into_privileged`) unless its grant allows
+  exec into privileged containers; ask the owner for that grant rather than working
+  around it.
 - The MCP server's own project cannot be operated on (`self_target`): no compose
   operation, exec, one-shot, secret write or file change reaches it, and its `secrets/`
   cannot be read. Change it on its node directly.
@@ -369,6 +376,7 @@ document that explains it.
 |---|---|---|
 | `helper` / `bind_denied` | The bind policy or the capability check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`. | Fix every listed mount per **bind-mounts**, and every `capability` entry per **capabilities**. |
 | `denied` | The path guard or secrets floor refused the path. `rule` says which. | Use the tool the rule names (`homelab_secret_set` for `secrets/`); do not try another route to the same path. |
+| `denied`, rule `tenant_scope` | Grant tokens (tenant) only: the project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. An operator session (admin) is never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. |
 | `stale_read` | The file changed since your read. | Read again, redo the edit. |
 | `locked` | Another operation holds the project lock. `holders` names it. | Wait and retry. |

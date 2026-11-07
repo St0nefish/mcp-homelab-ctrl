@@ -454,24 +454,46 @@ async fn helper_docker_exec_argv_is_never_options() {
 }
 
 /// `docker.exec` into a privileged container is `denied` with rule
-/// `exec_into_privileged` under the suite's policy
-/// (`exec_into_privileged = false`), and runs nothing (§10.6).
+/// `exec_into_privileged` for a tenant whose allowance lacks
+/// `exec_privileged`, and runs nothing; the suite policy's
+/// `exec_into_privileged = false` is not read, so an admin runs the command
+/// (§10.6).
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_refuses_exec_into_a_privileged_container() {
     let client = helper::client();
-    let c = GuestContainer::start("execpriv", "--privileged");
+    // Labelled as a compose project's container, so the tenant's project
+    // confinement (`tenant_scope`) admits it and only the privileged check
+    // decides.
+    let project = unique("execpriv");
+    let c = GuestContainer::start(
+        "execpriv",
+        &format!("--privileged --label com.docker.compose.project={project}"),
+    );
     let marker = format!("/tmp/{}", unique("ran"));
+    let ran = || {
+        crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0)).status
+            == 0
+    };
     let e = exec(
         &client,
-        json!({"container": c.0, "argv": ["touch", marker]}),
+        json!({"container": c.0, "argv": ["touch", marker],
+               "role": {"tenant": {"projects": [project]}}}),
     )
     .await
-    .expect_err("a privileged target");
+    .expect_err("a privileged target, for a tenant");
     expect_denied(&e, "exec_into_privileged");
-    let ran = crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0));
-    assert_ne!(ran.status, 0, "the command never ran");
+    assert!(!ran(), "the tenant's command never ran");
+
+    let (r, _) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["touch", marker], "role": "admin"}),
+    )
+    .await
+    .expect("an admin execs into a privileged container");
+    assert_eq!(r.exit_code, 0);
+    assert!(ran(), "the admin's command ran");
 }
 
 /// `compose.run up` of a project binding `/etc`, of one binding its own

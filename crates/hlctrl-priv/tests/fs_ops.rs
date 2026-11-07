@@ -1601,6 +1601,92 @@ fn secret_copy_inside_a_session_needs_both_project_locks() {
     );
 }
 
+/// A tenant reaches only the secrets of its own projects: every `secret.*`
+/// op on another project, and a copy unless it holds both ends, is
+/// `denied` with rule `tenant_scope` and touches nothing. An admin is not
+/// confined.
+#[test]
+fn secret_ops_confine_a_tenant_to_its_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    second_project(&fx, "seerr");
+    mkdir(&fx.path("apps/web/secrets"), 0o700);
+    std::fs::write(fx.path("apps/web/secrets/pw"), b"CANARY").unwrap();
+    std::fs::write(fx.path("apps/web/secrets/app.env"), b"K=CANARY\n").unwrap();
+    let tenant = |projects: &[&str]| json!({"tenant": {"projects": projects}});
+    let denied = |r: &Value, what: &str| {
+        assert_eq!(kind(r), "denied", "{what}: {r}");
+        assert_eq!(data(r, "rule"), "tenant_scope", "{what}: {r}");
+    };
+
+    let outsider = tenant(&["seerr"]);
+    let r = response(&fx.call_stream(
+        "secret.set",
+        json!({"project": "web", "name": "new", "expect": {"absent": true}, "role": outsider}),
+        "content",
+        b"x",
+    ));
+    denied(&r, "set");
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "app.env", "role": outsider}),
+    );
+    denied(&r, "env_keys");
+    let r = response(&fx.call_stream(
+        "secret.env_set",
+        json!({"project": "web", "name": "app.env", "key": "K", "role": outsider}),
+        "value",
+        b"y",
+    ));
+    denied(&r, "env_set");
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "web", "name": "new", "bytes": 24, "alphabet": "base64url", "role": outsider}),
+    );
+    denied(&r, "generate");
+    assert!(!fx.path("apps/web/secrets/new").exists());
+    assert_eq!(
+        std::fs::read(fx.path("apps/web/secrets/app.env")).unwrap(),
+        b"K=CANARY\n"
+    );
+
+    // A copy needs both ends: holding either one alone is not enough.
+    let copy = |role: Value| {
+        let out = exchange(
+            fx.server(),
+            &req(
+                1,
+                "secret.copy",
+                json!({"from": {"project": "web", "name": "pw"},
+                       "to": {"project": "seerr", "name": "pw"}, "role": role}),
+            ),
+        );
+        for line in &out {
+            assert!(!line.to_string().contains("CANARY"), "value leaked: {line}");
+        }
+        response(&out)
+    };
+    denied(&copy(tenant(&["seerr"])), "copy, source outside");
+    denied(&copy(tenant(&["web"])), "copy, destination outside");
+    assert!(!fx.path("apps/seerr/secrets/pw").exists());
+
+    // Inside its projects a tenant is served as an admin is.
+    let r = fx.call(
+        "secret.env_keys",
+        json!({"project": "web", "name": "app.env", "role": tenant(&["web"])}),
+    );
+    assert_eq!(result(&r)["keys"], json!(["K"]), "{r}");
+    let r = copy(tenant(&["seerr", "web"]));
+    assert_eq!(result(&r)["created"], true, "{r}");
+    let r = fx.call(
+        "secret.generate",
+        json!({"project": "seerr", "name": "tok", "bytes": 24, "alphabet": "base64url"}),
+    );
+    assert_eq!(result(&r)["created"], true, "admin: {r}");
+}
+
 #[test]
 fn project_mutations_take_the_project_lock() {
     let Some(fx) = Fx::new() else { return };

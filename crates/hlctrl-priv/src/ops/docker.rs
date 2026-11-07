@@ -15,7 +15,7 @@ use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
-    ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
+    ContainerDetail, ContainerInspect, ContainerParams, ContainerRef, ContainerRow, DfResult,
     DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
     DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX,
     EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
@@ -35,26 +35,18 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<DockerPs, _>(move |_ctx, p| ps(&r, &p));
     let r = rt.clone();
     d.register::<DockerContainerInspect, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
-        container_inspect(&r, &p)
+        container_inspect(&r, &Caller::of(&p.role), &p)
     });
     let r = rt.clone();
     d.register::<DockerContainerDetail, _>(move |_ctx, p| {
-        let _caller = Caller::of(&p.role);
-        container_detail(&r, &p)
+        container_detail(&r, &Caller::of(&p.role), &p)
     });
     let r = rt.clone();
     d.register::<DockerImageInspect, _>(move |_ctx, p| image_inspect(&r, &p));
     let r = rt.clone();
-    d.register::<DockerLogs, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        logs(&r, ctx, &p)
-    });
+    d.register::<DockerLogs, _>(move |ctx, p| logs(&r, ctx, &Caller::of(&p.role), &p));
     let r = rt.clone();
-    d.register::<DockerExec, _>(move |ctx, p| {
-        let _caller = Caller::of(&p.role);
-        exec(&r, ctx, &p)
-    });
+    d.register::<DockerExec, _>(move |ctx, p| exec(&r, ctx, &Caller::of(&p.role), &p));
     let r = rt.clone();
     d.register::<DockerImagePrune, _>(move |_ctx, p| image_prune(&r, &p));
     let r = rt.clone();
@@ -80,13 +72,34 @@ fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError
         .collect())
 }
 
-fn container_inspect(rt: &Runtime, p: &ContainerParams) -> Result<ContainerInspect, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+/// The container `container` names, resolved, once `caller` may touch it:
+/// a tenant only a container whose compose project label names one of its
+/// projects (`denied`, rule `tenant_scope`).
+fn resolve_for(
+    rt: &Runtime,
+    caller: &Caller,
+    container: &ContainerRef,
+) -> Result<docker::PsEntry, HelperError> {
+    let found = docker::resolve_container(&rt.programs, container)?;
+    caller.require_container_project(found.row.project.as_deref(), found.id.as_str())?;
+    Ok(found)
+}
+
+fn container_inspect(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerParams,
+) -> Result<ContainerInspect, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
     docker::inspect(&rt.programs, &found.id)
 }
 
-fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+fn container_detail(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerParams,
+) -> Result<ContainerDetail, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
     let mut detail = docker::inspect_detail(&rt.programs, &found.id)?;
     if !detail.env.is_empty() {
         let secret_names = found
@@ -212,9 +225,10 @@ fn logs_result(
 fn logs(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
+    caller: &Caller,
     p: &LogsParams,
 ) -> Result<LogsResult, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let found = resolve_for(rt, caller, &p.container)?;
     let c = logs_cmd(docker::docker(&rt.programs)?, p, &found.id)?;
     logs_result(&c, c.stream(ctx, &logs_options()))
 }
@@ -252,20 +266,22 @@ pub fn exec_cmd<'a>(
 fn exec(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
+    caller: &Caller,
     p: &ExecParams,
 ) -> Result<ExecResult, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let found = resolve_for(rt, caller, &p.container)?;
     let program = docker::docker(&rt.programs)?;
     let c = exec_cmd(program, p, &found.id)?;
-    // §10.6: refuse a privileged target unless the policy allows it.
-    if !rt.policy.exec_into_privileged() {
+    // §10.6: a tenant whose allowance lacks `exec_privileged` is refused a
+    // privileged target; an admin is not.
+    if caller.refuses_privileged_exec() {
         let info = docker::inspect(&rt.programs, &found.id)?;
         if info.privileged {
             return Err(denied(
                 "exec_into_privileged",
                 found.id.as_str(),
                 format!(
-                    "container {} is privileged and this node's policy sets exec_into_privileged = false",
+                    "container {} is privileged and this caller's allowance lacks exec_privileged",
                     info.name
                 ),
             ));
@@ -275,7 +291,7 @@ fn exec(
                 "exec_into_privileged",
                 found.id.as_str(),
                 format!(
-                    "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this node's policy sets exec_into_privileged = false",
+                    "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this caller's allowance lacks exec_privileged",
                     info.name,
                     info.unjudged_mounts.join(", ")
                 ),

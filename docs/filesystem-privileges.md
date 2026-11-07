@@ -389,8 +389,9 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `compose.oneshot` (`homelab_compose_run`) in a new container of a compose service it
   resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
   calls the helper already makes as root. What the command can reach is the container's: in a privileged
-  container that is root on the node. The policy key `exec_into_privileged` (default
-  `true`) decides whether the helper execs into one; with `false` it refuses. The helper
+  container that is root on the node. The caller's role decides whether the helper execs
+  into one: for an admin it does, for a tenant only when its allowance carries
+  `exec_privileged` (otherwise `denied`, rule `exec_into_privileged`). The helper
   judges a container privileged, from `docker inspect`, when it runs in privileged mode,
   with `pid: host` or `network_mode: host`, with an added `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`
   capability, with any mapped device, with any mount of a docker socket or a directory
@@ -412,7 +413,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   It reads no other file for this.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge
-  the service, and with `exec_into_privileged: false` the rendered service is judged as
+  the service, and for a tenant without `exec_privileged` the rendered service is judged as
   `docker.exec` judges a container (`ops::compose::refuse_privileged_service`). Its output
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
