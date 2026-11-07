@@ -655,8 +655,9 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
   `ipc: none`), point `HOMELAB_MCP_SECRET_DIR` at a tmpfs mount; the server writes the key there
   itself, as `PUID`, so it needs no chown. `op` needs a writable `HOME`: the entrypoint sets it to
   `/home/hlctrl-mcp`, which it hands to `PUID:PGID`. Under `user:` the image's own uid has that
-  `HOME` already; another uid has no passwd entry, so `HOME` is `/`, `op` cannot write its config
-  directory and the startup fetch stops the server.
+  `HOME` already; another uid has no passwd entry, so `HOME` is `/`. The server does not hand `op`
+  that `HOME` (an unset, empty or `/` `HOME` is replaced by the system temp directory), so the
+  fetch itself still runs; such a uid is nonetheless unusable, since ssh refuses it (above).
 - **`policy.example.yaml`** is shaped by one deployment: its paths, project names and the
   `dredge:ttl` snapshot property (read by a separate tool, `fs-dredge`) are examples.
 - **`ssh_user`** in `nodes.yaml` is required but does not select the login; `HL_SSH_USER`
