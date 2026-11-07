@@ -63,10 +63,18 @@ covers; `down` needs a project or root rule); a node
 rule grants one on everything on the node, and only explicitly, except
 `docker.exec`, which a node rule never grants (only a container, a project
 or a root rule), and `compose.oneshot`, which only a project or a root rule
-grants. The helper
-knows nothing of grants: every control below still applies to a grant's
-calls unchanged, and a grant can do no more on a target than the same
-operation could for the operator. Grants are minted, revoked and updated
+grants. A grant's calls run as a tenant: every helper request carries a
+`tenant` role with the call's projects and the allowance the controller
+resolved from the authorization (DESIGN.md §6.1): the `compose` allowance of
+each of the grant's rules covering the project, narrowed by its `services`,
+plus `server.yaml` `shared` for the node, and `exec_privileged` from an exec
+rule that sets it. `shared` refuses every elevated item at load, so it
+cannot widen every grant to host root, and a grant's bind at or above a
+projects root is refused when the grant is written unless it sets
+`secret_mounts`. The helper does not act on the role yet (the helper plan's
+C2 onward, `docs/decisions/two-caller-roles-helper-plan.md`), so every control below still
+applies to a grant's calls unchanged, and a grant can do no more on a
+target than the same operation could for the operator. Grants are minted, revoked and updated
 only by an operator holding the OAuth scope `hlctrl:grants`, every
 tool call (operator or grant) leaves an audit row with its resolved target and
 decision, and a grant's spec can switch the §6 approval flag off or on per tool

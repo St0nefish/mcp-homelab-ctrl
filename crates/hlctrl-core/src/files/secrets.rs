@@ -700,7 +700,7 @@ pub async fn secret_set_matched(
     let snapshot = capture(
         &mut session,
         &entry,
-        resolved.caller,
+        resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
         &anchor,
@@ -1144,7 +1144,7 @@ pub async fn secret_copy_matched(
         runner,
         inv,
         cfg,
-        caller,
+        caller.clone(),
         from_matched,
         from.name,
         Operation::Read,
@@ -1245,7 +1245,7 @@ async fn pre_write_snapshot(
     capture(
         session,
         entry,
-        resolved.caller,
+        resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
         anchor,

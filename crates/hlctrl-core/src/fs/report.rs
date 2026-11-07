@@ -448,6 +448,7 @@ pub async fn build_storage_report(
             let user = user.clone();
             let docker_root = entry.docker_root.clone();
             let name = name.to_string();
+            let caller = caller.clone();
             // The guard of the node's own policy, as its helper reports it.
             // Reads are broad by default, so what this carries into the
             // report is the node's block list — a blocked subtree is hidden

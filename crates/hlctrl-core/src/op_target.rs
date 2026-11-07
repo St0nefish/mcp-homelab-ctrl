@@ -49,6 +49,13 @@ pub enum OpTarget {
         path: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         root: Option<String>,
+        /// The path relative to `root`, as the helper resolved it
+        /// (`PathRef.rel`); `None` when no root is known. What decides a
+        /// grant's project rule naming a root for a path in no project yet
+        /// (its directory's name is the first component). Not part of the
+        /// recorded shape: `path` already says where it is.
+        #[serde(skip)]
+        rel_in_root: Option<String>,
     },
     /// A ZFS dataset on a node, as the node's helper listed it (for a
     /// snapshot op, the snapshot's dataset; for a create, the parent the
@@ -109,6 +116,7 @@ impl fmt::Display for OpTarget {
                 project: Some(project),
                 path,
                 root,
+                ..
             } => write!(
                 f,
                 "path {path} (project {project}{}) on {node}",
@@ -119,12 +127,14 @@ impl fmt::Display for OpTarget {
                 project: None,
                 path,
                 root: Some(root),
+                ..
             } => write!(f, "path {path} (root {root}) on {node}"),
             OpTarget::Path {
                 node,
                 project: None,
                 path,
                 root: None,
+                ..
             } => write!(f, "path {path} on {node}"),
             OpTarget::Dataset { node, dataset } => write!(f, "dataset {dataset} on {node}"),
             OpTarget::Mountpoint { node, path } => write!(f, "mountpoint {path} on {node}"),
@@ -188,6 +198,7 @@ mod tests {
             project: Some("web".into()),
             path: "/srv/docker/web/compose.yaml".into(),
             root: None,
+            rel_in_root: None,
         };
         assert_eq!(
             p.to_string(),
@@ -210,6 +221,7 @@ mod tests {
             project: None,
             path: "/srv/work/runs/out.txt".into(),
             root: Some("work".into()),
+            rel_in_root: Some("runs/out.txt".into()),
         };
         assert_eq!(
             serde_json::to_value(&p).unwrap(),

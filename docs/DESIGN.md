@@ -180,12 +180,16 @@ On every managed node:
   with the projects the call is authorized for and an allowance
   (`docs/decisions/node-privileged-helper.md` §4.7). The CLI is always
   `admin`; `hlctrl-mcp` maps an operator principal to `admin` and a grant
-  principal to a tenant confined to the call's own projects (none for a
-  dataset, subvolume or root path outside a project) with an empty allowance,
-  never to `admin` (`Principal::caller_role`, carried on the `Authorized`
-  witness). `hlctrl_core::caller::CallerRole` threads that choice from each
-  edge to every params constructor; a code path that does not know its caller
-  does not compile. The helper decodes the role and does not yet judge on it:
+  principal to a tenant, never to `admin`. The tenant is confined to the
+  call's own projects (none for a dataset, subvolume or root path outside a
+  project) and carries the allowance resolved from the `Authorized` witness
+  (`role.rs`, §6.1): the `compose` allowances of the grant's rules covering
+  the call's project, plus `server.yaml` `shared` for the node. A request
+  made before any witness (discovery, the image check) carries a tenant with
+  an empty allowance (`Principal::caller_role`).
+  `hlctrl_core::caller::CallerRole` threads that choice from each edge to
+  every params constructor; a code path that does not know its caller does
+  not compile. The helper decodes the role and does not yet judge on it:
   both roles get the same behaviour.
 - **Node policy on the controller.** `PrivClient::policy()` fetches the node
   policy with `meta.policy_get`, re-validates it with the helper's own loader,
@@ -972,10 +976,31 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   they cover, with, for `up`, `start` and `rebuild`, the containers of every
   service the named ones depend on (read from the project's compose file,
   `compose_read::ServiceGraph`; a file it cannot follow refuses the call).
-  `homelab_compose_remove` needs a `project` or `root` rule. A project's
-  root is asked of its node only for a grant with a `root` rule listing the
-  op there (`HomelabServer::root_index`); a project whose root the helper
-  does not report in exactly one root is covered by no `root` rule.
+  `homelab_compose_remove` needs a `project` or `root` rule. A `project`
+  rule may name the project's `root`: it then covers the project only in
+  that root, and also the root's paths under the project's directory name,
+  so a grant can create a project that does not exist yet. A project's
+  root is asked of its node only for a grant with a rule naming a root (a
+  `root` rule, or a `project` rule with `root`) that lists the op there or
+  carries an allowance (`HomelabServer::root_index`); a project whose root
+  the helper does not report in exactly one root is covered by no such
+  rule.
+- **Two roles.** An operator's calls run as `admin`, a grant's as a
+  `tenant` (`docs/decisions/two-caller-roles.md`). Inside a project its
+  rules cover, a tenant may put anything in the compose content; what a
+  service uses outside its projects is admitted by its allowance. A rule on
+  a `project`, `root`, `container` or `node` target may carry a `compose`
+  allowance (the helper's `AllowanceFields`, optionally narrowed to some
+  `services`) and, when it lists `docker.exec` or `compose.oneshot`,
+  `exec_privileged`. `authorize` builds the witness's role from the
+  decision alone (`role::caller_for`): the union of the allowances of every
+  rule covering the subject's project, whatever ops those rules list, a
+  container rule's narrowed to its container's service, plus `server.yaml`
+  `shared` for the node (TOOLS.md, Configuration); a rule on another project
+  adds nothing. A
+  grant's `compose` bind at or above a projects root is refused when the
+  grant is written unless it sets `secret_mounts`. Nothing else in
+  `hlctrl-mcp` puts an allowance into a role.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
   the path guard: `HomelabServer::conceal`), is the same

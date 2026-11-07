@@ -133,9 +133,27 @@ a node's policy only when a refusal tells you to. Shared networks that every ser
 node joins (a reverse proxy's, an internet-access one) go in the node-level list
 `compose: {networks: [net-traefik, net-internet]}` (docker names), not in per-service grants.
 
-Optional `server.yaml`: absent, built-in defaults apply. It only sets `require_reason` per op
-or project and the Loki URL; unknown keys are parse errors ([`TOOLS.md`](TOOLS.md),
-Configuration).
+Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
+project, the Loki URL, and the `shared` set; unknown keys are parse errors
+([`TOOLS.md`](TOOLS.md), Configuration).
+
+`shared` is what every grant (a tenant) may use outside its projects without its spec naming
+it, per node or for all nodes. Put there the networks a new service behind the reverse proxy
+needs:
+
+```yaml
+shared:
+  nodes:
+    node1: {networks: [net-traefik, net-internet]}
+```
+
+It takes the allowance fields of a grant rule's `compose` ([`TOOLS.md`](TOOLS.md),
+`homelab_grant_create`). An elevated item (`privileged`, `host_network`, host namespaces,
+`security_opt`, `socket_proxy: write`, `secret_mounts`, `image`, a root-equivalent capability)
+refuses the whole file: grant it in the one grant that needs it. A node name not in the
+inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by it.
+Until the node helper acts on the caller's role, the node policy's own
+`compose: {networks: ...}` above still decides what a service may join.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
