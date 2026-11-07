@@ -409,8 +409,8 @@ scrub is best-effort: it does not catch output the command transformed
 project's `secrets/` directory, or an env var the controller did not name. Argv
 is not matched against an allowlist, so a command can still return a secret
 the scrub does not know. A container of the server's own compose
-project is refused (`self_target`) before the helper is asked (§6, *Reach of
-`homelab_docker_exec`*). A grant may carry `docker.exec` on a container, a
+project is refused for a tenant (`self_target`) before the helper is asked, and
+asks an admin's approval (§4.5; §6, *Reach of `homelab_docker_exec`*). A grant may carry `docker.exec` on a container, a
 project or a root rule, never a node rule.
 
 `homelab_compose_run` takes an argv to run inside a new container of one compose
@@ -441,51 +441,63 @@ dotenv file under `secrets/` assigns, and no controller-named variable (there is
 no container to read before the run). At a bound the helper kills the
 `docker compose run` client and then removes the one-off container by its name;
 when that removal fails the result says `container_left`. A project that is the
-server's own is refused (`self_target`) before the helper is asked. A grant may
+server's own is refused for a tenant (`self_target`) before the helper is asked,
+and asks an admin's approval (§4.5). A grant may
 carry `compose.oneshot` on a project or a root rule only: a container rule does
 not cover the new container, and a node rule is refused.
 
 ### 4.5 Self-targeting
 
-The MCP server must never run a compose operation against the compose project it
-runs in: recreating or stopping its container kills the process carrying out the
-operation and drops the changelog entry. The refusal is structural. Identity
-comes from server configuration (`HLCTRL_MCP_SELF_PROJECT` and
-`HLCTRL_MCP_SELF_NODE`), never from a request. `run_compose` compares every
-discovered match's project and node to it before resolving a single target, so
-an ambiguous result containing the server's own project is refused rather than
-disambiguated into it. It covers every `ComposeOperation` and fails with
-`self_target`. Redeploys go through a published release; the `hlctrl` CLI is the
-break-glass path and is not guarded.
+The calls that act on the compose project the MCP server runs in are guarded.
+Identity comes from server configuration (`HLCTRL_MCP_SELF_PROJECT`,
+`HLCTRL_MCP_SELF_NODE` and the optional `HLCTRL_MCP_SELF_SERVICE`), never from a
+request. The `hlctrl` CLI is not guarded: it is not the server.
 
-`docker.exec` is refused the same way, with the same identity: when the
-container `homelab_docker_exec` resolved belongs to the server's own project on
-its node, the call fails with `self_target` before any helper call, since a
-command there runs beside the server's credentials and secrets (§6, *Reach of
-`homelab_docker_exec`*).
-`compose.oneshot` is refused the same way when any project the name
-`homelab_compose_run` was given matches is the server's own on its node, and
-so are `secret.generate` and both sides of `secret.copy`
-(`homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_set`): the
-server's own `secrets/` hold its credentials, which no tool may copy out or
-overwrite. `homelab_secret_list` (names only) is not guarded this way.
+**Tenant.** Every guarded call is refused with `self_target` before the helper is
+asked. The compose tools, `homelab_compose_run` and the secret writes compare
+every discovered match's project and node to the identity before resolving a
+single target, so an ambiguous result containing the server's own project is
+refused rather than disambiguated into it. `homelab_docker_exec` is refused when
+the container it resolved belongs to the project; the file tools when the path
+they resolved lies in it.
 
-The file tools are refused the same way on the path they resolved, whoever
-calls and however the path was addressed (by service, or by `root` + `node`,
-which names no service): when the resolved path lies in the server's own
-project on its node, every mutating file op (`file.edit`, `file.write`,
-`file.attrs`, `file.remove`, `file.rename` on either side, `dir.create`,
-`dir.remove`) fails with `self_target` before the helper changes anything,
-since the project's compose file, `.env` and `secrets/` decide what the server
-runs with. A read (`file.read`, `file.list`) is refused there only inside
-`secrets/` (which the path guard refuses for every project as well). A
-mutating op on a root-addressed path on the server's own node fails closed when
-the node could not say which project encloses the path (`compose.discover`
-answered `unavailable`): the server's own project cannot be ruled out, so the
-call is refused with the helper's `unavailable` error, naming the path and the
-cause, and may be retried once discovery works. It fails closed the same way
-(`self_target`) when several projects claim the path's directory equally and
-one of them is the server's own.
+**Admin.** A guarded call resolved to the project asks for approval through the
+session's gate (trigger `approval.triggers.self_target`; §6), with one carve-out:
+
+- A lifecycle verb (`up`, `start`, `stop`, `restart`, `rebuild`, `kill`, `rm`,
+  and `down` and `rmi`, which act on the whole project) that touches the server's
+  own service is refused for every caller, approved or not. Stopping or
+  recreating the server's container kills the process carrying out the call; the
+  SSH channel then drops, and the helper kills the compose child when its peer
+  goes away (`ExecError::PeerGone`), which can leave the container removed. What
+  a verb touches is the services it names and, for `up`, `start` and `rebuild`,
+  their dependencies, read from the project's compose file (a file that cannot be
+  read refuses); no `services` means the whole project. Without
+  `HLCTRL_MCP_SELF_SERVICE` every lifecycle verb on the project is refused.
+  Redeploys go through a published release or `hlctrl compose` from a
+  workstation.
+- `pull`, and lifecycle verbs on the project's other services, ask.
+- `docker.exec` into one of its containers and `compose.oneshot` in one of its
+  services ask (one request with `exec_privileged` when that fires too): the
+  command runs with the server's credentials and secrets.
+- `secret.generate`, `secret.set` and either side of `secret.copy` ask: the
+  server's `secrets/` hold its credentials. `homelab_secret_list` (names only) is
+  not guarded.
+- Every mutating file op (`file.edit`, `file.write`, `file.attrs`,
+  `file.remove`, `file.rename` on either side, `dir.create`, `dir.remove`) on a
+  path in the project asks, however the path was addressed: the project's
+  compose file, `.env` and `secrets/` decide what the server runs with.
+
+**Both roles.** A read (`file.read`, `file.list`) inside the project's `secrets/`
+is refused (which the path guard refuses for every project as well); other reads
+are not guarded. A mutating file op on a root-addressed path on the server's own
+node fails closed when the node could not say which project encloses the path
+(`compose.discover` answered `unavailable`): the server's own project cannot be
+ruled out and an approval could not say what it approves, so the call is refused
+with the helper's `unavailable` error, naming the path and the cause, and may be
+retried once discovery works. It fails closed the same way (`self_target`) when
+several projects claim the path's directory equally and one of them is the
+server's own.
 
 ---
 
@@ -606,7 +618,8 @@ a mode from `server.yaml` `approval.tools` over the compiled-in table
   list of an interactive Claude Code session.
 - **`dynamic`** asks when a trigger fires: today `exec_privileged`, a
   `homelab_docker_exec` into a container the helper judges privileged
-  (`docker.container_inspect`, §8). The compose-content triggers
+  (`docker.container_inspect`, §8), and `self_target`, a call on the server's
+  own compose project (§4.5; it asks on an `always` tool too). The compose-content triggers
   (`new_network`, `new_bind`, `elevated`, `other`) and the privilege of a
   `homelab_compose_run` service need the rendered compose items the helper
   does not report yet; until then those calls are not asked about.
@@ -718,14 +731,15 @@ The token is delivered as a Docker secret, so the `run_secrets` floor rule (§7)
 covers file reads and compose-file reads of it.
 
 **Reach of `homelab_docker_exec`.** Exec reaches any container a caller is
-allowed to target except the `hlctrl-mcp` container, which mounts the token
-secret: a command run there could print it, and neither the floor rule nor
-the exec output scrub (which knows only the project's `secrets/` files and the
-env values the controller names) can be relied on to cover it. The server refuses a
-`docker.exec` whose resolved container belongs to its own compose project
-(`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`) with `self_target`, for
-every caller, before the helper is asked. The refusal holds only when that
-self identity is configured; without it nothing distinguishes the server's
+allowed to target. The `hlctrl-mcp` container mounts the token secret: a
+command run there could print it, and neither the floor rule nor the exec
+output scrub (which knows only the project's `secrets/` files and the env values
+the controller names) can be relied on to cover it. So a `docker.exec` whose
+resolved container belongs to the server's own compose project
+(`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`) is refused for a tenant
+with `self_target` before the helper is asked, and asks an admin's approval
+(trigger `self_target`, §4.5). The guard holds only when that self identity
+is configured; without it nothing distinguishes the server's
 container from any other, and startup logs a warning saying so. Exec also
 reaches a privileged container (privileged mode, host namespaces, a listed
 capability, a device, the docker socket or a writable bind of a sensitive host
@@ -743,8 +757,9 @@ nothing.
 compose service of a project the caller may target, as that service's
 definition renders it: its mounts, secrets, env and capabilities, which the bind
 and capability checks have already admitted for `up`. Its controls are those of
-exec: `require_reason`, exact-name resolution, the self-target refusal (the
-server's own project, whose services mount the token secret),
+exec: `require_reason`, exact-name resolution, the self-target guard (the
+server's own project, whose services mount the token secret: refused for a
+tenant, asked for an admin),
 `exec_into_privileged` applied to the rendered service, the grant's scope (a
 project or a root rule, never a container or a node rule) and the output scrub,
 not a prompt. A caller who may write the project's compose file can already
@@ -1742,7 +1757,7 @@ unless marked unverified.
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (`approval_unavailable`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7); trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); compose-content triggers and `homelab_compose_run` privilege not yet (they need the helper's rendered items); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
+| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (`approval_unavailable`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7); trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); trigger `self_target` (§4.5); compose-content triggers and `homelab_compose_run` privilege not yet (they need the helper's rendered items); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
 | Dataset destroy | Done for ZFS: preflight (twelve blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; overlay detection against a real overlay's mountinfo options (fixtures only); that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Sanoid configuration | Done in code, covered by unit tests over a fake `sanoid` and a VM-suite case against the guest's real sanoid (`helper_sanoid_get_set_remove_and_refusal`). `sanoid.get`, `sanoid.set`, `sanoid.remove` are off unless the node policy has `sanoid.config`, and refused on NixOS. They edit one dataset's section over a closed key set (`use_template`, `autosnap`, `autoprune`, `recursive`, `process_children_only`) behind a sha256 compare-and-swap and a check of the candidate by sanoid (`--take-snapshots --readonly` in a private directory; sanoid has no check-only flag), and replace the file atomically. `homelab_sanoid_get`, `_set`, `_remove` and `hlctrl sanoid` (`get`, `set`, `remove`); grantable on a dataset rule, a grant may set `use_template`, `autosnap` and `autoprune` only, and not on a section that already carries `recursive` or `process_children_only`. The mutations need sanoid 2.1.0 or newer. |
 | Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_compose` `kill` (one signal of a closed set to named services; nothing removed; VM suite case in `helper_compose_up_down`), `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; an operator's exec into a privileged container asks for approval (§6); changelog names the program only; grantable on container, project and root rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); `dredge:` is reserved. |
@@ -1755,5 +1770,5 @@ unless marked unverified.
 | Audit log | Done. One row per `tools/call` for every principal, written by `call_tool` from the decisions `authorize` noted, with the real reason of a refusal (`crates/hlctrl-mcp/src/audit.rs`); one per sidecar forge-request line (`POST /mcp/grant/sandbox-agent/log`). Read with `homelab_audit_list`. A failed write is logged with a running count and does not fail the call. Bounded by `AuditLimits`: retention age and row cap pruned hourly and on writes crossing a 1000-row stride; a grant's refused calls past a per-minute cap coalesced into one `audit/suppressed` row; a grant's forge-log lines past a per-minute allowance refused with 429. The state store recovers a lock poisoned by a panic (rolling back an open transaction, reconnecting if the connection is unusable). Covered by unit tests with an injected clock. Requires `HOMELAB_MCP_STATE_DIR`; without it nothing is audited. |
 | Infra-issue tools | Done. `homelab_infra_issue_file` and `_search` (`crates/hlctrl-mcp/src/infra_issue.rs`) over a Gitea REST client that follows no redirect; listed only with `HOMELAB_MCP_GITEA_URL`, `HOMELAB_MCP_GITEA_TOKEN` and `HOMELAB_MCP_INFRA_ISSUE_REPO` set. Grantable (`issue.infra_file`, `issue.infra_search`, global target), authorized before any request. Back-links are parsed against the configured instance, refused before any request unless they name the infra-issue repository or one of `HOMELAB_MCP_INFRA_ISSUE_BACKLINK_REPOS`, and fetched before use; a grant labels only nodes its rules name; labels are matched exactly and created when missing. Covered by unit tests against an in-process fake Gitea; **unverified against a live Gitea** (API behaviour of keyword search, label conflicts and token scopes). |
 | Policy keyed on the resolved project | Done. `require_reason` per-project overrides are looked up under the project discovery or the helper resolved, never the caller's `service` string, in every tool including `run_compose`. |
-| Self-target refusal | Done. `run_compose` returns `HlError::SelfTarget` for the configured self project on the self node, before any helper call; `homelab_docker_exec` (`HomelabServer::docker_exec_on`) does the same for a resolved container of that project. `homelab_compose_run` (`HomelabServer::oneshot_target`) does for any matched project that is it, and the secret writes (`HomelabServer::secret_project_target`: `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_set`) likewise. Every file tool checks the path it resolved (`HomelabServer::refuse_self_file`, from `file_targets` and its root-addressed form): mutating ops anywhere in the project, reads inside its `secrets/`. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set (startup then warns that compose and exec are unguarded, and does not refuse); the `hlctrl` CLI is not guarded. |
+| Self-target guard | Done (§4.5). Tenant: `HlError::SelfTarget` before any helper call, from `HomelabServer::compose_target`, `oneshot_target` and `secret_project_target` (any discovered match), `docker_exec_on` (the resolved container) and `self_file_gate` (the resolved path: mutating ops anywhere in the project). Admin: the same calls ask through `approve_self_target`, `approve_exec` and `approve_oneshot` (`Reason::SelfTarget`); `HomelabServer::self_compose_gate` refuses a lifecycle verb touching `HLCTRL_MCP_SELF_SERVICE` (every lifecycle verb while it is unset). Both: reads inside its `secrets/`. Inert until `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` are set (startup then warns that compose and exec are unguarded, and does not refuse); the `hlctrl` CLI is not guarded. |
 | Program paths on live nodes | **Unverified** on live nodes: the compiled-in candidate paths and the docker compose plugin location for root. The VM suite verifies them on an Ubuntu guest only. |

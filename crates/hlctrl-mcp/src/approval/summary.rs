@@ -42,6 +42,10 @@ fn reason_line(r: &Reason) -> String {
             "the command runs in container {}, which is privileged: root-equivalent on the node",
             quoted(&serde_json::Value::String(container.clone()))
         ),
+        Reason::SelfTarget { what } => format!(
+            "it acts on this server's own compose project: {}",
+            escape_line(what)
+        ),
     }
 }
 

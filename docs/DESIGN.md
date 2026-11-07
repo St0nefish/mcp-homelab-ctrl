@@ -653,19 +653,20 @@ tool's mode asks:
   `homelab_file_rename` / `homelab_file_remove` —
   guarded edit, whole-file write or create (or, `kind: dir`, a directory), owner/group/mode change, rename,
   directory creation and removal under a node's policy roots. Writes are in place and keep the
-  file's owner, group and mode unless explicitly changed. A path that resolves
-  into the server's own project is refused (`self_target`), however it was
-  addressed.
+  file's owner, group and mode unless explicitly changed. A change to a path
+  that resolves into the server's own project, however it was addressed, is
+  refused for a tenant (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
-  never replaced whole. The server's own project is refused (`self_target`).
+  never replaced whole. The server's own project is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
   node's helper draws, or one service's secret copied to another's on the
   same node by the helper; the value never leaves the node. Both are
   grantable; a copy needs both projects in scope and is never on a `node`
-  rule. The server's own project, on either side, is refused
-  (`self_target`).
+  rule. The server's own project, on either side, is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
   `sharenfs` is in the set, with a closed option grammar, for the operator
@@ -695,8 +696,9 @@ tool's mode asks:
   running container resolved through discovery by exact name, bounded by a
   helper-side timeout and output cap; not undoable. Unflagged: the helper
   scrubs known secret values (the project's `secrets/` files, container env
-  values the controller names) from the output, best-effort. The server's own container
-  is refused (`self_target`) when the self identity is configured. Its
+  values the controller names) from the output, best-effort. When the self
+  identity is configured, the server's own container is refused for a tenant
+  (`self_target`) and asks an admin's approval (§6.5). Its
   changelog entry names the container and the program only. Grantable on a
   container, project or root rule, never a node rule.
 - `homelab_compose_run` — an argv array run in a new container of one compose
@@ -705,8 +707,9 @@ tool's mode asks:
   name and the service by the helper against the project's own config. The
   service definition passes the bind and capability checks of `up` first;
   bounded, scrubbed and recorded as `homelab_docker_exec` is, the helper
-  removing a killed run's container. The server's own project is refused
-  (`self_target`). Grantable on a project or root rule only.
+  removing a killed run's container. The server's own project is refused for
+  a tenant (`self_target`) and asks an admin's approval (§6.5). Grantable on a
+  project or root rule only.
 - `homelab_changelog_add` — a git write (direct push to the changelog branch)
   rather than an infra mutation. No approval flag: entries are append-only,
   git-tracked and revertible, so a bad one is corrected rather than gated.
@@ -1252,6 +1255,18 @@ operator stays in the loop through §6.2. See
     declaring itself a flag-honouring client (`clientInfo.name` is
     self-declared) can drive the `always` tools unasked. Mapping its OAuth
     `client_id` to a gate in `approval.gate.clients` removes that choice.
+- **Self-targeting.** The server knows its own compose project from
+  configuration (`HLCTRL_MCP_SELF_PROJECT`, `HLCTRL_MCP_SELF_NODE`, and the
+  optional `HLCTRL_MCP_SELF_SERVICE`), never from a request. A tenant's call on
+  it (compose, exec, one-shot, secret writes, file changes) is refused
+  (`self_target`). An admin's asks for approval (trigger `self_target`, §6.2):
+  the owner may change the server's own files and secrets as they would by ssh.
+  A lifecycle verb that touches the server's own service stays refused for
+  every caller, and every lifecycle verb on the project does while the service
+  is unset: the server would be killed mid-call, its SSH channel would drop,
+  and the helper would kill compose half-way. The owner redeploys it with
+  `hlctrl compose` or by release. Reads of its `secrets/` are refused for both
+  (`docs/operation-safety-architecture.md` §4.5).
 - There is no read-only docker-socket-proxy: write verbs (restart/deploy) are
   required, and the helper exposes no docker passthrough. `docker.exec` is not
   one: it runs an argv in a resolved container only, with no flag that widens it;

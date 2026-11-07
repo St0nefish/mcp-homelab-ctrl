@@ -514,8 +514,19 @@ Notes:
   limit, which must not be lower.
 - `HOMELAB_MCP_STATE_DIR` enables grants, the audit log and the `/mcp/grant` route; leave it
   unset if you do not need them.
-- Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither) to protect the
-  server's own compose project from being stopped through its own tools.
+- Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither), and
+  optionally `HLCTRL_MCP_SELF_SERVICE` (the compose service the server runs as, e.g. `mcp`),
+  to guard the server's own compose project. One of the pair alone, or the service without
+  them, stops startup; neither set, startup only warns. Per role:
+  - **tenant:** every call on the project (compose, exec, one-shot, secret writes, file
+    changes) is refused (`self_target`).
+  - **admin:** those calls ask for approval (trigger `approval.triggers.self_target`),
+    except a lifecycle verb (`up`, `start`, `stop`, `restart`, `rebuild`, `kill`, `rm`,
+    `down`, `rmi`) that touches the server's own service, which stays refused: the server
+    would kill itself mid-call and the helper would kill compose half-way. Without
+    `HLCTRL_MCP_SELF_SERVICE` every lifecycle verb on the project is refused; `pull` still
+    asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
+  - **both:** reads of the project's `secrets/` are refused.
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
 - A tool response is a `text/event-stream` held open for as long as the call runs (minutes

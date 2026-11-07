@@ -132,6 +132,9 @@ pub enum Reason {
     AlwaysTool,
     /// `exec_privileged`: the command runs in a privileged container.
     ExecPrivileged { container: String },
+    /// `self_target`: the call acts on this server's own compose project;
+    /// `what` says how, in the server's words.
+    SelfTarget { what: String },
 }
 
 impl Reason {
@@ -140,6 +143,7 @@ impl Reason {
         match self {
             Reason::AlwaysTool => "always_tool",
             Reason::ExecPrivileged { .. } => "exec_privileged",
+            Reason::SelfTarget { .. } => "self_target",
         }
     }
 
@@ -149,6 +153,7 @@ impl Reason {
             Reason::ExecPrivileged { container } => {
                 json!({"kind": self.kind(), "container": container})
             }
+            Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
         }
     }
 }
@@ -242,6 +247,12 @@ tokio::task_local! {
 /// Run `fut` as the call `ctx` describes.
 pub async fn scope<F: std::future::Future>(ctx: Arc<CallCtx>, fut: F) -> F::Output {
     CALL.scope(ctx, fut).await
+}
+
+/// The tool of the call being served (the held call's, on a replay);
+/// `None` outside a call.
+pub fn current_tool() -> Option<String> {
+    CALL.try_with(|c| c.request.name.to_string()).ok()
 }
 
 /// Whether, in a session with gate `selected`, the client's own approval
@@ -520,9 +531,12 @@ impl crate::HomelabServer {
 
     /// The approval of an admin's `docker.exec` into `container`: asks when
     /// the container is privileged (trigger `exec_privileged`, read through
-    /// `docker.container_inspect`) or the tool's mode is `always`. A grant,
-    /// a `never` mode, and a container of this server's own project (which
-    /// `docker_exec_on` refuses) ask nothing and inspect nothing.
+    /// `docker.container_inspect`), when it is a container of this server's
+    /// own project (trigger `self_target`: the command runs with this
+    /// server's credentials and secrets), or when the tool's mode is
+    /// `always`; both triggers make one request, so one prompt. A grant and
+    /// a `never` mode ask nothing and inspect nothing (a grant's exec into
+    /// this server's own project is refused by `docker_exec_on`).
     pub(crate) async fn approve_exec(
         &self,
         principal: &Principal,
@@ -535,15 +549,23 @@ impl crate::HomelabServer {
             return Ok(());
         }
         let m = &container.0;
-        if self.self_identity.as_ref().is_some_and(|id| id.matches(m)) {
-            return Ok(());
-        }
         let policy = self.policy.current();
         let cfg = policy.approval();
         if cfg.tool_mode(TOOL) == ToolMode::Never {
             return Ok(());
         }
         let mut reasons = Vec::new();
+        if cfg.triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(m))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "the command runs in container {} of '{}' on {}, with this server's \
+                     credentials and secrets",
+                    m.container, id.project, id.node
+                ),
+            });
+        }
         if cfg.triggers.exec_privileged == config::Ask::Ask
             && hlctrl_core::inspect::container_privileged(
                 self.runner.as_ref(),
@@ -579,11 +601,14 @@ impl crate::HomelabServer {
     }
 
     /// The approval of an admin's `compose.oneshot` of `service` in
-    /// `project`: today only the tool's `always` mode asks. Whether the new
+    /// `project`: asks when `project` is this server's own (trigger
+    /// `self_target`: the new container runs with this server's credentials
+    /// and secrets) or the tool's mode is `always`. Whether the new
     /// container would be privileged comes from the service's rendered
     /// items (`compose.config`), which the helper reports from C6 on; S6
     /// adds the `exec_privileged` reason here, with the content-decided
-    /// compose approval.
+    /// compose approval. A grant asks nothing (`oneshot_target` refuses its
+    /// run in this server's own project).
     pub(crate) async fn approve_oneshot(
         &self,
         principal: &Principal,
@@ -597,6 +622,18 @@ impl crate::HomelabServer {
             "compose_service": service,
             "argv": argv,
         });
+        let mut reasons = Vec::new();
+        if self.policy.current().approval().triggers.self_target == config::Ask::Ask
+            && let Some(id) = self.self_identity.as_ref().filter(|id| id.matches(project))
+        {
+            reasons.push(Reason::SelfTarget {
+                what: format!(
+                    "a new container of service {service} of '{}' on {} runs the command, \
+                     with this server's credentials and secrets",
+                    id.project, id.node
+                ),
+            });
+        }
         self.require_approval(
             principal,
             ApprovalRequest {
@@ -604,7 +641,52 @@ impl crate::HomelabServer {
                 op: "compose.oneshot".to_string(),
                 target_label: "Target",
                 target: target.as_object().cloned().unwrap_or_default(),
-                reasons: Vec::new(),
+                reasons,
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's call that acts on this server's own
+    /// compose project (trigger `self_target`), for the tool being served:
+    /// `what` says how, `target` what it resolved to. `self_target: never`
+    /// lets it run unasked; outside a call it is refused
+    /// (`approval_unavailable`), never let through. A grant is never asked:
+    /// its self-target calls are refused before this.
+    pub(crate) async fn approve_self_target(
+        &self,
+        principal: &Principal,
+        op: &str,
+        target: Value,
+        what: String,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self.policy.current().approval().triggers.self_target == config::Ask::Never {
+            return Ok(());
+        }
+        let Some(tool) = current_tool() else {
+            return Err(HlError::ApprovalUnavailable {
+                reason: "no_session",
+                message: format!(
+                    "{what}: this call needs approval and was not made in an MCP session that \
+                     can be asked"
+                ),
+                config: None,
+            });
+        };
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool,
+                op: op.to_string(),
+                target_label: "Target",
+                target: match target {
+                    Value::Object(m) => m,
+                    _ => Map::new(),
+                },
+                reasons: vec![Reason::SelfTarget { what }],
             },
         )
         .await

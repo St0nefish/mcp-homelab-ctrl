@@ -350,9 +350,15 @@ grant as sharing the host's.
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
   `compose.oneshot` (`homelab_helper_update`).
-- The MCP server's own project cannot be operated on (`self_target`): no compose
-  operation, exec, one-shot, secret write or file change reaches it, and its `secrets/`
-  cannot be read. Change it on its node directly.
+- The MCP server's own project (`self_target`):
+  - **admin:** a compose operation, exec, one-shot, secret write or file change on it
+    asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
+    `rebuild`, `kill`, `rm`, `down`, `rmi`) that touches the server's own service is
+    refused, and so is every lifecycle verb on the project when the server does not know
+    which service is its own: the server would stop itself mid-call. The user redeploys
+    it with `hlctrl compose` from a workstation. `pull` asks.
+  - **tenant:** nothing reaches it; the refusal is final.
+  - **both:** its `secrets/` cannot be read.
 - For why something is down, look before changing anything.
 
 ## discovery

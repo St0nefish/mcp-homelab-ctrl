@@ -246,14 +246,20 @@ struct HomelabServer {
     /// working on a deployment that does not write secrets.
     resolver: Option<Arc<OpResolver>>,
     /// The compose project this server itself runs in, from
-    /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`. Compose operations
-    /// resolving to it are refused (`self_target`): recreating or stopping the
-    /// container would kill the process carrying out the operation. So is
-    /// `homelab_docker_exec` into one of its containers, and
-    /// `homelab_compose_run` in a service of it: the command would run with
-    /// this server's credentials and secrets. So are the secret writes, and
-    /// every file tool's change to a path in it (a read only inside its
-    /// `secrets/`; `authz`'s `refuse_self_file`).
+    /// `HLCTRL_MCP_SELF_PROJECT` / `HLCTRL_MCP_SELF_NODE`, and optionally its
+    /// own compose service (`HLCTRL_MCP_SELF_SERVICE`). For a grant, every
+    /// call acting on that project is refused (`self_target`). For an admin
+    /// it asks for approval (trigger `self_target`): `homelab_docker_exec`
+    /// into one of its containers and `homelab_compose_run` in a service of
+    /// it (the command runs with this server's credentials and secrets), the
+    /// secret writes, every file tool's change to a path in it, `pull`, and
+    /// the lifecycle verbs on its other services. A lifecycle verb that
+    /// touches the server's own service stays refused for every caller, as
+    /// does every lifecycle verb on the project while the service is not
+    /// configured: stopping or recreating the container kills the process
+    /// carrying out the operation, whose dropped channel then makes the
+    /// helper kill compose half-way. A read inside its `secrets/` is refused
+    /// for every caller (`authz`'s `self_file_gate`).
     ///
     /// `None` when unconfigured, which disables the guard.
     self_identity: Option<SelfIdentity>,
@@ -294,19 +300,26 @@ struct HomelabServer {
 }
 
 /// The compose project (and the inventory node it runs on) that hosts this
-/// server. Configured, never taken from a request.
+/// server, and when configured the compose service of it the server runs
+/// as. Configured, never taken from a request.
 #[derive(Clone, Debug, PartialEq, Eq)]
 struct SelfIdentity {
     project: String,
     node: String,
+    /// `HLCTRL_MCP_SELF_SERVICE`: without it, which services of the project
+    /// are the server's own is not known, so every lifecycle verb on the
+    /// project is refused.
+    service: Option<String>,
 }
 
 impl SelfIdentity {
     const PROJECT_VAR: &'static str = "HLCTRL_MCP_SELF_PROJECT";
     const NODE_VAR: &'static str = "HLCTRL_MCP_SELF_NODE";
+    const SERVICE_VAR: &'static str = "HLCTRL_MCP_SELF_SERVICE";
 
-    /// Read the identity through `get`. Both variables or neither: one alone is
-    /// an error rather than a silently disabled guard. These are configured
+    /// Read the identity through `get`. Project and node both or neither:
+    /// one alone is an error rather than a silently disabled guard; the
+    /// service is optional, and an error without them. These are configured
     /// values, so surrounding whitespace is noise and a blank value is unset.
     fn from_getter(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<Option<Self>> {
         let read = |var: &str| {
@@ -314,8 +327,19 @@ impl SelfIdentity {
                 .map(|v| v.trim().to_string())
                 .filter(|v| !v.is_empty())
         };
+        let service = read(Self::SERVICE_VAR);
         match (read(Self::PROJECT_VAR), read(Self::NODE_VAR)) {
-            (Some(project), Some(node)) => Ok(Some(Self { project, node })),
+            (Some(project), Some(node)) => Ok(Some(Self {
+                project,
+                node,
+                service,
+            })),
+            (None, None) if service.is_some() => anyhow::bail!(
+                "{} is set but {} and {} are not — the service names one of that project's",
+                Self::SERVICE_VAR,
+                Self::PROJECT_VAR,
+                Self::NODE_VAR
+            ),
             (None, None) => Ok(None),
             (Some(_), None) => anyhow::bail!(
                 "{} is set but {} is not — set both or neither",
@@ -6979,8 +7003,9 @@ async fn main() -> anyhow::Result<()> {
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     );
 
-    // Identity of the compose project hosting this server, so compose tools can
-    // refuse to act on it. A half-set pair aborts startup rather than silently
+    // Identity of the compose project hosting this server, so the tools can
+    // refuse a grant's call on it and ask an admin's approval. A half-set
+    // pair, or a service without them, aborts startup rather than silently
     // leaving the guard off.
     let self_identity = SelfIdentity::from_getter(|v| std::env::var(v).ok())
         .context("invalid self-identity configuration")?;
@@ -6988,12 +7013,18 @@ async fn main() -> anyhow::Result<()> {
         Some(id) => info!(
             project = %id.project,
             node = %id.node,
-            "compose operations, docker exec and compose one-shots on this server's own \
-             project will be refused"
+            service = id.service.as_deref().unwrap_or("<unset>"),
+            "calls on this server's own project are refused for grants and ask an admin's \
+             approval; lifecycle verbs on {} are refused for every caller",
+            if id.service.is_some() {
+                "the server's own service"
+            } else {
+                "the project (HLCTRL_MCP_SELF_SERVICE is unset)"
+            }
         ),
         None => warn!(
             "HLCTRL_MCP_SELF_PROJECT and HLCTRL_MCP_SELF_NODE are not set — the server \
-             will not refuse compose operations on its own project, nor homelab_docker_exec \
+             will not guard compose operations on its own project, nor homelab_docker_exec \
              into its own containers or homelab_compose_run in its services (a command \
              there runs with this server's credentials and secrets)"
         ),
@@ -10293,8 +10324,49 @@ mod tests {
     }
 
     // -----------------------------------------------------------------------
-    // Self-target refusal (#113)
+    // Self-target: refused for a grant, behind approval for an admin
     // -----------------------------------------------------------------------
+
+    /// `fut` run as a call of `tool` in an operator session whose gate is
+    /// elicitation (a client outside `honours_flag` that declares form
+    /// elicitation), the human answering `answers` in turn; with the
+    /// summaries the human was shown.
+    async fn in_asking_session<F: std::future::Future>(
+        tool: &str,
+        answers: &[approval::elicit::Answer],
+        fut: F,
+    ) -> (F::Output, Vec<String>) {
+        let asker = Arc::new(approval::elicit::testing::FakeAsker::answering(answers));
+        let ctx = Arc::new(approval::CallCtx {
+            asker: asker.clone(),
+            session: Some("session-1".into()),
+            view: approval::gate::SessionView {
+                client_name: Some("other".into()),
+                form_elicitation: true,
+            },
+            request: rmcp::model::CallToolRequestParams::new(tool.to_string()),
+            pre_approved: None,
+            approved: std::sync::atomic::AtomicBool::new(false),
+        });
+        let out = approval::scope(ctx, fut).await;
+        let asked = asker.asked.lock().unwrap().clone();
+        (out, asked)
+    }
+
+    /// A grant whose spec is `spec`.
+    fn grant_with(spec: Value) -> Principal {
+        let now = chrono::Utc::now();
+        Principal::Grant(Arc::new(grants::Grant {
+            id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
+            label: grants::GrantLabel::parse("test").unwrap(),
+            spec: serde_json::from_value(spec).expect("spec"),
+            spec_hash: String::new(),
+            created_at: now,
+            created_by: "operator".into(),
+            expires_at: Some(now + chrono::Duration::hours(1)),
+            revoked: None,
+        }))
+    }
 
     /// A server whose own project is `mcp-hl-ctrl` on `nodeA`, with `rows`
     /// answering the service-label discovery strategy.
@@ -10313,8 +10385,24 @@ mod tests {
         server.self_identity = Some(SelfIdentity {
             project: "mcp-hl-ctrl".into(),
             node: "nodeA".into(),
+            service: None,
         });
         (h, server)
+    }
+
+    /// Lifecycle params of `op` on `services` of the project of `mcp`.
+    fn self_lifecycle(op: ComposeLifecycleOperation, services: &[&str]) -> ComposeLifecycleParams {
+        ComposeLifecycleParams {
+            signal: None,
+            no_cache: false,
+            pull: false,
+            changelog: true,
+            service: "mcp".to_string(),
+            node: None,
+            operation: op,
+            services: services.iter().map(|s| s.to_string()).collect(),
+            reason: Some("test".into()),
+        }
     }
 
     fn assert_refused_without_mutation(
@@ -10330,14 +10418,17 @@ mod tests {
         );
     }
 
+    /// Without `HLCTRL_MCP_SELF_SERVICE`, every lifecycle verb on this
+    /// server's own project is refused for an admin, and nothing is asked:
+    /// the server cannot tell which service is its own.
     #[tokio::test]
     async fn compose_refuses_every_lifecycle_verb_on_own_project() {
+        use approval::elicit::Answer;
         for op in [
             ComposeLifecycleOperation::Up,
             ComposeLifecycleOperation::Start,
             ComposeLifecycleOperation::Stop,
             ComposeLifecycleOperation::Restart,
-            ComposeLifecycleOperation::Pull,
             ComposeLifecycleOperation::Rebuild,
         ] {
             let dir = tempfile::tempdir().expect("tempdir");
@@ -10346,64 +10437,216 @@ mod tests {
                 &["nodeA"],
                 vec![compose_row("mcp-hl-ctrl", "mcp")],
             );
-            let Json(out) = server
-                .homelab_compose(Parameters(ComposeLifecycleParams {
-                    signal: None,
-                    no_cache: false,
-                    pull: false,
-                    changelog: true,
-                    service: "mcp".to_string(),
-                    node: None,
-                    operation: op,
-                    services: vec![],
-                    reason: Some("test".into()),
-                }))
-                .await;
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(op, &["web"]))),
+            )
+            .await;
             assert_refused_without_mutation(&out, &h);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("HLCTRL_MCP_SELF_SERVICE"),
+                "{}",
+                out.0
+            );
+            assert!(asked.is_empty(), "{asked:?}");
         }
     }
 
-    #[tokio::test]
-    async fn compose_down_refuses_own_project() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let (h, server) = self_target_server(
-            dir.path(),
-            &["nodeA"],
-            vec![compose_row("mcp-hl-ctrl", "mcp")],
-        );
-        let Json(out) = server
-            .homelab_compose_remove(Parameters(ComposeRemoveParams {
-                changelog: true,
-                service: "mcp".to_string(),
-                node: None,
-                operation: ComposeRemoveOperation::Down,
-                services: vec![],
-                reason: Some("test".into()),
-            }))
-            .await;
-        assert_refused_without_mutation(&out, &h);
-    }
-
+    /// `down`, `rm` and `rmi` of this server's own project: refused for an
+    /// admin without the self service, and for `down`/`rmi` with it too
+    /// (they act on the whole project).
     #[tokio::test]
     async fn compose_remove_refuses_own_project() {
-        for op in [ComposeRemoveOperation::Rm, ComposeRemoveOperation::Rmi] {
+        use approval::elicit::Answer;
+        for (op, service) in [
+            (ComposeRemoveOperation::Down, None),
+            (ComposeRemoveOperation::Rm, None),
+            (ComposeRemoveOperation::Rmi, None),
+            (ComposeRemoveOperation::Down, Some("mcp")),
+            (ComposeRemoveOperation::Rmi, Some("mcp")),
+        ] {
             let dir = tempfile::tempdir().expect("tempdir");
-            let (h, server) = self_target_server(
+            let (h, mut server) = self_target_server(
                 dir.path(),
                 &["nodeA"],
                 vec![compose_row("mcp-hl-ctrl", "mcp")],
             );
-            let Json(out) = server
-                .homelab_compose_remove(Parameters(ComposeRemoveParams {
+            if let Some(id) = server.self_identity.as_mut() {
+                id.service = service.map(str::to_string);
+            }
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[Answer::Approved, Answer::Approved],
+                server.homelab_compose_remove(Parameters(ComposeRemoveParams {
                     changelog: true,
                     service: "mcp".to_string(),
                     node: None,
                     operation: op,
                     services: vec![],
                     reason: Some("test".into()),
-                }))
-                .await;
+                })),
+            )
+            .await;
             assert_refused_without_mutation(&out, &h);
+            // The tool is `always`: its own prompt comes first, and nothing
+            // about self is asked.
+            assert!(asked.len() <= 1, "{asked:?}");
+        }
+    }
+
+    /// With the self service configured, a lifecycle verb that touches it
+    /// is refused for an admin: named, or the whole project.
+    #[tokio::test]
+    async fn compose_refuses_a_verb_on_the_servers_own_service() {
+        use approval::elicit::Answer;
+        for services in [&["mcp"][..], &[], &["web", "mcp"]] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    services,
+                ))),
+            )
+            .await;
+            assert_refused_without_mutation(&out, &h);
+            assert!(
+                out.0["message"]
+                    .as_str()
+                    .unwrap()
+                    .contains("hlctrl compose"),
+                "{}",
+                out.0
+            );
+            assert!(asked.is_empty(), "{services:?}: {asked:?}");
+        }
+    }
+
+    /// A lifecycle verb on another service of this server's own project
+    /// asks an admin, and runs once approved; declined, nothing runs.
+    #[tokio::test]
+    async fn compose_asks_for_a_verb_on_another_service_of_own_project() {
+        use approval::elicit::Answer;
+        for (answer, runs) in [(Answer::Approved, 1), (Answer::Declined, 0)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[answer],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Restart,
+                    &["web"],
+                ))),
+            )
+            .await;
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert!(asked[0].contains("web"), "{}", asked[0]);
+            assert_eq!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .len(),
+                runs,
+                "{}",
+                out.0
+            );
+            if runs == 0 {
+                assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            }
+        }
+    }
+
+    /// `pull` of this server's own project asks an admin, with or without
+    /// the self service; outside a session that can be asked it is
+    /// refused, never run.
+    #[tokio::test]
+    async fn compose_pull_of_own_project_asks() {
+        use approval::elicit::Answer;
+        for service in [None, Some("mcp")] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = service.map(str::to_string);
+            let Json(out) = server
+                .homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Pull,
+                    &[],
+                )))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .is_empty()
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(Parameters(self_lifecycle(
+                    ComposeLifecycleOperation::Pull,
+                    &[],
+                ))),
+            )
+            .await;
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("compose.pull"), "{}", asked[0]);
+            assert_eq!(
+                h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                    .len(),
+                1,
+                "{}",
+                out.0
+            );
+        }
+    }
+
+    /// A grant is refused every verb on this server's own project, `pull`
+    /// included, and is never asked.
+    #[tokio::test]
+    async fn compose_refuses_a_grant_on_own_project() {
+        use approval::elicit::Answer;
+        let tenant = grant_with(json!({"allow": [{
+            "ops": ["compose.pull", "compose.restart"],
+            "target": {"type": "project", "node": "nodeA", "project": "mcp-hl-ctrl"}}]}));
+        for (op, services) in [
+            (ComposeLifecycleOperation::Pull, &[][..]),
+            (ComposeLifecycleOperation::Restart, &["web"][..]),
+        ] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, mut server) = self_target_server(
+                dir.path(),
+                &["nodeA"],
+                vec![compose_row("mcp-hl-ctrl", "mcp")],
+            );
+            server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                principal::scope(
+                    tenant.clone(),
+                    server.homelab_compose(Parameters(self_lifecycle(op, services))),
+                ),
+            )
+            .await;
+            assert_refused_without_mutation(&out, &h);
+            assert!(asked.is_empty(), "{asked:?}");
         }
     }
 
@@ -10459,6 +10702,9 @@ mod tests {
         assert_ne!(out.0["error"], "self_target", "got: {}", out.0);
     }
 
+    /// An ambiguous name that includes this server's own project: a grant
+    /// is refused `self_target`; an admin gets the ambiguity, and nothing
+    /// runs either way.
     #[tokio::test]
     async fn compose_refuses_when_self_is_among_ambiguous_matches() {
         let dir = tempfile::tempdir().expect("tempdir");
@@ -10484,7 +10730,17 @@ mod tests {
                 reason: Some("test".into()),
             }))
             .await;
-        assert_refused_without_mutation(&out, &h);
+        assert_eq!(out.0["error"], "ambiguous", "got: {}", out.0);
+        let tenant = grant_with(json!({"allow": [{"ops": ["compose.restart"],
+            "target": {"type": "node", "node": "nodeA"}}]}));
+        let mut params = self_lifecycle(ComposeLifecycleOperation::Restart, &[]);
+        params.service = "app".into();
+        let Json(out) = principal::scope(tenant, server.homelab_compose(Parameters(params))).await;
+        assert_eq!(out.0["error"], "self_target", "got: {}", out.0);
+        assert!(
+            h.calls_of(hlctrl_priv::proto::method::Method::ComposeRun)
+                .is_empty()
+        );
     }
 
     #[test]
@@ -10505,9 +10761,25 @@ mod tests {
             .unwrap(),
             Some(SelfIdentity {
                 project: "mcp-hl-ctrl".into(),
-                node: "box1".into()
+                node: "box1".into(),
+                service: None,
             })
         );
+        assert_eq!(
+            SelfIdentity::from_getter(env(&[
+                ("HLCTRL_MCP_SELF_PROJECT", "mcp-hl-ctrl"),
+                ("HLCTRL_MCP_SELF_NODE", "box1"),
+                ("HLCTRL_MCP_SELF_SERVICE", " mcp "),
+            ]))
+            .unwrap(),
+            Some(SelfIdentity {
+                project: "mcp-hl-ctrl".into(),
+                node: "box1".into(),
+                service: Some("mcp".into()),
+            })
+        );
+        // The service alone names nothing.
+        assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_SERVICE", "mcp")])).is_err());
         assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_PROJECT", "p")])).is_err());
         assert!(SelfIdentity::from_getter(env(&[("HLCTRL_MCP_SELF_NODE", "n")])).is_err());
         // Blank counts as unset, so blank + set is still half-configured.
@@ -13176,11 +13448,13 @@ nodes:
             }
         }
 
-        /// Every mutating file tool, and `homelab_secret_set`, refuses this
-        /// server's own project (`self_target`), addressed by service or by
-        /// root, before the helper changes anything; a read outside its
-        /// `secrets/` still works, and the same project on another node is
-        /// not this server.
+        /// Every mutating file tool, and `homelab_secret_set`, on this
+        /// server's own project, addressed by service or by root: an admin
+        /// outside a session that can be asked is refused
+        /// (`approval_unavailable`) and one asked runs once approved; a grant
+        /// is refused (`self_target`); before the helper changes anything. A
+        /// read outside its `secrets/` still works, and the same project on
+        /// another node is not this server.
         #[tokio::test]
         async fn file_tools_refuse_this_servers_own_project() {
             let Some(n) = FileNode::writable(layout, "") else {
@@ -13190,6 +13464,7 @@ nodes:
             n.server.self_identity = Some(SelfIdentity {
                 project: "myapp".into(),
                 node: "box4".into(),
+                service: None,
             });
             let write =
                 |service: Option<&str>, root: Option<&str>, path: &str, kind| FileWriteParams {
@@ -13286,7 +13561,7 @@ nodes:
                     .await,
             ];
             for Json(out) in outs {
-                assert_eq!(out.0["error"], "self_target", "{}", out.0);
+                assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
             }
             for op in [
                 "file.write",
@@ -13311,9 +13586,47 @@ nodes:
                 .await;
             assert_eq!(out.0["content"], "a: 1\n", "{}", out.0);
 
+            // A grant is refused.
+            let tenant = grant_with(json!({"allow": [{"ops": ["file.write"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) = principal::scope(
+                tenant,
+                n.server.homelab_file_write(Parameters(write(
+                    Some("myapp"),
+                    None,
+                    "new.txt",
+                    EntryKind::File,
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(!n.app("new.txt").exists());
+
+            // An admin asked: declined, nothing changes; approved, it runs.
+            for (answer, written) in [
+                (approval::elicit::Answer::Declined, false),
+                (approval::elicit::Answer::Approved, true),
+            ] {
+                let (Json(out), asked) = in_asking_session(
+                    "homelab_file_write",
+                    &[answer],
+                    n.server.homelab_file_write(Parameters(write(
+                        Some("myapp"),
+                        None,
+                        "new.txt",
+                        EntryKind::File,
+                    ))),
+                )
+                .await;
+                assert_eq!(asked.len(), 1, "{asked:?}");
+                assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+                assert_eq!(n.app("new.txt").exists(), written, "{}", out.0);
+            }
+
             n.server.self_identity = Some(SelfIdentity {
                 project: "myapp".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = n
                 .server
@@ -15762,9 +16075,10 @@ nodes:
             );
         }
 
-        /// This server's own project is refused (`self_target`) as the
-        /// target of a generate and as either side of a copy, for an
-        /// operator too, before any secret op reaches the helper.
+        /// This server's own project, as the target of a generate and as
+        /// either side of a copy: a grant is refused (`self_target`), and an
+        /// admin is asked (outside a session that can be asked, refused),
+        /// before any secret op reaches the helper.
         #[tokio::test]
         async fn the_servers_own_project_is_refused_on_every_side() {
             for own in ["myapp", "seerr"] {
@@ -15772,23 +16086,73 @@ nodes:
                 n.server.self_identity = Some(SelfIdentity {
                     project: own.into(),
                     node: "box4".into(),
+                    service: None,
                 });
-                let Json(copy) = n
-                    .server
-                    .homelab_secret_copy(Parameters(copy_params(
+                let copy = || {
+                    n.server.homelab_secret_copy(Parameters(copy_params(
                         ("api_key", None),
                         ("api_key", None),
                     )))
-                    .await;
-                assert_eq!(copy.0["error"], "self_target", "{own}: {:?}", copy.0);
-                let mut generate = generate_params("token", None);
-                generate.service = own.into();
-                let Json(out) = n.server.homelab_secret_generate(Parameters(generate)).await;
+                };
+                let generate = || {
+                    let mut generate = generate_params("token", None);
+                    generate.service = own.into();
+                    n.server.homelab_secret_generate(Parameters(generate))
+                };
+                let mut rules = copy_rule(&["myapp", "seerr"]);
+                rules["allow"].as_array_mut().unwrap().push(json!({
+                    "ops": ["secret.generate"],
+                    "target": {"type": "project", "node": "box4", "project": own}}));
+                let tenant = grant(rules);
+                let Json(out) = principal::scope(tenant.clone(), copy()).await;
                 assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                let Json(out) = principal::scope(tenant, generate()).await;
+                assert_eq!(out.0["error"], "self_target", "{own}: {:?}", out.0);
+                let Json(out) = copy().await;
+                assert_eq!(out.0["error"], "approval_unavailable", "{own}: {:?}", out.0);
+                let Json(out) = generate().await;
+                assert_eq!(out.0["error"], "approval_unavailable", "{own}: {:?}", out.0);
+                for tool in ["homelab_secret_copy", "homelab_secret_generate"] {
+                    let (Json(out), asked) =
+                        in_asking_session(tool, &[approval::elicit::Answer::Declined], async {
+                            if tool == "homelab_secret_copy" {
+                                copy().await
+                            } else {
+                                generate().await
+                            }
+                        })
+                        .await;
+                    assert_eq!(out.0["error"], "approval_declined", "{own}: {:?}", out.0);
+                    assert_eq!(asked.len(), 1, "{asked:?}");
+                    assert!(asked[0].contains("own credentials"), "{}", asked[0]);
+                }
                 assert!(!n.ran("secret.copy") && !n.ran("secret.generate"), "{own}");
                 assert!(n.helper.sessions().is_empty(), "{own}");
                 assert!(!seerr(&n, "secrets/api_key").exists());
             }
+        }
+
+        /// An admin's approved copy out of this server's own project runs.
+        #[tokio::test]
+        async fn an_approved_copy_from_the_servers_own_project_runs() {
+            let Some(mut n) = node() else { return };
+            n.server.self_identity = Some(SelfIdentity {
+                project: "myapp".into(),
+                node: "box4".into(),
+                service: None,
+            });
+            let (Json(out), asked) = in_asking_session(
+                "homelab_secret_copy",
+                &[approval::elicit::Answer::Approved],
+                n.server.homelab_secret_copy(Parameters(copy_params(
+                    ("api_key", None),
+                    ("api_key", None),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["created"], true, "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(seerr(&n, "secrets/api_key").exists());
         }
 
         /// A copy's audit row names both projects, never a value.
@@ -17922,6 +18286,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
             let write = || {
                 Parameters(FileWriteParams {
@@ -17965,6 +18330,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_file_write(write()).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -18008,6 +18374,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
             let write = || {
                 Parameters(FileWriteParams {
@@ -18050,6 +18417,7 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_file_write(write()).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -18997,18 +19365,51 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
-            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            // A grant: refused.
+            let tenant = grant(json!({"allow": [{"ops": ["docker.exec"],
+                "target": {"type": "container", "node": "box1", "container": "authelia"}}]}));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
             assert_eq!(out.0["error"], "self_target", "{}", out.0);
             assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            // An admin outside a session that can be asked: refused.
+            let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            // An admin asked: declined, nothing runs; approved, it runs.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_exec",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+            assert!(execs(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_docker_exec",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_docker_exec(exec("authelia", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
 
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "elsewhere".into(),
+                service: None,
             });
             let Json(out) = server.homelab_docker_exec(exec("authelia", &["id"])).await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
-            assert_eq!(execs(&h).len(), 1, "{:?}", h.methods());
+            assert_eq!(execs(&h).len(), 2, "{:?}", h.methods());
         }
 
         /// An argv past 1 KiB of JSON is recorded cut, so the audit row
@@ -19853,8 +20254,9 @@ nodes:
             assert!(!exec_may_have_run(&e), "{e:?}");
         }
 
-        /// A service of this server's own project is refused (`self_target`)
-        /// before the helper is asked.
+        /// A service of this server's own project is refused for a grant
+        /// (`self_target`) before the helper is asked; an admin is asked,
+        /// and the run happens only once approved.
         #[tokio::test]
         async fn compose_run_refuses_this_servers_own_project() {
             let (_d, mut server, h) = authelia();
@@ -19862,12 +20264,37 @@ nodes:
             server.self_identity = Some(SelfIdentity {
                 project: "authelia".into(),
                 node: "box1".into(),
+                service: None,
             });
+            let tenant = grant(project_rule(&["compose.oneshot"], "authelia"));
+            let Json(out) = principal::scope(
+                tenant,
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
             let Json(out) = server
                 .homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"]))
                 .await;
-            assert_eq!(out.0["error"], "self_target", "{}", out.0);
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_run",
+                &[approval::elicit::Answer::Declined],
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert!(asked[0].contains("whoami"), "{asked:?}");
             assert!(oneshots(&h).is_empty(), "{:?}", h.methods());
+            let (Json(out), _) = in_asking_session(
+                "homelab_compose_run",
+                &[approval::elicit::Answer::Approved],
+                server.homelab_compose_run(oneshot("authelia-whoami", "whoami", &["id"])),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(oneshots(&h).len(), 1, "{:?}", h.methods());
         }
 
         /// A project rule covers its project; a root rule every project of
@@ -24849,6 +25276,35 @@ nodes:
                     ]
                 );
                 assert_eq!(rows[2].1, "allow");
+                client.cancel().await.unwrap();
+            }
+
+            /// Self-target in an approve_tool session: an exec into a
+            /// privileged container of this server's own project is held
+            /// once, its summary naming both reasons, and the replay runs it.
+            #[tokio::test]
+            async fn a_self_target_exec_is_held_once_and_replays() {
+                let (_d, mut server, h) = privileged_exec_server().await;
+                server.self_identity = Some(SelfIdentity {
+                    project: "authelia".into(),
+                    node: "box1".into(),
+                    service: None,
+                });
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert!(summary.contains("privileged"), "{summary}");
+                assert!(summary.contains("own compose project"), "{summary}");
+                assert!(execs(&h).is_empty());
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"], "summary": summary}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(execs(&h).len(), 1);
                 client.cancel().await.unwrap();
             }
 

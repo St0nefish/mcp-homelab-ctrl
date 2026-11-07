@@ -173,12 +173,14 @@ and disagree resolve to `required`.
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`);
-    `never` never asks (every other tool). The one trigger in force is
+    `never` never asks (every other tool). Two triggers are in force.
     `exec_privileged`: `homelab_docker_exec` into a container the node's
     helper judges privileged (`docker.container_inspect`'s `privileged`)
     asks. For `homelab_compose_run` the new container's privilege is read
     from the service's rendered compose items, which the node's helper does
     not report yet: until it does, it asks only when its mode is `always`.
+    `self_target`: a call on the server's own compose project asks
+    (§Configuration, *Self identity*, which also lists what stays refused).
     The compose-content triggers (`new_network`, `new_bind`, `elevated`,
     `other`) and the rest are configuration only so far.
   - **Which gate.** Chosen per session, in this order:
@@ -365,13 +367,13 @@ and disagree resolve to `required`.
     `holders_known` (false when the helper could not read the holders, then
     with `holders_error`), and `reason: "keys_grew"` when the keys an op
     needed kept growing while they were being locked.
-  - `self_target` — the service resolves to the MCP server's own compose project
-    (`homelab_compose` / `homelab_compose_remove`),
-    or to a container of it
-    (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
-    `homelab_secret_generate`, `homelab_secret_set`, either service of
-    `homelab_secret_copy`), or a file tool's resolved path lies in it (every
-    mutating file op; a read only inside its `secrets/`; *Self identity*).
+  - `self_target` — the call acts on the MCP server's own compose project
+    (*Self identity*): for a tenant, any guarded call on it; for an admin, a
+    lifecycle verb touching the server's own service (or any lifecycle verb
+    on the project while `HLCTRL_MCP_SELF_SERVICE` is unset); for both, a
+    read inside its `secrets/` and a file change whose project cannot be
+    ruled out as the server's own. An admin's other calls on it ask for
+    approval instead.
     Refused before any `compose.run`, `docker.exec`, `compose.oneshot`,
     `secret.generate`, `secret.set`, `secret.copy` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
@@ -1591,8 +1593,9 @@ row or the changelog.
   hash. The changelog subject is the secret's path, with `(key K)` for a key.
 - **Errors:** `invalid_input` (a bad `name`, `key` or pairing, `bytes`
   outside 16..64, all before any node is contacted), `reason_required`,
-  `forbidden_by_grant`, `self_target` (the server's own project, whoever
-  calls, before the helper is asked), `ambiguous`, `not_found`, `locked`,
+  `forbidden_by_grant`, `self_target` (a grant's call on the server's own
+  project, before the helper is asked; an admin's asks for approval,
+  *Self identity*), `ambiguous`, `not_found`, `locked`,
   `helper` (`conflict` `exists`); an env file `homelab_secret_set` would
   refuse to splice is `invalid_input`.
 - **CLI.** `hlctrl secret-generate <service> [--node N] --name NAME [--key K]
@@ -1643,7 +1646,8 @@ already holds.
   from <source path> (key K)`.
 - **Errors:** `invalid_input` (including a source value that is not copied),
   `reason_required`, `forbidden_by_grant`, `self_target` (either service is
-  the server's own project, whoever calls, before the helper is asked),
+  the server's own project, for a grant, before the helper is asked; an
+  admin's asks for approval, *Self identity*),
   `ambiguous`, `not_found` (a missing source file or key), `locked`, `helper`
   (`conflict` `exists`).
 - **Audit.** The call's audit row names both projects: `target` is
@@ -3177,11 +3181,15 @@ the tag. Any of these refuses the operation before compose runs.
   `RunEvent`s) exist only on the CLI, which also runs `check`. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
   the tool's `containers` body.
-- **Self-target refusal** — `self_target`, same envelope, raised after discovery
-  and before any `compose.run` is sent, when any discovered match is the project named
-  by `HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE` (see *Self identity*).
-  Applies to every `operation`, including `down`, `rm` and `rmi` via
-  `homelab_compose_remove`.
+- **Self-target** — `self_target`, same envelope, raised after discovery and
+  before any `compose.run` is sent (see *Self identity*). Tenant: any
+  discovered match is the project named by `HLCTRL_MCP_SELF_PROJECT` on
+  `HLCTRL_MCP_SELF_NODE`, for every `operation`, including `down`, `rm` and
+  `rmi` via `homelab_compose_remove`. Admin: the resolved project is the
+  server's own and the operation is a lifecycle verb that touches its own
+  service (`HLCTRL_MCP_SELF_SERVICE`; every lifecycle verb while unset);
+  `pull`, and lifecycle verbs on its other services, ask for approval
+  instead.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
   takes the project's lock itself, before running compose), and split by
   shape:
@@ -4449,14 +4457,16 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   every container of the projects in its root. A grant may
   name the `hlctrl-mcp` container or its project in a rule, but the call is
   still refused (below).
-- **Self-target refusal.** A resolved container of the server's own compose
-  project (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self
-  identity*) is refused with `self_target`, whoever calls, before any
-  `docker.exec` is sent: a command there would run beside the server's
-  credentials and secrets. The refusal exists only when both variables are
-  set: without them the server's own containers are exec-able, and startup
-  logs a warning saying so. See `docs/operation-safety-architecture.md` §6,
-  *Reach of `homelab_docker_exec`*.
+- **Self-target.** A resolved container of the server's own compose project
+  (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self identity*):
+  a command there would run beside the server's credentials and secrets. A
+  grant's call is refused with `self_target` before any `docker.exec` is
+  sent; an admin's asks for approval (trigger `self_target`), in the same
+  request as `exec_privileged` when both fire. The guard exists only when
+  both variables are set: without them the server's own containers are
+  exec-able, and startup logs a warning saying so. See
+  `docs/operation-safety-architecture.md` §6, *Reach of
+  `homelab_docker_exec`*.
 - **Approval.** An operator's call into a container the node's helper judges
   privileged (`docker.container_inspect`'s `privileged`: `--privileged`, a
   root-equivalent capability, a host namespace, a device or a mount reaching
@@ -4464,8 +4474,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   `exec_privileged`), after the target resolves and the reason is checked and
   before anything runs; the summary names the node, project, service,
   container and argv. The inspection is made only when the trigger can fire
-  (an operator, mode not `never`, `exec_privileged: ask`, not the server's
-  own project). A grant is never asked: whether it may exec into a
+  (an operator, mode not `never`, `exec_privileged: ask`). A grant is never asked: whether it may exec into a
   privileged container is its rule's `exec_privileged` and the node's
   helper. A grant's `approval` map is advertised metadata only (§Routes and
   principals, *Approval overrides*).
@@ -4671,10 +4680,10 @@ node whose helper predates it is `unsupported_operation` until it is updated
   `service` must be in a project the grant covers; a project rule reaches every
   service of its project, a root rule every service of the projects in its
   root, one defined after the grant included.
-- **Self-target refusal.** When any match of `service` is the server's own
-  compose project on its node (*Self identity*), the call is `self_target`,
-  whoever calls, before the helper is asked: its services mount the server's
-  secrets.
+- **Self-target.** When any match of `service` is the server's own compose
+  project on its node (*Self identity*), a grant's call is `self_target`
+  before the helper is asked: its services mount the server's secrets. An
+  admin's run there asks for approval (trigger `self_target`).
 - **Audit and changelog.** The audit row has the project as its target
   (`{type: project, node, project, root?}`) with `compose_service` and `argv`
   (cut as for `homelab_docker_exec`), and once the run returns `exit_code`,
@@ -4942,8 +4951,9 @@ operation-key table of §Routes and principals. Defaults:
   and `homelab_approve` refuse the whole file. A mode applies to operators;
   for a grant it is the base of its advertised approval flag (flagged when
   `always`), under its `approval` maps. `triggers` decide what a `dynamic`
-  tool asks about; `exec_privileged` is the one in force (§Conventions,
-  *Approval*). A reload that changes the section sends every operator
+  tool asks about; `exec_privileged` and `self_target` (*Self identity*) are
+  the ones in force (§Conventions, *Approval*); `self_target` asks on any
+  tool not set to `never`, an `always` one included. A reload that changes the section sends every operator
   session `notifications/tools/list_changed`; a held call keeps the
   `pending_ttl` it was held with.
 
@@ -5020,40 +5030,83 @@ params:
 ### Self identity
 
 Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
-`main()`) that tell the server which compose project hosts it, so
-`homelab_compose` / `homelab_compose_remove` can
-refuse to act on it, `homelab_docker_exec` can refuse to run a command in
-any of its containers, `homelab_compose_run` in any of its services,
-`homelab_secret_generate`, `homelab_secret_set` and `homelab_secret_copy`
-(either side) to write or read its secrets, and the file tools to change a
-file in it (`self_target`). A file tool checks the path it resolved, whether
-addressed by `service` or by `root` + `node`: every mutating op
-(`homelab_file_edit`, `homelab_file_write` of a file or a directory,
-`homelab_file_attrs`, `homelab_file_remove` of either kind,
-`homelab_file_rename` on either side) is refused anywhere in the project, and
-`homelab_file_read` (a read or a listing) only inside its `secrets/`.
-A mutating op on a `root` + `node` path on the server's own node, for which
-the node could not say which project encloses the path (`compose.discover`
-answered `unavailable`), is refused too, because the path cannot be ruled out
-as the server's own: the error is the helper's `unavailable` (`error: "helper"`,
-`kind: "unavailable"`), its message names the path and the cause, and the call
-can be retried once the node can discover its projects. A mutating op on such
-a path in a directory that several projects claim equally, one of them the
-server's own, is refused with `self_target` as well, since which project
-encloses the path is not known. A read is not refused for either. `homelab_secret_list` (names only) is not guarded. The variables:
+`main()`) that tell the server which compose project hosts it. What a call on
+that project gets depends on the caller:
+
+- **Tenant (grant):** every call acting on it is refused with `self_target`
+  before the helper is asked, whatever its rules cover.
+- **Admin (operator):** the call asks for approval through the session's gate
+  (trigger `self_target`, §Conventions, *Approval*), except the lifecycle
+  carve-out below, which is refused.
+- **Both:** a read inside its `secrets/` is refused (`self_target`), and so is
+  a mutating file op whose project cannot be ruled out as the server's own
+  (below).
+
+What is guarded:
+
+- `homelab_compose` / `homelab_compose_remove`. `pull` asks an admin. Every
+  other operation is a lifecycle verb (`up`, `start`, `stop`, `restart`,
+  `rebuild`, `kill`, `rm`, and `down` and `rmi`, which act on the whole
+  project). A lifecycle verb that touches the server's own service
+  (`HLCTRL_MCP_SELF_SERVICE`) is refused for every caller, as is every
+  lifecycle verb on the project while that variable is unset: stopping or
+  recreating the server's own container kills the process carrying out the
+  call, and the node helper then kills compose half-way when the server's
+  channel drops, which can leave the container removed. The message points at
+  `hlctrl compose` from a workstation (or a published release). A verb
+  touches the services it names and, for `up`, `start` and `rebuild`, every
+  service they depend on; with no `services` it touches the whole project. A
+  lifecycle verb on other services of the project asks an admin. An admin who
+  approves a write to the server's own compose file redeploys it with the CLI
+  or by release, since `up` of the server's own service is refused.
+- `homelab_docker_exec` into one of its containers and `homelab_compose_run`
+  in one of its services: the command runs with the server's credentials and
+  secrets. For an admin this is one approval with the `exec_privileged`
+  reason when that fires too.
+- `homelab_secret_generate`, `homelab_secret_set` and `homelab_secret_copy`
+  (either side) on it.
+- The file tools, on the path they resolved, whether addressed by `service`
+  or by `root` + `node`: every mutating op (`homelab_file_edit`,
+  `homelab_file_write` of a file or a directory, `homelab_file_attrs`,
+  `homelab_file_remove` of either kind, `homelab_file_rename` on either side)
+  anywhere in the project; `homelab_file_read` (a read or a listing) only
+  inside its `secrets/`, refused for both roles. A mutating op on a
+  `root` + `node` path on the server's own node, for which the node could not
+  say which project encloses the path (`compose.discover` answered
+  `unavailable`), is refused for both roles, because the path cannot be ruled
+  out as the server's own and an approval could not say what it approves: the
+  error is the helper's `unavailable` (`error: "helper"`, `kind:
+  "unavailable"`), its message names the path and the cause, and the call can
+  be retried once the node can discover its projects. A mutating op on such a
+  path in a directory that several projects claim equally, one of them the
+  server's own, is refused with `self_target` for both roles, since which
+  project encloses the path is not known. A read is not refused for either.
+  `homelab_secret_list` (names only) is not guarded.
+
+An admin's approval follows the tool's mode: a tool set to `never` in
+`approval.tools` runs unasked, and `approval.triggers.self_target: never`
+lets every guarded admin call run unasked (the carve-out and the two-role
+refusals stay). Outside a session that can be asked the call is
+`approval_unavailable`, never run. The `hlctrl` CLI is not guarded: it is not
+the server.
+
+The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
 - **`HLCTRL_MCP_SELF_NODE`** — the inventory name of the node it runs on.
+- **`HLCTRL_MCP_SELF_SERVICE`** (optional) — the compose service of that
+  project the server runs as, e.g. `mcp`. Set, an admin may (with approval)
+  run lifecycle verbs on the project's other services; unset, every lifecycle
+  verb on the project is refused, and `pull` still asks.
 
-Set both or neither; setting one alone aborts startup. Surrounding whitespace
-is trimmed and a blank value counts as unset. With neither set the guard is off
-for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
-`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate`,
-`homelab_secret_set`, `homelab_secret_copy` and the file tools alike reach the
-server's own project) and startup logs a warning naming both; startup is
-not refused. The match is on both project and node: the same
-project name on another node is not refused.
+Set project and node both or neither; setting one alone, or the service
+without them, aborts startup. Surrounding whitespace is trimmed and a blank
+value counts as unset. With neither set the guard is off for every guarded
+tool (the tools above reach the server's own project like any other) and
+startup logs a warning naming both; startup is not refused. The match is on
+both project and node: the same project name on another node is not this
+server.
 
 ### Secret backend
 
