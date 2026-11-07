@@ -53,6 +53,7 @@ pub async fn list_dir(
         let hidden = target::check_path(
             resolved.guard(),
             &resolved.project_root,
+            resolved.projects_root,
             &path,
             Operation::Enumerate,
         )

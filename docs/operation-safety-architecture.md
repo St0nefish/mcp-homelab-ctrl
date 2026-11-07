@@ -795,12 +795,19 @@ the real path. Names fold case.
 | Rule id | Match | Effect |
 |---|---|---|
 | `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses. `secret.copy` reads a source here, and its value never leaves the helper |
-| `secret_name` | `.htpasswd`, `acme.json`; extensions `key`, `pem`, `p12`, `pfx`; prefixes `id_rsa`, `id_ecdsa`, `id_ed25519` | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
+| `secret_name` | `.htpasswd`, `acme.json`; extensions `p12`, `pfx` (binary key stores a sniff does not parse) | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
+| `secret_content` | a regular file whose bytes hold a PEM private-key block: a `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY` (plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's `PRIVATE KEY BLOCK`), any case, at any offset, whatever the name. Sniffed by the op on at most 1 MiB (`floor::SNIFF_MAX_BYTES`, the largest file any op returns whole) | `file.read` refuses; `file.write` over it is `denied` whatever `expect` says; `file.remove` with a sha256 expectation is `denied`, with `expect.any` it removes; `file.rename` of it is `denied` (a larger file is renamed unjudged: no op returns it). `dir.list` does not sniff and shows full metadata. A file an `fs.redact` rule covers is exempt for `file.read` and `file.write`: the controller masks it before anything is shown |
 | `snapshot_dir` | any component `.zfs` or `.snapshots` | every path operation refuses (`btrfs.subvolume_show` is the one exception, for inspecting a pre-op snapshot) |
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every operation refuses (the bind check's docker-state exception, §8.5, is the one exception: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
 
-`file.rename` refuses when either side matches `secret_dir` or `secret_name`.
+`file.rename` refuses when either side matches `secret_dir` or `secret_name`,
+or when its source holds a private key (`secret_content`). Every rule applies
+to every caller role alike. A certificate (`CERTIFICATE` blocks only), a
+`PUBLIC KEY` and an `id_*.pub` are not on the floor. The controller applies the
+path rules (`secret_dir`, `secret_name`, `snapshot_dir`) with the helper's own
+functions (`hlctrl_core::files::secrets::read_denied` over `hlctrl_priv::floor`),
+so the two sides agree on case and depth.
 `<project>/.env` is not on the floor: it is readable, writable through
 `file.write`, and masked by redaction when a rule covers it.
 
@@ -1745,7 +1752,7 @@ unless marked unverified.
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service` or `root` + `node` (`hlctrl_core::files::target::FileAddress`); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
-| Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
+| Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`; `homelab_secret_list` returns names, sizes, times and env key names, never content or a hash. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` with pre-check, profiles, grants, the `contains_secrets` and `docker_state` exceptions, node-level bind classes (`gpu`, `host-metrics`, `host-logs`) and vetted docker-socket proxies (`write_proxies` opt-in for the write tier); `hlctrl policy audit` drafts a `bind` from the verdicts, node-level settings first, and reports the exception counts. |

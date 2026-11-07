@@ -92,14 +92,28 @@ configuration only.
 
 ### 3.2 Deny rules
 
-Compiled into the guard's floor; they apply to every tool and every operation
-except the secret tools' own entry points (`homelab_secret_list`,
-`homelab_secret_set`):
+Compiled into the guard's floor; they apply to every tool, every operation and
+every caller role alike, admin and tenant, except the secret tools' own entry
+points (`homelab_secret_list`, `homelab_secret_set`). The controller applies
+the path rules with the helper's own functions (`hlctrl_priv::floor`), so the
+two match on case and depth; content is the helper's alone to judge:
 
 - the per-service secrets path
 - `/run/secrets/**`
-- a filename floor for well-known secret material: `.htpasswd`, `acme.json`,
-  `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`
+- a filename floor (`secret_name`) for credential stores a sniff cannot tell
+  from public material: `.htpasswd`, `acme.json` (the ACME account key, as
+  JSON), and the binary PKCS#12 stores `*.p12` and `*.pfx`; any case
+- a content floor (`secret_content`), judged by the helper on the file's
+  bytes: a file holding a PEM private-key block (`-----BEGIN … PRIVATE
+  KEY-----`: plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's
+  `PRIVATE KEY BLOCK`), whatever it is called and wherever it sits. The sniff
+  reads at most 1 MiB, the largest file any op returns whole. `file.read`
+  refuses such a file; `file.write` will not replace it (a comparison against
+  it would be a content oracle); `file.remove` takes it only without a read
+  token (`expect.any`); `file.rename` refuses to move it. A listing does not
+  sniff, so it shows the file's metadata. Public material is readable: a
+  `.pem` or `.crt` holding only `CERTIFICATE` blocks, a `PUBLIC KEY`, an
+  `id_*.pub`.
 - any path with a `.zfs` or `.snapshots` component (ZFS snapshot directory,
   btrfs/snapper snapshots), matched case-insensitively. A file reached through
   a snapshot is a past copy of a live file under a different path, so every
@@ -134,10 +148,15 @@ raw puts the secrets in the transcript. A file matched by a node's
 replaced by `<redacted>`, and everything else is byte-identical.
 Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
 
-**Precedence.** Redaction sits behind the path guard and the §3.2 floor
+**Precedence.** Redaction sits behind the path guard and the §3.2 path floor
 (`read_denied`): a redact rule on a path under `secrets/` or matching the
 filename floor is inert, because `check_path` refuses the path before any
 redaction is computed. A rule can only narrow what a permitted read shows.
+The content floor (`secret_content`) is the one exception: a file a redact
+rule covers is exempt from it, for `file.read` and `file.write`, because an
+inline private key in a service config is what redaction exists for and the
+controller masks the key before anything is shown. `file.remove` and
+`file.rename` of such a file still sniff it. This holds for every role.
 
 **Config.** `redact` is the list of `fs.redact` entries in the node policy,
 `/etc/hlctrl/policy.yaml`; the helper stores and validates the rule and the

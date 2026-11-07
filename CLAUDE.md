@@ -129,8 +129,8 @@ the owner needs neither a config edit nor ssh to get past it.
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated).
-  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` runs
-  the helper's `helper.update` op (it verifies a signed release and replaces its own
+  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` (no
+  confirmation; `--yes` is accepted and ignored) runs the helper's `helper.update` op (it verifies a signed release and replaces its own
   binary; on NixOS it starts `nixos-upgrade.service`); a node opts in with an `update:`
   policy section. `hlctrl privileges --status [--node X | --all-nodes]` shows each helper's
   version, plan against this build and update state (`homelab_helper_status`).

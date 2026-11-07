@@ -448,7 +448,8 @@ and disagree resolve to `required`.
     `allow_paths`, `symlink`) and its `data` (e.g. `target`). The server's
     own refusals name a `rule` too where one applies, with the helper's id
     for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
-    floor), `symlink` (a target that is a symbolic link) and `redacted` (a write to a
+    floor), `secret_content` (the helper's: a file holding a PEM private-key
+    block, judged on its bytes), `symlink` (a target that is a symbolic link) and `redacted` (a write to a
     redacted file that would overwrite it whole or disturb a masked value).
     A mutation of a path no `allow_paths` entry allows is refused this way
     too — writes are default-deny.
@@ -610,7 +611,7 @@ and disagree resolve to `required`.
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
     network rules, `stale_container` and
     `socket_proxy_unverified`)
-    and the `denied` rules `secret_dir`, `secret_name`,
+    and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
     `snapshot_dir`, `symlink`, `redacted`,
     `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
     `unsupported_operation`, the op itself as the rule (every op: the
@@ -1171,7 +1172,9 @@ directory.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
   named: naming what was hidden leaks it. The floor includes every path with a
   `.zfs` or `.snapshots` component (snapshot directories), which every other
-  file tool refuses too. A symlink entry carries `link_target`.
+  file tool refuses too. A listing judges paths only: a file holding a private
+  key is listed with its metadata, and refused when read. A symlink entry
+  carries `link_target`.
 
 **Reading a file** (op `file.read`):
 
@@ -1183,7 +1186,13 @@ directory.
 - **Returns:** `{ "node": "...", "path": "...", "content": "...",
   "sha256": "...", "size": 412, "owner": "root", "group": "docker",
   "mode": "0644" }`. `path` is the **resolved real path**. A path that is a
-  symlink is refused (`denied`). With an extractor (`service_block` = a service
+  symlink is refused (`denied`). For every caller role, a path the secret floor
+  covers is `denied`: under a project's `secrets/` (`secret_dir`), named
+  `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` in any case (`secret_name`), or a
+  file holding a PEM private-key block of any variant, whatever its name
+  (`secret_content`, judged by the helper on the bytes; a file an `fs.redact`
+  rule covers is served masked instead). A `.pem` or `.crt` holding only
+  certificates and a `.pub` key read normally. With an extractor (`service_block` = a service
   name, extracting `services.<name>`; `network` = `networks.<name>`;
   `volume` = `volumes.<name>`; `block` = any top-level key; `lines` = `A-B`,
   inclusive and 1-indexed) `content` is the extracted text and the response adds
@@ -4318,7 +4327,8 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
   node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node X |
-  --all-nodes]`, on the same `node_ops::helper_update`. It updates every enabled helper node
+  --all-nodes]`, on the same `node_ops::helper_update`. It asks for no confirmation
+  (`--yes` is accepted and ignored). It updates every enabled helper node
   by default (a node marked `helper: false` is listed `skipped` in that scan, and refused as
   here when named with `--node`); `--reason` writes the same changelog entry for each node
   changed. Its `-o json` body carries this tool's fields per node (`node`, `host`, `status`,

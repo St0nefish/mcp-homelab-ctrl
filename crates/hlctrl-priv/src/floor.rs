@@ -7,7 +7,8 @@
 //! | rule | match | effect |
 //! |---|---|---|
 //! | `secret_dir` | `<project>/secrets/**` | write-only |
-//! | `secret_name` | well-known secret file names | write-only |
+//! | `secret_name` | `.htpasswd`, `acme.json`, `*.p12`, `*.pfx` | write-only |
+//! | `secret_content` | a file holding a PEM private-key block | write-only |
 //! | `snapshot_dir` | any component `.zfs` or `.snapshots` | every op refuses |
 //! | `docker_system` | `/**/docker/system/**` | every op refuses |
 //! | `run_secrets` | `/run/secrets/**` | every op refuses |
@@ -18,6 +19,12 @@
 //! a sha256 to compare against, and report no hash. Under `secret_dir`,
 //! `file.write` refuses outright (content goes through `secret.*`).
 //! `path.stat`, `file.attrs` and `dir.create` work as usual.
+//!
+//! `secret_content` is judged on the bytes, not the path, so [`floor_for`]
+//! never yields it: the ops that touch content ([`holds_private_key`] in
+//! `file.read`, `file.write`, `file.remove` and `file.rename`) sniff the file
+//! themselves. A listing does not sniff, so `dir.list` shows such a file's
+//! full metadata; only its content (and its hash) is floored.
 
 use crate::guard::{Namespace, Operation, Target};
 use crate::path::NormPath;
@@ -25,14 +32,28 @@ use crate::path::NormPath;
 /// The directory, directly inside a project directory, holding its secrets.
 pub const SECRETS_DIR: &str = "secrets";
 
-/// File names that are never readable wherever they appear.
+/// File names that are never readable wherever they appear: credential
+/// stores whose content cannot be told apart from public material by a
+/// sniff (`acme.json` holds the ACME account key as JSON, `.htpasswd` holds
+/// password hashes).
 pub const SECRET_FILE_NAMES: &[&str] = &[".htpasswd", "acme.json"];
 
-/// Extensions that mark private key material.
-pub const SECRET_EXTENSIONS: &[&str] = &["key", "pem", "p12", "pfx"];
+/// Extensions of PKCS#12 key stores. They are binary DER, which
+/// [`holds_private_key`] does not parse, and they hold a private key by
+/// design, so they stay secret by name.
+pub const SECRET_EXTENSIONS: &[&str] = &["p12", "pfx"];
 
-/// Name prefixes that mark private key material.
-pub const SECRET_NAME_PREFIXES: &[&str] = &["id_rsa", "id_ecdsa", "id_ed25519"];
+/// The most bytes a content sniff reads: 1 MiB. It equals the largest file
+/// any helper op returns whole (`file.read`'s `max_bytes` bound, and the
+/// whole-file bound `MAX_FILE_BYTES`, which is defined as this): a larger
+/// file never leaves the helper, so nothing past this bound needs judging,
+/// and a sniff never costs more than the read it guards.
+pub const SNIFF_MAX_BYTES: u64 = 1024 * 1024;
+
+/// The longest PEM label [`holds_private_key`] considers. The longest real
+/// private-key label (`ENCRYPTED PRIVATE KEY`, `PGP PRIVATE KEY BLOCK`) is
+/// well under it; the bound only stops a scan running to the end of a line.
+const PEM_LABEL_MAX: usize = 64;
 
 /// Path components that open a filesystem's snapshot namespace.
 pub const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
@@ -73,6 +94,7 @@ id_enum! {
     pub enum FloorRule {
         SecretDir => "secret_dir",
         SecretName => "secret_name",
+        SecretContent => "secret_content",
         SnapshotDir => "snapshot_dir",
         DockerSystem => "docker_system",
         RunSecrets => "run_secrets",
@@ -93,7 +115,9 @@ impl FloorRule {
     /// What the rule forbids.
     pub const fn effect(self) -> FloorEffect {
         match self {
-            FloorRule::SecretDir | FloorRule::SecretName => FloorEffect::WriteOnly,
+            FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SecretContent => {
+                FloorEffect::WriteOnly
+            }
             FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::RunSecrets => {
                 FloorEffect::Refuse
             }
@@ -118,15 +142,13 @@ pub enum FloorEffect {
 }
 
 /// Whether `name` is a well-known secret file name (`secret_name`, §8).
+/// Case-insensitive. The controller calls this same function, so the two
+/// sides cannot disagree on a name.
 pub fn is_secret_file_name(name: &str) -> bool {
     if SECRET_FILE_NAMES
         .iter()
         .any(|n| n.eq_ignore_ascii_case(name))
     {
-        return true;
-    }
-    let lower = name.to_ascii_lowercase();
-    if SECRET_NAME_PREFIXES.iter().any(|p| lower.starts_with(p)) {
         return true;
     }
     if let Some((_, ext)) = name.rsplit_once('.')
@@ -137,6 +159,52 @@ pub fn is_secret_file_name(name: &str) -> bool {
         return true;
     }
     false
+}
+
+/// Whether `bytes` hold a PEM private-key block (`secret_content`, §8): a
+/// `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY`. That
+/// covers every variant (`PRIVATE KEY`, `RSA`, `EC`, `DSA`, `OPENSSH`,
+/// `ENCRYPTED`, and PGP's `PRIVATE KEY BLOCK`) and a key at any offset, so a
+/// certificate chain with a key appended is caught. Case-insensitive, and
+/// lenient on spacing: a near-PEM header is judged secret rather than missed.
+/// A file holding only `CERTIFICATE` or `PUBLIC KEY` blocks is not secret.
+///
+/// The caller bounds `bytes` by [`SNIFF_MAX_BYTES`].
+pub fn holds_private_key(bytes: &[u8]) -> bool {
+    const BEGIN: &[u8] = b"-----BEGIN";
+    const NEEDLE: &[u8] = b"PRIVATE KEY";
+    let mut rest = bytes;
+    while let Some(at) = find_ignore_case(rest, BEGIN) {
+        rest = &rest[at + BEGIN.len()..];
+        let line_end = rest
+            .iter()
+            .take(PEM_LABEL_MAX + 5)
+            .position(|&b| b == b'\n')
+            .unwrap_or(rest.len().min(PEM_LABEL_MAX + 5));
+        if find_ignore_case(&rest[..line_end], NEEDLE).is_some() {
+            return true;
+        }
+    }
+    false
+}
+
+/// The offset of the first ASCII-case-insensitive occurrence of `needle`.
+fn find_ignore_case(hay: &[u8], needle: &[u8]) -> Option<usize> {
+    hay.windows(needle.len())
+        .position(|w| w.eq_ignore_ascii_case(needle))
+}
+
+/// Whether a path relative to a projects root lies in a project's secrets
+/// directory (`secret_dir`, §8): a `secrets` component, in any case, at any
+/// depth below the top-level directory. A project can lie at any depth
+/// beneath a projects root, so the rule cannot assume the `secrets`
+/// directory is the second component; the first is the top-level directory
+/// itself, whatever it is called. The controller calls this same function.
+pub fn in_secrets_dir<S: AsRef<str>>(project_rel: &[S]) -> bool {
+    project_rel
+        .iter()
+        .skip(1)
+        .any(|c| c.as_ref().eq_ignore_ascii_case(SECRETS_DIR))
 }
 
 /// Whether any of `components` opens a snapshot namespace (`snapshot_dir`).
@@ -168,14 +236,8 @@ pub fn floor_for(abs: &NormPath, project_rel: Option<&[&str]>) -> Option<FloorRu
     }
     // Then the read floor. Case-insensitive, like every other floor name:
     // `SECRETS/` is a secrets directory.
-    // A `secrets` directory at any depth below the top-level directory: a
-    // project can lie at any depth beneath a projects root, so the floor
-    // cannot assume it is the second component.
     if let Some(rel) = project_rel
-        && rel
-            .iter()
-            .skip(1)
-            .any(|c| c.eq_ignore_ascii_case(SECRETS_DIR))
+        && in_secrets_dir(rel)
     {
         return Some(FloorRule::SecretDir);
     }
@@ -237,19 +299,93 @@ mod tests {
             ".htpasswd",
             ".HTPASSWD",
             "acme.json",
-            "server.key",
-            "ca.PEM",
+            "ACME.JSON",
             "x.p12",
-            "x.pfx",
-            "id_rsa",
-            "id_rsa.pub",
-            "ID_ED25519_x",
+            "x.PFX",
         ] {
             assert!(is_secret_file_name(n), "{n}");
         }
-        for n in ["compose.yaml", ".env", "keys.txt", "pem", "idrsa", "a.keyx"] {
+        // Key and certificate names are judged by content now, not by name.
+        for n in [
+            "compose.yaml",
+            ".env",
+            "keys.txt",
+            "server.key",
+            "ca.PEM",
+            "fullchain.pem",
+            "server.crt",
+            "id_rsa",
+            "id_rsa.pub",
+            "id_ed25519.pub",
+            "ID_ED25519_x",
+        ] {
             assert!(!is_secret_file_name(n), "{n}");
         }
+    }
+
+    /// Every PEM private-key label, in a file of any name.
+    #[test]
+    fn every_pem_private_key_variant_is_secret_content() {
+        for label in [
+            "PRIVATE KEY",
+            "RSA PRIVATE KEY",
+            "EC PRIVATE KEY",
+            "DSA PRIVATE KEY",
+            "OPENSSH PRIVATE KEY",
+            "ENCRYPTED PRIVATE KEY",
+            "PGP PRIVATE KEY BLOCK",
+        ] {
+            let pem = format!("-----BEGIN {label}-----\nMIIBVQ==\n-----END {label}-----\n");
+            assert!(holds_private_key(pem.as_bytes()), "{label}");
+            // Case and CRLF line endings do not hide it.
+            let lower = pem.to_ascii_lowercase().replace('\n', "\r\n");
+            assert!(holds_private_key(lower.as_bytes()), "{label} lowercase");
+        }
+    }
+
+    #[test]
+    fn public_material_is_not_secret_content() {
+        let cert = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n";
+        let chain = format!("{cert}{cert}");
+        let public = "-----BEGIN PUBLIC KEY-----\nMCow\n-----END PUBLIC KEY-----\n";
+        let ssh_pub = "ssh-ed25519 AAAAC3NzaC1lZDI1NTE5AAAA user@host\n";
+        for c in [
+            cert,
+            chain.as_str(),
+            public,
+            ssh_pub,
+            "",
+            "PRIVATE KEY",
+            "-----BEGIN",
+        ] {
+            assert!(!holds_private_key(c.as_bytes()), "{c:?}");
+        }
+        // The label must be on the BEGIN line: a later mention is prose.
+        assert!(!holds_private_key(
+            format!("{cert}a PRIVATE KEY lives elsewhere\n").as_bytes()
+        ));
+    }
+
+    #[test]
+    fn a_certificate_with_a_key_appended_is_secret_content() {
+        let mixed = "-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n\
+                     -----BEGIN EC PRIVATE KEY-----\nMHcC\n-----END EC PRIVATE KEY-----\n";
+        assert!(holds_private_key(mixed.as_bytes()));
+    }
+
+    #[test]
+    fn secrets_dir_components_fold_case_below_the_top_level() {
+        assert!(in_secrets_dir(&["app", "secrets", "db"]));
+        assert!(in_secrets_dir(&["app", "SECRETS", "db"]));
+        assert!(in_secrets_dir(&["app", "conf", "Secrets"]));
+        assert!(!in_secrets_dir(&["secrets", "x"]));
+        assert!(!in_secrets_dir(&["app", "secrets.d", "x"]));
+        assert!(!in_secrets_dir::<&str>(&[]));
+    }
+
+    #[test]
+    fn sniff_bound_covers_every_whole_read() {
+        assert!(u64::from(crate::proto::fs_ops::MaxBytes::MAX) <= SNIFF_MAX_BYTES);
     }
 
     #[test]
@@ -309,9 +445,11 @@ mod tests {
         // Not a projects root: no secret_dir rule.
         assert_eq!(floor_for(&p("/pool3/app/secrets/db"), None), None);
         assert_eq!(
-            floor_for(&p("/pool3/app/server.key"), None),
+            floor_for(&p("/pool3/app/acme.json"), None),
             Some(FloorRule::SecretName)
         );
+        // A key's name no longer floors it; its content does (`file.read`).
+        assert_eq!(floor_for(&p("/pool3/app/server.key"), None), None);
         assert_eq!(floor_for(&p("/pool3/app/.env"), None), None);
     }
 

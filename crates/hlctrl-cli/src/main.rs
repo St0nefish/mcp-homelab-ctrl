@@ -422,6 +422,10 @@ enum Cmd {
         /// it no entry is written.
         #[arg(long, conflicts_with_all = ["check", "status"])]
         reason: Option<String>,
+        /// Accepted for scripts and ignored: `--update` asks for no
+        /// confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Act on only this enabled node.
         #[arg(long, conflicts_with = "all_nodes")]
         node: Option<String>,
@@ -3662,6 +3666,14 @@ mod tests {
     #[test]
     fn privileges_update_excludes_check_and_version_needs_update() {
         assert!(Cli::try_parse_from(["hlctrl", "privileges", "--update"]).is_ok());
+        // `--yes` is accepted and ignored: the update asks for no confirmation.
+        for yes in ["--yes", "-y"] {
+            assert!(
+                Cli::try_parse_from(["hlctrl", "privileges", "--update", "--all-nodes", yes])
+                    .is_ok(),
+                "{yes}"
+            );
+        }
         assert!(
             Cli::try_parse_from(["hlctrl", "privileges", "--update", "--version", "1.2.3"]).is_ok()
         );

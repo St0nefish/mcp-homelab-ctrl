@@ -423,6 +423,13 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `getrandom`. Both run with the root the other secret ops already have (reading and
   writing beneath a policy root through the resolved fds, the floor's write-only rule
   applied), and need no other privilege. The value read never leaves the helper.
+- The file ops judge a private key by its content, for every caller role: `file.read`,
+  and the `file.write`, `file.remove` (with a read token) and `file.rename` that could
+  disclose a file's hash or move it, read the file as root through the resolved fd (at
+  most 1 MiB, the largest file any op returns whole) and refuse one holding a PEM
+  private-key block (`secret_content`). `file.write` and `file.remove` read the content
+  they compare against anyway; `file.rename` reads its source for the sniff, under the
+  project lock, and nothing else. No privilege beyond the file ops' own is needed.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this
@@ -435,7 +442,7 @@ document does not specify them.
 neither every enabled node is addressed. `--status` reads each helper's version (fetched
 now), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
-`update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` runs `helper.update` on each node
+`update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` (no confirmation; `--yes` is accepted and ignored) runs `helper.update` on each node
 whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
 an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
 (NixOS), waits up to 20 minutes for a started update, writes the changelog entry of each

@@ -284,7 +284,7 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         // Write-only floors: unreachable by construction, as `BindRule::parse`
         // yields only refuse-everything floors (a `secrets/` refusal is
         // `F::SecretDir`). Listed so the match stays wildcard-free.
-        B::Floor(FloorRule::SecretDir | FloorRule::SecretName) => None,
+        B::Floor(FloorRule::SecretDir | FloorRule::SecretName | FloorRule::SecretContent) => None,
     }
 }
 
@@ -297,8 +297,13 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "secret_name" => h(
             "secrets",
-            "Leave key and credential files to the service; the file tools cannot read, \
+            "Leave credential stores to the service; the file tools cannot read, \
              overwrite or rename them.",
+        ),
+        "secret_content" => h(
+            "secrets",
+            "Leave private keys to the service; the file tools cannot read, overwrite or \
+             rename a file holding one, and remove it only without a read token.",
         ),
         "snapshot_dir" => h(
             "limits",
@@ -438,6 +443,7 @@ mod tests {
     const DENIED_RULES: &[&str] = &[
         "secret_dir",
         "secret_name",
+        "secret_content",
         "snapshot_dir",
         "symlink",
         "unvalidated_compose",

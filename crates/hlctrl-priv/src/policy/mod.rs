@@ -831,6 +831,18 @@ impl Policy {
         &self.redact
     }
 
+    /// Whether an `fs.redact` rule covers `abs`: a file the controller serves
+    /// masked, never as it is. Matched as the controller matches it
+    /// (`PathGuard::redaction_for`), case-insensitively.
+    pub fn redacts(&self, abs: &NormPath) -> bool {
+        self.redact.iter().any(|(pattern, _)| {
+            pattern.matches(
+                crate::guard::Target::Path(abs),
+                crate::guard::CaseFold::Insensitive,
+            )
+        })
+    }
+
     pub fn bind(&self) -> &Bind {
         &self.bind
     }
@@ -1337,7 +1349,14 @@ pub(crate) mod tests {
         ));
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "/pool1/docker/*/config.xml"}]);
-        assert_eq!(policy(v).unwrap().redact().len(), 1);
+        let p = policy(v).unwrap();
+        assert_eq!(p.redact().len(), 1);
+        // `redacts` matches as the controller does: the file exactly, any case.
+        let at = |s: &str| p.redacts(&NormPath::parse(s).unwrap());
+        assert!(at("/pool1/docker/app/config.xml"));
+        assert!(at("/pool1/docker/app/CONFIG.XML"));
+        assert!(!at("/pool1/docker/app/other.xml"));
+        assert!(!at("/pool1/docker/app/config.xml/x"));
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "relative"}]);
         assert!(matches!(

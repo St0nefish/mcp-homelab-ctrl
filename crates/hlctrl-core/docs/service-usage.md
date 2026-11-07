@@ -236,15 +236,21 @@ grant as sharing the host's.
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
-- Files named `*.key`, `*.pem`, `*.p12`, `*.pfx`, `id_rsa*`, `id_ecdsa*`, `id_ed25519*`,
-  `acme.json` and `.htpasswd` are read-denied everywhere under a projects root, not only
-  in `secrets/`.
+- These rules hold for every caller, admin and tenant alike.
+- A file holding a PEM private key (`-----BEGIN ... PRIVATE KEY-----`, any variant) is
+  refused wherever it is and whatever it is called (`secret_content`): it cannot be read,
+  overwritten or renamed, and is removed only without `read_sha256`. Certificates
+  (`*.pem`, `*.crt` holding only `CERTIFICATE` blocks) and public keys (`*.pub`) read
+  normally.
+- Files named `acme.json`, `.htpasswd`, `*.p12` or `*.pfx` (any case) are refused by name
+  everywhere, not only in `secrets/` (`secret_name`).
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
   scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
   in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
-  takes secrets as `{{ secret "..." }}` references.
+  takes secrets as `{{ secret "..." }}` references. A redacted file holding an inline
+  private key reads masked; it is not refused as `secret_content`.
 
 ## env-and-interpolation
 
