@@ -146,26 +146,45 @@ Granularity:
 - **Renaming a service drops its baseline.** The tenant is then refused until an admin run
   or a grant field restores it.
 
-**Elevated items** are everything root-equivalent or host-reaching, one compiled-in
-definition (`baseline::item::elevated`):
+**Elevated items** are everything root-equivalent or host-reaching, and nothing more, one
+compiled-in definition (`baseline::item::elevated`). An elevated item asks the admin when
+it is new and is lost to a tenant when the service's definition changes, so an over-broad
+set costs usability:
 
 - `privileged`; an unconfined `security_opt`;
-- any `cap_add` outside Docker's default capability set;
+- a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`,
+  `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
+  `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or `SYS_RESOURCE`; and of `NET_ADMIN`
+  or `NET_RAW` when the service shares the host's network (`network_mode` `host`, another
+  container's, or a `service:` chain ending at one). In the container's own network
+  namespace (a WireGuard, Tailscale or VPN client) those two are contained. Any other
+  capability is not elevated, but is still an out-of-scope item: a tenant needs an
+  allowance or a baseline for it, and an admin is asked through `triggers.other`;
 - every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`;
 - `devices` and `device_cgroup_rules`;
 - any docker socket bind, in any mode;
-- any bind whose source is outside the node's policy roots, or is one of `/`, `/etc`,
-  `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`, `/dev`, in any mode;
-- a write-tier socket proxy, block or overlay volumes, `use_api_socket`,
-  `build.privileged`, shared propagation and writable recursive binds.
+- any bind whose source is one of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`,
+  `/run`, `/proc`, `/sys`, `/dev`, in any mode, or is outside the node's policy roots (every
+  root, so `fs.allow_paths`, whose entries lie beneath a root, is inside them). A
+  read-only bind of `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`,
+  `/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or
+  `/etc/machine-id` (or beneath one) is not elevated: public, non-secret data a container
+  reads to agree with its host. A writable bind of one is;
+- a writable `docker/system` bind, a write-tier socket proxy, block or overlay volumes,
+  `use_api_socket`, `build.privileged`, shared propagation and writable recursive binds.
+
+The server's `shared` section refuses an elevated key by this same definition
+(`baseline::item::elevated_allowance`, in the helper's library).
 
 Per role:
 
 - **Tenant:** a baseline elevated item is pinned by the service's definition (minus the
   image tag and digest) and holds only while the service builds nothing. The image the
-  service runs must have come from a registry (non-empty `RepoDigests`, produced by no
-  `build:`), so a tenant can update the image but can't swap a locally built one, or a
-  different image, into the admin's `privileged` service. A writable bind over the
+  service runs must have come from a registry: a run that starts it pulls the image and
+  runs it pinned to the digest the registry served (within `pull_budget_secs`; a failed
+  pull refuses the run), and the pulled image must have non-empty `RepoDigests` and be
+  produced by no `build:`. So a tenant can update the image but can't swap a locally
+  built one, or a different image, into the admin's `privileged` service. A writable bind over the
   project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
   by the baseline or an allowance.
 - **Admin:** the pin doesn't apply. An admin's change to a service with an elevated item
@@ -291,7 +310,7 @@ approval:
   triggers:                    # what `dynamic` asks about (admin; for a tenant these are refusals)
     new_network: unshared      # a network not in `shared` and not in the baseline
     new_bind: outside_project  # once per new bind source outside the project dir
-    elevated: ask              # privileged, caps beyond docker's default, host namespaces, docker.sock, devices, binds outside the roots
+    elevated: ask              # privileged, root-equivalent caps, host namespaces, docker.sock, devices, binds outside the roots
     write_outside_roots: ask
     exec_privileged: ask
     self_target: ask

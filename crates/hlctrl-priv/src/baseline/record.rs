@@ -78,7 +78,7 @@ impl Record {
                 .iter()
                 .map(|i| BaselineItemView {
                     item: i.clone(),
-                    elevated: elevated(i, roots),
+                    elevated: elevated(i, items, roots),
                 })
                 .collect()
         };
@@ -168,7 +168,7 @@ impl Baseline {
         let plain = |items: &BTreeSet<Item>| -> BTreeSet<Item> {
             items
                 .iter()
-                .filter(|i| !elevated(i, roots))
+                .filter(|i| !elevated(i, items, roots))
                 .cloned()
                 .collect()
         };
@@ -226,9 +226,15 @@ pub struct Render {
 }
 
 impl Render {
-    /// Whether `item` is elevated on this node.
-    pub fn elevated(&self, item: &Item) -> bool {
-        elevated(item, &self.roots)
+    /// Whether `item` of `service` (`None`: a project item) is elevated on
+    /// this node, judged with the service's items as rendered.
+    pub fn elevated(&self, service: Option<&str>, item: &Item) -> bool {
+        let empty = BTreeSet::new();
+        let items = match service {
+            None => &self.project,
+            Some(s) => self.services.get(s).map_or(&empty, |v| &v.items),
+        };
+        elevated(item, items, &self.roots)
     }
 }
 
@@ -334,7 +340,7 @@ pub fn admin_record(
                 definition_digest: svc
                     .items
                     .iter()
-                    .any(|i| render.elevated(i))
+                    .any(|i| render.elevated(Some(s.as_str()), i))
                     .then(|| svc.digest.clone()),
                 built: svc.builds,
                 items: svc.items.clone(),
@@ -365,7 +371,11 @@ pub fn seed_record(
 ) -> Record {
     let mut r = Record::new(project, BaselineOrigin::Seed);
     for (s, items) in seeded {
-        let items: BTreeSet<Item> = items.into_iter().filter(|i| !elevated(i, roots)).collect();
+        let items: BTreeSet<Item> = items
+            .iter()
+            .filter(|i| !elevated(i, &items, roots))
+            .cloned()
+            .collect();
         if items.is_empty() {
             continue;
         }
@@ -418,7 +428,7 @@ pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &
         added += 1;
         let svc = render.services.get(*s);
         entry.built = svc.is_some_and(|v| v.builds);
-        if render.elevated(item) {
+        if render.elevated(Some(*s), item) {
             gained_elevated.insert((*s).to_string());
         }
     }
@@ -439,7 +449,7 @@ pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &
             || entry
                 .items
                 .iter()
-                .filter(|i| render.elevated(i))
+                .filter(|i| render.elevated(Some(s.as_str()), i))
                 .all(approved)
         {
             entry.definition_digest = Some(svc.digest.clone());
@@ -500,7 +510,7 @@ pub fn narrow(
         let mut kept = BTreeSet::new();
         let mut usable = BTreeSet::new();
         for i in intersect(&rec.items, &svc.items) {
-            let up = render.elevated(&i);
+            let up = render.elevated(Some(s.as_str()), &i);
             if up && !pinned && !names(Some(s), &i) {
                 continue;
             }

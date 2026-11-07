@@ -14,7 +14,7 @@
 //! the judge resolved, an [`Item::UnknownKey`]'s `value` canonical JSON
 //! ([`crate::proto::digest::canonical_json`]).
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde::{Deserialize, Serialize};
 
@@ -119,23 +119,90 @@ pub enum Item {
 /// The docker socket, by the paths it is reached at.
 const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 
-/// The capabilities docker gives every container (moby's default set),
-/// bare ([`caps::bare`]): a `cap_add` of one of them adds nothing.
-const DEFAULT_CAPS: &[&str] = &[
-    "AUDIT_WRITE",
-    "CHOWN",
+/// The added capabilities that are root equivalent or reach the host
+/// wherever the container's network lies, bare ([`caps::bare`]). Each is a
+/// known way out of the container or past the host's own protections:
+///
+/// - `ALL`: every one below;
+/// - `SYS_ADMIN`: mounts, namespaces and most of the kernel's admin
+///   interfaces, the classic escape;
+/// - `SYS_MODULE`: loads kernel code;
+/// - `SYS_RAWIO`: raw I/O ports and device memory;
+/// - `SYS_PTRACE`: traces and injects into processes it can see;
+/// - `SYS_BOOT`: reboots the host or loads a new kernel;
+/// - `SYS_TIME`: sets the host's clock, which is not namespaced;
+/// - `DAC_READ_SEARCH`: opens any host file by handle
+///   (`open_by_handle_at`, the "shocker" escape);
+/// - `DAC_OVERRIDE`: ignores file permissions on everything mounted;
+/// - `BPF`, `PERFMON`: kernel BPF programs and performance monitoring,
+///   which read kernel memory and other processes;
+/// - `MAC_ADMIN`, `MAC_OVERRIDE`: reconfigure or bypass AppArmor and
+///   SELinux, the confinement around the container;
+/// - `SYSLOG`: the kernel log and its addresses;
+/// - `MKNOD`: device nodes, a way to a host disk past the device cgroup's
+///   intent;
+/// - `LINUX_IMMUTABLE`: clears immutable and append-only flags on mounted
+///   files (logs, audit trails);
+/// - `SYS_RESOURCE`: overrides the host's resource limits and quotas.
+///
+/// `DAC_OVERRIDE` and `MKNOD` are in docker's default set, so their
+/// `cap_add` usually adds nothing; it still says the definition depends on
+/// them (after a `cap_drop: ALL` it restores them), and a tenant changing
+/// what runs with them changes what reaches the mounts.
+const ELEVATED_CAPS: &[&str] = &[
+    "ALL",
+    "SYS_ADMIN",
+    "SYS_MODULE",
+    "SYS_RAWIO",
+    "SYS_PTRACE",
+    "SYS_BOOT",
+    "SYS_TIME",
+    "DAC_READ_SEARCH",
     "DAC_OVERRIDE",
-    "FOWNER",
-    "FSETID",
-    "KILL",
+    "BPF",
+    "PERFMON",
+    "MAC_ADMIN",
+    "MAC_OVERRIDE",
+    "SYSLOG",
     "MKNOD",
-    "NET_BIND_SERVICE",
-    "NET_RAW",
-    "SETFCAP",
-    "SETGID",
-    "SETPCAP",
-    "SETUID",
-    "SYS_CHROOT",
+    "LINUX_IMMUTABLE",
+    "SYS_RESOURCE",
+];
+
+/// The capabilities that reconfigure the network namespace the container
+/// runs in, bare: elevated only when that namespace may be the host's
+/// ([`shares_network`]). In the container's own namespace they are
+/// contained: a WireGuard, Tailscale or VPN client sets up its own
+/// interfaces, routes and firewall, and the host's are untouched. In the
+/// host's they rewrite the host's firewall and routing, and sniff its
+/// traffic.
+const NETWORK_CAPS: &[&str] = &["NET_ADMIN", "NET_RAW"];
+
+/// Host paths whose read-only bind (the path or anything beneath it) is no
+/// reach into the host, though they lie outside the policy roots. Each holds
+/// public, non-secret data a container reads to agree with its host, and
+/// read-only it can change nothing there. A writable bind of any of them is
+/// elevated like any other host path.
+///
+/// - `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`: the host's
+///   time zone and the public tz database, so timestamps match. The judge
+///   names a bind by its real path, and `/etc/localtime` is usually a
+///   symlink into `/usr/share/zoneinfo`, which is why both are here.
+/// - `/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/ca-trust`: the
+///   host's CA trust store, so TLS verifies against the same roots. Public
+///   certificates only (private keys live elsewhere, `/etc/ssl/private`),
+///   and read-only the container cannot add a root the host trusts.
+/// - `/etc/hostname`, `/etc/machine-id`: the names a metrics or log agent
+///   labels its output with; neither is a credential.
+const BENIGN_READ_ONLY: &[&str] = &[
+    "/etc/localtime",
+    "/etc/timezone",
+    "/usr/share/zoneinfo",
+    "/etc/ssl/certs",
+    "/etc/ca-certificates",
+    "/etc/pki/ca-trust",
+    "/etc/hostname",
+    "/etc/machine-id",
 ];
 
 /// Host directories a bind of which, in any mode, reaches the host itself:
@@ -170,6 +237,14 @@ impl HostRoots {
         Self(paths.into_iter().collect())
     }
 
+    /// Roots that hold every path: a bind is then judged only by what is
+    /// elevated wherever the policy roots lie (the docker socket, the host
+    /// directories, docker's state, the benign read-only paths). For a judge
+    /// that does not know the node's roots ([`elevated_allowance`]).
+    pub fn anywhere() -> Self {
+        Self(vec![NormPath::parse("/").expect("/ is a path")])
+    }
+
     /// Whether `path` lies at or beneath one of the roots.
     pub fn contain(&self, path: &NormPath) -> bool {
         self.0
@@ -178,11 +253,33 @@ impl HostRoots {
     }
 }
 
+/// Whether a service's items (`service`) put it in a network namespace that
+/// may be the host's: a `network_mode` of `host`, of another container, or
+/// of a project service whose chain ends at one of those (the judge names
+/// all three [`Item::HostNetwork`]; a share of a sibling with a network of
+/// its own is no item). A container's namespace is not judged here, so it
+/// counts as possibly the host's.
+pub fn shares_network(service: &BTreeSet<Item>) -> bool {
+    service
+        .iter()
+        .any(|i| matches!(i, Item::HostNetwork { .. }))
+}
+
 /// Whether an item is root equivalent on the host, or reaches the host
-/// outside the node's policy roots (`roots`): the one definition.
+/// outside the node's policy roots (`roots`): the one definition. `service`
+/// is every out-of-scope item of the item's service (empty for a project
+/// item), which decides the network capabilities ([`shares_network`]).
+///
+/// Elevated is what makes an admin's approval ask when the item is new and
+/// what a tenant loses when the service's definition changes (R2), so it
+/// covers exactly what is root equivalent or reaches the host, and no more:
 ///
 /// - `privileged` (on the service or a hook);
-/// - a `cap_add` outside docker's default set;
+/// - a `cap_add` of [`ELEVATED_CAPS`], and of `NET_ADMIN` or `NET_RAW` in a
+///   network namespace that may be the host's. Any other capability is
+///   not elevated, though it is still an out-of-scope item a tenant needs
+///   an allowance or a baseline for, and an admin's approval asks for it
+///   through `triggers.other`;
 /// - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of
 ///   `host`, and `network_mode: host`;
 /// - an unconfining `security_opt`;
@@ -190,21 +287,29 @@ impl HostRoots {
 ///   `device_cgroup_rules` entry;
 /// - a bind, in any mode, of the docker socket, of one of `/`, `/etc`,
 ///   `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`, `/sys`
-///   or `/dev`, or of any source outside the policy roots; and a writable
-///   bind of anything under `docker/system`;
+///   or `/dev`, or of any source outside the policy roots but a read-only
+///   one of [`BENIGN_READ_ONLY`] (a writable one is elevated wherever the
+///   roots lie); and a writable bind of anything under
+///   `docker/system`. The roots are every root of the node's policy, so a
+///   bind inside `fs.allow_paths` (whose entries all lie beneath a root) is
+///   inside them;
 /// - a volume that mounts a block device or an overlay (a `driver_opts.type`
 ///   other than a bind, `tmpfs` or a network filesystem);
 /// - the docker socket mounted by a socket proxy that forwards writes (tier
 ///   `write`): writes to the docker API are root on the host;
 /// - the unknown keys `use_api_socket` and `build.privileged`, bind
 ///   propagation `shared`/`rshared`, and bind `recursive: writable`.
-pub fn elevated(item: &Item, roots: &HostRoots) -> bool {
+pub fn elevated(item: &Item, service: &BTreeSet<Item>, roots: &HostRoots) -> bool {
     match item {
         Item::Privileged
         | Item::SecurityOpt { .. }
         | Item::Device { .. }
         | Item::DeviceCgroupRule { .. } => true,
-        Item::Cap { name } => !DEFAULT_CAPS.contains(&caps::bare(name).as_str()),
+        Item::Cap { name } => {
+            let bare = caps::bare(name);
+            ELEVATED_CAPS.contains(&bare.as_str())
+                || (NETWORK_CAPS.contains(&bare.as_str()) && shares_network(service))
+        }
         Item::Namespace { target, .. } => target == "host",
         Item::HostNetwork { mode } => mode == "host",
         Item::Bind { source, rw } => {
@@ -213,9 +318,15 @@ pub fn elevated(item: &Item, roots: &HostRoots) -> bool {
                 // vouches for where it reaches.
                 return true;
             };
-            DOCKER_SOCKETS.contains(&source.as_str())
-                || HOST_DIRS.contains(&source.as_str())
-                || !roots.contain(&p)
+            if DOCKER_SOCKETS.contains(&source.as_str()) || HOST_DIRS.contains(&source.as_str()) {
+                return true;
+            }
+            // A benign path is judged by its mode alone, wherever the roots
+            // lie: read-only it reaches nothing, writable it is the host's.
+            if benign_read_only(&p) {
+                return *rw;
+            }
+            !roots.contain(&p)
                 || (*rw && crate::floor::refusing_rules(&p).contains(&FloorRule::DockerSystem))
         }
         Item::SocketProxy { tier, .. } => *tier == ProxyTier::Write,
@@ -243,6 +354,150 @@ pub fn elevated(item: &Item, roots: &HostRoots) -> bool {
         | Item::NetworkDef { .. }
         | Item::TopLevel { .. } => false,
     }
+}
+
+/// Whether `path` is at or beneath one of [`BENIGN_READ_ONLY`].
+fn benign_read_only(path: &NormPath) -> bool {
+    BENIGN_READ_ONLY.iter().any(|b| {
+        let b = NormPath::parse(b).expect("BENIGN_READ_ONLY are paths");
+        path.components().starts_with(b.components())
+    })
+}
+
+/// The first elevated key of an allowance (as `<key>` or `<key> <value>`),
+/// judged by [`elevated`] on the items each key admits: what the server's
+/// `shared` section, which widens every tenant at once, refuses. The server
+/// does not know a node's roots, so a bind grant is judged with
+/// [`HostRoots::anywhere`]; the network capabilities with the allowance's
+/// own `host_network`. Two keys are refused though they admit no item of
+/// their own: `secret_mounts`, which lifts the secret checks off the binds
+/// it is granted with, and `image`, which pins one image for every service
+/// it applies to. `None`: none.
+pub fn elevated_allowance(f: &crate::proto::role::AllowanceFields) -> Option<String> {
+    use crate::policy::classes::BindClass;
+    use crate::proto::role::BindClassName;
+    if f.secret_mounts {
+        return Some("secret_mounts".into());
+    }
+    if f.image.is_some() {
+        return Some("image".into());
+    }
+    let mut items: Vec<(String, Item)> = Vec::new();
+    if f.privileged {
+        items.push(("privileged".into(), Item::Privileged));
+    }
+    if f.host_network {
+        items.push((
+            "host_network".into(),
+            Item::HostNetwork {
+                mode: "host".into(),
+            },
+        ));
+    }
+    for n in &f.host_namespaces {
+        items.push((
+            "host_namespaces".into(),
+            Item::Namespace {
+                namespace: *n,
+                target: "host".into(),
+            },
+        ));
+    }
+    for o in &f.security_opt {
+        items.push((
+            "security_opt".into(),
+            Item::SecurityOpt {
+                opt: o.as_str().into(),
+            },
+        ));
+    }
+    for r in &f.device_cgroup_rules {
+        items.push((
+            "device_cgroup_rules".into(),
+            Item::DeviceCgroupRule {
+                rule: r.as_str().into(),
+            },
+        ));
+    }
+    for d in &f.devices {
+        items.push((
+            format!("devices {}", d.as_str()),
+            Item::Device {
+                name: d.as_str().into(),
+            },
+        ));
+    }
+    for c in &f.cap_add {
+        items.push((
+            format!("cap_add {}", c.as_str()),
+            Item::Cap {
+                name: c.as_str().into(),
+            },
+        ));
+    }
+    if f.socket_proxy != ProxyTier::None {
+        items.push((
+            format!(
+                "socket_proxy: {}",
+                if f.socket_proxy == ProxyTier::Write {
+                    "write"
+                } else {
+                    "read"
+                }
+            ),
+            Item::SocketProxy {
+                repo: String::new(),
+                tier: f.socket_proxy,
+            },
+        ));
+    }
+    for b in &f.binds {
+        items.push((
+            format!("binds {}", b.source.as_str()),
+            Item::Bind {
+                source: b.source.as_str().into(),
+                rw: b.mode == crate::proto::role::Mode::Rw,
+            },
+        ));
+    }
+    for c in &f.bind_classes {
+        let class = match c {
+            BindClassName::Gpu => BindClass::Gpu,
+            BindClassName::HostMetrics => BindClass::HostMetrics,
+            BindClassName::HostLogs => BindClass::HostLogs,
+            BindClassName::DockerState => BindClass::DockerState,
+        };
+        let at = format!("bind_classes {class}");
+        if class.is_device() {
+            for (p, _) in class.fixed_paths() {
+                items.push((at.clone(), Item::Device { name: p.into() }));
+            }
+        } else if class == BindClass::DockerState {
+            items.push((
+                at,
+                Item::Bind {
+                    source: "/var/lib/docker".into(),
+                    rw: false,
+                },
+            ));
+        } else {
+            for (p, _) in class.fixed_paths() {
+                items.push((
+                    at.clone(),
+                    Item::Bind {
+                        source: p.into(),
+                        rw: false,
+                    },
+                ));
+            }
+        }
+    }
+    let service: BTreeSet<Item> = items.iter().map(|(_, i)| i.clone()).collect();
+    let roots = HostRoots::anywhere();
+    items
+        .into_iter()
+        .find(|(_, i)| elevated(i, &service, &roots))
+        .map(|(k, _)| k)
 }
 
 /// The longest string an item may hold.
@@ -432,13 +687,26 @@ mod tests {
                 Item::Cap {
                     name: s("NET_ADMIN"),
                 },
-                true,
+                false,
             ),
             (
                 Item::Cap {
                     name: s("DAC_READ_SEARCH"),
                 },
                 true,
+            ),
+            (Item::Cap { name: s("mknod") }, true),
+            (
+                Item::Cap {
+                    name: s("SYS_NICE"),
+                },
+                false,
+            ),
+            (
+                Item::Cap {
+                    name: s("IPC_LOCK"),
+                },
+                false,
             ),
             (Item::Cap { name: s("chown") }, false),
             (
@@ -469,7 +737,14 @@ mod tests {
             (bind("/srv/data", false), false),
             (bind("/srv", false), false),
             (bind("/mnt/media", false), true),
-            (bind("/etc/localtime", false), true),
+            (bind("/etc/localtime", false), false),
+            (bind("/etc/localtime", true), true),
+            (bind("/usr/share/zoneinfo/Etc/UTC", false), false),
+            (bind("/etc/ssl/certs", false), false),
+            (bind("/etc/ssl/certs", true), true),
+            (bind("/etc/machine-id", false), false),
+            (bind("/etc/ssl/private", false), true),
+            (bind("/etc/shadow", false), true),
             (bind("/", false), true),
             (bind("/etc", false), true),
             (bind("/root", false), true),
@@ -581,7 +856,108 @@ mod tests {
         ];
         let roots = HostRoots::new([NormPath::parse("/srv").unwrap()]);
         for (item, want) in table {
-            assert_eq!(elevated(&item, &roots), want, "{item:?}");
+            let service = BTreeSet::from([item.clone()]);
+            assert_eq!(elevated(&item, &service, &roots), want, "{item:?}");
+        }
+    }
+
+    /// The network capabilities are elevated only in a network namespace
+    /// that may be the host's: `host`, another container's, or a chain to
+    /// one; in the container's own (a VPN client) they are not.
+    #[test]
+    fn network_caps_are_elevated_with_host_network_only() {
+        let roots = HostRoots::new([NormPath::parse("/srv").unwrap()]);
+        for cap in ["NET_ADMIN", "cap_net_raw"] {
+            let item = Item::Cap { name: s(cap) };
+            let own = BTreeSet::from([item.clone(), Item::Network { name: s("vpn") }]);
+            assert!(!elevated(&item, &own, &roots), "{cap}");
+            for mode in ["host", "container:gw", "service:gw"] {
+                let shared = BTreeSet::from([item.clone(), Item::HostNetwork { mode: s(mode) }]);
+                assert!(elevated(&item, &shared, &roots), "{cap} {mode}");
+            }
+        }
+        // Another capability does not care where the network is.
+        let nice = Item::Cap {
+            name: s("SYS_NICE"),
+        };
+        let host = BTreeSet::from([Item::HostNetwork { mode: s("host") }]);
+        assert!(!elevated(&nice, &host, &roots));
+    }
+
+    /// The benign read-only binds are exempt only read-only; a bind inside
+    /// a data root (where `fs.allow_paths` lies) is not elevated, and one
+    /// outside every root is.
+    #[test]
+    fn benign_binds_and_data_roots() {
+        let roots = HostRoots::new([
+            NormPath::parse("/srv/apps").unwrap(),
+            NormPath::parse("/mnt/data").unwrap(),
+        ]);
+        let none = BTreeSet::new();
+        let bind = |source: &str, rw| Item::Bind {
+            source: s(source),
+            rw,
+        };
+        for b in BENIGN_READ_ONLY {
+            assert!(!elevated(&bind(b, false), &none, &roots), "{b} ro");
+            assert!(elevated(&bind(b, true), &none, &roots), "{b} rw");
+        }
+        assert!(!elevated(&bind("/mnt/data/media", true), &none, &roots));
+        assert!(!elevated(&bind("/mnt/data/media", false), &none, &roots));
+        assert!(elevated(&bind("/mnt/other", false), &none, &roots));
+        // The exemption never covers the socket or a host directory.
+        assert!(elevated(&bind("/run/docker.sock", false), &none, &roots));
+        assert!(elevated(&bind("/etc", false), &none, &roots));
+    }
+
+    /// `elevated_allowance` judges each key by the items it admits.
+    #[test]
+    fn elevated_allowance_reads_the_one_definition() {
+        let f = |v: serde_json::Value| -> crate::proto::role::AllowanceFields {
+            serde_json::from_value(v).unwrap()
+        };
+        for (v, want) in [
+            (serde_json::json!({"networks": ["a"]}), None),
+            (
+                serde_json::json!({"cap_add": ["NET_ADMIN", "SYS_NICE"]}),
+                None,
+            ),
+            (
+                serde_json::json!({"binds": [{"source": "/etc/localtime", "mode": "ro"}]}),
+                None,
+            ),
+            (serde_json::json!({"socket_proxy": "read"}), None),
+            (serde_json::json!({"bind_classes": ["host_logs"]}), None),
+            (
+                serde_json::json!({"cap_add": ["MKNOD"]}),
+                Some("cap_add MKNOD"),
+            ),
+            (
+                serde_json::json!({"cap_add": ["NET_ADMIN"], "host_network": true}),
+                Some("host_network"),
+            ),
+            (
+                serde_json::json!({"binds": [{"source": "/etc/localtime", "mode": "rw"}]}),
+                Some("binds /etc/localtime"),
+            ),
+            (
+                serde_json::json!({"devices": ["/dev/dri/renderD128"]}),
+                Some("devices /dev/dri/renderD128"),
+            ),
+            (
+                serde_json::json!({"bind_classes": ["host_metrics"]}),
+                Some("bind_classes host-metrics"),
+            ),
+            (
+                serde_json::json!({"socket_proxy": "write"}),
+                Some("socket_proxy: write"),
+            ),
+            (
+                serde_json::json!({"secret_mounts": true}),
+                Some("secret_mounts"),
+            ),
+        ] {
+            assert_eq!(elevated_allowance(&f(v.clone())).as_deref(), want, "{v}");
         }
     }
 

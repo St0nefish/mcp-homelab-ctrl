@@ -5143,14 +5143,22 @@ grant's changes are always recorded*).
   project of a node carries `all` ∪ `nodes[<node>]` in its allowance besides
   its own rules', without the spec naming them: the items most tenants need,
   such as the reverse proxy's network. Networks are what it is for; the
-  other non-elevated kinds (volumes, binds, devices, log drivers, `cap_add`
-  of a non-root-equivalent capability, `socket_proxy: read`) are accepted the
-  same way. Because it widens every grant at once, an elevated item refuses
-  the whole file: `privileged`, `host_network`, any `host_namespaces` or
-  `security_opt`, `socket_proxy: write`, `secret_mounts`, `image`, and a
-  root-equivalent capability in `cap_add` (`SYS_ADMIN`, `SYS_PTRACE`,
-  `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
-  `BPF`). An unknown key or a wildcard refuses it too. A node name the
+  other non-elevated kinds (volumes, binds, log drivers, a `cap_add` that is
+  not root-equivalent such as `NET_ADMIN`, `socket_proxy: read`) are accepted
+  the same way. Because it widens every grant at once, an elevated key
+  refuses the whole file, judged by the helper's one definition (the items
+  each key admits, `elevated`): `privileged`, `host_network`, any
+  `host_namespaces`, `security_opt`, `devices` or `device_cgroup_rules`,
+  `socket_proxy: write`, a root-equivalent capability in `cap_add` (`ALL`,
+  `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
+  `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
+  `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`), a
+  bind or bind class of the docker socket, of a host directory (`/`, `/etc`,
+  `/proc`, `/sys`, ...: `bind_classes` `gpu`, `host-metrics` and
+  `docker-state` among them) or a writable one of a benign host path
+  (`/etc/localtime`, ...), and `secret_mounts` and `image`. The server does
+  not know a node's roots, so a bind grant is judged only by what is elevated
+  wherever they lie. An unknown key or a wildcard refuses it too. A node name the
   inventory does not have is logged at `warn` at each load and reload, not
   refused. It is reloaded with the rest of the file. An operator (admin)
   call carries no allowance and is not limited by it.

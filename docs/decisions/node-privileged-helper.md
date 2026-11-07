@@ -2520,19 +2520,26 @@ admin established; a tenant keeps them without its allowance naming them (§10.3
   `baseline_unreadable`, and an admin run overwrites it. A record over 1 MiB is not
   written (`limit_exceeded`).
 
-**Elevated** (`baseline::item::elevated`, the one definition, judged against the node's
-policy roots `HostRoots`): everything root-equivalent or reaching the host.
+**Elevated** (`baseline::item::elevated`, the one definition, judged against every root
+of the node's policy, `HostRoots`, which holds `fs.allow_paths`, and the item's service):
+everything root-equivalent or reaching the host, and no more.
 
 - `privileged` (on the service or a hook); an unconfining `security_opt`;
-- a `cap_add` outside docker's default capability set (`AUDIT_WRITE`, `CHOWN`,
-  `DAC_OVERRIDE`, `FOWNER`, `FSETID`, `KILL`, `MKNOD`, `NET_BIND_SERVICE`, `NET_RAW`,
-  `SETFCAP`, `SETGID`, `SETPCAP`, `SETUID`, `SYS_CHROOT`);
+- a `cap_add` of `ELEVATED_CAPS` (`ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`,
+  `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`,
+  `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`,
+  `SYS_RESOURCE`), and of `NET_ADMIN` or `NET_RAW` when the service has an
+  `Item::HostNetwork` (`baseline::item::shares_network`: `host`, another container's, or a
+  `service:` chain ending at one). Any other capability is OutOfScope, not elevated;
 - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of `host`, and
   `network_mode: host`;
 - a device (`devices`: a host node or a CDI name) and a `device_cgroup_rules` entry;
 - a bind, in any mode, of the docker socket, of `/`, `/etc`, `/root`, `/boot`, `/usr`,
   `/var/lib/docker`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the
-  policy roots; a writable bind of anything under `docker/system`;
+  policy roots but a read-only one at or beneath `BENIGN_READ_ONLY` (`/etc/localtime`,
+  `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`, `/etc/ca-certificates`,
+  `/etc/pki/ca-trust`, `/etc/hostname`, `/etc/machine-id`; a writable one is elevated); a
+  writable bind of anything under `docker/system`;
 - a write-tier socket proxy; a block-device or overlay volume; the unknown keys
   `use_api_socket` and `build.privileged`, bind propagation `shared`/`rshared` and
   `recursive: writable`.
@@ -2569,18 +2576,24 @@ policy roots `HostRoots`): everything root-equivalent or reaching the host.
   and the image check below apply to it. The pin is a tenant protection only: an admin's
   report ignores it (`baseline::admin_baseline`), and an admin's run records the new
   digest.
-- **Image check (tenant).** A tenant's run that starts containers (`Judge::Pin`) inspects
-  the rendered image of each service the pin alone keeps an elevated item for
-  (`Narrowed::pinned`, `ops::compose::unverified_images`): an image docker does not have,
-  or one whose `RepoDigests` are empty (built or tagged on the node), loses those items,
-  and their refusals are `capability:image_unverified` with `path` `image:<image>`. A
-  service that builds its image, or runs one another service of the project builds, never
-  keeps the pin. The check reads the node's image record and pins nothing: on the
-  containerd image store `RepoDigests` is derived from the local record, and the run is
-  not pinned to the inspected digest.
+- **Image pin and check (tenant).** A tenant's run that starts containers (`Judge::Pin`)
+  pulls the image of each service it starts that the pin alone keeps an elevated item for
+  (`Narrowed::pinned`, `ops::compose::elevated_pin_candidates`) and pins the run to the
+  digest the registry served, by the allowance pin's path (`compose::pull_pins_by`, the
+  per-run override, one `pull_budget_secs` deadline for both pull passes; a failed pull is
+  `command_failed` with reason `image_pull_failed`). The config rendered with the pins is
+  judged again and the verb runs with it. Then it inspects the image of each such service
+  (`ops::compose::unverified_images`): a pulled one whose render does not show its pin, an
+  image docker does not have, or one whose `RepoDigests` are empty (built or tagged on the
+  node), loses those items, and their refusals are `capability:image_unverified` with
+  `path` `image:<image>`. A service the run does not start is inspected only. A service
+  that builds its image, or runs one another service of the project builds, never keeps
+  the pin. The pull is what makes the check hold on the containerd image store, where
+  `RepoDigests` is derived from the local record: what runs is the registry's content.
 - `compose.config` decides its report with the record (or, with none, a seed) intersected
-  in memory, writes nothing, and for a tenant applies the pin and the image check as its
-  run would; an admin's statuses read the record without the pin. Each render item's
+  in memory, writes nothing, and for a tenant applies the pin as its run would and judges
+  each elevated service's image as the run will pin it (it pulls nothing); an admin's
+  statuses read the record without the pin. Each render item's
   status reads it (§11.10).
 - **`compose.baseline_add` (R4)**, the admin's (a tenant is `denied`, rule `admin_only`),
   adds items under the project's EX lock: what the server sends after the owner approved a

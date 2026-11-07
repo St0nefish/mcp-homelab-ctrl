@@ -1568,18 +1568,32 @@ A `network_mode: service:<name>` whose chain ends at a service with a network
 of its own is no capability and is not reported.
 
 The elevated items (`baseline::item::elevated`, the one definition, judged
-against the node's policy roots: everything root-equivalent or reaching the
-host) are `privileged`; an unconfining `security_opt`; any host namespace
-(`pid`, `ipc`, `uts`, `userns` or `cgroup` of `host`, `network_mode: host`);
-a `cap_add` outside docker's default capability set; a device (`devices`, a
-host node or a CDI name) and a `device_cgroup_rules` entry; a bind, in any
-mode, of the docker socket, of `/`, `/etc`, `/root`, `/boot`, `/usr`,
-`/var/lib/docker`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside
-the policy roots; a writable bind of `docker/system`; a write-tier proxy; a
+against every root of the node's policy, which holds `fs.allow_paths`, and
+against the item's service: everything root-equivalent or reaching the host,
+and no more, since an elevated item asks the owner when new and is lost to a
+tenant when the definition changes) are `privileged`; an unconfining
+`security_opt`; any host namespace (`pid`, `ipc`, `uts`, `userns` or `cgroup`
+of `host`, `network_mode: host`); a `cap_add` of `ALL`, `SYS_ADMIN`,
+`SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
+`DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
+`MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or `SYS_RESOURCE`, and of
+`NET_ADMIN` or `NET_RAW` in a network namespace that may be the host's
+(`network_mode` `host`, another container's, or a `service:` chain ending at
+one; in the container's own namespace, the VPN-client case, they are
+contained); a device (`devices`, a host node or a CDI name) and a
+`device_cgroup_rules` entry; a bind, in any mode, of the docker socket, of
+`/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`,
+`/sys` or `/dev`, or of any source outside the policy roots but for a
+read-only bind at or beneath `/etc/localtime`, `/etc/timezone`,
+`/usr/share/zoneinfo`, `/etc/ssl/certs`, `/etc/ca-certificates`,
+`/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id` (public host data;
+a writable bind of one is elevated); a writable bind of `docker/system`; a write-tier proxy; a
 block-device or overlay volume; `use_api_socket`, `build.privileged`,
 `shared`/`rshared` propagation and `recursive: writable`. They are what the
 server may ask the owner about before an admin change runs (§6); the helper
-admits them for an admin like every other OutOfScope item.
+admits them for an admin like every other OutOfScope item. Any other
+capability is an OutOfScope item but not elevated: a tenant needs an allowance
+or a baseline for it, and the owner is asked through `triggers.other`.
 
 For a tenant, the allowance admits exactly what it lists: `NET_ADMIN` does not
 admit `SYS_ADMIN`, and a service entry covers that service only. An allowance
@@ -1604,7 +1618,10 @@ attach to although they are not its project's own plain bridges, which also
 admits the network's driver (§8.5 "Networks"); `volume_drivers` (`nfs`,
 `cifs`) admits a `local` volume of that type. The server's `shared` set adds
 the same fields for every grant on a node (shared networks such as a reverse
-proxy's); it refuses every elevated item at load. The allowance is resolved
+proxy's); it refuses every elevated key at load, judged by the same definition
+(`baseline::item::elevated_allowance`: the items each key admits, a bind grant
+without the node's roots, which the server does not know), and `secret_mounts`
+and `image`. The allowance is resolved
 by the server, which no tool argument can widen. Residual risk: the compose
 file is writable through the file tools, so a tenant can change what a
 service its allowance admits items for runs (§1), within what the allowance
@@ -1654,13 +1671,18 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   service, or building its image, loses the item. An allowance that names the
   item itself admits it anyway, with its own `image` pin.
 - **They run a registry image (tenant).** A tenant's run that starts
-  containers inspects the image of each service the pin alone keeps an
-  elevated item for: an image the node lacks, or one with no `RepoDigests`
-  (built or tagged on the node, by any project's build), loses those items,
-  refused as `capability:image_unverified`. The check is the image's
-  record on the node, not a pull: on the containerd image store the record's
-  `RepoDigests` are not proof of a registry, and the image is not pinned by
-  digest for the run.
+  containers pulls the image of each service it starts that the pin alone
+  keeps an elevated item for, and runs it pinned to the digest the registry
+  served, by the allowance pin's path (the per-run override, the same
+  `pull_budget_secs`; a failed pull refuses the run, `image_pull_failed`). The
+  config rendered with the pin is judged again and the verb runs with it. The
+  pulled image must then render its pin and have `RepoDigests` (an image
+  built or tagged on the node has none), or those items are lost, refused as
+  `capability:image_unverified`. The pull closes the race of a local build
+  under the name and the containerd store's `RepoDigests`, which are not
+  proof of a registry: what runs is the content the registry served. A
+  service the run does not start is inspected only; a report pulls nothing
+  and judges the image as the run will pin it.
 - **A writable mount over a file compose reads is never admitted** to a
   tenant, though the record holds it (§8.5 rules 2 and 8).
 - **No pin for the admin.** An admin's dry run judges the baseline without

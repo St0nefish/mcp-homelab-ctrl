@@ -319,7 +319,9 @@ fn config(
     let (baseline, unverified) = match &caller {
         Caller::Tenant(t) => {
             let (mut baseline, pinned) = tenant_baseline(&bctx, t, record, &render, None)?;
-            let unverified = unverified_images(rt, &facts, &pinned)?;
+            // A report pulls nothing: an elevated service whose image a run
+            // would pull and pin is judged as pinned from its name.
+            let unverified = unverified_images(rt, &facts, &pinned, None)?;
             strip_unverified(&mut baseline, &unverified);
             (baseline, unverified)
         }
@@ -858,9 +860,13 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 /// - a tenant's record (seeded from the containers when there is none) is
 ///   intersected with the render and written back when it changed, then the
 ///   run is decided with it ([`tenant_baseline`]). A run that starts
-///   containers also checks the image of each service an elevated baseline
-///   item is kept for ([`unverified_images`]): one that did not come from a
-///   registry loses those items, and the run is refused
+///   containers also pulls the image of each service it starts that an
+///   elevated baseline item is kept for on its definition pin alone, and
+///   pins the run to the digest the registry served (within the same
+///   `pull_budget_secs`; a failed pull refuses the run, reason
+///   `image_pull_failed`); then it checks each such image
+///   ([`unverified_images`]): one that does not render its pin or did not
+///   come from a registry loses those items, and the run is refused
 ///   (`capability:image_unverified`).
 #[allow(clippy::too_many_arguments)]
 fn prepare(
@@ -977,17 +983,29 @@ fn prepare(
         Judge::Pin(_) => pinned_now(candidates, started.as_ref()),
         _ => (BTreeMap::new(), candidates),
     };
-    let (rendered, mut pins, dir) = if pulled.is_empty() {
-        (rendered, compose::image::Pins::new(), None)
+    // Both pull passes (these pins, then the images of a tenant's elevated
+    // baseline services) share the one run budget.
+    let budget = rt.policy.compose().pull_budget();
+    let deadline = std::time::Instant::now() + budget;
+    let mut pulled_pins = if pulled.is_empty() {
+        compose::image::Pins::new()
     } else {
-        let pins = compose::pull_pins(rt, &pulled, rt.policy.compose().pull_budget())?;
-        let dir = compose::pin_dir(rt, &pins)?;
-        let rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
-            .map_err(|e| refused(&e))?;
-        (rendered, pins, dir)
+        compose::pull_pins_by(rt, &pulled, budget, deadline)?
     };
-    pins.extend(compose::predicted_pins(&predicted));
-    let (_, findings) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
+    let mut dir = compose::pin_dir(rt, &pulled_pins)?;
+    let mut rendered = if dir.is_none() {
+        rendered
+    } else {
+        compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
+            .map_err(|e| refused(&e))?
+    };
+    let judged_pins = |pulled: &compose::image::Pins| {
+        let mut pins = pulled.clone();
+        pins.extend(compose::predicted_pins(&predicted));
+        pins
+    };
+    let (_, mut findings) =
+        compose::full_check(rt, o, &rendered, &read_files, &judged_pins(&pulled_pins))?;
     let render = render_items(&[&pre_findings, &findings], &rendered, o, &roots)?;
     let (baseline, unverified) = match caller {
         Caller::Admin => (Baseline::empty(), BTreeMap::new()),
@@ -1002,12 +1020,34 @@ fn prepare(
             // A build starts nothing: the run that starts the service checks
             // its image.
             let unverified = if matches!(judge, Judge::Pin(_)) {
-                let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
-                    .map_err(|e| {
-                        HelperError::internal(e.to_string()).with("reason", "unparsable_output")
-                    })?
-                    .facts;
-                unverified_images(rt, &facts, &pinned)?
+                let facts = rendered_facts(&rendered, o)?;
+                // R2 (T2): each service the run starts that keeps an elevated
+                // item on its definition pin alone runs the image the
+                // registry serves now, pinned by digest, as an allowance's
+                // image is: a local image of that name (built by the tenant,
+                // or tagged over the registry's) is never what runs. The
+                // config is rendered and judged again with the new pins, and
+                // the verb runs with them.
+                let elevated = elevated_pin_candidates(&facts, &pinned, &pulled_pins);
+                let (now, _) = pinned_now(elevated, started.as_ref());
+                let facts = if now.is_empty() {
+                    facts
+                } else {
+                    pulled_pins.extend(compose::pull_pins_by(rt, &now, budget, deadline)?);
+                    dir = compose::pin_dir(rt, &pulled_pins)?;
+                    rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
+                        .map_err(|e| refused(&e))?;
+                    findings = compose::full_check(
+                        rt,
+                        o,
+                        &rendered,
+                        &read_files,
+                        &judged_pins(&pulled_pins),
+                    )?
+                    .1;
+                    rendered_facts(&rendered, o)?
+                };
+                unverified_images(rt, &facts, &pinned, Some(&pulled_pins))?
             } else {
                 BTreeMap::new()
             };
@@ -1075,8 +1115,11 @@ impl BaselineCtx<'_, '_> {
 }
 
 /// The node's policy roots, as [`crate::baseline::item::elevated`] reads
+/// them: every root, project and data roots alike. Every `fs.allow_paths`
+/// entry lies beneath one (the policy refuses one that does not,
+/// `AllowPathOutsideRoots`), so a bind inside `fs.allow_paths` is inside
 /// them.
-fn host_roots(rt: &Runtime) -> HostRoots {
+pub(crate) fn host_roots(rt: &Runtime) -> HostRoots {
     HostRoots::new(rt.roots.iter().map(|r| r.path.clone()))
 }
 
@@ -1094,15 +1137,53 @@ fn render_items(
     Render::new(findings, rendered, &facts, roots.clone()).map_err(unparsable)
 }
 
+/// The service facts of a rendered config.
+fn rendered_facts(
+    rendered: &[u8],
+    o: &compose::Opened<'_>,
+) -> Result<BTreeMap<String, compose::extract::ServiceFacts>, HelperError> {
+    Ok(
+        compose::extract::rendered(rendered, o.project.name.as_str())
+            .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
+            .facts,
+    )
+}
+
+/// The services of `pinned` ([`Narrowed::pinned`]: those the definition pin
+/// alone keeps an elevated item for) whose image the run pulls and pins
+/// (R2): each with an elevated item and an image that is an
+/// [`ImageRef`](crate::proto::docker_ops::ImageRef), and not pinned already
+/// (`pulled`). A service without an image of that form keeps no pin: the
+/// image check refuses it ([`unverified_images`]).
+fn elevated_pin_candidates(
+    facts: &BTreeMap<String, compose::extract::ServiceFacts>,
+    pinned: &BTreeMap<String, BTreeSet<Item>>,
+    pulled: &compose::image::Pins,
+) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
+    pinned
+        .iter()
+        .filter(|(svc, items)| !items.is_empty() && !pulled.contains_key(*svc))
+        .filter_map(|(svc, _)| {
+            let image = facts.get(svc)?.image.as_deref()?;
+            let r = crate::proto::docker_ops::ImageRef::parse(image).ok()?;
+            Some((svc.clone(), r))
+        })
+        .collect()
+}
+
 /// The image check of a tenant's elevated baseline items (R2): each
 /// service of `pinned` (the services the definition pin alone keeps an
 /// elevated item for, [`Narrowed::pinned`]) must run an image that came from
-/// a registry. Its rendered image is inspected on the node: an image docker
-/// does not have, or whose `RepoDigests` are empty (built or tagged on the
-/// node), does not qualify. A service that builds its image, or runs one
-/// another service of the project builds, never keeps the pin
-/// ([`narrow`]). The services that fail, each with its elevated items and
-/// its image (as rendered).
+/// a registry. A service the run pulled and pinned (`pulled`,
+/// [`elevated_pin_candidates`]) must render its pin; then, and for one the
+/// run does not start, its rendered image is inspected on the node: an
+/// image docker does not have, or whose `RepoDigests` are empty (built or
+/// tagged on the node), does not qualify. A service that builds its image,
+/// or runs one another service of the project builds, never keeps the pin
+/// ([`narrow`]). With `pulled` `None` (a report, which pulls nothing), a
+/// service whose image a run would pull and pin is judged as pinned and
+/// nothing is inspected. The services that fail, each with its elevated
+/// items and its image (as rendered).
 ///
 /// # Errors
 ///
@@ -1111,6 +1192,7 @@ fn unverified_images(
     rt: &Runtime,
     facts: &BTreeMap<String, compose::extract::ServiceFacts>,
     pinned: &BTreeMap<String, BTreeSet<Item>>,
+    pulled: Option<&compose::image::Pins>,
 ) -> Result<BTreeMap<String, (String, BTreeSet<Item>)>, HelperError> {
     let mut out = BTreeMap::new();
     for (svc, items) in pinned {
@@ -1118,14 +1200,19 @@ fn unverified_images(
             continue;
         }
         let image = facts.get(svc).and_then(|f| f.image.clone());
+        let shows_pin = pulled.is_none_or(|p| {
+            p.get(svc)
+                .is_none_or(|p| image.as_deref() == Some(p.image.as_str()))
+        });
         let ok = match image
             .as_deref()
             .and_then(|i| crate::proto::docker_ops::ImageRef::parse(i).ok())
         {
-            Some(r) => {
+            Some(_) if pulled.is_none() => true,
+            Some(r) if shows_pin => {
                 docker::image_inspect(&rt.programs, &r)?.is_some_and(|i| !i.repo_digests.is_empty())
             }
-            None => false,
+            _ => false,
         };
         if !ok {
             out.insert(svc.clone(), (image.unwrap_or_default(), items.clone()));

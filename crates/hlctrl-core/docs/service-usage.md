@@ -419,8 +419,11 @@ name, judged here.
   and deploy nothing new, so they ask nothing.
   - **admin:** a change that adds a new network outside `shared`, a bind outside the
     project directory, an elevated item (`privileged`, a root-equivalent capability, `pid:
-    host`, a writable docker socket, ...) or another new item asks the user once, listing
-    exactly those items; once approved it runs and the items join the baseline, so the
+    host`, a docker socket bind, ...) or another new item asks the user once, listing
+    exactly those items. Elevated is only what is root on the host or reaches it (the list
+    under **tenant** below): `NET_ADMIN` in the container's own network, a capability such
+    as `SYS_NICE`, a read-only `/etc/localtime` bind or a bind inside the node's roots is
+    not elevated, though a new one still asks as a new item; once approved it runs and the items join the baseline, so the
     same change never asks again (the response's `baseline` says so). An env var, an
     image tag, a port or a bind inside the project asks nothing, on a service with an
     elevated item or a `build:` section too: an item the baseline holds stays
@@ -529,23 +532,33 @@ a tenant's runs with it.
     project again or grants the allowance field. A renamed service starts with nothing.
     Never remove an item to "test" a change.
   - **The owner's elevated services are pinned.** For an item that is root on the host or
-    reaches it (`privileged`; a `cap_add` outside docker's default set, `NET_ADMIN`
-    included; any host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup` or
+    reaches it (`privileged`; a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
+    `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
+    `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
+    `SYS_RESOURCE`, and `NET_ADMIN` or `NET_RAW` with the host's or another container's
+    network; any host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup` or
     `network_mode: host`; an unconfining `security_opt`; a device or a
     `device_cgroup_rules` entry; a bind of the docker socket in any mode; a bind, in any
     mode, of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`,
-    `/sys`, `/dev` or of any path outside the node's policy roots, `/etc/localtime`
-    included; ...), the baseline holds only while the service's definition is unchanged
+    `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
+    `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`,
+    `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id`;
+    ...), the baseline holds only while the service's definition is unchanged
     apart from its image tag: changing its `command`, `entrypoint`, `user`,
     `environment`, mounts or anything else, or building its image, loses the item
     (refused as `capability:privileged`, ...), and restoring the definition does not
     bring it back. A new image tag of the same repository is fine. Only an allowance
-    field that names the item admits it then.
-  - **They run only a registry image.** An operation that starts such a service
-    inspects the image it will run: an image the node does not have, or one with no
-    registry digest (built or tagged on the node, by any project), loses the elevated
-    items, refused as `capability:image_unverified`. Run `pull` first; never build an
-    image under the name of an elevated service.
+    field that names the item admits it then. Everything else is not pinned: a read-only
+    bind of those benign paths, a bind inside the roots (`fs.allow_paths` included),
+    `NET_ADMIN` in the service's own network (a VPN client) and any other capability
+    survive a definition change like any baseline item.
+  - **They run only a registry image.** An operation that starts such a service pulls
+    its image and runs it pinned to the digest the registry served, whatever local image
+    has that name; a pull that fails refuses the run (`image_pull_failed`) and one that
+    outruns the node's pull budget is `limit_exceeded`. The pulled image must carry a
+    registry digest: one without (built or tagged on the node, by any project) loses the
+    elevated items, refused as `capability:image_unverified`. A report pulls nothing.
+    Never build an image under the name of an elevated service.
   - **A writable mount over a file compose reads is never yours**, even when the
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
     `:ro`.

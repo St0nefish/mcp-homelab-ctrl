@@ -20,6 +20,8 @@
 mod admin;
 mod tenant;
 
+use std::collections::{BTreeMap, BTreeSet};
+
 use crate::baseline::Baseline;
 use crate::baseline::item::{HostRoots, Item, elevated};
 use crate::ops::caller::Caller;
@@ -179,6 +181,21 @@ pub fn report_items(
     fs: &dyn HostFs,
 ) -> Vec<RenderItem> {
     let mut out: Vec<RenderItem> = Vec::new();
+    // Each service's items, which `elevated` judges an item with.
+    let mut by_service: BTreeMap<Option<String>, BTreeSet<Item>> = BTreeMap::new();
+    for f in findings {
+        for j in f.ordered() {
+            for c in std::iter::once(j.trail()).chain(j.wide()).flatten() {
+                if let Class::OutOfScope { item, .. } = c {
+                    by_service
+                        .entry(j.service.clone())
+                        .or_default()
+                        .insert(item.clone());
+                }
+            }
+        }
+    }
+    let empty = BTreeSet::new();
     for f in findings {
         for j in f.ordered() {
             let trails = std::iter::once(j.trail()).chain(j.wide());
@@ -212,7 +229,11 @@ pub fn report_items(
                     None => out.push(RenderItem {
                         service: j.service.clone(),
                         item: item.clone(),
-                        elevated: elevated(item, roots),
+                        elevated: elevated(
+                            item,
+                            by_service.get(&j.service).unwrap_or(&empty),
+                            roots,
+                        ),
                         rule: rule.id(),
                         status,
                     }),

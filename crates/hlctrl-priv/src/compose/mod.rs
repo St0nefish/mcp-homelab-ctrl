@@ -1204,8 +1204,23 @@ pub fn pull_pins(
     candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
     budget: std::time::Duration,
 ) -> Result<image::Pins, HelperError> {
+    pull_pins_by(rt, candidates, budget, std::time::Instant::now() + budget)
+}
+
+/// [`pull_pins`] against the `deadline` of a run's whole `budget`: what a
+/// run that pulls in two passes (the allowance and proxy pins, then the
+/// images of its baseline's elevated services) shares between them.
+///
+/// # Errors
+///
+/// As [`pull_pins`].
+pub fn pull_pins_by(
+    rt: &Runtime,
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    budget: std::time::Duration,
+    deadline: std::time::Instant,
+) -> Result<image::Pins, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let deadline = std::time::Instant::now() + budget;
     let mut digests: BTreeMap<&str, String> = BTreeMap::new();
     let mut pins = image::Pins::new();
     for (svc, r) in candidates {

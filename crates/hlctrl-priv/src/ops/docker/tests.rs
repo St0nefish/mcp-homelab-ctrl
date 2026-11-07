@@ -5062,6 +5062,23 @@ fn web_config(root: &str, extra: Value) -> String {
     v.to_string()
 }
 
+/// [`web_config`] as the project's config, and as its render with the pin
+/// override: `web`'s image pinned to the digest the fake pull serves, as a
+/// tenant run that pulls the image of an elevated baseline service renders
+/// it (R2).
+fn set_web_config(fx: &Fx, root: &str, extra: Value) {
+    let cfg = web_config(root, extra);
+    let mut pinned: Value = serde_json::from_str(&cfg).unwrap();
+    let image = pinned["services"]["web"]["image"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    let repo = image.split(':').next().unwrap();
+    pinned["services"]["web"]["image"] = json!(format!("{repo}@{PULLED}"));
+    std::fs::write(fx.path("fx/config_pinned.json"), pinned.to_string()).unwrap();
+    fx.set_config(cfg);
+}
+
 /// An admin `up` records the project's out-of-scope items before the verb
 /// runs; a tenant's `up` that was refused before then passes on the
 /// baseline, and `compose.baseline` shows the record.
@@ -5181,10 +5198,7 @@ fn a_changed_definition_loses_a_privileged_baseline_item() {
             "{rec}"
         );
         // A new tag is the same definition.
-        fx.set_config(web_config(
-            &r,
-            json!({"privileged": true, "image": "nginx:1.27"}),
-        ));
+        set_web_config(&fx, &r, json!({"privileged": true, "image": "nginx:1.27"}));
         assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0, "{key}");
 
         fx.set_config(web_config(&r, json!({"privileged": true, key: value})));
@@ -5223,9 +5237,10 @@ fn a_built_service_keeps_no_privileged_baseline_item() {
 }
 
 /// T2: a tenant keeps the admin's privileged service only while its image
-/// came from a registry: a local image of that name (no `RepoDigests`, as
-/// one built on the node has) is refused `capability:image_unverified`. A
-/// report gives the item as `new`; a build, which starts nothing, is not
+/// came from a registry: a pulled image docker reports no `RepoDigests` for
+/// (as one built or tagged on the node has) is refused
+/// `capability:image_unverified`. A report, which pulls nothing, judges the
+/// image as the run will pin it; a build, which starts nothing, is not
 /// refused for it.
 #[test]
 fn a_baseline_elevated_service_runs_only_a_registry_image() {
@@ -5234,7 +5249,7 @@ fn a_baseline_elevated_service_runs_only_a_registry_image() {
         return;
     }
     let r = fx.root.display().to_string();
-    fx.set_config(web_config(&r, json!({"privileged": true})));
+    set_web_config(&fx, &r, json!({"privileged": true}));
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
 
@@ -5249,16 +5264,100 @@ fn a_baseline_elevated_service_runs_only_a_registry_image() {
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
     let v = &res["error"]["data"]["violations"][0];
     assert_eq!(v["rule"], "capability:image_unverified", "{res}");
-    assert_eq!(v["path"], "image:nginx");
+    assert_eq!(v["path"], format!("image:nginx@{PULLED}"));
     assert_eq!(v["item"], json!({"kind": "privileged"}));
     let rep = fx.report_as(&web_tenant(), json!({}));
     assert_eq!(
         report_item(&rep, Some("web"), "privileged")["status"],
-        "new"
+        "in_baseline",
+        "{rep}"
     );
-    assert_eq!(rep["refusals"][0]["rule"], "capability:image_unverified");
     let res = fx.call_as("compose.build", json!({"project": "web"}), &web_tenant());
     assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    // The admin is not held to it.
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+}
+
+/// T2: a tenant run that keeps an elevated item on the definition pin
+/// pulls the service's image and runs it pinned to the digest the registry
+/// served, through the helper's override, whatever local image has the
+/// name. A render that does not show the pin refuses
+/// `capability:image_unverified`; a failed pull refuses the run before
+/// compose runs, with its structured reason. An admin's run pulls nothing.
+#[test]
+fn a_baseline_elevated_service_runs_pinned_to_a_pulled_digest() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    set_web_config(
+        &fx,
+        &r,
+        json!({"privileged": true, "image": "nginx:latest"}),
+    );
+    fx.clear_log();
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"), "admin");
+    assert!(pins_seen(&fx).is_empty(), "admin");
+
+    fx.clear_log();
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
+    let runs = fx.runs();
+    let pull = runs
+        .iter()
+        .position(|r| r.argv[0] == "pull")
+        .expect("pulled");
+    assert_eq!(runs[pull].argv, strs(&["pull", "--", "nginx:latest"]));
+    let up = runs
+        .iter()
+        .position(|r| r.argv.contains(&"up".to_string()))
+        .expect("up ran");
+    assert!(pull < up);
+    assert!(
+        runs[up]
+            .argv
+            .iter()
+            .any(|a| a.ends_with("/hlctrl-image-pins.yml")),
+        "up ran with the override: {:?}",
+        runs[up].argv
+    );
+    let want = json!({"services": {"web": {"image": format!("nginx@{PULLED}")}}});
+    let seen = pins_seen(&fx);
+    assert!(
+        seen.lines().count() >= 2,
+        "rendered and run with it: {seen}"
+    );
+    for line in seen.lines() {
+        let (_, body) = line.split_once(' ').unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), want, "{seen}");
+    }
+
+    // A render that does not show the pin: the image is not vouched for.
+    std::fs::remove_file(fx.path("fx/config_pinned.json")).unwrap();
+    fx.clear_log();
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    assert_eq!(
+        res["error"]["data"]["violations"][0]["rule"], "capability:image_unverified",
+        "{res}"
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+
+    // A failed pull refuses before compose runs.
+    set_web_config(
+        &fx,
+        &r,
+        json!({"privileged": true, "image": "nginx:latest"}),
+    );
+    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
+    fx.clear_log();
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "command_failed", "{res}");
+    assert_eq!(res["error"]["data"]["reason"], "image_pull_failed", "{res}");
+    assert_eq!(res["error"]["data"]["image"], "nginx:latest", "{res}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
     // The admin is not held to it.
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
 }
@@ -5655,7 +5754,7 @@ fn config_reports_elevated_items_and_their_pin() {
     // The admin's run records the new definition.
     let mut changed = privileged;
     changed["environment"] = json!({"PW": "hunter2-rendered", "NEW": "1"});
-    fx.set_config(web_config(&r, changed));
+    set_web_config(&fx, &r, changed);
     let before = fx.record().unwrap()["services"]["web"]["definition_digest"].clone();
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
     let after = fx.record().unwrap()["services"]["web"]["definition_digest"].clone();
@@ -5763,7 +5862,7 @@ fn baseline_add_unions_items_into_the_record() {
     }
     let r = fx.root.display().to_string();
     let shared = fx.shared();
-    fx.set_config(web_config(&r, json!({"privileged": true})));
+    set_web_config(&fx, &r, json!({"privileged": true}));
     let add = |items: Value| ok(&fx.baseline_add_as(&admin(), items)).clone();
     let bind =
         |rw: bool| json!({"service": "web", "item": {"kind": "bind", "source": shared, "rw": rw}});
@@ -5844,4 +5943,29 @@ fn baseline_add_holds_the_project_lock_in_ex() {
     assert_eq!(held["key"]["kind"], "project");
     assert_eq!(held["mode"], "ex");
     assert_eq!(ok(&h.join().unwrap())["added"], 1);
+}
+
+/// T3: the roots `elevated` judges a bind against are every root of the
+/// node's policy, so a bind inside `fs.allow_paths` or a data root is not
+/// elevated, and one outside them is; a benign read-only bind is not
+/// either.
+#[test]
+fn a_bind_inside_the_policy_roots_is_not_elevated() {
+    let Some(fx) = Fx::new() else { return };
+    let roots = crate::ops::compose::host_roots(&fx.rt);
+    let r = fx.root.display().to_string();
+    let none = std::collections::BTreeSet::new();
+    let bind = |source: String, rw| crate::baseline::item::Item::Bind { source, rw };
+    let elevated = |i| crate::baseline::item::elevated(&i, &none, &roots);
+    assert!(
+        !elevated(bind(format!("{r}/apps/web/media"), true)),
+        "allow_paths"
+    );
+    assert!(
+        !elevated(bind(format!("{r}/data/media"), true)),
+        "data root"
+    );
+    assert!(elevated(bind("/mnt/elsewhere".into(), false)));
+    assert!(!elevated(bind("/etc/localtime".into(), false)));
+    assert!(elevated(bind("/etc/localtime".into(), true)));
 }
