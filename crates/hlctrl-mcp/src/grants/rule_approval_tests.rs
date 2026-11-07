@@ -13,7 +13,7 @@ fn patch(v: serde_json::Value) -> GrantPatch {
 }
 
 fn project(name: &str) -> serde_json::Value {
-    json!({"type": "project", "node": "charlie", "project": name})
+    json!({"type": "project", "node": "box4", "project": name})
 }
 
 /// A rule without `approval` is stored as it always was; one with it
