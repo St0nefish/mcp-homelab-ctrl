@@ -3949,13 +3949,18 @@ fn the_pulls_of_one_run_share_one_budget() {
         "tecnativa/docker-socket-proxy:0.3",
         "ghcr.io/example/relay:1",
     ]);
-    std::fs::write(fx.path("fx/pull.sleep"), "0.6").unwrap();
-    let budget = Duration::from_millis(1000);
-    // Each pull fits the budget on its own.
+    let budget = Duration::from_millis(3000);
+    // Each pull fits the budget on its own, by a wide margin (0.2 s against
+    // 3 s) so a loaded runner cannot push one over it.
+    std::fs::write(fx.path("fx/pull.sleep"), "0.2").unwrap();
     for (svc, r) in &two {
         let one = std::collections::BTreeMap::from([(svc.clone(), r.clone())]);
         crate::compose::pull_pins(&fx.rt, &one, budget).expect("one pull fits");
     }
+    // Each pull takes 2 s: it still fits the budget alone (1 s of slack),
+    // two of them do not (the second is cut off at the budget, 1 s before it
+    // would have finished). Were the budget per pull, both would complete.
+    std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
     fx.clear_log();
     let e = crate::compose::pull_pins(&fx.rt, &two, budget).expect_err("two pulls do not");
     assert_eq!(
@@ -3965,7 +3970,7 @@ fn the_pulls_of_one_run_share_one_budget() {
     );
     let data = serde_json::to_value(&e).unwrap()["data"].clone();
     assert_eq!(data["limit"], crate::compose::PULL_BUDGET_LIMIT, "{data}");
-    assert_eq!(data["max"], 1000, "{data}");
+    assert_eq!(data["max"], 3000, "{data}");
     assert_eq!(data["image"], "ghcr.io/example/relay:1", "{data}");
     assert_eq!(fx.runs().iter().filter(|r| r.argv[0] == "pull").count(), 2);
 
