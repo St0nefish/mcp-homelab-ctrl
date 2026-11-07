@@ -8,7 +8,7 @@ expression: resp
     {
       "project": "jellyfin",
       "service": "jellyfin",
-      "node": "charlie",
+      "node": "box4",
       "container": "jellyfin",
       "state": "running",
       "status": "Up 3 days (healthy)",
@@ -21,7 +21,7 @@ expression: resp
     {
       "project": "jellyfin-test",
       "service": "jellyfin-test",
-      "node": "daedalus",
+      "node": "webapp",
       "container": "jellyfin-test",
       "state": "exited",
       "status": "Exited (1) 2 hours ago",

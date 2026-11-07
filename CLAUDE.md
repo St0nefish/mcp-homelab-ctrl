@@ -76,7 +76,19 @@ MCP server that lets agents drive homelab ops.
   other crates' test suites.
 - `docker/mcp/` — Dockerfile for the
   `hlctrl-mcp` release image (built `FROM rust:<pinned>-alpine3.21`, explicit
-  `COPY` list rather than full build context).
+  `COPY` list rather than full build context). The server runs as the
+  unprivileged `hlctrl-mcp` user, `HOME=/home/hlctrl-mcp` (volumes
+  `/home/hlctrl-mcp/.ssh` and `/var/lib/hlctrl-mcp`), uid/gid from build args
+  `HLCTRL_UID`/`HLCTRL_GID` (default 10001), moved at start to `PUID`/`PGID`
+  (linuxserver.io convention). The image has no `USER`: its entrypoint
+  (`docker/mcp/entrypoint.sh`, functions in `entrypoint-lib.sh`, tested by
+  `.gitea/scripts/tests/mcp-entrypoint-test.sh`) starts as root, refuses id 0
+  or an invalid id or a PUID another image user holds (a PGID another group
+  holds becomes the user's primary group), chowns only the image-owned dirs, and
+  `su-exec`s the server; under `user:` it execs the server unchanged. The
+  entrypoint files are in `image-src-key.sh`'s inputs and re-included by the
+  `.dockerignore`. The smoke test (`.gitea/scripts/smoke-test-image.sh`)
+  asserts the default, `PUID`/`PGID`, `PUID=0` and `--user` starts.
 - `integration/` — canonical KVM/QEMU VM integration-test harness (2-disk
   Ubuntu guest with Docker, ZFS, btrfs), for the VM suites of the node helper and
   the other crates. `integration/scripts/provision-helper.sh` installs the static
@@ -103,8 +115,37 @@ cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace                        # unit tests
 cargo test --workspace --all-targets --no-run # compile-check integration suites, no VM
+.gitea/scripts/cargo-test.sh                  # unit tests the way CI runs them (see below)
 UPDATE_PROTO_SCHEMA=1 cargo test -p hlctrl-priv proto_schema_snapshot  # regenerate crates/hlctrl-priv/proto-schema.json after a helper protocol change (bump PROTOCOL first if it is breaking)
 ```
+
+The helper's test fixtures (the `hlctrl-priv` unit and integration tests for the file,
+secret, lock, docker, zfs, btrfs, sanoid and update ops) name the test's own uid as the
+policy's `peer_uid`, and a policy may not name uid 0, so they cannot run as root. A test
+that cannot run for want of a precondition (root, a tmpfs for the lock directories,
+`/dev/shm`, the `git` binary) returns early, which the Rust harness reports as `ok`. Every
+such return goes through `require::skip` (`crates/hlctrl-priv/tests/support/require.rs`;
+the unit tests reach it as `crate::test_require`), and `hlctrl-core`'s `RuntimeFixture`
+follows the same rule: with `HLCTRL_REQUIRE_FULL_TESTS` set (any value but empty or `0`)
+the skip is a panic naming the missing precondition; unset, it prints `skipping: ...` and
+the test returns. A new test that can skip uses `require::skip`, never a bare `eprintln!`
+and `return`. A test that only means something as root uses `require::skip_needs_root` or
+`#[ignore = "needs root"]`; `HLCTRL_REQUIRE_ROOT_TESTS` makes the former a panic.
+
+`.gitea/scripts/cargo-test.sh` is what CI runs in place of a bare `cargo test --workspace`
+(and the default of `docker/dev/run.sh`, whose container is root). It exports
+`HLCTRL_REQUIRE_FULL_TESTS=1`. As a normal user it is one `cargo test --locked --workspace`.
+As root it runs every crate but `hlctrl-priv` as before, builds `hlctrl-priv`'s tests as root
+and runs them as an unprivileged uid (`HLCTRL_TEST_UID`, default 65534) through cargo's
+target runner (`setpriv`), then runs the root-only tests (the
+`an_ancestor_owned_by_another_uid_is_refused` unit test and the `--ignored` tests of
+`tests/fs_ops.rs` and `tests/server.rs`) as root with `HLCTRL_REQUIRE_ROOT_TESTS=1`. The
+runner must provide `setpriv`; the checkout, the target directory and the temp directory
+searchable by that uid and the temp directory writable; a tmpfs temp directory or
+`/dev/shm` for the lock directories (the helper refuses any other filesystem); and a
+target directory on a disk filesystem (one lock test needs a non-tmpfs directory). The
+script checks the uid's access first and names what is missing. To see that nothing skips
+locally, run `HLCTRL_REQUIRE_FULL_TESTS=1 cargo test -p hlctrl-priv` as a normal user.
 
 `hlctrl-priv` only compiles on Linux, so on macOS the commands above fail for
 every crate that depends on it. `docker/dev/run.sh` runs them in a Linux
@@ -188,6 +229,12 @@ on both edges; each renders it for its reader.
   reason. The CLI's `-o json` body carries the tool's fields, but the CLI may
   show more (compose's own output) or render less; it never withholds from the
   tool what it shows a human.
+- **The CLI escapes terminal control characters.** Text that came from a node
+  (container output, compose progress, names, helper messages) is printed through
+  `hlctrl_core::display_escape` (`escape_line` for one line, `escape_text` for several), so
+  an escape sequence is shown as `\u{1b}`, never obeyed. It runs last, after
+  `hlctrl_core::line`, and only on the terminal sinks: `-o json` and MCP results carry the
+  data as it is.
 - **What legitimately differs is the edge, not the capability:** the MCP
   tool's auth tier, grant op key and approval flag; the CLI's typed-path
   confirmation, `--yes` and table rendering. Surfaces that exist for only one
@@ -430,9 +477,9 @@ of this section.
 **At a glance (`pr-manual-release`).**
 
 - PR open -> `ci-fast`; armed (authored by an `ARM_AUTHORS` login — the owner or
-  the CI bot — or carrying the `automerge` label added by a `LABEL_ARMERS` login)
-  -> `ci-slow` (gate over parallel `test`/`vm`/`image`, incl. the VM suite)
-  -> merge commit.
+  the CI bot — and pushed to only by `ARM_AUTHORS`, or carrying the `automerge` label
+  added by a `LABEL_ARMERS` login after the last push) -> `ci-slow` (gate over
+  parallel `test`/`vm`/`image`, incl. the VM suite) -> merge commit.
   Never push to master; no squash/rebase.
 - **Minimize the number of PRs: one PR per working session or task, however many
   fixes it holds.** CI is long-running and expensive (a full `ci-slow` with the VM
@@ -466,7 +513,8 @@ labeled; concurrency `pr-<n>`), three jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
-  no suppressions), `shellcheck -x .gitea/scripts`, the Rust-version pin check
+  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`), the script tests
+  (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check
   the workspace version rules (`check-workspace-version.sh`) and the flake's
   eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
   `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
@@ -475,18 +523,36 @@ labeled; concurrency `pr-<n>`), three jobs:
   `Cargo.toml`/`Cargo.lock` beyond the workspace's own version,
   `rust-toolchain.toml`, `rustfmt.toml`; never `*.md`, except under `crates/*/docs/`,
   which the crates compile in): fmt, clippy, workspace
-  tests, a compile of every test target and `cargo publish --workspace --dry-run`.
+  tests (`.gitea/scripts/cargo-test.sh`: a skipped test fails; see Commands), a compile
+  of every test target and `cargo publish --workspace --dry-run`
+  (with no token: the registry's cargo index is public, and a dry run uploads
+  nothing). `lint` and `rust` run code from an unarmed head, so neither is given a
+  repository secret.
 - **`prepare`, `test`, `vm`, `image`, `ci-slow`** — start alongside `ci-fast`
   (the heavy stages do not wait for it). `prepare` requires the PR to be
-  **armed**: authored by a login in `ARM_AUTHORS` (the owner and the CI bot:
-  opening is the intent to merge; the roll PR is the bot's), or carrying the
-  `automerge` label last added by a login in `LABEL_ARMERS` (the owner's approval
-  of someone else's PR, workflow edits included); then it merges the head onto current master (`merge-tree.sh`)
-  and reports the tree. The other three need `prepare` (so nothing touching a
-  secret, the VM host or the registry runs unarmed), each re-creates that tree
+  **armed** (`pr-armed.sh`, rule in `lib/arming.sh` `arm_decide`): authored by a
+  login in `ARM_AUTHORS` (the owner and the CI bot: opening is the intent to merge;
+  the roll PR is the bot's) with every push to the PR (timeline `pull_push`, whose
+  user is the pusher) and every reopen (timeline `reopen`) made by
+  `ARM_AUTHORS`, or carrying the `automerge` label last added by a login in
+  `LABEL_ARMERS` (the owner's approval of the head the PR had when the label was
+  added, workflow edits included). A push or a reopen after the label, by
+  anyone, disarms the PR until the label is removed and added again; that rests on the
+  order of the timeline events. The head commit's date is checked against the label
+  too, but the pusher writes it, so it only catches a timeline read that raced a push.
+  Commits a PR is opened with are not on the timeline: on the author path, the author
+  vouches for them by opening it. A push made while the PR is closed is not recorded
+  (per Gitea's source) and whether reopening records the head it reopens at is
+  unverified, so a reopen counts as a push: it disarms an earlier label, and on the
+  author path a reopen by a login outside `ARM_AUTHORS` sends the PR to the label
+  path. Then it
+  merges the head onto current master (`merge-tree.sh`) and reports the tree. The
+  other three need `prepare` (so no job that holds a repository secret, reaches the
+  VM host or writes to the registry runs unarmed), each re-creates that tree
   (`enter-merged-tree.sh`) and, when a code path changed, runs in parallel:
-  `test` (workspace tests), `vm` (the static `hlctrl-priv`
-  (`build-priv-binary.sh`), the **VM suite** with that helper installed in a
+  `test` (workspace tests via `cargo-test.sh`), `vm` (the static `hlctrl-priv`
+  (`build-priv-binary.sh`, from a fresh `CARGO_HOME` and target dir, never the
+  cargo cache that unarmed jobs can write), the **VM suite** with that helper installed in a
   fresh guest (`vm-suite.sh`), the helper kept as generic package
   `hlctrl-priv-tree/<tree>`) and `image` (the `hlctrl-mcp` image built and
   smoke-tested as `:build-<tree>`, `build-tested-image.sh --stage`; relabelled
@@ -583,7 +649,7 @@ protection `master` with `enable_push=false`, the two required checks,
 | `REGISTRY` | variable (required) | Container registry host (the Gitea host), e.g. `git.example.org`; images are `<REGISTRY>/<REGISTRY_OWNER>/hlctrl-mcp` and `.../homelab-ctrl/ci-test` |
 | `REGISTRY_OWNER` | variable (optional) | Registry namespace and `docker login` user; unset, the repository owner |
 | `ARM_AUTHORS` | variable (required) | Space-separated logins whose PRs are armed when opened: the owner and the CI bot |
-| `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms someone else's PR: the owner |
+| `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms a PR at the head it had when they added it: the owner |
 | `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
 | `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
 | `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
@@ -591,7 +657,8 @@ protection `master` with `enable_push=false`, the two required checks,
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
 | `NIX_CONFIG_PAT` | secret (optional) | GitHub PAT that can push branches and open PRs on `NIX_CONFIG_REPO`; unset, the job warns and skips |
-| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build |
+| `VM_HOST_SSH_KEY` | secret | Private key of `VM_HOST_USER@VM_HOST_ADDR`, for the VM suite and the base-image build; written to a job temp dir and removed when the job's use ends (`vm-host-ssh.sh`), never to `~/.ssh` |
+| `VM_HOST_KNOWN_HOSTS` | variable (required for the VM suite) | known_hosts lines for `VM_HOST_ADDR`: every connection to the VM host checks its key against them (`StrictHostKeyChecking=yes`). Unset, the VM jobs fail (and the VM base-image rebuild in `master.yml`) |
 | `VM_HOST_ADDR` | variable (required for the VM suite) | KVM host the suite boots its VM on |
 | `VM_HOST_USER` | variable (optional) | SSH login on the VM host; unset, `integration/vm.conf`'s `deployer` |
 | `VM_BRIDGE` | variable | Host bridge the guest's second NIC joins; unset, user-mode networking only |
@@ -609,6 +676,11 @@ the job, any other answer only warns, and the `/healthz` poll (5s interval, one 
 is unverified and passes. The target container needs the
 `com.centurylinklabs.watchtower.enable=true` label when Watchtower runs with
 label filtering.
+
+Credentials on the runner: a job that logs in to the registry does so into a job-local
+docker config (`docker-config.sh setup`, `DOCKER_CONFIG` under the job's temp dir) whose
+credentials its last step removes (`docker-config.sh cleanup`, `if: always()`); a token
+reaches curl as a config on stdin (`lib/curl-auth.sh` `curl_auth`), never in argv.
 
 Known gaps: Gitea has no environments or OIDC, so the registry token is readable
 by any of the owner's workflows (the boundary is who can push a branch); a PR's

@@ -17,21 +17,27 @@ use std::thread;
 use base64::Engine as _;
 use serde_json::{Value, json};
 
+use super::logs_result;
 use crate::compose::project::ComposeProjectResolver;
 use crate::docker::parse;
+use crate::exec::{ChildStatus, ExecError};
 use crate::exec::{Program, Programs};
 use crate::fsops::accounts::AccountDb;
 use crate::fsops::resolve::Roots;
 use crate::lock::{LockDirs, Locker};
 use crate::ops::{Runtime, RuntimePolicySource, register_all};
 use crate::policy::load::parse_policy;
+use crate::proto::docker_ops::LogsResult;
+use crate::proto::error::ErrorKind;
 use crate::proto::error::HelperError;
+use crate::proto::frame::limits;
 use crate::proto::ops::{Features, Platform};
 use crate::proto::stream::{STREAM_IN, StreamIn, data_notifications, end_notification};
 use crate::proto::types::{PathRef, ProjectName, RelPath, RootName};
 use crate::proto::wire::Request;
 use crate::server::{Dispatcher, NoLog, Server, StaticHost, peer_cred};
 use crate::zfs::holders::ContainerLookup as _;
+use std::time::Duration;
 
 /// The real resolver, unless `fx/resolve_mode` says otherwise: `missing`
 /// answers `not_found` (the project does not resolve); `vanished` resolves to
@@ -60,8 +66,12 @@ impl crate::ops::project::ProjectResolver for FxResolver {
 const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
+pinned=
+for a in "$@"; do case "$a" in */hlctrl-image-pins.yml) pinned=1; { printf '%s ' "$1"; cat "$a"; } >> "$T/pins.seen" ;; esac; done
 case "$1" in
-ps) cat "$T/fx/ps.out" ;;
+pull) if [ -e "$T/fx/pull.sleep" ]; then sleep "$(cat "$T/fx/pull.sleep")"; fi
+  if [ -e "$T/fx/pull.fail" ]; then echo 'Error response from daemon: manifest unknown' >&2; exit 1; fi; cat "$T/fx/pull.out" ;;
+ps) case "$*" in *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -69,7 +79,9 @@ inspect)
   *bbbbbbbbbbbb*) cat "$T/fx/inspect_priv.out" ;;
   *) cat "$T/fx/inspect.out" ;;
   esac ;;
-logs) printf 'line1\n'; printf 'err1\n' >&2 ;;
+logs)
+  if [ -e "$T/fx/logs.flood" ]; then head -c 20000000 /dev/zero; exit 0; fi
+  printf 'line1\n'; printf 'err1\n' >&2 ;;
 exec)
   case "$*" in
   *' sleepy') exec sleep 30 ;;
@@ -88,6 +100,7 @@ image)
 system) cat "$T/fx/df.out" ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
+network) case "$2" in ls) cat "$T/fx/network_ls.out" ;; inspect) cat "$T/fx/network_inspect.out" ;; esac ;;
 compose)
   secret() {
     [ -e "$T/fx/secret.fail" ] || return 1
@@ -97,8 +110,10 @@ compose)
   *" config --format json"*)
     if secret; then exit 15; fi
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
+    if [ -n "$pinned" ] && [ -e "$T/fx/config_pinned.json" ]; then cat "$T/fx/config_pinned.json"; exit 0; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
+  *" config --hash "*) cat "$T/fx/hashes.out" ;;
   *" config --profiles"*) if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
   *" config --services"*) cat "$T/fx/services.out" ;;
   *" ps -a --format json"*) if secret; then exit 1; fi; cat "$T/fx/compose_ps.out" ;;
@@ -150,7 +165,9 @@ impl Fx {
     fn with_policy(exec_into_privileged: bool, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: peer_uid must not be 0");
+            crate::test_require::skip(
+                "peer_uid must not be 0: run the test as an unprivileged uid",
+            );
             return None;
         }
         let t = tempfile::tempdir().unwrap();
@@ -233,8 +250,16 @@ impl Fx {
                 .to_string()
                 + "\n",
         );
+        fx(
+            "pull.out",
+            format!("1: Pulling from x\nDigest: {PULLED}\nStatus: Image is up to date\n"),
+        );
         fx("volume_ls.out", String::new());
         fx("volume_inspect.out", String::new());
+        fx("network_ls.out", String::new());
+        fx("hash_ps.out", String::new());
+        fx("hashes.out", String::new());
+        fx("network_inspect.out", String::new());
         fx(
             "compose_ps.out",
             r#"{"Name":"web-1","Service":"web","State":"running","Image":"nginx"}"#.to_string()
@@ -259,7 +284,7 @@ fs:
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!("skipping: root {name} did not open ({e})");
+                crate::test_require::skip(format!("root {name} did not open ({e})"));
                 return None;
             }
         };
@@ -274,7 +299,13 @@ fs:
             lock_root.path().join("locks"),
             lock_root.path().join("holders"),
         );
-        let locks_ok = dirs.check().is_ok();
+        let locks_ok = match dirs.check() {
+            Ok(()) => true,
+            Err(e) => {
+                crate::test_require::skip(format!("the lock directory is not on tmpfs: {e}"));
+                false
+            }
+        };
         let locker = Locker::new(dirs);
         let programs = Arc::new(Programs::for_tests(
             Platform::Debian,
@@ -767,6 +798,27 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
     assert_eq!(String::from_utf8(out).unwrap(), "t <redacted>\n");
 }
 
+/// Secrets too large to scrub in full refuse the exec (the output would go
+/// out unscrubbed otherwise); the detail, which needs only names, still works.
+#[test]
+fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
+    for i in 0..5u8 {
+        let body = vec![b'a' + i; 1 << 20];
+        std::fs::write(fx.path(&format!("apps/web/secrets/sub/blob{i}")), body).unwrap();
+    }
+    std::fs::write(fx.path("fx/leak.out"), "plain\n").unwrap();
+    let (_, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+}
+
 /// Only a project that does not resolve has no `secrets/` to scrub; a
 /// resolved project whose directory is gone before it is listed fails
 /// `docker.exec` rather than scrubbing nothing.
@@ -946,6 +998,60 @@ fn logs_stream_both_outputs() {
         json!({"container": "web-1", "tail": 1, "since": "1h; rm"}),
     );
     assert_eq!(err_kind(&r), "schema");
+}
+
+/// A log read is bounded: past the output cap the child is killed and the
+/// result says the output was cut, with exactly the cap streamed.
+#[test]
+fn logs_past_the_output_cap_end_truncated() {
+    let Some(fx) = Fx::new(true) else { return };
+    std::fs::write(fx.path("fx/logs.flood"), "").unwrap();
+    let (out, _err, r) = fx.call_in(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 50}),
+        None,
+    );
+    assert_eq!(ok(&r), &json!({"truncated": true}));
+    assert_eq!(out.len(), limits::LOGS_OUTPUT_MAX);
+}
+
+/// A time-limit or cap kill is a result with its flag; a plain failure and any
+/// other error stay errors.
+#[test]
+fn a_logs_read_that_hit_a_bound_is_a_result() {
+    let p = crate::exec::testing::sh_programs();
+    let c = crate::exec::Cmd::new(p.get(Program::Docker).unwrap()).lit("logs");
+    let argv = c.summary();
+    let killed = Some(ChildStatus::Signaled(9));
+    let timeout = ExecError::Timeout {
+        program: c.program(),
+        argv: argv.clone(),
+        timeout: Duration::from_secs(limits::LOGS_TIMEOUT_SECS),
+        status: killed,
+    };
+    let r = logs_result(&c, Err(timeout)).unwrap();
+    assert_eq!(
+        r,
+        LogsResult {
+            timed_out: true,
+            truncated: false
+        }
+    );
+    assert_eq!(serde_json::to_value(r).unwrap(), json!({"timed_out": true}));
+    assert_eq!(
+        logs_result(&c, Ok(ChildStatus::Exited(0))).unwrap(),
+        LogsResult::default()
+    );
+    let e = logs_result(&c, Ok(ChildStatus::Exited(1))).unwrap_err();
+    assert_eq!(e.kind, ErrorKind::CommandFailed);
+    let e = logs_result(
+        &c,
+        Err(ExecError::PeerGone {
+            program: c.program(),
+        }),
+    )
+    .unwrap_err();
+    assert_ne!(e.kind, ErrorKind::CommandFailed);
 }
 
 #[test]
@@ -1790,6 +1896,63 @@ fn a_label_only_project_under_a_grouping_directory_resolves() {
     );
 }
 
+/// A pinned run's containers carry the helper's own pin override as the last
+/// `config_files` entry; a label-only project (a non-default file name the
+/// probe does not find) still resolves from it, to its real file.
+#[test]
+fn a_label_only_project_resolves_with_the_pin_override_entry() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "g/odd/stack.yml", "services: {}\n");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"odd","service":"x","working_dir":"{r}/apps/g/odd","config_files":"{r}/apps/g/odd/stack.yml,/proc/self/fd/7/{pin}"}}"#,
+            a = id('a'),
+            pin = crate::compose::PIN_FILE
+        ) + "\n",
+    )
+    .unwrap();
+    let res = located(&fx, "odd");
+    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "g/odd"}));
+    assert_eq!(ok(&res)["files"], json!(["stack.yml"]));
+}
+
+/// A multi-file project whose containers were created by pinned runs under
+/// different fds: the labels agree on the real files, which keep their order
+/// (the probe alone would find only the default `compose.yaml`).
+#[test]
+fn a_multi_file_project_with_the_pin_override_entry_keeps_its_files() {
+    let Some(fx) = Fx::new(true) else { return };
+    let r = fx.root.display().to_string();
+    put(&fx, "multi/compose.yaml", "services: {}\n");
+    put(&fx, "multi/compose.prod.yaml", "services: {}\n");
+    let files = format!("{r}/apps/multi/compose.yaml,{r}/apps/multi/compose.prod.yaml");
+    std::fs::write(
+        fx.path("fx/ps.out"),
+        format!(
+            concat!(
+                r#"{{"id":"{a}","names":"a","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"a","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/12/{pin}"}}"#,
+                "\n",
+                r#"{{"id":"{b}","names":"b","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"b","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/9/{pin}"}}"#,
+                "\n"
+            ),
+            a = id('a'),
+            b = id('b'),
+            r = r,
+            f = files,
+            pin = crate::compose::PIN_FILE
+        ),
+    )
+    .unwrap();
+    let res = located(&fx, "multi");
+    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "multi"}));
+    assert_eq!(
+        ok(&res)["files"],
+        json!(["compose.yaml", "compose.prod.yaml"])
+    );
+}
+
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new(true) else { return };
@@ -1870,7 +2033,7 @@ fn compose_prefix(files: &[&str]) -> Vec<String> {
 fn run_up_checks_binds_then_runs_on_the_real_files() {
     let Some(fx) = Fx::new(true) else { return };
     if !fx.locks_ok {
-        eprintln!("skipping: lock dir not on tmpfs");
+        crate::test_require::skip("lock dir not on tmpfs");
         return;
     }
     let (out, err, r) = fx.call_in("compose.run", json!({"project": "web", "verb": "up"}), None);
@@ -2292,9 +2455,15 @@ fn oneshot_with_a_bad_bind_or_capability_runs_nothing() {
 /// command runs in it.
 #[test]
 fn oneshot_of_a_privileged_service_follows_exec_into_privileged() {
-    let cases: [(&str, &str, Value); 2] = [
+    let cases: [(&str, &str, Value); 3] = [
         ("privileged: true", "privileged", json!(true)),
         ("host_network: true", "network_mode", json!("host")),
+        // A privileged lifecycle hook is a privileged process in it.
+        (
+            "privileged: true",
+            "post_start",
+            json!([{"command": ["true"], "privileged": true}]),
+        ),
     ];
     for ((grant, key, value), allowed) in cases
         .iter()
@@ -2483,6 +2652,46 @@ fn an_env_file_outside_the_project_is_refused_before_compose_reads_it() {
         (Some("env_file"), Some("/etc/shadow"))
     );
     assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+}
+
+/// A file the pre-check found compose reading (here an `include`, which the
+/// rendered config no longer names) may not lie in a writable mount: the
+/// full check of `compose.run` and `compose.config` is given the
+/// pre-check's files.
+#[test]
+fn a_writable_bind_over_an_included_file_is_refused() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - data/inc.yml\nservices:\n  web:\n    image: nginx\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/data/inc.yml"), "services: {}\n").unwrap();
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "./data"));
+    fx.clear_log();
+    let res = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let v = &res["error"]["data"]["violations"][0];
+    assert_eq!(v["rule"], "writable_contains_compose_file", "{res}");
+    assert_eq!(v["kind"], "volume_bind");
+    assert!(
+        !fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())),
+        "the verb never ran"
+    );
+    let res = fx.call("compose.config", json!({"project": "web"}));
+    let bind = ok(&res)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|p| p["kind"] == "volume_bind")
+        .cloned()
+        .unwrap();
+    assert_eq!(bind["allowed"], false);
+    assert_eq!(bind["rule"], "writable_contains_compose_file");
 }
 
 #[test]
@@ -2799,10 +3008,10 @@ fn a_profiled_run_enables_the_profiles_its_dependencies_need() {
     assert_eq!(fx.last().argv, want);
 }
 
-/// A verb that creates nothing does not need the full render: when it fails
-/// (a missing `env_file`), a service `config --services` lists can still be
-/// named. A service it does not list, and any creating verb, fail with the
-/// render's refusal.
+/// A verb that neither creates nor starts containers does not need the full
+/// render: when it fails (a missing `env_file`), a service `config
+/// --services` lists can still be named. A service it does not list, and any
+/// verb that creates or starts containers, fail with the render's refusal.
 #[test]
 fn a_non_creating_run_survives_a_failing_render() {
     let Some(fx) = Fx::new(true) else { return };
@@ -2811,7 +3020,7 @@ fn a_non_creating_run_survives_a_failing_render() {
     }
     std::fs::write(fx.path("fx/config.fail"), "").unwrap();
     std::fs::write(fx.path("fx/services.out"), "web\ndb\n").unwrap();
-    for verb in ["stop", "start", "restart", "rm", "pull"] {
+    for verb in ["stop", "rm", "pull"] {
         let res = fx.call(
             "compose.run",
             json!({"project": "web", "verb": verb, "services": ["db"]}),
@@ -2835,11 +3044,39 @@ fn a_non_creating_run_survives_a_failing_render() {
                 && m.contains("services behind a profile cannot be addressed")),
         "{res}"
     );
-    let res = fx.call(
-        "compose.run",
-        json!({"project": "web", "verb": "up", "services": ["db"]}),
-    );
-    assert_eq!(err_kind(&res), "validation_failed", "{res}");
+    // A verb that starts containers is bind-checked, so it needs the render.
+    for verb in ["up", "start", "restart"] {
+        let res = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": ["db"]}),
+        );
+        assert_eq!(err_kind(&res), "validation_failed", "{verb}: {res}");
+    }
+}
+
+/// `start` and `restart` run the full bind check as `up` does: docker
+/// mounts every source again at each start.
+#[test]
+fn start_and_restart_are_refused_on_a_bad_bind() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, "/etc"));
+    for verb in ["start", "restart"] {
+        fx.clear_log();
+        let res = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        assert_eq!(err_kind(&res), "bind_denied", "{verb}: {res}");
+        assert_eq!(
+            res["error"]["data"]["violations"][0]["rule"], "not_allowed",
+            "{verb}"
+        );
+        assert!(
+            !fx.runs().iter().any(|r| r.argv.contains(&verb.to_string())),
+            "{verb} never ran"
+        );
+    }
 }
 
 #[test]
@@ -3105,6 +3342,1002 @@ fn an_existing_bind_volume_is_judged() {
     );
 }
 
+/// Existing volumes are judged by driver, options and owner: this
+/// project's plain volume passes; a filesystem-mounting one and a plugin
+/// one are `volume_driver`; another project's is `other_project_volume`;
+/// an unlabelled one, and an external one that does not exist, are
+/// `unowned_volume`, unless the service's grant names them.
+#[test]
+fn existing_volumes_are_judged_by_driver_and_owner() {
+    let grant = "compose:\n  grants:\n    web/web:\n      volumes: [granted]\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/volume_ls.out"),
+        ["web_own", "web_disk", "plug", "theirs", "loose", "granted"]
+            .map(|n| format!("\"{n}\"\n"))
+            .concat(),
+    )
+    .unwrap();
+    let own = r#"{"com.docker.compose.project":"web"}"#;
+    std::fs::write(
+        fx.path("fx/volume_inspect.out"),
+        [
+            format!(r#"{{"name":"web_own","driver":"local","options":null,"labels":{own}}}"#),
+            format!(
+                r#"{{"name":"web_disk","driver":"local","options":{{"type":"ext4","device":"/dev/sdb1"}},"labels":{own}}}"#
+            ),
+            format!(r#"{{"name":"plug","driver":"rexray/ebs","options":null,"labels":{own}}}"#),
+            r#"{"name":"theirs","driver":"local","options":null,"labels":{"com.docker.compose.project":"db"}}"#.into(),
+            r#"{"name":"loose","driver":"local","options":null,"labels":null}"#.into(),
+            r#"{"name":"granted","driver":"local","options":null,"labels":null}"#.into(),
+        ]
+        .map(|l| l + "\n")
+        .concat(),
+    )
+    .unwrap();
+    let mount = |src: &str| json!({"type": "volume", "source": src, "target": format!("/{src}")});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "volumes": [
+                mount("own"), mount("disk"), mount("plug"), mount("theirs"),
+                mount("loose"), mount("granted"), mount("missing")
+            ]}},
+            "volumes": {
+                "own": {}, "disk": {},
+                "plug": {"name": "plug"},
+                "theirs": {"name": "theirs", "external": true},
+                "loose": {"name": "loose"},
+                "granted": {"name": "granted", "external": true},
+                "missing": {"name": "nowhere", "external": true}
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["kind"] == "volume_existing")
+        .map(|p| {
+            format!(
+                "{} {} {}",
+                p["kind"].as_str().unwrap(),
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "volume_existing granted compose_grant",
+            "volume_existing loose unowned_volume",
+            "volume_existing nowhere unowned_volume",
+            "volume_existing plug:driver=rexray/ebs volume_driver",
+            "volume_existing theirs other_project_volume",
+            "volume_existing web_disk:driver_opts volume_driver",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// Existing networks are judged by driver, options and owner: this
+/// project's plain bridge passes; a macvlan one and a bridge on a named host
+/// bridge are `network_driver`; another project's is
+/// `other_project_network`; an unlabelled one, and an external one that does
+/// not exist, are `unowned_network`, unless the service's grant names them.
+/// Only the networks the services attach to are inspected.
+#[test]
+fn existing_networks_are_judged_by_driver_and_owner() {
+    let grant = "compose:\n  grants:\n    web/web:\n      networks: [granted]\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        [
+            "web_default",
+            "lan",
+            "br",
+            "theirs",
+            "loose",
+            "granted",
+            "unused",
+        ]
+        .map(|n| format!("\"{n}\"\n"))
+        .concat(),
+    )
+    .unwrap();
+    let own = r#"{"com.docker.compose.project":"web"}"#;
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            format!(
+                r#"{{"name":"web_default","driver":"bridge","options":{{"com.docker.network.enable_ipv4":"true"}},"labels":{own}}}"#
+            ),
+            format!(r#"{{"name":"lan","driver":"macvlan","options":{{"parent":"eth0"}},"labels":{own}}}"#),
+            r#"{"name":"br","driver":"bridge","options":{"com.docker.network.bridge.name":"br0"},"labels":null}"#.into(),
+            r#"{"name":"theirs","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"db"}}"#.into(),
+            r#"{"name":"loose","driver":"bridge","options":null,"labels":null}"#.into(),
+            r#"{"name":"granted","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#.into(),
+        ]
+        .map(|l| l + "\n")
+        .concat(),
+    )
+    .unwrap();
+    let ext = |n: &str| json!({"name": n, "external": true});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx", "networks": {
+                "default": null, "lan": null, "br": null, "theirs": null,
+                "loose": null, "granted": null, "missing": null
+            }}},
+            "networks": {
+                "default": {"name": "web_default"},
+                "lan": {"name": "lan"},
+                "br": ext("br"), "theirs": ext("theirs"), "loose": ext("loose"),
+                "granted": ext("granted"), "missing": ext("nowhere")
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "network:br:driver_opts network_driver",
+            "network:granted:driver=macvlan compose_grant",
+            "network:lan:driver=macvlan network_driver",
+            "network:loose unowned_network",
+            "network:nowhere unowned_network",
+            "network:theirs other_project_network",
+        ],
+        "{r}"
+    );
+    let inspect = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[..2] == ["network", "inspect"])
+        .unwrap();
+    assert!(!inspect.argv.contains(&"unused".to_string()), "{inspect:?}");
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// The `network:` reports of a `compose.config` call, as `<path> <rule>`,
+/// sorted.
+fn network_reports(r: &Value) -> Vec<String> {
+    let mut got: Vec<String> = ok(r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["path"].as_str().unwrap().starts_with("network:"))
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    got
+}
+
+/// The node-level `compose.networks` list admits an existing network for
+/// every service on the node, waiving what a grant's `networks` entry
+/// waives (`unowned_network`, `other_project_network`, `network_driver`)
+/// whatever the service's grant and its `image` pin (`compose_network`); a
+/// network neither it nor the grant lists is still refused, and a grant's
+/// list adds to it (a union).
+#[test]
+fn the_node_network_list_admits_a_network_for_every_service() {
+    let policy = "compose:\n  networks: [shared, theirs, plug, nowhere]\n  grants:\n    \
+                  web/pinned:\n      image: \"other:1\"\n      networks: [extra]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        ["shared", "theirs", "plug", "extra", "loose"]
+            .map(|n| format!("\"{n}\"\n"))
+            .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            r#"{"name":"shared","driver":"bridge","options":{},"labels":null}"#,
+            r#"{"name":"theirs","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"db"}}"#,
+            r#"{"name":"plug","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#,
+            r#"{"name":"extra","driver":"bridge","options":null,"labels":null}"#,
+            r#"{"name":"loose","driver":"bridge","options":null,"labels":null}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat(),
+    )
+    .unwrap();
+    let ext = |n: &str| json!({"name": n, "external": true});
+    let nets = json!({"shared": null, "theirs": null, "plug": null, "extra": null,
+                      "loose": null, "missing": null});
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {
+                "free": {"image": "nginx", "networks": nets},
+                "pinned": {"image": "nginx", "networks": nets}
+            },
+            "networks": {
+                "shared": ext("shared"), "theirs": ext("theirs"), "plug": ext("plug"),
+                "extra": ext("extra"), "loose": ext("loose"), "missing": ext("nowhere")
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut want = Vec::new();
+    // `pinned`'s grant pins another image: its own `networks` entry admits
+    // nothing (`image_mismatch`), the node list still does.
+    for (svc_extra, svc_loose) in [
+        ("unowned_network", "unowned_network"),
+        ("capability:image_mismatch", "unowned_network"),
+    ] {
+        want.extend([
+            format!("network:extra {svc_extra}"),
+            format!("network:loose {svc_loose}"),
+            "network:nowhere compose_network".to_string(),
+            "network:plug:driver=macvlan compose_network".to_string(),
+            "network:shared compose_network".to_string(),
+            "network:theirs compose_network".to_string(),
+        ]);
+    }
+    want.sort();
+    assert_eq!(network_reports(&r), want, "{r}");
+
+    // Without the pin the grant's list and the node's are a union.
+    let policy =
+        "compose:\n  networks: [shared]\n  grants:\n    web/web:\n      networks: [extra]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        "\"shared\"\n\"extra\"\n\"loose\"\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        ["shared", "extra", "loose"]
+            .map(|n| {
+                format!(r#"{{"name":"{n}","driver":"bridge","options":{{}},"labels":null}}"#) + "\n"
+            })
+            .concat(),
+    )
+    .unwrap();
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {"image": "nginx",
+                                 "networks": {"shared": null, "extra": null, "loose": null}}},
+            "networks": {"shared": ext("shared"), "extra": ext("extra"), "loose": ext("loose")}
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:extra compose_grant",
+            "network:loose unowned_network",
+            "network:shared compose_network",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// The node-level `compose.networks` list never reaches host networking:
+/// `network_mode: host` and an attachment to the `host` network stay
+/// `capability:host_network` with a list that names every network the
+/// project uses.
+#[test]
+fn the_node_network_list_does_not_admit_host_networking() {
+    let Some(fx) = Fx::with_policy(true, "compose:\n  networks: [shared]\n") else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {
+                "mode": {"image": "nginx", "network_mode": "host"},
+                "attach": {"image": "nginx", "networks": {"hostnet": null}}
+            },
+            "networks": {"hostnet": {"name": "host", "external": true}}
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let mut got: Vec<String> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["allowed"] == false)
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["service"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect();
+    got.sort();
+    assert_eq!(
+        got,
+        [
+            "attach capability:host_network",
+            "mode capability:host_network"
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+}
+
+/// An ordinary service behind a shared proxy passes the whole check with
+/// no grant at all, only the node-level `compose.networks` list: `traefik.*`
+/// labels, two external networks created by hand (`docker network create`,
+/// no compose label; one on a named host bridge) attached with the usual
+/// per-attachment keys, and the project's own default network.
+#[test]
+fn a_service_on_node_listed_shared_networks_needs_no_grant() {
+    let policy = "compose:\n  networks: [net-traefik, net-internet]\n";
+    let Some(fx) = Fx::with_policy(true, policy) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(
+        fx.path("fx/network_ls.out"),
+        [
+            "bridge",
+            "host",
+            "none",
+            "web_default",
+            "net-traefik",
+            "net-internet",
+        ]
+        .map(|n| format!("\"{n}\"\n"))
+        .concat(),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/network_inspect.out"),
+        [
+            r#"{"name":"web_default","driver":"bridge","options":{},"labels":{"com.docker.compose.network":"default","com.docker.compose.project":"web","com.docker.compose.version":"2.29.7"}}"#,
+            r#"{"name":"net-traefik","driver":"bridge","options":{"com.docker.network.bridge.name":"br-traefik"},"labels":{}}"#,
+            r#"{"name":"net-internet","driver":"bridge","options":{"com.docker.network.enable_ipv4":"true"},"labels":null}"#,
+        ]
+        .map(|l| format!("{l}\n"))
+        .concat(),
+    )
+    .unwrap();
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {
+                "image": "traefik/whoami:v1.10",
+                "restart": "unless-stopped",
+                "labels": {
+                    "traefik.enable": "true",
+                    "traefik.docker.network": "net-traefik",
+                    "traefik.http.routers.web.rule": "Host(`web.example.org`)",
+                    "traefik.http.routers.web.entrypoints": "websecure",
+                    "traefik.http.routers.web.tls.certresolver": "le",
+                    "traefik.http.services.web.loadbalancer.server.port": "80"
+                },
+                "networks": {
+                    "default": null,
+                    "net-traefik": {"aliases": ["web"], "ipv4_address": "172.30.0.10",
+                                    "priority": 10, "gw_priority": 0},
+                    "net-internet": {"ipv6_address": "fd00::10", "link_local_ips": ["169.254.1.10"],
+                                     "mac_address": "02:42:ac:1e:00:0a", "interface_name": "eth2"}
+                }
+            }},
+            "networks": {
+                "default": {"name": "web_default", "ipam": {}},
+                "net-traefik": {"name": "net-traefik", "external": true},
+                "net-internet": {"name": "net-internet", "external": true}
+            }
+        })
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let refused: Vec<&Value> = ok(&r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["allowed"] != true)
+        .collect();
+    assert!(refused.is_empty(), "{r}");
+    assert_eq!(
+        network_reports(&r),
+        [
+            "network:net-internet compose_network",
+            "network:net-traefik:driver_opts compose_network",
+        ],
+        "{r}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
+/// `start` and `restart` refuse a container compose created from another
+/// config than the one the check judged (`stale_container`), and run nothing;
+/// `up` is not affected, and a container whose hash matches starts. The
+/// containers are listed by the project's label, after the check.
+#[test]
+fn start_refuses_a_container_created_from_another_config() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(json!({"name": "web", "services": {"web": {"image": "nginx"}}}).to_string());
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\n").unwrap();
+    let row = |hash: &str| {
+        format!(
+            r#"{{"names":"web-web-1","service":"web","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(fx.path("fx/hash_ps.out"), row("2222")).unwrap();
+    for verb in ["start", "restart"] {
+        let r = fx.call("compose.run", json!({"project": "web", "verb": verb}));
+        assert_eq!(err_kind(&r), "bind_denied", "{verb}: {r}");
+        let v = &r["error"]["data"]["violations"][0];
+        assert_eq!(
+            (v["path"].as_str(), v["rule"].as_str()),
+            (Some("container:web-web-1"), Some("stale_container")),
+            "{verb}"
+        );
+        assert!(
+            !fx.runs().iter().any(|c| c.argv.contains(&verb.to_string())),
+            "{verb} ran"
+        );
+    }
+    let hash_ps = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv[0] == "ps" && r.argv.iter().any(|a| a.contains("config-hash")))
+        .unwrap();
+    assert!(
+        hash_ps
+            .argv
+            .contains(&"label=com.docker.compose.project=web".to_string()),
+        "{hash_ps:?}"
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    std::fs::write(fx.path("fx/hash_ps.out"), row("1111")).unwrap();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
+/// `start <service>` also starts what it depends on, so a stale container
+/// of a dependency refuses it; `restart <service>` runs with `--no-deps` and
+/// judges only the named service.
+#[test]
+fn a_named_start_refuses_a_stale_dependency() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({"name": "web", "services": {
+            "app": {"image": "nginx", "depends_on": {"db": {"condition": "service_started"}}},
+            "db": {"image": "postgres"}}})
+        .to_string(),
+    );
+    std::fs::write(fx.path("fx/hashes.out"), "app aaa\ndb bbb\n").unwrap();
+    let row = |svc: &str, hash: &str| {
+        format!(
+            r#"{{"names":"web-{svc}-1","service":"{svc}","oneoff":"False","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/hash_ps.out"),
+        row("app", "aaa") + &row("db", "old"),
+    )
+    .unwrap();
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "start", "services": ["app"]}),
+    );
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let v = &r["error"]["data"]["violations"][0];
+    assert_eq!(
+        (v["path"].as_str(), v["rule"].as_str()),
+        (Some("container:web-db-1"), Some("stale_container")),
+        "{r}"
+    );
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|c| c.argv.contains(&"start".to_string()))
+    );
+    let r = fx.call(
+        "compose.run",
+        json!({"project": "web", "verb": "restart", "services": ["app"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+}
+
+/// The digest the fake `docker pull` prints.
+const PULLED: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+
+/// The verdicts on service `svc` of a `compose.config` report, as
+/// `<path> <rule>`.
+fn verdicts_of(r: &Value, svc: &str) -> Vec<String> {
+    ok(r)["host_paths"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|p| p["service"] == svc)
+        .map(|p| {
+            format!(
+                "{} {}",
+                p["path"].as_str().unwrap(),
+                p["rule"].as_str().unwrap()
+            )
+        })
+        .collect()
+}
+
+/// What the fake render prints for a run with the pin override: `services`
+/// with each service's `image` as given.
+fn set_pinned_config(fx: &Fx, services: Value) {
+    std::fs::write(
+        fx.path("fx/config_pinned.json"),
+        json!({"name": "web", "services": services}).to_string(),
+    )
+    .unwrap();
+}
+
+/// The pin overrides the fake saw, as `<subcommand> <override>` per use.
+fn pins_seen(fx: &Fx) -> String {
+    std::fs::read_to_string(fx.path("pins.seen")).unwrap_or_default()
+}
+
+/// A socket proxy is vetted as the image the helper pins: a report judges
+/// it as the run will pin it and pulls nothing; `up` pulls the tag, pins the
+/// service to the digest the registry served through a helper-owned override
+/// passed after the project's files, judges the config rendered with it and
+/// runs with it. A render that does not show the pin, a failed pull and a
+/// pull with no digest all refuse, and nothing runs. A proxy whose
+/// repository the project builds is `socket_proxy_unverified`.
+#[test]
+fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    fx.set_config(
+        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+            .to_string(),
+    );
+
+    // The report: judged as pinned, nothing pulled.
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert_eq!(
+        verdicts_of(&r, "proxy"),
+        ["/var/run/docker.sock socket_proxy:read"]
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
+
+    // `up` whose render shows the pin: pulled, judged, run with the override.
+    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
+    fx.clear_log();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    let runs = fx.runs();
+    let pull = runs
+        .iter()
+        .position(|r| r.argv[0] == "pull")
+        .expect("pulled");
+    assert_eq!(runs[pull].argv, strs(&["pull", "--", tag]));
+    let up = runs
+        .iter()
+        .position(|r| r.argv.contains(&"up".to_string()))
+        .expect("up ran");
+    assert!(pull < up);
+    let argv = &runs[up].argv;
+    let base = argv.iter().position(|a| a == "compose.yml").unwrap();
+    let over = argv
+        .iter()
+        .position(|a| a.ends_with("/hlctrl-image-pins.yml"))
+        .expect("up ran with the override");
+    assert!(base < over && argv[over - 1] == "-f", "{argv:?}");
+    let seen = pins_seen(&fx);
+    let want: Value = json!({"services": {"proxy": {"image": pinned}}});
+    for line in seen.lines() {
+        let (_, body) = line.split_once(' ').unwrap();
+        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), want, "{seen}");
+    }
+    assert!(
+        seen.lines().count() >= 2,
+        "rendered and run with it: {seen}"
+    );
+    // The override's directory is gone after the run.
+    let leftover: Vec<_> = std::fs::read_dir(fx._locks.path())
+        .unwrap()
+        .filter_map(|e| e.ok())
+        .filter(|e| e.file_name().to_string_lossy().starts_with("compose-"))
+        .collect();
+    assert!(leftover.is_empty(), "{leftover:?}");
+
+    // A render that does not show the pin: the proxy is not vetted.
+    set_pinned_config(&fx, json!({"proxy": {"image": tag, "volumes": [sock]}}));
+    fx.clear_log();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    let rules: Vec<&str> = r["error"]["data"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["rule"].as_str().unwrap())
+        .collect();
+    assert!(rules.contains(&"socket_proxy_unverified"), "{rules:?}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+
+    // A failed pull, or one that prints no digest, refuses before compose runs.
+    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
+    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
+    fx.clear_log();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "command_failed", "{r}");
+    assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
+    assert_eq!(r["error"]["data"]["image"], tag, "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+    std::fs::remove_file(fx.path("fx/pull.fail")).unwrap();
+    std::fs::write(fx.path("fx/pull.out"), "Status: Image is up to date\n").unwrap();
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(r["error"]["data"]["reason"], "image_pull_digest", "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+
+    // A build of the proxy's repository in the project: never vetted.
+    fx.set_config(
+        json!({"name": "web", "services": {
+            "proxy": {"image": tag, "volumes": [sock]},
+            "b": {"image": "x:1", "build": {"context": ".",
+                  "tags": ["tecnativa/docker-socket-proxy:dev"]}}}})
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert_eq!(
+        verdicts_of(&r, "proxy"),
+        [
+            "/var/run/docker.sock not_allowed".to_string(),
+            format!("image:{tag} socket_proxy_unverified"),
+        ]
+    );
+}
+
+/// `start` and `restart` judge, and compare container hashes, with the pin
+/// override; `compose.oneshot` pulls before its `run --pull never` and runs
+/// with the override.
+#[test]
+fn start_and_oneshot_run_with_the_pin_override() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    fx.set_config(
+        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+            .to_string(),
+    );
+    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "start"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    let seen = pins_seen(&fx);
+    let hashed = fx
+        .runs()
+        .into_iter()
+        .find(|r| r.argv.contains(&"--hash".to_string()))
+        .expect("hashes compared");
+    assert!(
+        hashed
+            .argv
+            .iter()
+            .any(|a| a.ends_with("/hlctrl-image-pins.yml")),
+        "{hashed:?}"
+    );
+    assert!(seen.lines().count() >= 3, "render, hash and start: {seen}");
+
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "proxy", "argv": ["true"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    let runs = fx.runs();
+    let pull = runs
+        .iter()
+        .position(|r| r.argv[0] == "pull")
+        .expect("pulled");
+    let run = runs
+        .iter()
+        .position(|r| r.argv.contains(&"--rm".to_string()))
+        .expect("the one-shot ran");
+    assert!(pull < run);
+    let argv = &runs[run].argv;
+    assert!(
+        argv.iter().any(|a| a.ends_with("/hlctrl-image-pins.yml")),
+        "{argv:?}"
+    );
+    assert!(
+        argv.windows(2).any(|w| w == ["--pull", "never"]),
+        "{argv:?}"
+    );
+}
+
+/// A run pulls only the candidates of the services it starts: `restart` the
+/// named ones, a one-shot the named service (both run `--no-deps`), `up` and
+/// `start` also what those depend on, and a run naming none every one. A candidate of a service it does not start is
+/// judged with its predicted pin, so its mount is not refused.
+#[test]
+fn a_run_pulls_only_the_images_of_the_services_it_starts() {
+    let Some(fx) = Fx::new(true) else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    fx.set_config(
+        json!({"name": "web", "services": {
+            "web": {"image": "nginx"},
+            "app": {"image": "nginx", "depends_on": {"proxy": {"condition": "service_started"}}},
+            "proxy": {"image": tag, "volumes": [sock]}
+        }})
+        .to_string(),
+    );
+    std::fs::write(fx.path("fx/services.out"), "web\napp\nproxy\n").unwrap();
+    // Every pull fails: a run that pulls is refused, one that does not runs.
+    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
+    let pulled = |fx: &Fx| fx.runs().iter().any(|r| r.argv[0] == "pull");
+    for (verb, services) in [("restart", json!(["web"])), ("up", json!(["web"]))] {
+        fx.clear_log();
+        let r = fx.call(
+            "compose.run",
+            json!({"project": "web", "verb": verb, "services": services}),
+        );
+        assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
+        assert!(!pulled(&fx), "{verb}");
+        assert!(pins_seen(&fx).is_empty(), "{verb}: no override");
+    }
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "web", "argv": ["true"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    assert!(!pulled(&fx));
+    for p in [
+        json!({"verb": "restart", "services": ["proxy"]}),
+        json!({"verb": "start", "services": ["app"]}),
+        json!({"verb": "up", "services": ["app"]}),
+        json!({"verb": "restart"}),
+        json!({"verb": "start"}),
+    ] {
+        fx.clear_log();
+        let mut params = p.clone();
+        params["project"] = json!("web");
+        let r = fx.call("compose.run", params);
+        assert_eq!(
+            r["error"]["data"]["reason"], "image_pull_failed",
+            "{p}: {r}"
+        );
+        assert!(pulled(&fx), "{p}");
+    }
+    // A one-shot runs `--no-deps`: `app`'s own image is pinned by nothing, and
+    // `proxy`, which it depends on but does not start, is not pulled.
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "app", "argv": ["true"]}),
+    );
+    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
+    assert!(!pulled(&fx));
+    // The one-shot of the proxy itself pulls (and is refused with the pull).
+    fx.clear_log();
+    let r = fx.call(
+        "compose.oneshot",
+        json!({"project": "web", "service": "proxy", "argv": ["true"]}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
+    assert!(pulled(&fx));
+}
+
+/// All the pulls of one run share one budget: two pulls that each fit it
+/// alone but not together are refused at the budget (`limit_exceeded`,
+/// `image_pull_budget_ms`, naming the image whose pull was killed), and a budget already spent
+/// starts no pull.
+#[test]
+fn the_pulls_of_one_run_share_one_budget() {
+    let Some(fx) = Fx::new(true) else { return };
+    let refs =
+        |names: &[&str]| -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageRef> {
+            names
+                .iter()
+                .enumerate()
+                .map(|(i, n)| {
+                    (
+                        format!("s{i}"),
+                        crate::proto::docker_ops::ImageRef::parse(n).unwrap(),
+                    )
+                })
+                .collect()
+        };
+    let two = refs(&[
+        "tecnativa/docker-socket-proxy:0.3",
+        "ghcr.io/example/relay:1",
+    ]);
+    let budget = Duration::from_millis(3000);
+    // Each pull fits the budget on its own, by a wide margin (0.2 s against
+    // 3 s) so a loaded runner cannot push one over it.
+    std::fs::write(fx.path("fx/pull.sleep"), "0.2").unwrap();
+    for (svc, r) in &two {
+        let one = std::collections::BTreeMap::from([(svc.clone(), r.clone())]);
+        crate::compose::pull_pins(&fx.rt, &one, budget).expect("one pull fits");
+    }
+    // Each pull takes 2 s: it still fits the budget alone (1 s of slack),
+    // two of them do not (the second is cut off at the budget, 1 s before it
+    // would have finished). Were the budget per pull, both would complete.
+    std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
+    fx.clear_log();
+    let e = crate::compose::pull_pins(&fx.rt, &two, budget).expect_err("two pulls do not");
+    assert_eq!(
+        e.kind,
+        crate::proto::error::ErrorKind::LimitExceeded,
+        "{e:?}"
+    );
+    let data = serde_json::to_value(&e).unwrap()["data"].clone();
+    assert_eq!(data["limit"], crate::compose::PULL_BUDGET_LIMIT, "{data}");
+    assert_eq!(data["max"], 3000, "{data}");
+    assert_eq!(data["image"], "ghcr.io/example/relay:1", "{data}");
+    assert_eq!(fx.runs().iter().filter(|r| r.argv[0] == "pull").count(), 2);
+
+    fx.clear_log();
+    let e = crate::compose::pull_pins(&fx.rt, &two, Duration::ZERO).expect_err("no budget");
+    assert_eq!(e.kind, crate::proto::error::ErrorKind::LimitExceeded);
+    assert!(fx.runs().is_empty(), "no pull started");
+}
+
+/// The budget of a run's pulls is the policy's `compose.pull_budget_secs`
+/// (15 minutes when absent): a run whose pull outlasts a 1 s budget is refused
+/// `limit_exceeded` at 1000 ms, before compose runs, and the same pull
+/// completes under the default.
+#[test]
+fn the_pull_budget_of_a_run_is_the_policys() {
+    let tag = "tecnativa/docker-socket-proxy:0.3";
+    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
+    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
+                      "target": "/var/run/docker.sock", "read_only": true});
+    let up = |policy: &str| -> Option<(Fx, Value)> {
+        let fx = Fx::with_policy(true, policy)?;
+        if !fx.locks_ok {
+            return None;
+        }
+        fx.set_config(
+            json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+                .to_string(),
+        );
+        set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
+        std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
+        let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+        Some((fx, r))
+    };
+    let Some((fx, r)) = up("compose:\n  pull_budget_secs: 1\n") else {
+        return;
+    };
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+    assert_eq!(
+        r["error"]["data"]["limit"],
+        crate::compose::PULL_BUDGET_LIMIT,
+        "{r}"
+    );
+    assert_eq!(r["error"]["data"]["max"], 1000, "{r}");
+    assert_eq!(r["error"]["data"]["image"], tag, "{r}");
+    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
+
+    let Some((_, r)) = up("") else { return };
+    assert_eq!(ok(&r)["exit_code"], 0, "default budget: {r}");
+}
+
+/// A grant's pinned image is judged as the helper pins it: admitted when
+/// the render shows the pin of the granted name (the report predicts it),
+/// `capability:image_unverified` when it does not.
+#[test]
+fn a_grant_pin_is_judged_as_the_digest_the_helper_pins() {
+    let grant = "compose:\n  grants:\n    web/web:\n      image: ghcr.io/example/relay:1\n      host_network: true\n";
+    let Some(fx) = Fx::with_policy(true, grant) else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    let pin = "ghcr.io/example/relay:1";
+    let pinned = format!("ghcr.io/example/relay@{PULLED}");
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
+            .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let v = verdicts_of(&r, "web");
+    assert!(
+        v.contains(&"network_mode:host compose_grant".to_string()),
+        "{v:?}"
+    );
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
+
+    set_pinned_config(
+        &fx,
+        json!({"web": {"image": pinned, "network_mode": "host"}}),
+    );
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
+    assert!(pins_seen(&fx).contains(&pinned));
+
+    set_pinned_config(&fx, json!({"web": {"image": pin, "network_mode": "host"}}));
+    let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
+    assert_eq!(err_kind(&r), "bind_denied", "{r}");
+    assert_eq!(
+        r["error"]["data"]["violations"][0]["rule"], "capability:image_unverified",
+        "{r}"
+    );
+}
 /// The pre-check follows `include` and `extends` through the server, and
 /// judges what the followed files name.
 #[test]

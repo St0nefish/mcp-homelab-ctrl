@@ -168,17 +168,17 @@ mod tests {
 
     #[test]
     fn parses_a_valid_ref() {
-        let r = OpRef::parse("op://vault/n8n/api_key").expect("should parse");
-        assert_eq!(r.vault, "homelab");
-        assert_eq!(r.item, "n8n");
+        let r = OpRef::parse("op://vault/item/api_key").expect("should parse");
+        assert_eq!(r.vault, "vault");
+        assert_eq!(r.item, "item");
         assert_eq!(r.field, "api_key");
     }
 
     #[test]
     fn parses_a_nested_field_path() {
-        let r = OpRef::parse("op://vault/postgres/section/password").expect("should parse");
-        assert_eq!(r.vault, "homelab");
-        assert_eq!(r.item, "postgres");
+        let r = OpRef::parse("op://vault/db/section/password").expect("should parse");
+        assert_eq!(r.vault, "vault");
+        assert_eq!(r.item, "db");
         assert_eq!(r.field, "section/password");
     }
 
@@ -194,12 +194,12 @@ mod tests {
 
     #[test]
     fn rejects_too_few_segments() {
-        assert!(OpRef::parse("op://vault/n8n").is_err());
+        assert!(OpRef::parse("op://vault/item").is_err());
     }
 
     #[test]
     fn rejects_empty_vault() {
-        assert!(OpRef::parse("op:///n8n/api_key").is_err());
+        assert!(OpRef::parse("op:///item/api_key").is_err());
     }
 
     #[test]
@@ -209,31 +209,31 @@ mod tests {
 
     #[test]
     fn rejects_empty_field() {
-        assert!(OpRef::parse("op://vault/n8n/").is_err());
+        assert!(OpRef::parse("op://vault/item/").is_err());
     }
 
     #[test]
     fn rejects_path_traversal() {
         assert!(OpRef::parse("op://vault/../n8n/api_key").is_err());
-        assert!(OpRef::parse("op://vault/n8n/..").is_err());
+        assert!(OpRef::parse("op://vault/item/..").is_err());
     }
 
     #[test]
     fn rejects_control_characters() {
-        assert!(OpRef::parse("op://vault/n8n/api\u{0}key").is_err());
+        assert!(OpRef::parse("op://vault/item/api\u{0}key").is_err());
     }
 
     #[test]
     fn rejects_wildcard_characters() {
-        assert!(OpRef::parse("op://vault/n8n/api*key").is_err());
-        assert!(OpRef::parse("op://vault/n8n/api[0]key").is_err());
+        assert!(OpRef::parse("op://vault/item/api*key").is_err());
+        assert!(OpRef::parse("op://vault/item/api[0]key").is_err());
     }
 
     #[test]
     fn rejects_unsupported_query() {
-        assert!(OpRef::parse("op://vault/n8n/api_key?attribute=otp").is_err());
-        assert!(OpRef::parse("op://vault/n8n/api_key?attribute=password").is_err());
-        assert!(OpRef::parse("op://vault/n8n/api_key?foo=bar").is_err());
+        assert!(OpRef::parse("op://vault/item/api_key?attribute=otp").is_err());
+        assert!(OpRef::parse("op://vault/item/api_key?attribute=password").is_err());
+        assert!(OpRef::parse("op://vault/item/api_key?foo=bar").is_err());
     }
 
     #[test]

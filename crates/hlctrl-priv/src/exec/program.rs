@@ -924,7 +924,9 @@ mod tests {
         match fx.resolve(&["bin/prog"], own_uid()) {
             Ok(_) => true,
             Err(e) => {
-                eprintln!("skipping: the temp directory's ancestors fail §6.5 ({e})");
+                crate::test_require::skip(format!(
+                    "the temp directory's ancestors fail §6.5 ({e})"
+                ));
                 false
             }
         }
@@ -1041,7 +1043,7 @@ mod tests {
         // Giving a directory away needs root; unprivileged runs check the
         // binary's owner (above) and the mode rules only.
         if own_uid() != 0 {
-            eprintln!("skipping: chown needs root");
+            crate::test_require::skip_needs_root("chown needs root");
             return;
         }
         std::os::unix::fs::chown(fx.path("bin"), Some(65534), None).unwrap();

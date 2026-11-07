@@ -114,7 +114,7 @@ Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular f
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
 packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`,
 `exec_into_privileged`, `roots`, `fs` allow and block lists and redact rules, `bind`,
-`compose` grants, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
+`compose` grants and pull budget, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
 rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
@@ -408,7 +408,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   (a symlink, a special file, a file over 1 MiB, an unreadable one) or a `secrets/` directory
   it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
-  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value.
+  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 4 MiB in all refuse the exec (`limit_exceeded`).
   It reads no other file for this.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge

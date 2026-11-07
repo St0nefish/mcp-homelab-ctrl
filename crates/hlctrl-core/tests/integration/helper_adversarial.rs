@@ -11,7 +11,9 @@
 
 use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
-use hlctrl_core::priv_client::proto::docker_ops::{ComposeConfig, ComposeRun, HostPathKind};
+use hlctrl_core::priv_client::proto::docker_ops::{
+    ComposeConfig, ComposeLocate, ComposeRun, DockerPs, HostPathKind,
+};
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileAttrs, FileRemove, FileRename, PathStat, SecretCopy, SecretSet,
@@ -472,22 +474,36 @@ async fn helper_refuses_exec_into_a_privileged_container() {
     assert_ne!(ran.status, 0, "the command never ran");
 }
 
-/// `compose.run up` of a project binding `/etc`, and of one binding its own
-/// `secrets/`, is `bind_denied` naming the path, and no container is created
-/// (§10.3).
+/// `compose.run up` of a project binding `/etc`, of one binding its own
+/// `secrets/`, of one delivering another project's secret, of one with a
+/// writable bind above another bind's source, of one with a writable bind
+/// over its `env_file`, and of one extending a remote file, is `bind_denied`
+/// naming the path, and no container is created (§10.3). `start` and
+/// `restart` are judged as `up` is.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_refuses_compose_binds() {
     let client = helper::client();
-    for (project, path) in [
-        ("etcbind", "/etc"),
-        ("secbind", "/testpool/hl/apps/secbind/secrets"),
+    for (project, verb, path) in [
+        ("etcbind", "up", "/etc"),
+        ("secbind", "up", "/testpool/hl/apps/secbind/secrets"),
+        (
+            "secforeign",
+            "up",
+            "/testpool/hl/apps/secbind/secrets/token",
+        ),
+        ("bindnest", "up", "/testpool/hl/apps/bindnest/data"),
+        ("bindnest", "start", "/testpool/hl/apps/bindnest/data"),
+        ("bindnest", "restart", "/testpool/hl/apps/bindnest/data"),
+        ("bindread", "up", "/testpool/hl/apps/bindread/conf"),
+        ("remoteinc", "up", "https://github.com/example/stack.git"),
+        ("remotescp", "up", "deploy@git.example.org:infra/stack.yml"),
     ] {
         let mut sink = StreamBuffers::default();
         let e = client
             .call_streaming::<ComposeRun>(
-                &params(json!({"project": project, "verb": "up"})),
+                &params(json!({"project": project, "verb": verb})),
                 None,
                 &mut sink,
             )
@@ -502,12 +518,12 @@ async fn helper_refuses_compose_binds() {
             violations
                 .iter()
                 .any(|v| v["path"] == path && v["service"] == "app"),
-            "{project}: {violations:?}"
+            "{project} {verb}: {violations:?}"
         );
         let ps = guest_root_ok(&format!(
             "docker ps -a -q --filter label=com.docker.compose.project={project}"
         ));
-        assert_eq!(ps.trim(), "", "{project}: no container created");
+        assert_eq!(ps.trim(), "", "{project} {verb}: no container created");
     }
 }
 
@@ -569,12 +585,20 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 /// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
 /// no policy line, a write-tier one only when opted in, and a privileged one
 /// or a plain service not at all. `compose.run up` refuses the project with
-/// exactly the refusals, and creates no container.
+/// exactly the refusals, and creates no container. A read-tier proxy alone
+/// (`proxypin`) comes up running the digest the helper pulled for its tag,
+/// not the tag; one whose tag exists only as a local tag (`proxylocal`, the
+/// registry has no such tag) is refused by the helper's failed pull and
+/// creates no container.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_judges_bind_classes_and_socket_proxies() {
     let client = helper::client();
+    guest_root_ok(
+        "{ docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21; } \
+         && docker tag alpine:3.21 tecnativa/docker-socket-proxy:hlctrl-local",
+    );
     let report = call::<ComposeConfig>(&client, json!({"project": "bindclass"}))
         .await
         .expect("compose.config");
@@ -641,19 +665,81 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     );
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=bindclass");
     assert_eq!(ps.trim(), "", "no container created");
+
+    // The helper pulls the tag and runs the digest the registry served.
+    for verb in ["up", "down"] {
+        let mut sink = StreamBuffers::default();
+        let r = client
+            .call_streaming::<ComposeRun>(
+                &params(json!({"project": "proxypin", "verb": verb})),
+                None,
+                &mut sink,
+            )
+            .await
+            .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{verb} stderr: {}",
+            String::from_utf8_lossy(&sink.err)
+        );
+        if verb == "up" {
+            let image = guest_root_ok(
+                "docker ps -q --filter label=com.docker.compose.project=proxypin \
+                 | xargs docker inspect --format '{{.Config.Image}}'",
+            );
+            assert!(
+                image.starts_with("tecnativa/docker-socket-proxy@sha256:"),
+                "{image:?}"
+            );
+        }
+    }
+
+    // A local tag of the proxy's name is never what runs: the registry has
+    // no such tag, the helper's pull fails, and nothing is created.
+    let report = call::<ComposeConfig>(&client, json!({"project": "proxylocal"}))
+        .await
+        .expect("compose.config");
+    assert!(report.ok, "{:?}", report.error);
+    let mut sink = StreamBuffers::default();
+    let e = client
+        .call_streaming::<ComposeRun>(
+            &params(json!({"project": "proxylocal", "verb": "up"})),
+            None,
+            &mut sink,
+        )
+        .await
+        .expect_err("a tag the registry does not serve");
+    let d = expect_kind(&e, "command_failed");
+    assert_eq!(
+        d.get("reason").and_then(Value::as_str),
+        Some("image_pull_failed"),
+        "{e:?}"
+    );
+    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=proxylocal");
+    assert_eq!(ps.trim(), "", "no container created");
 }
 
 /// Compose capabilities (§10.10) on the real compose renderer, against the
 /// suite policy's `compose.grants`: a granted service is admitted exactly
 /// what its grant lists, another capability of a granted service, a grant
-/// whose pinned image differs and a service with no grant are refused.
-/// `compose.run up` refuses `capdeny` with exactly those refusals and creates
-/// no container; `capok`, granted all it sets, comes up and goes down.
+/// whose pinned image differs, a service with no grant, one attached to the
+/// external `host` network (host networking, as `network_mode: host`), one
+/// logging to syslog with a negative `oom_score_adj`, and one attached to a
+/// hand-made network (`unowned_network`) are refused.
+/// `compose.run up` refuses `capdeny` with exactly those refusals and
+/// creates no container; `capok`, granted all it sets under an image pin
+/// each run pulls and pins to its registry digest, comes up, is refused a `restart` as
+/// `stale_container` while its file renders another config, restarts once
+/// the file is back, and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_judges_compose_capabilities() {
     let client = helper::client();
+    guest_root_ok(
+        "docker network inspect hlctrl-loose >/dev/null 2>&1 || docker network create hlctrl-loose >/dev/null",
+    );
     let report = call::<ComposeConfig>(&client, json!({"project": "capdeny"}))
         .await
         .expect("compose.config");
@@ -677,6 +763,10 @@ async fn helper_judges_compose_capabilities() {
         [
             "granted cap_add:NET_ADMIN ok",
             "granted group_add:video ok",
+            "hostnet network_mode:host capability:host_network",
+            "logsys logging.driver:syslog capability:logging",
+            "logsys oom_score_adj:-500 capability:oom",
+            "loosenet network:hlctrl-loose unowned_network",
             "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
@@ -713,6 +803,10 @@ async fn helper_judges_compose_capabilities() {
     assert_eq!(
         refused,
         [
+            "hostnet capability capability:host_network",
+            "logsys capability capability:logging",
+            "logsys capability capability:oom",
+            "loosenet capability unowned_network",
             "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",
@@ -722,7 +816,35 @@ async fn helper_judges_compose_capabilities() {
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capdeny");
     assert_eq!(ps.trim(), "", "no container created");
 
-    for verb in ["up", "down"] {
+    // Each run pulls the pinned image itself and runs its registry digest.
+    let file = "/testpool/hl/apps/capok/compose.yaml";
+    for verb in ["up", "change", "restart", "down"] {
+        if verb == "change" {
+            // The file changes under the running container: `restart` would
+            // restart it as created, so it is `stale_container`, and runs
+            // nothing, until the file renders the container's config again.
+            guest_root_ok(&format!(
+                "cp -p {file} /root/capok-compose.yaml && printf '    environment:\\n      CHANGED: \"1\"\\n' >> {file}"
+            ));
+            let mut sink = StreamBuffers::default();
+            let e = client
+                .call_streaming::<ComposeRun>(
+                    &params(json!({"project": "capok", "verb": "restart"})),
+                    None,
+                    &mut sink,
+                )
+                .await
+                .expect_err("a container created from another config");
+            let d = expect_kind(&e, "bind_denied");
+            assert!(
+                d.get("violations")
+                    .and_then(Value::as_array)
+                    .is_some_and(|v| v.iter().any(|v| v["rule"] == "stale_container")),
+                "{e:?}"
+            );
+            guest_root_ok(&format!("mv -f /root/capok-compose.yaml {file}"));
+            continue;
+        }
         let mut sink = StreamBuffers::default();
         let r = client
             .call_streaming::<ComposeRun>(
@@ -738,6 +860,28 @@ async fn helper_judges_compose_capabilities() {
             "{verb} stderr: {}",
             String::from_utf8_lossy(&sink.err)
         );
+        if verb == "up" {
+            // Compose records the pin override in the label; the helper's
+            // reads of it name the real file only, and locate agrees.
+            let label = guest_root_ok(
+                "docker ps -q --filter label=com.docker.compose.project=capok | xargs docker inspect --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
+            );
+            assert!(label.contains("hlctrl-image-pins.yml"), "{label}");
+            let rows = call::<DockerPs>(&client, json!({"filter": {"project": "capok"}}))
+                .await
+                .expect("docker.ps");
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row.config_files, Some(vec![file.to_string()]), "{row:?}");
+            }
+            let at = call::<ComposeLocate>(&client, json!({"project": "capok"}))
+                .await
+                .expect("compose.locate");
+            assert_eq!(
+                at.files.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                ["compose.yaml"]
+            );
+        }
     }
     let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capok");
     assert_eq!(ps.trim(), "", "capok is down");

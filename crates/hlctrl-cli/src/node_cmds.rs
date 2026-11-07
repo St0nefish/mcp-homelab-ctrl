@@ -55,6 +55,7 @@ use hlctrl_core::HlError;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
+use hlctrl_core::display_escape::escape_line;
 use hlctrl_core::error::envelope;
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::files::attrs::AttrRequest;
@@ -1387,7 +1388,8 @@ pub fn render_hints(body: &Value) -> String {
             field(h, "usage_section")
         ));
     }
-    out
+    // The hint text can echo what a node reported: shown escaped.
+    hlctrl_core::display_escape::escape_text(&out).into_owned()
 }
 
 /// Run `cmd` and return its result; nothing is printed. `confirm` is asked
@@ -2527,9 +2529,9 @@ pub async fn execute(
             if !yes {
                 eprintln!(
                     "docker-exec on node {} in container {}: {}",
-                    m.node,
-                    m.container,
-                    argv.first().map_or("", String::as_str),
+                    escape_line(&m.node),
+                    escape_line(&m.container),
+                    escape_line(argv.first().map_or("", String::as_str)),
                 );
             }
             confirmed(yes, &m.container, confirm)?;
@@ -2596,10 +2598,10 @@ pub async fn execute(
             if !yes {
                 eprintln!(
                     "compose-run on node {} in project {}, service {}: {}",
-                    m.node,
-                    m.project,
-                    compose_service.as_str(),
-                    argv.first().map_or("", String::as_str),
+                    escape_line(&m.node),
+                    escape_line(&m.project),
+                    escape_line(compose_service.as_str()),
+                    escape_line(argv.first().map_or("", String::as_str)),
                 );
             }
             confirmed(yes, compose_service.as_str(), confirm)?;
@@ -3045,14 +3047,20 @@ pub fn confirmation_matches(typed: &str, target: &str) -> bool {
 /// Ask the operator to retype `target`; refuse when stdin is not a terminal.
 fn confirm_on_terminal(target: &str) -> Result<()> {
     if !std::io::stdin().is_terminal() {
-        bail!("refusing to change {target} without --yes: stdin is not a terminal");
+        bail!(
+            "refusing to change {} without --yes: stdin is not a terminal",
+            escape_line(target)
+        );
     }
-    eprint!("Retype {target} to confirm: ");
+    eprint!("Retype {} to confirm: ", escape_line(target));
     std::io::stderr().flush()?;
     let mut typed = String::new();
     std::io::stdin().read_line(&mut typed)?;
     if !confirmation_matches(&typed, target) {
-        bail!("confirmation did not match {target}; nothing was changed");
+        bail!(
+            "confirmation did not match {}; nothing was changed",
+            escape_line(target)
+        );
     }
     Ok(())
 }
@@ -3170,7 +3178,7 @@ mod tests {
                 "--to",
                 "b",
                 "--node",
-                "charlie",
+                "box4",
             ],
             &[
                 "dataset-create",
@@ -3181,7 +3189,7 @@ mod tests {
                 "compression=lz4",
             ],
             &["dataset-set", "tank/app", "atime", "off", "--yes"],
-            &["sanoid", "get", "tank/app", "--node", "charlie"],
+            &["sanoid", "get", "tank/app", "--node", "box4"],
             &[
                 "sanoid",
                 "set",
@@ -3222,13 +3230,7 @@ mod tests {
                 "--yes",
             ],
             &["snapshot-destroy", "tank/app@pre-x"],
-            &[
-                "snapshot-list",
-                "tank/app",
-                "--recursive",
-                "--node",
-                "charlie",
-            ],
+            &["snapshot-list", "tank/app", "--recursive", "--node", "box4"],
             &[
                 "dataset-diff",
                 "tank/app",
@@ -3249,12 +3251,12 @@ mod tests {
                 "--reason",
                 "why",
             ],
-            &["secret-list", "myapp", "--node", "charlie"],
+            &["secret-list", "myapp", "--node", "box4"],
             &[
                 "secret-generate",
                 "myapp",
                 "--node",
-                "charlie",
+                "box4",
                 "--name",
                 "app.env",
                 "--key",
@@ -3274,7 +3276,7 @@ mod tests {
                 "sonarr",
                 "seerr",
                 "--node",
-                "charlie",
+                "box4",
                 "--from-name",
                 "sonarr.env",
                 "--from-key",
@@ -3308,14 +3310,14 @@ mod tests {
                 "why",
                 "-y",
             ],
-            &["docker-image-ls", "charlie"],
-            &["docker-df", "charlie"],
-            &["inspect", "myapp", "--node", "charlie"],
+            &["docker-image-ls", "box4"],
+            &["docker-df", "box4"],
+            &["inspect", "myapp", "--node", "box4"],
             &[
                 "docker-exec",
                 "myapp",
                 "--node",
-                "charlie",
+                "box4",
                 "--user",
                 "www-data",
                 "--workdir",
@@ -3336,7 +3338,7 @@ mod tests {
                 "myapp",
                 "migrate",
                 "--node",
-                "charlie",
+                "box4",
                 "--user",
                 "app",
                 "--workdir",
@@ -3354,13 +3356,13 @@ mod tests {
             ],
             &[
                 "docker-image-prune",
-                "charlie",
+                "box4",
                 "--unused-older-than-hours",
                 "72",
             ],
             &[
                 "lock-status",
-                "charlie",
+                "box4",
                 "--project",
                 "myapp",
                 "--dataset",
@@ -3408,7 +3410,7 @@ mod tests {
 
     fn inventory() -> Inventory {
         Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              filesystem: zfs\n    enabled: true\n",
         )
         .unwrap()
@@ -3475,7 +3477,7 @@ mod tests {
     #[tokio::test]
     async fn a_storage_command_on_a_directory_node_is_unsupported() {
         let inv = Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              filesystem: zfs\n  host-b:\n    ssh_host: host-b\n    ssh_user: admin\n    \
              filesystem: directory\n",
         )
@@ -3547,7 +3549,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["mountpoint"], "/pool/new");
         let out = run_cmd(
             &h,
@@ -3576,12 +3578,12 @@ mod tests {
             &["snapshot-destroy", "pool/x@pre-a,b", "--yes"],
             &[
                 "docker-image-prune",
-                "charlie",
+                "box4",
                 "--unused-older-than-hours",
                 "0",
                 "--yes",
             ],
-            &["lock-status", "charlie", "--project", "*"],
+            &["lock-status", "box4", "--project", "*"],
         ] {
             let e = run_cmd(&h, args, &never_asked).await.unwrap_err();
             assert!(
@@ -3754,7 +3756,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["sha256"], sha('a'));
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         let out = run_cmd(
             &h,
             &[
@@ -3955,7 +3957,7 @@ mod tests {
         for args in [
             &["dataset-rollback", "pool/app@pre-a"][..],
             &["snapshot-destroy", "pool/app@pre-a"],
-            &["docker-image-prune", "charlie"],
+            &["docker-image-prune", "box4"],
             &["dataset-set", "pool/app", "reservation", "1073741824"],
             &["dataset-inherit", "pool/app", "com.sun:auto-snapshot"],
         ] {
@@ -4001,6 +4003,20 @@ mod tests {
         );
         assert_eq!(render_hints(&error_json(&anyhow!("declined"))), "");
         assert_eq!(render_hints(&envelope(&HlError::denied("x"))), "");
+    }
+
+    #[test]
+    fn hints_are_escaped_for_the_terminal() {
+        let body = json!({
+            "hints_note": "note \u{1b}]52;c;aGk=\u{7}",
+            "hints": [{"rule": "r", "text": "t\u{9b}2J", "usage_section": "s"}],
+        });
+        let shown = render_hints(&body);
+        assert!(
+            !shown.chars().any(|c| c.is_control() && c != '\n'),
+            "{shown:?}"
+        );
+        assert!(shown.contains("\\u{1b}]52;c;aGk=") && shown.contains("t\\u{9b}2J"));
     }
 
     #[tokio::test]
@@ -4060,7 +4076,7 @@ mod tests {
         // `-o json` keeps the helper's kind, reason and data.
         let body = error_json(&e);
         assert_eq!(body["error"], "helper");
-        assert_eq!(body["node"], "charlie-host");
+        assert_eq!(body["node"], "box4-host");
         assert_eq!(body["kind"], "conflict");
         assert_eq!(body["data"]["reason"], "later_snapshots");
         assert_eq!(body["data"]["later"], json!(["pool/app@pre-b"]));
@@ -4148,19 +4164,19 @@ mod tests {
             );
             Ok(vec![])
         });
-        let out = run_cmd(&h, &["docker-image-ls", "charlie"], &never_asked)
+        let out = run_cmd(&h, &["docker-image-ls", "box4"], &never_asked)
             .await
             .unwrap();
         assert_eq!(out["images"][0]["repository"], "nginx");
-        let out = run_cmd(&h, &["docker-df", "charlie"], &never_asked)
+        let out = run_cmd(&h, &["docker-df", "box4"], &never_asked)
             .await
             .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         let out = run_cmd(
             &h,
             &[
                 "docker-image-prune",
-                "charlie",
+                "box4",
                 "--unused-older-than-hours",
                 "24",
                 "-y",
@@ -4172,7 +4188,7 @@ mod tests {
         assert_eq!(out["space_reclaimed"], "0B");
         let out = run_cmd(
             &h,
-            &["lock-status", "charlie", "--project", "myapp"],
+            &["lock-status", "box4", "--project", "myapp"],
             &never_asked,
         )
         .await
@@ -4235,7 +4251,7 @@ mod tests {
             })
         });
         let inv = Inventory::from_str(
-            "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n    \
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
              docker_root: /srv/apps\n    enabled: true\n",
         )
         .unwrap();
@@ -4482,7 +4498,7 @@ mod tests {
             h.sessions()[0].params.holder.reason.as_deref(),
             Some("bump b")
         );
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["path"], "/srv/apps/myapp/conf/a.yml");
         assert_eq!(out["replacements"], 1);
         assert_eq!(out["created"], false);
@@ -4719,7 +4735,7 @@ mod tests {
                 "--root",
                 "apps",
                 "--node",
-                "charlie",
+                "box4",
                 "--path",
                 "corpus/case-1/out.txt",
                 "--content",
@@ -4749,7 +4765,7 @@ mod tests {
                 "--root",
                 "apps",
                 "--node",
-                "charlie",
+                "box4",
                 "--path",
                 "corpus/compose.yaml",
                 "--content",
@@ -4887,7 +4903,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["path"], "/srv/apps/myapp/a.conf");
         assert_eq!(out["owner"], "app");
         assert_eq!(out["group"], "app");
@@ -5123,7 +5139,7 @@ mod tests {
             &["dataset-share", "pool/app"],
             &["dataset-rollback", "pool/app@pre-a", "-y"],
             &["snapshot-destroy", "pool/app@pre-a", "-y"],
-            &["docker-image-prune", "charlie", "-y"],
+            &["docker-image-prune", "box4", "-y"],
         ];
         for args in cases {
             let out = run_cmd(&h, args, &never_asked).await.unwrap();
@@ -5180,7 +5196,7 @@ mod tests {
         let out = run_cmd(&h, &["snapshot-list", "pool/app"], &never_asked)
             .await
             .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["hidden"], 0);
         assert_eq!(out["snapshots"].as_array().unwrap().len(), 1);
         assert_eq!(out["snapshots"][0]["name"], "pool/app@pre-a");
@@ -5246,7 +5262,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["from"], "pool/app@golden");
         assert_eq!(out["to"], "pool/app@now");
         assert_eq!(out["entries"][0]["change"], "added");
@@ -5318,7 +5334,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["snapshot"], "pool/app@pre-upgrade-20260101T000000");
         assert_eq!(out["changelog"]["reason"], "no reason");
 
@@ -5688,7 +5704,7 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(out["service"], "myapp");
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["state"]["exit_code"], 137);
         assert_eq!(out["state"]["oom_killed"], true);
         assert_eq!(
@@ -5779,7 +5795,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["service"], "myapp");
         assert_eq!(out["container"], "myapp");
         assert_eq!(out["timed_out"], true);
@@ -6064,7 +6080,7 @@ mod tests {
         )
         .await
         .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["project"], "myapp");
         assert_eq!(out["service"], "migrate");
         assert_eq!(out["timed_out"], true);
@@ -6327,7 +6343,7 @@ mod tests {
         let out = run_secret_cmd(&h, &inv, None, &["secret-list", "myapp"], &never_asked)
             .await
             .unwrap();
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["service"], "myapp");
         assert_eq!(out["path"], "/srv/apps/myapp/secrets");
         assert_eq!(out["secrets"][0]["name"], "tok");
@@ -6386,7 +6402,7 @@ mod tests {
             *seen.lock().unwrap(),
             vec![("db-password".to_string(), "s3cret".to_string())]
         );
-        assert_eq!(out["node"], "charlie");
+        assert_eq!(out["node"], "box4");
         assert_eq!(out["name"], "db-password");
         assert_eq!(out["path"], "/srv/apps/myapp/secrets/db-password");
         for field in ["size", "attr_warnings", "snapshot", "changelog"] {
@@ -6853,7 +6869,7 @@ mod tests {
                 "--body-file",
                 "-",
                 "--node",
-                "charlie",
+                "box4",
                 "--service",
                 "jellyfin",
                 "--backlink-kind",
@@ -6913,7 +6929,7 @@ mod tests {
                 "--body",
                 "It is filling up.\n",
                 "--node",
-                "charlie",
+                "box4",
                 "--service",
                 "jellyfin",
             ],
@@ -6925,11 +6941,11 @@ mod tests {
         assert_eq!(out["issue"]["title"], "Disk full");
         assert_eq!(
             out["issue"]["labels"],
-            json!(["node:charlie", "service:jellyfin"])
+            json!(["node:box4", "service:jellyfin"])
         );
         assert_eq!(
             out["labels_created"],
-            json!(["node:charlie", "service:jellyfin"])
+            json!(["node:box4", "service:jellyfin"])
         );
         let body = g.state.lock().unwrap().issues[0].body.clone();
         assert!(body.starts_with("It is filling up.\n"), "{body}");
@@ -6946,7 +6962,7 @@ mod tests {
                 "--body",
                 "x",
                 "--node",
-                "charlie",
+                "box4",
                 "--service",
                 "jellyfin",
             ],
@@ -7083,7 +7099,7 @@ mod tests {
         }
         // Only these two read the environment.
         assert!(
-            infra_issues_for(&parse(&["lock-status", "charlie"]))
+            infra_issues_for(&parse(&["lock-status", "box4"]))
                 .unwrap()
                 .0
                 .is_none()
@@ -7097,13 +7113,13 @@ mod tests {
             let mut s = g.state.lock().unwrap();
             s.seed(
                 hlctrl_core::infra_issue::fake::REPO,
-                "Disk full on charlie",
+                "Disk full on box4",
                 &[],
                 false,
             );
             s.seed(
                 hlctrl_core::infra_issue::fake::REPO,
-                "Disk full on alpha",
+                "Disk full on box1",
                 &[],
                 false,
             );

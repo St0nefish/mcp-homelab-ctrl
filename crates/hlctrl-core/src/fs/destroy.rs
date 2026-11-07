@@ -2354,7 +2354,7 @@ mod tests {
     }
 
     fn mgr_on(runner: Arc<dyn SshRunner>) -> ZfsManager {
-        ZfsManager::new(runner, "charlie", "deployer").with_guard(guard())
+        ZfsManager::new(runner, "box4", "deployer").with_guard(guard())
     }
 
     /// A node, its helper and a manager on it.
@@ -3217,7 +3217,7 @@ mod tests {
     async fn an_unconfigured_guard_refuses_with_zero_calls() {
         let node = Arc::new(Mutex::new(app()));
         let h = serve(&node);
-        let m = ZfsManager::new(Arc::new(h.clone()), "charlie", "deployer");
+        let m = ZfsManager::new(Arc::new(h.clone()), "box4", "deployer");
         let e = m
             .destroy_dataset(&ds("pool/app"), &nothing())
             .await
@@ -3354,7 +3354,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_down_node_stays_unreachable() {
-        let runner = Hosts::with_down(&FakeHelper::new(), &["charlie"]);
+        let runner = Hosts::with_down(&FakeHelper::new(), &["box4"]);
         let m = mgr_on(runner);
         let e = m
             .dataset_destroy_preflight(&ds("pool/app"))
@@ -3374,7 +3374,7 @@ mod tests {
     #[test]
     fn a_failed_step_keeps_its_structure_and_its_causes_code() {
         let cause = HlError::Helper {
-            node: "charlie".into(),
+            node: "box4".into(),
             error: Box::new(err(ErrorKind::CommandFailed, "dataset is busy").with("exit", 1)),
         };
         let e = DestroyError::Destroy {
@@ -3416,7 +3416,7 @@ mod tests {
     #[test]
     fn a_lost_connection_mid_step_keeps_the_outcome_unknown() {
         let lost = HlError::Unreachable {
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "the connection to the helper was lost".into(),
             outcome_unknown: true,
         };
@@ -3438,7 +3438,7 @@ mod tests {
     fn a_failure_after_a_step_on_a_lost_node_is_unreachable_and_keeps_the_steps() {
         let lost = HlError::Unreachable {
             outcome_unknown: false,
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "connection reset".into(),
         };
         let e = DestroyError::Unmount {
@@ -3452,7 +3452,7 @@ mod tests {
         let HlError::Unreachable { node, message, .. } = HlError::from(e) else {
             panic!("expected Unreachable");
         };
-        assert_eq!(node, "charlie");
+        assert_eq!(node, "box4");
         assert!(
             message.contains("unmounted pool/app/x") && message.contains("connection reset"),
             "{message}"

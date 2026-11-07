@@ -628,20 +628,20 @@ mod tests {
     fn pools_parse_real_rows() {
         // `zpool list -Hp -o name,size,alloc,free,capacity,health,fragmentation`
         // on OpenZFS 2.2.
-        let out = b"fast\t3985729650688\t1186433003520\t2799296647168\t29\tONLINE\t7\n\
-zpool\t15994458210304\t9437184000000\t6557274210304\t59\tDEGRADED\t-\n";
+        let out = b"pool1\t3985729650688\t1186433003520\t2799296647168\t29\tONLINE\t7\n\
+pool4\t15994458210304\t9437184000000\t6557274210304\t59\tDEGRADED\t-\n";
         let p = pools(out).unwrap();
         assert_eq!(p.len(), 2);
-        assert_eq!(p[0].name, "fast");
+        assert_eq!(p[0].name, "pool1");
         assert_eq!(p[0].capacity, 29);
         assert_eq!(p[0].fragmentation, Some(7));
         assert_eq!(p[1].health, "DEGRADED");
         assert_eq!(p[1].fragmentation, None);
         for bad in [
-            &b"fast\t1\t2\t3\t4\tONLINE\n"[..],
-            b"fast\t1G\t2\t3\t4\tONLINE\t-\n",
-            b"fast/x\t1\t2\t3\t4\tONLINE\t-\n",
-            b"fast\t1\t2\t3\t4\tonline\t-\n",
+            &b"pool1\t1\t2\t3\t4\tONLINE\n"[..],
+            b"pool1\t1G\t2\t3\t4\tONLINE\t-\n",
+            b"pool1/x\t1\t2\t3\t4\tONLINE\t-\n",
+            b"pool1\t1\t2\t3\t4\tonline\t-\n",
         ] {
             assert!(pools(bad).is_err(), "{:?}", String::from_utf8_lossy(bad));
         }

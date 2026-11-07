@@ -143,62 +143,62 @@ mod tests {
     fn serializes_with_its_type() {
         assert_eq!(
             serde_json::to_value(OpTarget::Project {
-                node: "charlie".into(),
+                node: "box4".into(),
                 project: "jellyfin".into(),
                 root: None,
             })
             .unwrap(),
-            json!({"type": "project", "node": "charlie", "project": "jellyfin"})
+            json!({"type": "project", "node": "box4", "project": "jellyfin"})
         );
         assert_eq!(
             serde_json::to_value(OpTarget::Global).unwrap(),
             json!({"type": "global"})
         );
         let dataset = OpTarget::Dataset {
-            node: "charlie".into(),
-            dataset: "scratch/test/devbox-a".into(),
+            node: "box4".into(),
+            dataset: "pool3/test/devbox-a".into(),
         };
         assert_eq!(
             serde_json::to_value(&dataset).unwrap(),
-            json!({"type": "dataset", "node": "charlie", "dataset": "scratch/test/devbox-a"})
+            json!({"type": "dataset", "node": "box4", "dataset": "pool3/test/devbox-a"})
         );
-        assert_eq!(dataset.node(), Some("charlie"));
-        assert_eq!(dataset.to_string(), "dataset scratch/test/devbox-a on charlie");
+        assert_eq!(dataset.node(), Some("box4"));
+        assert_eq!(dataset.to_string(), "dataset pool3/test/devbox-a on box4");
     }
 
     #[test]
     fn a_known_root_is_serialized_and_shown() {
         let c = OpTarget::Container {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: "web".into(),
             container: "web-app-1".into(),
             root: Some("docker".into()),
         };
         assert_eq!(
             serde_json::to_value(&c).unwrap(),
-            json!({"type": "container", "node": "charlie", "project": "web",
+            json!({"type": "container", "node": "box4", "project": "web",
                    "container": "web-app-1", "root": "docker"})
         );
         assert_eq!(
             c.to_string(),
-            "container web-app-1 (project web in root docker) on charlie"
+            "container web-app-1 (project web in root docker) on box4"
         );
         let p = OpTarget::Path {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: Some("web".into()),
             path: "/srv/docker/web/compose.yaml".into(),
             root: None,
         };
         assert_eq!(
             p.to_string(),
-            "path /srv/docker/web/compose.yaml (project web) on charlie"
+            "path /srv/docker/web/compose.yaml (project web) on box4"
         );
         let project = OpTarget::Project {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: "web".into(),
             root: Some("docker".into()),
         };
-        assert_eq!(project.to_string(), "project web in root docker on charlie");
+        assert_eq!(project.to_string(), "project web in root docker on box4");
     }
 
     /// A path in no project, reached through a policy root, names no
@@ -206,41 +206,41 @@ mod tests {
     #[test]
     fn a_path_in_no_project_has_no_project_field() {
         let p = OpTarget::Path {
-            node: "charlie".into(),
+            node: "box4".into(),
             project: None,
             path: "/srv/work/runs/out.txt".into(),
             root: Some("work".into()),
         };
         assert_eq!(
             serde_json::to_value(&p).unwrap(),
-            json!({"type": "path", "node": "charlie", "path": "/srv/work/runs/out.txt",
+            json!({"type": "path", "node": "box4", "path": "/srv/work/runs/out.txt",
                    "root": "work"})
         );
         assert_eq!(
             p.to_string(),
-            "path /srv/work/runs/out.txt (root work) on charlie"
+            "path /srv/work/runs/out.txt (root work) on box4"
         );
-        assert_eq!(p.node(), Some("charlie"));
+        assert_eq!(p.node(), Some("box4"));
     }
 
     #[test]
     fn node_is_reported_for_every_node_side_kind() {
         assert_eq!(
             OpTarget::Node {
-                node: "charlie".into()
+                node: "box4".into()
             }
             .node(),
-            Some("charlie")
+            Some("box4")
         );
         assert_eq!(OpTarget::Global.node(), None);
         let mp = OpTarget::Mountpoint {
-            node: "charlie".into(),
+            node: "box4".into(),
             path: "/srv/data".into(),
         };
-        assert_eq!(mp.node(), Some("charlie"));
+        assert_eq!(mp.node(), Some("box4"));
         assert_eq!(
             serde_json::to_value(&mp).unwrap(),
-            serde_json::json!({"type": "mountpoint", "node": "charlie", "path": "/srv/data"})
+            serde_json::json!({"type": "mountpoint", "node": "box4", "path": "/srv/data"})
         );
     }
 }

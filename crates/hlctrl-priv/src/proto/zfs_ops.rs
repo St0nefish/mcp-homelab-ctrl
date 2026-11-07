@@ -2144,7 +2144,7 @@ mod tests {
             "off",
             "rw=@10.0.0.0/8",
             "rw=@10.0.0.0/8,no_root_squash",
-            "rw=198.18.2.5:198.18.2.10,no_root_squash",
+            "rw=192.0.2.5:192.0.2.10,no_root_squash",
             "rw=10.0.0.5,insecure,all_squash,anonuid=0",
             "no_root_squash,ro=10.0.0.5",
             "rw=@192.168.1.0/24:@10.0.0.1,ro=nas.lan,sec=sys:krb5p,anonuid=1000,anongid=1000",
@@ -2205,7 +2205,7 @@ mod tests {
 
     #[test]
     fn mountpoints_are_absolute_normalized_and_plain() {
-        assert!(MountpointPath::parse("/fast/docker/data/x y").is_ok());
+        assert!(MountpointPath::parse("/pool1/docker/data/x y").is_ok());
         for bad in [
             "", "/", "rel", "/a//b", "/a/", "/a/../b", "/a,b", "/a=b", "/a\nb",
         ] {

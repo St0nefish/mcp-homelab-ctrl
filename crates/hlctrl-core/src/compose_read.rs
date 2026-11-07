@@ -495,7 +495,7 @@ volumes:
         let result = read(&fx.helper(), &fx, ComposeTarget::Whole).await.unwrap();
         assert_eq!(result.target, None);
         assert_eq!(result.content, COMPOSE_YAML);
-        assert_eq!(result.node, "charlie");
+        assert_eq!(result.node, "box4");
         assert_eq!(
             result.path,
             format!("{}/apps/myapp/compose.yaml", fx.path().display())

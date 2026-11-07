@@ -3,7 +3,7 @@ source: crates/hlctrl-core/tests/wire_format.rs
 expression: resp
 ---
 {
-  "node": "alpha",
+  "node": "box1",
   "unit": "docker.service",
   "source": "loki",
   "lines": [

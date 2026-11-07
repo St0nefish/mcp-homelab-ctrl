@@ -82,7 +82,27 @@ fn require_close_range(probe: Result<(), Errno>, program: Program) -> Result<(),
 
 /// What runs in the child between fork and exec. Async-signal-safe only:
 /// raw syscalls on integers, no allocation. Any failure fails the spawn.
-fn child_setup(keep: &[RawFd], cwd: Option<RawFd>) -> std::io::Result<()> {
+fn child_setup(
+    keep: &[RawFd],
+    cwd: Option<RawFd>,
+    file_size_max: Option<u64>,
+) -> std::io::Result<()> {
+    if let Some(max) = file_size_max {
+        let limit = |v: libc::rlim_t| libc::rlimit {
+            rlim_cur: v,
+            rlim_max: v,
+        };
+        let fsize = limit(libc::rlim_t::try_from(max).unwrap_or(libc::rlim_t::MAX));
+        let core = limit(0);
+        // SAFETY: setrlimit reads a struct on this stack; async-signal-safe.
+        unsafe {
+            if libc::setrlimit(libc::RLIMIT_FSIZE, &raw const fsize) != 0
+                || libc::setrlimit(libc::RLIMIT_CORE, &raw const core) != 0
+            {
+                return Err(std::io::Error::last_os_error());
+            }
+        }
+    }
     // SAFETY: plain syscalls on fds this process owns; nothing here touches
     // memory beyond the captured slice.
     unsafe {
@@ -147,6 +167,7 @@ pub(super) fn spawn(cmd: &Cmd<'_>, stdin: StdinMode) -> Result<Running, ExecErro
     c.stderr(Stdio::piped());
     c.process_group(0);
     let cwd = cmd.cwd.map(|d| d.as_raw_fd());
+    let file_size_max = cmd.file_size_max;
     if cwd.is_none() {
         c.current_dir("/");
     }
@@ -154,7 +175,7 @@ pub(super) fn spawn(cmd: &Cmd<'_>, stdin: StdinMode) -> Result<Running, ExecErro
     keep.push(exe.as_raw_fd());
     // SAFETY: `child_setup` is async-signal-safe (see there).
     unsafe {
-        c.pre_exec(move || child_setup(&keep, cwd));
+        c.pre_exec(move || child_setup(&keep, cwd, file_size_max));
     }
     let mut child = c.spawn().map_err(|e| ExecError::Spawn {
         program,

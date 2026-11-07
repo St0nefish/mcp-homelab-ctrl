@@ -2,14 +2,20 @@
 //! recognition. Pure; [`super::bind`] adds the host-path half (the docker
 //! socket is the service's only host mount) and the verdict.
 //!
-//! A service is a candidate when its image is one of [`PROXY_IMAGES`] pulled
-//! from Docker Hub or `ghcr.io`, it is not built here, and nothing about it
-//! widens what the container can reach: not `privileged`, no `cap_add`, no
-//! `devices`, no host namespace, no unconfined `security_opt`, no
-//! `group_add`, no device request, no `volumes_from`. Its tier says whether the proxy forwards writes; a tier
-//! that cannot be read from the rendered service is [`Tier::Write`].
+//! A service is a candidate when its image is one of [`PROXY_IMAGES`] from
+//! Docker Hub or `ghcr.io`, the helper pinned it for this run to the digest
+//! that repository's registry served for its tag and the project builds no
+//! image of it ([`super::image`]: a tag is a name any local build or tag on
+//! the node can take), it is not built here, and nothing about it widens what
+//! the container can reach:
+//! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
+//! unconfined `security_opt`, no `group_add`, no device request, no
+//! `annotations`, no `volumes_from`, no lifecycle hook. Its tier says whether the proxy
+//! forwards writes; a tier that cannot be read from the rendered service is
+//! [`Tier::Write`].
 
 use super::extract::ServiceFacts;
+use super::image::qualifies;
 
 /// The proxy images recognized, by repository (lowercase, no registry, tag
 /// or digest).
@@ -87,8 +93,11 @@ pub fn image_kind(image: &str) -> Option<ProxyImage> {
 /// Whether the service, apart from its host paths, qualifies as a vetted
 /// proxy; its image kind when it does.
 pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
-    let kind = image_kind(f.image.as_deref()?)?;
-    let widened = f.build
+    let image = f.image.as_deref()?;
+    let kind = image_kind(image)?;
+    let widened = !qualifies(f)
+        || f.build
+        || f.hooks
         || f.privileged
         || !f.cap_add.is_empty()
         || f.devices
@@ -96,6 +105,7 @@ pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
         || f.unconfined
         || !f.group_add.is_empty()
         || !f.device_requests.is_empty()
+        || !f.annotations.is_empty()
         || f.volumes_from;
     (!widened).then_some(kind)
 }
@@ -217,11 +227,17 @@ mod tests {
 
     #[test]
     fn each_disqualifier_removes_the_candidate() {
-        let ok = facts("tecnativa/docker-socket-proxy");
+        let mut ok = facts("tecnativa/docker-socket-proxy:0.3");
+        ok.image_pinned = ok.image.clone();
         assert_eq!(candidate(&ok), Some(ProxyImage::Tecnativa));
         let mut bad = Vec::new();
         for set in [
             |f: &mut ServiceFacts| f.build = true,
+            |f: &mut ServiceFacts| f.hooks = true,
+            // Not pinned by the helper, or an image of its repository is
+            // built in the project.
+            |f: &mut ServiceFacts| f.image_pinned = None,
+            |f: &mut ServiceFacts| f.image_built = true,
             |f: &mut ServiceFacts| f.privileged = true,
             |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],
             |f: &mut ServiceFacts| f.devices = true,
@@ -234,6 +250,7 @@ mod tests {
                 )]
             },
             |f: &mut ServiceFacts| f.volumes_from = true,
+            |f: &mut ServiceFacts| f.annotations = vec!["cdi.k8s.io/x".into()],
             |f: &mut ServiceFacts| f.image = None,
             |f: &mut ServiceFacts| f.image = Some("alpine".into()),
         ] {

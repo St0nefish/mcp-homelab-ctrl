@@ -8,6 +8,9 @@
 set -euo pipefail
 shopt -s inherit_errexit
 
+# shellcheck source=.gitea/scripts/lib/curl-auth.sh
+source "$(dirname "${BASH_SOURCE[0]}")/lib/curl-auth.sh"
+
 type=${1:?usage: prune-packages.sh <type> <name> <keep> <regex>...}
 name=${2:?name}
 keep=${3:?keep}
@@ -16,14 +19,14 @@ shift 3
 : "${TOKEN:?}" "${REGISTRY:?}" "${OWNER:?}"
 
 api="https://${REGISTRY}/api/v1/packages/${OWNER}"
-list=$(curl -fsS -H "Authorization: token ${TOKEN}" "${api}?type=${type}&q=${name}&limit=100")
+list=$(curl_auth "token ${TOKEN}" -fsS "${api}?type=${type}&q=${name}&limit=100")
 for pattern in "$@"; do
   jq -r --arg n "$name" --arg p "$pattern" --argjson k "$keep" \
     '[.[] | select(.name == $n and (.version | test($p)))] | sort_by(.created_at) | reverse | .[$k:][] | .version' \
     <<<"$list" |
     while read -r ver; do
       echo "pruning ${type} ${name} ${ver}"
-      curl -fsS -X DELETE -H "Authorization: token ${TOKEN}" "${api}/${type}/${name}/${ver}" ||
+      curl_auth "token ${TOKEN}" -fsS -X DELETE "${api}/${type}/${name}/${ver}" ||
         echo "::warning::could not delete ${type} ${name} ${ver}"
     done
 done

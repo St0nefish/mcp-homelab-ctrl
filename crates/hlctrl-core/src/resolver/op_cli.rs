@@ -171,12 +171,13 @@ impl OpResolver {
     }
 
     /// `HOME` for the child: the override, else the server's own, else the
-    /// system temp directory (a writable place for `op`'s config).
+    /// system temp directory (a writable place for `op`'s config). The
+    /// server's `HOME` is unusable when it is unset, empty or `/` (what a uid
+    /// with no passwd entry gets), and the temp directory stands in.
     fn child_home(&self) -> OsString {
         self.home
             .clone()
-            .or_else(|| std::env::var_os("HOME").filter(|h| !h.is_empty()))
-            .unwrap_or_else(|| std::env::temp_dir().into_os_string())
+            .unwrap_or_else(|| usable_home_or_temp(std::env::var_os("HOME")))
     }
 
     /// Override the wall-clock bound on one read.
@@ -298,6 +299,23 @@ impl OpResolver {
 
         Ok(SecretValue::new(text))
     }
+}
+
+/// `home` when it names a usable home directory, else the system temp
+/// directory. Unset, empty and `/` are not usable: Docker gives a uid without
+/// a passwd entry `HOME=/`, which `op` cannot write its config under.
+fn usable_home_or_temp(home: Option<OsString>) -> OsString {
+    // Unset, empty, or a spelling of `/` (`/`, `//`, `/.`): what a uid with no
+    // passwd entry gets, and never a writable home.
+    home.filter(|h| {
+        !std::path::Path::new(h).components().all(|c| {
+            matches!(
+                c,
+                std::path::Component::RootDir | std::path::Component::CurDir
+            )
+        })
+    })
+    .unwrap_or_else(|| std::env::temp_dir().into_os_string())
 }
 
 /// Map `op`'s stderr onto a typed error.
@@ -509,6 +527,25 @@ mod tests {
         assert!(!r.child_home().is_empty());
         let r = r.with_home("/h");
         assert_eq!(r.child_home(), OsString::from("/h"));
+    }
+
+    #[test]
+    fn an_unusable_server_home_falls_back_to_the_temp_dir() {
+        let temp = std::env::temp_dir().into_os_string();
+        for home in [
+            None,
+            Some(OsString::new()),
+            Some(OsString::from("/")),
+            Some(OsString::from("//")),
+            Some(OsString::from("/.")),
+            Some(OsString::from("/./")),
+        ] {
+            assert_eq!(usable_home_or_temp(home.clone()), temp, "{home:?}");
+        }
+        assert_eq!(
+            usable_home_or_temp(Some(OsString::from("/home/x"))),
+            OsString::from("/home/x")
+        );
     }
 
     #[tokio::test]

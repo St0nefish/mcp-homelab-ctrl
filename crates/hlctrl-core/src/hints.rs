@@ -88,6 +88,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "bind-mounts",
             "Mount only paths inside this project; copy what it needs from the other project.",
         ),
+        B::Fixed(F::ForeignSecret) => h(
+            "secrets",
+            "Deliver only files from this project's own `secrets/` directory; copy the secret \
+             there instead of naming another project's.",
+        ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
             "Mount a narrower path; this one is too large to prove free of `secrets/` \
@@ -124,6 +129,21 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",
+        ),
+        B::Fixed(F::WritableContainsMount) => h(
+            "bind-mounts",
+            "Mount sibling directories, not one writable directory holding another mount's \
+             source, or make the outer mount `:ro`.",
+        ),
+        B::Fixed(F::WritableContainsComposeFile) => h(
+            "bind-mounts",
+            "Keep `include:`, `extends:`, `env_file:` and `label_file:` files out of every \
+             writable mount, or make that mount `:ro`.",
+        ),
+        B::Fixed(F::RemoteInclude) => h(
+            "bind-mounts",
+            "Copy the remote compose file into the project and `include:` or `extends:` the \
+             local copy.",
         ),
         B::Fixed(F::ContainerRef) => h(
             "bind-mounts",
@@ -189,10 +209,75 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Remove this `group_add` entry; only a node-policy grant naming it for this service \
              admits it.",
         ),
+        B::Fixed(F::CapAnnotations) => h(
+            "capabilities",
+            "Remove `annotations`; only a node-policy grant for this service admits them, so \
+             ask the human admin.",
+        ),
+        B::Fixed(F::CapLogging) => h(
+            "capabilities",
+            "Use logging driver json-file, local, journald or none with size, file, tag and \
+             label options only; anything else needs a grant.",
+        ),
+        B::Fixed(F::CapOom) => h(
+            "capabilities",
+            "Remove the negative `oom_score_adj` or `oom_kill_disable`; only a node-policy \
+             grant for this service admits them.",
+        ),
         B::Fixed(F::CapImageMismatch) => h(
             "capabilities",
             "Set `image` to exactly the one this service's node-policy grant pins, with no \
              `build`.",
+        ),
+        B::Fixed(F::CapImageUnverified) => h(
+            "capabilities",
+            "Build no image of the pinned repository in this project: the helper pulls the \
+             pinned tag and runs its registry digest.",
+        ),
+        B::Fixed(F::SocketProxyUnverified) => h(
+            "bind-mounts",
+            "Build no image of the proxy's repository in this project: the helper pulls the \
+             proxy's tag and runs its registry digest.",
+        ),
+        B::Fixed(F::UnjudgedKey) => h(
+            "capabilities",
+            "Remove this compose key or value; the check does not judge it, so no node policy \
+             admits it.",
+        ),
+        B::Fixed(F::VolumeDriver) => h(
+            "bind-mounts",
+            "Use a plain named volume or a bind mount; a volume with another driver or non-bind \
+             `driver_opts` is never admitted.",
+        ),
+        B::Fixed(F::OtherProjectVolume) => h(
+            "bind-mounts",
+            "Use a volume of this project; another project's volume is admitted only by this \
+             service's node-policy grant, so ask the human admin.",
+        ),
+        B::Fixed(F::UnownedVolume) => h(
+            "bind-mounts",
+            "Let compose create the volume (drop `external` and `name`), or ask the human admin \
+             to grant it in this service's `volumes`.",
+        ),
+        B::Fixed(F::StaleContainer) => h(
+            "compose-operations",
+            "Run compose `up` for this service: its container was created from another config, \
+             which `start` and `restart` would run unjudged.",
+        ),
+        B::Fixed(F::NetworkDriver) => h(
+            "capabilities",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else use a plain bridge of this project or this service's grant `networks`.",
+        ),
+        B::Fixed(F::OtherProjectNetwork) => h(
+            "capabilities",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else use a network of this project or this service's grant `networks`.",
+        ),
+        B::Fixed(F::UnownedNetwork) => h(
+            "capabilities",
+            "A shared network goes in the node's `compose.networks` (ask the human admin); \
+             else let compose create it (drop `external`) or grant it in `networks`.",
         ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,
@@ -448,7 +533,7 @@ mod tests {
     #[test]
     fn a_helper_without_compose_build_is_told_to_update() {
         let e = HlError::UnsupportedOperation {
-            node: "charlie".into(),
+            node: "box4".into(),
             op: "compose.build".into(),
         };
         let hints = hints_for(&e);
@@ -470,7 +555,7 @@ mod tests {
             "zfs.pools",
         ] {
             let other = HlError::UnsupportedOperation {
-                node: "charlie".into(),
+                node: "box4".into(),
                 op: op.into(),
             };
             let hints = hints_for(&other);
@@ -489,7 +574,7 @@ mod tests {
     #[test]
     fn a_helper_without_self_update_is_not_told_to_update_itself() {
         let e = HlError::UnsupportedOperation {
-            node: "charlie".into(),
+            node: "box4".into(),
             op: "helper.update".into(),
         };
         let hints = hints_for(&e);

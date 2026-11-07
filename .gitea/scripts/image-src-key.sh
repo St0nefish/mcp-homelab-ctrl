@@ -9,7 +9,7 @@
 #   - the crates hlctrl-mcp is compiled from (check-image-inputs.sh proves this list covers
 #     its dependency closure, so a new dependency on another workspace crate cannot be missed)
 #   - Cargo.toml and Cargo.lock (the workspace version is compiled in), rust-toolchain.toml,
-#     .cargo/ and the Dockerfile with its ignore file
+#     .cargo/, the Dockerfile with its ignore file and the entrypoint it copies in
 #   - the ISO week: the runtime stage floats on alpine:3.21 and its package set, which a reused
 #     image would otherwise freeze, so a key lives at most a week
 #
@@ -34,6 +34,8 @@ IMAGE_INPUTS=(
   .cargo
   docker/mcp/Dockerfile
   docker/mcp/Dockerfile.dockerignore
+  docker/mcp/entrypoint.sh
+  docker/mcp/entrypoint-lib.sh
 )
 
 # Sourced by check-image-inputs.sh for the list alone.

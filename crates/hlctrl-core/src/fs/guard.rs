@@ -398,18 +398,18 @@ mod tests {
     #[test]
     fn redaction_for_matches_exact_file_and_globs() {
         let guard = PathGuard::builder()
-            .redact("/store/a/config.yml", spec("exact"))
+            .redact("/pool2/a/config.yml", spec("exact"))
             .unwrap()
-            .redact("/store/b/**", spec("glob"))
+            .redact("/pool2/b/**", spec("glob"))
             .unwrap()
             .build();
         let hit = |p: &str| guard.redaction_for(&path(p)).cloned();
-        assert_eq!(hit("/store/a/config.yml"), Some(spec("exact")));
-        assert_eq!(hit("/store/b/x/y.env"), Some(spec("glob")));
-        assert_eq!(hit("/store/a/other.yml"), None);
+        assert_eq!(hit("/pool2/a/config.yml"), Some(spec("exact")));
+        assert_eq!(hit("/pool2/b/x/y.env"), Some(spec("glob")));
+        assert_eq!(hit("/pool2/a/other.yml"), None);
         // Exact-file semantics: no implicit subtree.
-        assert_eq!(hit("/store/a/config.yml/child"), None);
-        assert_eq!(hit("/store/c/config.yml"), None);
+        assert_eq!(hit("/pool2/a/config.yml/child"), None);
+        assert_eq!(hit("/pool2/c/config.yml"), None);
     }
 
     #[test]
@@ -813,24 +813,24 @@ mod tests {
     fn specificity_ignores_double_stars() {
         let p = |s: &str| Pattern::parse(Namespace::Dataset, s).unwrap().specificity();
         assert_eq!(p("**"), 0);
-        assert_eq!(p("fast/**"), 1);
-        assert_eq!(p("fast/docker/**"), 2);
-        assert_eq!(p("fast/docker/data"), 3);
-        assert_eq!(p("fast/*/data"), 3);
-        assert_eq!(p("fast/docker/data/hl-ctrl"), 4);
+        assert_eq!(p("pool1/**"), 1);
+        assert_eq!(p("pool1/docker/**"), 2);
+        assert_eq!(p("pool1/docker/data"), 3);
+        assert_eq!(p("pool1/*/data"), 3);
+        assert_eq!(p("pool1/docker/data/hl-ctrl"), 4);
         let b = |s: &str| {
             Pattern::parse_block(Namespace::Dataset, s)
                 .unwrap()
                 .specificity()
         };
         assert_eq!(b("**/*-old"), 1);
-        assert_eq!(b("fast/*-old/data"), 3);
+        assert_eq!(b("pool1/*-old/data"), 3);
     }
 
     #[test]
     fn subtree_appends_one_double_star() {
-        let p = Pattern::parse(Namespace::Dataset, "fast/docker").unwrap();
-        assert_eq!(p.subtree().to_string(), "fast/docker/**");
+        let p = Pattern::parse(Namespace::Dataset, "pool1/docker").unwrap();
+        assert_eq!(p.subtree().to_string(), "pool1/docker/**");
     }
 
     // -----------------------------------------------------------------------
@@ -924,7 +924,7 @@ mod tests {
         let guard = PathGuard::builder()
             .allow_literal(Namespace::Path, "/srv/app")
             .unwrap()
-            .allow_literal(Namespace::Dataset, "fast/docker/data")
+            .allow_literal(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
             .build();
 
@@ -932,17 +932,17 @@ mod tests {
             assert!(!denied_path(&guard, "/srv/app", op));
             assert!(!denied_path(&guard, "/srv/app/data", op));
             assert!(!denied_path(&guard, "/srv/app/data/db/wal", op));
-            assert!(!denied_dataset(&guard, "fast/docker/data", op));
+            assert!(!denied_dataset(&guard, "pool1/docker/data", op));
             assert!(!denied_dataset(
                 &guard,
-                "fast/docker/data/hl-ctrl/db/wal",
+                "pool1/docker/data/hl-ctrl/db/wal",
                 op
             ));
         }
         // Component-wise, still: `/srv/appX` is not under `/srv/app`.
         for op in MUTATING {
             assert!(denied_path(&guard, "/srv/appX", op));
-            assert!(denied_dataset(&guard, "fast/docker/dataX", op));
+            assert!(denied_dataset(&guard, "pool1/docker/dataX", op));
         }
     }
 
@@ -1292,14 +1292,14 @@ mod tests {
     #[test]
     fn allow_inherits_to_descendants_at_any_depth() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
             .build();
         for name in [
-            "fast/docker/data",
-            "fast/docker/data/hl-ctrl",
-            "fast/docker/data/hl-ctrl/db",
-            "fast/docker/data/a/b/c/d/e/f/g",
+            "pool1/docker/data",
+            "pool1/docker/data/hl-ctrl",
+            "pool1/docker/data/hl-ctrl/db",
+            "pool1/docker/data/a/b/c/d/e/f/g",
         ] {
             for op in ALL_OPS {
                 assert!(!denied_dataset(&guard, name, op), "{name} / {op}");
@@ -1310,10 +1310,10 @@ mod tests {
     #[test]
     fn allow_does_not_reach_outside_its_subtree() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
             .build();
-        for name in ["fast", "fast/docker", "fast/docker/dataX", "fast/other"] {
+        for name in ["pool1", "pool1/docker", "pool1/docker/dataX", "pool1/other"] {
             for op in MUTATING {
                 assert!(denied_dataset(&guard, name, op), "{name} / {op}");
             }
@@ -1346,20 +1346,20 @@ mod tests {
     #[test]
     fn block_overrides_an_allowing_ancestor() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
-            .block(Namespace::Dataset, "fast/docker/data/hl-ctrl")
+            .block(Namespace::Dataset, "pool1/docker/data/hl-ctrl")
             .unwrap()
             .build();
         assert!(!denied_dataset(
             &guard,
-            "fast/docker/data/other",
+            "pool1/docker/data/other",
             Operation::Destroy
         ));
         for name in [
-            "fast/docker/data/hl-ctrl",
-            "fast/docker/data/hl-ctrl/db",
-            "fast/docker/data/hl-ctrl/db/wal",
+            "pool1/docker/data/hl-ctrl",
+            "pool1/docker/data/hl-ctrl/db",
+            "pool1/docker/data/hl-ctrl/db/wal",
         ] {
             for op in ALL_OPS {
                 assert!(denied_dataset(&guard, name, op), "{name} / {op}");
@@ -1373,23 +1373,23 @@ mod tests {
     #[test]
     fn a_deeper_allow_does_not_reopen_a_blocked_subtree() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
-            .block(Namespace::Dataset, "fast/docker/data/hl-ctrl")
+            .block(Namespace::Dataset, "pool1/docker/data/hl-ctrl")
             .unwrap()
-            .allow(Namespace::Dataset, "fast/docker/data/hl-ctrl/scratch")
+            .allow(Namespace::Dataset, "pool1/docker/data/hl-ctrl/scratch")
             .unwrap()
             .build();
         assert!(!denied_dataset(
             &guard,
-            "fast/docker/data/other",
+            "pool1/docker/data/other",
             Operation::Destroy
         ));
         for name in [
-            "fast/docker/data/hl-ctrl",
-            "fast/docker/data/hl-ctrl/db",
-            "fast/docker/data/hl-ctrl/scratch",
-            "fast/docker/data/hl-ctrl/scratch/deep/er",
+            "pool1/docker/data/hl-ctrl",
+            "pool1/docker/data/hl-ctrl/db",
+            "pool1/docker/data/hl-ctrl/scratch",
+            "pool1/docker/data/hl-ctrl/scratch/deep/er",
         ] {
             for op in ALL_OPS {
                 assert!(denied_dataset(&guard, name, op), "{name} / {op}");
@@ -1403,15 +1403,15 @@ mod tests {
     #[test]
     fn a_wildcard_block_beats_a_deeper_literal_allow() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/apps")
+            .allow(Namespace::Dataset, "pool1/apps")
             .unwrap()
             .block(Namespace::Dataset, "**/secrets")
             .unwrap()
             .build();
         for name in [
-            "fast/apps/secrets",
-            "fast/apps/secrets/db",
-            "fast/apps/a/b/c/secrets",
+            "pool1/apps/secrets",
+            "pool1/apps/secrets/db",
+            "pool1/apps/a/b/c/secrets",
         ] {
             for op in ALL_OPS {
                 assert!(denied_dataset(&guard, name, op), "{name} / {op}");
@@ -1419,7 +1419,7 @@ mod tests {
         }
         assert!(!denied_dataset(
             &guard,
-            "fast/apps/public",
+            "pool1/apps/public",
             Operation::Destroy
         ));
     }
@@ -1430,11 +1430,11 @@ mod tests {
     fn a_block_at_any_depth_beats_an_allow_at_any_depth() {
         // (allow, block, a target both cover)
         let cases: [(&str, &str, &str); 5] = [
-            ("fast/apps", "**/secrets", "fast/apps/secrets"),
-            ("fast/apps/a/b/c", "fast", "fast/apps/a/b/c/d"),
-            ("**", "fast/apps/deep/thing", "fast/apps/deep/thing"),
-            ("fast/**", "**", "fast/anything"),
-            ("fast/apps/x", "fast/apps/x", "fast/apps/x/y"),
+            ("pool1/apps", "**/secrets", "pool1/apps/secrets"),
+            ("pool1/apps/a/b/c", "pool1", "pool1/apps/a/b/c/d"),
+            ("**", "pool1/apps/deep/thing", "pool1/apps/deep/thing"),
+            ("pool1/**", "**", "pool1/anything"),
+            ("pool1/apps/x", "pool1/apps/x", "pool1/apps/x/y"),
         ];
         for (allow, block, target) in cases {
             let guard = PathGuard::builder()
@@ -1455,27 +1455,27 @@ mod tests {
     #[test]
     fn resolution_is_insertion_order_independent() {
         let forwards = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
-            .block(Namespace::Dataset, "fast/docker/data/hl-ctrl")
+            .block(Namespace::Dataset, "pool1/docker/data/hl-ctrl")
             .unwrap()
-            .allow(Namespace::Dataset, "fast/docker/data/hl-ctrl/scratch")
+            .allow(Namespace::Dataset, "pool1/docker/data/hl-ctrl/scratch")
             .unwrap()
             .build();
         let backwards = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker/data/hl-ctrl/scratch")
+            .allow(Namespace::Dataset, "pool1/docker/data/hl-ctrl/scratch")
             .unwrap()
-            .block(Namespace::Dataset, "fast/docker/data/hl-ctrl")
+            .block(Namespace::Dataset, "pool1/docker/data/hl-ctrl")
             .unwrap()
-            .allow(Namespace::Dataset, "fast/docker/data")
+            .allow(Namespace::Dataset, "pool1/docker/data")
             .unwrap()
             .build();
         for name in [
-            "fast/docker/data",
-            "fast/docker/data/hl-ctrl",
-            "fast/docker/data/hl-ctrl/db",
-            "fast/docker/data/hl-ctrl/scratch",
-            "fast/other",
+            "pool1/docker/data",
+            "pool1/docker/data/hl-ctrl",
+            "pool1/docker/data/hl-ctrl/db",
+            "pool1/docker/data/hl-ctrl/scratch",
+            "pool1/other",
         ] {
             for op in ALL_OPS {
                 assert_eq!(
@@ -1492,12 +1492,12 @@ mod tests {
     #[test]
     fn an_allow_and_a_block_on_the_same_pattern_deny() {
         let guard = PathGuard::builder()
-            .allow(Namespace::Dataset, "fast/docker")
+            .allow(Namespace::Dataset, "pool1/docker")
             .unwrap()
-            .block(Namespace::Dataset, "fast/docker")
+            .block(Namespace::Dataset, "pool1/docker")
             .unwrap()
             .build();
-        assert!(denied_dataset(&guard, "fast/docker/x", Operation::Read));
+        assert!(denied_dataset(&guard, "pool1/docker/x", Operation::Read));
     }
 
     #[test]
@@ -2029,10 +2029,10 @@ mod tests {
                 op in operation(),
             ) {
                 let guard = PathGuard::builder()
-                    .allow(Namespace::Dataset, "fast/docker/data")
+                    .allow(Namespace::Dataset, "pool1/docker/data")
                     .unwrap()
                     .build();
-                let mut name = "fast/docker/data".to_string();
+                let mut name = "pool1/docker/data".to_string();
                 for part in &tail {
                     name.push('/');
                     name.push_str(part);
@@ -2058,12 +2058,12 @@ mod tests {
                 op in operation(),
             ) {
                 let guard = PathGuard::builder()
-                    .allow(Namespace::Dataset, "fast/docker/data")
+                    .allow(Namespace::Dataset, "pool1/docker/data")
                     .unwrap()
-                    .block(Namespace::Dataset, "fast/docker/data/hl-ctrl")
+                    .block(Namespace::Dataset, "pool1/docker/data/hl-ctrl")
                     .unwrap()
                     .build();
-                let mut name = "fast/docker/data/hl-ctrl".to_string();
+                let mut name = "pool1/docker/data/hl-ctrl".to_string();
                 for part in &tail {
                     name.push('/');
                     name.push_str(part);

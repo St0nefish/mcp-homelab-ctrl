@@ -86,17 +86,98 @@
     group: root
     mode: "0755"
 
-- name: Download the pinned hlctrl-priv binary
-  ansible.builtin.get_url:
-    url: "{{ hlctrl_priv_url }}"
-    dest: "{{ hlctrl_priv_binary_path }}"
-    checksum: "sha256:{{ hlctrl_priv_sha256 }}"
-    headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
-    owner: root
-    group: root
-    mode: "0755"
-  # The Authorization header carries the registry token.
-  no_log: true
+# The release key the binary's signature must verify under: hlctrl_priv_public_key, or the
+# templated policy's update.public_key. Both set and different is refused.
+- name: Read the templated policy's release key
+  ansible.builtin.set_fact:
+    hlctrl_priv_policy_key: >-
+      {{ (((hlctrl_priv_policy | from_yaml) or {}).update | default({}, true)).public_key | default('', true)
+         if hlctrl_priv_policy is defined and hlctrl_priv_config_repo_url | length == 0 else '' }}
+
+- name: Work out the release public key
+  ansible.builtin.set_fact:
+    hlctrl_priv_release_key: "{{ hlctrl_priv_public_key | default(hlctrl_priv_policy_key, true) | trim }}"
+
+- name: Require the release public key
+  ansible.builtin.assert:
+    that:
+      - hlctrl_priv_release_key is match('^[A-Za-z0-9+/]{43}=$')
+      - hlctrl_priv_public_key is not defined or hlctrl_priv_policy_key | length == 0
+        or hlctrl_priv_policy_key == hlctrl_priv_public_key
+    fail_msg: >-
+      The downloaded binary's Ed25519 signature is verified before it is installed, so the
+      release key is required: set hlctrl_priv_public_key (standard base64 of the raw
+      32-byte key, as in the policy's update.public_key), or give the templated policy an
+      update.public_key. When both are set they must be equal.
+
+- name: Look up the installed hlctrl-priv binary
+  ansible.builtin.stat:
+    path: "{{ hlctrl_priv_binary_path }}"
+    checksum_algorithm: sha256
+  register: hlctrl_priv_installed
+
+# The binary is downloaded beside the installed one, its signature checked with
+# files/verify-signature.sh on the node, and only then moved into place. An installed
+# binary with the pinned checksum is not downloaded again, but its signature is still
+# checked. Any failure leaves the installed binary as it was.
+- name: Install the pinned hlctrl-priv binary, verified
+  vars:
+    hlctrl_priv_replace: >-
+      {{ not (hlctrl_priv_installed.stat.exists and
+              hlctrl_priv_installed.stat.checksum == hlctrl_priv_sha256) }}
+    hlctrl_priv_new_path: "{{ hlctrl_priv_binary_path }}.new"
+    hlctrl_priv_sig_path: "{{ hlctrl_priv_binary_path }}.sig.new"
+    hlctrl_priv_headers: "{{ {'Authorization': 'token ' ~ hlctrl_priv_registry_token} if hlctrl_priv_registry_token is defined else {} }}"
+  block:
+    - name: Download the pinned hlctrl-priv binary
+      ansible.builtin.get_url:
+        url: "{{ hlctrl_priv_url }}"
+        dest: "{{ hlctrl_priv_new_path }}"
+        checksum: "sha256:{{ hlctrl_priv_sha256 }}"
+        headers: "{{ hlctrl_priv_headers }}"
+        owner: root
+        group: root
+        mode: "0755"
+      # The Authorization header carries the registry token.
+      no_log: true
+      when: hlctrl_priv_replace | bool
+
+    - name: Download the release's signature
+      ansible.builtin.get_url:
+        url: "{{ hlctrl_priv_url }}.sig"
+        dest: "{{ hlctrl_priv_sig_path }}"
+        headers: "{{ hlctrl_priv_headers }}"
+        owner: root
+        group: root
+        mode: "0644"
+        force: true
+      no_log: true
+
+    # Nothing was downloaded in check mode, so there is nothing to verify.
+    - name: Verify the signature against the release key
+      ansible.builtin.script:
+        cmd: >-
+          {{ role_path }}/files/verify-signature.sh
+          {{ (hlctrl_priv_new_path if hlctrl_priv_replace | bool else hlctrl_priv_binary_path) | quote }}
+          {{ hlctrl_priv_sig_path | quote }} {{ hlctrl_priv_release_key | quote }}
+        executable: /bin/bash
+      changed_when: false
+      when: not ansible_check_mode
+
+    - name: Move the verified binary into place
+      ansible.builtin.command: mv -f -- "{{ hlctrl_priv_new_path }}" "{{ hlctrl_priv_binary_path }}"
+      changed_when: true
+      when:
+        - hlctrl_priv_replace | bool
+        - not ansible_check_mode
+  always:
+    - name: Remove the downloaded files
+      ansible.builtin.file:
+        path: "{{ item }}"
+        state: absent
+      loop:
+        - "{{ hlctrl_priv_binary_path }}.new"
+        - "{{ hlctrl_priv_binary_path }}.sig.new"
 
 - name: Install the templated policy
   when: hlctrl_priv_config_repo_url | length == 0

@@ -898,13 +898,29 @@ pub struct ImageInspect {
 // docker.logs / docker.exec
 // ---------------------------------------------------------------------------
 
-/// `docker.logs`: streams 1 and 2, then `{}`.
+/// `docker.logs`: streams 1 and 2, then `{}` (or the flags of a cut-short read).
 pub struct DockerLogs;
 
 impl Op for DockerLogs {
     const METHOD: Method = Method::DockerLogs;
     type Params = LogsParams;
-    type Result = Empty;
+    type Result = LogsResult;
+}
+
+/// `docker.logs`' result. The read is killed after [`limits::LOGS_TIMEOUT_SECS`]
+/// or [`limits::LOGS_OUTPUT_MAX`] bytes of output; either way what was streamed
+/// before is the answer, and the flag says why it stops short. Both are omitted
+/// when false, so a complete read is `{}`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LogsResult {
+    /// The read reached its time limit.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub timed_out: bool,
+    /// The output passed its cap; only the first [`limits::LOGS_OUTPUT_MAX`]
+    /// bytes were streamed.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub truncated: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1371,7 +1387,9 @@ pub struct HostPathReport {
     pub allowed: bool,
     /// The rule that allowed (`project_local`, `bind_allow`,
     /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`])
+    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`],
+    /// `compose_network` for an existing network the node-level
+    /// `compose.networks` list admits)
     /// or refused it (§10.3, §10.10).
     pub rule: String,
 }
@@ -1416,6 +1434,10 @@ crate::floor::id_enum! {
         SecretDir => "floor:secret_dir",
         /// Another project's directory, compose file or `.env`.
         OtherProject => "floor:other_project",
+        /// A file delivered (`env_file`, `secret_file`, `config_file`) from a
+        /// `secrets/` directory that is not the project's own top-level
+        /// `secrets/`: another project's, or one deeper in this tree.
+        ForeignSecret => "floor:foreign_secret",
         /// Too large to prove free of `secrets/` directories.
         ScanLimit => "floor:scan_limit",
         /// A symlink on the path.
@@ -1428,6 +1450,19 @@ crate::floor::id_enum! {
         SecretsInterpolation => "secrets_interpolation",
         /// An `include` or `extends` file outside the project.
         OutsideProject => "outside_project",
+        /// A writable mount whose source contains another mount's source
+        /// (a bind, a bound volume, a secret or config file) of the project:
+        /// the container could replace that source before docker mounts it
+        /// again at the next start.
+        WritableContainsMount => "writable_contains_mount",
+        /// A writable mount covering a file compose reads (a compose file,
+        /// `.env`, an `include`d or `extends` file, an `env_file` or
+        /// `label_file`): the container could change it between the check's
+        /// render and the verb.
+        WritableContainsComposeFile => "writable_contains_compose_file",
+        /// An `include` or `extends` naming a remote resource (an OCI
+        /// artifact, a git URL), which the pre-check cannot read.
+        RemoteInclude => "remote_include",
         /// `volumes_from` another container.
         ContainerRef => "container_ref",
         /// No rule admits the path.
@@ -1460,9 +1495,48 @@ crate::floor::id_enum! {
         CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
+        /// An `annotations` entry, not granted.
+        CapAnnotations => "capability:annotations",
+        /// A `logging` driver that sends the log off the node, or an option
+        /// outside the local drivers' harmless ones, not granted.
+        CapLogging => "capability:logging",
+        /// A negative `oom_score_adj` or `oom_kill_disable`, not granted.
+        CapOom => "capability:oom",
         /// The grant pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
+        /// The grant pins an `image` that is built in the project, or that
+        /// the helper did not pin the run to its registry digest (the render
+        /// does not show the pin, or the name is no image reference).
+        CapImageUnverified => "capability:image_unverified",
+        /// A recognized socket-proxy image built in the project, or that the
+        /// helper did not pin the run to its registry digest: it is no
+        /// vetted proxy.
+        SocketProxyUnverified => "socket_proxy_unverified",
+        /// A rendered compose key (or a value of one) the check neither
+        /// judges nor knows to be harmless; never admitted.
+        UnjudgedKey => "unjudged_key",
+        /// A named volume with a driver other than `local`, or `driver_opts`
+        /// that are neither a bind the bind check judges nor a plain
+        /// `tmpfs`; never admitted.
+        VolumeDriver => "volume_driver",
+        /// An existing volume labelled with another compose project.
+        OtherProjectVolume => "other_project_volume",
+        /// An external volume, or an existing volume with no compose project
+        /// label: not this project's own.
+        UnownedVolume => "unowned_volume",
+        /// `start` or `restart` of a container compose created from a config
+        /// other than the one the check judged (its config-hash label differs
+        /// from the rendered service's): run `up` to recreate it.
+        StaleContainer => "stale_container",
+        /// An existing network a service attaches to whose driver is not
+        /// `bridge`, or whose options are not the harmless bridge ones.
+        NetworkDriver => "network_driver",
+        /// An existing network labelled with another compose project.
+        OtherProjectNetwork => "other_project_network",
+        /// An external network, or an existing network with no compose
+        /// project label: not this project's own.
+        UnownedNetwork => "unowned_network",
     }
 }
 
@@ -1659,9 +1733,14 @@ impl ComposeVerb {
         }
     }
 
-    /// Whether the verb creates containers: the bind check runs (§10.2).
-    pub const fn creates_containers(self) -> bool {
-        matches!(self, ComposeVerb::Up | ComposeVerb::Rebuild)
+    /// Whether the verb creates or starts containers: the full bind check
+    /// runs (§10.2). Docker resolves every bind source again at each start,
+    /// so `start` and `restart` are judged as `up` is.
+    pub const fn starts_containers(self) -> bool {
+        matches!(
+            self,
+            ComposeVerb::Up | ComposeVerb::Rebuild | ComposeVerb::Start | ComposeVerb::Restart
+        )
     }
 
     /// Whether `services` may be given.
@@ -1855,6 +1934,7 @@ mod tests {
             ("floor:project_file", BindRule::Fixed(F::ProjectFile)),
             ("floor:secret_dir", BindRule::Fixed(F::SecretDir)),
             ("floor:other_project", BindRule::Fixed(F::OtherProject)),
+            ("floor:foreign_secret", BindRule::Fixed(F::ForeignSecret)),
             ("floor:scan_limit", BindRule::Fixed(F::ScanLimit)),
             (
                 "floor:snapshot_dir",
@@ -1873,6 +1953,15 @@ mod tests {
                 BindRule::Fixed(F::SecretsInterpolation),
             ),
             ("outside_project", BindRule::Fixed(F::OutsideProject)),
+            (
+                "writable_contains_mount",
+                BindRule::Fixed(F::WritableContainsMount),
+            ),
+            (
+                "writable_contains_compose_file",
+                BindRule::Fixed(F::WritableContainsComposeFile),
+            ),
+            ("remote_include", BindRule::Fixed(F::RemoteInclude)),
             ("container_ref", BindRule::Fixed(F::ContainerRef)),
             ("not_allowed", BindRule::Fixed(F::NotAllowed)),
             (
@@ -1899,10 +1988,35 @@ mod tests {
             ("capability:gpu", BindRule::Fixed(F::CapGpu)),
             ("capability:devices", BindRule::Fixed(F::CapDevices)),
             ("capability:group_add", BindRule::Fixed(F::CapGroupAdd)),
+            ("capability:annotations", BindRule::Fixed(F::CapAnnotations)),
+            ("capability:logging", BindRule::Fixed(F::CapLogging)),
+            ("capability:oom", BindRule::Fixed(F::CapOom)),
             (
                 "capability:image_mismatch",
                 BindRule::Fixed(F::CapImageMismatch),
             ),
+            (
+                "capability:image_unverified",
+                BindRule::Fixed(F::CapImageUnverified),
+            ),
+            (
+                "socket_proxy_unverified",
+                BindRule::Fixed(F::SocketProxyUnverified),
+            ),
+            ("unjudged_key", BindRule::Fixed(F::UnjudgedKey)),
+            ("volume_driver", BindRule::Fixed(F::VolumeDriver)),
+            (
+                "other_project_volume",
+                BindRule::Fixed(F::OtherProjectVolume),
+            ),
+            ("unowned_volume", BindRule::Fixed(F::UnownedVolume)),
+            ("stale_container", BindRule::Fixed(F::StaleContainer)),
+            ("network_driver", BindRule::Fixed(F::NetworkDriver)),
+            (
+                "other_project_network",
+                BindRule::Fixed(F::OtherProjectNetwork),
+            ),
+            ("unowned_network", BindRule::Fixed(F::UnownedNetwork)),
             (
                 "read_only_required:gpu",
                 BindRule::ReadOnlyRequired("gpu".into()),
@@ -2152,8 +2266,26 @@ mod tests {
     fn verbs() {
         let v: ComposeVerb = serde_json::from_value(json!("rebuild")).unwrap();
         assert_eq!(v.words(), ["up", "-d", "--build"]);
-        assert!(v.creates_containers());
+        assert!(v.starts_containers());
         assert!(!ComposeVerb::Down.takes_services());
+        // Every verb after which a container may run again is bind-checked.
+        for v in [
+            ComposeVerb::Up,
+            ComposeVerb::Rebuild,
+            ComposeVerb::Start,
+            ComposeVerb::Restart,
+        ] {
+            assert!(v.starts_containers(), "{v:?}");
+        }
+        for v in [
+            ComposeVerb::Stop,
+            ComposeVerb::Down,
+            ComposeVerb::Rm,
+            ComposeVerb::Rmi,
+            ComposeVerb::Pull,
+        ] {
+            assert!(!v.starts_containers(), "{v:?}");
+        }
         assert!(serde_json::from_value::<ComposeVerb>(json!("exec")).is_err());
     }
 
@@ -2192,7 +2324,7 @@ mod tests {
         assert_eq!(v.words(), ["kill", "-s", "SIGTERM"]);
         assert_eq!(serde_json::to_value(v).unwrap(), json!({"kill": "TERM"}));
         assert!(v.takes_services() && v.requires_services());
-        assert!(!v.creates_containers());
+        assert!(!v.starts_containers());
         assert!(!ComposeVerb::Stop.requires_services());
         for bad in [json!("kill"), json!({"kill": null}), json!({"kill": "9"})] {
             assert!(

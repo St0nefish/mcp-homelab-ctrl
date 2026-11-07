@@ -560,7 +560,7 @@ mod tests {
         request: &AttrRequest,
     ) -> Result<WriteOutcome> {
         let entry = testing::inventory("/unused", None)
-            .get("charlie")
+            .get("box4")
             .unwrap()
             .clone();
         write_file(h, &entry, r, expect, after, request, holder()).await

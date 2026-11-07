@@ -31,11 +31,18 @@
 //! request gets `503 Service Unavailable` — this prevents a silently
 //! unauthenticated endpoint when the operator forgets the secret.
 //!
-//! # Replay protection
-//! Each webhook delivery carries a unique `X-Gitea-Delivery` UUID assigned
-//! by Gitea.  The handler tracks recently-seen UUIDs in a bounded in-memory
-//! set (5-minute retention window).  A repeated delivery is acknowledged with
-//! 200 (idempotent) without running a second `git pull`.
+//! # Delivery de-duplication (not replay protection)
+//! Each webhook delivery carries an `X-Gitea-Delivery` UUID assigned by
+//! Gitea. The handler tracks recently-seen UUIDs in a bounded in-memory set
+//! (5-minute retention window), and a repeated UUID is acknowledged with 200
+//! without running a second `git pull`: a redelivery Gitea makes of the same
+//! delivery is applied once. The header is not covered by the signature (the
+//! HMAC is over the body only), so this does not stop a captured signed body
+//! from being sent again under a fresh UUID. What bounds such a resend is
+//! that the body chooses nothing: the handler pulls the configured branch
+//! from the clone's own `origin` and applies what is there, whatever commit
+//! the payload names, so a resend repeats a pull and apply of the current
+//! head and nothing else.
 //!
 //! # Pull timeout
 //! `git pull` is wrapped in a 30-second `tokio::time::timeout`
@@ -154,7 +161,7 @@ pub struct WebhookState {
     /// Applies a verified config push; pulls the state clone on a verified
     /// state push.
     pub propagator: Propagator,
-    /// Replay-protection set: maps delivery UUID → arrival Instant.
+    /// De-duplication set: maps delivery UUID → arrival Instant.
     /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
     /// an `.await` point).
     pub seen_deliveries: Arc<Mutex<HashMap<String, Instant>>>,
@@ -203,7 +210,8 @@ pub enum WebhookDecision {
 /// * `repos` — the configured repositories, each with its secret and branch
 /// * `signature_header` — value of `X-Gitea-Signature` (lowercase hex)
 /// * `event_header` — value of `X-Gitea-Event` (e.g. `"push"`, `"ping"`)
-/// * `delivery_header` — value of `X-Gitea-Delivery` UUID (for replay protection)
+/// * `delivery_header` — value of `X-Gitea-Delivery` UUID (de-duplication of
+///   redeliveries; the header is unsigned)
 /// * `body` — raw request body bytes (HMAC is computed over these)
 /// * `seen_deliveries` — mutable map of UUID → arrival time; pruned here
 /// * `now` — current instant (injectable for testing)
@@ -242,13 +250,10 @@ pub fn verify_and_decide(
         return WebhookDecision::Unauthorized;
     }
 
-    // 3. Replay check using X-Gitea-Delivery UUID.
-    //
-    // MC-1 fix: a missing or empty X-Gitea-Delivery header is a hard rejection.
-    // Previously the `if let Some(...)` guard silently skipped replay protection
-    // when the header was absent, allowing unlimited replays of any valid signed
-    // webhook body.  Gitea always sets this header on real deliveries; an absent
-    // header is a crafted or malformed request and must be rejected outright.
+    // 3. De-duplicate on the X-Gitea-Delivery UUID. The header is not
+    //    signed, so this collapses Gitea's redeliveries of one delivery; it
+    //    is not replay protection (module doc). Gitea always sets the
+    //    header on a real delivery, so a missing or empty one is refused.
     let delivery_id = match delivery_header.filter(|d| !d.is_empty()) {
         Some(id) => id,
         None => return WebhookDecision::Unauthorized,
@@ -427,8 +432,8 @@ mod tests {
     const SECRET: &[u8] = b"config-secret";
     const STATE_SECRET: &[u8] = b"state-secret";
     const BRANCH: &str = "master";
-    const CONFIG_REPO: &str = "stonefish/homelab-ctrl-config";
-    const STATE_REPO: &str = "stonefish/homelab-state";
+    const CONFIG_REPO: &str = "example-org/homelab-ctrl-config";
+    const STATE_REPO: &str = "example-org/homelab-state";
 
     fn hooks() -> Vec<RepoHook> {
         vec![
@@ -753,7 +758,7 @@ mod tests {
 
     #[test]
     fn an_unknown_repository_is_forbidden() {
-        let body = repo_push("stonefish/something-else", BRANCH);
+        let body = repo_push("example-org/something-else", BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-u1"), &body),
@@ -790,7 +795,7 @@ mod tests {
 
     #[test]
     fn the_repository_name_matches_without_regard_to_ascii_case() {
-        let body = repo_push("Stonefish/Homelab-Ctrl-Config", BRANCH);
+        let body = repo_push("Example-Org/Homelab-Ctrl-Config", BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-c1"), &body),
@@ -841,12 +846,12 @@ mod tests {
     fn repo_full_name_table() {
         let cases: &[(&str, Option<&str>)] = &[
             (
-                "ssh://git@git.example.org:222/stonefish/homelab-ctrl-config.git",
-                Some("stonefish/homelab-ctrl-config"),
+                "ssh://git@git.example.org:222/example-org/homelab-ctrl-config.git",
+                Some("example-org/homelab-ctrl-config"),
             ),
             (
-                "https://git.example.org/stonefish/homelab-state.git",
-                Some("stonefish/homelab-state"),
+                "https://git.example.org/example-org/homelab-state.git",
+                Some("example-org/homelab-state"),
             ),
             ("https://git.example.com/sub/path/o/r/", Some("o/r")),
             ("git@git.example.com:o/r.git", Some("o/r")),

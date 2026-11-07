@@ -31,41 +31,41 @@ fn route_table() {
         // Only `server.yaml` is the server config; none of these is routed.
         (&["server.yaml", "server.toml", "server.toml.bak"], vec![]),
         (&["server.yaml.bak", "other.toml"], vec![]),
-        (&["nodes/charlie/policy.yaml"], vec![sync("charlie")]),
-        (&["nodes/charlie/policy.toml"], vec![sync("charlie")]),
+        (&["nodes/box4/policy.yaml"], vec![sync("box4")]),
+        (&["nodes/box4/policy.toml"], vec![sync("box4")]),
         // Any file under a node directory is one sync for the node.
         (
-            &["nodes/charlie/policy.toml", "nodes/charlie/policy.yaml"],
-            vec![sync("charlie")],
+            &["nodes/box4/policy.toml", "nodes/box4/policy.yaml"],
+            vec![sync("box4")],
         ),
         (
-            &["nodesx/charlie/policy.toml", "x/nodes/charlie/policy.toml"],
+            &["nodesx/box4/policy.toml", "x/nodes/box4/policy.toml"],
             vec![],
         ),
-        (&["nodes/charlie/extra/file"], vec![sync("charlie")]),
+        (&["nodes/box4/extra/file"], vec![sync("box4")]),
         // A file directly under `nodes/` names no host directory.
-        (&["nodes/charlie", "nodes//x"], vec![]),
-        (&["nodesx/charlie/policy.yaml"], vec![]),
+        (&["nodes/box4", "nodes//x"], vec![]),
+        (&["nodesx/box4/policy.yaml"], vec![]),
         (
             &[
                 "nodes/vega/policy.yaml",
                 "changes/c.md",
-                "nodes/charlie/policy.yaml",
+                "nodes/box4/policy.yaml",
                 "server.yaml",
-                "nodes/charlie/other.toml",
+                "nodes/box4/other.toml",
                 "inventory/nodes.yaml",
             ],
-            vec![sync("charlie"), sync("vega")],
+            vec![sync("box4"), sync("vega")],
         ),
         // A host name keeps every byte: no trimming.
-        (&["nodes/ charlie /policy.yaml"], vec![sync(" charlie ")]),
+        (&["nodes/ box4 /policy.yaml"], vec![sync(" box4 ")]),
         // The paths of the layout before the config repo split name nothing:
         // the config repo has no `config/` directory.
         (
-            &["config/nodes/charlie/policy.yaml", "config/server.yaml"],
+            &["config/nodes/box4/policy.yaml", "config/server.yaml"],
             vec![],
         ),
-        (&["x/nodes/charlie/policy.yaml"], vec![]),
+        (&["x/nodes/box4/policy.yaml"], vec![]),
     ];
     for (paths, want) in cases {
         assert_eq!(&route(paths), want, "{paths:?}");
@@ -87,9 +87,9 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(st.success(), "git {args:?} failed");
 }
 
-const CHARLIE_POLICY: &str = "version: 1\n# charlie\n";
+const BOX4_POLICY: &str = "version: 1\n# box4\n";
 const SERVER_YAML: &str = "default:\n  require_reason: false\n";
-const INVENTORY: &str = "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n  \
+const INVENTORY: &str = "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n  \
                          vega:\n    ssh_host: vega-host\n    ssh_user: admin\n  \
                          fw:\n    ssh_host: fw-host\n    ssh_user: admin\n    helper: false\n";
 
@@ -136,7 +136,7 @@ impl Repo {
         init_origin(&r.origin);
         r.write("inventory/nodes.yaml", INVENTORY);
         r.write("server.yaml", SERVER_YAML);
-        r.write("nodes/charlie/policy.yaml", CHARLIE_POLICY);
+        r.write("nodes/box4/policy.yaml", BOX4_POLICY);
         r.commit("base");
         init_origin(&r.state_origin);
         r.write_state("changes/first.md", "entry\n");
@@ -239,7 +239,7 @@ fn step<'a>(steps: &'a [StepReport], action: &str, target: Option<&str>) -> &'a 
 #[tokio::test]
 async fn a_config_push_touching_no_node_pulls_and_does_nothing_else() {
     let repo = Repo::new();
-    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     let p = propagator(&repo, &h, None);
 
     repo.write("notes/second.md", "entry two\n");
@@ -277,9 +277,9 @@ async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
 
     repo.write_state("changes/second.md", "entry two\n");
     repo.write_state("server.yaml", "default:\n  require_reason: true\n");
-    repo.write_state("nodes/charlie/policy.yaml", "version: 1\n# not applied\n");
+    repo.write_state("nodes/box4/policy.yaml", "version: 1\n# not applied\n");
     // A config-repo commit not yet pulled stays unpulled.
-    repo.write("nodes/charlie/policy.yaml", "version: 1\n# pending\n");
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# pending\n");
     repo.commit("pending config");
     repo.commit_state("changelog");
 
@@ -507,24 +507,24 @@ async fn no_server_config_ever_is_the_defaults_not_a_failure() {
 #[tokio::test]
 async fn a_node_push_syncs_that_node_only() {
     let repo = Repo::new();
-    let new_policy = "version: 1\n# charlie, changed\n";
+    let new_policy = "version: 1\n# box4, changed\n";
     let h = helper_syncing_to(&file_digest(new_policy.as_bytes()));
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.yaml", new_policy);
-    repo.commit("charlie policy");
+    repo.write("nodes/box4/policy.yaml", new_policy);
+    repo.commit("box4 policy");
     let report = p.apply("d-1").await;
 
-    let s = step(&report.actions, "policy_sync", Some("charlie"));
+    let s = step(&report.actions, "policy_sync", Some("box4"));
     assert_eq!(s.outcome, Outcome::Ok, "{s:?}");
     assert_eq!(
         s.digest.as_deref(),
         Some(file_digest(new_policy.as_bytes()).as_str())
     );
-    // The sync itself (on charlie-host, the inventory's ssh_host); no other
+    // The sync itself (on box4-host, the inventory's ssh_host); no other
     // node is contacted.
-    assert_eq!(hosts_synced(&h), ["charlie-host"]);
-    assert!(h.sessions().iter().all(|s| s.host == "charlie-host"));
+    assert_eq!(hosts_synced(&h), ["box4-host"]);
+    assert!(h.sessions().iter().all(|s| s.host == "box4-host"));
     assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
     assert!(p.retry_set().is_empty());
 }
@@ -534,7 +534,7 @@ async fn a_node_push_syncs_that_node_only() {
 #[tokio::test]
 async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
     let repo = Repo::new();
-    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let digest = file_digest(BOX4_POLICY.as_bytes());
     let h = FakeHelper::new();
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (f, d) = (fail.clone(), digest.clone());
@@ -547,18 +547,18 @@ async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
-    repo.commit("charlie");
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# new\n");
+    repo.commit("box4");
     let report = p.apply("d-1").await;
     assert_eq!(report.outcome, Outcome::Failed);
-    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    assert_eq!(hosts_synced(&h), ["box4-host"]);
 
     fail.store(false, std::sync::atomic::Ordering::SeqCst);
     repo.write("notes/x.md", "x\n");
     repo.commit("changelog");
     let report = p.apply("d-2").await;
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
     assert_eq!(hosts_synced(&h).len(), 2, "retried once");
@@ -634,7 +634,7 @@ async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
     // Then it is decommissioned: inventory entry and directory removed.
     repo.write(
         "inventory/nodes.yaml",
-        "nodes:\n  charlie:\n    ssh_host: charlie-host\n    ssh_user: admin\n",
+        "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n",
     );
     std::fs::remove_dir_all(repo.origin.join("nodes/vega")).unwrap();
     repo.commit("decommission vega");
@@ -684,7 +684,7 @@ async fn a_failed_diff_reconciles_every_node() {
     use std::os::unix::fs::PermissionsExt;
 
     let repo = Repo::new();
-    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     h.with_policy(policy_with_digest("sha256:stale"));
     let p = propagator(&repo, &h, None);
 
@@ -717,7 +717,7 @@ async fn a_failed_diff_reconciles_every_node() {
     assert_eq!(diff.outcome, Outcome::Failed);
     assert_eq!(diff.error.as_deref(), Some("git"));
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
     assert_eq!(
@@ -726,7 +726,7 @@ async fn a_failed_diff_reconciles_every_node() {
             .as_deref(),
         Some("no_policy_file")
     );
-    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    assert_eq!(hosts_synced(&h), ["box4-host"]);
     assert_eq!(report.outcome, Outcome::Failed);
 }
 
@@ -735,7 +735,7 @@ async fn a_failed_diff_reconciles_every_node() {
 #[tokio::test]
 async fn the_retry_set_survives_a_failed_pull() {
     let repo = Repo::new();
-    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let digest = file_digest(BOX4_POLICY.as_bytes());
     let h = FakeHelper::new();
     let fail = Arc::new(std::sync::atomic::AtomicBool::new(true));
     let (f, d) = (fail.clone(), digest.clone());
@@ -748,8 +748,8 @@ async fn the_retry_set_survives_a_failed_pull() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
-    repo.commit("charlie");
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# new\n");
+    repo.commit("box4");
     p.apply("d-1").await;
     assert_eq!(hosts_synced(&h).len(), 1);
 
@@ -770,7 +770,7 @@ async fn the_retry_set_survives_a_failed_pull() {
     repo.commit("changelog");
     let report = p.apply("d-3").await;
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
     assert_eq!(hosts_synced(&h).len(), 2, "retried after the failed pull");
@@ -803,21 +803,21 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
             digest: vega_digest.clone(),
         })
     });
-    // charlie cannot be reached: its runner answers with the transport error.
+    // box4 cannot be reached: its runner answers with the transport error.
     let p = unreachable_propagator(
         &repo,
         &h,
-        "charlie-host",
+        "box4-host",
         Arc::new(std::sync::atomic::AtomicBool::new(true)),
     );
 
-    repo.write("nodes/charlie/policy.yaml", "version: 1\n# new\n");
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# new\n");
     repo.write("nodes/vega/policy.yaml", vega_policy);
     repo.commit("both");
     let report = p.apply("d-1").await;
 
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Unreachable
     );
     assert_eq!(
@@ -825,7 +825,7 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
         Outcome::Ok
     );
     assert_eq!(report.outcome, Outcome::Failed);
-    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
 }
 
 /// A propagator whose runner cannot reach `down` while `is_down` is set;
@@ -930,22 +930,22 @@ impl hlctrl_core::priv_client::PrivTransport for Down {
 #[tokio::test]
 async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
     let repo = Repo::new();
-    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     let p = propagator(&repo, &h, None);
 
-    // charlie reports another digest: synced.
+    // box4 reports another digest: synced.
     h.with_policy(policy_with_digest("sha256:stale"));
     let steps = p.reconcile().await.actions;
-    let charlie = step(&steps, "policy_sync", Some("charlie"));
-    assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
-    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    let box4 = step(&steps, "policy_sync", Some("box4"));
+    assert_eq!(box4.outcome, Outcome::Ok, "{box4:?}");
+    assert_eq!(hosts_synced(&h), ["box4-host"]);
 
-    // charlie now reports the repo's digest (the sync loaded it): nothing to
+    // box4 now reports the repo's digest (the sync loaded it): nothing to
     // do.
     let steps = p.reconcile().await.actions;
-    let charlie = step(&steps, "policy_sync", Some("charlie"));
-    assert_eq!(charlie.outcome, Outcome::Skipped);
-    assert_eq!(charlie.error, None, "in sync");
+    let box4 = step(&steps, "policy_sync", Some("box4"));
+    assert_eq!(box4.outcome, Outcome::Skipped);
+    assert_eq!(box4.error, None, "in sync");
     assert_eq!(hosts_synced(&h).len(), 1, "no second sync");
     // vega has no file: a failure; fw has no helper and is not even listed.
     let vega = step(&steps, "policy_sync", Some("vega"));
@@ -962,15 +962,15 @@ async fn reconcile_syncs_a_mismatched_node_and_leaves_a_matching_one() {
 #[tokio::test]
 async fn reconcile_pulls_a_push_missed_while_down_first() {
     let repo = Repo::new();
-    let new_policy = "version: 1\n# charlie, changed while down\n";
+    let new_policy = "version: 1\n# box4, changed while down\n";
     let new_digest = file_digest(new_policy.as_bytes());
     let h = helper_syncing_to(&new_digest);
-    // charlie holds what the stale clone holds: a compare against the clone
+    // box4 holds what the stale clone holds: a compare against the clone
     // without a pull would call it in sync.
-    h.with_policy(policy_with_digest(&file_digest(CHARLIE_POLICY.as_bytes())));
+    h.with_policy(policy_with_digest(&file_digest(BOX4_POLICY.as_bytes())));
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.yaml", new_policy);
+    repo.write("nodes/box4/policy.yaml", new_policy);
     repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("pushed while the server was down");
 
@@ -983,9 +983,9 @@ async fn reconcile_pulls_a_push_missed_while_down_first() {
         Outcome::Ok
     );
     assert!(p.policy.current().for_op("file.read", None).require_reason);
-    let charlie = step(&report.actions, "policy_sync", Some("charlie"));
-    assert_eq!(charlie.outcome, Outcome::Ok, "{charlie:?}");
-    assert_eq!(charlie.digest.as_deref(), Some(new_digest.as_str()));
+    let box4 = step(&report.actions, "policy_sync", Some("box4"));
+    assert_eq!(box4.outcome, Outcome::Ok, "{box4:?}");
+    assert_eq!(box4.digest.as_deref(), Some(new_digest.as_str()));
     assert!(report.actions.iter().all(|s| s.action != "diff"));
     assert_eq!(p.last_apply().get(), Some(report));
 }
@@ -995,18 +995,18 @@ async fn reconcile_pulls_a_push_missed_while_down_first() {
 #[tokio::test]
 async fn a_node_unreachable_at_startup_is_retried_by_the_next_apply() {
     let repo = Repo::new();
-    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let digest = file_digest(BOX4_POLICY.as_bytes());
     let h = helper_syncing_to(&digest);
     h.with_policy(policy_with_digest("sha256:stale"));
     let down = Arc::new(std::sync::atomic::AtomicBool::new(true));
-    let p = unreachable_propagator(&repo, &h, "charlie-host", down.clone());
+    let p = unreachable_propagator(&repo, &h, "box4-host", down.clone());
 
     let report = p.reconcile().await;
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Unreachable
     );
-    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
     assert!(hosts_synced(&h).is_empty());
 
     down.store(false, std::sync::atomic::Ordering::SeqCst);
@@ -1014,10 +1014,10 @@ async fn a_node_unreachable_at_startup_is_retried_by_the_next_apply() {
     repo.commit("changelog only");
     let report = p.apply("d-1").await;
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
-    assert_eq!(hosts_synced(&h), ["charlie-host"]);
+    assert_eq!(hosts_synced(&h), ["box4-host"]);
     assert!(p.retry_set().is_empty());
 }
 
@@ -1025,7 +1025,7 @@ async fn a_node_unreachable_at_startup_is_retried_by_the_next_apply() {
 #[tokio::test]
 async fn reconcile_after_a_failed_pull_compares_the_clone_it_has() {
     let repo = Repo::new();
-    let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+    let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     h.with_policy(policy_with_digest("sha256:stale"));
     let p = propagator(&repo, &h, None);
     std::fs::remove_dir_all(&repo.origin).unwrap();
@@ -1035,7 +1035,7 @@ async fn reconcile_after_a_failed_pull_compares_the_clone_it_has() {
     assert_eq!(pull.outcome, Outcome::Failed);
     assert_eq!(pull.error.as_deref(), Some("git"));
     assert_eq!(
-        step(&report.actions, "policy_sync", Some("charlie")).outcome,
+        step(&report.actions, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
     assert_eq!(report.outcome, Outcome::Failed);
@@ -1098,13 +1098,13 @@ async fn a_pull_blocked_by_a_git_lock_is_locked() {
 async fn a_panicked_node_task_is_attributed_to_its_node() {
     let mut tasks = NodeTasks::new("policy_sync");
     tasks.spawn("vega", async { panic!("a node task panics") });
-    tasks.spawn("charlie", async {
-        StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)
+    tasks.spawn("box4", async {
+        StepReport::new("policy_sync", Some("box4"), Outcome::Ok)
     });
     let mut out = tasks.joined().await;
     out.sort_by(|a, b| a.target.cmp(&b.target));
     assert_eq!(out.len(), 2, "{out:#?}");
-    assert_eq!(out[0].target.as_deref(), Some("charlie"));
+    assert_eq!(out[0].target.as_deref(), Some("box4"));
     assert_eq!(out[0].outcome, Outcome::Ok);
     let vega = &out[1];
     assert_eq!(vega.target.as_deref(), Some("vega"));
@@ -1123,7 +1123,7 @@ async fn concurrent_applies_serialize_their_node_syncs() {
     let in_flight = Arc::new(AtomicUsize::new(0));
     let most = Arc::new(AtomicUsize::new(0));
     let (f, m) = (in_flight.clone(), most.clone());
-    // charlie's sync always fails (retryably): every apply retries it.
+    // box4's sync always fails (retryably): every apply retries it.
     h.on::<PolicySync, _>(move |NoParams {}| {
         let now = f.fetch_add(1, Ordering::SeqCst) + 1;
         m.fetch_max(now, Ordering::SeqCst);
@@ -1133,10 +1133,10 @@ async fn concurrent_applies_serialize_their_node_syncs() {
     });
     let p = propagator(&repo, &h, None);
 
-    repo.write("nodes/charlie/policy.yaml", "version: 1\n# a\n");
-    repo.commit("charlie");
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# a\n");
+    repo.commit("box4");
     p.apply("d-0").await;
-    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
 
     repo.write("notes/x.md", "x\n");
     repo.commit("changelog");
@@ -1152,13 +1152,13 @@ async fn concurrent_applies_serialize_their_node_syncs() {
     );
     for r in [a.unwrap(), b.unwrap()] {
         assert_eq!(
-            step(&r.actions, "policy_sync", Some("charlie")).outcome,
+            step(&r.actions, "policy_sync", Some("box4")).outcome,
             Outcome::Failed
         );
     }
     assert_eq!(hosts_synced(&h).len(), 3);
     assert_eq!(most.load(Ordering::SeqCst), 1, "one sync at a time");
-    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
 }
 
 /// The retry set merges: a step list that reaches only some nodes leaves
@@ -1174,15 +1174,15 @@ async fn remembering_failures_keeps_nodes_this_apply_did_not_reach() {
     };
 
     p.remember_failures(&[failed("vega")]);
-    p.remember_failures(&[StepReport::new("policy_sync", Some("charlie"), Outcome::Ok)]);
+    p.remember_failures(&[StepReport::new("policy_sync", Some("box4"), Outcome::Ok)]);
     assert_eq!(p.retry_set(), BTreeSet::from(["vega".to_string()]));
 
     p.remember_failures(&[
         StepReport::new("policy_sync", Some("vega"), Outcome::Ok),
-        failed("charlie"),
+        failed("box4"),
         StepReport::new("policy_sync", Some("ghost"), Outcome::Failed).because("unknown_node", "x"),
     ]);
-    assert_eq!(p.retry_set(), BTreeSet::from(["charlie".to_string()]));
+    assert_eq!(p.retry_set(), BTreeSet::from(["box4".to_string()]));
 }
 
 /// A node whose policy does not load reports an empty digest and serves
@@ -1191,22 +1191,22 @@ async fn remembering_failures_keeps_nodes_this_apply_did_not_reach() {
 async fn reconcile_repairs_a_node_whose_policy_does_not_load() {
     let repo = Repo::new();
     let h = FakeHelper::new();
-    let digest = file_digest(CHARLIE_POLICY.as_bytes());
+    let digest = file_digest(BOX4_POLICY.as_bytes());
     let fixer = h.clone();
     let d = digest.clone();
     h.on::<PolicySync, _>(move |NoParams {}| {
-        fixer.with_broken_policy("charlie-host", false);
+        fixer.with_broken_policy("box4-host", false);
         Ok(PolicySyncResult { digest: d.clone() })
     });
     let mut good = hlctrl_core::priv_client::testing::policy(&[], Default::default());
     good.digest = digest;
     h.with_policy(good);
-    h.with_broken_policy("charlie-host", true);
+    h.with_broken_policy("box4-host", true);
     let p = propagator(&repo, &h, None);
 
     let steps = p.reconcile().await.actions;
     assert_eq!(
-        step(&steps, "policy_sync", Some("charlie")).outcome,
+        step(&steps, "policy_sync", Some("box4")).outcome,
         Outcome::Ok
     );
     assert!(h.calls_of(Method::MetaPolicyGet).is_empty(), "never needed");
@@ -1221,9 +1221,9 @@ async fn a_refused_sync_is_reported_with_its_error_code() {
     });
     let p = propagator(&repo, &h, None);
     let steps = p.reconcile().await.actions;
-    let charlie = step(&steps, "policy_sync", Some("charlie"));
-    assert_eq!(charlie.outcome, Outcome::Failed);
-    assert_eq!(charlie.error.as_deref(), Some("validation_failed"));
+    let box4 = step(&steps, "policy_sync", Some("box4"));
+    assert_eq!(box4.outcome, Outcome::Failed);
+    assert_eq!(box4.error.as_deref(), Some("validation_failed"));
 }
 
 // ---------------------------------------------------------------------------
@@ -1287,17 +1287,16 @@ async fn the_startup_reconcile_audits_a_failed_node() {
         .await
         .unwrap()
         .entries;
-    let charlie = rows
+    let box4 = rows
         .iter()
         .find(|r| {
             r.record.tool == CONFIG_RECONCILE_TOOL
-                && r.record.target.as_ref().unwrap()["node"] == "charlie"
+                && r.record.target.as_ref().unwrap()["node"] == "box4"
         })
-        .expect("an charlie reconcile row");
-    assert_eq!(charlie.record.decision, crate::audit::AuditDecision::Deny);
+        .expect("an box4 reconcile row");
+    assert_eq!(box4.record.decision, crate::audit::AuditDecision::Deny);
     assert!(
-        charlie
-            .record
+        box4.record
             .reason
             .as_deref()
             .unwrap()
@@ -1315,13 +1314,13 @@ fn hooks() -> Vec<crate::webhook::RepoHook> {
     vec![
         RepoHook {
             kind: RepoKind::Config,
-            full_name: "stonefish/homelab-ctrl-config".into(),
+            full_name: "example-org/homelab-ctrl-config".into(),
             branch: "master".into(),
             secret: b"config-s3cret".to_vec(),
         },
         RepoHook {
             kind: RepoKind::State,
-            full_name: "stonefish/homelab-state".into(),
+            full_name: "example-org/homelab-state".into(),
             branch: "master".into(),
             secret: b"state-s3cret".to_vec(),
         },
@@ -1362,7 +1361,7 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
     let guard = p.state_guard.clone();
     let held = guard.write().await;
 
-    let (headers, body) = delivery(b"config-s3cret", "stonefish/homelab-ctrl-config", "d-42");
+    let (headers, body) = delivery(b"config-s3cret", "example-org/homelab-ctrl-config", "d-42");
     let resp = crate::webhook::handle(State(state.clone()), headers, body)
         .await
         .into_response();
@@ -1416,19 +1415,19 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
 
     // Wrong secret for the repository named: refused, nothing spawned.
     assert_eq!(
-        send(b"state-s3cret", "stonefish/homelab-ctrl-config", "w-1").await,
+        send(b"state-s3cret", "example-org/homelab-ctrl-config", "w-1").await,
         StatusCode::UNAUTHORIZED
     );
     // A repository that is not configured: refused, nothing spawned.
     assert_eq!(
-        send(b"config-s3cret", "stonefish/elsewhere", "w-2").await,
+        send(b"config-s3cret", "example-org/elsewhere", "w-2").await,
         StatusCode::FORBIDDEN
     );
     assert!(state.spawned.lock().unwrap().is_empty());
 
     // The state repo: its clone is pulled, nothing is applied.
     assert_eq!(
-        send(b"state-s3cret", "stonefish/homelab-state", "w-3").await,
+        send(b"state-s3cret", "example-org/homelab-state", "w-3").await,
         StatusCode::OK
     );
     let task = state.spawned.lock().unwrap().pop().expect("a pull");
@@ -1453,8 +1452,8 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
 #[tokio::test]
 async fn a_policy_toml_is_never_read_as_the_node_policy() {
     let repo = Repo::new();
-    std::fs::remove_file(repo.origin.join("nodes/charlie/policy.yaml")).unwrap();
-    repo.write("nodes/charlie/policy.toml", "version = 1\n");
+    std::fs::remove_file(repo.origin.join("nodes/box4/policy.yaml")).unwrap();
+    repo.write("nodes/box4/policy.toml", "version = 1\n");
     repo.commit("a toml file");
     git(&repo.clone, &["pull", "-q", "--ff-only"]);
     let h = helper_syncing_to("sha256:x");
@@ -1462,7 +1461,7 @@ async fn a_policy_toml_is_never_read_as_the_node_policy() {
 
     let report = p.reconcile().await;
 
-    let s = step(&report.actions, "policy_sync", Some("charlie"));
+    let s = step(&report.actions, "policy_sync", Some("box4"));
     assert_eq!(s.outcome, Outcome::Failed, "{s:?}");
     assert_eq!(s.error.as_deref(), Some("no_policy_file"), "{s:?}");
     assert!(hosts_synced(&h).is_empty());
@@ -1532,7 +1531,7 @@ mod helper_update {
     #[tokio::test]
     async fn a_helper_behind_is_updated_and_the_report_joins_the_startup_one() {
         let repo = Repo::new();
-        let h = helper_syncing_to(&file_digest(CHARLIE_POLICY.as_bytes()));
+        let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
         h.with_helper_version("0.1.0");
         let (calls, flip) = (Arc::new(std::sync::atomic::AtomicUsize::new(0)), h.clone());
         h.on::<HelperUpdate, _>(move |_| {
@@ -1562,14 +1561,14 @@ mod helper_update {
         assert_eq!(
             steps,
             [
-                ("charlie".to_string(), Outcome::Ok),
+                ("box4".to_string(), Outcome::Ok),
                 ("vega".to_string(), Outcome::Ok)
             ],
             "the helper-less node is not contacted"
         );
-        assert_eq!(update_hosts(&h), ["charlie-host", "vega-host"]);
+        assert_eq!(update_hosts(&h), ["box4-host", "vega-host"]);
         assert!(report.actions.iter().all(|s| s.action == "helper_update"));
-        assert!(!p.retry_set().contains("charlie"));
+        assert!(!p.retry_set().contains("box4"));
 
         let last = p.last_apply().get().unwrap();
         assert_eq!(last.delivery, STARTUP_DELIVERY);
@@ -1607,7 +1606,7 @@ mod helper_update {
         h.with_helper_version("0.1.0-dev.3");
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Skipped);
         assert_eq!(s.error.as_deref(), Some("unparseable_version"));
         assert!(s.detail.as_deref().unwrap().contains("0.1.0-dev.3"));
@@ -1632,7 +1631,7 @@ mod helper_update {
         });
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Skipped);
         assert!(s.error.is_none(), "{s:?}");
         assert!(s.detail.as_deref().unwrap().contains("no update section"));
@@ -1650,7 +1649,7 @@ mod helper_update {
         h.on::<HelperUpdate, _>(|_| Err(HelperError::unsupported_operation("helper.update")));
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Skipped);
         assert!(s.error.is_none(), "{s:?}");
         assert!(
@@ -1678,7 +1677,7 @@ mod helper_update {
         });
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Failed);
         assert_eq!(s.error.as_deref(), Some("unavailable"));
         assert_eq!(report.outcome, Outcome::Failed);
@@ -1693,7 +1692,7 @@ mod helper_update {
         h.on::<HelperUpdate, _>(|_| Ok(installed(Platform::Debian, UpdateAction::Installed)));
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Failed);
         assert_eq!(s.error.as_deref(), Some("unverified"));
         assert!(
@@ -1713,13 +1712,13 @@ mod helper_update {
         });
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.error.as_deref(), Some("validation_failed"));
         h.on::<HelperUpdate, _>(|_| {
             Err(HelperError::new(ErrorKind::CommandFailed, "404").with("reason", "download"))
         });
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.error.as_deref(), Some("command_failed"));
         assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
     }
@@ -1738,13 +1737,13 @@ mod helper_update {
         let p = unreachable_propagator(
             &repo,
             &h,
-            "charlie-host",
+            "box4-host",
             Arc::new(std::sync::atomic::AtomicBool::new(true)),
         )
         .with_helper_update(HelperVersion::parse("0.2.0").unwrap(), quick());
         let report = p.update_helpers().await;
         assert_eq!(
-            step(&report.actions, "helper_update", Some("charlie")).outcome,
+            step(&report.actions, "helper_update", Some("box4")).outcome,
             Outcome::Unreachable
         );
         assert_eq!(
@@ -1784,7 +1783,7 @@ mod helper_update {
         let report = p.update_helpers().await;
         assert_eq!(report.outcome, Outcome::Ok, "{:#?}", report.actions);
         assert_eq!(
-            step(&report.actions, "helper_update", Some("charlie")).outcome,
+            step(&report.actions, "helper_update", Some("box4")).outcome,
             Outcome::Ok
         );
         assert!(polls.load(std::sync::atomic::Ordering::SeqCst) >= 3);
@@ -1812,7 +1811,7 @@ mod helper_update {
             },
         );
         let report = p.update_helpers().await;
-        let s = step(&report.actions, "helper_update", Some("charlie"));
+        let s = step(&report.actions, "helper_update", Some("box4"));
         assert_eq!(s.outcome, Outcome::Failed);
         assert_eq!(s.error.as_deref(), Some("timeout"));
         assert!(p.retry_set().is_empty());

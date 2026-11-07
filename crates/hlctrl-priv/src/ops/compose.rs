@@ -3,11 +3,22 @@
 //! Every op resolves its project through the helper's enumeration
 //! (`compose::project`), and every compose invocation is preceded by the
 //! pre-check of what compose reads (`compose::precheck`). `compose.run`'s
-//! container-creating verbs (`up`, `rebuild`) and `compose.build` also render the config and run
-//! the bind check (§10.2) under the same EX project lock as the verb, which
+//! verbs that create or start containers (`up`, `rebuild`, `start`, `restart`) and
+//! `compose.build` also render the config and run
+//! the bind check (§10.2) under the same EX project lock as the verb
+//! (`start` and `restart` also refuse a container created from another
+//! config, `stale_container`), which
 //! then runs on the **real** files (never the rendered config on stdin, so
-//! the `config_files` label keeps naming them). So does `compose.oneshot`
+//! the `config_files` label names them). So does `compose.oneshot`
 //! (§10.5.1), a `docker compose run --rm` of one service with static flags.
+//! A run that creates or starts containers first pulls each image that
+//! qualifies a service (a vetted socket proxy's, a grant's pinned image) and
+//! judges and runs the project with a helper-owned override pinning those
+//! services to the digests the pulls returned (`compose::image`), passed as
+//! one more `-f` after the real files. Compose records it in the label too, as
+//! the last entry; the `docker ps` parser drops it
+//! (`compose::ends_in_pin_override`), so every reader of the label sees the
+//! real files only.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
@@ -136,14 +147,7 @@ fn config(
                 };
                 contents.push((copy_name(i, f), b));
             }
-            let base = rt
-                .locker
-                .dirs()
-                .locks
-                .parent()
-                .ok_or_else(|| HelperError::internal("the lock directory has no parent"))?
-                .to_path_buf();
-            Some(CandidateDir::create(&base, contents)?)
+            Some(CandidateDir::create(&compose::runtime_dir(rt)?, contents)?)
         }
         None => None,
     };
@@ -159,7 +163,17 @@ fn config(
             host_paths: pre.reports,
         }),
         Ok(rendered) => {
-            let (services, mut reports) = compose::full_check(rt, &o, &rendered)?;
+            // A report runs nothing and pulls nothing: each image a run would
+            // pin is judged as pinned from its name (`compose::image`).
+            let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
+                .map_err(|e| {
+                    HelperError::internal(e.to_string()).with("reason", "unparsable_output")
+                })?
+                .facts;
+            let pins =
+                compose::predicted_pins(&compose::pin_candidates(rt, &o.project.name, &facts));
+            let (services, mut reports) =
+                compose::full_check(rt, &o, &rendered, &pre.read_files, &pins)?;
             let mut all = pre.reports;
             all.append(&mut reports);
             let mut seen = BTreeSet::new();
@@ -221,10 +235,25 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), p.verb.creates_containers())?;
+    let judge = match p.verb {
+        // `restart <service>` runs with `--no-deps` (below): it starts the
+        // named services only.
+        ComposeVerb::Restart => Judge::Pin(Starts::Named),
+        // `up`, `rebuild` and `start <service>` also start what the named
+        // services depend on.
+        v if v.starts_containers() => Judge::Pin(Starts::Closure),
+        _ => Judge::None,
+    };
+    let prepared = prepare(rt, &o, p.services.as_deref(), judge)?;
+    let profiles = prepared.profiles;
+    let files = Files::with_pins(prepared.pins.as_ref());
+    if matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart) {
+        // The containers of the services the verb starts are compared.
+        refuse_stale(rt, &o, &files, &profiles, prepared.started.as_ref())?;
+    }
 
     let program = docker::docker(&rt.programs)?;
-    let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
+    let c = compose::compose_cmd(program, &o, &files, true)?;
     let mut c = compose::with_profiles(c, &profiles)?.lits(p.verb.words());
     if let Some(s) = &p.services {
         // `restart <service>` also restarts the services it depends on;
@@ -238,6 +267,34 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
     Ok(ExitResult {
         exit_code: status.exit_code(),
     })
+}
+
+/// `start` and `restart` start containers that already exist, as they were
+/// created: the check judged the current file, so a container compose
+/// created from another config (an older file, or one judged by an older
+/// helper or policy) is refused (`stale_container`, [`compose::stale_containers`])
+/// and the caller runs `up`, which recreates it from the judged config.
+fn refuse_stale(
+    rt: &Runtime,
+    o: &compose::Opened<'_>,
+    files: &Files<'_>,
+    profiles: &[ProfileName],
+    services: Option<&BTreeSet<String>>,
+) -> Result<(), HelperError> {
+    let hashes = compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
+        validation_failed("docker compose config refused the project", &stderr)
+    })?;
+    let containers = docker::container_hashes(
+        &rt.programs,
+        &docker::args::LabelFilter::Project(o.project.name.clone()),
+    )?;
+    let stale = compose::stale_containers(&hashes, &containers, services);
+    let v = bind::violations(&stale);
+    if v.is_empty() {
+        Ok(())
+    } else {
+        Err(bind::denied(v))
+    }
 }
 
 /// `compose.build`: `docker compose build [--no-cache] [--pull]
@@ -262,7 +319,9 @@ fn build(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let (profiles, _) = prepare(rt, &o, p.services.as_deref(), true)?;
+    // A build starts no container: the images the helper pins are judged as
+    // the run that starts them will pin them, and nothing is pulled.
+    let profiles = prepare(rt, &o, p.services.as_deref(), Judge::Predict)?.profiles;
 
     let program = docker::docker(&rt.programs)?;
     let c = compose::compose_cmd(program, &o, &Files::Real, true)?;
@@ -347,9 +406,19 @@ fn oneshot(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let _scope = rt.locker.scope(ctx, &keys)?;
 
-    let (profiles, rendered) = prepare(rt, &o, Some(std::slice::from_ref(&p.service)), true)?;
-    let rendered = rendered
+    // `run --pull never` runs the image the check judged: the helper's own
+    // pull, pinned by digest in the override, has already fetched it.
+    let prepared = prepare(
+        rt,
+        &o,
+        Some(std::slice::from_ref(&p.service)),
+        Judge::Pin(Starts::Named),
+    )?;
+    let profiles = prepared.profiles;
+    let rendered = prepared
+        .rendered
         .ok_or_else(|| HelperError::internal("a creating run judged no rendered config"))?;
+    let files = Files::with_pins(prepared.pins.as_ref());
     let r = compose::extract::rendered(&rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     let facts = r.facts.get(p.service.as_str()).ok_or_else(|| {
@@ -372,7 +441,7 @@ fn oneshot(
 
     let name = OneshotName::generate(&p.project, &p.service)?;
     let program = docker::docker(&rt.programs)?;
-    let c = compose::compose_cmd_quiet(program, &o, &Files::Real)?;
+    let c = compose::compose_cmd_quiet(program, &o, &files)?;
     let c = oneshot_cmd(compose::with_profiles(c, &profiles)?, p, &name)?;
     let opts = crate::exec::RunOptions {
         timeout: Some(p.timeout()),
@@ -454,6 +523,10 @@ fn refuse_privileged_service(
 ///   (`HostPathKind::Device`) or a `device_cgroup_rules` entry is set. A
 ///   `devices:` entry naming a CDI device is a device request
 ///   (`compose.grants.devices`), not a mapping, and does not count.
+/// - A `post_start`/`pre_stop` hook with `privileged: true` counts as
+///   `privileged`; an attachment to the `host` network as host networking;
+///   a named volume whose driver or `driver_opts` are not judged is an
+///   unjudged mount (`volume:<name>`).
 fn service_privilege(
     service: &crate::proto::types::ServiceName,
     facts: &compose::extract::ServiceFacts,
@@ -488,8 +561,16 @@ fn service_privilege(
             .iter()
             .any(|(k, v)| *k == key && v == "host")
     };
+    // A volume whose driver or options are not judged mounts whatever they
+    // name: its reach cannot be judged.
+    let mut mounts = mounts;
+    mounts
+        .unjudged
+        .extend(facts.unjudged_volumes.iter().map(|v| format!("volume:{v}")));
     let privilege = PrivilegeFacts {
-        privileged: facts.privileged,
+        // A privileged lifecycle hook runs in the container with every
+        // capability, as a privileged service does.
+        privileged: facts.privileged || !facts.privileged_hooks.is_empty(),
         host_pid: host_mode("pid"),
         host_network: host_mode("network_mode"),
         privileged_cap: facts.cap_add.iter().any(|c| is_privileged_cap(c)),
@@ -526,7 +607,7 @@ fn oneshot_secrets(
             .filter(|(k, _)| names.contains(k.as_str()))
             .filter_map(|(_, v)| v.clone().map(String::into_bytes)),
     );
-    Ok(crate::exec::scrub::SecretSet::new(values))
+    crate::exec::scrub::SecretSet::new(values)
 }
 
 /// `docker rm -f -- <name>`: whether the one-off container is gone (removed
@@ -548,18 +629,20 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
     }
 }
 
-/// What both `compose.run` and `compose.build` do under the project lock
-/// before their child runs: the pre-check, the services resolved against the
-/// project (the profiles they enable), and, when the run `creates` containers
-/// or builds images, the bind check. Returns the profiles to enable and,
-/// when it `creates`, the rendered config the bind check judged.
+/// What `compose.run`, `compose.build` and `compose.oneshot` do under the
+/// project lock before their child runs: the pre-check, the services
+/// resolved against the project (the profiles they enable), and, unless
+/// `judge` is [`Judge::None`], the bind and content check — for a run that
+/// creates or starts containers ([`Judge::Pin`]) over the config rendered
+/// with the image pins the helper pulled for the services the verb starts.
 fn prepare(
     rt: &Runtime,
     o: &compose::Opened<'_>,
     services: Option<&[crate::proto::types::ServiceName]>,
-    creates: bool,
-) -> Result<(Vec<ProfileName>, Option<Vec<u8>>), HelperError> {
-    compose::precheck(rt, o, None)?.into_result()?;
+    judge: Judge,
+) -> Result<Prepared, HelperError> {
+    let creates = judge != Judge::None;
+    let read_files = compose::precheck(rt, o, None)?.into_result()?;
 
     // Each named service is a lookup key into the project's services with
     // every profile enabled, so a service gated by a profile is addressable;
@@ -580,7 +663,7 @@ fn prepare(
                     Some(graph),
                 )
             }
-            // A verb that creates nothing does not need the full render: a
+            // A verb that creates and starts nothing does not need the full render: a
             // project whose render fails (a missing `env_file`) can still be
             // stopped by service name, as compose itself allows. Its services
             // are then those `config --services` lists, which resolves no
@@ -607,23 +690,121 @@ fn prepare(
             Err(stderr) => return Err(refused(&stderr)),
         },
     };
-    if creates {
-        // The bind check judges the config as this run renders it: with the
-        // run's profiles, so a profiled service's binds are checked. The
-        // lookup's render already is that config when the run enables every
-        // profile.
-        let rendered = match graph {
-            Some(g) if g.profiles == profiles => g.rendered,
-            _ => compose::render(rt, o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
-        };
-        let (_, reports) = compose::full_check(rt, o, &rendered)?;
-        let v = bind::violations(&reports);
-        if !v.is_empty() {
-            return Err(bind::denied(v));
-        }
-        return Ok((profiles, Some(rendered)));
+    if judge == Judge::None {
+        return Ok(Prepared {
+            profiles,
+            rendered: None,
+            pins: None,
+            started: None,
+        });
     }
-    Ok((profiles, None))
+    // The bind check judges the config as this run renders it: with the
+    // run's profiles, so a profiled service's binds are checked. The
+    // lookup's render already is that config when the run enables every
+    // profile.
+    let rendered = match graph {
+        Some(g) if g.profiles == profiles => g.rendered,
+        _ => compose::render(rt, o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
+    };
+    let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
+        .facts;
+    let candidates = compose::pin_candidates(rt, &o.project.name, &facts);
+    let started = match (judge, services) {
+        (Judge::Pin(Starts::Named), Some(s)) => {
+            Some(s.iter().map(|n| n.as_str().to_string()).collect())
+        }
+        (Judge::Pin(Starts::Closure), Some(s)) => Some(compose::dependency_closure(&rendered, s)?),
+        _ => None,
+    };
+    // A run that starts containers pulls each image that qualifies a service
+    // it starts and pins the run to the digest the registry served
+    // (`compose::image`): the config judged is the one rendered with the pin
+    // override, and the verb runs with the same files. A candidate of a
+    // service the run does not start is judged with its predicted pin, as a
+    // report judges it: it is pulled when a run starts it.
+    let (pulled, predicted) = match judge {
+        Judge::Pin(_) => pinned_now(candidates, started.as_ref()),
+        _ => (BTreeMap::new(), candidates),
+    };
+    let (rendered, mut pins, dir) = if pulled.is_empty() {
+        (rendered, compose::image::Pins::new(), None)
+    } else {
+        let pins = compose::pull_pins(rt, &pulled, rt.policy.compose().pull_budget())?;
+        let dir = compose::pin_dir(rt, &pins)?;
+        let rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
+            .map_err(|e| refused(&e))?;
+        (rendered, pins, dir)
+    };
+    pins.extend(compose::predicted_pins(&predicted));
+    let (_, reports) = compose::full_check(rt, o, &rendered, &read_files, &pins)?;
+    let v = bind::violations(&reports);
+    if !v.is_empty() {
+        return Err(bind::denied(v));
+    }
+    Ok(Prepared {
+        profiles,
+        rendered: Some(rendered),
+        pins: dir,
+        started,
+    })
+}
+
+/// `candidates` split into those of the services a run starts (`started`;
+/// `None`: every service), which it pulls and pins, and the rest, judged
+/// with their predicted pins.
+fn pinned_now(
+    candidates: BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    started: Option<&BTreeSet<String>>,
+) -> (
+    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+) {
+    candidates
+        .into_iter()
+        .partition(|(svc, _)| started.is_none_or(|s| s.contains(svc)))
+}
+
+/// What [`prepare`] judges, and how it treats the images the helper pins
+/// (`compose::image`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Judge {
+    /// A verb that creates and starts nothing: the pre-check only.
+    None,
+    /// A verb that starts no container but is judged (`compose.build`): the
+    /// full check, each image the run would pin judged as pinned from its
+    /// name, nothing pulled.
+    Predict,
+    /// A verb that creates or starts containers: the full check over the
+    /// config rendered with the pins the helper pulled for the services it
+    /// starts.
+    Pin(Starts),
+}
+
+/// Which services a [`Judge::Pin`] run starts, when it names services (a
+/// run naming none starts every service).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Starts {
+    /// The named services only (`restart` and `compose.oneshot`, which run
+    /// with `--no-deps`).
+    Named,
+    /// The named services and every service they depend on
+    /// ([`compose::dependency_closure`]): `up`, `rebuild` and `start`.
+    Closure,
+}
+
+/// What [`prepare`] hands the verb.
+struct Prepared {
+    /// The profiles to enable.
+    profiles: Vec<ProfileName>,
+    /// The rendered config the full check judged, when it ran.
+    rendered: Option<Vec<u8>>,
+    /// The pin override the verb must run with ([`Files::with_pins`]); held
+    /// until the verb ends.
+    pins: Option<CandidateDir>,
+    /// The services a [`Judge::Pin`] run starts; `None`: every service (or
+    /// no run that starts any).
+    started: Option<BTreeSet<String>>,
 }
 
 /// The profiles a run naming `wanted` enables, each service resolved against
@@ -759,6 +940,30 @@ mod tests {
             let paths = [HostPath::new(None, kind, "/var/run/docker.sock", true)];
             assert!(!judged(&ServiceFacts::default(), &paths), "{kind:?}");
         }
+    }
+
+    /// A privileged lifecycle hook makes the service privileged; a volume
+    /// with an unjudged driver or options is an unjudged mount.
+    #[test]
+    fn a_privileged_hook_and_an_unjudged_volume_count() {
+        let hook = ServiceFacts {
+            hooks: true,
+            privileged_hooks: vec!["post_start[0]".into()],
+            ..ServiceFacts::default()
+        };
+        assert!(judged(&hook, &[]), "a privileged hook is privileged");
+        let calm = ServiceFacts {
+            hooks: true,
+            ..ServiceFacts::default()
+        };
+        assert!(!judged(&calm, &[]), "an unprivileged hook is not");
+        let vol = ServiceFacts {
+            unjudged_volumes: vec!["web_disk".into()],
+            ..ServiceFacts::default()
+        };
+        let app = ServiceName::parse("app").unwrap();
+        let (_, m) = service_privilege(&app, &vol, &[], &|_| SocketReach::No);
+        assert_eq!(m.unjudged, ["volume:web_disk"]);
     }
 
     /// A service whose only device is a CDI device (a device request, which

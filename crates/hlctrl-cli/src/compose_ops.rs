@@ -20,10 +20,11 @@ use anyhow::{Context, Result, anyhow};
 use futures::future::join_all;
 use hlctrl_compose::discovery::{discover_on_node, fetch_compose_yaml};
 use hlctrl_compose::event::RunEvent;
-use hlctrl_compose::filter::filter_targets;
+use hlctrl_compose::filter::{filter_targets, validate_patterns};
 use hlctrl_compose::model::{BuildOpts, ComposeCmd, ComposeTarget, DEFAULT_KILL_SIGNAL};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery;
+use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::proto::docker_ops::Signal;
 use hlctrl_core::ssh::SshRunner;
@@ -227,20 +228,22 @@ impl TargetSelection {
 ///   enabled node that has a `docker_root`, unions results.
 ///
 /// After building the raw list, `filter_targets` is applied with the selection's
-/// include/exclude globs.  Returns an error if the final set is empty.
+/// include/exclude globs.  An invalid include or exclude glob is refused before
+/// any node is asked.  Returns an error if the final set is empty.
 pub async fn build_targets(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     selection: &TargetSelection,
 ) -> Result<Vec<ComposeTarget>> {
+    validate_patterns(&selection.include, &selection.exclude)?;
     let raw = build_targets_raw(runner, inv, cfg, &selection.primary)
         .await?
         .into_iter()
         .map(|t| t.with_services(selection.services.clone()))
         .collect::<Vec<_>>();
 
-    let filtered = filter_targets(raw, &selection.include, &selection.exclude);
+    let filtered = filter_targets(raw, &selection.include, &selection.exclude)?;
 
     if filtered.is_empty() {
         return Err(anyhow!(
@@ -365,9 +368,13 @@ fn skipped_line(node: &str, s: &hlctrl_core::priv_client::proto::docker_ops::Ski
         .ok()
         .and_then(|v| v.as_str().map(str::to_string))
         .unwrap_or_else(|| format!("{:?}", s.reason));
+    // The directory name came from the node: shown escaped.
     format!(
-        "warning: node '{node}': {}/{} is not a compose project target ({reason})",
-        s.root, s.name
+        "warning: node '{}': {}/{} is not a compose project target ({})",
+        escape_line(node),
+        escape_line(s.root.as_str()),
+        escape_line(&s.name),
+        escape_line(&reason)
     )
 }
 
@@ -495,17 +502,22 @@ pub async fn fetch_yaml_for_targets(
 ///
 /// This function is pure (no I/O) so it can be tested directly.
 pub fn render_event(ev: &RunEvent) -> Option<String> {
+    // Every piece of node- or container-derived text is escaped for the
+    // terminal (`display_escape`); the event itself is left as it is.
+    let one = |s: &str| escape_line(s).into_owned();
     match ev {
-        RunEvent::Started { key, .. } => Some(format!("[{key}] started")),
-        RunEvent::Waiting { key } => Some(format!("[{key}] waiting for dependencies")),
-        RunEvent::Skipped { key, reason } => Some(format!("[{key}] skipped: {reason}")),
+        RunEvent::Started { key, .. } => Some(format!("[{}] started", one(key))),
+        RunEvent::Waiting { key } => Some(format!("[{}] waiting for dependencies", one(key))),
+        RunEvent::Skipped { key, reason } => {
+            Some(format!("[{}] skipped: {}", one(key), one(reason)))
+        }
         RunEvent::Output {
             key,
             line,
             is_stderr,
         } => {
             let prefix = if *is_stderr { "!" } else { " " };
-            Some(format!("[{key}]{prefix} {line}"))
+            Some(format!("[{}]{prefix} {}", one(key), one(line)))
         }
         RunEvent::Progress {
             key,
@@ -518,14 +530,18 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
             // Condense progress lines: id, compose's own word for the step
             // (Restarting, Recreated, ...), status and optional percent.
             let pct_str = percent.map(|p| format!(" {p}%")).unwrap_or_default();
-            Some(format!("[{key}] {id}: {text} ({status}){pct_str}"))
+            Some(format!(
+                "[{}] {}: {} ({}){pct_str}",
+                one(key),
+                one(id),
+                one(text),
+                one(status)
+            ))
         }
         RunEvent::Completed { result } => {
+            let key = one(&result.key);
             if result.success {
-                Some(format!(
-                    "[{}] completed OK ({} ms)",
-                    result.key, result.duration_ms
-                ))
+                Some(format!("[{key}] completed OK ({} ms)", result.duration_ms))
             } else {
                 // A rebuild with build options is two steps: say which one
                 // failed.
@@ -534,13 +550,14 @@ pub fn render_event(ev: &RunEvent) -> Option<String> {
                     .map(|s| format!(" in the {} step", s.as_str()))
                     .unwrap_or_default();
                 let mut line = format!(
-                    "[{}] FAILED{stage} (exit {}): {}",
-                    result.key, result.exit_code, result.stderr
+                    "[{key}] FAILED{stage} (exit {}): {}",
+                    result.exit_code,
+                    escape_text(&result.stderr)
                 );
                 // A policy refusal's hints, one per line under the failure.
                 if let Some(body) = &result.error {
                     for hint in crate::node_cmds::render_hints(body).lines() {
-                        line.push_str(&format!("\n[{}] {hint}", result.key));
+                        line.push_str(&format!("\n[{key}] {}", escape_line(hint)));
                     }
                 }
                 Some(line)
@@ -699,7 +716,7 @@ pub mod tests {
     #[test]
     fn test_validate_all_nodes_with_node_errors() {
         let result =
-            TargetSelection::validate(None, Some("charlie".to_string()), true, vec![], vec![]);
+            TargetSelection::validate(None, Some("box4".to_string()), true, vec![], vec![]);
         assert!(
             result.is_err(),
             "expected error combining --all-nodes with --node"
@@ -729,7 +746,7 @@ pub mod tests {
             assert!(svc().with_services(op, names()).is_err(), "{op:?}");
         }
         let node =
-            TargetSelection::validate(None, Some("charlie".into()), false, vec![], vec![]).unwrap();
+            TargetSelection::validate(None, Some("box4".into()), false, vec![], vec![]).unwrap();
         assert!(node.with_services(ComposeOp::Up, names()).is_err());
         let all = TargetSelection::validate(None, None, true, vec![], vec![]).unwrap();
         assert!(all.with_services(ComposeOp::Up, names()).is_err());
@@ -783,7 +800,7 @@ pub mod tests {
         // service + --node is the disambiguation case — should succeed
         let sel = TargetSelection::validate(
             Some("myapp".to_string()),
-            Some("charlie".to_string()),
+            Some("box4".to_string()),
             false,
             vec![],
             vec![],
@@ -792,15 +809,15 @@ pub mod tests {
         assert!(matches!(
             &sel.primary,
             PrimarySelector::Service { service, node: Some(n) }
-            if service == "myapp" && n == "charlie"
+            if service == "myapp" && n == "box4"
         ));
     }
 
     #[test]
     fn test_validate_node_only() {
-        let sel = TargetSelection::validate(None, Some("charlie".to_string()), false, vec![], vec![])
+        let sel = TargetSelection::validate(None, Some("box4".to_string()), false, vec![], vec![])
             .unwrap();
-        assert!(matches!(&sel.primary, PrimarySelector::Node(n) if n == "charlie"));
+        assert!(matches!(&sel.primary, PrimarySelector::Node(n) if n == "box4"));
     }
 
     #[test]
@@ -815,11 +832,11 @@ pub mod tests {
             None,
             None,
             true,
-            vec!["charlie/*".to_string()],
+            vec!["box4/*".to_string()],
             vec!["*/test".to_string()],
         )
         .unwrap();
-        assert_eq!(sel.include, vec!["charlie/*"]);
+        assert_eq!(sel.include, vec!["box4/*"]);
         assert_eq!(sel.exclude, vec!["*/test"]);
     }
 
@@ -832,8 +849,8 @@ pub mod tests {
 
     const INV_YAML: &str = r#"
 nodes:
-  charlie:
-    ssh_host: charlie.lan
+  box4:
+    ssh_host: box4.lan
     ssh_user: alice
     docker_root: /docker
     enabled: true
@@ -904,7 +921,7 @@ nodes:
         h
     }
 
-    fn charlie() -> FakeHelper {
+    fn box4() -> FakeHelper {
         discover_helper("/docker", &["myapp", "web"])
     }
 
@@ -929,8 +946,8 @@ nodes:
             reason: hlctrl_priv::proto::docker_ops::SkipReason::Hidden,
         };
         assert_eq!(
-            skipped_line("charlie", &s),
-            "warning: node 'charlie': docker/.trash is not a compose project target (hidden)"
+            skipped_line("box4", &s),
+            "warning: node 'box4': docker/.trash is not a compose project target (hidden)"
         );
     }
 
@@ -962,7 +979,7 @@ nodes:
             h
         };
         let runner = Nodes::new()
-            .up("charlie.lan", h)
+            .up("box4.lan", h)
             .up("nodeb.lan", empty())
             .up("nodisroot.lan", empty());
 
@@ -982,17 +999,17 @@ nodes:
              service or the representative container's service; got: {t:?}"
         );
         assert_eq!(
-            t.key, "charlie/myapp",
+            t.key, "box4/myapp",
             "ComposeTarget.key must be keyed by <node>/<project>; got: {t:?}"
         );
     }
 
     #[tokio::test]
     async fn build_targets_node_path_returns_discovered_projects() {
-        let runner = Nodes::new().up("charlie.lan", charlie());
+        let runner = Nodes::new().up("box4.lan", box4());
 
         let sel = TargetSelection {
-            primary: PrimarySelector::Node("charlie".to_string()),
+            primary: PrimarySelector::Node("box4".to_string()),
             include: vec![],
             exclude: vec![],
             services: vec![],
@@ -1004,16 +1021,16 @@ nodes:
 
         assert_eq!(targets.len(), 2, "expected 2 targets; got: {targets:?}");
         let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
-        assert!(keys.contains(&"charlie/myapp"), "expected charlie/myapp");
-        assert!(keys.contains(&"charlie/web"), "expected charlie/web");
+        assert!(keys.contains(&"box4/myapp"), "expected box4/myapp");
+        assert!(keys.contains(&"box4/web"), "expected box4/web");
     }
 
     #[tokio::test]
     async fn build_targets_node_path_correct_fields() {
-        let runner = Nodes::new().up("charlie.lan", charlie());
+        let runner = Nodes::new().up("box4.lan", box4());
 
         let sel = TargetSelection {
-            primary: PrimarySelector::Node("charlie".to_string()),
+            primary: PrimarySelector::Node("box4".to_string()),
             include: vec![],
             exclude: vec![],
             services: vec![],
@@ -1024,10 +1041,10 @@ nodes:
             .unwrap();
 
         let myapp = targets.iter().find(|t| t.project == "myapp").unwrap();
-        assert_eq!(myapp.ssh_host, "charlie.lan");
+        assert_eq!(myapp.ssh_host, "box4.lan");
         // The connection user comes from `Config::deploy_user` (HL_SSH_USER),
         // NOT from the node's inventory `ssh_user` — the fixture deliberately
-        // sets charlie's inventory ssh_user to "alice" so this assertion fails if
+        // sets box4's inventory ssh_user to "alice" so this assertion fails if
         // the two sources are ever transposed.  Inventory's `ssh_user` is the
         // *human* login (inventory.rs) and must never reach an ssh invocation.
         assert_eq!(myapp.ssh_user, "hlctrl");
@@ -1036,11 +1053,11 @@ nodes:
 
     #[tokio::test]
     async fn build_targets_node_path_with_include_filter() {
-        let runner = Nodes::new().up("charlie.lan", charlie());
+        let runner = Nodes::new().up("box4.lan", box4());
 
         let sel = TargetSelection {
-            primary: PrimarySelector::Node("charlie".to_string()),
-            include: vec!["charlie/web".to_string()],
+            primary: PrimarySelector::Node("box4".to_string()),
+            include: vec!["box4/web".to_string()],
             exclude: vec![],
             services: vec![],
         };
@@ -1050,17 +1067,38 @@ nodes:
             .unwrap();
 
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].key, "charlie/web");
+        assert_eq!(targets[0].key, "box4/web");
+    }
+
+    /// An invalid glob, include or exclude, is refused before any node is
+    /// asked (the runner has no node up, so a discovery would fail otherwise).
+    #[tokio::test]
+    async fn build_targets_refuses_an_invalid_glob_before_discovery() {
+        for (include, exclude) in [
+            (vec![], vec!["[bad".to_string()]),
+            (vec!["[bad".to_string()], vec![]),
+        ] {
+            let sel = TargetSelection {
+                primary: PrimarySelector::Node("box4".to_string()),
+                include,
+                exclude,
+                services: vec![],
+            };
+            let err = build_targets(&Nodes::new(), &test_inv(), &test_cfg(), &sel)
+                .await
+                .unwrap_err();
+            assert!(err.to_string().contains("[bad"), "{err}");
+        }
     }
 
     #[tokio::test]
     async fn build_targets_node_path_with_exclude_filter() {
-        let runner = Nodes::new().up("charlie.lan", charlie());
+        let runner = Nodes::new().up("box4.lan", box4());
 
         let sel = TargetSelection {
-            primary: PrimarySelector::Node("charlie".to_string()),
+            primary: PrimarySelector::Node("box4".to_string()),
             include: vec![],
-            exclude: vec!["charlie/web".to_string()],
+            exclude: vec!["box4/web".to_string()],
             services: vec![],
         };
 
@@ -1069,18 +1107,16 @@ nodes:
             .unwrap();
 
         assert_eq!(targets.len(), 1);
-        assert_eq!(targets[0].key, "charlie/myapp");
+        assert_eq!(targets[0].key, "box4/myapp");
     }
 
     #[tokio::test]
     async fn build_targets_all_nodes_path() {
-        // Both charlie and nodeB have docker_root; nodisroot has no docker_root
+        // Both box4 and nodeB have docker_root; nodisroot has no docker_root
         // and should be skipped (it has no helper here: asking it would fail
         // and print a warning, not add targets); disabled node should be
         // skipped.
-        let runner = Nodes::new()
-            .up("charlie.lan", charlie())
-            .up("nodeb.lan", nodeb());
+        let runner = Nodes::new().up("box4.lan", box4()).up("nodeb.lan", nodeb());
 
         let sel = TargetSelection {
             primary: PrimarySelector::AllNodes,
@@ -1093,11 +1129,11 @@ nodes:
             .await
             .unwrap();
 
-        // charlie: 2 projects, nodeB: 1 project
+        // box4: 2 projects, nodeB: 1 project
         assert_eq!(targets.len(), 3, "expected 3 targets; got: {targets:?}");
         let keys: Vec<&str> = targets.iter().map(|t| t.key.as_str()).collect();
-        assert!(keys.contains(&"charlie/myapp"));
-        assert!(keys.contains(&"charlie/web"));
+        assert!(keys.contains(&"box4/myapp"));
+        assert!(keys.contains(&"box4/web"));
         assert!(keys.contains(&"nodeB/api"));
         let api = targets.iter().find(|t| t.key == "nodeB/api").unwrap();
         assert_eq!(api.compose_path, "/srv/docker/api/docker-compose.yml");
@@ -1179,16 +1215,16 @@ nodes:
             })
         });
         let t1 = ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/docker/myapp/docker-compose.yml",
         );
         let t2 = ComposeTarget::new(
-            "charlie",
+            "box4",
             "web",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/docker/web/docker-compose.yml",
         );
@@ -1196,16 +1232,16 @@ nodes:
         let map = fetch_yaml_for_targets(Arc::new(h), &[t1, t2]).await;
 
         assert_eq!(map.len(), 2);
-        assert!(map["charlie/myapp"].contains("myapp:latest"));
-        assert!(map["charlie/web"].contains("nginx:latest"));
+        assert!(map["box4/myapp"].contains("myapp:latest"));
+        assert!(map["box4/web"].contains("nginx:latest"));
     }
 
     #[tokio::test]
     async fn fetch_yaml_tolerates_a_failed_read() {
         let t = ComposeTarget::new(
-            "charlie",
+            "box4",
             "broken",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/docker/broken/docker-compose.yml",
         );
@@ -1216,45 +1252,125 @@ nodes:
 
         let map = fetch_yaml_for_targets(Arc::new(h), &[t]).await;
         // Should produce an entry with empty YAML — does not panic or error.
-        assert!(map.contains_key("charlie/broken"));
-        assert!(map["charlie/broken"].is_empty());
+        assert!(map.contains_key("box4/broken"));
+        assert!(map["box4/broken"].is_empty());
     }
 
     // -----------------------------------------------------------------------
     // render_event
     // -----------------------------------------------------------------------
 
+    /// Terminal control sequences in node-derived text are shown, never sent:
+    /// no arm of `render_event` lets one through.
+    #[test]
+    fn render_event_escapes_terminal_control_sequences() {
+        use hlctrl_compose::event::ComposeResult;
+        let osc = "\u{1b}]52;c;aGk=\u{7}";
+        let shown = |ev: &RunEvent| render_event(ev).unwrap();
+        let clean = |s: &str| {
+            assert!(
+                !s.chars().any(|c| c.is_control() && c != '\n'),
+                "control character in {s:?}"
+            );
+            assert!(s.contains("\\u{1b}]52;c;aGk="), "{s:?}");
+        };
+        clean(&shown(&RunEvent::Output {
+            key: "a/b".into(),
+            line: format!("x{osc}"),
+            is_stderr: false,
+        }));
+        clean(&shown(&RunEvent::Progress {
+            key: "a/b".into(),
+            id: format!("i{osc}"),
+            parent_id: None,
+            status: "s".into(),
+            text: "t".into(),
+            current: None,
+            total: None,
+            percent: None,
+        }));
+        clean(&shown(&RunEvent::Progress {
+            key: "a/b".into(),
+            id: "i".into(),
+            parent_id: None,
+            status: "s".into(),
+            text: format!("t{osc}"),
+            current: None,
+            total: None,
+            percent: None,
+        }));
+        clean(&shown(&RunEvent::Skipped {
+            key: "a/b".into(),
+            reason: osc.into(),
+        }));
+        let failed = RunEvent::Completed {
+            result: ComposeResult {
+                key: "a/b".into(),
+                node: "a".into(),
+                project: "b".into(),
+                success: false,
+                exit_code: 1,
+                stdout: String::new(),
+                stderr: format!("first\n{osc}\nlast"),
+                duration_ms: 1,
+                containers: Vec::new(),
+                image_status: None,
+                lock_busy: false,
+                lock_failed: false,
+                stage: None,
+                dropped_lines: 0,
+                error: None,
+            },
+        };
+        let s = shown(&failed);
+        clean(&s);
+        // Multi-line stderr keeps its own line breaks.
+        assert!(s.contains("first\n") && s.contains("\nlast"), "{s:?}");
+    }
+
+    #[test]
+    fn a_skipped_directory_name_with_a_control_character_is_escaped() {
+        let s = hlctrl_priv::proto::docker_ops::SkippedDir {
+            root: RootName::parse("docker").unwrap(),
+            name: "x\u{1b}[2Jy".into(),
+            reason: hlctrl_priv::proto::docker_ops::SkipReason::Hidden,
+        };
+        let line = skipped_line("box4", &s);
+        assert!(!line.chars().any(char::is_control), "{line:?}");
+        assert!(line.contains("x\\u{1b}[2Jy"), "{line}");
+    }
+
     #[test]
     fn render_started_event() {
         let ev = RunEvent::Started {
-            key: "charlie/myapp".to_string(),
-            node: "charlie".to_string(),
+            key: "box4/myapp".to_string(),
+            node: "box4".to_string(),
             project: "myapp".to_string(),
             slot: 0,
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"), "key must appear; got: {s}");
+        assert!(s.contains("box4/myapp"), "key must appear; got: {s}");
         assert!(s.contains("started"), "must say started; got: {s}");
     }
 
     #[test]
     fn render_waiting_event() {
         let ev = RunEvent::Waiting {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("waiting"));
     }
 
     #[test]
     fn render_skipped_event() {
         let ev = RunEvent::Skipped {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
             reason: "dep failed".to_string(),
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("skipped"));
         assert!(s.contains("dep failed"));
     }
@@ -1262,19 +1378,19 @@ nodes:
     #[test]
     fn render_output_stdout_event() {
         let ev = RunEvent::Output {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
             line: "pulling image...".to_string(),
             is_stderr: false,
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("pulling image..."));
     }
 
     #[test]
     fn render_output_stderr_event() {
         let ev = RunEvent::Output {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
             line: "warning: deprecated option".to_string(),
             is_stderr: true,
         };
@@ -1286,7 +1402,7 @@ nodes:
     #[test]
     fn render_progress_event() {
         let ev = RunEvent::Progress {
-            key: "charlie/myapp".to_string(),
+            key: "box4/myapp".to_string(),
             id: "sha256:abc".to_string(),
             parent_id: None,
             status: "Pulling".to_string(),
@@ -1296,7 +1412,7 @@ nodes:
             percent: Some(50),
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("Pulling"));
         assert!(s.contains("layer"), "compose's own word for the step");
         assert!(s.contains("50%"));
@@ -1307,8 +1423,8 @@ nodes:
         use hlctrl_compose::event::ComposeResult;
         let ev = RunEvent::Completed {
             result: ComposeResult {
-                key: "charlie/myapp".to_string(),
-                node: "charlie".to_string(),
+                key: "box4/myapp".to_string(),
+                node: "box4".to_string(),
                 project: "myapp".to_string(),
                 success: true,
                 exit_code: 0,
@@ -1325,7 +1441,7 @@ nodes:
             },
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("OK") || s.contains("completed"));
         assert!(s.contains("1234"));
     }
@@ -1354,9 +1470,9 @@ nodes:
         };
 
         let target = ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
         );
@@ -1413,8 +1529,8 @@ nodes:
         use hlctrl_compose::event::ComposeResult;
         let ev = RunEvent::Completed {
             result: ComposeResult {
-                key: "charlie/myapp".to_string(),
-                node: "charlie".to_string(),
+                key: "box4/myapp".to_string(),
+                node: "box4".to_string(),
                 project: "myapp".to_string(),
                 success: false,
                 exit_code: 1,
@@ -1431,7 +1547,7 @@ nodes:
             },
         };
         let s = render_event(&ev).unwrap();
-        assert!(s.contains("charlie/myapp"));
+        assert!(s.contains("box4/myapp"));
         assert!(s.contains("FAILED") || s.contains("failed") || s.contains("fail"));
         assert!(s.contains("container crashed"));
     }
@@ -1441,7 +1557,7 @@ nodes:
     fn render_completed_bind_denied_event_prints_its_hints() {
         use hlctrl_compose::event::ComposeResult;
         let refusal = hlctrl_core::HlError::Helper {
-            node: "charlie".into(),
+            node: "box4".into(),
             error: Box::new(
                 HelperError::new(ErrorKind::BindDenied, "the bind policy refuses: ...").with(
                     "violations",
@@ -1454,8 +1570,8 @@ nodes:
         };
         let ev = RunEvent::Completed {
             result: ComposeResult {
-                key: "charlie/myapp".to_string(),
-                node: "charlie".to_string(),
+                key: "box4/myapp".to_string(),
+                node: "box4".to_string(),
                 project: "myapp".to_string(),
                 success: false,
                 exit_code: -1,
@@ -1474,13 +1590,13 @@ nodes:
         let s = render_event(&ev).unwrap();
         let lines: Vec<&str> = s.lines().collect();
         assert_eq!(lines.len(), 3, "{s}");
-        assert!(lines[0].starts_with("[charlie/myapp] FAILED"), "{s}");
+        assert!(lines[0].starts_with("[box4/myapp] FAILED"), "{s}");
         assert_eq!(
             lines[1],
-            format!("[charlie/myapp] {}", hlctrl_core::hints::POLICY_NOTE)
+            format!("[box4/myapp] {}", hlctrl_core::hints::POLICY_NOTE)
         );
         assert!(
-            lines[2].starts_with("[charlie/myapp] hint (not_allowed): ")
+            lines[2].starts_with("[box4/myapp] hint (not_allowed): ")
                 && lines[2].ends_with("(hlctrl usage --section bind-mounts)"),
             "{s}"
         );

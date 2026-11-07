@@ -22,6 +22,8 @@ use hlctrl_priv::policy::{FORBIDDEN_ROOTS, PolicyError};
 use hlctrl_priv::server::{PolicyLoadError, PolicySource, peer_cred};
 use proptest::prelude::*;
 
+#[path = "support/require.rs"]
+mod require;
 #[path = "support/tmpfs.rs"]
 mod tmpfs;
 
@@ -55,7 +57,7 @@ impl Fx {
     fn new() -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: the test must not run as root");
+            require::skip("the test must not run as root: peer_uid cannot be 0");
             return None;
         }
         let root = tempfile::tempdir().unwrap();
@@ -131,7 +133,7 @@ fn on_tmpfs(fx: &Fx) -> bool {
     match fx.cfg.lock_dirs.as_ref().unwrap().check() {
         Ok(()) => true,
         Err(e) => {
-            eprintln!("skipping: {e}; set TMPDIR to a tmpfs");
+            require::skip(format!("{e}; set TMPDIR to a tmpfs"));
             false
         }
     }
@@ -190,17 +192,17 @@ fn an_unset_policy_path_variable_keeps_the_production_layout() {
 #[test]
 fn a_policy_path_override_guards_every_ancestor_up_to_the_root() {
     let p = LoadConfig::from_env_value(Some(OsStr::new(
-        "/var/lib/hlctrl-config/nodes/charlie/policy.yaml",
+        "/var/lib/hlctrl-config/nodes/box4/policy.yaml",
     )))
     .unwrap();
     assert_eq!(
         p.policy_path,
-        "/var/lib/hlctrl-config/nodes/charlie/policy.yaml"
+        "/var/lib/hlctrl-config/nodes/box4/policy.yaml"
     );
     assert_eq!(
         p.policy_dirs,
         [
-            "/var/lib/hlctrl-config/nodes/charlie",
+            "/var/lib/hlctrl-config/nodes/box4",
             "/var/lib/hlctrl-config/nodes",
             "/var/lib/hlctrl-config",
             "/var/lib",

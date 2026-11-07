@@ -245,10 +245,58 @@ project secbind 'services:
 install -d -o root -g root -m 0700 /testpool/hl/apps/secbind/secrets
 printf 'v\n' >/testpool/hl/apps/secbind/secrets/token
 chmod 0400 /testpool/hl/apps/secbind/secrets/token
+# Delivery of another project's secret (floor:foreign_secret).
+project secforeign 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ../secbind/secrets/token
+'
+# A writable bind above another bind's source (writable_contains_mount).
+project bindnest 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data:/data
+  web:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    volumes:
+      - ./data/conf:/etc/app:ro
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/bindnest/data /testpool/hl/apps/bindnest/data/conf
+# A writable bind over a file compose reads (writable_contains_compose_file).
+project bindread 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ./conf/app.env
+    volumes:
+      - ./conf:/conf
+'
+install -d -o root -g root -m 0755 /testpool/hl/apps/bindread/conf
+printf 'A=1\n' >/testpool/hl/apps/bindread/conf/app.env
+# A remote extends, refused before compose could fetch it (remote_include).
+project remoteinc 'services:
+  app:
+    extends:
+      file: https://github.com/example/stack.git
+      service: base
+'
+# An scp-like git extends of any user, refused the same way.
+project remotescp 'services:
+  app:
+    extends:
+      file: deploy@git.example.org:infra/stack.yml
+      service: base
+'
 
 # Node-level bind rules (§10.3): the host-metrics class and vetted socket
 # proxies. Only rendered (compose.config) and refused (compose.run), never
-# started, so no image is pulled.
+# started. The suite pulls tecnativa/docker-socket-proxy:latest and tags a
+# local alpine as tecnativa/docker-socket-proxy:hlctrl-local before it
+# judges them; hlctrl-absent never exists.
 project bindclass 'services:
   metrics:
     image: alpine:3.21
@@ -262,25 +310,25 @@ project bindclass 'services:
     volumes:
       - /proc:/host/proc
   readproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:latest
     environment:
       CONTAINERS: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   writeproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:latest
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   optedin:
-    image: ghcr.io/tecnativa/docker-socket-proxy:0.3
+    image: docker.io/tecnativa/docker-socket-proxy:latest
     environment:
       POST: "1"
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
   privproxy:
-    image: tecnativa/docker-socket-proxy:0.3
+    image: tecnativa/docker-socket-proxy:latest
     privileged: true
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
@@ -290,11 +338,46 @@ project bindclass 'services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
+# A read-tier proxy the helper pins: up pulls the tag and runs the digest.
+project proxypin 'services:
+  readproxy:
+    image: tecnativa/docker-socket-proxy:latest
+    environment:
+      CONTAINERS: "1"
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+'
+# A read-tier proxy whose tag exists only as a local tag (the suite tags
+# alpine with it): the registry has no such tag, so the helper pull fails and
+# up is refused.
+project proxylocal 'services:
+  localproxy:
+    image: tecnativa/docker-socket-proxy:hlctrl-local
+    volumes:
+      - /var/run/docker.sock:/var/run/docker.sock:ro
+'
 
 # Compose capabilities (§10.10), against the policy's compose.grants. capdeny
-# is only rendered and refused; capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21, as `web` uses).
-project capdeny 'services:
+# is only rendered and refused (the suite creates the hand-made bridge
+# network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
+# what it sets, is brought up and down (alpine:3.21, the image its grant pins:
+# each run pulls it and pins the run to the digest the registry serves).
+project capdeny 'networks:
+  hostnet:
+    external: true
+    name: host
+  loose:
+    external: true
+    name: hlctrl-loose
+services:
+  loosenet:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    networks: [loose]
+  hostnet:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    networks: [hostnet]
   granted:
     image: alpine:3.21
     command: ["sleep", "600"]
@@ -313,6 +396,12 @@ project capdeny 'services:
     command: ["sleep", "600"]
     network_mode: host
     privileged: true
+  logsys:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    logging:
+      driver: syslog
+    oom_score_adj: -500
 '
 project capok 'services:
   app:

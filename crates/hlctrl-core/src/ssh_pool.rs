@@ -635,12 +635,12 @@ mod tests {
     fn node_key_port_22_vs_2222_differ() {
         let key22 = NodeKey {
             user: "deploy".to_string(),
-            host: "charlie.lan".to_string(),
+            host: "box4.lan".to_string(),
             port: 22,
         };
         let key2222 = NodeKey {
             user: "deploy".to_string(),
-            host: "charlie.lan".to_string(),
+            host: "box4.lan".to_string(),
             port: 2222,
         };
 
@@ -690,9 +690,9 @@ mod tests {
         })
         .unwrap();
 
-        let key22 = pool22.node_key_for("deploy", "charlie.lan");
-        let key2222 = pool2222.node_key_for("deploy", "charlie.lan");
-        let key_default = pool_default.node_key_for("deploy", "charlie.lan");
+        let key22 = pool22.node_key_for("deploy", "box4.lan");
+        let key2222 = pool2222.node_key_for("deploy", "box4.lan");
+        let key_default = pool_default.node_key_for("deploy", "box4.lan");
 
         // The custom port must survive into the key (not be coerced to 22).
         assert_eq!(
@@ -907,7 +907,7 @@ mod tests {
             let active = Arc::clone(&active);
             let peak = Arc::clone(&peak);
             handles.push(tokio::spawn(async move {
-                let permit = pool.acquire_channel("deploy", "charlie.lan").await;
+                let permit = pool.acquire_channel("deploy", "box4.lan").await;
                 // Inside the permit: record concurrent high-water mark.
                 let now = active.fetch_add(1, Ordering::SeqCst) + 1;
                 peak.fetch_max(now, Ordering::SeqCst);
@@ -977,7 +977,7 @@ mod tests {
 
         let got = tokio::time::timeout(
             Duration::from_secs(2),
-            pool.acquire_channel("deploy", "charlie.lan"),
+            pool.acquire_channel("deploy", "box4.lan"),
         )
         .await;
         assert!(
@@ -997,19 +997,19 @@ mod tests {
         })
         .unwrap();
 
-        let held = pool.acquire_channel_bounded("deploy", "charlie.lan").await;
+        let held = pool.acquire_channel_bounded("deploy", "box4.lan").await;
         let held = held.expect("a free channel is granted at once");
         let err = pool
-            .acquire_channel_bounded("deploy", "charlie.lan")
+            .acquire_channel_bounded("deploy", "box4.lan")
             .await
             .unwrap_err();
         assert!(
-            matches!(&err, crate::error::HlError::Busy { node, cap: 1, .. } if node == "charlie.lan"),
+            matches!(&err, crate::error::HlError::Busy { node, cap: 1, .. } if node == "box4.lan"),
             "{err:?}"
         );
         drop(held);
         let _again = pool
-            .acquire_channel_bounded("deploy", "charlie.lan")
+            .acquire_channel_bounded("deploy", "box4.lan")
             .await
             .expect("a released channel is granted");
     }

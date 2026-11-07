@@ -982,7 +982,7 @@ mod tests {
 
     #[test]
     fn unreachable_display_contains_code() {
-        let e = HlError::unreachable("charlie", "timeout");
+        let e = HlError::unreachable("box4", "timeout");
         assert!(e.to_string().contains("unreachable"), "got: {e}");
         assert!(!e.to_string().contains("mid-call"), "got: {e}");
     }
@@ -990,7 +990,7 @@ mod tests {
     #[test]
     fn a_connection_lost_mid_call_says_the_outcome_is_unknown() {
         let e = HlError::Unreachable {
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "the connection to the helper was lost".into(),
             outcome_unknown: true,
         };
@@ -1027,14 +1027,14 @@ mod tests {
     #[test]
     fn busy_envelope_is_channels_exhausted_with_host_and_cap() {
         let e = HlError::Busy {
-            node: "charlie".into(),
+            node: "box4".into(),
             cap: 8,
             waited_secs: 60,
         };
         assert!(e.to_string().starts_with("channels_exhausted"), "got: {e}");
         let body = envelope(&e);
         assert_eq!(body["error"], "channels_exhausted");
-        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["node"], "box4");
         assert_eq!(body["cap"], 8);
         assert_eq!(body["waited_secs"], 60);
     }
@@ -1150,7 +1150,7 @@ mod tests {
     #[test]
     fn helper_schema_mismatch_keeps_op_and_versions() {
         let e = HlError::HelperSchemaMismatch {
-            node: "charlie".into(),
+            node: "box4".into(),
             op: hlctrl_priv::proto::Method::NfsdClients,
             helper_version: "0.3.4".into(),
             client_version: "0.3.8".into(),
@@ -1159,7 +1159,7 @@ mod tests {
         };
         let text = e.to_string();
         assert!(
-            text.starts_with("helper_schema_mismatch: charlie: nfsd.clients:"),
+            text.starts_with("helper_schema_mismatch: box4: nfsd.clients:"),
             "{text}"
         );
         assert!(
@@ -1168,7 +1168,7 @@ mod tests {
         );
         let body = envelope(&e);
         assert_eq!(body["error"], "helper_schema_mismatch");
-        assert_eq!(body["node"], "charlie");
+        assert_eq!(body["node"], "box4");
         assert_eq!(body["op"], "nfsd.clients");
         assert_eq!(body["helper_version"], "0.3.4");
         assert_eq!(body["client_version"], "0.3.8");
@@ -1205,7 +1205,7 @@ mod tests {
             .map(|(i, r)| json!({"service": "app", "kind": "bind", "path": format!("/p{i}"), "rule": r}))
             .collect();
         HlError::Helper {
-            node: "charlie".into(),
+            node: "box4".into(),
             error: Box::new(
                 hlctrl_priv::proto::HelperError::new(
                     hlctrl_priv::proto::error::ErrorKind::BindDenied,
@@ -1299,10 +1299,10 @@ mod tests {
         use crate::fs::error::FsError;
         use hlctrl_priv::proto::{ErrorKind, HelperError};
 
-        let down: HlError = SshError::connection("charlie", "refused").into();
+        let down: HlError = SshError::connection("box4", "refused").into();
         match HlError::from(FsError::zfs_call("snapshot tank/app", down)) {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert!(message.contains("ZFS: snapshot tank/app"), "{message}");
                 assert!(message.contains("refused"), "{message}");
             }
@@ -1310,12 +1310,12 @@ mod tests {
         }
 
         let helper = HlError::Helper {
-            node: "charlie".into(),
+            node: "box4".into(),
             error: Box::new(HelperError::new(ErrorKind::Conflict, "busy").with("reason", "busy")),
         };
         match HlError::from(FsError::btrfs_call("snapshot /srv/a", helper)) {
             HlError::Helper { node, error } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(error.kind, ErrorKind::Conflict);
                 assert_eq!(error.data_str("reason"), Some("busy"));
                 assert!(error.message.starts_with("Btrfs: snapshot /srv/a: "));
@@ -1335,10 +1335,10 @@ mod tests {
     #[test]
     fn connection_error_classifies_as_unreachable() {
         let e: HlError =
-            SshError::connection("charlie", "failed to connect to the remote host").into();
+            SshError::connection("box4", "failed to connect to the remote host").into();
         match &e {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(message, "failed to connect to the remote host");
             }
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
@@ -1350,11 +1350,11 @@ mod tests {
     #[test]
     fn timeout_classifies_as_unreachable() {
         let e: HlError = SshError::Timeout {
-            node: "alpha".into(),
+            node: "box1".into(),
         }
         .into();
         match &e {
-            HlError::Unreachable { node, .. } => assert_eq!(node, "alpha"),
+            HlError::Unreachable { node, .. } => assert_eq!(node, "box1"),
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
         }
     }
@@ -1364,7 +1364,7 @@ mod tests {
         // The command ran — that is NOT an unreachable node, and the stderr
         // must survive the conversion.
         let e: HlError = SshError::RemoteExit {
-            node: "charlie".into(),
+            node: "box4".into(),
             code: 1,
             stderr: "mkdir: Permission denied".into(),
         }
@@ -1388,7 +1388,7 @@ mod tests {
         // can occur after a connection was established), so it is deliberately
         // NOT classified as unreachable.
         let spawn: HlError = SshError::Spawn {
-            node: "charlie".into(),
+            node: "box4".into(),
             reason: "child I/O error".into(),
         }
         .into();
@@ -1398,7 +1398,7 @@ mod tests {
         );
 
         let signaled: HlError = SshError::Signaled {
-            node: "charlie".into(),
+            node: "box4".into(),
         }
         .into();
         assert!(
@@ -1432,7 +1432,7 @@ mod tests {
 
     fn connection_with_cause(cause: &str) -> SshError {
         SshError::Connection {
-            node: "charlie".into(),
+            node: "box4".into(),
             message: "failed to connect to the remote host".into(),
             source: Some(Box::<dyn std::error::Error + Send + Sync>::from(cause)),
         }
@@ -1440,26 +1440,26 @@ mod tests {
 
     #[test]
     fn error_chain_joins_sources_and_skips_repeats() {
-        let e = connection_with_cause("ssh: Could not resolve hostname charlie");
+        let e = connection_with_cause("ssh: Could not resolve hostname box4");
         // `Display` alone is the outer text; the chain adds the cause.
         assert_eq!(
             error_chain(&e),
-            "connection failed (node charlie): failed to connect to the remote host: \
-             ssh: Could not resolve hostname charlie"
+            "connection failed (node box4): failed to connect to the remote host: \
+             ssh: Could not resolve hostname box4"
         );
-        let bare = SshError::connection("charlie", "refused");
+        let bare = SshError::connection("box4", "refused");
         assert_eq!(error_chain(&bare), bare.to_string());
     }
 
     #[test]
     fn connection_cause_reaches_the_unreachable_message() {
-        let e: HlError = connection_with_cause("ssh: Could not resolve hostname charlie").into();
+        let e: HlError = connection_with_cause("ssh: Could not resolve hostname box4").into();
         match &e {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(
                     message,
-                    "failed to connect to the remote host: ssh: Could not resolve hostname charlie"
+                    "failed to connect to the remote host: ssh: Could not resolve hostname box4"
                 );
             }
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
@@ -1470,7 +1470,7 @@ mod tests {
     fn connection_cause_survives_a_contextual_fs_error() {
         let fs_err = crate::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
-            connection_with_cause("ssh: connect to host charlie port 22: Connection refused"),
+            connection_with_cause("ssh: connect to host box4 port 22: Connection refused"),
         );
         match HlError::from(fs_err) {
             HlError::Unreachable { message, .. } => {
@@ -1486,14 +1486,14 @@ mod tests {
 
     #[test]
     fn ssh_connection_display() {
-        let e = SshError::connection("charlie", "refused");
+        let e = SshError::connection("box4", "refused");
         assert!(e.to_string().contains("connection failed"), "got: {e}");
     }
 
     #[test]
     fn ssh_remote_exit_display() {
         let e = SshError::RemoteExit {
-            node: "charlie".into(),
+            node: "box4".into(),
             code: 1,
             stderr: "err".into(),
         };
@@ -1504,7 +1504,7 @@ mod tests {
     #[test]
     fn ssh_signaled_display() {
         let e = SshError::Signaled {
-            node: "charlie".into(),
+            node: "box4".into(),
         };
         assert!(e.to_string().contains("signaled"), "got: {e}");
     }
@@ -1512,7 +1512,7 @@ mod tests {
     #[test]
     fn ssh_spawn_display() {
         let e = SshError::Spawn {
-            node: "charlie".into(),
+            node: "box4".into(),
             reason: "mux error".into(),
         };
         assert!(e.to_string().contains("spawn"), "got: {e}");
@@ -1521,7 +1521,7 @@ mod tests {
     #[test]
     fn ssh_timeout_display() {
         let e = SshError::Timeout {
-            node: "charlie".into(),
+            node: "box4".into(),
         };
         assert!(e.to_string().contains("timed out"), "got: {e}");
     }
@@ -1554,11 +1554,11 @@ mod tests {
         // A filesystem-layer SSH connection failure must classify exactly
         // like a bare SshError::Connection — HlError::Unreachable, not
         // HlError::Fs — so downstream `unreachable` handling still applies.
-        let fs_err = crate::fs::error::FsError::Ssh(SshError::connection("charlie", "refused"));
+        let fs_err = crate::fs::error::FsError::Ssh(SshError::connection("box4", "refused"));
         let hl: HlError = fs_err.into();
         match &hl {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(message, "refused");
             }
             other => panic!("expected HlError::Unreachable; got: {other:?}"),
@@ -1568,7 +1568,7 @@ mod tests {
     #[test]
     fn fs_error_ssh_remote_exit_stays_ssh_not_fs() {
         let fs_err = crate::fs::error::FsError::Ssh(SshError::RemoteExit {
-            node: "charlie".into(),
+            node: "box4".into(),
             code: 1,
             stderr: "denied".into(),
         });
@@ -1591,12 +1591,12 @@ mod tests {
     fn fs_error_zfs_op_connection_still_classifies_as_unreachable() {
         let fs_err = crate::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
-            SshError::connection("charlie", "connection refused"),
+            SshError::connection("box4", "connection refused"),
         );
         let hl: HlError = fs_err.into();
         match &hl {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 // Context *and* cause: an operator told only "failed to create
                 // dataset tank/app" is worse off than before this change.
                 assert!(
@@ -1618,13 +1618,13 @@ mod tests {
         let fs_err = crate::fs::error::FsError::btrfs_op(
             "Failed to create subvolume /data/app",
             SshError::Timeout {
-                node: "alpha".into(),
+                node: "box1".into(),
             },
         );
         let hl: HlError = fs_err.into();
         match &hl {
             HlError::Unreachable { node, message, .. } => {
-                assert_eq!(node, "alpha");
+                assert_eq!(node, "box1");
                 assert!(
                     message.contains("Failed to create subvolume /data/app"),
                     "the added context must survive: {message}"
@@ -1645,7 +1645,7 @@ mod tests {
         let fs_err = crate::fs::error::FsError::zfs_op(
             "Failed to create dataset tank/app",
             SshError::RemoteExit {
-                node: "charlie".into(),
+                node: "box4".into(),
                 code: 1,
                 stderr: "permission denied".into(),
             },
@@ -1680,14 +1680,14 @@ mod tests {
                 FsFailure::new(
                     "destroy snapshot pool/a@deploy-x",
                     SshError::RemoteExit {
-                        node: "charlie".into(),
+                        node: "box4".into(),
                         code: 1,
                         stderr: "dataset is busy".into(),
                     },
                 ),
                 FsFailure::new(
                     "destroy snapshot pool/b@deploy-y",
-                    SshError::connection("charlie", "connection refused"),
+                    SshError::connection("box4", "connection refused"),
                 ),
             ],
         };

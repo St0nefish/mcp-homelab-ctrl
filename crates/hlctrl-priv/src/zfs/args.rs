@@ -644,7 +644,7 @@ mod tests {
         );
         let lz4 = PropAssign::new(SetProp::parse("compression").unwrap(), "lz4").unwrap();
         let ttl = PropAssign::new(SetProp::parse("dredge:ttl").unwrap(), "7d").unwrap();
-        let mp = MountpointAssign(MountpointPath::parse("/fast/x y").unwrap());
+        let mp = MountpointAssign(MountpointPath::parse("/pool1/x y").unwrap());
         assert_eq!(
             argv(&create(z(), &[lz4.clone(), ttl], Some(&mp), &a).unwrap()),
             [
@@ -654,7 +654,7 @@ mod tests {
                 "-o",
                 "dredge:ttl=7d",
                 "-o",
-                "mountpoint=/fast/x y",
+                "mountpoint=/pool1/x y",
                 "--",
                 "tank/a"
             ]

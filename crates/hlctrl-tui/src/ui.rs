@@ -185,6 +185,13 @@ fn draw_single_log_pane(
     }
 }
 
+/// Node-derived text for a `Paragraph`, which would pass a control character
+/// (an escape introducer included) on to the terminal: every one is rendered
+/// visibly instead. See [`hlctrl_core::display_escape`].
+fn esc(s: &str) -> String {
+    hlctrl_core::display_escape::escape_line(s).into_owned()
+}
+
 fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>> {
     let mut lines: Vec<Line> = Vec::new();
 
@@ -193,9 +200,9 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
             if img.done {
                 lines.push(Line::from(vec![
                     Span::styled("  \u{2714} ", Style::default().fg(Color::Green)),
-                    Span::styled(img.image_ref.clone(), Style::default().fg(Color::Green)),
+                    Span::styled(esc(&img.image_ref), Style::default().fg(Color::Green)),
                     Span::styled(
-                        format!(" — {}", img.phase),
+                        format!(" — {}", esc(&img.phase)),
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]));
@@ -203,13 +210,13 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                 lines.push(Line::from(vec![
                     Span::styled("  \u{25b6} ", Style::default().fg(Color::Yellow)),
                     Span::styled(
-                        img.image_ref.clone(),
+                        esc(&img.image_ref),
                         Style::default()
                             .fg(Color::Yellow)
                             .add_modifier(Modifier::BOLD),
                     ),
                     Span::styled(
-                        format!(" — {}", img.phase),
+                        format!(" — {}", esc(&img.phase)),
                         Style::default().fg(Color::DarkGray),
                     ),
                 ]));
@@ -219,7 +226,11 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::styled("    \u{2714} ", Style::default().fg(Color::Green)),
                             Span::styled(
-                                format!("{}: {}", truncate_chars(&layer.id, 12), layer.phase),
+                                format!(
+                                    "{}: {}",
+                                    esc(truncate_chars(&layer.id, 12)),
+                                    esc(&layer.phase)
+                                ),
                                 Style::default().fg(Color::DarkGray),
                             ),
                         ]));
@@ -230,7 +241,7 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::raw("    "),
                             Span::styled(
-                                format!("{}: ", truncate_chars(&layer.id, 12)),
+                                format!("{}: ", esc(truncate_chars(&layer.id, 12))),
                                 Style::default().fg(Color::DarkGray),
                             ),
                             Span::styled(bar, Style::default().fg(Color::Cyan)),
@@ -243,7 +254,11 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
                         lines.push(Line::from(vec![
                             Span::raw("    "),
                             Span::styled(
-                                format!("{}: {}", truncate_chars(&layer.id, 12), layer.phase),
+                                format!(
+                                    "{}: {}",
+                                    esc(truncate_chars(&layer.id, 12)),
+                                    esc(&layer.phase)
+                                ),
                                 Style::default().fg(Color::DarkGray),
                             ),
                         ]));
@@ -261,10 +276,10 @@ fn build_log_lines<'a>(project: &'a ProjectState, app: &'a App) -> Vec<Line<'a>>
         if line.is_stderr || looks_like_error(&line.text) {
             lines.push(Line::from(vec![
                 ts_span,
-                Span::styled(line.text.clone(), Style::default().fg(Color::Red)),
+                Span::styled(esc(&line.text), Style::default().fg(Color::Red)),
             ]));
         } else {
-            lines.push(Line::from(vec![ts_span, Span::raw(line.text.clone())]));
+            lines.push(Line::from(vec![ts_span, Span::raw(esc(&line.text))]));
         }
     }
 
@@ -803,5 +818,58 @@ mod tests {
             rendered.len(),
             "progress_line_count must equal build_log_lines().len() with multiple images"
         );
+    }
+
+    /// Node-derived text with terminal control sequences reaches the log pane
+    /// as visible text: no cell of the rendered buffer holds a control
+    /// character, and the escape sequence is shown, not obeyed.
+    #[test]
+    fn log_pane_renders_no_control_characters() {
+        use ratatui::Terminal;
+        use ratatui::backend::TestBackend;
+        use ratatui::widgets::Paragraph;
+
+        let app = make_app_for_log_test();
+        let evil = "\u{1b}]52;c;aGk=\u{7}\u{9b}2J\u{7f}x";
+        let img = ImageProgress {
+            image_ref: format!("img{evil}"),
+            layers: vec![LayerProgress {
+                id: format!("l{evil}"),
+                phase: format!("p{evil}"),
+                current: 0,
+                total: 0,
+                percent: 0,
+                done: false,
+            }],
+            done: false,
+            phase: format!("ph{evil}"),
+        };
+        let mut proj = make_project(vec![img], 0);
+        proj.output_lines.push(OutputLine {
+            text: format!("out{evil}"),
+            is_stderr: false,
+            timestamp: std::time::Instant::now(),
+        });
+        proj.output_lines.push(OutputLine {
+            text: format!("err{evil}"),
+            is_stderr: true,
+            timestamp: std::time::Instant::now(),
+        });
+        let lines = build_log_lines(&proj, &app);
+        let mut terminal = Terminal::new(TestBackend::new(120, 10)).unwrap();
+        terminal
+            .draw(|f| f.render_widget(Paragraph::new(lines), f.area()))
+            .unwrap();
+        let buffer = terminal.backend().buffer().clone();
+        let mut shown = String::new();
+        for cell in buffer.content() {
+            assert!(
+                !cell.symbol().chars().any(char::is_control),
+                "control character in cell {:?}",
+                cell.symbol()
+            );
+            shown.push_str(cell.symbol());
+        }
+        assert!(shown.contains("\\u{1b}]52;c;aGk="), "{shown}");
     }
 }

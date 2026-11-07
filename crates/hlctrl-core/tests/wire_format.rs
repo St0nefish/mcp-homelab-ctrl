@@ -23,7 +23,7 @@ fn which_result() {
             ServiceMatch {
                 project: "jellyfin".to_string(),
                 service: "jellyfin".to_string(),
-                node: "charlie".to_string(),
+                node: "box4".to_string(),
                 container: "jellyfin".to_string(),
                 state: "running".to_string(),
                 status: "Up 3 days (healthy)".to_string(),
@@ -35,7 +35,7 @@ fn which_result() {
             ServiceMatch {
                 project: "jellyfin-test".to_string(),
                 service: "jellyfin-test".to_string(),
-                node: "daedalus".to_string(),
+                node: "webapp".to_string(),
                 container: "jellyfin-test".to_string(),
                 state: "exited".to_string(),
                 status: "Exited (1) 2 hours ago".to_string(),
@@ -65,11 +65,11 @@ fn which_result_skipped_round_trips_and_is_omitted_when_empty() {
     assert!(back.skipped.is_empty());
 
     r.skipped.push(SkippedNode {
-        node: "node6".to_string(),
+        node: "box5".to_string(),
         error: "connection refused".to_string(),
     });
     let json = serde_json::to_value(&r).unwrap();
-    assert_eq!(json["skipped"][0]["node"], "node6");
+    assert_eq!(json["skipped"][0]["node"], "box5");
     assert_eq!(json["skipped"][0]["error"], "connection refused");
     let back: WhichResult = serde_json::from_value(json).unwrap();
     assert_eq!(back.skipped, r.skipped);
@@ -84,7 +84,7 @@ fn status_result() {
     let resp = StatusResult {
         nodes: vec![
             NodeStatus {
-                node: "charlie".to_string(),
+                node: "box4".to_string(),
                 reachable: true,
                 containers: Some(vec![
                     ContainerInfo {
@@ -125,12 +125,12 @@ fn nodes_result() {
     let resp = NodesResult {
         nodes: vec![
             NodeInfo {
-                name: "charlie".to_string(),
-                context: Some("charlie".to_string()),
-                ssh_host: "charlie.lan".to_string(),
+                name: "box4".to_string(),
+                context: Some("box4".to_string()),
+                ssh_host: "box4.lan".to_string(),
                 ssh_user: "deploy".to_string(),
                 ssh_aliases: vec!["10.0.0.10".to_string()],
-                docker_root: Some("/fast/docker".to_string()),
+                docker_root: Some("/pool1/docker".to_string()),
                 filesystem: Filesystem::Zfs,
                 capabilities: Filesystem::Zfs.capabilities(),
                 roles: vec!["media".to_string(), "storage".to_string()],
@@ -162,7 +162,7 @@ fn nodes_result() {
 fn logs_result() {
     let resp = LogsResult {
         service: Some("jellyfin".to_string()),
-        node: "charlie".to_string(),
+        node: "box4".to_string(),
         unit: None,
         source: LogsSource::Docker,
         lines: vec![
@@ -181,7 +181,7 @@ fn logs_result() {
 fn logs_result_loki_host() {
     let resp = LogsResult {
         service: None,
-        node: "alpha".to_string(),
+        node: "box1".to_string(),
         unit: Some("docker.service".to_string()),
         source: LogsSource::Loki,
         lines: vec!["Started docker.service.".to_string()],
@@ -199,12 +199,11 @@ fn logs_result_loki_host() {
 #[test]
 fn compose_read_targeted() {
     let resp = ComposeReadResult {
-        service: "daedalus".to_string(),
-        node: "charlie".to_string(),
-        path: "/docker/daedalus/docker-compose.yml".to_string(),
-        target: Some("service:daedalus".to_string()),
-        content: "  image: ghcr.io/example/daedalus:latest\n  restart: unless-stopped\n"
-            .to_string(),
+        service: "webapp".to_string(),
+        node: "box4".to_string(),
+        path: "/docker/webapp/docker-compose.yml".to_string(),
+        target: Some("service:webapp".to_string()),
+        content: "  image: ghcr.io/example/webapp:latest\n  restart: unless-stopped\n".to_string(),
     };
 
     insta::assert_json_snapshot!("compose_read_targeted", resp);
@@ -217,11 +216,11 @@ fn compose_read_targeted() {
 #[test]
 fn compose_read_whole() {
     let resp = ComposeReadResult {
-        service: "daedalus".to_string(),
-        node: "charlie".to_string(),
-        path: "/docker/daedalus/docker-compose.yml".to_string(),
+        service: "webapp".to_string(),
+        node: "box4".to_string(),
+        path: "/docker/webapp/docker-compose.yml".to_string(),
         target: None,
-        content: "services:\n  daedalus:\n    image: ghcr.io/example/daedalus:latest\n".to_string(),
+        content: "services:\n  webapp:\n    image: ghcr.io/example/webapp:latest\n".to_string(),
     };
 
     insta::assert_json_snapshot!("compose_read_whole", resp);
@@ -240,7 +239,7 @@ fn changelog_list() {
                 file: "changes/2026-05-30-jellyfin-upgrade.md".to_string(),
                 date: "2026-05-30".to_string(),
                 summary: "Upgraded Jellyfin to 10.9".to_string(),
-                nodes: vec!["charlie".to_string()],
+                nodes: vec!["box4".to_string()],
                 tags: vec!["jellyfin".to_string(), "upgrade".to_string()],
                 issues: vec![42, 43],
             },

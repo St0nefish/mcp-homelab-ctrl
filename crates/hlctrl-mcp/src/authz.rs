@@ -892,6 +892,104 @@ impl HomelabServer {
         }
     }
 
+    /// Refuse a file tool's resolved `target` (`self_target`) when it lies in
+    /// this server's own compose project on its node, whoever calls and
+    /// however it was addressed (the root-addressed form names no service,
+    /// so the check is on the project the path resolved into). Every
+    /// mutating op (`file.edit`, `file.write`, `file.attrs`, `file.remove`,
+    /// `file.rename`, `dir.create`, `dir.remove`) is refused there: the
+    /// project's compose file, `.env` and `secrets/` decide what this server
+    /// runs with. A read (`file.read`, `file.list`) is refused only inside
+    /// the project's `secrets/`, which hold this server's credentials (the
+    /// path guard refuses reading any project's `secrets/` too). A mutation
+    /// of a root-addressed path on this server's own node, whose enclosing
+    /// project the node could not say (`ResolvedFile::project_unknown`), is
+    /// refused as well, with the helper's `unavailable` error: the project
+    /// cannot be ruled out as this server's own. So is one in a directory that
+    /// several projects claim equally when this server's own project is one of
+    /// them (`ResolvedFile::project_claimants`), with `self_target`.
+    pub(crate) fn refuse_self_file(&self, op: &str, target: &ResolvedFile) -> Result<(), HlError> {
+        let Some(id) = &self.self_identity else {
+            return Ok(());
+        };
+        let reads = matches!(op, "file.read" | "file.list");
+        // On this server's own node, a mutation of a root-addressed path whose
+        // enclosing project the node could not say cannot be ruled out as
+        // inside this server's own project: refused with the helper's own
+        // answer, which is `unavailable` and so worth retrying once the node
+        // can discover its projects again.
+        if target.node == id.node
+            && !reads
+            && target.project.is_none()
+            && let Some(why) = &target.project_unknown
+        {
+            let mut error = why.clone();
+            error.message = format!(
+                "cannot tell whether {} lies in this server's own compose project '{}' on {}, \
+                 so it is not changed: the node could not discover its compose projects \
+                 ({}). Retry once it can, or change the file on the node directly",
+                target.path, id.project, id.node, why.message
+            );
+            return Err(HlError::Helper {
+                node: target.node.clone(),
+                error: Box::new(error),
+            });
+        }
+        // Likewise when several projects claim the path's directory equally
+        // and one of them is this server's own: which project encloses the
+        // path is not known, so it cannot be ruled out.
+        if target.node == id.node
+            && !reads
+            && target
+                .project_claimants
+                .iter()
+                .any(|p| p.as_str() == id.project)
+        {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "{} lies in a directory that several compose projects claim ({}), one of \
+                     them this server's own '{}' on {}, so it cannot be ruled out as part of it: \
+                     its files decide what this server runs with. Change them on the node \
+                     directly",
+                    target.path,
+                    target
+                        .project_claimants
+                        .iter()
+                        .map(|p| p.as_str())
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    id.project,
+                    id.node
+                ),
+            });
+        }
+        let ours = target.node == id.node
+            && target
+                .project
+                .as_ref()
+                .is_some_and(|p| p.as_str() == id.project);
+        if !ours {
+            return Ok(());
+        }
+        let refuse = if reads {
+            let secrets = format!("{}/secrets", target.service_dir.trim_end_matches('/'));
+            target.path == secrets || target.path.starts_with(&format!("{secrets}/"))
+        } else {
+            true
+        };
+        if !refuse {
+            return Ok(());
+        }
+        Err(HlError::SelfTarget {
+            message: format!(
+                "{} is in this server's own compose project '{}' on {}: its files decide \
+                 what this server runs with and its secrets are this server's own \
+                 credentials. Change them on the node directly",
+                target.path, id.project, id.node
+            ),
+        })
+    }
+
     /// Resolve `service` to one compose project location and authorize `op`
     /// on it: every match must be in a project a rule listing `op` covers.
     pub(crate) async fn project_target(
@@ -909,7 +1007,8 @@ impl HomelabServer {
     /// either side of `secret.copy`): a match that is this server's own
     /// project refuses the call (`self_target`), whoever calls, before
     /// resolving. Its `secrets/` hold this server's credentials, which no
-    /// tool may read out or overwrite.
+    /// tool may read out or overwrite (`homelab_secret_set` resolves through
+    /// this too; the file tools are guarded by [`Self::refuse_self_file`]).
     pub(crate) async fn secret_project_target(
         &self,
         principal: &Principal,
@@ -1347,7 +1446,9 @@ impl HomelabServer {
             )
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
-            targets.push(self.authorize(principal, op, resolved)?);
+            let auth = self.authorize(principal, op, resolved)?;
+            self.refuse_self_file(op, &auth.subject)?;
+            targets.push(auth);
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
@@ -1396,7 +1497,9 @@ impl HomelabServer {
             )
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
-            targets.push(self.authorize(principal, op, resolved)?);
+            let auth = self.authorize(principal, op, resolved)?;
+            self.refuse_self_file(op, &auth.subject)?;
+            targets.push(auth);
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;

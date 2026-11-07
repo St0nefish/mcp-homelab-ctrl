@@ -17,6 +17,7 @@ use serde_json::{Value, json};
 use hlctrl_core::HlError;
 use hlctrl_core::changelog::ChangeRecord;
 use hlctrl_core::config::Config;
+use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::files::apply::{HolderTool, write_holder};
 use hlctrl_core::fs::btrfs_mutate::SubvolumePreflight;
 use hlctrl_core::fs::btrfs_target::{self, SubvolumePath};
@@ -78,7 +79,14 @@ pub fn confirmation_matches(typed: &str, dataset: &DatasetName) -> bool {
 }
 
 /// A human-readable preflight of `pre.dataset` on the inventory node `node`.
+///
+/// The names, paths and process names in it come from the node, so the text
+/// is escaped for the terminal (`display_escape`).
 pub fn render_preflight(pre: &DestroyPreflight, node: &str) -> String {
+    escape_text(&render_preflight_raw(pre, node)).into_owned()
+}
+
+fn render_preflight_raw(pre: &DestroyPreflight, node: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(s, "Destroy preflight for {} on {node}", pre.dataset);
     let _ = writeln!(s, "\nDatasets ({}):", pre.datasets.len());
@@ -216,15 +224,15 @@ struct StderrObserver;
 
 impl FsObserver for StderrObserver {
     fn info(&self, message: &str) {
-        eprintln!("{message}");
+        eprintln!("{}", escape_line(message));
     }
 
     fn step(&self, message: &str) {
-        eprintln!("==> {message}");
+        eprintln!("==> {}", escape_line(message));
     }
 
     fn warn(&self, message: &str) {
-        eprintln!("warning: {message}");
+        eprintln!("warning: {}", escape_line(message));
     }
 }
 
@@ -329,9 +337,13 @@ pub async fn run(
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
                 for step in &out.steps {
-                    println!("{step}");
+                    println!("{}", escape_line(&step.to_string()));
                 }
-                println!("Destroyed {} on {node}.", out.dataset);
+                println!(
+                    "Destroyed {} on {}.",
+                    escape_line(&out.dataset.to_string()),
+                    escape_line(&node)
+                );
                 if let Some(error) = changelog.get("error") {
                     eprintln!("warning: changelog entry not written: {error}");
                 }
@@ -397,8 +409,13 @@ fn btrfs_blocker_line(b: &BtrfsBlocker) -> String {
     }
 }
 
-/// A human-readable btrfs destroy preflight on the inventory node `node`.
+/// A human-readable btrfs destroy preflight on the inventory node `node`,
+/// escaped for the terminal like [`render_preflight`].
 pub fn render_btrfs_preflight(pre: &SubvolumePreflight, node: &str) -> String {
+    escape_text(&render_btrfs_preflight_raw(pre, node)).into_owned()
+}
+
+fn render_btrfs_preflight_raw(pre: &SubvolumePreflight, node: &str) -> String {
     let mut s = String::new();
     let _ = writeln!(
         s,
@@ -501,7 +518,11 @@ async fn run_btrfs(
         v["changelog"] = changelog;
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
-        println!("Destroyed btrfs subvolume {} on {node}.", out.dataset);
+        println!(
+            "Destroyed btrfs subvolume {} on {}.",
+            escape_line(&out.dataset.to_string()),
+            escape_line(&node)
+        );
         if let Some(error) = changelog.get("error") {
             eprintln!("warning: changelog entry not written: {error}");
         }
@@ -581,8 +602,8 @@ mod tests {
 
     #[test]
     fn render_lists_holds_and_blockers() {
-        let text = render_preflight(&preflight(), "charlie");
-        assert!(text.starts_with("Destroy preflight for tank/app on charlie\n"));
+        let text = render_preflight(&preflight(), "box4");
+        assert!(text.starts_with("Destroy preflight for tank/app on box4\n"));
         assert!(text.contains("tank/app@s1"));
         assert!(!text.contains("NFS"), "{text}");
         assert!(text.contains("Blockers: none"));
@@ -613,7 +634,7 @@ mod tests {
             dirs: overlay.dirs.clone(),
             containers: overlay.containers.clone(),
         }];
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains(
                 "Overlay mounts on the dataset (1):\n  /srv/merged (host namespace): \
@@ -625,7 +646,7 @@ mod tests {
             text.contains("  - overlay mounted at /srv/merged (host namespace) keeps"),
             "{text}"
         );
-        let v = preflight_json(&pre, "charlie", &pre.unresolved(&DestroyOptions::default()));
+        let v = preflight_json(&pre, "box4", &pre.unresolved(&DestroyOptions::default()));
         assert_eq!(v["unresolved"][0]["kind"], "overlay_mount");
         assert_eq!(v["unresolved"][0]["dirs"][0]["option"], "upperdir");
         assert_eq!(v["holders"]["overlays"][0]["containers"][0]["name"], "web");
@@ -637,7 +658,7 @@ mod tests {
         pre.dry_run.ok = true;
         pre.dry_run.would_destroy = vec!["tank/app".into()];
         pre.dry_run.would_reclaim = None;
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains("Dry run: would destroy 1 object(s)\n"),
             "{text}"
@@ -645,7 +666,7 @@ mod tests {
         assert!(!text.contains("reclaim"), "{text}");
 
         pre.dry_run.would_reclaim = Some("1.2G".into());
-        let text = render_preflight(&pre, "charlie");
+        let text = render_preflight(&pre, "box4");
         assert!(
             text.contains("Dry run: would destroy 1 object(s), reclaim 1.2G\n"),
             "{text}"
@@ -703,8 +724,8 @@ mod tests {
                 release_holds: true,
             },
         );
-        let v = preflight_json(&pre, "charlie", &pre.unresolved(&opts));
-        assert_eq!(v["node"], "charlie");
+        let v = preflight_json(&pre, "box4", &pre.unresolved(&opts));
+        assert_eq!(v["node"], "box4");
         assert_eq!(v["blockers"].as_array().unwrap().len(), 2);
         let unresolved = v["unresolved"].as_array().unwrap();
         assert_eq!(unresolved.len(), 1);

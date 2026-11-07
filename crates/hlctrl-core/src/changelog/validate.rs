@@ -64,8 +64,8 @@ mod tests {
 
     const INVENTORY_YAML: &str = r#"
 nodes:
-    charlie:
-        ssh_host: charlie.local
+    box4:
+        ssh_host: box4.local
         ssh_user: deploy
     bravo:
         ssh_host: bravo.local
@@ -81,7 +81,7 @@ nodes:
         ChangelogEntry {
             date: "2026-06-06".to_string(),
             summary: "Add Jellyfin".to_string(),
-            nodes: vec!["charlie".to_string()],
+            nodes: vec!["box4".to_string()],
             tags: vec!["media".to_string()],
             issues: vec![1],
             body: None,
@@ -199,7 +199,7 @@ nodes:
     fn multiple_valid_nodes_pass() {
         let inv = make_inv();
         let mut entry = good_entry();
-        entry.nodes = vec!["charlie".to_string(), "bravo".to_string()];
+        entry.nodes = vec!["box4".to_string(), "bravo".to_string()];
         assert!(validate_entry(&entry, &inv).is_ok());
     }
 }

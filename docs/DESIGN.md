@@ -366,7 +366,10 @@ changelog). Both are kept current by one Gitea push-webhook route, `POST
 `X-Gitea-Signature` HMAC under the secret of the repository the payload's
 `repository.full_name` names (a body signed with the state repo's secret that
 names the config repo is refused, `401`; a repository that is not configured,
-`403`), and the delivery UUID, answers 200, and then handles the push in a
+`403`), and de-duplicates on the delivery UUID (unsigned, so it collapses
+Gitea's redeliveries rather than preventing replays; the pull takes the branch
+head from `origin`, never a commit the payload names), answers 200, and then
+handles the push in a
 spawned task. A **config-repo** push is applied: under the lock that guards
 reads it records HEAD, runs `git pull --ff-only` on the config clone and diffs
 the changed paths. A **state-repo** push only pulls the state clone under the
@@ -634,11 +637,13 @@ prompt (§6.2):
   `homelab_file_rename` / `homelab_file_remove` —
   guarded edit, whole-file write or create (or, `kind: dir`, a directory), owner/group/mode change, rename,
   directory creation and removal under a node's policy roots. Writes are in place and keep the
-  file's owner, group and mode unless explicitly changed.
+  file's owner, group and mode unless explicitly changed. A path that resolves
+  into the server's own project is refused (`self_target`), however it was
+  addressed.
 - `homelab_secret_set` — write a docker secret by `op://` reference, resolved
   by the server's own 1Password service account. With `key`, sets a single
   variable of an env file; a `.env` name requires `key`, so an env file is
-  never replaced whole.
+  never replaced whole. The server's own project is refused (`self_target`).
 - `homelab_secret_generate` / `homelab_secret_copy` — a random secret the
   node's helper draws, or one service's secret copied to another's on the
   same node by the helper; the value never leaves the node. Both are
@@ -1173,7 +1178,7 @@ operator stays in the loop through §6.2. See
   `secret.set` and the grant, sandbox and audit categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
-  `scratch/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
+  `pool3/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
   `project` rule (or a `root` rule, for every project of one policy root), the compose lifecycle ops, `logs.read` and
   `container.inspect` down to single
   containers by `container` rules; a `node` rule is the explicit way to
@@ -1207,16 +1212,17 @@ node it meant to reach.
   node is then "unknown" again and re-pinned without complaint, which is
   indistinguishable from an attacker substituting a key.
 - **Where the store lives.** By default OpenSSH resolves
-  `$HOME/.ssh/known_hosts`; in the release image that is `/root/.ssh`,
+  `$HOME/.ssh/known_hosts`; in the release image, which runs as `PUID` (default 10001) with
+  `HOME=/home/hlctrl-mcp`, that is `/home/hlctrl-mcp/.ssh`,
   which is **container-writable-layer state**. `SSH_KNOWN_HOSTS_FILE`
   overrides the path for the session pool.
 - **What happens on container replacement.** A restart preserves the writable
   layer, so pins survive. A `compose up` that recreates the container, or any
   image pull, does **not** — without a mount, every node silently re-TOFUs on
-  the next connect. The image therefore declares `VOLUME /root/.ssh`, but a
+  the next connect. The image therefore declares `VOLUME /home/hlctrl-mcp/.ssh`, but a
   `VOLUME` alone is a signpost, not a guarantee: an anonymous volume dies with
   `docker rm -v`, `compose down -v`, or a prune. **A durable deployment must
-  bind-mount a host path (or a named volume) at `/root/.ssh`, or point
+  bind-mount a host path (or a named volume) at `/home/hlctrl-mcp/.ssh`, or point
   `SSH_KNOWN_HOSTS_FILE` at a persistent path.**
 - ControlMaster sockets live in a per-process directory
   `homelab-ctrl-mux-<pid>` under `$XDG_RUNTIME_DIR` when that is set to an

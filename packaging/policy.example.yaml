@@ -28,8 +28,10 @@ bind:
     - host-metrics
     - host-logs
   # A vetted docker-socket proxy (tecnativa/docker-socket-proxy,
-  # wollomatic/socket-proxy, mounting the socket and nothing else) may mount the
-  # socket when it forwards reads only. One that forwards writes needs its
+  # wollomatic/socket-proxy, written as a tag and not built in its project;
+  # each run that starts it pulls the tag and runs the digest the registry
+  # served; mounting the socket and nothing else) may mount the socket
+  # when it forwards reads only. One that forwards writes needs its
   # "project/service" (or "project") here.
   write_proxies:
     - traefik/socket-proxy
@@ -77,12 +79,15 @@ bind:
 # Container capabilities a service's compose definition may set. Absent, every
 # service is refused privileged, cap_add, host namespaces (network_mode, pid,
 # ipc, uts, cgroup, userns_mode: host), an unconfined security_opt,
-# device_cgroup_rules, group_add, and GPU/CDI device requests (gpus,
-# deploy.resources.reservations.devices, CDI names in devices). Each key is one
+# device_cgroup_rules, group_add, GPU/CDI device requests (gpus,
+# deploy.resources.reservations.devices, CDI names in devices), annotations, a
+# logging driver or option that sends the log off the node, and an OOM
+# exemption (negative oom_score_adj, oom_kill_disable). Each key is one
 # "project/service" (a bare project fails the load); a grant admits exactly what
 # it lists:
 #   privileged, host_network, host_pid, host_ipc, host_uts, host_cgroup,
-#   host_userns, unconfined, device_cgroup_rules   bool, default false
+#   host_userns, unconfined, device_cgroup_rules, annotations, logging,
+#   oom         bool, default false
 #   gpu         bool: any device request, whatever it names or counts
 #               (count: all included), and a runtime other than runc
 #   devices     exact CDI names (vendor.com/class=name, no wildcard): a device
@@ -94,21 +99,49 @@ bind:
 #   group_add   group names or ids, matched exactly; a numeric gid is
 #               matched as its decimal text, quoted or not
 #   image       optional pin: the service's image must equal it and it may not
-#               build, else each granted capability is refused. The compose file
-#               is writable through the file tools, so pin a digest: it stops a
-#               granted service's image being swapped for one that abuses the
-#               grant.
+#               build, else each granted capability is refused. Write it as
+#               a tag: a tag is a name any local build or tag can take, so
+#               each run that starts the service pulls it and runs the digest
+#               the registry served (a failed pull refuses the run), and no
+#               service of the project may build an image of its repository,
+#               else each granted capability is refused
+#               (capability:image_unverified).
+#   volumes     named volumes, by docker name, the service may mount although
+#               they are not its project's own: external, created by hand (no
+#               compose project label) or labelled with another project
+#   networks    existing networks, by docker name, the service may attach to
+#               although they are not its project's own (external, created by
+#               hand, labelled with another project) or not a plain bridge
+#               (macvlan, ipvlan, a bridge on a named host bridge)
+#
+# networks (beside grants, not in one): existing networks, by docker name,
+# EVERY service on the node may attach to, admitted as if each service's grant
+# listed them in its networks, whatever its grant and image pin: the shared
+# networks nearly every service joins (the reverse proxy's, an internet-access
+# one). Never host networking: host, none and default fail the load (default
+# is a compose key; a project's own default network needs nothing), and
+# network_mode: host still needs the service's host_network grant. A bad name
+# or a duplicate fails the load.
+#
+# pull_budget_secs: the longest, in whole seconds, all the image pulls of one
+# compose operation may take together (they run under the project's lock).
+# Absent, 900 (15 minutes). From 1 to 7200; zero, a negative or fractional
+# number, a string or anything above 7200 fails the policy load. An overrun
+# is limit_exceeded (image_pull_budget_ms). Raise it for slowly pulled images
+# (ML frameworks).
 compose:
+  pull_budget_secs: 1800
+  networks: [net-traefik, net-internet]
   grants:
     media-curator/whisper:
-      image: ghcr.io/example/whisper-asr:1.4@sha256:REPLACE-WITH-THE-DIGEST
+      image: ghcr.io/example/whisper-asr:1.4
       gpu: true
       group_add:
         - video
     # One named GPU and the host's render group (gid 44 here), no other device;
     # its /dev/dri/renderD128 node is the render-node bind profile above.
     box/infer:
-      image: ghcr.io/example/infer:2.0@sha256:REPLACE-WITH-THE-DIGEST
+      image: ghcr.io/example/infer:2.0
       devices:
         - nvidia.com/gpu=0
       group_add:

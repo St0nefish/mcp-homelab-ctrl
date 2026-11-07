@@ -15,8 +15,8 @@
 //!    compose files; `path.resolve` reports whether the target exists and
 //!    what it is. A symlink is refused, never followed.
 //! 2. **Containment.** The path must sit under the policy root the project lives in (as `compose.locate` reports it),
-//!    matched component-wise — `/fast/docker/data` must not admit
-//!    `/fast/docker/data-old`.
+//!    matched component-wise — `/pool1/docker/data` must not admit
+//!    `/pool1/docker/data-old`.
 //! 3. **The guard.** [`PathGuard::evaluate`] applies the hardcoded floor, the
 //!    node policy's block entries (`/etc/hlctrl/policy.yaml`), and — for
 //!    mutations — default-deny.
@@ -129,6 +129,19 @@ pub struct ResolvedFile {
     /// `compose.discover` reports enclosing it. `None` when the path lies in
     /// no project.
     pub project: Option<ProjectName>,
+    /// Set when [`project`](Self::project) is `None` only because the node
+    /// could not say which project encloses a root-addressed path: the
+    /// helper's `unavailable` answer to `compose.discover`, kept whole. The
+    /// path may then lie in a project; a caller that must rule one out
+    /// (the server's own) cannot, and refuses. Always `None` for a path in no
+    /// project that the node did answer for, and for a service-addressed one.
+    pub project_unknown: Option<hlctrl_priv::proto::HelperError>,
+    /// Set when [`project`](Self::project) is `None` only because several
+    /// projects claim the path's directory equally: the distinct names of
+    /// those claimants. Which one encloses the path is not known; a caller
+    /// that must rule one out (the server's own) checks them all. Empty
+    /// otherwise.
+    pub project_claimants: Vec<ProjectName>,
     pub node: String,
     /// SSH host for `node`, from inventory.
     pub host: String,
@@ -429,6 +442,8 @@ pub(crate) async fn resolve_matched(
     Ok(ResolvedFile {
         service: matched.service,
         project: Some(project),
+        project_unknown: None,
+        project_claimants: Vec::new(),
         node: matched.node,
         host,
         user,
@@ -584,7 +599,13 @@ pub async fn resolve_root_file(
     let enclosing = if projects_root && !path_ref.rel.is_root() {
         enclosing_project(&client, &root_name, &path_ref.rel).await?
     } else {
-        None
+        Enclosing::Absent
+    };
+    let (enclosing, project_unknown, project_claimants) = match enclosing {
+        Enclosing::Project(p) => (Some(p), None, Vec::new()),
+        Enclosing::Absent => (None, None, Vec::new()),
+        Enclosing::Unknown(why) => (None, Some(*why), Vec::new()),
+        Enclosing::Ambiguous(names) => (None, None, names),
     };
     let (project, service, dir_ref, compose_files) = match enclosing {
         Some(p) => (
@@ -627,6 +648,8 @@ pub async fn resolve_root_file(
     Ok(ResolvedFile {
         service,
         project,
+        project_unknown,
+        project_claimants,
         node: node.to_string(),
         host,
         user,
@@ -651,14 +674,16 @@ fn is_compose_name(rel: &RelPath) -> bool {
 
 /// The compose project in root `root` whose directory holds `rel` (or is
 /// it), as `compose.discover` reports the root's projects: the deepest such
-/// directory. `None` when there is none, when two projects claim that one
-/// directory (which project it is is not known, so it is in none), or when
-/// the node has no docker to ask (`unavailable`).
+/// directory: [`Enclosing::Absent`] when there is none;
+/// [`Enclosing::Ambiguous`] when two projects claim that one directory (which
+/// project it is is not known, so it is in none, and the claimants are kept);
+/// [`Enclosing::Unknown`] when the node cannot say (`unavailable`: no docker
+/// to ask), so that a path in a project is not mistaken for one in none.
 async fn enclosing_project(
     client: &crate::priv_client::PrivClient,
     root: &RootName,
     rel: &RelPath,
-) -> Result<Option<DiscoveredProject>> {
+) -> Result<Enclosing> {
     let found = match client
         .call::<ComposeDiscover>(&DiscoverParams {
             root: Some(root.clone()),
@@ -667,7 +692,7 @@ async fn enclosing_project(
     {
         Ok(found) => found,
         Err(HlError::Helper { error, .. }) if error.kind == ErrorKind::Unavailable => {
-            return Ok(None);
+            return Ok(Enclosing::Unknown(error));
         }
         Err(e) => return Err(e),
     };
@@ -678,7 +703,7 @@ async fn enclosing_project(
     };
     let depth = |p: &DiscoveredProject| p.dir.rel.components().count();
     let Some(deepest) = found.projects.iter().filter(|p| holds(p)).map(depth).max() else {
-        return Ok(None);
+        return Ok(Enclosing::Absent);
     };
     let mut at: Vec<DiscoveredProject> = found
         .projects
@@ -686,7 +711,29 @@ async fn enclosing_project(
         .filter(|p| holds(p) && depth(p) == deepest)
         .collect();
     let one = at.iter().all(|p| p.project == at[0].project);
-    Ok(if one { at.pop() } else { None })
+    if !one {
+        let mut names: Vec<ProjectName> = at.into_iter().map(|p| p.project).collect();
+        names.sort();
+        names.dedup();
+        return Ok(Enclosing::Ambiguous(names));
+    }
+    Ok(match at.pop() {
+        Some(p) => Enclosing::Project(p),
+        None => Enclosing::Absent,
+    })
+}
+
+/// What [`enclosing_project`] found.
+enum Enclosing {
+    /// The project whose directory holds the path.
+    Project(DiscoveredProject),
+    /// The node answered and no project holds it.
+    Absent,
+    /// The node answered and several projects claim the directory equally:
+    /// their distinct names.
+    Ambiguous(Vec<ProjectName>),
+    /// The node could not answer: the helper's error.
+    Unknown(Box<hlctrl_priv::proto::HelperError>),
 }
 
 /// Resolve a directory for listing. `rel` is relative to the service
@@ -957,20 +1004,20 @@ mod tests {
             }
         );
         assert_eq!(
-            FileAddress::parse(None, Some("work"), Some("charlie")).unwrap(),
+            FileAddress::parse(None, Some("work"), Some("box4")).unwrap(),
             FileAddress::Root {
-                node: "charlie".into(),
+                node: "box4".into(),
                 root: RootName::parse("work").unwrap()
             }
         );
         for (service, root, node) in [
-            (Some("web"), Some("work"), Some("charlie")),
-            (None, None, Some("charlie")),
+            (Some("web"), Some("work"), Some("box4")),
+            (None, None, Some("box4")),
             (None, Some("work"), None),
             // A malformed root name is refused at parse, before any lookup.
-            (None, Some("Work"), Some("charlie")),
-            (None, Some("../etc"), Some("charlie")),
-            (None, Some("w*"), Some("charlie")),
+            (None, Some("Work"), Some("box4")),
+            (None, Some("../etc"), Some("box4")),
+            (None, Some("w*"), Some("box4")),
         ] {
             let err = FileAddress::parse(service, root, node).unwrap_err();
             assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
@@ -986,7 +1033,7 @@ mod tests {
         let root = RootName::parse("work").unwrap();
         for (flag, want_no_helper) in [("enabled: false", false), ("helper: false", true)] {
             let inv = Inventory::from_str(&format!(
-                "nodes:\n    charlie:\n        ssh_host: charlie\n        ssh_user: admin\n        \
+                "nodes:\n    box4:\n        ssh_host: box4\n        ssh_user: admin\n        \
                  {flag}\n"
             ))
             .unwrap();
@@ -994,7 +1041,7 @@ mod tests {
                 &h,
                 &inv,
                 &testing::cfg(),
-                "charlie",
+                "box4",
                 &root,
                 &FileSelector::Relative("a.txt".into()),
                 Operation::Read,
@@ -1079,7 +1126,7 @@ mod tests {
             .expect("resolves");
         assert!(!r.exists);
         let entry = testing::inventory("/unused", None)
-            .get("charlie")
+            .get("box4")
             .unwrap()
             .clone();
         let holder = crate::files::apply::write_holder(
@@ -1144,7 +1191,7 @@ mod tests {
                     h,
                     inv,
                     &testing::cfg(),
-                    "charlie",
+                    "box4",
                     &RootName::parse(root).unwrap(),
                     &selector,
                     Operation::Read,
@@ -1276,6 +1323,40 @@ mod tests {
             .await
             .expect("resolves");
         assert_eq!(r.project, None);
+        assert_eq!(r.project_unknown, None);
+        // The claimants are kept, distinct and in order, for a caller that
+        // must rule one out.
+        let names: Vec<&str> = r.project_claimants.iter().map(|p| p.as_str()).collect();
+        assert_eq!(names, ["a", "b"]);
+        // An unambiguous path has none.
+        let h = discovering(&[("a", "solo", &[])]);
+        let r = testing::resolve_root(&h, "apps", "solo/x.txt", Operation::Read)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project.as_ref().map(|p| p.as_str()), Some("a"));
+        assert!(r.project_claimants.is_empty());
+    }
+
+    /// A node that cannot say which project encloses a path (`compose.discover`
+    /// answers `unavailable`) leaves the project unknown, and says so: the
+    /// path is not reported as lying in no project.
+    #[tokio::test]
+    async fn an_unavailable_discovery_leaves_the_enclosing_project_unknown() {
+        use hlctrl_priv::proto::HelperError;
+        let h = testing::canned_helper();
+        h.on::<ComposeDiscover, _>(|_| {
+            Err::<hlctrl_priv::proto::docker_ops::DiscoverResult, _>(HelperError::new(
+                ErrorKind::Unavailable,
+                "docker not found",
+            ))
+        });
+        let r = testing::resolve_root(&h, "apps", "myapp/.env", Operation::Mutate)
+            .await
+            .expect("resolves");
+        assert_eq!(r.project, None);
+        let why = r.project_unknown.expect("the lookup failure is kept");
+        assert_eq!(why.kind, ErrorKind::Unavailable);
+        assert_eq!(why.message, "docker not found");
     }
 
     fn rule_of(e: &HlError) -> Option<&str> {
@@ -1291,7 +1372,7 @@ mod tests {
     /// `resolve_file` runs before it computes any redaction) still refuses.
     #[test]
     fn redact_rule_under_secrets_is_still_denied() {
-        let path = "/fast/docker/data/svc/secrets/token";
+        let path = "/pool1/docker/data/svc/secrets/token";
         let guard = PathGuardBuilder::new()
             .redact(
                 path,
@@ -1307,7 +1388,7 @@ mod tests {
             )
             .unwrap()
             .build();
-        let err = check_path(&guard, "/fast/docker/data", path, Operation::Read)
+        let err = check_path(&guard, "/pool1/docker/data", path, Operation::Read)
             .expect_err("secret floor must win");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
@@ -1317,9 +1398,9 @@ mod tests {
     /// refuses it for every operation, and in the secret area too.
     #[test]
     fn snapshot_paths_are_refused_for_every_operation() {
-        let live = "/fast/docker/data/authelia/config/configuration.yml";
+        let live = "/pool1/docker/data/authelia/config/configuration.yml";
         let guard = PathGuardBuilder::new()
-            .allow_literal(Namespace::Path, "/fast/docker/data")
+            .allow_literal(Namespace::Path, "/pool1/docker/data")
             .expect("allow")
             .redact(
                 live,
@@ -1332,21 +1413,21 @@ mod tests {
             .unwrap()
             .build();
         for path in [
-            "/fast/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
-            "/fast/docker/data/authelia/.zfs",
-            "/fast/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
+            "/pool1/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
+            "/pool1/docker/data/authelia/.zfs",
+            "/pool1/docker/data/authelia/config/.snapshots/3/snapshot/configuration.yml",
         ] {
             for op in [Operation::Read, Operation::Enumerate, Operation::Mutate] {
-                let err = check_path(&guard, "/fast/docker/data", path, op)
+                let err = check_path(&guard, "/pool1/docker/data", path, op)
                     .expect_err("snapshot path must be refused");
                 assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
             }
             let err =
-                check_path_in_secret_area(&guard, "/fast/docker/data", path, Operation::Mutate)
+                check_path_in_secret_area(&guard, "/pool1/docker/data", path, Operation::Mutate)
                     .expect_err("snapshot path must be refused in the secret area too");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
-        check_path(&guard, "/fast/docker/data", live, Operation::Read).expect("live file");
+        check_path(&guard, "/pool1/docker/data", live, Operation::Read).expect("live file");
     }
 
     // ---- containment -------------------------------------------------------
@@ -1354,11 +1435,11 @@ mod tests {
     #[test]
     fn sibling_directory_is_not_contained() {
         // The bug this exists for: a string prefix admits `-old`.
-        let guard = guard_allowing("/fast/docker/data");
+        let guard = guard_allowing("/pool1/docker/data");
         let err = check_path(
             &guard,
-            "/fast/docker/data",
-            "/fast/docker/data-old/traefik/compose.yaml",
+            "/pool1/docker/data",
+            "/pool1/docker/data-old/traefik/compose.yaml",
             Operation::Read,
         )
         .expect_err("sibling must be refused");
@@ -1392,11 +1473,11 @@ mod tests {
 
     #[test]
     fn path_inside_docker_root_is_contained() {
-        let guard = guard_allowing("/fast/docker/data");
+        let guard = guard_allowing("/pool1/docker/data");
         check_path(
             &guard,
-            "/fast/docker/data",
-            "/fast/docker/data/traefik/dynamic/routers.yaml",
+            "/pool1/docker/data",
+            "/pool1/docker/data/traefik/dynamic/routers.yaml",
             Operation::Read,
         )
         .expect("contained path is allowed");
@@ -1404,8 +1485,8 @@ mod tests {
 
     #[test]
     fn escape_outside_root_is_refused() {
-        let guard = guard_allowing("/fast/docker/data");
-        let err = check_path(&guard, "/fast/docker/data", "/etc/passwd", Operation::Read)
+        let guard = guard_allowing("/pool1/docker/data");
+        let err = check_path(&guard, "/pool1/docker/data", "/etc/passwd", Operation::Read)
             .expect_err("outside root must be refused");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
@@ -1415,10 +1496,10 @@ mod tests {
         // Reads fall through to allow; mutations default-deny. A node whose
         // policy allows nothing must not be writable.
         let empty = PathGuard::new();
-        let path = "/fast/docker/data/traefik/compose.yaml";
-        check_path(&empty, "/fast/docker/data", path, Operation::Read)
+        let path = "/pool1/docker/data/traefik/compose.yaml";
+        check_path(&empty, "/pool1/docker/data", path, Operation::Read)
             .expect("read falls through to allow");
-        let err = check_path(&empty, "/fast/docker/data", path, Operation::Mutate)
+        let err = check_path(&empty, "/pool1/docker/data", path, Operation::Mutate)
             .expect_err("mutation must be default-denied");
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
@@ -1430,12 +1511,12 @@ mod tests {
     /// path was denied.
     #[test]
     fn secret_path_is_refused_for_writes_too_not_only_reads() {
-        let guard = guard_allowing("/fast/docker/data");
+        let guard = guard_allowing("/pool1/docker/data");
         for op in [Operation::Mutate, Operation::Read, Operation::Enumerate] {
             let err = check_path(
                 &guard,
-                "/fast/docker/data",
-                "/fast/docker/data/authentik/secrets/postgres-password",
+                "/pool1/docker/data",
+                "/pool1/docker/data/authentik/secrets/postgres-password",
                 op,
             )
             .expect_err("a secret path must be refused for every operation");
@@ -1448,13 +1529,13 @@ mod tests {
     /// as a write, not merely as a read.
     #[test]
     fn well_known_secret_filenames_are_refused_for_writes() {
-        let guard = guard_allowing("/fast/docker/data");
+        let guard = guard_allowing("/pool1/docker/data");
         for path in [
-            "/fast/docker/data/traefik/acme.json",
-            "/fast/docker/data/app/.htpasswd",
-            "/fast/docker/data/app/tls/server.key",
+            "/pool1/docker/data/traefik/acme.json",
+            "/pool1/docker/data/app/.htpasswd",
+            "/pool1/docker/data/app/tls/server.key",
         ] {
-            let err = check_path(&guard, "/fast/docker/data", path, Operation::Mutate)
+            let err = check_path(&guard, "/pool1/docker/data", path, Operation::Mutate)
                 .expect_err("secret material must not be writable through the file tools");
             assert!(matches!(err, HlError::Denied { .. }), "{path}: {err:?}");
         }
@@ -1464,14 +1545,14 @@ mod tests {
     /// bypass must not break `secret_list`/`secret_set`.
     #[test]
     fn the_secret_area_check_admits_what_check_path_refuses() {
-        let guard = guard_allowing("/fast/docker/data");
-        let path = "/fast/docker/data/authentik/secrets/postgres-password";
-        check_path_in_secret_area(&guard, "/fast/docker/data", path, Operation::Mutate)
+        let guard = guard_allowing("/pool1/docker/data");
+        let path = "/pool1/docker/data/authentik/secrets/postgres-password";
+        check_path_in_secret_area(&guard, "/pool1/docker/data", path, Operation::Mutate)
             .expect("secret_set must still be able to write a secret");
         // Containment is not waived by the secret-area entry point.
         let err = check_path_in_secret_area(
             &guard,
-            "/fast/docker/data",
+            "/pool1/docker/data",
             "/etc/shadow",
             Operation::Mutate,
         )
@@ -1481,11 +1562,11 @@ mod tests {
 
     #[test]
     fn secret_path_is_refused_for_reads() {
-        let guard = guard_allowing("/fast/docker/data");
+        let guard = guard_allowing("/pool1/docker/data");
         let err = check_path(
             &guard,
-            "/fast/docker/data",
-            "/fast/docker/data/authentik/secrets/postgres-password",
+            "/pool1/docker/data",
+            "/pool1/docker/data/authentik/secrets/postgres-password",
             Operation::Read,
         )
         .expect_err("secret read must be refused");
@@ -1496,21 +1577,21 @@ mod tests {
 
     #[test]
     fn parent_traversal_is_rejected_not_resolved() {
-        let err = join_relative("/fast/docker/data/traefik", "../authentik/.env")
+        let err = join_relative("/pool1/docker/data/traefik", "../authentik/.env")
             .expect_err("'..' must be rejected");
         assert!(matches!(err, HlError::InvalidInput { .. }), "got: {err:?}");
     }
 
     #[test]
     fn absolute_relative_path_is_rejected() {
-        let err = join_relative("/fast/docker/data/traefik", "/etc/passwd")
+        let err = join_relative("/pool1/docker/data/traefik", "/etc/passwd")
             .expect_err("absolute path must be rejected");
         assert!(matches!(err, HlError::InvalidInput { .. }), "got: {err:?}");
     }
 
     #[test]
     fn dot_resolves_to_the_service_directory() {
-        let dir = "/fast/docker/data/traefik";
+        let dir = "/pool1/docker/data/traefik";
         assert_eq!(join_relative(dir, ".").unwrap(), dir);
         assert_eq!(join_relative(dir, "").unwrap(), dir);
         assert_eq!(

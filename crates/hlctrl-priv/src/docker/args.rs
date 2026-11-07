@@ -69,11 +69,7 @@ pub struct VolumeName(String);
 
 impl VolumeName {
     pub fn parse(s: &str) -> Option<Self> {
-        let mut chars = s.chars();
-        let ok = chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
-            && s.len() <= 255
-            && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '.' | '-'));
-        ok.then(|| Self(s.to_string()))
+        crate::proto::types::is_docker_object_name(s).then(|| Self(s.to_string()))
     }
 
     pub fn as_str(&self) -> &str {
@@ -82,6 +78,25 @@ impl VolumeName {
 }
 
 str_value!(VolumeName);
+
+/// A docker network name as `docker network ls` listed it:
+/// `[A-Za-z0-9][A-Za-z0-9_.-]*`, at most 255 bytes. Only built from docker's
+/// own enumeration (§10.1 rule 3); the compose file's spelling is a lookup
+/// key into it.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetworkName(String);
+
+impl NetworkName {
+    pub fn parse(s: &str) -> Option<Self> {
+        VolumeName::parse(s).map(|v| Self(v.0))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+str_value!(NetworkName);
 
 /// The name `compose.oneshot` gives its one-off container:
 /// `<project>-<service>-oneshot-<16 hex>`, the suffix drawn from
@@ -222,6 +237,8 @@ mod tests {
         assert!(ContainerId::parse(&"A".repeat(64)).is_none());
         assert!(ContainerId::parse(&"a".repeat(63)).is_none());
         assert!(VolumeName::parse("web_data").is_some());
+        assert!(NetworkName::parse("web_default").is_some());
+        assert!(NetworkName::parse("-x").is_none());
         for bad in ["", "-x", "a/b", "a b", "_x"] {
             assert!(VolumeName::parse(bad).is_none(), "{bad:?}");
         }

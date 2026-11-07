@@ -154,7 +154,7 @@ mod tests {
         )
         .await;
         let dir = format!("{CANNED_ROOT}/myapp");
-        assert_eq!(result.node, "charlie");
+        assert_eq!(result.node, "box4");
         assert_eq!(result.path, dir);
         assert_eq!(result.hidden_count, 0);
         assert!(!result.truncated);

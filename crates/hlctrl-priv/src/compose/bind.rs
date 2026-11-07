@@ -33,15 +33,18 @@
 //! 4. **Secrets and other projects (`floor:secret_dir`,
 //!    `floor:other_project`, `floor:scan_limit`).** The secrets floor stops
 //!    secret values from being returned to the caller through any helper op;
-//!    delivering a secret into a container is a different act, permitted from
-//!    any project, while binding a `secrets/` directory is not. File names
-//!    are not judged here: an `acme.json` or `*.key` in a bound directory is
-//!    the application's data.
+//!    delivering a secret into a container is a different act, permitted
+//!    from the project's own `secrets/` only, while binding a `secrets/`
+//!    directory is not permitted at all. File names are not judged here: an
+//!    `acme.json` or `*.key` in a bound directory is the application's data.
 //!    - `env_file`, `secret_file` and `config_file` deliver a file into a
-//!      container, and may name a regular file inside **any**
-//!      `<projects root>/<project>/secrets/`, reached with no symlink at all
+//!      container, and may name a regular file inside the project's **own**
+//!      `<project dir>/secrets/`, reached with no symlink at all
 //!      (`secrets_delivery`); an optional `env_file` (`required: false`) may
-//!      also be missing there.
+//!      also be missing there. Any other `secrets/` directory (another
+//!      project's, a nested project's, or one deeper in this project's tree)
+//!      is `floor:foreign_secret`: the scrub of exec and inspect output
+//!      covers the container's own project's `secrets/` only.
 //!    - `include_env_file` and `dotenv` are what compose interpolates from:
 //!      a value they supply can land in any rendered field, a host path
 //!      included, and host paths leave the helper. Inside a `secrets/`
@@ -60,7 +63,11 @@
 //!    context would upload it. `.dockerignore` is not consulted.
 //! 6. **Compose-read files.** `include` and `extends` must lie strictly inside
 //!    the project directory (`outside_project`): the helper reads them to
-//!    find what they in turn name. A raw-YAML value with `$` is
+//!    find what they in turn name. One that is not a plain local path (a
+//!    URL of any scheme, an scp-like `user@host:path`, any `:` or `@` in
+//!    its first component, [`super::extract::is_local_file_ref`]) is refused
+//!    before anything else (`remote_include`): compose would fetch it, and
+//!    the helper cannot. A raw-YAML value with `$` is
 //!    `interpolated`. The pre-check kinds (`compose_file`, `dotenv`) must be
 //!    regular files reached with no symlink (`symlink`, `not_regular_file`);
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
@@ -87,6 +94,23 @@
 //!    refusal is `socket_proxy_write_not_allowed` (a write-tier proxy's
 //!    socket, not opted in and not admitted by a profile), else the first
 //!    `read_only_required:<name>`, else `not_allowed`.
+//! 8. **Across paths.** A path rules 0–7 admit is still refused when it is
+//!    a writable mount (`volume_bind`, `volume_driver_opts`,
+//!    `volume_existing` without `:ro`) whose lexical or real path
+//!    - is or contains a file compose reads: a `-f` file, `.env`, or any
+//!      file the pre-check found ([`Scope::compose_read`]: `include`,
+//!      `extends`, `env_file`, `label_file`, include `env_file`), or an
+//!      `env_file` or `label_file` of the same check:
+//!      `writable_contains_compose_file`. Compose reads those files once for
+//!      the render the check judges and again for the verb, so a container
+//!      writing one could change what runs after the check;
+//!    - strictly contains another mount source of the same check (a mount,
+//!      or a `secret_file` or `config_file`, which compose bind-mounts):
+//!      `writable_contains_mount`. Docker mounts every source by path again
+//!      at each container start, a restart by its own restart policy
+//!      included, which no check can gate; this rule makes the source
+//!      unreplaceable from inside a container instead. Two mounts of the
+//!      same source are not refused (neither can replace the other).
 //!
 //! **Vetted socket proxy.** A service of the rendered config whose image is
 //! a recognized proxy and which nothing widens ([`super::proxy::candidate`]),
@@ -99,10 +123,11 @@
 //!
 //! **Whole-pool exception.** A mount (not a device) covered by a
 //! `contains_secrets` profile granted to this `project/service` skips
-//! three checks: the ancestor half of rule 3 (it may contain the project
-//! directory, though not be it or one of its files), the scan of rule 4 and
+//! four checks: the ancestor half of rule 3 (it may contain the project
+//! directory, though not be it or one of its files), the scan of rule 4,
 //! the check against other projects' `secrets/` directories beneath a
-//! directory of this project (it may contain `secrets/` directories). A
+//! directory of this project (it may contain `secrets/` directories) and
+//! rule 8 (it may contain other mounts' sources). A
 //! `read_only` profile does this for a read-only mount only; a profile that
 //! is not `read_only` does it for a read-write mount too, which lets that
 //! service write anywhere beneath the source, other projects' directories
@@ -144,6 +169,10 @@ pub struct Scope<'a> {
     /// project can lie inside another one's tree, so a directory of this
     /// project can contain it). No path may contain one, whatever its depth.
     pub secrets_dirs: &'a [NormPath],
+    /// The real paths of the files compose reads ([`compose_read`] of the
+    /// pre-check's paths): no writable mount may cover one (rule 8). Empty
+    /// for the pre-check itself, which judges no mounts.
+    pub compose_read: &'a [NormPath],
 }
 
 /// Where a path stands relative to the project directories `<root>/<dir>`,
@@ -195,6 +224,14 @@ fn placement(p: &NormPath, scope: &Scope<'_>) -> Placement {
     out
 }
 
+/// Whether `p` is the project's own `secrets/` directory (the top-level
+/// entry of its directory, named as [`SECRETS_DIR`] in any case, as the
+/// secret scan finds it) or inside it.
+fn in_own_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
+    strictly_beneath(p, scope.dir)
+        && p.components()[scope.dir.depth()].eq_ignore_ascii_case(SECRETS_DIR)
+}
+
 /// Join `path` to `base` and normalize `.` and `..` lexically, as compose's
 /// own `filepath.Join`/`Clean` does. `~` is root's home (`HOME=/root`).
 pub fn lexical(path: &str, base: &NormPath) -> Option<NormPath> {
@@ -223,6 +260,14 @@ pub fn lexical(path: &str, base: &NormPath) -> Option<NormPath> {
     }
     let s = format!("/{}", parts.join("/"));
     NormPath::parse(&s).ok()
+}
+
+/// Whether `hp` is an `include` or `extends` that is not a plain local path
+/// ([`super::extract::is_local_file_ref`]): compose's remote loaders (OCI,
+/// git over any scheme or scp-like `user@host:path`) would fetch it.
+fn is_remote_ref(hp: &HostPath) -> bool {
+    matches!(hp.kind, HostPathKind::Include | HostPathKind::Extends)
+        && !super::extract::is_local_file_ref(&hp.path)
 }
 
 fn strictly_beneath(p: &NormPath, base: &NormPath) -> bool {
@@ -403,6 +448,13 @@ fn judge(
         return Err(Fixed::ContainerRef.into());
     }
 
+    // A remote `include` or `extends` (an OCI artifact, a git URL) is fetched
+    // by compose itself: what it names cannot be pre-checked, and it can
+    // change between the render and the verb.
+    if is_remote_ref(hp) {
+        return Err(Fixed::RemoteInclude.into());
+    }
+
     // 1. Resolution. A device is a host path only when absolute: anything
     // else is a CDI name, which the content check judges (§10.10), and never
     // resolves beneath the project directory.
@@ -469,6 +521,12 @@ fn judge(
     let interpolation = matches!(kind, K::IncludeEnvFile | K::Dotenv);
     match placement(&lex, scope).max(placement(real, scope)) {
         Placement::Secrets if delivery => {
+            // Only the project's own `secrets/` is delivered: it is what the
+            // exec and inspect scrub covers, and another project's secrets
+            // are that project's.
+            if !both.iter().all(|p| in_own_secrets(p, scope)) {
+                return Err(Fixed::ForeignSecret.into());
+            }
             if canon.via_symlink {
                 return Err(Fixed::Symlink.into());
             }
@@ -613,6 +671,103 @@ fn judge(
     Err(Fixed::NotAllowed.into())
 }
 
+/// The mount kinds a container can write through.
+fn writable_mount(hp: &HostPath) -> bool {
+    use HostPathKind as K;
+    !hp.read_only
+        && matches!(
+            hp.kind,
+            K::VolumeBind | K::VolumeDriverOpts | K::VolumeExisting
+        )
+}
+
+/// The kinds docker mounts by host path at every container start (compose
+/// `secrets:` and `configs:` files are bind mounts).
+fn mounted_by_path(kind: HostPathKind) -> bool {
+    use HostPathKind as K;
+    matches!(
+        kind,
+        K::VolumeBind | K::VolumeDriverOpts | K::VolumeExisting | K::SecretFile | K::ConfigFile
+    )
+}
+
+/// The kinds compose itself reads to render the project and again for the
+/// verb: what the pre-check judges.
+fn read_by_compose(kind: HostPathKind) -> bool {
+    use HostPathKind as K;
+    matches!(
+        kind,
+        K::ComposeFile
+            | K::Dotenv
+            | K::EnvFile
+            | K::IncludeEnvFile
+            | K::LabelFile
+            | K::Include
+            | K::Extends
+    )
+}
+
+/// The real paths of the files among `paths` that compose reads (a path
+/// that cannot be resolved is refused by [`check`] and left out here), for
+/// [`Scope::compose_read`].
+pub fn compose_read(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> Vec<NormPath> {
+    paths
+        .iter()
+        .filter(|hp| read_by_compose(hp.kind))
+        .filter_map(|hp| resolve(scope, hp, fs))
+        .map(|(_, real)| real)
+        .collect()
+}
+
+/// Rule 8, across paths: a writable mount (`hp`, resolved as `own`) may
+/// cover no file compose reads ([`Scope::compose_read`], the `-f` files and
+/// `.env`, and those among `paths`, the rendered `env_file`s and
+/// `label_file`s):
+/// `writable_contains_compose_file`. Compose reads them once to render the
+/// config the check judges and again for the verb, so a container writing
+/// one could change what runs after the check. Nor may its source strictly
+/// contain another mount's source: `writable_contains_mount`. Docker
+/// resolves a source by path again at every start, its restart policy
+/// included, so a container that can write above another source could
+/// replace it with something else between the check and that start. A mount
+/// admitted by a `contains_secrets` profile is exempt, as it is from rule
+/// 3's ancestor half.
+fn writable_over(
+    scope: &Scope<'_>,
+    bind: &Bind,
+    (hp, own): (&HostPath, Option<&(NormPath, NormPath)>),
+    paths: &[HostPath],
+    resolved: &[Option<(NormPath, NormPath)>],
+    fs: &dyn HostFs,
+) -> Result<(), BindRule> {
+    let Some((lex, real)) = own else {
+        return Ok(());
+    };
+    if !writable_mount(hp)
+        || service_profile(scope, bind, hp, (lex, real), fs, |p| p.contains_secrets).is_some()
+    {
+        return Ok(());
+    }
+    let covers = |f: &NormPath| is_at_or_beneath(f, real) || is_at_or_beneath(f, lex);
+    let read_here = paths.iter().zip(resolved).any(|(other, res)| {
+        read_by_compose(other.kind) && res.as_ref().is_some_and(|(l, r)| covers(l) || covers(r))
+    });
+    if read_here || scope.compose_read.iter().any(covers) || scope.project_files.iter().any(covers)
+    {
+        return Err(Fixed::WritableContainsComposeFile.into());
+    }
+    let contains =
+        |(l, r): &(NormPath, NormPath)| strictly_beneath(r, real) || strictly_beneath(l, lex);
+    if paths
+        .iter()
+        .zip(resolved)
+        .any(|(other, res)| mounted_by_path(other.kind) && res.as_ref().is_some_and(contains))
+    {
+        return Err(Fixed::WritableContainsMount.into());
+    }
+    Ok(())
+}
+
 /// Judge every host path (§10.3) with no service facts, so no service is a
 /// vetted socket proxy. The pre-check's paths (compose files, `.env`,
 /// `env_file`, `include`, `extends`, `label_file`) are never mounts, so
@@ -637,9 +792,12 @@ pub fn check_with(
     fs: &dyn HostFs,
 ) -> Vec<HostPathReport> {
     let proxies = vetted_proxies(scope, paths, facts, fs);
+    let resolved: Vec<Option<(NormPath, NormPath)>> =
+        paths.iter().map(|hp| resolve(scope, hp, fs)).collect();
     paths
         .iter()
-        .map(|hp| {
+        .enumerate()
+        .map(|(i, hp)| {
             let shown = hp
                 .base
                 .as_deref()
@@ -648,9 +806,21 @@ pub fn check_with(
                 .and_then(|b| lexical(&hp.path, &b))
                 .filter(|_| !(hp.raw && hp.path.contains('$')))
                 .filter(|_| hp.kind != HostPathKind::VolumesFrom)
+                .filter(|_| !is_remote_ref(hp))
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
             let tier = hp.service.as_deref().and_then(|s| proxies.get(s).copied());
-            let (allowed, rule) = match judge(scope, bind, hp, tier, fs) {
+            let verdict = judge(scope, bind, hp, tier, fs).and_then(|ok| {
+                writable_over(
+                    scope,
+                    bind,
+                    (hp, resolved[i].as_ref()),
+                    paths,
+                    &resolved,
+                    fs,
+                )
+                .map(|()| ok)
+            });
+            let (allowed, rule) = match verdict {
                 Ok(r) => (true, r),
                 Err(r) => (false, r.id()),
             };

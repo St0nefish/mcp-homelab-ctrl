@@ -129,7 +129,7 @@ fs:
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!("skipping: root {name} did not open ({e})");
+                crate::test_require::skip(format!("root {name} did not open ({e})"));
                 return None;
             }
         };

@@ -424,16 +424,16 @@ mod tests {
     #[test]
     fn compose_target_new_builds_key() {
         let t = ComposeTarget::new(
-            "charlie",
+            "box4",
             "myapp",
-            "charlie.lan",
+            "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
         );
-        assert_eq!(t.key, "charlie/myapp");
-        assert_eq!(t.node, "charlie");
+        assert_eq!(t.key, "box4/myapp");
+        assert_eq!(t.node, "box4");
         assert_eq!(t.project, "myapp");
-        assert_eq!(t.ssh_host, "charlie.lan");
+        assert_eq!(t.ssh_host, "box4.lan");
         assert_eq!(t.ssh_user, "deploy");
         assert_eq!(t.compose_path, "/opt/myapp/docker-compose.yml");
     }

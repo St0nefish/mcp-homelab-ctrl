@@ -144,6 +144,10 @@ jobs:
         run: .gitea/scripts/crate-meta.sh
 
       # ── module: image ──
+      # The registry login goes to a job-local docker config, emptied by the last step.
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
+
       - name: Login to registry
         env:
           TOKEN: ${{ secrets.PACKAGE_REGISTRY_TOKEN }}
@@ -156,6 +160,10 @@ jobs:
           IMAGE: ${{ vars.REGISTRY }}/${{ vars.REGISTRY_OWNER || github.repository_owner }}/hlctrl-mcp
           COMMIT: ${{ steps.verify.outputs.commit }}
         run: .gitea/scripts/release-image.sh
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
       # ── end module ──
 
   notes:
@@ -192,6 +200,9 @@ jobs:
       - uses: actions/checkout@v4
         with:
           ref: ${{ needs.check.outputs.commit }}
+
+      - name: Use a job-local docker config
+        run: .gitea/scripts/docker-config.sh setup
 
       - name: Set up builder
         uses: docker/setup-buildx-action@v3
@@ -232,6 +243,10 @@ jobs:
             exit 1
           fi
           .gitea/scripts/retag-image.sh "${IMAGE}" "${DIGEST}" "${TAG}" latest
+
+      - name: Remove the registry credentials
+        if: always()
+        run: if [ -n "${DOCKER_CONFIG:-}" ]; then .gitea/scripts/docker-config.sh cleanup; fi
   # ── end module ──
 
   # ── module: crate ──

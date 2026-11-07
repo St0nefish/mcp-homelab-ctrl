@@ -65,6 +65,9 @@ const MIGRATIONS: &[&str] = &[
     "#,
     // 2: the OAuth client behind each audit row (NULL for any other principal).
     "ALTER TABLE audit ADD COLUMN client_id TEXT;",
+    // 3: the audit rows of each principal in id order, for the per-principal
+    // row cap (`audit::prune_rows`; the expression is `audit::OWNER`'s).
+    "CREATE INDEX audit_owner ON audit(coalesce(grant_id, principal_kind || ':' || principal), id);",
 ];
 
 /// The schema version this build migrates to.
@@ -333,7 +336,7 @@ mod tests {
         for t in ["audit", "grant_reports", "grants"] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
-        assert_eq!(SCHEMA_VERSION, 2);
+        assert_eq!(SCHEMA_VERSION, 3);
     }
 
     /// A fresh store enforces the schema's constraints: foreign keys are on,

@@ -130,13 +130,15 @@ impl Fx {
     fn build(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>, extra: &str) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
-            eprintln!("skipping: the fixture policy's peer_uid must not be 0");
+            crate::test_require::skip(
+                "the fixture policy's peer_uid must not be 0: run the test as an unprivileged uid",
+            );
             return None;
         }
         let shm = match tempfile::tempdir_in("/dev/shm") {
             Ok(d) => d,
             Err(e) => {
-                eprintln!("skipping: no /dev/shm for the lock directory ({e})");
+                crate::test_require::skip(format!("no /dev/shm for the lock directory ({e})"));
                 return None;
             }
         };
@@ -158,7 +160,7 @@ impl Fx {
         std::fs::write(t.join("proc/self/ns/mnt"), b"").unwrap();
         let dev = DevId::from_dev_t(std::fs::metadata(t).unwrap().dev());
 
-        // The fake zfs/zpool.
+        // The fake zfs/pool4.
         let log = t.join("argv.log");
         let mut script = format!(
             "#!/bin/sh\nfor a in \"$@\"; do printf '%s\\037' \"$a\" >> {log}; done\nprintf '\\n' >> {log}\ncase \"$*\" in\n",
@@ -200,13 +202,13 @@ fs:
         let roots = match Roots::open(&policy) {
             Ok(r) => r,
             Err((name, e)) => {
-                eprintln!("skipping: root {name} did not open ({e})");
+                crate::test_require::skip(format!("root {name} did not open ({e})"));
                 return None;
             }
         };
         let dirs = LockDirs::new(shm.path().join("locks"), shm.path().join("holders"));
         if let Err(e) = dirs.check() {
-            eprintln!("skipping: {e}");
+            crate::test_require::skip(&e);
             return None;
         }
         let locker = Locker::new(dirs);

@@ -3,8 +3,21 @@
 use serde_json::json;
 
 use super::*;
-use crate::compose::extract::rendered;
+use crate::compose::extract::Rendered;
 use crate::policy::load::parse_policy;
+
+/// The rendered config, every image in it as if the helper pinned it (what
+/// `full_check` finds for a service whose image a run pinned).
+fn rendered(
+    bytes: &[u8],
+    project: &str,
+) -> Result<Rendered, crate::compose::extract::ExtractError> {
+    let mut r = crate::compose::extract::rendered(bytes, project)?;
+    for f in r.facts.values_mut() {
+        f.image_pinned = f.image.clone();
+    }
+    Ok(r)
+}
 
 fn policy() -> Compose {
     let yaml = r#"
@@ -12,7 +25,7 @@ version: 1
 peer_uid: 991
 roots:
   docker:
-    path: /fast/docker
+    path: /pool1/docker
     projects: true
 compose:
   grants:
@@ -736,4 +749,240 @@ fn listed_devices_are_scoped_to_the_service_and_its_image() {
         verdicts("box", json!({"infer": wrong})),
         want("capability:image_mismatch")
     );
+}
+
+/// A grant's pin admits nothing unless the image qualifies: the helper
+/// pinned the run to its registry digest, and the project builds no image of
+/// its repository. An unpinned service, or a build of its repository
+/// anywhere in the project, is `capability:image_unverified`; a service the
+/// helper pinned is matched by the name it pinned from.
+#[test]
+fn a_pin_admits_only_an_image_the_helper_pinned() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /pool1/docker
+    projects: true
+compose:
+  grants:
+    net/vpn:
+      image: ghcr.io/example/relay:1
+      host_network: true
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let got = |cfg: serde_json::Value, pinned: Option<&str>| -> Vec<(String, bool, String)> {
+        let mut r = crate::compose::extract::rendered(cfg.to_string().as_bytes(), "net").unwrap();
+        for f in r.facts.values_mut() {
+            f.image_pinned = pinned.map(str::to_string);
+        }
+        check(&ProjectName::parse("net").unwrap(), &compose, &r.facts)
+            .into_iter()
+            .filter(|r| r.service.as_deref() == Some("vpn"))
+            .map(|r| (r.path, r.allowed, r.rule))
+            .collect()
+    };
+    let vpn = json!({"image": "ghcr.io/example/relay:1", "network_mode": "host"});
+    let alone = json!({"services": {"vpn": vpn}});
+    let one = |allowed: bool, rule: &str| {
+        vec![("network_mode:host".to_string(), allowed, rule.to_string())]
+    };
+    let pin = Some("ghcr.io/example/relay:1");
+    assert_eq!(got(alone.clone(), pin), one(true, GRANTED));
+    assert_eq!(
+        got(alone.clone(), None),
+        one(false, "capability:image_unverified")
+    );
+    // The render shows the digest the helper pinned; the grant is matched
+    // by the name it was pinned from.
+    let digest = format!("ghcr.io/example/relay@sha256:{}", "a".repeat(64));
+    let pinned = json!({"services": {"vpn": {"image": digest, "network_mode": "host"}}});
+    assert_eq!(got(pinned.clone(), pin), one(true, GRANTED));
+    assert_eq!(
+        got(pinned.clone(), None),
+        one(false, "capability:image_mismatch")
+    );
+    assert_eq!(
+        got(pinned, Some("ghcr.io/example/relay:2")),
+        one(false, "capability:image_mismatch")
+    );
+    // Another service builds an image of the pinned repository.
+    let built = json!({"services": {"vpn": vpn, "b": {"image": "x:1",
+        "build": {"context": ".", "tags": ["ghcr.io/example/relay:dev"]}}}});
+    assert_eq!(got(built, pin), one(false, "capability:image_unverified"));
+}
+
+/// A privileged lifecycle hook needs the service's `privileged` grant.
+#[test]
+fn a_privileged_hook_needs_the_privileged_grant() {
+    let svc = json!({"image": "x", "post_start": [{"command": ["x"], "privileged": true}],
+                     "pre_stop": [{"command": ["y"]}]});
+    assert_eq!(
+        verdicts("web", json!({"app": svc.clone()})),
+        [v(
+            "app",
+            "post_start[0].privileged",
+            "capability:privileged"
+        )]
+    );
+    assert_eq!(
+        verdicts("mon", json!({"agent": svc})),
+        [v("agent", "post_start[0].privileged", GRANTED)]
+    );
+}
+
+/// An attachment to the `host` network is judged as `network_mode: host`.
+#[test]
+fn a_host_network_attachment_needs_the_host_network_grant() {
+    let cfg = |svc: &str| {
+        json!({
+            "services": {svc: {"image": "x", "networks": {"hostnet": null}}},
+            "networks": {"hostnet": {"name": "host", "external": true}}
+        })
+    };
+    for (project, svc, rule) in [
+        ("web", "app", "capability:host_network"),
+        ("net", "side", GRANTED),
+    ] {
+        let r = rendered(cfg(svc).to_string().as_bytes(), project).unwrap();
+        let got: Vec<(String, String)> =
+            check(&ProjectName::parse(project).unwrap(), &policy(), &r.facts)
+                .into_iter()
+                .map(|r| (r.path, r.rule))
+                .collect();
+        assert_eq!(got, [("network_mode:host".to_string(), rule.to_string())]);
+    }
+}
+
+/// A volume that is not the project's own is admitted only by the
+/// service's grant naming it, under the grant's image pin.
+#[test]
+fn a_foreign_volume_needs_a_grant_naming_it() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /pool1/docker
+    projects: true
+compose:
+  grants:
+    media/app:
+      volumes: [library]
+    media/pinned:
+      image: ghcr.io/example/x:1
+      volumes: [library]
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let cfg = json!({"services": {"app": {"image": "x"}, "pinned": {"image": "ghcr.io/example/x:1"},
+                                   "other": {"image": "x"}}});
+    let r = rendered(cfg.to_string().as_bytes(), "media").unwrap();
+    let foreign = |service: &str, name: &str, refusal| ForeignVolume {
+        service: service.into(),
+        name: name.into(),
+        read_only: false,
+        refusal,
+    };
+    let got: Vec<(String, String, String)> = volumes(
+        &ProjectName::parse("media").unwrap(),
+        &compose,
+        &r.facts,
+        &[
+            foreign("app", "library", Fixed::UnownedVolume),
+            foreign("app", "db_data", Fixed::OtherProjectVolume),
+            foreign("other", "library", Fixed::UnownedVolume),
+            foreign("pinned", "library", Fixed::OtherProjectVolume),
+        ],
+    )
+    .into_iter()
+    .map(|r| {
+        assert_eq!(r.kind, HostPathKind::VolumeExisting);
+        (r.service.unwrap(), r.path, r.rule)
+    })
+    .collect();
+    assert_eq!(
+        got,
+        [
+            v("app", "library", GRANTED),
+            v("app", "db_data", "other_project_volume"),
+            v("other", "library", "unowned_volume"),
+            v("pinned", "library", GRANTED),
+        ]
+    );
+}
+
+/// `annotations`, a logging driver or option that leaves the node, and an
+/// OOM exemption are each refused unless the service's grant sets the
+/// matching flag; a local log with harmless options and a non-negative
+/// `oom_score_adj` are no capability.
+#[test]
+fn annotations_logging_and_oom_need_a_grant() {
+    let yaml = r#"
+version: 1
+peer_uid: 991
+roots:
+  docker:
+    path: /pool1/docker
+    projects: true
+compose:
+  grants:
+    web/granted:
+      annotations: true
+      logging: true
+      oom: true
+"#;
+    let compose = parse_policy(yaml).unwrap().compose().clone();
+    let svc = json!({
+        "image": "x",
+        "annotations": {"cdi.k8s.io/x": "nvidia.com/gpu=0"},
+        "logging": {"driver": "syslog", "options": {"syslog-address": "unix:///run/x"}},
+        "oom_score_adj": -1000,
+        "oom_kill_disable": true
+    });
+    let local = json!({
+        "image": "x",
+        "logging": {"driver": "json-file", "options": {"max-size": "10m", "mode": "non-blocking",
+                                                       "fluentd-address": "x:1"}},
+        "oom_score_adj": 500
+    });
+    let journal = json!({"image": "x", "annotations": ["a.b=c"],
+                         "logging": {"options": {"tag": "x", "gelf-address": "udp://x"}}});
+    let cfg =
+        json!({"services": {"plain": svc, "granted": svc, "local": local, "journal": journal}});
+    let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+    let got: Vec<(String, String, String)> =
+        check(&ProjectName::parse("web").unwrap(), &compose, &r.facts)
+            .into_iter()
+            .map(|r| (r.service.unwrap(), r.path, r.rule))
+            .collect();
+    let refused = |s: &str| {
+        vec![
+            v(s, "annotations:cdi.k8s.io/x", "capability:annotations"),
+            v(s, "logging.driver:syslog", "capability:logging"),
+            v(s, "oom_score_adj:-1000", "capability:oom"),
+            v(s, "oom_kill_disable", "capability:oom"),
+        ]
+    };
+    let mut want = Vec::new();
+    want.extend(
+        refused("granted")
+            .into_iter()
+            .map(|(s, p, _)| (s, p, GRANTED.to_string())),
+    );
+    want.extend([
+        v("journal", "annotations:a.b", "capability:annotations"),
+        v(
+            "journal",
+            "logging.options.gelf-address",
+            "capability:logging",
+        ),
+        v(
+            "local",
+            "logging.options.fluentd-address",
+            "capability:logging",
+        ),
+    ]);
+    want.extend(refused("plain"));
+    assert_eq!(got, want);
 }

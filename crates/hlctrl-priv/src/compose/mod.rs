@@ -11,12 +11,14 @@
 //!   docker-socket proxy.
 //! - [`content`] — the compose content check (§10.10): container
 //!   capabilities a service sets, against the node's `compose.grants`.
+//! - [`keys`] — the rendered keys the checks judge or know to be harmless;
+//!   any other is refused (`unjudged_key`).
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
 //! every `env_file`, `include` and `extends` file itself, following symlinks,
 //! before it does anything else (§10.2 "What compose itself reads"). The
-//! container-creating verbs then also render the config and judge every
+//! verbs that create or start containers then also render the config and judge every
 //! host path and every service's capabilities in it ([`full_check`]).
 
 pub mod bind;
@@ -24,6 +26,8 @@ pub mod content;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
+pub mod image;
+pub mod keys;
 pub mod project;
 pub mod proxy;
 pub mod redact;
@@ -78,6 +82,7 @@ impl Opened<'_> {
             project_files: &self.project_files,
             projects_roots: &self.projects_roots,
             secrets_dirs: &self.secrets_dirs,
+            compose_read: &[],
         }
     }
 }
@@ -170,6 +175,11 @@ pub struct Precheck {
     pub reports: Vec<HostPathReport>,
     /// A compose file the helper could not parse as YAML.
     pub yaml_error: Option<String>,
+    /// The real path of every file the pre-check found compose reading
+    /// (`-f` files, `.env`, `include`, `extends`, `env_file`, `label_file`
+    /// and include `env_file`s): the full check refuses a writable mount
+    /// over any of them (§10.3 rule 8).
+    pub read_files: Vec<NormPath>,
 }
 
 impl Precheck {
@@ -179,12 +189,13 @@ impl Precheck {
 
     /// The refusal a compose invocation fails with: `bind_denied` for any
     /// path violation, else `validation_failed` for a compose file the
-    /// helper could not read or parse.
+    /// helper could not read or parse. Otherwise the files compose reads
+    /// ([`Self::read_files`]), for [`full_check`].
     ///
     /// # Errors
     ///
     /// As described.
-    pub fn into_result(self) -> Result<(), HelperError> {
+    pub fn into_result(self) -> Result<Vec<NormPath>, HelperError> {
         let v = bind::violations(&self.reports);
         if !v.is_empty() {
             return Err(bind::denied(v));
@@ -194,7 +205,7 @@ impl Precheck {
                 format!("a compose file cannot be checked: {e}"),
                 &e,
             )),
-            None => Ok(()),
+            None => Ok(self.read_files),
         }
     }
 }
@@ -234,15 +245,13 @@ pub fn precheck(
         read_project_file(o, &rel).map_err(|e| e.message)
     });
     paths.append(&mut refs);
-    let reports = dedup(bind::check(
-        &o.scope(),
-        rt.policy.bind(),
-        &paths,
-        &RealHostFs,
-    ));
+    let scope = o.scope();
+    let reports = dedup(bind::check(&scope, rt.policy.bind(), &paths, &RealHostFs));
+    let read_files = bind::compose_read(&scope, &paths, &RealHostFs);
     Ok(Precheck {
         reports,
         yaml_error,
+        read_files,
     })
 }
 
@@ -376,7 +385,7 @@ impl CandidateDir {
         let mut rnd = [0u8; 8];
         getrandom::fill(&mut rnd).map_err(|e| HelperError::internal(format!("getrandom: {e}")))?;
         let name = format!(
-            "compose-{}",
+            "{CANDIDATE_PREFIX}{}",
             rnd.iter().map(|b| format!("{b:02x}")).collect::<String>()
         );
         rustix::fs::mkdirat(&base, name.as_str(), Mode::from_raw_mode(0o700))
@@ -429,6 +438,75 @@ pub enum Files<'a> {
     Real,
     /// Copies, as `/proc/self/fd/N/<name>`.
     Copy(&'a CandidateDir),
+    /// The project's own files, then the helper's image-pin override
+    /// ([`image::override_file`]) as `/proc/self/fd/N/<name>`.
+    Pinned(&'a CandidateDir),
+}
+
+impl<'a> Files<'a> {
+    /// The project's own files, plus the run's pin override when it has one.
+    pub fn with_pins(pins: Option<&'a CandidateDir>) -> Self {
+        pins.map_or(Files::Real, Files::Pinned)
+    }
+}
+
+/// The file name of a run's image-pin override in its [`CandidateDir`].
+pub const PIN_FILE: &str = "hlctrl-image-pins.yml";
+
+/// The production runtime directory: [`runtime_dir`] under
+/// [`LockDirs::system`](crate::lock::LockDirs::system).
+pub const SYSTEM_RUNTIME_DIR: &str = "/run/hlctrl-priv";
+
+/// The prefix of a [`CandidateDir`]'s name; 16 lowercase hex digits follow.
+const CANDIDATE_PREFIX: &str = "compose-";
+
+/// Whether the `config_files` label entries `files` end in the helper's own
+/// pin override ([`PIN_FILE`]), which compose records like every `-f` file
+/// of a pinned run ([`Files::Pinned`]). `docker::parse::ps` drops it from
+/// the label as read, so the label names the project's real files only.
+///
+/// Recognized structurally, never by name alone: it is the **last** entry,
+/// at least one other entry precedes it, its final component is
+/// [`PIN_FILE`], and its parent is `/proc/self/fd/<decimal>` (the path the
+/// helper passes) or `<SYSTEM_RUNTIME_DIR>/compose-<16 lowercase hex>` (the
+/// same directory with the fd link resolved). Any other shape is kept, and
+/// the project locator then refuses an entry outside the project directory.
+pub fn ends_in_pin_override(files: &[String]) -> bool {
+    let [_, .., last] = files else {
+        return false;
+    };
+    let Some(parent) = last
+        .strip_suffix(PIN_FILE)
+        .and_then(|p| p.strip_suffix('/'))
+    else {
+        return false;
+    };
+    if let Some(fd) = parent.strip_prefix("/proc/self/fd/") {
+        return !fd.is_empty()
+            && fd.bytes().all(|b| b.is_ascii_digit())
+            && (fd == "0" || !fd.starts_with('0'));
+    }
+    parent
+        .strip_prefix(SYSTEM_RUNTIME_DIR)
+        .and_then(|p| p.strip_prefix('/'))
+        .and_then(|p| p.strip_prefix(CANDIDATE_PREFIX))
+        .is_some_and(|h| h.len() == 16 && h.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// The helper-private directory candidate copies and pin overrides are
+/// created in: the lock directory's parent (`/run/hlctrl-priv/` in
+/// production).
+///
+/// # Errors
+///
+/// `internal` when the lock directory has no parent.
+pub fn runtime_dir(rt: &Runtime) -> Result<std::path::PathBuf, HelperError> {
+    rt.locker
+        .dirs()
+        .locks
+        .parent()
+        .map(Path::to_path_buf)
+        .ok_or_else(|| HelperError::internal("the lock directory has no parent"))
 }
 
 /// `$DOCKER compose [--progress json] -p <p> --project-directory . -f <f>…`,
@@ -474,19 +552,17 @@ fn compose_cmd_with<'a>(
         .opt("-p", &o.project.name)
         .map_err(argv_err)?
         .lits(&["--project-directory", "."]);
-    match files {
-        Files::Real => {
-            for f in &o.project.files {
-                c = c.opt("-f", &ComposeFileArg(f.clone())).map_err(argv_err)?;
-            }
+    if matches!(files, Files::Real | Files::Pinned(_)) {
+        for f in &o.project.files {
+            c = c.opt("-f", &ComposeFileArg(f.clone())).map_err(argv_err)?;
         }
-        Files::Copy(cd) => {
-            for f in &cd.files {
-                c = c
-                    .lit("-f")
-                    .fd_child(cd.dir.as_fd(), &ComposeFileArg(f.clone()))
-                    .map_err(argv_err)?;
-            }
+    }
+    if let Files::Copy(cd) | Files::Pinned(cd) = files {
+        for f in &cd.files {
+            c = c
+                .lit("-f")
+                .fd_child(cd.dir.as_fd(), &ComposeFileArg(f.clone()))
+                .map_err(argv_err)?;
         }
     }
     Ok(c.cwd(o.dir.as_fd()))
@@ -609,6 +685,108 @@ pub fn services(
     Ok(Ok(text.lines().map(str::to_string).collect()))
 }
 
+/// `compose … [--profile <p>…] config --hash *`: each rendered service's
+/// config hash, as compose computes it for the
+/// `com.docker.compose.config-hash` label of the containers it creates, or
+/// compose's stderr when it refused the project.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for output that does not parse.
+pub fn config_hashes(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    files: &Files<'_>,
+    profiles: &[ProfileName],
+) -> Result<Result<BTreeMap<String, String>, String>, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let c = with_profiles(compose_cmd(program, o, files, false)?, profiles)?
+        .lits(&["config", "--hash", "*"]);
+    let out = docker::capture(&c)?;
+    if !out.status().success() {
+        return Ok(Err(redacted_stderr(&out)));
+    }
+    let text = std::str::from_utf8(out.stdout_bytes())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    parse_config_hashes(text).map(Ok)
+}
+
+/// `<service> <hash>` per line.
+fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperError> {
+    text.lines()
+        .filter(|l| !l.is_empty())
+        .map(|l| {
+            l.split_once(' ')
+                .filter(|(s, h)| !s.is_empty() && !h.is_empty() && !h.contains(' '))
+                .map(|(s, h)| (s.to_string(), h.to_string()))
+                .ok_or_else(|| {
+                    HelperError::internal(format!("compose printed a config hash line {l:?}"))
+                        .with("reason", "unparsable_output")
+                })
+        })
+        .collect()
+}
+
+/// The containers `start` or `restart` would start that compose created
+/// from another config than the one judged (§10.3 "Bind sources at every
+/// start"): a container of a rendered service (one of `services` when the
+/// run is limited to some; not a `compose run` one-off) whose
+/// `com.docker.compose.config-hash` label differs from the service's hash
+/// in `hashes`. A container of a service the render does not hold (a
+/// profile not enabled, an orphan) is one compose does not start, and is
+/// not listed. Reports are `stale_container`, kind `capability`, path
+/// `container:<name>`.
+pub fn stale_containers(
+    hashes: &BTreeMap<String, String>,
+    containers: &[docker::parse::ContainerHash],
+    services: Option<&BTreeSet<String>>,
+) -> Vec<HostPathReport> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    containers
+        .iter()
+        .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
+        .filter(|c| services.is_none_or(|s| s.contains(&c.service)))
+        .filter_map(|c| {
+            let want = hashes.get(&c.service)?;
+            (want != &c.config_hash).then(|| HostPathReport {
+                service: Some(c.service.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("container:{}", c.names),
+                read_only: false,
+                allowed: false,
+                rule: Fixed::StaleContainer.id().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// `services` and every service they depend on, transitively, in the
+/// rendered config: what `docker compose start <service>…` starts. Every
+/// `depends_on` edge counts, `required: false` ones included (an optional
+/// dependency the render holds is started too). A dependency the render does
+/// not hold is kept by name; no container of it is judged.
+///
+/// # Errors
+///
+/// `internal` for a render that does not parse.
+pub fn dependency_closure(
+    rendered: &[u8],
+    services: &[crate::proto::types::ServiceName],
+) -> Result<BTreeSet<String>, HelperError> {
+    let graph = parse_service_graph(rendered)?;
+    let mut out = BTreeSet::new();
+    let mut todo: Vec<String> = services.iter().map(|s| s.as_str().to_string()).collect();
+    while let Some(s) = todo.pop() {
+        if !out.insert(s.clone()) {
+            continue;
+        }
+        if let Some(n) = graph.get(&s) {
+            todo.extend(n.depends_on.iter().chain(&n.optional).cloned());
+        }
+    }
+    Ok(out)
+}
+
 /// One service of a [`ServiceGraph`].
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct ServiceNode {
@@ -721,9 +899,342 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
     Ok(out)
 }
 
-/// The rendered config's services and every host path's verdict, including
-/// named volumes that already exist with bind options (`volume_existing`),
-/// followed by every service capability's verdict ([`content::check`]).
+/// What the named volumes a project mounts already are on the node:
+/// each existing one's driver and options judged ([`extract::volume_opts`];
+/// a bind becomes a `volume_existing` host path, anything unjudged a
+/// `volume_driver` refusal), and each one that is not the project's own
+/// ([`content::ForeignVolume`]): it exists labelled with another compose
+/// project, or exists with no compose project label, or is external and
+/// does not exist.
+#[derive(Debug, Default)]
+pub struct ExistingVolumes {
+    pub host_paths: Vec<HostPath>,
+    pub refused: Vec<HostPathReport>,
+    pub foreign: Vec<content::ForeignVolume>,
+}
+
+/// Judge `uses` against the volumes docker reports (`existing`, inspected).
+pub fn existing_volumes(
+    project: &str,
+    uses: &[extract::NamedVolumeUse],
+    existing: &[docker::parse::VolumeInfo],
+) -> ExistingVolumes {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    let mut out = ExistingVolumes::default();
+    for u in uses {
+        let Some(info) = existing.iter().find(|i| i.name == u.name) else {
+            // Compose creates a missing non-external volume, labelled with
+            // this project; a missing external one is not this project's.
+            if u.external {
+                out.foreign.push(content::ForeignVolume {
+                    service: u.service.clone(),
+                    name: u.name.clone(),
+                    read_only: u.read_only,
+                    refusal: Fixed::UnownedVolume,
+                });
+            }
+            continue;
+        };
+        match extract::volume_opts(Some(&info.driver), Ok(info.options.as_ref())) {
+            extract::VolumeOpts::Plain | extract::VolumeOpts::Tmpfs => {}
+            extract::VolumeOpts::Bind { device, read_only } => out.host_paths.push(HostPath::new(
+                Some(&u.service),
+                HostPathKind::VolumeExisting,
+                &device,
+                u.read_only || read_only,
+            )),
+            extract::VolumeOpts::Unjudged(what) => out.refused.push(HostPathReport {
+                service: Some(u.service.clone()),
+                kind: HostPathKind::VolumeExisting,
+                path: format!("{}:{what}", u.name),
+                read_only: u.read_only,
+                allowed: false,
+                rule: Fixed::VolumeDriver.id().to_string(),
+            }),
+        }
+        let refusal = match info.compose_project() {
+            Some(p) if p == project => continue,
+            Some(_) => Fixed::OtherProjectVolume,
+            None => Fixed::UnownedVolume,
+        };
+        out.foreign.push(content::ForeignVolume {
+            service: u.service.clone(),
+            name: u.name.clone(),
+            read_only: u.read_only,
+            refusal,
+        });
+    }
+    out
+}
+
+/// Judge the networks the project's services attach to against the networks
+/// docker reports (`existing`, inspected): a missing non-external one is
+/// created by compose, labelled with this project, and needs nothing; a
+/// missing external one is `unowned_network`; an existing one is
+/// `network_driver` unless its driver is `bridge` and its options are the
+/// harmless bridge ones ([`keys::NET_DRIVER_OPTS`]), else
+/// `other_project_network` when labelled with another compose project, else
+/// `unowned_network` when it has no compose project label.
+pub fn existing_networks(
+    project: &str,
+    uses: &[extract::NamedNetworkUse],
+    existing: &[docker::NetworkInfo],
+) -> Vec<content::ForeignNetwork> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    let mut out = Vec::new();
+    for u in uses {
+        let foreign = |what: String, refusal| content::ForeignNetwork {
+            service: u.service.clone(),
+            name: u.name.clone(),
+            what,
+            refusal,
+        };
+        let Some(info) = existing.iter().find(|i| i.name == u.name) else {
+            if u.external {
+                out.push(foreign(String::new(), Fixed::UnownedNetwork));
+            }
+            continue;
+        };
+        if info.driver != "bridge" {
+            out.push(foreign(
+                format!("driver={}", info.driver),
+                Fixed::NetworkDriver,
+            ));
+            continue;
+        }
+        let odd_option = info
+            .options
+            .iter()
+            .flatten()
+            .any(|(k, _)| !keys::NET_DRIVER_OPTS.contains(&k.as_str()));
+        if odd_option {
+            out.push(foreign("driver_opts".into(), Fixed::NetworkDriver));
+            continue;
+        }
+        match info.compose_project() {
+            Some(p) if p == project => {}
+            Some(_) => out.push(foreign(String::new(), Fixed::OtherProjectNetwork)),
+            None => out.push(foreign(String::new(), Fixed::UnownedNetwork)),
+        }
+    }
+    out
+}
+
+/// The `socket_proxy_unverified` refusal: a service whose image is a
+/// recognized socket proxy ([`proxy::image_kind`]) that does not qualify
+/// ([`image::qualifies`]) and that has a mount refused. It is no vetted
+/// proxy (§10.3); this says why beside the mount's own refusal.
+fn unverified_proxies(
+    facts: &BTreeMap<String, extract::ServiceFacts>,
+    reports: &[HostPathReport],
+) -> Vec<HostPathReport> {
+    use crate::proto::docker_ops::FixedBindRule as Fixed;
+    facts
+        .iter()
+        .filter_map(|(svc, f)| {
+            let image = f.image.as_deref()?;
+            proxy::image_kind(image)?;
+            if image::qualifies(f) {
+                return None;
+            }
+            let refused_mount = reports.iter().any(|r| {
+                r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
+            });
+            refused_mount.then(|| HostPathReport {
+                service: Some(svc.clone()),
+                kind: HostPathKind::Capability,
+                path: format!("image:{image}"),
+                read_only: false,
+                allowed: false,
+                rule: Fixed::SocketProxyUnverified.id().to_string(),
+            })
+        })
+        .collect()
+}
+
+/// The services of a render whose image the helper pins for a run
+/// ([`image`]), each with the image the project names: a recognized socket
+/// proxy's, and one a grant pins and the service runs as written. A service
+/// that runs an image of a repository the project builds is not pinned (it
+/// never qualifies), nor is one whose image is no
+/// [`ImageRef`](crate::proto::docker_ops::ImageRef).
+pub fn pin_candidates(
+    rt: &Runtime,
+    project: &crate::proto::types::ProjectName,
+    facts: &BTreeMap<String, extract::ServiceFacts>,
+) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
+    let compose = rt.policy.compose();
+    let mut out = BTreeMap::new();
+    for (svc, f) in facts {
+        let Some(name) = f.image.as_deref() else {
+            continue;
+        };
+        let pinned = crate::proto::types::ServiceName::parse(svc)
+            .ok()
+            .and_then(|s| compose.grant(project, &s))
+            .and_then(|g| g.image.as_deref())
+            == Some(name);
+        if f.image_built || !(pinned || proxy::image_kind(name).is_some()) {
+            continue;
+        }
+        if let Ok(r) = crate::proto::docker_ops::ImageRef::parse(name) {
+            out.insert(svc.clone(), r);
+        }
+    }
+    out
+}
+
+/// The pins a check that runs nothing judges by ([`image::Pin::predicted`]).
+pub fn predicted_pins(
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+) -> image::Pins {
+    candidates
+        .iter()
+        .map(|(svc, r)| (svc.clone(), image::Pin::predicted(r.as_str())))
+        .collect()
+}
+
+/// The limit name of an image pull budget overrun (`limit_exceeded`). The
+/// budget is all the `docker pull`s of one run's pins ([`pull_pins`]) together,
+/// the policy's `compose.pull_budget_secs`
+/// ([`crate::policy::Compose::pull_budget`]). They run under the project's
+/// exclusive lock, before the verb; a one-shot's own timeout covers its `run`
+/// only.
+pub const PULL_BUDGET_LIMIT: &str = "image_pull_budget_ms";
+
+/// `docker pull -- <name>`, once per image of `candidates`, all within one
+/// `budget` (the policy's pull budget for a run): each service pinned to
+/// `<repository>@<digest>`, the digest the registry served in that pull
+/// ([`image::pull_digest`]).
+///
+/// # Errors
+///
+/// Fails closed: `command_failed` (reason `image_pull_failed`, with the
+/// image and docker's redacted stderr) for a pull that fails; `internal`
+/// (reason `image_pull_digest`) for one that prints no digest, more than one,
+/// or another than the name pins; `limit_exceeded` (limit
+/// [`PULL_BUDGET_LIMIT`], with the image) when the pulls outrun `budget`;
+/// `unavailable`, `limit_exceeded` for an output cap.
+pub fn pull_pins(
+    rt: &Runtime,
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    budget: std::time::Duration,
+) -> Result<image::Pins, HelperError> {
+    let program = docker::docker(&rt.programs)?;
+    let deadline = std::time::Instant::now() + budget;
+    let mut digests: BTreeMap<&str, String> = BTreeMap::new();
+    let mut pins = image::Pins::new();
+    for (svc, r) in candidates {
+        let name = r.as_str();
+        if !digests.contains_key(name) {
+            let left = deadline.saturating_duration_since(std::time::Instant::now());
+            digests.insert(name, pull_digest(program, r, left, budget)?);
+        }
+        let pinned = image::pinned_reference(name, &digests[name]);
+        crate::proto::docker_ops::ImageRef::parse(&pinned).map_err(|e| {
+            HelperError::internal(format!("the pinned reference {pinned:?} is invalid: {e}"))
+        })?;
+        pins.insert(
+            svc.clone(),
+            image::Pin {
+                from: name.to_string(),
+                image: pinned,
+            },
+        );
+    }
+    Ok(pins)
+}
+
+/// One `docker pull -- <r>`, killed after `left` (what remains of the run's
+/// `budget`): the registry digest it printed.
+fn pull_digest(
+    program: &ResolvedProgram,
+    r: &crate::proto::docker_ops::ImageRef,
+    left: std::time::Duration,
+    budget: std::time::Duration,
+) -> Result<String, HelperError> {
+    let name = r.as_str();
+    let overrun = || {
+        let ms = u64::try_from(budget.as_millis()).unwrap_or(u64::MAX);
+        HelperError::limit_exceeded(PULL_BUDGET_LIMIT, ms, ms).with("image", name)
+    };
+    if left.is_zero() {
+        return Err(overrun());
+    }
+    let c = docker::cmd(program)
+        .lit("pull")
+        .end_of_options()
+        .arg(r)
+        .map_err(argv_err)?;
+    let limits = crate::exec::CaptureLimits {
+        timeout: left,
+        ..crate::exec::CaptureLimits::default()
+    };
+    let out = c.capture(&limits).map_err(|e| match e {
+        crate::exec::ExecError::Timeout { .. } => overrun(),
+        e => HelperError::from(e),
+    })?;
+    let stderr = redacted_stderr(&out);
+    let out = out.success().map_err(|e| {
+        HelperError::from(e)
+            .with("reason", "image_pull_failed")
+            .with("image", name)
+            .with("stderr", stderr)
+    })?;
+    let refused = |m: String| {
+        HelperError::internal(m)
+            .with("reason", "image_pull_digest")
+            .with("image", name)
+    };
+    let text = String::from_utf8_lossy(out.stdout_bytes());
+    let digest = image::pull_digest(&text).map_err(|e| {
+        refused(format!(
+            "docker pull of {name} printed {}",
+            match e {
+                image::DigestError::Missing => "no registry digest",
+                image::DigestError::Ambiguous => "more than one registry digest",
+            }
+        ))
+    })?;
+    if let Some(named) = image::named_digest(name)
+        && named != digest
+    {
+        return Err(refused(format!(
+            "docker pull of {name} resolved to {digest}"
+        )));
+    }
+    Ok(digest)
+}
+
+/// A run's image pins applied: `None` when it has none; otherwise the
+/// override file ([`image::override_file`]) in a fresh helper-private
+/// [`CandidateDir`] (mode 0700, the file 0600, root's), removed on drop.
+///
+/// # Errors
+///
+/// As [`CandidateDir::create`].
+pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>, HelperError> {
+    if pins.is_empty() {
+        return Ok(None);
+    }
+    CandidateDir::create(
+        &runtime_dir(rt)?,
+        vec![(PIN_FILE.to_string(), image::override_file(pins))],
+    )
+    .map(Some)
+}
+
+/// The rendered config's services and every verdict on it: each host path's
+/// (the bind check), including named volumes that already exist with bind
+/// options (`volume_existing`); every service capability's
+/// ([`content::check`]); the volumes that are not the project's own
+/// ([`content::volumes`]) and the existing networks that are not its own
+/// plain bridges ([`content::networks`]); whether each image a socket proxy or a
+/// grant's pin needs is pinned (`pins`, [`image::apply`]); and what is refused
+/// whatever the policy
+/// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
+/// the files the pre-check found compose reading ([`Precheck::read_files`]);
+/// no writable mount may cover one.
 ///
 /// # Errors
 ///
@@ -733,36 +1244,66 @@ pub fn full_check(
     rt: &Runtime,
     o: &Opened<'_>,
     rendered: &[u8],
+    read_files: &[NormPath],
+    pins: &image::Pins,
 ) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
-    let r = extract::rendered(rendered, o.project.name.as_str())
+    let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    image::apply(&mut r.facts, pins);
     let mut paths = r.host_paths;
+    let mut existing = ExistingVolumes::default();
     if !r.named_volumes.is_empty() {
-        let existing = docker::volume_names(&rt.programs)?;
-        let used: Vec<&docker::args::VolumeName> = existing
+        let names = docker::volume_names(&rt.programs)?;
+        let used: Vec<&docker::args::VolumeName> = names
             .iter()
             .filter(|v| r.named_volumes.iter().any(|u| u.name == v.as_str()))
             .collect();
-        for info in docker::volume_inspect(&rt.programs, &used)? {
-            let Some((device, ro)) = info.options.as_ref().and_then(extract::bound_device) else {
-                continue;
-            };
-            for u in r.named_volumes.iter().filter(|u| u.name == info.name) {
-                paths.push(HostPath::new(
-                    Some(&u.service),
-                    HostPathKind::VolumeExisting,
-                    &device,
-                    u.read_only || ro,
-                ));
-            }
-        }
+        let infos = docker::volume_inspect(&rt.programs, &used)?;
+        existing = existing_volumes(o.project.name.as_str(), &r.named_volumes, &infos);
+        paths.append(&mut existing.host_paths);
     }
-    let mut reports = bind::check_with(&o.scope(), rt.policy.bind(), &paths, &r.facts, &RealHostFs);
+    let scope = bind::Scope {
+        compose_read: read_files,
+        ..o.scope()
+    };
+    let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
+    let unverified = unverified_proxies(&r.facts, &reports);
+    reports.extend(unverified);
     reports.extend(content::check(
         &o.project.name,
         rt.policy.compose(),
         &r.facts,
     ));
+    reports.extend(content::volumes(
+        &o.project.name,
+        rt.policy.compose(),
+        &r.facts,
+        &existing.foreign,
+    ));
+    reports.extend(existing.refused);
+    if !r.named_networks.is_empty() {
+        let names = docker::network_names(&rt.programs)?;
+        let used: Vec<&docker::args::NetworkName> = names
+            .iter()
+            .filter(|n| r.named_networks.iter().any(|u| u.name == n.as_str()))
+            .collect();
+        let infos = docker::network_inspect(&rt.programs, &used)?;
+        let foreign = existing_networks(o.project.name.as_str(), &r.named_networks, &infos);
+        reports.extend(content::networks(
+            &o.project.name,
+            rt.policy.compose(),
+            &r.facts,
+            &foreign,
+        ));
+    }
+    reports.extend(r.refused.into_iter().map(|x| HostPathReport {
+        service: x.service,
+        kind: x.kind,
+        path: x.path,
+        read_only: false,
+        allowed: false,
+        rule: x.rule.id().to_string(),
+    }));
     Ok((r.services, dedup(reports)))
 }
 
@@ -875,6 +1416,90 @@ mod tests {
         assert_eq!(tool.optional, ["opt"]);
         assert_eq!(tool.profiles, [ProfileName::parse("tools").unwrap()]);
         assert!(g["opt"].optional.is_empty() && g["opt"].depends_on.is_empty());
+    }
+
+    fn hashed(service: &str, oneoff: &str, hash: &str) -> docker::parse::ContainerHash {
+        docker::parse::ContainerHash {
+            names: format!("web-{service}-1"),
+            service: service.into(),
+            oneoff: oneoff.into(),
+            config_hash: hash.into(),
+        }
+    }
+
+    /// A container whose recorded hash differs from its service's rendered
+    /// one is stale; a one-off, a container of a service not rendered, and
+    /// one of a service the run does not name are not judged.
+    #[test]
+    fn a_container_created_from_another_config_is_stale() {
+        let hashes = parse_config_hashes("app aaa\ndb bbb\n").unwrap();
+        let containers = [
+            hashed("app", "False", "aaa"),
+            hashed("db", "False", "old"),
+            hashed("app", "True", "old"),
+            hashed("gone", "False", "x"),
+        ];
+        let got: Vec<(String, String)> = stale_containers(&hashes, &containers, None)
+            .into_iter()
+            .map(|r| (r.path, r.rule))
+            .collect();
+        assert_eq!(
+            got,
+            [(
+                "container:web-db-1".to_string(),
+                "stale_container".to_string()
+            )]
+        );
+        let app: BTreeSet<String> = ["app".to_string()].into();
+        assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
+        assert!(parse_config_hashes("app\n").is_err());
+        assert!(parse_config_hashes("app a b\n").is_err());
+    }
+
+    /// `start <service>` starts what it depends on, transitively and
+    /// optional edges included: a stale dependency of a named service is
+    /// judged, an unrelated one is not.
+    #[test]
+    fn a_named_start_judges_the_dependency_closure() {
+        let rendered = br#"{"services": {
+            "app": {"depends_on": {"db": {"condition": "service_started"}}},
+            "db": {"depends_on": {"vol": {"condition": "service_started", "required": false}}},
+            "vol": {}, "other": {}}}"#;
+        let app = [crate::proto::types::ServiceName::parse("app").unwrap()];
+        let closure = dependency_closure(rendered, &app).unwrap();
+        assert_eq!(
+            closure.iter().map(String::as_str).collect::<Vec<_>>(),
+            ["app", "db", "vol"]
+        );
+        let hashes = parse_config_hashes("app a\ndb b\nvol v\nother o\n").unwrap();
+        let containers = [
+            hashed("app", "False", "a"),
+            hashed("db", "False", "b"),
+            hashed("vol", "False", "old"),
+            hashed("other", "False", "old"),
+        ];
+        let got: Vec<String> = stale_containers(&hashes, &containers, Some(&closure))
+            .into_iter()
+            .map(|r| r.path)
+            .collect();
+        assert_eq!(got, ["container:web-vol-1"]);
+    }
+
+    /// The resolved form of the pin override's path is the production
+    /// runtime directory's.
+    #[test]
+    fn the_system_runtime_dir_is_the_lock_dirs_parent() {
+        let locks = crate::lock::LockDirs::system().locks;
+        assert_eq!(locks.parent(), Some(Path::new(SYSTEM_RUNTIME_DIR)));
+        let v = |s: &[&str]| s.iter().map(|x| (*x).to_string()).collect::<Vec<_>>();
+        assert!(ends_in_pin_override(&v(&[
+            "/a/compose.yml",
+            &format!("/proc/self/fd/0/{PIN_FILE}")
+        ])));
+        assert!(!ends_in_pin_override(&v(&[&format!(
+            "/proc/self/fd/3/{PIN_FILE}"
+        )])));
+        assert!(!ends_in_pin_override(&[]));
     }
 
     /// An unknown YAML tag in an included file stops the check.

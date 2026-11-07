@@ -37,6 +37,11 @@ pub mod limits {
     pub const EXEC_OUTPUT_DEFAULT: u32 = 1024 * 1024;
     /// The largest `docker.exec` `max_output_bytes` a request may ask for.
     pub const EXEC_OUTPUT_MAX: u32 = 16 * 1024 * 1024;
+    /// How long a `docker.logs` child may run (a `--follow` one included).
+    pub const LOGS_TIMEOUT_SECS: u64 = 120;
+    /// The most bytes (streams 1 and 2 together) a `docker.logs` child may
+    /// write before it is killed.
+    pub const LOGS_OUTPUT_MAX: usize = 16 * 1024 * 1024;
     /// A session closes after this long with no request (§4.2).
     pub const SESSION_IDLE: std::time::Duration = std::time::Duration::from_secs(600);
     /// Once a request line has started, it must be complete within this

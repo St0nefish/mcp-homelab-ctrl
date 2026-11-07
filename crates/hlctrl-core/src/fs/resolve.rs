@@ -958,23 +958,23 @@ mod tests {
 
     #[tokio::test]
     async fn named_node_accepts_a_replica_pool_that_is_not_its_docker_root() {
-        let mut entry = zfs_node("charlie-host");
-        entry.docker_root = Some("/fast/docker".into());
-        let inv = inv_with(vec![("charlie", entry)]);
-        let charlie = node(&["fast", "zpool"]);
+        let mut entry = zfs_node("box4-host");
+        entry.docker_root = Some("/pool1/docker".into());
+        let inv = inv_with(vec![("box4", entry)]);
+        let box4 = node(&["pool1", "pool4"]);
         let node = resolve_pool_on_node(
             &inv,
-            &hosts(&[("charlie-host", &charlie)]),
+            &hosts(&[("box4-host", &box4)]),
             "deployer",
-            Some("charlie"),
-            "zpool",
+            Some("box4"),
+            "pool4",
             Capability::Datasets,
         )
         .await
-        .expect("zpool is on charlie");
-        assert_eq!(node, "charlie");
+        .expect("pool4 is on box4");
+        assert_eq!(node, "box4");
         assert_eq!(
-            charlie.methods(),
+            box4.methods(),
             vec![Method::ZfsPools],
             "only the named node is asked"
         );
@@ -982,22 +982,22 @@ mod tests {
 
     #[tokio::test]
     async fn named_node_without_the_pool_is_not_found() {
-        let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let charlie = node(&["fast"]);
+        let inv = inv_with(vec![("box4", zfs_node("box4-host"))]);
+        let box4 = node(&["pool1"]);
         let err = resolve_pool_on_node(
             &inv,
-            &hosts(&[("charlie-host", &charlie)]),
+            &hosts(&[("box4-host", &box4)]),
             "deployer",
-            Some("charlie"),
-            "zpool",
+            Some("box4"),
+            "pool4",
             Capability::Datasets,
         )
         .await
-        .expect_err("no zpool on charlie");
+        .expect_err("no pool4 on box4");
         match err {
             HlError::NotFound { message, .. } => {
                 assert!(
-                    message.contains("charlie") && message.contains("zpool"),
+                    message.contains("box4") && message.contains("pool4"),
                     "{message}"
                 )
             }
@@ -1007,14 +1007,14 @@ mod tests {
 
     #[tokio::test]
     async fn named_node_that_is_down_is_unreachable_not_not_found() {
-        let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let runner = Hosts::with_down(&FakeHelper::new(), &["charlie-host"]);
+        let inv = inv_with(vec![("box4", zfs_node("box4-host"))]);
+        let runner = Hosts::with_down(&FakeHelper::new(), &["box4-host"]);
         let err = resolve_pool_on_node(
             &inv,
             &runner,
             "deployer",
-            Some("charlie"),
-            "zpool",
+            Some("box4"),
+            "pool4",
             Capability::Datasets,
         )
         .await
@@ -1025,16 +1025,16 @@ mod tests {
     #[tokio::test]
     async fn named_node_is_checked_before_any_call() {
         let inv = inv_with(vec![
-            ("charlie", zfs_node("charlie-host")),
+            ("box4", zfs_node("box4-host")),
             ("desk", btrfs_node("desk-host")),
         ]);
-        let (charlie, desk) = (node(&["zpool"]), node(&["zpool"]));
-        let runner = hosts(&[("charlie-host", &charlie), ("desk-host", &desk)]);
+        let (box4, desk) = (node(&["pool4"]), node(&["pool4"]));
+        let runner = hosts(&[("box4-host", &box4), ("desk-host", &desk)]);
         for (node, pool) in [
-            ("nope", "zpool"),
-            ("desk", "zpool"),
-            ("at*", "zpool"),
-            ("charlie", "z?"),
+            ("nope", "pool4"),
+            ("desk", "pool4"),
+            ("bo*", "pool4"),
+            ("box4", "z?"),
         ] {
             let err = resolve_pool_on_node(
                 &inv,
@@ -1056,24 +1056,24 @@ mod tests {
                 "{node}/{pool}: {err:?}"
             );
         }
-        assert!(untouched(&[&charlie, &desk]));
+        assert!(untouched(&[&box4, &desk]));
     }
 
     #[tokio::test]
     async fn without_a_node_it_resolves_by_pool() {
-        let inv = inv_with(vec![("charlie", zfs_node("charlie-host"))]);
-        let charlie = node(&["zpool"]);
+        let inv = inv_with(vec![("box4", zfs_node("box4-host"))]);
+        let box4 = node(&["pool4"]);
         let node = resolve_pool_on_node(
             &inv,
-            &hosts(&[("charlie-host", &charlie)]),
+            &hosts(&[("box4-host", &box4)]),
             "deployer",
             None,
-            "zpool",
+            "pool4",
             Capability::Datasets,
         )
         .await
         .unwrap();
-        assert_eq!(node, "charlie");
+        assert_eq!(node, "box4");
     }
 
     // ---- resolve_pool_on_node without a node: every candidate must answer ----
@@ -1225,9 +1225,9 @@ mod tests {
 
     // ---- the node policy ----
 
-    /// A one-node inventory, its node at `charlie-host`.
-    fn charlie() -> Inventory {
-        inv_with(vec![("charlie", zfs_node("charlie-host"))])
+    /// A one-node inventory, its node at `box4-host`.
+    fn box4() -> Inventory {
+        inv_with(vec![("box4", zfs_node("box4-host"))])
     }
 
     #[tokio::test]
@@ -1255,8 +1255,8 @@ mod tests {
             })
         });
         let err = resolve_pool_on_node(
-            &charlie(),
-            &hosts(&[("charlie-host", &h)]),
+            &box4(),
+            &hosts(&[("box4-host", &h)]),
             "d",
             None,
             "tank",
@@ -1277,10 +1277,10 @@ mod tests {
                 ..Default::default()
             },
         ));
-        let runner = hosts(&[("charlie-host", &h)]);
-        for node in [Some("charlie"), None] {
+        let runner = hosts(&[("box4-host", &h)]);
+        for node in [Some("box4"), None] {
             let err = resolve_pool_on_node(
-                &charlie(),
+                &box4(),
                 &runner,
                 "deployer",
                 node,
@@ -1302,10 +1302,10 @@ mod tests {
     #[tokio::test]
     async fn a_destroy_target_is_validated_before_any_call() {
         let h = node_with(&["tank"], &["tank"]);
-        let runner = hosts(&[("charlie-host", &h)]);
+        let runner = hosts(&[("box4-host", &h)]);
         for (dataset, node) in [
             ("tank/*", None),
-            ("tank/a", Some("at*")),
+            ("tank/a", Some("bo*")),
             ("", None),
             ("/tank/a", None),
             ("tank/../x", None),
@@ -1314,7 +1314,7 @@ mod tests {
         ] {
             // (`ZfsManager` is not `Debug`, so `expect_err` is not available.)
             let err = resolve_destroy_target(
-                &charlie(),
+                &box4(),
                 &runner,
                 "deployer",
                 dataset,
@@ -1331,7 +1331,7 @@ mod tests {
             );
         }
         let err = resolve_destroy_target(
-            &charlie(),
+            &box4(),
             &runner,
             "deployer",
             "tank/a",
@@ -1350,9 +1350,9 @@ mod tests {
         use crate::fs::guard::Operation;
 
         let h = node_with(&["tank/app"], &["tank"]);
-        let runner = hosts(&[("charlie-host", &h)]);
+        let runner = hosts(&[("box4-host", &h)]);
         let (name, mgr, node) = resolve_destroy_target(
-            &charlie(),
+            &box4(),
             &runner,
             "deployer",
             "tank/app/db",
@@ -1363,7 +1363,7 @@ mod tests {
         .unwrap();
         assert_eq!(
             (name.to_string(), node.as_str()),
-            ("tank/app/db".into(), "charlie")
+            ("tank/app/db".into(), "box4")
         );
         let may = |dataset: &str| {
             mgr.guard()
@@ -1404,9 +1404,9 @@ mod tests {
             }
             Ok(ZfsListResult { rows, hidden: 0 })
         });
-        let runner = hosts(&[("charlie-host", &h)]);
+        let runner = hosts(&[("box4-host", &h)]);
         let (_, mgr, node) = resolve_destroy_target(
-            &charlie(),
+            &box4(),
             &runner,
             "deployer",
             "tank",

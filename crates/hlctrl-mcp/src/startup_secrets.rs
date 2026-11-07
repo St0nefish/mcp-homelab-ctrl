@@ -354,7 +354,7 @@ mod tests {
         move |name| map.get(name).cloned()
     }
 
-    const REF: &str = "op://alpha/gitea/state-token";
+    const REF: &str = "op://vault/gitea/state-token";
 
     // ---- the plan: one source per secret, parsed references ---------------
 
@@ -486,7 +486,7 @@ mod tests {
             ("HL_STATE_TOKEN_OP_REF", REF),
             (
                 "HL_CONFIG_WEBHOOK_SECRET_OP_REF",
-                "op://alpha/gitea/webhook",
+                "op://vault/gitea/webhook",
             ),
         ]);
         let fetched = plan

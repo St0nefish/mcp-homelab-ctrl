@@ -220,11 +220,11 @@ mod tests {
             .await
             .unwrap();
             let entry = testing::inventory(CANNED_ROOT, filesystem)
-                .get("charlie")
+                .get("box4")
                 .unwrap()
                 .clone();
             let mut session = h
-                .client("charlie")
+                .client("box4")
                 .session(
                     vec![r.project_lock().unwrap()],
                     0,

@@ -511,7 +511,7 @@ fn owned_cause(
 /// # Unit-test note
 /// `openssh::Error` variants wrap `std::io::Error` and are `#[non_exhaustive]`
 /// with private constructors — they **cannot be constructed in unit tests**.
-/// This classifier is validated by the CI VM integration job (real charlie node)
+/// This classifier is validated by the CI VM integration job (real box4 node)
 /// rather than offline unit tests.
 pub fn classify_openssh_error(host: &str, e: &openssh::Error) -> SshError {
     match e {
@@ -1011,21 +1011,18 @@ mod tests {
     fn connection_error_keeps_the_underlying_cause() {
         let outer = Outer(std::io::Error::new(
             std::io::ErrorKind::ConnectionAborted,
-            "ssh: Could not resolve hostname charlie: Name or service not known",
+            "ssh: Could not resolve hostname box4: Name or service not known",
         ));
-        let e = connection_error("charlie", &outer);
+        let e = connection_error("box4", &outer);
         match &e {
             SshError::Connection { node, message, .. } => {
-                assert_eq!(node, "charlie");
+                assert_eq!(node, "box4");
                 assert_eq!(message, "failed to connect to the remote host");
             }
             other => panic!("expected Connection; got: {other:?}"),
         }
         let shown = error_chain(&e);
-        assert!(
-            shown.contains("Could not resolve hostname charlie"),
-            "{shown}"
-        );
+        assert!(shown.contains("Could not resolve hostname box4"), "{shown}");
         // The io::Error's kind survives, so a caller need not grep the text.
         use std::error::Error as _;
         let kind = e
@@ -1973,5 +1970,5 @@ mod tests {
     // `#[non_exhaustive]`, making them impossible to construct in unit tests
     // without a live SSH connection.  The classify_openssh_error function is
     // therefore validated exclusively by the CI VM integration job
-    // (real charlie node) rather than offline unit tests.
+    // (real box4 node) rather than offline unit tests.
 }

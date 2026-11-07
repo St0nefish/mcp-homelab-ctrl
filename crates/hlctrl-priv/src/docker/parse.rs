@@ -10,7 +10,7 @@ use std::collections::BTreeMap;
 
 use serde::Deserialize;
 
-use super::args::{ContainerId, VolumeName};
+use super::args::{ContainerId, NetworkName, VolumeName};
 use crate::proto::docker_ops::{
     ComposePsRow, ContainerDetail, ContainerInspect, ContainerRow, DETAIL_HEALTH_LOG_MAX,
     DETAIL_LIST_MAX, DETAIL_VALUE_MAX, DetailHealth, DetailMount, DetailNetwork, DetailState,
@@ -28,6 +28,16 @@ pub const PS_FORMAT: &str = concat!(
     r#""working_dir":{{json (.Label "com.docker.compose.project.working_dir")}},"#,
     r#""config_files":{{json (.Label "com.docker.compose.project.config_files")}},"#,
     r#""created":{{json .CreatedAt}}}"#
+);
+
+/// `docker ps --format` for the config-hash comparison of `start` and
+/// `restart`: each container's names and its compose service, one-off and
+/// config-hash labels.
+pub const CONFIG_HASH_FORMAT: &str = concat!(
+    r#"{"names":{{json .Names}},"#,
+    r#""service":{{json (.Label "com.docker.compose.service")}},"#,
+    r#""oneoff":{{json (.Label "com.docker.compose.oneoff")}},"#,
+    r#""config_hash":{{json (.Label "com.docker.compose.config-hash")}}}"#
 );
 
 /// `docker inspect --type container --format`: the fixed subset
@@ -78,9 +88,14 @@ pub const IMAGE_FORMAT: &str = concat!(
 /// `docker volume ls --format`: each name as a JSON string.
 pub const VOLUME_LS_FORMAT: &str = "{{json .Name}}";
 
+/// `docker network ls --format`: each name as a JSON string.
+pub const NETWORK_LS_FORMAT: &str = "{{json .Name}}";
+
+/// `docker network inspect --format`.
+pub const NETWORK_INSPECT_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}},"labels":{{json .Labels}}}"#;
+
 /// `docker volume inspect --format`.
-pub const VOLUME_INSPECT_FORMAT: &str =
-    r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}}}"#;
+pub const VOLUME_INSPECT_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"options":{{json .Options}},"labels":{{json .Labels}}}"#;
 
 /// `--format '{{json .}}'` for `image ls` and `system df`.
 pub const JSON_ROW: &str = "{{json .}}";
@@ -217,8 +232,14 @@ pub fn ps(bytes: &[u8]) -> Result<Vec<PsEntry>, ParseError> {
                 project: non_empty(l.project),
                 service: non_empty(l.service),
                 working_dir: non_empty(l.working_dir),
-                config_files: non_empty(l.config_files)
-                    .map(|c| c.split(',').map(str::to_string).collect()),
+                config_files: non_empty(l.config_files).map(|c| {
+                    let mut files: Vec<String> = c.split(',').map(str::to_string).collect();
+                    // A pinned run's own override is no project file.
+                    if crate::compose::ends_in_pin_override(&files) {
+                        files.pop();
+                    }
+                    files
+                }),
                 ports: l
                     .ports
                     .split(", ")
@@ -966,13 +987,29 @@ pub fn volume_names(bytes: &[u8]) -> Result<Vec<VolumeName>, ParseError> {
         .collect()
 }
 
-/// An existing volume's options (`docker volume inspect`).
+/// An existing volume's driver, options and labels (`docker volume
+/// inspect`).
 #[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
 pub struct VolumeInfo {
     pub name: String,
     pub driver: String,
     #[serde(default)]
     pub options: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+/// The label compose marks a volume it created with, naming its project.
+pub const COMPOSE_PROJECT_LABEL: &str = "com.docker.compose.project";
+
+impl VolumeInfo {
+    /// The compose project that created the volume, by its label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .as_ref()?
+            .get(COMPOSE_PROJECT_LABEL)
+            .map(String::as_str)
+    }
 }
 
 /// Parse `docker volume inspect --format VOLUME_INSPECT_FORMAT`.
@@ -982,6 +1019,78 @@ pub struct VolumeInfo {
 /// [`ParseError`].
 pub fn volume_inspect(bytes: &[u8]) -> Result<Vec<VolumeInfo>, ParseError> {
     json_lines("docker volume inspect", bytes)
+}
+
+/// One container of a compose project, as [`CONFIG_HASH_FORMAT`] renders
+/// it: the config hash compose recorded when it created the container.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct ContainerHash {
+    /// `.Names`, comma-separated as docker prints them.
+    pub names: String,
+    pub service: String,
+    /// `True` for a `compose run` one-off container.
+    pub oneoff: String,
+    pub config_hash: String,
+}
+
+/// Parse `docker ps --format CONFIG_HASH_FORMAT` output.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn container_hashes(bytes: &[u8]) -> Result<Vec<ContainerHash>, ParseError> {
+    json_lines("docker ps", bytes)
+}
+
+/// Parse `docker network ls --format NETWORK_LS_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that is not a JSON string or not a valid name.
+pub fn network_names(bytes: &[u8]) -> Result<Vec<NetworkName>, ParseError> {
+    let names: Vec<String> = json_lines("docker network ls", bytes)?;
+    names
+        .into_iter()
+        .enumerate()
+        .map(|(i, n)| {
+            NetworkName::parse(&n).ok_or_else(|| ParseError {
+                what: "docker network ls",
+                line: i + 1,
+                detail: "not a network name".into(),
+            })
+        })
+        .collect()
+}
+
+/// An existing network's driver, options and labels (`docker network
+/// inspect`).
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct NetworkInfo {
+    pub name: String,
+    pub driver: String,
+    #[serde(default)]
+    pub options: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    pub labels: Option<BTreeMap<String, String>>,
+}
+
+impl NetworkInfo {
+    /// The compose project that created the network, by its label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .as_ref()?
+            .get(COMPOSE_PROJECT_LABEL)
+            .map(String::as_str)
+    }
+}
+
+/// Parse `docker network inspect --format NETWORK_INSPECT_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn network_inspect(bytes: &[u8]) -> Result<Vec<NetworkInfo>, ParseError> {
+    json_lines("docker network inspect", bytes)
 }
 
 #[derive(Deserialize)]
@@ -1036,7 +1145,7 @@ mod tests {
     fn ps_rows() {
         let out = format!(
             concat!(
-                r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up 2 hours","image":"nginx:1","ports":"0.0.0.0:80->80/tcp, :::80->80/tcp","project":"web","service":"web","working_dir":"/fast/docker/web","config_files":"/fast/docker/web/compose.yml,/fast/docker/web/override.yml"}}"#,
+                r#"{{"id":"{a}","names":"web-1","state":"running","status":"Up 2 hours","image":"nginx:1","ports":"0.0.0.0:80->80/tcp, :::80->80/tcp","project":"web","service":"web","working_dir":"/pool1/docker/web","config_files":"/pool1/docker/web/compose.yml,/pool1/docker/web/override.yml"}}"#,
                 "\n",
                 r#"{{"id":"{b}","names":"solo,x/alias","state":"exited","status":"Exited (0)","image":"busybox","ports":"","project":"","service":"","working_dir":"","config_files":""}}"#,
                 "\n"
@@ -1053,8 +1162,8 @@ mod tests {
         assert_eq!(
             w.config_files.as_deref().unwrap(),
             [
-                "/fast/docker/web/compose.yml",
-                "/fast/docker/web/override.yml"
+                "/pool1/docker/web/compose.yml",
+                "/pool1/docker/web/override.yml"
             ]
         );
         let s = &rows[1];
@@ -1062,6 +1171,63 @@ mod tests {
         assert_eq!(s.row.project, None);
         assert!(s.row.ports.is_empty());
         assert!(ps(b"").unwrap().is_empty());
+    }
+
+    /// The helper's pin override is dropped from `config_files` only as the
+    /// trailing entry after a real one; any other shape is kept.
+    #[test]
+    fn ps_drops_the_trailing_pin_override_only() {
+        let pin = crate::compose::PIN_FILE;
+        let row = |files: &str| {
+            let line = format!(
+                r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"p","service":"s","working_dir":"/srv/p","config_files":"{files}"}}"#,
+                a = id('a')
+            ) + "\n";
+            ps(line.as_bytes()).unwrap().remove(0).row.config_files
+        };
+        let files = |v: &[&str]| Some(v.iter().map(|s| (*s).to_string()).collect::<Vec<_>>());
+        assert_eq!(
+            row(&format!(
+                "/srv/p/compose.yml,/srv/p/o.yml,/proc/self/fd/7/{pin}"
+            )),
+            files(&["/srv/p/compose.yml", "/srv/p/o.yml"])
+        );
+        let resolved = format!("/run/hlctrl-priv/compose-0123456789abcdef/{pin}");
+        assert_eq!(
+            row(&format!("/srv/p/compose.yml,{resolved}")),
+            files(&["/srv/p/compose.yml"])
+        );
+        // Not last: kept.
+        let mid = format!("/srv/p/compose.yml,/proc/self/fd/7/{pin},/srv/p/o.yml");
+        assert_eq!(
+            row(&mid),
+            files(&[
+                "/srv/p/compose.yml",
+                &format!("/proc/self/fd/7/{pin}"),
+                "/srv/p/o.yml"
+            ])
+        );
+        // The only entry: kept.
+        let only = format!("/proc/self/fd/7/{pin}");
+        assert_eq!(row(&only), files(&[only.as_str()]));
+        // Not the pin file's shape: kept.
+        for other in [
+            format!("/proc/self/fd/x7/{pin}"),
+            format!("/proc/self/fd/07/{pin}"),
+            format!("/proc/self/fd//{pin}"),
+            format!("/proc/self/fd/7/a/{pin}"),
+            "/proc/self/fd/7/other.yml".to_string(),
+            format!("/srv/p/{pin}"),
+            format!("/run/hlctrl-priv/compose-0123456789ABCDEF/{pin}"),
+            format!("/run/hlctrl-priv/compose-0123/{pin}"),
+            format!("/run/hlctrl-priv/x/compose-0123456789abcdef/{pin}"),
+        ] {
+            assert_eq!(
+                row(&format!("/srv/p/compose.yml,{other}")),
+                files(&["/srv/p/compose.yml", other.as_str()]),
+                "{other}"
+            );
+        }
     }
 
     #[test]
@@ -1506,13 +1672,38 @@ mod tests {
         assert_eq!(v.len(), 2);
         assert!(volume_names(b"\"-bad\"\n").is_err());
         let i = volume_inspect(
-            br#"{"name":"web_data","driver":"local","options":{"device":"/srv/data","o":"bind","type":"none"}}
-{"name":"other","driver":"local","options":null}
+            br#"{"name":"web_data","driver":"local","options":{"device":"/srv/data","o":"bind","type":"none"},"labels":{"com.docker.compose.project":"web"}}
+{"name":"other","driver":"local","options":null,"labels":null}
 "#,
         )
         .unwrap();
         assert_eq!(i[0].options.as_ref().unwrap()["device"], "/srv/data");
+        assert_eq!(i[0].compose_project(), Some("web"));
+        let n = network_inspect(
+            concat!(
+                r#"{"name":"web_default","driver":"bridge","options":{},"labels":{"com.docker.compose.project":"web"}}"#,
+                "\n",
+                r#"{"name":"lan","driver":"macvlan","options":{"parent":"eth0"},"labels":null}"#,
+                "\n"
+            )
+            .as_bytes(),
+        )
+        .unwrap();
+        assert_eq!(n[0].compose_project(), Some("web"));
+        assert_eq!(
+            (n[1].driver.as_str(), n[1].compose_project()),
+            ("macvlan", None)
+        );
+        assert_eq!(
+            network_names(b"\"web_default\"\n\"bridge\"\n").unwrap(),
+            [
+                NetworkName::parse("web_default").unwrap(),
+                NetworkName::parse("bridge").unwrap()
+            ]
+        );
+        assert!(network_names(b"\"-x\"\n").is_err());
         assert_eq!(i[1].options, None);
+        assert_eq!(i[1].compose_project(), None);
     }
 
     #[test]

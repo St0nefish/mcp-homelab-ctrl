@@ -270,7 +270,7 @@ mod tests {
     #[test]
     fn mode_serializes_as_octal_string() {
         let meta = FileMeta {
-            path: "/fast/docker/data/traefik/compose.yaml".into(),
+            path: "/pool1/docker/data/traefik/compose.yaml".into(),
             kind: EntryKind::File,
             size: Some(42),
             mtime: 1_700_000_000,

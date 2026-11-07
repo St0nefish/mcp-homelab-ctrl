@@ -152,7 +152,7 @@ mod tests {
         let mut app = Router::new().fallback_service(service);
         if with_middleware {
             // The wiring the server uses, not the layer on its own.
-            app = crate::observe_mcp_router(app);
+            app = crate::session_gone_router(app);
         }
         let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
             .await

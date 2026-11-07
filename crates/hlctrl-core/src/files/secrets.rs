@@ -1404,8 +1404,8 @@ mod tests {
 
     #[test]
     fn secret_directory_is_denied_at_any_depth() {
-        assert!(read_denied("/fast/docker/data/authentik/secrets/pg-pass").is_some());
-        assert!(read_denied("/fast/docker/data/app/secrets/nested/token").is_some());
+        assert!(read_denied("/pool1/docker/data/authentik/secrets/pg-pass").is_some());
+        assert!(read_denied("/pool1/docker/data/app/secrets/nested/token").is_some());
     }
 
     /// Each refusal names the helper's floor rule, so the controller's
@@ -1413,7 +1413,7 @@ mod tests {
     #[test]
     fn a_read_denial_names_its_floor_rule() {
         let rule = |p: &str| read_denied(p).map(|(r, _)| r);
-        let d = "/fast/docker/data/app";
+        let d = "/pool1/docker/data/app";
         assert_eq!(rule(&format!("{d}/secrets/x")), Some(FloorRule::SecretDir));
         assert_eq!(
             rule(&format!("{d}/.zfs/snapshot/a/x")),
@@ -1436,54 +1436,54 @@ mod tests {
     #[test]
     fn snapshot_directories_are_denied_at_any_depth() {
         for p in [
-            "/fast/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
-            "/fast/docker/data/authelia/.zfs",
-            "/fast/docker/data/app/.ZFS/snapshot/s/compose.yaml",
+            "/pool1/docker/data/authelia/.zfs/snapshot/pre-x/config/configuration.yml",
+            "/pool1/docker/data/authelia/.zfs",
+            "/pool1/docker/data/app/.ZFS/snapshot/s/compose.yaml",
             "/data/app/.snapshots/12/snapshot/config.yml",
             "/data/app/.snapshots",
         ] {
             assert!(read_denied(p).is_some(), "{p}");
         }
         // Only whole components: a file merely named like one is ordinary.
-        assert!(read_denied("/fast/docker/data/app/my.zfs").is_none());
-        assert!(read_denied("/fast/docker/data/app/.snapshots.yml").is_none());
+        assert!(read_denied("/pool1/docker/data/app/my.zfs").is_none());
+        assert!(read_denied("/pool1/docker/data/app/.snapshots.yml").is_none());
     }
 
     #[test]
     fn ordinary_config_is_allowed() {
-        assert!(read_denied("/fast/docker/data/traefik/compose.yaml").is_none());
-        assert!(read_denied("/fast/docker/data/traefik/.env").is_none());
-        assert!(read_denied("/fast/docker/data/homepage/services.yaml").is_none());
+        assert!(read_denied("/pool1/docker/data/traefik/compose.yaml").is_none());
+        assert!(read_denied("/pool1/docker/data/traefik/.env").is_none());
+        assert!(read_denied("/pool1/docker/data/homepage/services.yaml").is_none());
     }
 
     #[test]
     fn well_known_secret_files_are_denied_outside_the_secret_dir() {
         // Traefik's ACME store holds private keys and lives beside the config.
-        assert!(read_denied("/fast/docker/data/traefik/acme.json").is_some());
-        assert!(read_denied("/fast/docker/data/app/.htpasswd").is_some());
+        assert!(read_denied("/pool1/docker/data/traefik/acme.json").is_some());
+        assert!(read_denied("/pool1/docker/data/app/.htpasswd").is_some());
     }
 
     #[test]
     fn key_material_is_denied_by_name_and_extension() {
-        assert!(read_denied("/fast/docker/data/app/tls/server.key").is_some());
-        assert!(read_denied("/fast/docker/data/app/tls/fullchain.pem").is_some());
-        assert!(read_denied("/fast/docker/data/app/ssh/id_ed25519").is_some());
+        assert!(read_denied("/pool1/docker/data/app/tls/server.key").is_some());
+        assert!(read_denied("/pool1/docker/data/app/tls/fullchain.pem").is_some());
+        assert!(read_denied("/pool1/docker/data/app/ssh/id_ed25519").is_some());
         // A near-miss must not be swept up: `.keys` is not `.key`.
-        assert!(read_denied("/fast/docker/data/app/authorized.keys").is_none());
+        assert!(read_denied("/pool1/docker/data/app/authorized.keys").is_none());
     }
 
     #[test]
     fn a_directory_merely_named_like_a_secret_file_is_not_matched() {
         // Matching is on the final component, so a directory called `keys`
         // does not hide everything beneath it.
-        assert!(read_denied("/fast/docker/data/app/keys/readme.md").is_none());
+        assert!(read_denied("/pool1/docker/data/app/keys/readme.md").is_none());
     }
 
     #[test]
     fn secrets_dir_is_built_from_the_service_directory() {
         assert_eq!(
-            secrets_dir("/fast/docker/data/authentik"),
-            "/fast/docker/data/authentik/secrets"
+            secrets_dir("/pool1/docker/data/authentik"),
+            "/pool1/docker/data/authentik/secrets"
         );
     }
 
@@ -1541,7 +1541,7 @@ TZ=America/New_York
     fn structural_values_are_not_mistaken_for_secrets() {
         let env = "\
 DATABASE_URL=postgres://user@db.internal:5432/appdb
-DATA_DIR=/fast/docker/data/app/config
+DATA_DIR=/pool1/docker/data/app/config
 VERSION=1.24.7
 DEBUG=false
 GREETING=hello there everyone welcome
@@ -1712,7 +1712,7 @@ mod env_file_tests {
             &inv,
             &cfg,
             "myapp",
-            Some("charlie"),
+            Some("box4"),
             SecretWrite {
                 name: "app.env",
                 key: None,
@@ -2250,7 +2250,7 @@ mod generate_copy_tests {
             h,
             &inv,
             &testing::cfg(),
-            matched("myapp", "charlie"),
+            matched("myapp", "box4"),
             matched("seerr", to_node),
             CopyRequest {
                 from,
@@ -2383,7 +2383,7 @@ mod generate_copy_tests {
                 name: "seerr.env",
                 key: Some(&to_key),
             },
-            "charlie",
+            "box4",
         )
         .await
         .unwrap();
@@ -2435,7 +2435,7 @@ mod generate_copy_tests {
         };
         assert!(message.contains("within one node"), "{message}");
         for (from, to) in [(whole, env), (env, whole)] {
-            let err = copy(&h, &fx, from, to, "charlie").await.unwrap_err();
+            let err = copy(&h, &fx, from, to, "box4").await.unwrap_err();
             assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         }
         assert!(h.calls().is_empty());

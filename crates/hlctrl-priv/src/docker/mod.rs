@@ -23,11 +23,13 @@ use std::collections::{BTreeSet, HashMap};
 use crate::exec::{
     CaptureLimits, Captured, Cmd, EnvExtra, ExecError, Program, Programs, ResolvedProgram,
 };
-use crate::proto::docker_ops::{ContainerDetail, ContainerInspect, ContainerRef};
+use crate::proto::docker_ops::{
+    ContainerDetail, ContainerInspect, ContainerRef, ImageInspect, ImageRef,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 
-use args::{ContainerId, LabelFilter, VolumeName};
-pub use parse::{ContainerInfo, PsEntry, VolumeInfo};
+use args::{ContainerId, LabelFilter, NetworkName, VolumeName};
+pub use parse::{ContainerInfo, NetworkInfo, PsEntry, VolumeInfo};
 
 /// The resolved docker CLI, or `unavailable` (feature `docker`).
 ///
@@ -104,6 +106,25 @@ pub fn ps(
     let c = c.lits(&["--no-trunc", "--format", parse::PS_FORMAT]);
     let out = capture_ok(&c)?;
     parse::ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker ps -a --filter <filter> --no-trunc --format CONFIG_HASH_FORMAT`:
+/// every container of a compose project with its recorded config hash.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, or `internal` for unparsable output.
+pub fn container_hashes(
+    programs: &Programs,
+    filter: &LabelFilter,
+) -> Result<Vec<parse::ContainerHash>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["ps", "-a"])
+        .opt("--filter", filter)
+        .map_err(argv_err)?
+        .lits(&["--no-trunc", "--format", parse::CONFIG_HASH_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::container_hashes(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
 /// Resolve a caller's container reference against `docker ps -a` (§10.1):
@@ -328,6 +349,68 @@ pub fn volume_inspect(
         .map_err(argv_err)?;
     let out = capture_ok(&c)?;
     parse::volume_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// Every docker network's name (`docker network ls`).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_names(programs: &Programs) -> Result<Vec<NetworkName>, HelperError> {
+    let c = cmd(docker(programs)?).lits(&["network", "ls", "--format", parse::NETWORK_LS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::network_names(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker network inspect` of networks docker itself listed.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_inspect(
+    programs: &Programs,
+    names: &[&NetworkName],
+) -> Result<Vec<NetworkInfo>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "network",
+            "inspect",
+            "--format",
+            parse::NETWORK_INSPECT_FORMAT,
+        ])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::network_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker image inspect` of one image: `None` when the node has no image
+/// of that name.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn image_inspect(
+    programs: &Programs,
+    image: &ImageRef,
+) -> Result<Option<ImageInspect>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["image", "inspect", "--format", parse::IMAGE_FORMAT])
+        .end_of_options()
+        .arg(image)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    parse::image_inspect(out.stdout_bytes())
+        .map(Some)
+        .map_err(|e| bad_output(&e))
 }
 
 /// A value the argv builder refused, as the wire error (`schema`).

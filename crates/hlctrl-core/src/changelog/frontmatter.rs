@@ -343,7 +343,7 @@ mod tests {
         ChangelogEntry {
             date: "2026-06-06".to_string(),
             summary: "Add Jellyfin node".to_string(),
-            nodes: vec!["charlie".to_string(), "bravo".to_string()],
+            nodes: vec!["box4".to_string(), "bravo".to_string()],
             tags: vec!["media".to_string(), "docker".to_string()],
             issues: vec![42, 99],
             body: Some("Detailed description here.".to_string()),
@@ -371,7 +371,7 @@ mod tests {
             "---\n",
             "date: \"2026-06-06\"\n",
             "summary: \"Add Jellyfin node\"\n",
-            "nodes: [\"charlie\",\"bravo\"]\n",
+            "nodes: [\"box4\",\"bravo\"]\n",
             "tags: [\"media\",\"docker\"]\n",
             "issues: [42,99]\n",
             "---\n",
@@ -631,7 +631,7 @@ mod tests {
             "---\n",
             "date: \"2026-06-06\"\n",
             "summary: \"Add Jellyfin node\"\n",
-            "nodes: [\"charlie\",\"bravo\"]\n",
+            "nodes: [\"box4\",\"bravo\"]\n",
             "tags: [\"media\",\"docker\"]\n",
             "issues: [42,99]\n",
             "---\n",
@@ -644,7 +644,7 @@ mod tests {
         let parsed = parse(&crlf_content).expect("parse of CRLF input with body should succeed");
         assert_eq!(parsed.date, "2026-06-06");
         assert_eq!(parsed.summary, "Add Jellyfin node");
-        assert_eq!(parsed.nodes, vec!["charlie".to_string(), "bravo".to_string()]);
+        assert_eq!(parsed.nodes, vec!["box4".to_string(), "bravo".to_string()]);
         assert_eq!(parsed.tags, vec!["media".to_string(), "docker".to_string()]);
         assert_eq!(parsed.issues, vec![42u64, 99u64]);
         assert_eq!(

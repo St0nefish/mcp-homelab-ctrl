@@ -3351,6 +3351,14 @@
         "type": "object"
       },
       "result": {
+        "properties": {
+          "timed_out": {
+            "type": "boolean"
+          },
+          "truncated": {
+            "type": "boolean"
+          }
+        },
         "type": "object"
       }
     },
@@ -5089,6 +5097,9 @@
                 "additionalProperties": {
                   "additionalProperties": false,
                   "properties": {
+                    "annotations": {
+                      "type": "boolean"
+                    },
                     "cap_add": {
                       "items": {
                         "type": "string"
@@ -5137,16 +5148,48 @@
                         "null"
                       ]
                     },
+                    "logging": {
+                      "type": "boolean"
+                    },
+                    "networks": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "oom": {
+                      "type": "boolean"
+                    },
                     "privileged": {
                       "type": "boolean"
                     },
                     "unconfined": {
                       "type": "boolean"
+                    },
+                    "volumes": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
                     }
                   },
                   "type": "object"
                 },
                 "type": "object"
+              },
+              "networks": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "pull_budget_secs": {
+                "format": "uint64",
+                "minimum": 0,
+                "type": [
+                  "integer",
+                  "null"
+                ]
               }
             },
             "type": "object"

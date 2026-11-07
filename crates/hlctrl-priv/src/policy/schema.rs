@@ -265,11 +265,23 @@ pub struct ComposeSection {
     /// `project` key fails the load.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub grants: BTreeMap<GrantKey, CapGrant>,
+    /// `compose.pull_budget_secs`: the longest, in seconds, all the image
+    /// pulls of one compose operation may take together. Absent, 15
+    /// minutes; at least 1 and at most 7200 (two hours), else the load
+    /// fails.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub pull_budget_secs: Option<u64>,
+    /// Existing networks, by docker name, every service on the node may
+    /// attach to, admitted exactly as a grant's
+    /// [`networks`](CapGrant::networks) entry admits one (a shared proxy or
+    /// egress network). Not `host`, `none` or `default`, else the load fails.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
 }
 
 impl ComposeSection {
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty()
+        self.grants.is_empty() && self.pull_budget_secs.is_none() && self.networks.is_empty()
     }
 }
 
@@ -333,6 +345,30 @@ pub struct CapGrant {
     /// exactly. A YAML integer (`44`) reads as its decimal text.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub group_add: Vec<String>,
+    /// Named volumes, by docker name, the service may mount although they
+    /// are not its project's own: external, created by hand (no compose
+    /// project label) or labelled with another project.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub volumes: Vec<String>,
+    /// Existing networks, by docker name, the service may attach to although
+    /// they are not its project's own (external, created by hand or
+    /// labelled with another project) or although their driver or options
+    /// are not a plain bridge's (`macvlan`, a named host bridge, ...).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<String>,
+    /// `annotations`: OCI annotations, which a runtime other than runc can
+    /// act on (CDI device injection included).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub annotations: bool,
+    /// A `logging` driver that sends the log off the node (`syslog`, `gelf`,
+    /// `fluentd`, a plugin, ...), or a logging option outside the local
+    /// drivers' harmless ones (an address, a socket path).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub logging: bool,
+    /// A negative `oom_score_adj` or `oom_kill_disable: true`: the container
+    /// is spared by the OOM killer, so the host kills other processes first.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub oom: bool,
 }
 
 /// A `bind.grants` key: a project, or a service of one.

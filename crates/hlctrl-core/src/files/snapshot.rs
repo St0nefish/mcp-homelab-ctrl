@@ -206,7 +206,7 @@ mod tests {
 
     fn entry(filesystem: Option<&str>) -> NodeEntry {
         testing::inventory(CANNED_ROOT, filesystem)
-            .get("charlie")
+            .get("box4")
             .unwrap()
             .clone()
     }
@@ -220,7 +220,7 @@ mod tests {
         .await
         .unwrap();
         let mut session = h
-            .client("charlie")
+            .client("box4")
             .session(
                 vec![r.project_lock().unwrap()],
                 0,
@@ -417,7 +417,7 @@ mod tests {
         .unwrap();
         r.service = "my service!".into();
         let mut session = h
-            .client("charlie")
+            .client("box4")
             .session(
                 vec![],
                 0,

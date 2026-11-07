@@ -5,7 +5,7 @@ expression: resp
 {
   "nodes": [
     {
-      "node": "charlie",
+      "node": "box4",
       "reachable": true,
       "containers": [
         {

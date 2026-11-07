@@ -18,6 +18,7 @@ use super::{Checked, Runtime, check, conflict, helper_error, schema};
 use crate::env::{
     EnvKey, EnvSlot, check_env_value, env_keys, env_value, locate_env_key, splice_env_value,
 };
+use crate::exec::scrub::{SCRUB_MIN_LEN, SCRUB_VALUES_MAX};
 use crate::floor::SECRETS_DIR;
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, new_object_attrs, validate_mode};
@@ -283,6 +284,8 @@ pub(super) fn scan_project_secrets(
         scan: SecretScan::empty(),
         files: 0,
         cap_warned: false,
+        value_bytes: 0,
+        values_full: false,
         warnings: 0,
     };
     for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
@@ -315,6 +318,12 @@ struct Walk<'a> {
     files: usize,
     /// The file cap's warning has been emitted (once per walk).
     cap_warned: bool,
+    /// Bytes of scrub candidates collected so far, against
+    /// [`SCRUB_VALUES_MAX`].
+    value_bytes: usize,
+    /// The candidate cap was hit: no further file contributes candidates (the
+    /// names are still collected), and `values_error` says why.
+    values_full: bool,
     /// Skip warnings emitted so far, against [`SECRET_WARN_MAX`].
     warnings: usize,
 }
@@ -430,7 +439,7 @@ impl Walk<'_> {
                 return;
             }
         };
-        secret_candidates(&bytes, is_env, &mut self.scan.values);
+        self.add_candidates(&bytes, is_env);
         // A file that is not UTF-8 or not dotenv yields no names: none are
         // guessed from it. That is only safe for a file that is not an env
         // file (a certificate, a raw password file); a `*.env` file whose
@@ -448,6 +457,37 @@ impl Walk<'_> {
             }
             None if is_env => self.scan.names = None,
             None => {}
+        }
+    }
+
+    /// Collect `bytes`' scrub candidates unless that would take the total past
+    /// [`SCRUB_VALUES_MAX`]. Past it the file contributes nothing (it is not
+    /// kept partly), later files are not collected either, and `values_error`
+    /// is set: the values are incomplete, so a caller that needs them all
+    /// (`docker.exec`, `compose.oneshot`) refuses to run unscrubbed.
+    fn add_candidates(&mut self, bytes: &[u8], is_env: bool) {
+        if self.values_full {
+            return;
+        }
+        let before = self.scan.values.len();
+        secret_candidates(bytes, is_env, &mut self.scan.values);
+        let added: usize = self.scan.values[before..]
+            .iter()
+            .filter(|v| v.len() >= SCRUB_MIN_LEN)
+            .map(Vec::len)
+            .sum();
+        self.value_bytes = self.value_bytes.saturating_add(added);
+        if self.value_bytes > SCRUB_VALUES_MAX {
+            self.scan.values.truncate(before);
+            self.values_full = true;
+            self.scan.values_error.get_or_insert_with(|| {
+                HelperError::limit_exceeded(
+                    "secret scrub value bytes",
+                    SCRUB_VALUES_MAX as u64,
+                    self.value_bytes as u64,
+                )
+                .with("target", self.target)
+            });
         }
     }
 

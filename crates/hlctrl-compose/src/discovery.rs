@@ -239,11 +239,11 @@ mod tests {
                 skipped: s2.clone(),
             })
         });
-        let d = discover_on_node(&h, "charlie.lan", "deploy").await.unwrap();
+        let d = discover_on_node(&h, "box4.lan", "deploy").await.unwrap();
         assert_eq!(d.skipped, skipped);
         assert_eq!(d.projects[0].compose_path, "/docker/my web/compose.yaml");
         // The plain listing still lists the projects.
-        let p = discover_projects_on_node(&h, "charlie.lan", "deploy")
+        let p = discover_projects_on_node(&h, "box4.lan", "deploy")
             .await
             .unwrap();
         assert_eq!(p.len(), 1);
@@ -257,14 +257,14 @@ mod tests {
             found("fresh", "docker", "fresh", &[]),
             found("web", "docker", "web", &["compose.yaml"]),
         ]);
-        let projects = discover_projects_on_node(&h, "charlie.lan", "deploy")
+        let projects = discover_projects_on_node(&h, "box4.lan", "deploy")
             .await
             .unwrap();
         let names: Vec<_> = projects.iter().map(|p| p.project.as_str()).collect();
         assert_eq!(names, ["web"]);
 
         let h = helper(vec![found("fresh", "docker", "fresh", &[])]);
-        let d = discover_on_node(&h, "charlie.lan", "deploy").await.unwrap();
+        let d = discover_on_node(&h, "box4.lan", "deploy").await.unwrap();
         assert!(d.projects.is_empty());
     }
 
@@ -280,7 +280,7 @@ mod tests {
             ),
             found("alpha", "docker", "alpha", &["docker-compose.yml"]),
         ]);
-        let projects = discover_projects_on_node(&h, "charlie.lan", "deploy")
+        let projects = discover_projects_on_node(&h, "box4.lan", "deploy")
             .await
             .unwrap();
         assert_eq!(
@@ -303,7 +303,7 @@ mod tests {
         );
         let calls = h.calls_of(Method::ComposeDiscover);
         assert_eq!(calls.len(), 1);
-        assert_eq!(calls[0].host, "charlie.lan");
+        assert_eq!(calls[0].host, "box4.lan");
         assert_eq!(calls[0].params, serde_json::json!({}));
     }
 
@@ -311,7 +311,7 @@ mod tests {
     async fn no_projects_is_empty() {
         let h = helper(vec![]);
         assert!(
-            discover_projects_on_node(&h, "charlie.lan", "deploy")
+            discover_projects_on_node(&h, "box4.lan", "deploy")
                 .await
                 .unwrap()
                 .is_empty()
@@ -321,7 +321,7 @@ mod tests {
     #[tokio::test]
     async fn a_root_missing_from_the_policy_is_shown_root_relative() {
         let h = helper(vec![found("x", "gone", "x", &["compose.yaml"])]);
-        let projects = discover_projects_on_node(&h, "charlie.lan", "deploy")
+        let projects = discover_projects_on_node(&h, "box4.lan", "deploy")
             .await
             .unwrap();
         assert_eq!(projects[0].compose_path, "gone:x/compose.yaml");
@@ -329,8 +329,8 @@ mod tests {
 
     #[tokio::test]
     async fn an_unreachable_node_is_unreachable() {
-        let nodes = Nodes::new().down("charlie.lan", "refused", "cause");
-        let err = discover_projects_on_node(&nodes, "charlie.lan", "deploy")
+        let nodes = Nodes::new().down("box4.lan", "refused", "cause");
+        let err = discover_projects_on_node(&nodes, "box4.lan", "deploy")
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::Unreachable { .. }), "{err:?}");
@@ -342,7 +342,7 @@ mod tests {
         h.on::<ComposeDiscover, _>(|_| {
             Err(HelperError::new(ErrorKind::Unavailable, "docker missing"))
         });
-        let err = discover_projects_on_node(&h, "charlie.lan", "deploy")
+        let err = discover_projects_on_node(&h, "box4.lan", "deploy")
             .await
             .unwrap_err();
         assert!(
@@ -383,7 +383,7 @@ mod tests {
                 from: ProjectSource::Probe,
             })
         });
-        let yaml = fetch_compose_yaml(&h, "charlie.lan", "deploy", "web")
+        let yaml = fetch_compose_yaml(&h, "box4.lan", "deploy", "web")
             .await
             .unwrap();
         // Byte for byte, and the first file, not `other.yaml`: the trailing
@@ -395,7 +395,7 @@ mod tests {
     async fn an_unknown_project_is_the_helpers_not_found() {
         let h = FakeHelper::new();
         h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
-        let err = fetch_compose_yaml(&h, "charlie.lan", "deploy", "web")
+        let err = fetch_compose_yaml(&h, "box4.lan", "deploy", "web")
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
@@ -404,7 +404,7 @@ mod tests {
     #[tokio::test]
     async fn a_project_outside_the_grammar_is_refused_before_any_call() {
         let h = FakeHelper::new();
-        let err = fetch_compose_yaml(&h, "charlie.lan", "deploy", "My App")
+        let err = fetch_compose_yaml(&h, "box4.lan", "deploy", "My App")
             .await
             .unwrap_err();
         assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");

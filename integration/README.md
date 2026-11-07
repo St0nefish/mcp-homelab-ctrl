@@ -85,7 +85,7 @@ integration/
 | Helper binary | `/usr/local/libexec/hlctrl-priv` (static musl build; `HLCTRL_PRIV_BIN`, or built by the script) |
 | Units, tmpfiles, sshd `Match User hlctrl` block | installed unchanged from `packaging/systemd/` and `packaging/sshd/` (socket `/run/hlctrl-priv.sock`; `ForceCommand /usr/local/libexec/hlctrl-priv relay`) |
 | `hlctrl` account | uid/gid 970 (`peer_uid` in the policy), shell `/bin/sh`, the test key with `restrict,from="<this host's address as the guest sees it>/32"` |
-| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `envdetail`, `etcbind`, `secbind`, `bindclass`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
+| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `envdetail`, `etcbind`, `secbind`, `secforeign`, `bindnest`, `bindread`, `remoteinc`, `bindclass`, `proxypin`, `proxylocal`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
@@ -291,7 +291,8 @@ or environment variables.
 | `VM_NAMESPACE` | `ci` | Namespaces tap device, VM name, run-ID file |
 | `VM_HOST_ADDR` | `localhost` | Hostname of the KVM hypervisor |
 | `VM_HOST_USER` | `deployer` | SSH user on the hypervisor |
-| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to `~/.ssh/id_rsa` and unsets both (`.gitea/scripts/vm-suite.sh`) |
+| `VM_HOST_SSH_KEY` | _(empty)_ | Path to SSH key for hypervisor access (empty = agent). A path, never key material: CI receives the `VM_HOST_SSH_KEY` _secret_ as `VM_HOST_SSH_KEY_CONTENT`, writes it to a file in a temp dir that the script removes on exit, points this variable at that file and unsets the content (`.gitea/scripts/vm-suite.sh`, `.gitea/scripts/vm-host-ssh.sh`) |
+| `VM_HOST_KNOWN_HOSTS_FILE` | _(empty)_ | known_hosts file with the hypervisor's host keys. The hypervisor's key is always checked (`StrictHostKeyChecking=yes`): against this file alone when set, else against your own `~/.ssh/known_hosts` (connect once by hand first). CI sets it to the pinned keys. The guest's key is never checked: it is a fresh VM with a new host key on every boot |
 | `VM_GUEST_ADDR` | `localhost` | How to reach the VM guest (usually = VM_HOST_ADDR) |
 | `VM_GUEST_PORT` | `2222` | SSH port on the VM guest (port-forward target) |
 | `VM_GUEST_USER` | `deployer` | SSH login user inside the VM |
@@ -352,6 +353,7 @@ Secrets and variables the job reads:
 | Name | Kind | Purpose |
 |------|------|---------|
 | `VM_HOST_SSH_KEY` | secret | Private key for `VM_HOST_USER@VM_HOST_ADDR`; the step fails if unset |
+| `VM_HOST_KNOWN_HOSTS` | variable | known_hosts lines for `VM_HOST_ADDR` (e.g. `ssh-keyscan <host>`, checked against the host's own keys); the host key every connection to the host is checked against. Required: unset, the VM suite and the base-image rebuild fail before touching the host |
 | `PACKAGE_REGISTRY_TOKEN` | secret | Registry login to pull the `ci-test` image |
 | `REGISTRY`, `REGISTRY_OWNER`, `VM_HOST_ADDR`, `VM_HOST_USER`, `VM_BRIDGE`, `VM_GUEST_SUFFIX`, `VM_IMAGE_DIR`, `VM_RUN_DIR`, `VM_EXTRA_SSH_KEY`, `VM_DEBUG` | variables | See above |
 
