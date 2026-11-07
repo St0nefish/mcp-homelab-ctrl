@@ -84,7 +84,7 @@ pub async fn capture_pre_write(
     capture(
         session,
         entry,
-        resolved.caller,
+        resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
         &resolved.snapshot_anchor(),

@@ -28,6 +28,17 @@
 //! then the tool's default, and the tool is flagged when any resolves to
 //! required (the stricter wins). It cannot differ by target.
 //!
+//! A rule on a project, root, container or node may carry a `compose`
+//! allowance ([`ComposeAllowance`]): what a tenant may use outside its
+//! projects in the compose content of a project the rule covers, for every
+//! service or only the ones it names in `services`. It applies whatever ops
+//! the rule lists. A rule listing `docker.exec` or `compose.oneshot` may set
+//! `exec_privileged`, which lets them reach a privileged container.
+//! `crate::role` resolves a call's allowance from these. A project target
+//! may name its `root`, for a project that does not exist yet. Every one of
+//! these is omitted from the stored JSON when unset, so a spec written
+//! without them keeps its text and its `spec_hash`.
+//!
 //! A token is `hlg_` followed by 32 random bytes in lowercase hex. Only its
 //! SHA-256 is stored; the token itself exists once, in the [`MintedGrant`]
 //! returned by [`GrantStore::create`]. [`GrantStore::verify`] checks expiry and
@@ -145,6 +156,41 @@ pub enum InvalidGrant {
     PatchApprovalNotFound { tool: String },
     #[error("patch both sets and removes the approval of {tool:?}")]
     PatchApprovalConflict { tool: String },
+    #[error(
+        "patch add_rules[{index}] names an image its target's rule already allows a different \
+         one of; remove the rule and add it again to replace it"
+    )]
+    PatchAllowanceImageConflict { index: usize },
+    #[error(
+        "allow rule {index} carries a compose allowance on a {rule_kind} target; only a \
+         project, root, container or node rule may"
+    )]
+    AllowanceTargetMismatch {
+        index: usize,
+        rule_kind: &'static str,
+    },
+    #[error(
+        "allow rule {index} narrows its compose allowance with services on a container \
+         target, whose service is its container's"
+    )]
+    AllowanceServicesOnContainer { index: usize },
+    #[error("allow rule {index} has a compose allowance that allows nothing")]
+    AllowanceEmpty { index: usize },
+    #[error(
+        "allow rule {index} names two different images in its compose allowance; an \
+         allowance holds one"
+    )]
+    AllowanceImageConflict { index: usize },
+    #[error(
+        "allow rule {index} sets exec_privileged but lists neither docker.exec nor \
+         compose.oneshot"
+    )]
+    ExecPrivilegedUnused { index: usize },
+    #[error(
+        "allow rule {index} allows bind source {bind} at or above a projects root; such a \
+         bind can reach every project's secrets, so the allowance must also set secret_mounts"
+    )]
+    SecretMountsRequired { index: usize, bind: String },
 }
 
 impl InvalidGrant {
@@ -169,6 +215,13 @@ impl InvalidGrant {
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
             InvalidGrant::PatchApprovalNotFound { .. } => "patch_approval_not_found",
             InvalidGrant::PatchApprovalConflict { .. } => "patch_approval_conflict",
+            InvalidGrant::PatchAllowanceImageConflict { .. } => "patch_allowance_image_conflict",
+            InvalidGrant::AllowanceTargetMismatch { .. } => "allowance_target_mismatch",
+            InvalidGrant::AllowanceServicesOnContainer { .. } => "allowance_services_on_container",
+            InvalidGrant::AllowanceEmpty { .. } => "allowance_empty",
+            InvalidGrant::AllowanceImageConflict { .. } => "allowance_image_conflict",
+            InvalidGrant::ExecPrivilegedUnused { .. } => "exec_privileged_unused",
+            InvalidGrant::SecretMountsRequired { .. } => "secret_mounts_required",
         }
     }
 
@@ -182,6 +235,7 @@ impl InvalidGrant {
                 | InvalidGrant::PatchRuleNotFound { .. }
                 | InvalidGrant::PatchApprovalNotFound { .. }
                 | InvalidGrant::PatchApprovalConflict { .. }
+                | InvalidGrant::PatchAllowanceImageConflict { .. }
         )
     }
 
@@ -196,7 +250,14 @@ impl InvalidGrant {
             | InvalidGrant::NodeRuleRefused { index, .. }
             | InvalidGrant::RuleApprovalNotInRule { index, .. }
             | InvalidGrant::PatchRuleNoOps { index }
-            | InvalidGrant::PatchRuleNotFound { index } => Some(*index),
+            | InvalidGrant::PatchRuleNotFound { index }
+            | InvalidGrant::PatchAllowanceImageConflict { index }
+            | InvalidGrant::AllowanceTargetMismatch { index, .. }
+            | InvalidGrant::AllowanceServicesOnContainer { index }
+            | InvalidGrant::AllowanceEmpty { index }
+            | InvalidGrant::AllowanceImageConflict { index }
+            | InvalidGrant::ExecPrivilegedUnused { index }
+            | InvalidGrant::SecretMountsRequired { index, .. } => Some(*index),
             _ => None,
         }
     }
@@ -227,6 +288,13 @@ pub const REFUSAL_CODES: &[&str] = &[
     "patch_rule_not_found",
     "patch_approval_not_found",
     "patch_approval_conflict",
+    "patch_allowance_image_conflict",
+    "allowance_target_mismatch",
+    "allowance_services_on_container",
+    "allowance_empty",
+    "allowance_image_conflict",
+    "exec_privileged_unused",
+    "secret_mounts_required",
 ];
 
 /// Why a spec or a patch being written was refused: it did not deserialize
@@ -362,6 +430,14 @@ name_newtype!(
     ContainerName,
     "container"
 );
+name_newtype!(
+    /// A compose service name, in a rule's `compose.services`.
+    ServiceName,
+    "service"
+);
+
+mod allowance;
+pub use allowance::{ComposeAllowance, ImageConflict, describe_fields, union_fields};
 
 /// A node policy root's name, in the helper's grammar
 /// (`hlctrl_priv::proto::types::RootName`: `[a-z][a-z0-9_-]{0,31}`), with
@@ -718,10 +794,15 @@ fn random_hex<const N: usize>() -> Result<String, GrantError> {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case", deny_unknown_fields)]
 pub enum Target {
-    /// A compose project on a node.
+    /// A compose project on a node. With `root`, the project in that
+    /// policy root of the node, which need not exist yet: it also covers the
+    /// paths in the root under the project's directory name, so its
+    /// directory and files can be created before compose knows the project.
     Project {
         node: NodeName,
         project: ProjectName,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        root: Option<GrantRoot>,
     },
     /// Everything in policy root `root` of a node, as the node's helper
     /// reports roots: every compose project there (projects created after
@@ -761,6 +842,10 @@ pub enum Target {
 /// resolved ahead of the grant-level map (see
 /// [`GrantSpec::advertises_approval`]); empty, it is not written, so a rule
 /// without one is stored as it always was.
+///
+/// `compose` is the rule's compose allowance ([`ComposeAllowance`]) and
+/// `exec_privileged` whether its `docker.exec` and `compose.oneshot` may
+/// reach a privileged container. Neither is written when unset.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields, try_from = "RawRule")]
 pub struct AllowRule {
@@ -768,7 +853,40 @@ pub struct AllowRule {
     pub target: Target,
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub approval: BTreeMap<String, Approval>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose: Option<ComposeAllowance>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub exec_privileged: bool,
 }
+
+impl AllowRule {
+    /// A rule of `ops` on `target`, with nothing else set.
+    pub fn new(ops: Vec<OpKey>, target: Target) -> Self {
+        Self {
+            ops,
+            target,
+            approval: BTreeMap::new(),
+            compose: None,
+            exec_privileged: false,
+        }
+    }
+
+    /// Whether at least one of the rule's ops takes effect on its target
+    /// ([`takes_effect`]): a stored node rule whose every op refuses one
+    /// authorizes nothing, and allows nothing either.
+    pub fn takes_effect_somewhere(&self) -> bool {
+        self.ops.iter().any(|o| takes_effect(self, o.as_str()))
+    }
+
+    /// Whether the rule lists an op that runs a command in a container.
+    pub fn lists_exec(&self) -> bool {
+        self.ops.iter().any(|o| EXEC_OPS.contains(&o.as_str()))
+    }
+}
+
+/// The ops that run a command in a container: what `exec_privileged`
+/// governs.
+pub const EXEC_OPS: &[&str] = &["docker.exec", "compose.oneshot"];
 
 /// An allow rule as written, its target not yet read: a target that names
 /// its type under the field's former name `kind` (and has no `type`) is
@@ -782,6 +900,10 @@ struct RawRule {
     target: serde_json::Value,
     #[serde(default)]
     approval: BTreeMap<String, Approval>,
+    #[serde(default)]
+    compose: Option<serde_json::Value>,
+    #[serde(default)]
+    exec_privileged: bool,
 }
 
 impl TryFrom<RawRule> for AllowRule {
@@ -796,10 +918,13 @@ impl TryFrom<RawRule> for AllowRule {
                 .to_string());
         }
         let target = serde_json::from_value(raw.target).map_err(|e| e.to_string())?;
+        let compose = raw.compose.map(ComposeAllowance::from_value).transpose()?;
         Ok(Self {
             ops: raw.ops,
             target,
             approval: raw.approval,
+            compose,
+            exec_privileged: raw.exec_privileged,
         })
     }
 }
@@ -996,6 +1121,7 @@ impl GrantSpec {
             if check == Check::New {
                 check_rule_approval(index, rule)?;
             }
+            check_rule_allowance(index, rule)?;
         }
         Ok(Self {
             allow,
@@ -1065,7 +1191,12 @@ impl GrantSpec {
     ///    merged in: where both set a key the stricter setting is kept (a
     ///    patch cannot loosen an entry the rule already has; to replace one,
     ///    remove the rule in step 1 and add it again), and a key only the
-    ///    patch sets is added as written; any other rule is appended.
+    ///    patch sets is added as written; any other rule is appended. Its
+    ///    `compose` allowance is unioned field-wise into the existing rule's
+    ///    (a patch cannot remove an allowance item: remove the rule and add
+    ///    it again) and its `exec_privileged` OR-ed in. A rule whose
+    ///    allowance names other `services` than the existing rule's is
+    ///    appended as its own rule.
     /// 3. `remove_approval`, then `set_approval`: a tool in both is refused
     ///    ([`InvalidGrant::PatchApprovalConflict`]), and removing an
     ///    override the spec does not set is refused
@@ -1089,26 +1220,32 @@ impl GrantSpec {
                 return Err(InvalidGrant::PatchRuleNoOps { index });
             }
             match allow.iter_mut().find(|r| r.target == rule.target) {
-                Some(existing) => {
+                Some(existing) if mergeable(existing, &rule) => {
                     for op in rule.ops {
                         if !existing.ops.contains(&op) {
                             existing.ops.push(op);
                         }
                     }
                     existing.approval = stricter(&existing.approval, &rule.approval);
+                    existing.exec_privileged |= rule.exec_privileged;
+                    existing.compose = match (existing.compose.take(), rule.compose) {
+                        (None, c) | (c, None) => c,
+                        (Some(mut a), Some(b)) => {
+                            union_fields(&mut a.fields, &b.fields).map_err(|ImageConflict| {
+                                InvalidGrant::PatchAllowanceImageConflict { index }
+                            })?;
+                            Some(a)
+                        }
+                    };
                 }
-                None => {
+                _ => {
                     let mut ops: Vec<OpKey> = Vec::with_capacity(rule.ops.len());
                     for op in rule.ops {
                         if !ops.contains(&op) {
                             ops.push(op);
                         }
                     }
-                    allow.push(AllowRule {
-                        ops,
-                        target: rule.target,
-                        approval: rule.approval,
-                    });
+                    allow.push(AllowRule { ops, ..rule });
                 }
             }
         }
@@ -1218,6 +1355,7 @@ impl GrantSpec {
             Target::Project {
                 node: n,
                 project: p,
+                ..
             } => n.as_str() == node && p.as_str() == project,
             Target::Path {
                 node: n,
@@ -1230,13 +1368,19 @@ impl GrantSpec {
 
     /// Whether some rule listing `op` could cover a path addressed through
     /// policy root `root` of `node`: a node rule, a root rule for that root,
-    /// or a path rule on the node not tied to a project. A project rule (or
+    /// a project rule naming that root (its directory there), or a path rule
+    /// on the node not tied to a project. A project rule without a root (or
     /// a project-tied path rule) does not admit the root form: its paths
     /// are reached through its service.
     pub fn may_reach_root_paths(&self, op: &str, node: &str, root: &RootName) -> bool {
         self.rules_for(op).any(|r| match &r.target {
             Target::Node { node: n } => n.as_str() == node,
-            Target::Root { node: n, root: r } => n.as_str() == node && r.root_name() == root,
+            Target::Root { node: n, root: r }
+            | Target::Project {
+                node: n,
+                root: Some(r),
+                ..
+            } => n.as_str() == node && r.root_name() == root,
             Target::Path {
                 node: n,
                 project: None,
@@ -1284,14 +1428,31 @@ impl GrantSpec {
             .collect()
     }
 
-    /// The nodes some root rule listing `op` is on: where a project's policy
-    /// root must be known before a target there can be decided.
+    /// The nodes some rule naming a policy root is on, where it lists `op`
+    /// or carries an allowance (which applies whatever ops it lists): where
+    /// a project's policy root must be known before a target there, or the
+    /// call's allowance, can be decided. A root rule, or a project rule with
+    /// a `root`.
     pub fn root_rule_nodes(&self, op: &str) -> std::collections::BTreeSet<&str> {
-        self.rules_for(op)
-            .filter_map(|r| match &r.target {
-                Target::Root { node, .. } => Some(node.as_str()),
+        fn names_root(r: &AllowRule) -> Option<&str> {
+            match &r.target {
+                Target::Root { node, .. }
+                | Target::Project {
+                    node,
+                    root: Some(_),
+                    ..
+                } => Some(node.as_str()),
                 _ => None,
-            })
+            }
+        }
+        let allowance = self
+            .allow
+            .iter()
+            .filter(|r| r.compose.is_some() || r.exec_privileged)
+            .filter_map(names_root);
+        self.rules_for(op)
+            .filter_map(names_root)
+            .chain(allowance)
             .collect()
     }
 
@@ -1357,6 +1518,23 @@ fn stricter(
     out
 }
 
+/// Whether `add` can be merged into `existing` (same target): their
+/// allowances, when both have one, name the same `services`.
+fn mergeable(existing: &AllowRule, add: &AllowRule) -> bool {
+    match (&existing.compose, &add.compose) {
+        (Some(a), Some(b)) => {
+            let set = |c: &ComposeAllowance| {
+                c.services
+                    .iter()
+                    .map(|s| s.as_str().to_string())
+                    .collect::<std::collections::BTreeSet<_>>()
+            };
+            set(a) == set(b)
+        }
+        _ => true,
+    }
+}
+
 /// Whether `rule` takes effect for `op`. A `node` rule takes no effect for
 /// an op whose tool refuses one (a [`crate::ops::TOOL_OPS`] entry with
 /// [`crate::ops::ToolOps::node_rule`] false): [`GrantSpec::new`] refuses
@@ -1388,7 +1566,7 @@ impl Target {
     /// | rule        | covers                                                        |
     /// |-------------|---------------------------------------------------------------|
     /// | `node`      | every target on that node, every dataset included             |
-    /// | `project`   | the project, its containers, and paths inside its directory  |
+    /// | `project`   | the project, its containers, and paths inside its directory; with a `root`, only in that root, and also the root's paths under the project's directory name |
     /// | `root`      | as `project`, for every project whose resolved policy root is it |
     /// | `container` | that container only: never its project, a sibling container or a path |
     /// | `path`      | paths at or beneath it on that node (and in its project, if set); without a project, also mountpoints at or beneath it |
@@ -1400,7 +1578,57 @@ impl Target {
             (Target::Global {}, _) | (_, OpTarget::Global) => false,
             (Target::Node { node }, t) => t.node() == Some(node.as_str()),
             (
-                Target::Project { node, project },
+                Target::Project {
+                    node,
+                    project,
+                    root: Some(want),
+                },
+                OpTarget::Project {
+                    node: n,
+                    project: p,
+                    root,
+                }
+                | OpTarget::Container {
+                    node: n,
+                    project: p,
+                    root,
+                    ..
+                }
+                | OpTarget::Path {
+                    node: n,
+                    project: Some(p),
+                    root,
+                    ..
+                },
+            ) => {
+                node.as_str() == n
+                    && project.as_str() == p
+                    && root.as_deref() == Some(want.as_str())
+            }
+            (
+                Target::Project {
+                    node,
+                    project,
+                    root: Some(want),
+                },
+                OpTarget::Path {
+                    node: n,
+                    project: None,
+                    root: Some(r),
+                    rel_in_root: Some(rel),
+                    ..
+                },
+            ) => {
+                node.as_str() == n
+                    && want.as_str() == r
+                    && rel.split('/').next() == Some(project.as_str())
+            }
+            (
+                Target::Project {
+                    node,
+                    project,
+                    root: None,
+                },
                 OpTarget::Project {
                     node: n,
                     project: p,
@@ -1903,6 +2131,43 @@ impl GrantStore {
         Ok(n)
     }
 
+    /// Warn, once, about every rule of a not-revoked stored grant that
+    /// lists `docker.exec` or `compose.oneshot` without `exec_privileged`:
+    /// those ops no longer reach a privileged container for a tenant, where
+    /// the node default used to let them. Called when the server opens the
+    /// store; returns how many rules were logged. A spec that does not parse
+    /// is left to the calls that read it.
+    pub async fn warn_exec_privileged(&self) -> Result<usize, GrantError> {
+        let specs: Vec<(String, String)> = self
+            .store
+            .call(|c| {
+                let mut stmt = c.prepare("SELECT id, spec FROM grants WHERE revoked_at IS NULL")?;
+                let rows = stmt
+                    .query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?
+                    .collect::<Result<Vec<_>, _>>()?;
+                Ok::<_, GrantError>(rows)
+            })
+            .await?;
+        let mut n = 0;
+        for (id, text) in specs {
+            let Ok(raw) = stored_spec(&text) else {
+                continue;
+            };
+            for (index, rule) in raw.allow.iter().enumerate() {
+                if rule.lists_exec() && !rule.exec_privileged {
+                    tracing::warn!(
+                        grant = %id, rule = index,
+                        "grant rule lists docker.exec or compose.oneshot without \
+                         exec_privileged: it no longer reaches a privileged container; set \
+                         exec_privileged: true on the rule if it must"
+                    );
+                    n += 1;
+                }
+            }
+        }
+        Ok(n)
+    }
+
     /// One grant, whatever its status.
     pub async fn show(&self, id: &GrantId) -> Result<Grant, GrantError> {
         let key = id.clone();
@@ -2237,6 +2502,31 @@ pub fn describe(spec: &GrantSpec) -> String {
             lines.push(line);
         }
         let n = i + 1;
+        if let Some(c) = &rule.compose {
+            let services = if c.services.is_empty() {
+                String::new()
+            } else {
+                format!(
+                    " (services {})",
+                    c.services
+                        .iter()
+                        .map(ServiceName::as_str)
+                        .collect::<Vec<_>>()
+                        .join(", ")
+                )
+            };
+            lines.push(format!(
+                "Rule {n}: + compose: {}{services}: what a tenant may use outside its projects \
+                 in the compose content of a project the rule covers, whatever ops it lists.",
+                describe_fields(&c.fields)
+            ));
+        }
+        if rule.exec_privileged {
+            lines.push(format!(
+                "Rule {n}: + exec into privileged containers: its `docker.exec` and \
+                 `compose.oneshot` may reach a privileged container."
+            ));
+        }
         for (key, approval) in &rule.approval {
             lines.push(match approval {
                 Approval::Required => format!(
@@ -2275,9 +2565,21 @@ const HOST_LOGS_OP: &str = "logs.host_read";
 
 fn describe_target(target: &Target) -> String {
     match target {
-        Target::Project { node, project } => format!(
+        Target::Project {
+            node,
+            project,
+            root: None,
+        } => format!(
             "compose project `{project}` on node `{node}`, its containers and the paths inside \
              its directory"
+        ),
+        Target::Project {
+            node,
+            project,
+            root: Some(root),
+        } => format!(
+            "compose project `{project}` in policy root `{root}` on node `{node}` (before it \
+             exists included), its containers and the paths of its directory in that root"
         ),
         Target::Root { node, root } => format!(
             "every compose project in policy root `{root}` on node `{node}` (projects created \
@@ -2374,6 +2676,37 @@ fn check_rule_approval(index: usize, rule: &AllowRule) -> Result<(), InvalidGran
     Ok(())
 }
 
+/// The checks every spec gets of rule `index`'s allowance: a `compose`
+/// allowance only on a project, root, container or node rule, never empty,
+/// without `services` on a container rule; `exec_privileged` only on a rule
+/// listing an exec op ([`EXEC_OPS`]). R9 (a bind at or above a projects
+/// root) needs the node's policy and is checked when the spec is written
+/// (`admin.rs`).
+fn check_rule_allowance(index: usize, rule: &AllowRule) -> Result<(), InvalidGrant> {
+    if let Some(c) = &rule.compose {
+        match &rule.target {
+            Target::Project { .. } | Target::Root { .. } | Target::Node { .. } => {}
+            Target::Container { .. } if c.services.is_empty() => {}
+            Target::Container { .. } => {
+                return Err(InvalidGrant::AllowanceServicesOnContainer { index });
+            }
+            t => {
+                return Err(InvalidGrant::AllowanceTargetMismatch {
+                    index,
+                    rule_kind: rule_kind_name(t),
+                });
+            }
+        }
+        if c.fields.is_empty() {
+            return Err(InvalidGrant::AllowanceEmpty { index });
+        }
+    }
+    if rule.exec_privileged && !rule.lists_exec() {
+        return Err(InvalidGrant::ExecPrivilegedUnused { index });
+    }
+    Ok(())
+}
+
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some
 /// tool performs `op`, `target` can cover one of the kinds a call performing
 /// `op` resolves to ([`crate::ops::ToolOps::kinds_of`]), and `target` is not a node when the tool refuses a node
@@ -2440,6 +2773,51 @@ pub struct SpecDiff {
     /// (two rules on one target count as one, stricter setting kept).
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub rule_approval_changes: Vec<RuleApprovalChange>,
+    /// Each target whose allowance differs: its rules' `compose`
+    /// allowances and `exec_privileged`, before and after.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub allowance_changes: Vec<AllowanceChange>,
+}
+
+/// What the rules on one target allow beyond their ops: their `compose`
+/// allowances, in rule order, and whether any sets `exec_privileged`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize)]
+pub struct TargetAllowance {
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub compose: Vec<ComposeAllowance>,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub exec_privileged: bool,
+}
+
+/// One target's allowance before and after.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct AllowanceChange {
+    pub target: Target,
+    pub before: TargetAllowance,
+    pub after: TargetAllowance,
+}
+
+/// `spec`'s allowances grouped by target, in first-appearance order;
+/// targets with none are left out.
+fn allowance_by_target(spec: &GrantSpec) -> Vec<(&Target, TargetAllowance)> {
+    let mut out: Vec<(&Target, TargetAllowance)> = Vec::new();
+    for rule in spec
+        .allow
+        .iter()
+        .filter(|r| r.compose.is_some() || r.exec_privileged)
+    {
+        let i = match out.iter().position(|(t, _)| **t == rule.target) {
+            Some(i) => i,
+            None => {
+                out.push((&rule.target, TargetAllowance::default()));
+                out.len() - 1
+            }
+        };
+        let held = &mut out[i].1;
+        held.compose.extend(rule.compose.clone());
+        held.exec_privileged |= rule.exec_privileged;
+    }
+    out
 }
 
 /// One rule-level approval override before and after; `None` (`null`) for
@@ -2545,8 +2923,34 @@ pub fn diff_specs(before: Option<&GrantSpec>, after: &GrantSpec) -> SpecDiff {
             }
         }
     }
+    let b_allow = before.map(allowance_by_target).unwrap_or_default();
+    let a_allow = allowance_by_target(after);
+    let mut allowance_changes = Vec::new();
+    let mut targets: Vec<&Target> = a_allow.iter().map(|(t, _)| *t).collect();
+    for (t, _) in &b_allow {
+        if !targets.contains(t) {
+            targets.push(*t);
+        }
+    }
+    for target in targets {
+        let find = |side: &Vec<(&Target, TargetAllowance)>| {
+            side.iter()
+                .find(|(t, _)| *t == target)
+                .map(|(_, a)| a.clone())
+                .unwrap_or_default()
+        };
+        let (b, a) = (find(&b_allow), find(&a_allow));
+        if b != a {
+            allowance_changes.push(AllowanceChange {
+                target: target.clone(),
+                before: b,
+                after: a,
+            });
+        }
+    }
     SpecDiff {
         rule_approval_changes,
+        allowance_changes,
         added: ops_missing(&a_rules, &b_rules),
         removed: ops_missing(&b_rules, &a_rules),
         approval_changes: tools
@@ -2614,13 +3018,10 @@ fn ops_missing(
                 .filter(|op| there.is_none_or(|o| !o.contains(op)))
                 .map(|op| (*op).clone())
                 .collect();
-            (!missing.is_empty()).then(|| AllowRule {
-                ops: missing,
-                target: (*target).clone(),
-                // A rule's approval is diffed on its own
-                // ([`SpecDiff::rule_approval_changes`]), not carried here.
-                approval: BTreeMap::new(),
-            })
+            // A rule's approval and allowance are diffed on their own
+            // ([`SpecDiff::rule_approval_changes`],
+            // [`SpecDiff::allowance_changes`]), not carried here.
+            (!missing.is_empty()).then(|| AllowRule::new(missing, (*target).clone()))
         })
         .collect()
 }
@@ -2642,6 +3043,7 @@ fn every_target_type() -> Vec<Target> {
         Target::Project {
             node: node(),
             project: ProjectName("p".into()),
+            root: None,
         },
         Target::Root {
             node: node(),
@@ -2671,20 +3073,29 @@ fn target_type_schema(target: &Target) -> serde_json::Value {
     let node = json!({"type": "name", "required": true, "note": "an inventory node, exactly"});
     match target {
         Target::Project { .. } => json!({
-            "fields": {"node": node, "project": {"type": "name", "required": true}},
-            "covers": "the compose project, its containers, and the paths inside its directory",
-            "must_exist": "the project runs on the node",
+            "fields": {"node": node, "project": {"type": "name", "required": true},
+                       "root": {"type": "root", "required": false,
+                                "note": "the policy root the project is (or will be) in"}},
+            "covers": "the compose project, its containers, and the paths inside its directory; \
+                       with root, only the project in that root, and also the paths in the \
+                       root under the project's directory name (to create it)",
+            "must_exist": "the project runs on the node; with root, the root is a projects \
+                           root of the node (projects: true) and the project, if it exists, \
+                           is in it",
+            "allowance": true,
         }),
         Target::Root { .. } => json!({
             "fields": {"node": node, "root": {"type": "root", "required": true}},
             "covers": "as a project target, for every compose project whose policy root on the \
                        node is this root (projects created later included)",
             "must_exist": "the node's helper policy has this root, with projects: true",
+            "allowance": true,
         }),
         Target::Container { .. } => json!({
             "fields": {"node": node, "container": {"type": "name", "required": true}},
             "covers": "that container only: never its project, a sibling container or a path",
             "must_exist": "the container exists on the node",
+            "allowance": true,
         }),
         Target::Path { .. } => json!({
             "fields": {"node": node, "project": {"type": "name", "required": false},
@@ -2702,6 +3113,7 @@ fn target_type_schema(target: &Target) -> serde_json::Value {
             "fields": {"node": node},
             "covers": "every target on the node, every dataset included",
             "must_exist": "the node is in the inventory",
+            "allowance": true,
         }),
         Target::Global {} => json!({
             "fields": {},
@@ -2764,6 +3176,10 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
             })
         })
         .collect();
+    let compose_fields: serde_json::Map<String, serde_json::Value> = allowance::FIELD_DOCS
+        .iter()
+        .map(|(k, v)| ((*k).to_string(), json!(v)))
+        .collect();
     let mut doc = json!({
         "schema_version": SCHEMA_VERSION,
         "spec": {
@@ -2779,7 +3195,22 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
                               entry, the tool's default. The flag is one per tool, so a tool \
                               is advertised with it when any rule resolves it as required \
                               (the stricter wins); it cannot differ by target",
+            "compose": "optional object on a rule whose target type has allowance: true \
+                        (allowance_target_mismatch otherwise): what a tenant may use outside \
+                        its projects in the compose content of a project the rule covers, \
+                        whatever ops the rule lists. Its keys are compose_fields, every one \
+                        optional, plus `services`: compose service names the fields apply to \
+                        (omitted: every service; refused on a container rule, whose service is \
+                        its container's, allowance_services_on_container). It must allow \
+                        something (allowance_empty). A binds source at or above a projects \
+                        root of the node needs secret_mounts (secret_mounts_required). The \
+                        server's shared set (server.yaml shared) is added to every tenant's \
+                        allowance on its node",
+            "exec_privileged": "optional bool on a rule listing docker.exec or compose.oneshot \
+                                (exec_privileged_unused otherwise): those ops may reach a \
+                                privileged container. Default false",
         },
+        "compose_fields": compose_fields,
         "patch": {
             "remove_rules": "array of targets; every rule whose target equals one is removed; \
                              a target matching no rule is refused (patch_rule_not_found). \
@@ -2787,7 +3218,9 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
             "add_rules": "array of rules; ops on a target an existing rule names join that \
                           rule (its rule-level approval merged: the stricter setting is \
                           kept where both set a key, a key only the patch sets is added as \
-                          written), any other rule is appended. To replace an entry the \
+                          written; its compose allowance unioned field by field, \
+                          exec_privileged OR-ed; a rule whose compose names other services \
+                          is appended as its own rule), any other rule is appended. To replace an entry the \
                           rule already has with a looser one, remove_rules the target and \
                           add_rules it again",
             "remove_approval": "array of tools whose override is removed; one the spec does \
@@ -3491,6 +3924,7 @@ mod tests {
             project: Some(project.into()),
             path: p.into(),
             root: None,
+            rel_in_root: None,
         }
     }
 
@@ -4153,11 +4587,7 @@ mod tests {
             assert!(e.contains("never covers"), "{op}: {e}");
         }
         // The same checks through the constructor, typed.
-        let rule = |op: &str| AllowRule {
-            ops: vec![OpKey::parse(op).unwrap()],
-            target: Target::Global {},
-            approval: BTreeMap::new(),
-        };
+        let rule = |op: &str| AllowRule::new(vec![OpKey::parse(op).unwrap()], Target::Global {});
         assert!(matches!(
             GrantSpec::new(vec![rule("made.up")]),
             Err(InvalidGrant::UnknownOp { index: 0, .. })
@@ -4225,6 +4655,7 @@ mod root_tests {
             project: Some("web".into()),
             path: "/srv/docker/web/compose.yaml".into(),
             root: root.map(str::to_string),
+            rel_in_root: None,
         }
     }
 
@@ -4284,6 +4715,7 @@ mod root_tests {
             project: None,
             path: "/srv/work/runs/out.txt".into(),
             root: Some("work".into()),
+            rel_in_root: Some("runs/out.txt".into()),
         };
         let spec = |t: serde_json::Value| -> GrantSpec {
             serde_json::from_value(json!({"allow": [{"ops": ["file.write"], "target": t}]}))
@@ -4796,11 +5228,10 @@ mod patch_tests {
             for t in every_target_type() {
                 let name = rule_kind_name(&t);
                 let accepted = o["target_types"].as_array().unwrap().contains(&json!(name));
-                let spec = GrantSpec::new(vec![AllowRule {
-                    ops: vec![OpKey::parse(op).unwrap()],
-                    target: t.clone(),
-                    approval: BTreeMap::new(),
-                }]);
+                let spec = GrantSpec::new(vec![AllowRule::new(
+                    vec![OpKey::parse(op).unwrap()],
+                    t.clone(),
+                )]);
                 assert_eq!(accepted, spec.is_ok(), "{op} on {name}: {spec:?}");
             }
         }
@@ -4896,5 +5327,7 @@ mod patch_tests {
     }
 }
 
+#[cfg(test)]
+mod allowance_rule_tests;
 #[cfg(test)]
 mod rule_approval_tests;

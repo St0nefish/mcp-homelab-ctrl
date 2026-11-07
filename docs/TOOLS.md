@@ -2392,11 +2392,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
 - **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
-  "approval": {<key>: "required" | "not_required"}}, …],
-  "approval": {<tool>: "required" | "not_required"}}`. At least one rule,
-  each with at least one op; unknown fields anywhere are refused. Op keys are
+  "approval": {<key>: "required" | "not_required"}, "compose": <allowance>,
+  "exec_privileged": <bool>}, …], "approval": {<tool>: "required" |
+  "not_required"}}`. At least one rule, each with at least one op; unknown
+  fields anywhere are refused. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
-  exactly one of `{"type": "project", "node", "project"}`, `{"type": "root",
+  exactly one of `{"type": "project", "node", "project", "root"?}`, `{"type": "root",
   "node", "root"}` (a policy root's name: `[a-z][a-z0-9_-]{0,31}`), `{"type":
   "container", "node", "container"}`, `{"type": "path", "node", "path",
   "project"?}` (an absolute path in normal form, not `/`), `{"type":
@@ -2422,6 +2423,49 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads. A server build without rule-level `approval`
   rejects a stored spec whose rule carries one.
+- **Allowances (what the grant's tenant may use outside its projects).** A
+  grant's calls run as a tenant: inside a project its rules cover it may put
+  anything in the compose content, and what a service uses outside its
+  projects is admitted only by the grant's allowance or the project's
+  baseline (`docs/decisions/two-caller-roles.md`). A rule on a `project`,
+  `root`, `container` or `node` target may carry `compose`, an object of the
+  allowance fields (`homelab_grant_schema` `compose_fields`: `networks`,
+  `volumes` `{name, mode}`, `binds` `{source, mode}`, `bind_classes`,
+  `devices`, `gpu`, `cap_add`, `group_add`, `privileged`, `host_network`,
+  `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
+  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
+  `secret_mounts`, `image`), each optional, plus `services`, the compose
+  services the fields apply to (omitted: every service). Every value is
+  validated by the helper's own types: no wildcard, at most 256 entries per
+  list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
+  absolute path in normal form; anything else is `malformed_spec`. A
+  `compose` on a `path`, `dataset` or `global` rule is
+  `allowance_target_mismatch`; `services` on a `container` rule (its service
+  is its container's) is `allowance_services_on_container`; one that allows
+  nothing is `allowance_empty`. The allowance applies to the compose content
+  of every project the rule covers, whatever ops the rule lists: the grant's
+  call on a project carries the union of the allowances of every rule
+  covering it (a node rule on its node, a root rule on the project's root,
+  the project's rule, a container rule for the container the call resolved,
+  narrowed to that container's service), plus the server's `shared` set for
+  the node (§Configuration, *Per-operation policy*); a rule on another
+  project adds nothing. Two rules naming different `image`s for one project
+  allow neither. `exec_privileged: true` on a rule listing `docker.exec` or
+  `compose.oneshot` lets those ops reach a privileged container (default
+  `false`); on any other rule it is `exec_privileged_unused`. Each of these
+  is omitted from the stored spec when unset, so a spec written without them
+  is stored, and hashed, as it always was. *Status:* the server resolves the
+  allowance and sends it in the tenant role of every helper request; the
+  node helper does not act on it yet, so until it does the node's own policy
+  (`exec_into_privileged`, the bind and compose rules) still decides
+  (`docs/decisions/two-caller-roles-helper-plan.md`, C2 onward). At startup
+  the server logs at `warn` each rule of an active grant that lists
+  `docker.exec` or `compose.oneshot` without `exec_privileged`.
+- **Project target with a root.** `{"type": "project", "node", "project",
+  "root"}` covers the project only while it is in that policy root, and also
+  the root's paths whose first component is the project's name, so the
+  grant's tenant can create the project's directory and files before compose
+  knows the project. Without `root` it covers the project in whatever root.
 - **Behavior:** the spec is validated whole, then everything it names is
   looked up now: each node in the inventory (exact name); each `project` (and
   a path rule's `project`) and `container` on its node, asked of the node's
@@ -2429,15 +2473,24 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   of its node's policy (as the node's helper reports it, `meta.policy_get`)
   with `projects: true`; each dataset rule's `prefix`, which must be a
   dataset its node (an enabled ZFS node with a helper) lists under exactly
-  that name. A path is not checked; it is matched against what each call
-  resolves. Then the grant is stored with only the SHA-256 of its token,
+  that name. A project rule with a `root` is not looked up as a running
+  project: its root is checked as a root rule's, and a project of that name
+  the node's helper finds in another root (`compose.discover`) is refused
+  (`invalid_input`, the rule names the wrong root). A path is not checked;
+  it is matched against what each call resolves. A rule whose `compose`
+  admits a `binds` source equal to or above a `projects: true` root of its
+  node (compared component-wise on the normal forms, symlinks not followed)
+  is refused unless the allowance also sets `secret_mounts: true`
+  (`secret_mounts_required`, with the rule's `index`): such a bind reaches
+  every project's secrets. Then the grant is stored with only the SHA-256 of its token,
   expiring `ttl_minutes` from now (to the second), or with no expiry.
 - **Returns:** `{ "grant": <grant>, "token": "hlg_<64 hex>", "endpoint":
   "/mcp/grant", "note": "…" }`. The token is not retrievable again.
 - **Errors:** `invalid_input` (label, spec, approval maps, `ttl_minutes`, or
   not exactly one of `ttl_minutes` and `no_expiry`; a
-  dataset rule on a node that is not ZFS; a `root` rule naming a root
-  without `projects: true`), `unknown_node`, `not_found` (a
+  dataset rule on a node that is not ZFS; a `root` rule, or a project rule
+  with a `root`, naming a root without `projects: true`; a project rule's
+  `root` that is not the project's), `unknown_node`, `not_found` (a
   project, container, root or dataset that does not exist, or a disabled or
   helper-less node), `unreachable` and the other helper errors of the lookup,
   `state_store_failed`. An `invalid_input` for the label, the id or the spec
@@ -2446,8 +2499,10 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   for a spec that does not deserialize: an unknown or missing field, a
   wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
-  `approval_for_hidden_tool`, `rule_approval_not_in_rule` for one the spec
-  checks refuse; `malformed` for
+  `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
+  `allowance_target_mismatch`, `allowance_services_on_container`,
+  `allowance_empty`, `exec_privileged_unused` for one the spec checks
+  refuse; `secret_mounts_required` for the bind check; `malformed` for
   a label or id), and `index` when it names a rule (0-based, in `allow`).
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`.
 
@@ -2519,7 +2574,14 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   that rule's, keeping `required` where both set a key (a patch cannot loosen
   an entry the rule already has; to replace one, name its target in
   `remove_rules` and add the rule again in the same patch) and adding a key
-  only the patch sets as written, any other is appended (a rule with
+  only the patch sets as written, has its `compose` allowance unioned
+  field by field into that rule's (lists keep each entry once, flags are
+  OR-ed, `socket_proxy` keeps the wider tier; a second, different `image` is
+  `patch_allowance_image_conflict`, `index` into `add_rules`) and its
+  `exec_privileged` OR-ed in, so a patch cannot remove an allowance item (to
+  remove one, name the target in `remove_rules` and add the rule again); a
+  rule whose `compose` names other `services` than the existing rule's is
+  appended as its own rule; any other is appended (a rule with
   no ops is `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
   the spec does not set is `patch_approval_not_found`; one also in
   `set_approval` is `patch_approval_conflict`); then `set_approval` is
@@ -2561,11 +2623,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   - `spec`, `patch`: the shape of a spec and of a patch, and the order a
     patch is applied in. `spec.rule_approval` describes a rule's `approval`
     map: its keys, and how it resolves into the tool's flag (the stricter
-    setting wins, and the flag cannot differ by target).
+    setting wins, and the flag cannot differ by target). `spec.compose` and
+    `spec.exec_privileged` describe a rule's allowance and its refusals.
+  - `compose_fields`: every key a rule's `compose` may hold beside
+    `services`, each with what it admits (the helper's `AllowanceFields`).
   - `target_types`: each of `project`, `root`, `container`, `path`,
     `dataset`, `node`, `global`, with its `fields` (each with a value
-    `type` from `values` and whether it is `required`), what a rule of it
-    `covers`, and what must exist when the spec is written (`must_exist`).
+    `type` from `values` and whether it is `required`; `project` has the
+    optional `root`), what a rule of it `covers`, what must exist when the
+    spec is written (`must_exist`), and `allowance: true` on the types whose
+    rule may carry `compose`.
   - `values`: the grammar of each value type: `name` (`max_len` 255),
     `root` (`pattern`), `path` (`max_len` 4096), `dataset`, `op`
     (`pattern`).
@@ -2610,6 +2677,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   stored>, "spec_hash": "<64 hex>", "added": [<rule>, …], "removed":
   [<rule>, …], "approval_changes": [{"tool", "before", "after"}, …],
   "rule_approval_changes": [{"target", "key", "before", "after"}, …],
+  "allowance_changes": [{"target", "before", "after"}, …],
   "advertised_approval_changes": [{"tool", "before", "after"}, …],
   "description": "<plain language>", "base_spec_hash": "<64 hex>" }`:
   `added` and `removed` are, per target, the ops the new spec allows that
@@ -2620,14 +2688,22 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `rule_approval_changes` lists each rule-level override that differs, per
   target (rules on one target count as one, the stricter setting kept) and
   `key` (an op key or tool name as written in the rule), with `before` and
-  `after` as for `approval_changes` and `[]` for none; `added` and `removed`
-  list ops only, not rule approval; `advertised_approval_changes` is the
+  `after` as for `approval_changes` and `[]` for none;
+  `allowance_changes` lists each target whose rules allow something
+  different beyond their ops, `before` and `after` each `{"compose":
+  [<allowance>, …], "exec_privileged": true}` (the rules' allowances on that
+  target in rule order, either member omitted when empty; `{}` for none),
+  `[]` for none; `added` and `removed` list ops only, not rule approval or
+  allowances; `advertised_approval_changes` is the
   resolved effect: each tool the new spec shows the grant whose approval flag
   the grant's `tools/list` carries differently from the stored spec's (for a
   create, from the tool's default), as `{"tool", "before", "after"}` with
   booleans (`[]` for none) — it covers every override, rule-level and
   grant-level, and the ops added or removed; `description` is the rendering of
-  `sandbox_plan` (`grants::describe`), with one line per rule-level entry; `base_spec_hash` (update only) is the hash of the
+  `sandbox_plan` (`grants::describe`), with one line per rule-level entry
+  and per allowance (`Rule n: + compose: networks [net-a]; binds
+  [/mnt/media:ro] (services web)`, `Rule n: + exec into privileged
+  containers`); `base_spec_hash` (update only) is the hash of the
   spec the preview was made against. An update made with the same `id`,
   `patch` and that hash as `expected_spec_hash` stores exactly `spec`.
 - **Errors:** `invalid_input` for a call that is no draft: neither or both
@@ -4688,7 +4764,30 @@ operation-key table of §Routes and principals. Defaults:
 
   loki:
     url: http://loki:3100
+
+  shared:
+    nodes:
+      nas: {networks: [net-traefik, net-internet]}
   ```
+
+- **`shared`: what every grant may use outside its projects.** Optional:
+  `shared.all` for every node and `shared.nodes.<node>` for one, each an
+  object of the allowance fields of a grant rule's `compose`
+  (`homelab_grant_create`, *Allowances*; no `services`). A grant's call on a
+  project of a node carries `all` ∪ `nodes[<node>]` in its allowance besides
+  its own rules', without the spec naming them: the items most tenants need,
+  such as the reverse proxy's network. Networks are what it is for; the
+  other non-elevated kinds (volumes, binds, devices, log drivers, `cap_add`
+  of a non-root-equivalent capability, `socket_proxy: read`) are accepted the
+  same way. Because it widens every grant at once, an elevated item refuses
+  the whole file: `privileged`, `host_network`, any `host_namespaces` or
+  `security_opt`, `socket_proxy: write`, `secret_mounts`, `image`, and a
+  root-equivalent capability in `cap_add` (`SYS_ADMIN`, `SYS_PTRACE`,
+  `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
+  `BPF`). An unknown key or a wildcard refuses it too. A node name the
+  inventory does not have is logged at `warn` at each load and reload, not
+  refused. It is reloaded with the rest of the file. An operator (admin)
+  call carries no allowance and is not limited by it.
 
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →

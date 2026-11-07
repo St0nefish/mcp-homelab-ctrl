@@ -1,5 +1,6 @@
 //! The server policy, `server.yaml`: the per-operation `require_reason`
-//! policy, and the optional `loki` section ([The `loki` section](#the-loki-section)).
+//! policy, the optional `loki` section ([The `loki` section](#the-loki-section))
+//! and the `shared` set ([The `shared` section](#the-shared-section)).
 //!
 //! Generalizes the hardcoded compose-only `require_reason` check in
 //! `main.rs` (see `docs/TOOLS.md` §Configuration) to every MCP tool, per
@@ -11,9 +12,10 @@
 //! Approval (whether a write prompts the human before it runs) is no longer
 //! this module's concern — it is enforced client-side via the MCP
 //! `_meta["anthropic/requiresUserInteraction"]` flag on the relevant tools.
-//! This module only ever governs `require_reason`, which is a separate,
-//! server-enforced mechanism: a write tool called without a `reason` fails
-//! before anything else happens.
+//! Of the call gates this module governs only `require_reason`, which is a
+//! separate, server-enforced mechanism: a write tool called without a
+//! `reason` fails before anything else happens. Its `shared` set feeds the
+//! tenant allowance a grant's calls carry (`crate::role`).
 //!
 //! # Config file format
 //!
@@ -87,6 +89,31 @@
 //! cannot be built at startup leaves Loki disabled (logged; every other tool
 //! works) until a reload of a changed file or a restart. The bearer token is not
 //! here: it is `LOKI_TOKEN`/`LOKI_TOKEN_FILE`, read once at startup.
+//!
+//! # The `shared` section
+//!
+//! What every tenant may use outside its projects, on every node (`all`)
+//! or on one (`nodes.<node>`), on top of its grant's own allowance: the
+//! "typically allowed" items, such as the reverse proxy's network.
+//!
+//! ```yaml
+//! shared:
+//!   nodes:
+//!     nas: {networks: [net-traefik, net-internet]}
+//! ```
+//!
+//! Each entry is an [`AllowanceFields`] of the helper's role protocol
+//! (`hlctrl_priv::proto::role`), so it is validated by the same newtypes:
+//! no wildcard, bounded lists, no unknown key. Networks are what it is for;
+//! the other non-elevated kinds (volumes, binds, devices, log drivers, ...)
+//! are accepted the same way. Because it widens every tenant at once, the
+//! elevated keys are refused and the whole file with them
+//! ([`ParseCause::Shared`]): `privileged`, `host_network`, `host_namespaces`,
+//! `security_opt`, `socket_proxy: write`, `secret_mounts`, `image` and the
+//! root-equivalent capabilities (`hlctrl_priv::policy::caps::PRIVILEGED_CAPS`).
+//! A node name the inventory does not have is warned about at each load
+//! ([`PolicyConfig::unknown_shared_nodes`]), not refused. It is reloaded with
+//! the rest of the file.
 //!
 //! # Operation key scheme
 //!
@@ -195,6 +222,7 @@ use std::{
 };
 
 use hlctrl_core::loki::LokiSection;
+use hlctrl_priv::proto::role::{AllowanceFields, ProxyTier};
 use serde::{Deserialize, Serialize};
 
 use crate::propagate::file_digest;
@@ -251,6 +279,51 @@ struct RawPolicyConfig {
     ops: HashMap<String, OpOverride>,
     projects: HashMap<String, ProjectPolicy>,
     loki: Option<LokiSection>,
+    shared: SharedSection,
+}
+
+/// The `shared` section ([The `shared` section](#the-shared-section)):
+/// allowance fields for every node and per node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SharedSection {
+    all: AllowanceFields,
+    nodes: std::collections::BTreeMap<String, AllowanceFields>,
+}
+
+impl SharedSection {
+    /// The first elevated key an entry sets, as `<where>.<key>`; `None`
+    /// when there is none.
+    fn elevated(&self) -> Option<String> {
+        let entries = std::iter::once(("all".to_string(), &self.all))
+            .chain(self.nodes.iter().map(|(n, f)| (format!("nodes.{n}"), f)));
+        for (at, f) in entries {
+            let key = if f.privileged {
+                Some("privileged".to_string())
+            } else if f.host_network {
+                Some("host_network".to_string())
+            } else if !f.host_namespaces.is_empty() {
+                Some("host_namespaces".to_string())
+            } else if !f.security_opt.is_empty() {
+                Some("security_opt".to_string())
+            } else if f.socket_proxy == ProxyTier::Write {
+                Some("socket_proxy: write".to_string())
+            } else if f.secret_mounts {
+                Some("secret_mounts".to_string())
+            } else if f.image.is_some() {
+                Some("image".to_string())
+            } else {
+                f.cap_add
+                    .iter()
+                    .find(|c| hlctrl_priv::policy::caps::is_privileged_cap(c.as_str()))
+                    .map(|c| format!("cap_add {c}"))
+            };
+            if let Some(key) = key {
+                return Some(format!("{at}: {key}"));
+            }
+        }
+        None
+    }
 }
 
 /// Resolved policy configuration: a global default, global per-op overrides,
@@ -264,6 +337,8 @@ pub struct PolicyConfig {
     /// The `loki` section: where `homelab_logs` reads Loki. `None`: Loki is
     /// not configured.
     loki: Option<LokiSection>,
+    /// The `shared` section.
+    shared: SharedSection,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -274,6 +349,8 @@ pub enum ParseCause {
     Anchor(hlctrl_priv::yaml_guard::AnchorAt),
     /// A repeated map key, refused before the typed parse.
     DuplicateKey(String),
+    /// An elevated key in `shared`, which may not widen every tenant.
+    Shared(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -282,6 +359,11 @@ impl fmt::Display for ParseCause {
             ParseCause::Yaml(e) => e.fmt(f),
             ParseCause::Anchor(a) => a.fmt(f),
             ParseCause::DuplicateKey(k) => write!(f, "duplicate map key `{k}`"),
+            ParseCause::Shared(at) => write!(
+                f,
+                "shared.{at} is refused: the shared set widens every tenant, so it may not \
+                 hold an elevated item (grant it to the one grant that needs it instead)"
+            ),
         }
     }
 }
@@ -290,7 +372,7 @@ impl std::error::Error for ParseCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ParseCause::Yaml(e) => Some(e),
-            ParseCause::Anchor(_) | ParseCause::DuplicateKey(_) => None,
+            ParseCause::Anchor(_) | ParseCause::DuplicateKey(_) | ParseCause::Shared(_) => None,
         }
     }
 }
@@ -751,6 +833,18 @@ fn builtin_ops() -> HashMap<String, OpOverride> {
         .collect()
 }
 
+/// Warn about each node `policy`'s `shared.nodes` names that `inv` does
+/// not have: its entry applies to nothing, which is likely a typo. Called
+/// after each load.
+pub fn warn_unknown_shared_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
+    for node in policy.unknown_shared_nodes(|n| inv.get(n).is_some()) {
+        tracing::warn!(
+            node,
+            "server.yaml shared.nodes names a node the inventory does not have"
+        );
+    }
+}
+
 // ---------------------------------------------------------------------------
 // Implementation
 // ---------------------------------------------------------------------------
@@ -767,6 +861,7 @@ impl PolicyConfig {
             ops: builtin_ops(),
             projects: HashMap::new(),
             loki: None,
+            shared: SharedSection::default(),
         }
     }
 
@@ -788,7 +883,11 @@ impl PolicyConfig {
         })?;
         let raw: Option<RawPolicyConfig> =
             serde_yaml_ng::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
-        Ok(Self::from_raw(raw.unwrap_or_default()))
+        let raw = raw.unwrap_or_default();
+        if let Some(at) = raw.shared.elevated() {
+            return Err(PolicyError::Parse(ParseCause::Shared(at)));
+        }
+        Ok(Self::from_raw(raw))
     }
 
     /// Merge a parsed file onto [`Self::defaults`].
@@ -813,7 +912,29 @@ impl PolicyConfig {
             ops,
             projects: raw.projects,
             loki: raw.loki,
+            shared: raw.shared,
         }
+    }
+
+    /// The shared set on `node`: `shared.all` ∪ `shared.nodes[node]`.
+    pub fn shared_for(&self, node: &str) -> AllowanceFields {
+        let mut out = self.shared.all.clone();
+        if let Some(f) = self.shared.nodes.get(node) {
+            // `image` is refused in `shared`, so the union cannot conflict.
+            let _ = crate::grants::union_fields(&mut out, f);
+        }
+        out
+    }
+
+    /// The nodes `shared.nodes` names that `known` does not: warned about
+    /// at each load, never an error.
+    pub fn unknown_shared_nodes(&self, known: impl Fn(&str) -> bool) -> Vec<&str> {
+        self.shared
+            .nodes
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !known(n))
+            .collect()
     }
 
     /// The `loki` section, when the file has one.
@@ -1115,6 +1236,64 @@ mod tests {
             "projects:\n  p:\n    require_resaon: true",
             "projects:\n  p:\n    default:\n      require_resaon: true",
             "projects:\n  p:\n    ops:\n      compose.up:\n        require_resaon: true",
+        ] {
+            assert!(
+                matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
+                "{bad:?} must not parse"
+            );
+        }
+    }
+
+    /// `shared` parses into allowance fields per node and for all nodes,
+    /// and `shared_for` is their union.
+    #[test]
+    fn the_shared_section_parses_and_merges() {
+        let p = PolicyConfig::from_yaml(
+            "shared:\n  all:\n    log_drivers: [local]\n  nodes:\n    nas: {networks: [net-traefik, net-internet]}\n    box4:\n      networks: [net-traefik]\n      volumes: [{name: media, mode: ro}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(p.shared_for("nas")).unwrap(),
+            serde_json::json!({"networks": ["net-traefik", "net-internet"],
+                               "log_drivers": ["local"]})
+        );
+        assert_eq!(
+            serde_json::to_value(p.shared_for("elsewhere")).unwrap(),
+            serde_json::json!({"log_drivers": ["local"]})
+        );
+        assert!(PolicyConfig::defaults().shared_for("nas").is_empty());
+        assert_eq!(p.unknown_shared_nodes(|n| n == "nas"), ["box4"]);
+        // Non-elevated items other than networks are accepted too.
+        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN], devices: [/dev/dri/renderD128], socket_proxy: read}\n").unwrap();
+    }
+
+    /// An elevated item, an unknown key or a wildcard in `shared` refuses
+    /// the whole file.
+    #[test]
+    fn the_shared_section_refuses_elevated_and_unknown_keys() {
+        for bad in [
+            "shared:\n  all: {privileged: true}",
+            "shared:\n  nodes:\n    nas: {host_network: true}",
+            "shared:\n  nodes:\n    nas: {host_namespaces: [pid]}",
+            "shared:\n  nodes:\n    nas: {security_opt: [apparmor=unconfined]}",
+            "shared:\n  nodes:\n    nas: {socket_proxy: write}",
+            "shared:\n  nodes:\n    nas: {secret_mounts: true}",
+            "shared:\n  nodes:\n    nas: {image: nginx}",
+            "shared:\n  nodes:\n    nas: {cap_add: [SYS_ADMIN]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, DAC_OVERRIDE]}",
+        ] {
+            let e = PolicyConfig::from_yaml(bad).expect_err(bad);
+            assert!(
+                matches!(e, PolicyError::Parse(ParseCause::Shared(_))),
+                "{bad:?}: {e}"
+            );
+            assert!(e.to_string().contains("shared."), "{bad:?}: {e}");
+        }
+        for bad in [
+            "shared:\n  nodes:\n    nas: {netwroks: [a]}",
+            "shared:\n  everywhere: {networks: [a]}",
+            "shared:\n  nodes:\n    nas: {networks: [\"net-*\"]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [ALL]}",
         ] {
             assert!(
                 matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),

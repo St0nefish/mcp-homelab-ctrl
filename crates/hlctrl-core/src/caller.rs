@@ -5,7 +5,9 @@
 //!
 //! - the `hlctrl` CLI is always [`CallerRole::Admin`];
 //! - `hlctrl-mcp` maps an operator principal to [`CallerRole::Admin`] and a
-//!   grant principal to [`CallerRole::Tenant`], never to admin.
+//!   grant principal to [`CallerRole::Tenant`], never to admin. The tenant
+//!   carries the allowance the server resolved for the call from the grant's
+//!   rules and `server.yaml` `shared` ([`TenantAllowance`]).
 //!
 //! Every function that builds the params of a role-carrying op takes a
 //! `CallerRole` (or a value that holds one, such as a resolved file), so a
@@ -16,27 +18,52 @@
 //! concerns ([`CallerRole::role_for`]): the call's own project, both ends of
 //! a `secret.copy`, or none at all for an op outside every project
 //! (`zfs.*`, `btrfs.*`, a root-addressed path in no project). Its allowance
-//! is empty: nothing outside those projects is granted.
+//! is the one the tenant carries; [`TenantAllowance::none`] grants nothing
+//! outside those projects.
 
-use hlctrl_priv::proto::role::{ProjectSet, Role};
+use std::sync::Arc;
+
+use hlctrl_priv::proto::role::{Allowance, ProjectSet, Role, TenantRole};
 use hlctrl_priv::proto::types::ProjectName;
 
 /// The caller an operation runs for.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum CallerRole {
     /// The owner, as sysadmin: the CLI and OAuth operator sessions.
     Admin,
-    /// A grant token: confined to the projects of the call.
-    Tenant,
+    /// A grant token: confined to the projects of the call, with what its
+    /// allowance admits outside them.
+    Tenant(TenantAllowance),
+}
+
+/// What a tenant may use outside its projects, as the server resolved it
+/// for one call. Cheap to clone: the value is shared.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct TenantAllowance(Arc<Allowance>);
+
+impl TenantAllowance {
+    /// Nothing allowed outside the call's projects.
+    pub fn none() -> Self {
+        Self::default()
+    }
+
+    /// The allowance `allowance`, as resolved for the call.
+    pub fn new(allowance: Allowance) -> Self {
+        Self(Arc::new(allowance))
+    }
+
+    pub fn allowance(&self) -> &Allowance {
+        &self.0
+    }
 }
 
 impl CallerRole {
     /// The wire role of a call concerning `projects`: `admin`, or a tenant
-    /// confined to exactly those projects with an empty allowance.
+    /// confined to exactly those projects with its allowance.
     pub fn role_for<'a>(&self, projects: impl IntoIterator<Item = &'a ProjectName>) -> Role {
         match self {
             CallerRole::Admin => Role::Admin,
-            CallerRole::Tenant => {
+            CallerRole::Tenant(allowance) => {
                 let mut set: Vec<ProjectName> = Vec::new();
                 for p in projects {
                     if !set.contains(p) {
@@ -46,7 +73,10 @@ impl CallerRole {
                 // At most two projects reach here (a copy's two ends), far
                 // under the set's bound; an impossible overflow confines the
                 // tenant to nothing rather than widening it.
-                Role::tenant(ProjectSet::try_from(set).unwrap_or_default())
+                Role::Tenant(Box::new(TenantRole::new(
+                    ProjectSet::try_from(set).unwrap_or_default(),
+                    allowance.allowance().clone(),
+                )))
             }
         }
     }
@@ -84,26 +114,43 @@ mod tests {
 
     #[test]
     fn a_tenant_is_confined_to_the_calls_projects() {
-        let r = CallerRole::Tenant.role_for([&p("app")]);
+        let r = CallerRole::Tenant(TenantAllowance::none()).role_for([&p("app")]);
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             json!({"tenant": {"projects": ["app"]}})
         );
-        let both = CallerRole::Tenant.role_for([&p("b"), &p("a"), &p("b")]);
+        let both =
+            CallerRole::Tenant(TenantAllowance::none()).role_for([&p("b"), &p("a"), &p("b")]);
         assert_eq!(
             serde_json::to_value(&both).unwrap(),
             json!({"tenant": {"projects": ["a", "b"]}})
         );
-        let none = CallerRole::Tenant.role_outside_projects();
+        let none = CallerRole::Tenant(TenantAllowance::none()).role_outside_projects();
         assert_eq!(
             serde_json::to_value(&none).unwrap(),
             json!({"tenant": {"projects": []}})
         );
         assert_eq!(
-            CallerRole::Tenant.role_for_label("app"),
-            CallerRole::Tenant.role_for([&p("app")])
+            CallerRole::Tenant(TenantAllowance::none()).role_for_label("app"),
+            CallerRole::Tenant(TenantAllowance::none()).role_for([&p("app")])
         );
-        assert_eq!(CallerRole::Tenant.role_for_label("Not A Project"), none);
+        assert_eq!(
+            CallerRole::Tenant(TenantAllowance::none()).role_for_label("Not A Project"),
+            none
+        );
         assert_eq!(CallerRole::Admin.role_for_label("app"), Role::Admin);
+    }
+
+    #[test]
+    fn a_tenant_carries_its_allowance() {
+        let mut a = Allowance::default();
+        a.all.networks = vec![hlctrl_priv::proto::role::NetworkName::parse("net-traefik").unwrap()];
+        a.exec_privileged = true;
+        let r = CallerRole::Tenant(TenantAllowance::new(a)).role_for([&p("app")]);
+        assert_eq!(
+            serde_json::to_value(&r).unwrap(),
+            json!({"tenant": {"projects": ["app"], "allowance": {
+                "all": {"networks": ["net-traefik"]}, "exec_privileged": true}}})
+        );
     }
 }

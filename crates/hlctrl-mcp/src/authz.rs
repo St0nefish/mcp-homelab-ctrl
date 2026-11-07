@@ -115,9 +115,9 @@ use crate::{audit, grants};
 pub(crate) struct Authorized<T> {
     op: &'static str,
     subject: T,
-    /// The role of the principal it was authorized for
-    /// ([`Principal::caller_role`]): what every helper request the action
-    /// makes carries.
+    /// The role of the principal it was authorized for, with the allowance
+    /// resolved for this subject (`crate::role::caller_for`): what every
+    /// helper request the action makes carries.
     caller: CallerRole,
 }
 
@@ -129,7 +129,7 @@ impl<T> Authorized<T> {
 
     /// Who the action runs for.
     pub(crate) fn caller(&self) -> CallerRole {
-        self.caller
+        self.caller.clone()
     }
 
     /// Fail unless this witness authorizes `op`: an action takes only the
@@ -187,6 +187,13 @@ pub(crate) trait Subject {
     /// more than the targets do; `None` notes each target.
     fn audit(&self) -> Option<Value> {
         None
+    }
+
+    /// The containers the subject resolved, with their compose services:
+    /// what a grant's container rule allowance is resolved against
+    /// (`crate::role`). None for a subject that names no container.
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        Vec::new()
     }
 }
 
@@ -335,6 +342,10 @@ impl Subject for Container {
     fn targets(&self) -> Vec<OpTarget> {
         vec![container_of(&self.0)]
     }
+
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        vec![&self.0]
+    }
 }
 
 impl Subject for Compose {
@@ -344,6 +355,13 @@ impl Subject for Compose {
             ComposeScope::Containers { containers, .. } => {
                 containers.iter().map(container_of).collect()
             }
+        }
+    }
+
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        match &self.scope {
+            ComposeScope::Project => Vec::new(),
+            ComposeScope::Containers { containers, .. } => containers.iter().collect(),
         }
     }
 
@@ -379,6 +397,7 @@ impl Subject for ResolvedFile {
             project: self.project.as_ref().map(|p| p.as_str().to_string()),
             path: self.path.clone(),
             root: Some(self.path_ref.root.to_string()),
+            rel_in_root: Some(self.path_ref.rel.to_string()),
         }]
     }
 }
@@ -578,10 +597,16 @@ impl HomelabServer {
                 }
             }
         }
+        let caller = crate::role::caller_for(
+            principal,
+            &targets,
+            &subject.containers(),
+            &self.policy.current(),
+        );
         Ok(Authorized {
             op,
             subject,
-            caller: principal.caller_role(),
+            caller,
         })
     }
 

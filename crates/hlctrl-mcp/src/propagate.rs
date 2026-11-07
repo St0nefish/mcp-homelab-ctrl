@@ -695,8 +695,9 @@ impl Propagator {
             }
         }
         let inventory = Inventory::load(&self.cfg.inventory_path());
-        if let Err(e) = &inventory {
-            steps.push(StepReport::from_error("inventory", None, e));
+        match &inventory {
+            Err(e) => steps.push(StepReport::from_error("inventory", None, e)),
+            Ok(inv) => crate::policy::warn_unknown_shared_nodes(&self.policy.current(), inv),
         }
         if !route_nodes {
             return (Some(old), Some(new), steps, vec![]);

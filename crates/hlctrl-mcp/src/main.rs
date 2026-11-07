@@ -91,6 +91,7 @@ mod principal;
 mod progress;
 mod prompts;
 mod propagate;
+mod role;
 mod session_gone;
 mod sessions;
 mod startup_secrets;
@@ -2137,7 +2138,7 @@ fn build_check_targets(
                 &node_entry.ssh_host,
                 deploy_user,
                 &m.compose_path,
-                caller,
+                caller.clone(),
             )
             .with_holder_tool(hlctrl_priv::proto::ops::HolderTool::Mcp),
         );
@@ -6897,6 +6898,11 @@ async fn main() -> anyhow::Result<()> {
     {
         warn!(error = %e, "could not check the stored grants' approval overrides");
     }
+    if let Some((g, _)) = &grant_state
+        && let Err(e) = g.warn_exec_privileged().await
+    {
+        warn!(error = %e, "could not check the stored grants' exec rules");
+    }
 
     // Infrastructure issues: a Gitea instance, token and repository. All
     // three or the tools are hidden; a value that is set but invalid aborts
@@ -6967,6 +6973,9 @@ async fn main() -> anyhow::Result<()> {
     // The storage tools the inventory's nodes can serve; refreshed after
     // every config pull below.
     server.fleet.refresh(&server.cfg.inventory_path());
+    if let Ok(inv) = Inventory::load(&server.cfg.inventory_path()) {
+        policy::warn_unknown_shared_nodes(&server.policy.current(), &inv);
+    }
 
     // Applies config-repo pushes (the webhook), pulls the state clone on a
     // state-repo push, and reconciles node policy, through the server's own
@@ -18968,6 +18977,47 @@ nodes:
             }
         }
 
+        /// A grant's wire role carries the allowance resolved from its
+        /// witness: the compose fields of the rules covering the project,
+        /// whatever ops they list, `exec_privileged` from its exec rule, and
+        /// the server's shared set for the node; a rule on another project
+        /// adds nothing.
+        #[tokio::test]
+        async fn exec_carries_the_grants_resolved_allowance() {
+            let (_d, mut server, h) = exec_server(b"ok", b"", exited(0));
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "shared:\n  nodes:\n    box1: {networks: [net-traefik]}\n",
+                )
+                .expect("valid policy"),
+            );
+            let me = grant(json!({"allow": [
+                {"ops": ["docker.exec"],
+                 "target": {"type": "project", "node": "box1", "project": "authelia"},
+                 "exec_privileged": true},
+                {"ops": ["logs.read"],
+                 "target": {"type": "project", "node": "box1", "project": "authelia"},
+                 "compose": {"networks": ["net-auth"]}},
+                {"ops": ["docker.exec"],
+                 "target": {"type": "project", "node": "box1", "project": "auth"},
+                 "compose": {"privileged": true}},
+            ]}));
+            let Json(out) =
+                principal::scope(me, server.homelab_docker_exec(exec("authelia", &["id"]))).await;
+            assert_eq!(out.0["container"], "authelia", "{}", out.0);
+            let roles: Vec<Value> = h
+                .calls_of(Method::DockerExec)
+                .iter()
+                .map(|c| c.params["role"].clone())
+                .collect();
+            assert_eq!(
+                roles,
+                [json!({"tenant": {"projects": ["authelia"], "allowance": {
+                    "all": {"networks": ["net-auth", "net-traefik"]},
+                    "exec_privileged": true}}})]
+            );
+        }
+
         /// A container rule reaches its own container and nothing else,
         /// not even by its project's name; a project rule reaches every
         /// container of the project, the project's name resolving as for an
@@ -20707,6 +20757,122 @@ nodes:
             let out = as_admin(server.grant_create(create(rule("nodeA", "docker"), 60))).await;
             assert!(out["token"].is_string(), "{out}");
             assert_eq!(out["grant"]["spec"], rule("nodeA", "docker"));
+        }
+
+        /// R9: a compose allowance's bind at or above a projects root of the
+        /// rule's node needs `secret_mounts`; one beside or beneath it does
+        /// not. Nothing is stored for a refused spec.
+        #[tokio::test]
+        async fn grant_create_refuses_a_bind_above_a_projects_root_without_secret_mounts() {
+            let (_d, mut server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("docker", "/tank/docker", true),
+                    ("data", "/tank/data", false),
+                ],
+                Default::default(),
+            ));
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let with_bind = |source: &str, secret_mounts: bool| {
+                let mut compose = json!({"binds": [{"source": source, "mode": "ro"}]});
+                if secret_mounts {
+                    compose["secret_mounts"] = json!(true);
+                }
+                json!({"allow": [{"ops": ["compose.up"],
+                    "target": {"type": "project", "node": "nodeA", "project": "jellyfin"},
+                    "compose": compose}]})
+            };
+            for source in ["/tank", "/tank/docker", "/"] {
+                let out = as_admin(server.grant_create(create(with_bind(source, false), 60))).await;
+                assert_eq!(out["error"], "invalid_input", "{source}: {out}");
+                assert_eq!(out["code"], "secret_mounts_required", "{source}: {out}");
+                assert_eq!(out["index"], 0, "{out}");
+            }
+            assert!(f.grants.list(true).await.unwrap().grants.is_empty());
+            for (source, secret_mounts) in [
+                ("/tank", true),
+                ("/tank/data/media", false),
+                ("/tank/docker/jellyfin/media", false),
+                ("/tank/dockerx", false),
+            ] {
+                let out =
+                    as_admin(server.grant_create(create(with_bind(source, secret_mounts), 60)))
+                        .await;
+                assert!(out["token"].is_string(), "{source}: {out}");
+            }
+            // The preview refuses it the same way.
+            let out = as_admin(server.grant_validate(
+                serde_json::from_value(json!({"spec": with_bind("/tank", false)})).unwrap(),
+            ))
+            .await;
+            assert_eq!(out["ok"], false, "{out}");
+            assert_eq!(out["refusal"]["code"], "secret_mounts_required", "{out}");
+        }
+
+        /// A project rule naming a root may name a project that does not
+        /// exist yet, in a projects root; a root without `projects: true`,
+        /// or a project the helper finds in another root, is refused.
+        #[tokio::test]
+        async fn grant_create_takes_a_project_not_yet_created_under_a_projects_root() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let (_d, mut server, h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            h.with_policy(hlctrl_core::priv_client::testing::policy(
+                &[
+                    ("docker", "/tank/docker", true),
+                    ("apps", "/tank/apps", true),
+                    ("data", "/tank/data", false),
+                ],
+                Default::default(),
+            ));
+            h.on::<ComposeDiscover, _>(|_| {
+                Ok(DiscoverResult {
+                    projects: vec![DiscoveredProject {
+                        project: ProjectName::parse("jellyfin").unwrap(),
+                        root: RootName::parse("apps").unwrap(),
+                        dir: PathRef {
+                            root: RootName::parse("apps").unwrap(),
+                            rel: RelPath::parse("jellyfin").unwrap(),
+                        },
+                        files: vec![RelPath::parse("compose.yaml").unwrap()],
+                        from: ProjectSource::Probe,
+                    }],
+                    skipped: vec![],
+                })
+            });
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let rule = |project: &str, root: &str| {
+                json!({"allow": [{"ops": ["compose.up", "file.write"],
+                    "target": {"type": "project", "node": "nodeA", "project": project,
+                               "root": root}}]})
+            };
+            let out = as_admin(server.grant_create(create(rule("newapp", "data"), 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(
+                out["message"].as_str().unwrap().contains("projects: true"),
+                "{out}"
+            );
+            let out = as_admin(server.grant_create(create(rule("newapp", "nowhere"), 60))).await;
+            assert_eq!(out["error"], "not_found", "{out}");
+            let out = as_admin(server.grant_create(create(rule("jellyfin", "docker"), 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(
+                out["message"].as_str().unwrap().contains("wrong root"),
+                "{out}"
+            );
+            let out = as_admin(server.grant_create(create(rule("new*", "docker"), 60))).await;
+            assert_eq!(out["error"], "invalid_input", "{out}");
+            assert!(f.grants.list(true).await.unwrap().grants.is_empty());
+
+            let out = as_admin(server.grant_create(create(rule("newapp", "docker"), 60))).await;
+            assert!(out["token"].is_string(), "{out}");
+            assert_eq!(out["grant"]["spec"], rule("newapp", "docker"));
+            let out = as_admin(server.grant_create(create(rule("jellyfin", "apps"), 60))).await;
+            assert!(out["token"].is_string(), "{out}");
         }
 
         /// The grant lifecycle through the admin tools: a spec naming what

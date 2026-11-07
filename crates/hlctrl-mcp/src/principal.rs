@@ -24,7 +24,7 @@
 
 use std::sync::Arc;
 
-use hlctrl_core::caller::CallerRole;
+use hlctrl_core::caller::{CallerRole, TenantAllowance};
 use hlctrl_core::discovery::NameMatch;
 
 use axum::extract::{Request, State};
@@ -99,13 +99,15 @@ impl Principal {
         }
     }
 
-    /// The role this caller's helper requests carry: an operator is the
-    /// owner (`admin`); a grant is a tenant, never admin. The one place the
-    /// server maps a principal to a role.
+    /// The role this caller's helper requests carry before any witness
+    /// resolves an allowance: an operator is the owner (`admin`); a grant is
+    /// a tenant with nothing allowed outside the call's projects, never
+    /// admin. An authorized action carries the role its witness resolved
+    /// instead (`crate::role`), which adds the grant's allowance.
     pub fn caller_role(&self) -> CallerRole {
         match self {
             Principal::Operator { .. } => CallerRole::Admin,
-            Principal::Grant(_) => CallerRole::Tenant,
+            Principal::Grant(_) => CallerRole::Tenant(TenantAllowance::none()),
         }
     }
 
@@ -179,7 +181,9 @@ pub fn current() -> Option<Principal> {
 /// Outside [`scope`] no principal is known, and the answer fails closed: a
 /// tenant, never admin.
 pub fn current_caller_role() -> CallerRole {
-    current().map_or(CallerRole::Tenant, |p| p.caller_role())
+    current().map_or(CallerRole::Tenant(TenantAllowance::none()), |p| {
+        p.caller_role()
+    })
 }
 
 /// Every credential candidate a request presents: the token of each
