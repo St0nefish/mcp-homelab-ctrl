@@ -2665,6 +2665,164 @@ fn the_absolute_form_is_refused_to_a_tenant_and_needs_a_role() {
     assert_eq!(std::fs::read(&f).unwrap(), b"x");
 }
 
+/// The helper's own files, by the packaging's paths (`helper_integrity`).
+const HELPER_FILES: &[&str] = &[
+    "/usr/local/libexec/hlctrl-priv",
+    "/usr/local/libexec/hlctrl-priv.new",
+    "/etc/hlctrl/policy.yaml",
+    "/etc/hlctrl/other.yaml",
+    "/var/lib/hlctrl-config/nodes/h1/policy.yaml",
+    "/var/lib/hlctrl-priv/baseline/app.json",
+    "/run/hlctrl-priv/locks/x",
+    "/run/hlctrl-priv.sock",
+    "/etc/systemd/system/hlctrl-priv.socket",
+    "/etc/systemd/system/hlctrl-priv@.service",
+    "/etc/systemd/system/hlctrl-priv@.service.d/10-execstart.conf",
+    "/etc/tmpfiles.d/hlctrl-priv.conf",
+    "/etc/sysctl.d/60-hlctrl-priv.conf",
+    "/etc/ssh/sshd_config.d/50-hlctrl.conf",
+    "/etc/ssh/authorized_keys.d/hlctrl",
+    "/root/.config/hlctrl/registry-token",
+    "/root/.config/git/credentials-hlctrl-config",
+];
+
+/// Every mutating op, through the absolute form, on `path`: the rule it is
+/// refused by, or `<none>`.
+fn helper_integrity_refusals(fx: &Fx, path: &str) -> Vec<String> {
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or("<none>").to_string();
+    let at = || json!({"path": {"abs": path}});
+    let mut out = Vec::new();
+    let mut w = at();
+    w["expect"] = json!({"absent": true});
+    out.push(rule(&response(&fx.call_stream(
+        "file.write",
+        w,
+        "content",
+        b"x",
+    ))));
+    let mut remove = at();
+    remove["expect"] = json!({"any": true});
+    for (method, params) in [
+        ("file.remove", remove),
+        ("file.attrs", {
+            let mut p = at();
+            p["mode"] = json!(0o600);
+            p
+        }),
+        ("dir.create", at()),
+        ("dir.remove", at()),
+        (
+            "file.rename",
+            json!({"from": {"abs": path}, "to": {"abs": "/srv/hl-integrity-target"}}),
+        ),
+        (
+            "file.rename",
+            json!({"from": {"abs": "/srv/hl-integrity-source"}, "to": {"abs": path}}),
+        ),
+    ] {
+        out.push(rule(&fx.call(method, params)));
+    }
+    out
+}
+
+#[test]
+fn the_absolute_form_never_changes_the_helpers_own_files() {
+    let Some(fx) = Fx::new() else { return };
+    for path in HELPER_FILES {
+        for (i, rule) in helper_integrity_refusals(&fx, path).iter().enumerate() {
+            assert_eq!(rule, "helper_integrity", "{path}: op {i}");
+        }
+    }
+    // The running binary (resolved from /proc/self/exe) and its directory.
+    let exe = std::env::current_exe().unwrap();
+    let exe = exe.to_str().unwrap();
+    let dir = Path::new(exe).parent().unwrap().to_str().unwrap();
+    for path in [exe, &format!("{dir}/hlctrl-priv.new"), dir] {
+        for (i, rule) in helper_integrity_refusals(&fx, path).iter().enumerate() {
+            // A name that does not parse for the helper (a plain-path
+            // charset) leaves the binary to the packaged path alone.
+            if exe
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"._/-".contains(&b))
+            {
+                assert_eq!(rule, "helper_integrity", "{path}: op {i}");
+            }
+        }
+    }
+}
+
+#[test]
+fn a_directory_above_the_helpers_files_is_not_displaced() {
+    let Some(fx) = Fx::new() else { return };
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or("<none>").to_string();
+    for dir in [
+        "/etc",
+        "/etc/ssh",
+        "/etc/ssh/authorized_keys.d",
+        "/etc/systemd/system",
+        "/usr/local",
+        "/usr/local/libexec",
+        "/var/lib",
+        "/run",
+        "/root/.config",
+    ] {
+        let r = fx.call("file.attrs", {
+            let mut p = aref(Path::new(dir));
+            p["mode"] = json!(0o777);
+            p
+        });
+        assert_eq!(rule(&r), "helper_integrity", "attrs {dir}: {r}");
+        let r = fx.call("dir.remove", aref(Path::new(dir)));
+        assert_eq!(rule(&r), "helper_integrity", "remove {dir}: {r}");
+        let r = fx.call(
+            "file.rename",
+            json!({"from": {"abs": dir}, "to": {"abs": "/srv/hl-moved"}}),
+        );
+        assert_eq!(rule(&r), "helper_integrity", "rename {dir}: {r}");
+    }
+    // `dir.create` leaves an existing directory alone, so naming one is not
+    // a displacement.
+    for dir in ["/etc", "/etc/ssh", "/var/lib"] {
+        let r = fx.call("dir.create", aref(Path::new(dir)));
+        assert_ne!(rule(&r), "helper_integrity", "create {dir}: {r}");
+    }
+}
+
+#[test]
+fn an_admin_reads_the_helpers_own_files_except_credentials() {
+    let Some(fx) = Fx::new() else { return };
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or("<none>").to_string();
+    // The policy is readable (it is absent in the test, never denied).
+    let mut read = aref(Path::new("/etc/hlctrl/policy.yaml"));
+    read["max_bytes"] = json!(100);
+    let r = fx.call("file.read", read);
+    assert_ne!(kind(&r), "denied", "{r}");
+    for p in [
+        "/etc/hlctrl",
+        "/etc/hlctrl/policy.yaml",
+        "/var/lib/hlctrl-priv",
+    ] {
+        let r = fx.call("path.stat", json!({"path": {"abs": p}}));
+        assert_ne!(kind(&r), "denied", "{p}: {r}");
+    }
+    // The running binary's directory lists and its file stats.
+    let exe = std::env::current_exe().unwrap();
+    let r = fx.call("path.stat", aref(&exe));
+    assert_eq!(result(&r)["kind"], "file", "{r}");
+    let r = fx.call("dir.list", aref(exe.parent().unwrap()));
+    result(&r);
+    // The credentials the helper holds are write-only, as a secret name.
+    for p in [
+        "/root/.config/hlctrl/registry-token",
+        "/root/.config/git/credentials-hlctrl-config",
+    ] {
+        let mut read = aref(Path::new(p));
+        read["max_bytes"] = json!(100);
+        let r = fx.call("file.read", read);
+        assert_eq!(rule(&r), "secret_name", "{p}: {r}");
+    }
+}
+
 #[test]
 fn an_admin_writes_outside_the_roots_under_cas() {
     let Some(fx) = Fx::new() else { return };

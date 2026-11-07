@@ -15,12 +15,18 @@
 //! | `docker_system` | `/**/docker/system/**` | refuse | mutations: every caller; reads: tenants only |
 //! | `run_secrets` | `/run/secrets/**` | refuse | every caller, every op |
 //! | `pseudo_fs` | `/proc/**`, `/sys/**`, `/dev/**` | refuse | every caller, every op |
+//! | `helper_integrity` | the helper's own files (`crate::ops::integrity`) | refuse | writes: every caller; reads: tenants only |
 //!
 //! An admin therefore reads (and lists) inside a snapshot directory and
 //! dockerd's `docker/system` tree; a tenant never does, and no caller writes
 //! to either. No caller reads or writes the kernel's pseudo-filesystems or
 //! device nodes (`pseudo_fs`): a read there can have side effects or block
-//! the helper. No root can lie there (`FORBIDDEN_ROOTS`), so only the admin's
+//! the helper. No caller changes the helper's own files (`helper_integrity`):
+//! its binary, policy, state, units and the controller's key file are changed
+//! only by the channels built for them. That rule is judged by
+//! `crate::ops::integrity` on the real path, because the set it covers
+//! depends on where this process runs from; the table here only says whom it
+//! binds. No root can lie there (`FORBIDDEN_ROOTS`), so only the admin's
 //! absolute path form can name such a path. A secret floored inside a snapshot stays floored for an admin:
 //! the lifted rule is set aside and the next matching rule judges the path
 //! ([`floor_binding`]).
@@ -116,6 +122,7 @@ id_enum! {
         DockerSystem => "docker_system",
         RunSecrets => "run_secrets",
         PseudoFs => "pseudo_fs",
+        HelperIntegrity => "helper_integrity",
     }
 }
 
@@ -139,7 +146,8 @@ impl FloorRule {
             FloorRule::SnapshotDir
             | FloorRule::DockerSystem
             | FloorRule::RunSecrets
-            | FloorRule::PseudoFs => FloorEffect::Refuse,
+            | FloorRule::PseudoFs
+            | FloorRule::HelperIntegrity => FloorEffect::Refuse,
         }
     }
 }
@@ -179,12 +187,26 @@ pub const fn refuses(rule: FloorRule, op: Operation, caller: CallerKind) -> bool
     use CallerKind::{Admin, Tenant};
     use Direction::{Read, Write};
     match (rule, Direction::of(op), caller) {
-        // A write there creates or destroys a snapshot, or corrupts
-        // dockerd's layer store: refused for every role.
-        (FloorRule::SnapshotDir | FloorRule::DockerSystem, Write, Admin | Tenant) => true,
+        // A write there creates or destroys a snapshot, corrupts dockerd's
+        // layer store, or changes the helper's own files (which move only
+        // through the config repo and `helper.update`): refused for every
+        // role, whatever approved it.
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Write,
+            Admin | Tenant,
+        ) => true,
         // A read is the owner's to make, not a grant's.
-        (FloorRule::SnapshotDir | FloorRule::DockerSystem, Read, Tenant) => true,
-        (FloorRule::SnapshotDir | FloorRule::DockerSystem, Read, Admin) => false,
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Read,
+            Tenant,
+        ) => true,
+        (
+            FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
+            Read,
+            Admin,
+        ) => false,
         // A read of a pseudo-file or a device node can have side effects or
         // block; a write there reconfigures the kernel.
         (FloorRule::PseudoFs, Read | Write, Admin | Tenant) => true,
@@ -592,7 +614,11 @@ mod tests {
         use CallerKind::{Admin, Tenant};
         let reads = [Operation::Read, Operation::Enumerate];
         let writes = [Operation::Mutate, Operation::Destroy, Operation::Snapshot];
-        for rule in [FloorRule::SnapshotDir, FloorRule::DockerSystem] {
+        for rule in [
+            FloorRule::SnapshotDir,
+            FloorRule::DockerSystem,
+            FloorRule::HelperIntegrity,
+        ] {
             for op in reads {
                 assert!(!refuses(rule, op, Admin), "{rule} {op} admin");
                 assert!(refuses(rule, op, Tenant), "{rule} {op} tenant");

@@ -296,7 +296,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             | FloorRule::SecretName
             | FloorRule::SecretContent
             | FloorRule::SnapshotDir
-            | FloorRule::PseudoFs,
+            | FloorRule::PseudoFs
+            | FloorRule::HelperIntegrity,
         ) => None,
     }
 }
@@ -355,6 +356,11 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "limits",
             "Leave `/proc`, `/sys` and `/dev` alone; the file tools never read or write them, \
              for any caller.",
+        ),
+        "helper_integrity" => h(
+            "limits",
+            "Leave the helper's binary, policy, state and units alone: the config repo and \
+             `helper.update` change them, and no approval lifts this.",
         ),
         // Only a tenant (a grant token) is refused this.
         "abs_path" => h(

@@ -63,6 +63,7 @@ Out of scope:
   edit to one is lost at the next deploy. Nothing detects or guards this.
 - Anything outside the node policy's roots, for a tenant.
 - `/proc`, `/sys` and `/dev`, for every caller (`pseudo_fs`).
+- Changes to the helper's own files (binary, policy, state, units, sshd drop-in, `authorized_keys`), for every caller (`helper_integrity`).
 
 ---
 

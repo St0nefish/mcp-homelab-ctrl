@@ -13,6 +13,7 @@ pub mod caller;
 pub mod compose;
 pub mod docker;
 pub mod file;
+pub mod integrity;
 pub mod meta;
 pub mod path;
 pub mod policy;
@@ -231,6 +232,19 @@ pub fn check<'a>(
     op: Operation,
     caller: &Caller,
 ) -> Result<Checked<'a>, HelperError> {
+    check_with(rt, path, op, caller, true)
+}
+
+/// [`check`], with `ancestors` saying whether a mutation of a directory
+/// above one of the helper's own files is refused (`helper_integrity`):
+/// `dir.create` clears it, since it leaves an existing directory untouched.
+fn check_with<'a>(
+    rt: &'a Runtime,
+    path: &PathRef,
+    op: Operation,
+    caller: &Caller,
+    ancestors: bool,
+) -> Result<Checked<'a>, HelperError> {
     let root = rt.roots.get(&path.root).ok_or_else(|| {
         HelperError::new(
             ErrorKind::NotFound,
@@ -252,7 +266,7 @@ pub fn check<'a>(
     let abs = root
         .abs(&path.rel)
         .map_err(|e| helper_error(e, path.root.as_str()))?;
-    check_abs(rt, root, abs, &path.rel, op, caller)
+    check_abs_with(rt, root, abs, &path.rel, op, caller, ancestors)
 }
 
 /// The path policy's decision on `abs`, beneath a policy root, for `op` by
@@ -329,9 +343,20 @@ pub fn check_fs<'a>(
     op: Operation,
     caller: &Caller,
 ) -> Result<Checked<'a>, HelperError> {
+    check_fs_with(rt, path, op, caller, true)
+}
+
+/// [`check_fs`], with `ancestors` as in [`check_with`].
+pub fn check_fs_with<'a>(
+    rt: &'a Runtime,
+    path: &FsPathRef,
+    op: Operation,
+    caller: &Caller,
+    ancestors: bool,
+) -> Result<Checked<'a>, HelperError> {
     match path {
-        FsPathRef::Root(p) => check(rt, p, op, caller),
-        FsPathRef::Abs(a) => check_host(rt, a, op, caller),
+        FsPathRef::Root(p) => check_with(rt, p, op, caller, ancestors),
+        FsPathRef::Abs(a) => check_host(rt, a, op, caller, ancestors),
     }
 }
 
@@ -340,6 +365,7 @@ fn check_host<'a>(
     path: &FsAbsPath,
     op: Operation,
     caller: &Caller,
+    ancestors: bool,
 ) -> Result<Checked<'a>, HelperError> {
     if caller.kind() != CallerKind::Admin {
         return Err(denied(
@@ -357,9 +383,9 @@ fn check_host<'a>(
             root: root.name.clone(),
             rel,
         };
-        return check(rt, &at, op, caller);
+        return check_with(rt, &at, op, caller, ancestors);
     }
-    check_abs(rt, host, abs, path.rel(), op, caller)
+    check_abs_with(rt, host, abs, path.rel(), op, caller, ancestors)
 }
 
 /// [`check`] for a path already joined to its root.
@@ -370,6 +396,19 @@ pub fn check_abs<'a>(
     rel: &RelPath,
     op: Operation,
     caller: &Caller,
+) -> Result<Checked<'a>, HelperError> {
+    check_abs_with(rt, root, abs, rel, op, caller, true)
+}
+
+/// [`check_abs`], with `ancestors` as in [`check_with`].
+pub fn check_abs_with<'a>(
+    rt: &'a Runtime,
+    root: &'a RootFd,
+    abs: NormPath,
+    rel: &RelPath,
+    op: Operation,
+    caller: &Caller,
+    ancestors: bool,
 ) -> Result<Checked<'a>, HelperError> {
     let rel_components: Vec<&str> = rel.components().collect();
     let rel_components = &rel_components[..];
@@ -390,7 +429,11 @@ pub fn check_abs<'a>(
         }
     }
     let project_rel = root.projects.then_some(rel_components);
-    let floor = floor_binding(&abs, project_rel, op, caller.kind());
+    // The helper's own files come first: no other rule lifts it, and a
+    // secret name inside them is still refused as what it is.
+    let floor = integrity::HelperFiles::of(rt)
+        .judge(&abs, op, caller.kind(), ancestors)
+        .or_else(|| floor_binding(&abs, project_rel, op, caller.kind()));
     if let Some(rule) = floor
         && rule.effect() == FloorEffect::Refuse
     {

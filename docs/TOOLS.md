@@ -642,7 +642,7 @@ and disagree resolve to `required`.
     `socket_proxy_unverified`)
     and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
     `snapshot_dir`, `symlink`, `redacted`,
-    `docker_system`, `run_secrets`, `pseudo_fs`, `abs_path`, `block_paths`,
+    `docker_system`, `run_secrets`, `pseudo_fs`, `helper_integrity`, `abs_path`, `block_paths`,
     `allow_paths` and `tenant_scope` (usage section `refusals`); and, for
     `unsupported_operation`, the op itself as the rule (every op: the
     node's helper is older than this server, and the hint says to update it
@@ -1114,7 +1114,12 @@ relative under the first two (an absolute path or a `..` component is
     `/sys`, `/dev` (`denied`, rule `pseudo_fs`, metadata included);
     `/run/secrets` (`run_secrets`); a write under `.zfs`/`.snapshots`
     (`snapshot_dir`); a mutation of `**/docker/system/**`
-    (`docker_system`); the secret names and private-key content
+    (`docker_system`); the helper's own files, and a directory above them,
+    for a change (`helper_integrity`: its binary and install directory, the policy
+    file and directory, the config clone, `/var/lib/hlctrl-priv`, the packaged
+    units, socket, tmpfiles entry and sshd drop-in, `authorized_keys.d/hlctrl`,
+    the helper's credentials; reads stay allowed but for the credentials, and
+    the helper alone decides the set); the secret names and private-key content
     (`secret_name`, `secret_content`); any `fs.block_paths` entry
     (`block_paths`); a symlink anywhere in the path (`symlink`); a hardlinked
     file (`conflict`, reason `hardlinked`); a compose file name, for a

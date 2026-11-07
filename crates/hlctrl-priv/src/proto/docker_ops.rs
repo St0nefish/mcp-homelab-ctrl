@@ -1573,7 +1573,8 @@ pub const fn is_bind_floor(rule: FloorRule) -> bool {
         | FloorRule::SecretDir
         | FloorRule::SecretName
         | FloorRule::SecretContent
-        | FloorRule::PseudoFs => false,
+        | FloorRule::PseudoFs
+        | FloorRule::HelperIntegrity => false,
     }
 }
 

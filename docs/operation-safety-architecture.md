@@ -829,13 +829,14 @@ the real path. Names fold case.
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
 | `run_secrets` | `/run/secrets/**` | every operation refuses |
 | `pseudo_fs` | `/proc`, `/sys`, `/dev` and everything beneath them | every path operation refuses, for every caller, metadata included: a read there can have side effects or block the helper. No root lies there; only the admin's absolute path form can name one |
+| `helper_integrity` | the helper's own files: its binary and install directory, the policy file and its directory, the config clone, `/var/lib/hlctrl-priv`, `/run/hlctrl-priv`, the socket, units, tmpfiles entry, sysctl file and sshd drop-in the packaging installs, the `hlctrl` login's `authorized_keys.d/hlctrl`, and the registry and git credentials (`ops::integrity`) | every mutating path operation refuses, for every caller, through the root form and the absolute form alike, on a protected path, beneath a protected directory, and on a directory above one (a rename, removal or re-owning would move it; `dir.create` of an existing directory is let through); a read or listing refuses for a tenant only, and for the two credentials it is write-only (`secret_name`) for an admin too. The set depends on where the process runs from, so the helper alone decides it |
 
 `file.rename` refuses when either side matches `secret_dir` or `secret_name`,
 or when its source holds a private key (`secret_content`). Which rule binds
 which caller, in which direction, is one const table
 (`hlctrl_priv::floor::refuses`): every rule binds every caller role alike
-except the reads of `snapshot_dir` and `docker_system`, which bind a tenant
-only. A rule lifted for an admin gives way to the next that matches, so a
+except the reads of `snapshot_dir`, `docker_system` and `helper_integrity`,
+which bind a tenant only. A rule lifted for an admin gives way to the next that matches, so a
 secret inside a snapshot is still `secret_dir`. An admin's read inside the
 policy roots also needs no `fs.allow_paths` entry (`block_paths` and
 `/run/secrets` still refuse it; `guard::RuleSet::evaluate_read_admin`), and a
@@ -947,7 +948,7 @@ needs no `fs.allow_paths` entry: anywhere beneath a root, outside
 absolute form, admin only), a read is judged the same way, and a write needs
 no `fs.allow_paths` entry either: it is refused by `fs.block_paths`, the
 compiled-in blocks and the floor (`pseudo_fs`, `snapshot_dir`, `docker_system`,
-`run_secrets`, the secret rules), on the real path
+`run_secrets`, `helper_integrity`, the secret rules), on the real path
 (`guard::RuleSet::evaluate_outside_roots_admin`). With no `fs` mapping nothing
 is writable, and nothing is readable by a tenant. Dataset operations use the
 dataset lists (§8.2).

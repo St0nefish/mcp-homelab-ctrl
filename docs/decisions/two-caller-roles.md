@@ -71,7 +71,13 @@ policing a caller:
 5. **Creating or destroying a pool root.**
 6. **Setting setuid/setgid bits:** the weakest entry. It may become an admin approval instead.
 7. **Helper integrity:** the peer uid, the update signature and staging, config-clone trust
-   and sanoid directory trust.
+   and sanoid directory trust; and the helper's own files, which no file op changes for any
+   caller, the admin's absolute form included (rule `helper_integrity`, `ops::integrity`): its
+   binary and install directory (the `helper.update` staging area), the policy file and
+   directory (the `update.public_key` with it), the config clone, `/var/lib/hlctrl-priv`,
+   the packaged units, socket, tmpfiles entry and sshd drop-in, the `hlctrl` login's
+   `authorized_keys`, and the helper's credentials, plus any directory above them. Reads stay
+   allowed except the credentials. The config repo and `helper.update` are the channels.
 
 **Admin writes outside the project roots and `fs.allow_paths`** (for example `/etc/nginx`)
 are **allowed behind approval**, not floor, excluding the paths in floor items 2–4.

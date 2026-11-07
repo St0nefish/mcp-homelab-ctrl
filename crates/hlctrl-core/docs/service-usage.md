@@ -357,6 +357,13 @@ name, judged here.
     project and snapshot. `/proc`, `/sys` and `/dev` are refused (`pseudo_fs`), as are
     `/run/secrets`, symlinks, hardlinked files, secret names and private keys,
     `block_paths`, a write under a snapshot directory and a change of `docker/system`.
+    The helper's own files are refused for every change even after the user approves
+    (`helper_integrity`): its binary and directory, the node policy and its directory, the
+    config clone, `/var/lib/hlctrl-priv`, the helper's units, socket, tmpfiles entry and
+    sshd drop-in, and the `hlctrl` login's `authorized_keys`, as is a directory above
+    them. A change there could take the helper's own limits away, so it never goes
+    through a file tool: the node policy changes in the config repo, and the binary
+    through `helper.update`. Reading them is allowed, except the helper's credentials.
   - **tenant:** not available. A grant is refused (`forbidden_by_grant`); use the
     service or root form.
 - An admin reads inside the roots without an `allow_paths` entry: anywhere beneath a
@@ -533,7 +540,7 @@ document that explains it.
 | Code | Meaning | Admin | Tenant |
 |---|---|---|---|
 | `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
-| `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
+| `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |

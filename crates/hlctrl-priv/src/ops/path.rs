@@ -7,7 +7,10 @@ use std::sync::Arc;
 
 use rustix::fs::Stat as RawStat;
 
-use super::{Runtime, check_abs, check_fs, helper_error, path_decision, project, project_rel_of};
+use super::{
+    Runtime, check_abs_with, check_fs, check_fs_with, helper_error, path_decision, project,
+    project_rel_of,
+};
 use crate::floor::{FloorEffect, floor_binding};
 use crate::fsops::FsOpError;
 use crate::fsops::accounts::NameTable;
@@ -306,7 +309,10 @@ fn create(
     p: DirCreateParams,
 ) -> Result<DirCreateResult, HelperError> {
     let caller = Caller::of(&p.role);
-    let c = check_fs(rt, &p.path, Operation::Mutate, &caller)?;
+    // An existing directory is left untouched, so a directory above the
+    // helper's own files may be named (`helper_integrity`); the files
+    // themselves still may not.
+    let c = check_fs_with(rt, &p.path, Operation::Mutate, &caller, false)?;
     let target = c.target();
     let requested = Requested {
         owner: p.owner.as_ref(),
@@ -334,7 +340,7 @@ fn create(
         // Every prefix is checked against the policy and the floor too: a
         // parent component is a path this op creates.
         let abs = c.root.abs(rel).map_err(|e| helper_error(e, &target))?;
-        let step = check_abs(rt, c.root, abs, rel, Operation::Mutate, &caller)?;
+        let step = check_abs_with(rt, c.root, abs, rel, Operation::Mutate, &caller, false)?;
         let step_target = step.target();
         let located = locate(c.root, rel).map_err(|e| helper_error(e, &step_target))?;
         if let Some(st) = located.stat().map_err(|e| helper_error(e, &step_target))? {

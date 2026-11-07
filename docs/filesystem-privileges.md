@@ -479,6 +479,22 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   before it (trigger `write_outside_roots`). Every op under `/proc`, `/sys` and `/dev` is
   refused for every caller (`pseudo_fs`): a read there can have side effects or block. A
   path inside a root sent this way is judged as that root's path.
+- The helper's own files are floor for every caller, approved or not (`helper_integrity`):
+  the helper's binary (its resolved `/proc/self/exe` path and the packaged
+  `/usr/local/libexec/hlctrl-priv`) and the directory it is installed in (which holds the
+  `helper.update` staging files); the policy file and its directory (`/etc/hlctrl/policy.yaml`
+  and the loaded `HLCTRL_POLICY_PATH`), which carries the `update.public_key`; the config
+  clone (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`, and its `.bootstrap`
+  sibling); `/var/lib/hlctrl-priv` (baseline store) and `/run/hlctrl-priv` (locks); the socket,
+  the units and their drop-in directory, the tmpfiles entry, the sysctl file and the sshd
+  drop-in the packaging installs; the `hlctrl` login's `/etc/ssh/authorized_keys.d/hlctrl`; and
+  the credentials the helper fetches with (`/root/.config/hlctrl/registry-token`,
+  `/root/.config/git/credentials-hlctrl-config`).
+  No mutating op changes them, nor a directory above them (renaming or re-owning it would
+  move them); an admin still reads them, except the two credentials. They change through
+  the config repo (`policy.sync`), `helper.update` and the node's own provisioning. The
+  rule is judged on the path the resolver reached, so a root that happens to cover one of
+  them does not lift it.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this
