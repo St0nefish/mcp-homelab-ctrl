@@ -181,7 +181,7 @@ approval:
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
-             root_itself: ask, secret_delete: ask, other: ask}
+             root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
 ```
 
 The compose triggers decide what an operator's compose-file write, `up`, `start`,
@@ -201,9 +201,13 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
   unknown key, ...).
 - `exec_privileged` also asks before `homelab_compose_run` of a privileged service, and
   `self_target` before a call on the server's own project.
+- `dataset_props`: `ask` (the default) before an admin's `homelab_dataset_create` that gives
+  a property a tenant could not set (a `dredge:` property, an admin-only native property
+  such as `readonly`, a wider `sharenfs`); `never` lets it run unasked. A create of
+  ordinary properties never asks.
 
 A call asks at most once: every reason it needs (the tool's `always` mode, `self_target`,
-`exec_privileged`, `write_outside_roots`, `root_itself`, new compose items) is gathered and
+`exec_privileged`, `write_outside_roots`, `root_itself`, `dataset_props`, new compose items) is gathered and
 listed in one prompt, and the tools whose calls can find such a reason of their own are not
 advertised with the approval flag, so Claude Code never asks on the flag beside the server.
 What is approved is added to the project's baseline, so it asks once. A write to a file

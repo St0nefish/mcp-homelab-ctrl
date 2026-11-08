@@ -7,7 +7,7 @@
 //! - **Which calls:** per tool, a [`ToolMode`] from `server.yaml`
 //!   `approval.tools` over [`DEFAULT_MODES`]. `always` asks on every call;
 //!   `dynamic` only when a trigger fires (`exec_privileged`, `self_target`,
-//!   `secret_delete`, `root_itself`, `write_outside_roots`, and for compose
+//!   `secret_delete`, `dataset_props`, `root_itself`, `write_outside_roots`, and for compose
 //!   content the items a dry run reports that nothing
 //!   established yet: [`content`], [`triggers`]); `never` never asks.
 //! - **One call, one prompt:** a call's gate points gather their reasons
@@ -88,6 +88,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_secret_copy",
     "homelab_secret_delete",
     "homelab_secret_wire",
+    "homelab_dataset_create",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -121,7 +122,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_dataset_list", Never),
         ("homelab_dataset_destroy_preflight", Never),
         ("homelab_dataset_destroy", Always),
-        ("homelab_dataset_create", Never),
+        ("homelab_dataset_create", Dynamic),
         ("homelab_dataset_set", Always),
         ("homelab_dataset_share", Always),
         ("homelab_sanoid_get", Never),
@@ -190,6 +191,9 @@ pub enum Reason {
     /// one key of an env file) of `project`; only its `pre-` snapshot
     /// brings it back.
     SecretDelete { project: String, secret: String },
+    /// `dataset_props`: the create gives `dataset` the properties `props` (each
+    /// `name=value`), which a tenant could not set.
+    DatasetProps { dataset: String, props: Vec<String> },
 }
 
 impl Reason {
@@ -203,6 +207,7 @@ impl Reason {
             Reason::RootItself { .. } => "root_itself",
             Reason::WriteOutsideRoots { .. } => "write_outside_roots",
             Reason::SecretDelete { .. } => "secret_delete",
+            Reason::DatasetProps { .. } => "dataset_props",
         }
     }
 
@@ -219,6 +224,9 @@ impl Reason {
             }
             Reason::SecretDelete { project, secret } => {
                 json!({"kind": self.kind(), "project": project, "secret": secret})
+            }
+            Reason::DatasetProps { dataset, props } => {
+                json!({"kind": self.kind(), "dataset": dataset, "props": props})
             }
         }
     }
@@ -1169,6 +1177,52 @@ impl crate::HomelabServer {
                 reasons: vec![Reason::SecretDelete {
                     project: project.project.clone(),
                     secret,
+                }],
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `dataset.create` of `dataset` on `node`
+    /// with `props`, the properties among its own that a tenant could not
+    /// set ([`hlctrl_core::fs::zfs_mutate::CreateRequest::relaxed_props`],
+    /// each `name=value`; trigger `dataset_props`): the reserved `dredge:`
+    /// namespace can switch retention off for what the dataset holds, and
+    /// the admin-only natives change what it stores and shares. A create of
+    /// no such property is not asked about. `dataset_props: never` lets it
+    /// run unasked. A grant is never asked: the properties are refused to a
+    /// tenant before this.
+    pub(crate) async fn approve_dataset_props(
+        &self,
+        principal: &Principal,
+        node: &str,
+        dataset: &str,
+        mountpoint: Option<&str>,
+        props: Vec<String>,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) || props.is_empty() {
+            return Ok(());
+        }
+        if self.policy.current().approval().triggers.dataset_props == config::Ask::Never {
+            return Ok(());
+        }
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("dataset".to_string(), json!(dataset));
+        if let Some(mountpoint) = mountpoint {
+            target.insert("mountpoint".to_string(), json!(mountpoint));
+        }
+        target.insert("props".to_string(), json!(props));
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_dataset_create".to_string(),
+                op: "dataset.create".to_string(),
+                target_label: "Target",
+                target,
+                reasons: vec![Reason::DatasetProps {
+                    dataset: dataset.to_string(),
+                    props,
                 }],
             },
         )

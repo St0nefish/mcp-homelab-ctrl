@@ -628,10 +628,10 @@ against expiry and against every destroy: `homelab_snapshot_create` places one
 `zfs.hold`), and `homelab_snapshot_destroy` with `release_hold` removes one
 (`zfs.release_hold`); a held snapshot is never reaped, whatever its TTL, until
 the hold is released. The `dredge:` property namespace is
-reserved: `zfs.create` refuses it for every caller and `zfs.set` and
-`zfs.inherit` for a tenant, so a grant cannot shorten a TTL; the owner sets one
-through `homelab_dataset_set`, which asks approval (a `dredge:ttl` value must be a
-TTL).
+reserved: `zfs.create`, `zfs.set` and `zfs.inherit` refuse it for a tenant, so a
+grant cannot shorten a TTL; the owner sets one through `homelab_dataset_set`, which
+asks approval, or with `homelab_dataset_create`, which asks approval when the create
+gives one (trigger `dataset_props`); a `dredge:ttl` value must be a TTL.
 
 ---
 
@@ -655,7 +655,9 @@ a mode from `server.yaml` `approval.tools` over the compiled-in table
   file tool's change of an absolute path outside every policy root (D7: the
   floor of §7.1 and `fs.block_paths` still refuse what they refuse; a read
   never asks), `secret_delete`, every `homelab_secret_delete` (the value is
-  gone once deleted; the `pre-` snapshot is the way back), and the
+  gone once deleted; the `pre-` snapshot is the way back), `dataset_props`, an
+  admin's `homelab_dataset_create` that gives a property a tenant could not set
+  (a `dredge:` property, an admin-only native property, a wider `sharenfs`), and the
   compose-content triggers below. `exec_privileged` also
   asks before a `homelab_compose_run` of a service whose rendered items hold
   `privileged`.

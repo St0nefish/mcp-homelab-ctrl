@@ -1610,7 +1610,11 @@ struct DatasetCreateParams {
     /// Properties to create the dataset with (at most 16): `compression`,
     /// `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `reservation`,
     /// `refreservation`, `xattr`, `acltype`, `sharenfs`, or a user property
-    /// `ns:name`, each value as `homelab_dataset_set` checks it. Sizes are
+    /// `ns:name`, each value as `homelab_dataset_set` checks it. The owner may
+    /// also give what `homelab_dataset_set` lets the owner set (the reserved
+    /// `dredge:` namespace, `readonly`, `canmount`, `snapdir`, `copies`, `sync`,
+    /// `primarycache`, `volsize`, a wider `sharenfs`; not `mountpoint`, which is
+    /// the argument above) and is asked to approve such a create. Sizes are
     /// plain decimal bytes.
     #[serde(default)]
     props: std::collections::BTreeMap<String, String>,
@@ -3935,13 +3939,16 @@ impl HomelabServer {
         description = "Create a ZFS dataset (`zfs create`, never `-p`): its parent must exist. \
                        Optionally with a mountpoint (which the node's policy must allow), the \
                        mountpoint directory's owner, group and mode, and up to 16 properties \
-                       from the set homelab_dataset_set can change (sharenfs included). The \
-                       node's policy must allow the dataset \
-                       (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
-                       an empty directory (`conflict`, reason `mountpoint_not_empty`); a \
-                       `dredge:` property is `denied` (rule `reserved_property`), and the \
-                       owner-only properties of homelab_dataset_set are `invalid_input` here \
-                       for every caller (set them afterwards with homelab_dataset_set). If anything \
+                       from the set homelab_dataset_set can change (sharenfs included); the owner may also \
+                       give the reserved `dredge:` namespace and the owner-only properties of \
+                       homelab_dataset_set, except `mountpoint` (the argument), and is asked to approve a \
+                       create that does (trigger `dataset_props`; a create of ordinary properties runs \
+                       unasked), while a grant is refused them (`dredge:` is `denied`, rule \
+                       `reserved_property`; the rest `invalid_input`). The node's policy must allow the \
+                       dataset (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
+                       an empty directory (`conflict`, reason `mountpoint_not_empty`); one where the \
+                       helper's own files are is `denied` (rule `helper_integrity`) for every caller. \
+                       If anything \
                        fails after the dataset was created, the helper destroys it again and \
                        says so. A grant may give a mountpoint only where a node rule or a path \
                        rule listing dataset.create covers it, and only the properties \
@@ -3973,8 +3980,24 @@ impl HomelabServer {
                 &p.props,
                 principal.caller_role(),
             )?;
-            self.dataset_create_target(&principal, OP, req, p.node.as_deref())
-                .await
+            // An admin's properties beyond a tenant's are asked once,
+            // where the target settles, before anything is created.
+            self.gathered(&principal, async {
+                let auth = self
+                    .dataset_create_target(&principal, OP, req, p.node.as_deref())
+                    .await?;
+                let mountpoint = auth.req.params().mountpoint.as_ref().map(|m| m.as_str());
+                self.approve_dataset_props(
+                    &principal,
+                    &auth.node,
+                    &auth.req.dataset.to_string(),
+                    mountpoint,
+                    auth.req.relaxed_props(),
+                )
+                .await?;
+                Ok(auth)
+            })
+            .await
         }
         .await;
         let auth = match auth {
@@ -14990,6 +15013,167 @@ nodes:
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
             assert_eq!(out.0["rule"], "allow_datasets");
+        }
+
+        fn create_ok(h: &FakeHelper) {
+            h.on::<ZfsCreate, _>(|p| {
+                Ok(ZfsCreateResult {
+                    dataset: p.dataset.clone(),
+                    mountpoint: Some("/pool/new".into()),
+                    after: None,
+                    warnings: vec![],
+                })
+            });
+        }
+
+        /// An admin's create with a property beyond a tenant's asks first
+        /// (trigger `dataset_props`), once, the summary naming the property;
+        /// declined, nothing is created; approved, the helper is asked as the
+        /// admin it is. Outside a session that can be asked it is refused.
+        #[tokio::test]
+        async fn an_admin_create_with_a_reserved_property_asks() {
+            let h = app_node(&["pool/*"]);
+            create_ok(&h);
+            let (_dir, server) = zfs_server(&h);
+            let call = || {
+                server.homelab_dataset_create(Parameters(create_params(
+                    "pool/new",
+                    &[("compression", "lz4"), ("dredge:ttl", "30d")],
+                )))
+            };
+            let Json(out) = call().await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Declined],
+                call(),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("dredge:ttl=30d"), "{}", asked[0]);
+            assert!(asked[0].contains("pool/new"), "{}", asked[0]);
+            assert!(
+                !asked[0].contains("compression"),
+                "only what a tenant could not set is listed: {}",
+                asked[0]
+            );
+            assert!(h.calls_of(Method::ZfsCreate).is_empty());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Approved],
+                call(),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            let calls = h.calls_of(Method::ZfsCreate);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["role"], json!("admin"), "{:?}", calls[0]);
+            assert_eq!(calls[0].params["props"]["dredge:ttl"], "30d");
+        }
+
+        /// A create of ordinary properties (a strict `sharenfs` too) runs
+        /// unasked, and `dataset_props: never` lets the relaxed ones run
+        /// unasked.
+        #[tokio::test]
+        async fn an_admin_create_with_ordinary_properties_runs_unasked() {
+            let h = app_node(&["pool/*"]);
+            create_ok(&h);
+            let (_dir, mut server) = zfs_server(&h);
+            // Not in a session that can be asked: any ask would be refused.
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create_params(
+                    "pool/new",
+                    &[
+                        ("compression", "lz4"),
+                        ("quota", "1000"),
+                        ("com.example:note", "x"),
+                        ("sharenfs", "rw=@10.0.0.0/8"),
+                    ],
+                )))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 1);
+
+            let relaxed = || create_params("pool/new", &[("readonly", "on"), ("copies", "2")]);
+            let Json(out) = server.homelab_dataset_create(Parameters(relaxed())).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("approval:\n  triggers: {dataset_props: never}\n")
+                    .unwrap(),
+            );
+            let Json(out) = server.homelab_dataset_create(Parameters(relaxed())).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 2);
+        }
+
+        /// A grant is refused the relaxed properties, never asked: the
+        /// owner-only natives as `invalid_input`, the `dredge:` namespace by
+        /// the grant's property set; and a mountpoint is no property.
+        #[tokio::test]
+        async fn a_grant_create_is_refused_the_relaxed_properties() {
+            let h = app_node(&["pool/*"]);
+            create_ok(&h);
+            let (_dir, server) = zfs_server(&h);
+            let spec = json!({"allow": [{"ops": ["dataset.create"],
+                "target": {"type": "node", "node": "box4"}}]});
+            for (prop, value, error) in [
+                ("readonly", "on", "invalid_input"),
+                ("copies", "2", "invalid_input"),
+                ("sharenfs", "on", "invalid_input"),
+                ("mountpoint", "/x", "invalid_input"),
+                ("dredge:ttl", "30d", "forbidden_by_grant"),
+            ] {
+                let Json(out) = principal::scope(
+                    grant_with(spec.clone()),
+                    server.homelab_dataset_create(Parameters(create_params(
+                        "pool/new",
+                        &[(prop, value)],
+                    ))),
+                )
+                .await;
+                assert_eq!(out.0["error"], error, "{prop}: {:?}", out.0);
+            }
+            assert!(
+                h.calls_of(Method::ZfsCreate).is_empty(),
+                "{:?}",
+                h.methods()
+            );
+            // Ordinary properties still run, without a question.
+            let Json(out) = principal::scope(
+                grant_with(spec),
+                server.homelab_dataset_create(Parameters(create_params(
+                    "pool/new",
+                    &[("compression", "lz4")],
+                ))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        }
+
+        /// The helper's refusal of a mountpoint where its own files are
+        /// reaches an admin as it is (`denied`, rule `helper_integrity`), and
+        /// nothing is asked for it first.
+        #[tokio::test]
+        async fn a_create_onto_the_helpers_files_is_denied_after_the_ask() {
+            let h = app_node(&["pool/*"]);
+            h.on::<ZfsCreate, _>(|_| {
+                Err(
+                    HelperError::new(ErrorKind::Denied, "the helper's own files")
+                        .with("rule", "helper_integrity"),
+                )
+            });
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(DatasetCreateParams {
+                    mountpoint: Some("/etc/hlctrl".into()),
+                    ..create_params("pool/new", &[])
+                }))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert_eq!(out.0["rule"], "helper_integrity", "{:?}", out.0);
         }
 
         #[tokio::test]

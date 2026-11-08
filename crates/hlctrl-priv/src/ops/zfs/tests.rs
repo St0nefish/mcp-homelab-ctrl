@@ -120,15 +120,26 @@ impl Fx {
     }
 
     fn with_containers(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>) -> Option<Fx> {
-        Self::build(cases, containers, "")
+        Self::build(cases, containers, "", None)
     }
 
     /// [`Fx::new`] with `extra` appended to the fixture policy's YAML.
     fn with_policy(cases: Vec<Case>, extra: &str) -> Option<Fx> {
-        Self::build(cases, None, extra)
+        Self::build(cases, None, extra, None)
     }
 
-    fn build(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>, extra: &str) -> Option<Fx> {
+    /// [`Fx::new`] with the helper's policy file at `policy_rel` beneath the
+    /// fixture directory, so its protected files lie inside a policy root.
+    fn with_policy_file(cases: Vec<Case>, policy_rel: &str) -> Option<Fx> {
+        Self::build(cases, None, "", Some(policy_rel))
+    }
+
+    fn build(
+        cases: Vec<Case>,
+        containers: Option<Vec<ContainerInit>>,
+        extra: &str,
+        policy_rel: Option<&str>,
+    ) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             crate::test_require::skip(
@@ -231,7 +242,10 @@ fs:
         let rt = Arc::new(Runtime {
             policy,
             digest: "sha256:test".to_string(),
-            policy_path: "/etc/hlctrl/policy.yaml".to_string(),
+            policy_path: policy_rel.map_or_else(
+                || "/etc/hlctrl/policy.yaml".to_string(),
+                |rel| format!("{td}/{rel}"),
+            ),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(Arc::new(Programs::none(
@@ -1325,18 +1339,22 @@ fn create_refusals() {
             json!({"dataset": "tank/data/x", "props": {"mountpoint": "/x"}}),
             "schema",
         ),
-        // An admin's create is held to the same rule: its relaxations are
-        // `zfs.set`'s.
+        // An admin's create takes the relaxations of `zfs.set`, so a value
+        // outside their grammar, and a property no one may set, are refused.
         (
-            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "7d"}}),
-            "denied",
-        ),
-        (
-            json!({"dataset": "tank/data/x", "props": {"readonly": "on"}}),
+            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "soon"}}),
             "schema",
         ),
         (
-            json!({"dataset": "tank/data/x", "props": {"sharenfs": "on"}}),
+            json!({"dataset": "tank/data/x", "props": {"encryption": "on"}}),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"sharenfs": "rw=a b"}}),
+            "schema",
+        ),
+        (
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"sharenfs": "on"}})),
             "schema",
         ),
         (json!({"dataset": "tank/data/x", "mode": 0o4755}), "denied"),
@@ -1366,6 +1384,169 @@ fn create_refusals() {
         json!({"dataset": "tank/data/x", "mountpoint": format!("{td}/data/link/x")}),
     );
     assert_eq!(data(&r, "rule"), "symlink");
+    assert!(!fx.ran("create"), "{:?}", fx.argvs());
+}
+
+/// An admin's create takes the properties a tenant may not (H5.5-H5.7):
+/// the `dredge:` namespace, the admin-only natives, a wider `sharenfs`. The
+/// same request as a tenant is refused before `zfs` runs.
+#[test]
+fn an_admin_creates_with_the_relaxed_properties() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp = format!("{td}/apps/new");
+    let mut create = ok(
+        "create -o sharenfs=on -o copies=2 -o dredge:ttl=30d -- tank/apps/new",
+        "",
+    );
+    create.run = format!("mkdir {}", sq(&mp));
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                PARENT_PROPS,
+                &format!("type\tfilesystem\t-\nmountpoint\t{td}/apps\tlocal\n"),
+            ),
+            absent("tank/apps/new"),
+            create,
+        ],
+    );
+    fx.mounts(&[("tank/apps/new", &mp, fx.dev)]);
+    let props = json!({"copies": "2", "sharenfs": "on", "dredge:ttl": "30d"});
+    let r = fx.call(
+        "zfs.create",
+        as_tenant(json!({"dataset": "tank/apps/new", "props": props})),
+    );
+    assert!(r.get("error").is_some(), "a tenant is refused: {r}");
+    assert!(!fx.ran("create"), "{:?}", fx.argvs());
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": props}),
+    );
+    assert_eq!(result(&r)["mountpoint"], mp, "{r}");
+    assert!(
+        fx.argvs().iter().any(|a| a
+            == &[
+                "create",
+                "-o",
+                "sharenfs=on",
+                "-o",
+                "copies=2",
+                "-o",
+                "dredge:ttl=30d",
+                "--",
+                "tank/apps/new"
+            ]),
+        "{:?}",
+        fx.argvs()
+    );
+}
+
+/// `readonly=on` is set after the mountpoint directory has its owner and
+/// mode, since a read-only mount takes neither; a dataset that is not to be
+/// mounted (`canmount=off`) has no directory to finish, and refuses the
+/// owner and mode it cannot set.
+#[test]
+fn a_create_with_readonly_or_canmount_off_finishes_the_mount_as_it_can() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp = format!("{td}/apps/new");
+    let mut create = ok("create -- tank/apps/new", "");
+    create.run = format!("mkdir {}", sq(&mp));
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                PARENT_PROPS,
+                &format!("type\tfilesystem\t-\nmountpoint\t{td}/apps\tlocal\n"),
+            ),
+            absent("tank/apps/new"),
+            create,
+            ok("set -- readonly=on tank/apps/new", ""),
+            ok("create -o canmount=off -- tank/apps/new", ""),
+        ],
+    );
+    fx.mounts(&[("tank/apps/new", &mp, fx.dev)]);
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"readonly": "on"}}),
+    );
+    assert_eq!(result(&r)["mountpoint"], mp, "{r}");
+    let argvs = fx.argvs();
+    let created = argvs.iter().position(|a| a[0] == "create").unwrap();
+    let locked = argvs
+        .iter()
+        .position(|a| a == &["set", "--", "readonly=on", "tank/apps/new"])
+        .unwrap();
+    assert!(created < locked, "{argvs:?}");
+
+    let before = fx.argvs().len();
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"canmount": "off"}, "mode": 0o750}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "not_mounted");
+    assert!(
+        !fx.argvs()[before..].iter().any(|a| a[0] == "create"),
+        "{:?}",
+        fx.argvs()
+    );
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"canmount": "off"}}),
+    );
+    assert!(result(&r).get("mountpoint").is_none(), "{r}");
+    assert!(result(&r).get("after").is_none_or(|a| a.is_null()), "{r}");
+}
+
+/// A create whose mountpoint, given or inherited, is where the helper's own
+/// files are (its policy file, the directory holding it, a directory above
+/// it) is refused for every role, before `zfs` runs.
+#[test]
+fn a_create_onto_the_helpers_files_is_refused_for_every_role() {
+    let Some(fx) = Fx::with_policy_file(vec![], "data/up/helper/policy.yaml") else {
+        return;
+    };
+    let td = fx.td();
+    std::fs::create_dir_all(fx.path("data/up/helper/sub")).unwrap();
+    std::fs::write(fx.path("data/up/helper/policy.yaml"), b"x").unwrap();
+    let parent = |mp: &str| {
+        ok(
+            "get -Hp -o property,value,source -- type,mountpoint tank/data",
+            &format!("type\tfilesystem\t-\nmountpoint\t{mp}\tlocal\n"),
+        )
+    };
+    rewrite_script(&fx, &[parent(&format!("{td}/data"))]);
+    for mp in [
+        format!("{td}/data/up/helper"),
+        format!("{td}/data/up/helper/sub"),
+        format!("{td}/data/up"),
+    ] {
+        for params in [
+            json!({"dataset": "tank/data/x", "mountpoint": mp}),
+            as_tenant(json!({"dataset": "tank/data/x", "mountpoint": mp})),
+        ] {
+            let r = fx.call("zfs.create", params.clone());
+            assert_eq!(kind(&r), "denied", "{params}: {r}");
+            assert_eq!(data(&r, "rule"), "helper_integrity", "{params}: {r}");
+        }
+    }
+    // Inherited from the parent: `tank/data/helper` mounts at the policy
+    // file's directory.
+    rewrite_script(&fx, &[parent(&format!("{td}/data/up"))]);
+    for params in [
+        json!({"dataset": "tank/data/helper"}),
+        as_tenant(json!({"dataset": "tank/data/helper"})),
+    ] {
+        let r = fx.call("zfs.create", params.clone());
+        assert_eq!(kind(&r), "denied", "{params}: {r}");
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{params}: {r}");
+    }
     assert!(!fx.ran("create"), "{:?}", fx.argvs());
 }
 

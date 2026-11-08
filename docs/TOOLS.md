@@ -174,7 +174,7 @@ and disagree resolve to `required`.
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
-    `homelab_secret_delete`, `homelab_secret_wire`); `never` never asks (every
+    `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`); `never` never asks (every
     other tool). The
     triggers in force:
     `exec_privileged`: `homelab_docker_exec` into a container the node's
@@ -195,13 +195,19 @@ and disagree resolve to `required`.
     listing never does. `secret_delete`: every `homelab_secret_delete` asks
     (reason kind `secret_delete`, naming the project and the secret, with
     `(key K)` for one key; target `{node, project, name, key?}`): the value is
-    gone once deleted, and only the `pre-` snapshot brings it back. The
+    gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
+    an admin's `homelab_dataset_create` that gives a property a tenant could not
+    set (a reserved `dredge:` property, an admin-only native property such as
+    `readonly`, `canmount` or `copies`, a `sharenfs` only the owner's grammar
+    admits) asks (reason kind `dataset_props`, naming the dataset and each such
+    property as `name=value`; target `{node, dataset, mountpoint?, props}`); a
+    create of ordinary properties, a strict `sharenfs` included, never asks. The
     compose-content triggers (`new_network`,
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **One call, one prompt.** A call gathers every reason it needs (the
     tool's `always` mode, `self_target`, `exec_privileged`,
-    `write_outside_roots`, `root_itself`, `secret_delete`, a render's new
-    items) before it asks, and asks once, the summary listing all of them,
+    `write_outside_roots`, `root_itself`, `secret_delete`, `dataset_props`, a
+    render's new items) before it asks, and asks once, the summary listing all of them,
     before it changes anything: at the end of its target resolution, or, for
     a compose-file write (a `homelab_secret_wire` included) and a compose op,
     with the dry run's items (a write that renders nothing asks at the same
@@ -4196,31 +4202,51 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   `acltype`, `sharenfs` or a user property `ns:name`; each value checked by that
   property's rule — sizes are plain decimal bytes, `none` where the property
   takes it, `sharenfs` as in `homelab_dataset_set`), `reason?`.
-- A property outside that set (`mountpoint`, `canmount`,
-  `readonly`, `encryption`, …) is `invalid_input`, and `sharenfs` takes the
-  grant's grammar of `homelab_dataset_set`, for every caller: this tool asks no
-  approval, so the owner's wider set is `homelab_dataset_set`'s. A user
-  property in the reserved `dredge:` namespace is `denied` with `rule:
-  reserved_property` (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the
-  owner sets a dataset's with `homelab_dataset_set` after the create). A mountpoint that already exists must be an empty
-  directory, otherwise `helper` with `kind: conflict`, `data.reason:
-  mountpoint_not_empty` and `data.path`; the check runs under the lock of the
-  project the mountpoint lies in, if any. If a step after the create
-  fails, the helper destroys the dataset again (never `-r`) and says so in the
-  error (`data.undo = "failed"` when that fails too).
+- **Properties by role.** Every value is checked by that property's rule.
+  - *Admin* (an OAuth operator session, the CLI): the set above, and what
+    `homelab_dataset_set` lets the owner set: a `dredge:*` property (a
+    `dredge:ttl` is a retention such as `30d`), `readonly`, `canmount`,
+    `snapdir`, `copies`, `sync`, `primarycache`, `volsize`, and the owner's
+    `sharenfs` grammar. `mountpoint` is the `mountpoint` argument, never a
+    property (`invalid_input`), so it is planned beneath a policy root; and
+    `encryption` is settable by no one. A create with a property beyond the
+    tenant's set (the helper's `settable_by` and `check_value_for`: one a
+    tenant may not name, or a value only the owner's grammar admits) asks
+    the owner's approval (trigger `dataset_props`, §Conventions,
+    *Approval*); a create of ordinary properties, a strict `sharenfs`
+    included, runs unasked. `readonly=on` is applied after the mountpoint
+    directory has its owner and mode (a read-only mount takes neither), and a
+    dataset created with `canmount=off` or `noauto` is not mounted, so it has
+    no mountpoint directory: `owner`, `group` and `mode` are then `conflict`
+    (`data.reason: not_mounted`).
+  - *Grant (tenant):* an admin-only native property is `invalid_input` and a
+    `dredge:` property is `forbidden_by_grant` (`fs-dredge` reaps `pre-`
+    snapshots by `dredge:ttl`; the helper itself answers a tenant's `dredge:`
+    property `denied`, `rule: reserved_property`); `sharenfs` takes the
+    grant's grammar of `homelab_dataset_set`. A grant is never asked.
+  - *Every caller:* a mountpoint, given or inherited, where the helper's own
+    files are is `denied` with `rule: helper_integrity` (the mountpoint is
+    checked as a mutation of that path). A mountpoint that already exists
+    must be an empty directory, otherwise `helper` with `kind: conflict`,
+    `data.reason: mountpoint_not_empty` and `data.path`; the check runs under
+    the lock of the project the mountpoint lies in, if any. If a step after
+    the create fails, the helper destroys the dataset again (never `-r`) and
+    says so in the error (`data.undo = "failed"` when that fails too).
 - A grant may name a `mountpoint` only at or beneath a `path` rule (no
   `project`) listing `dataset.create` on the node, or under a `node` rule, and
   set only `compression`, `recordsize`, `atime`, `relatime`, `quota`,
   `refquota`, `xattr` and `acltype`; anything else is `forbidden_by_grant`,
   checked before the node is asked (§Routes and principals, *Grant
   enforcement*).
-- Tier: write; no approval flag. Policy key `dataset.create`.
+- Tier: write; `dynamic` approval (`dataset_props` above; no approval flag). Policy key `dataset.create`.
 - **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
   root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
   dev, ino> | null, "warnings"?: ["not_shared"], "changelog" }`. `mountpoint`
   is absent when the dataset is not mounted.
 - **CLI.** `hlctrl dataset-create DATASET [--node N] [--mountpoint P]
-  [--owner O] [--group G] [--mode M] [--prop NAME=VALUE]... [--reason R]`.
+  [--owner O] [--group G] [--mode M] [--prop NAME=VALUE]... [--reason R]`. `--prop` takes the same
+  properties as an admin's `props`; the CLI is the owner at a terminal and
+  asks nothing.
 
 ### `homelab_dataset_set`
 
@@ -5476,6 +5502,7 @@ grant's changes are always recorded*).
       self_target: ask
       root_itself: ask
       secret_delete: ask
+      dataset_props: ask
       other: ask
   ```
 
@@ -5489,7 +5516,7 @@ grant's changes are always recorded*).
   tool asks about; `exec_privileged`, `self_target` (*Self identity*),
   `root_itself` (`homelab_file_attrs` on a policy root itself),
   `write_outside_roots` (a file tool's change of an absolute path outside
-  every root), `secret_delete` (every `homelab_secret_delete`) and the compose-content triggers `new_network`, `new_bind`,
+  every root), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends

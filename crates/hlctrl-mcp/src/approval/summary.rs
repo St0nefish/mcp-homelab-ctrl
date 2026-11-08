@@ -64,6 +64,11 @@ fn reason_lines(r: &Reason) -> Vec<String> {
             quoted(&serde_json::Value::String(secret.clone())),
             quoted(&serde_json::Value::String(project.clone()))
         ),
+        Reason::DatasetProps { dataset, props } => format!(
+            "it creates dataset {} with properties a tenant could not set: {}",
+            quoted(&serde_json::Value::String(dataset.clone())),
+            quoted(&serde_json::json!(props))
+        ),
         Reason::NewItems { items } => return new_item_lines(items),
     };
     vec![format!("  - {one}")]
@@ -205,6 +210,26 @@ mod tests {
             "{s}"
         );
         assert_eq!(r.reasons[0].kind(), "root_itself");
+    }
+
+    #[test]
+    fn a_dataset_props_reason_lists_the_properties_quoted() {
+        let mut r = req(json!({"node": "box1"}));
+        r.tool = "homelab_dataset_create".into();
+        r.op = "dataset.create".into();
+        r.reasons = vec![Reason::DatasetProps {
+            dataset: "tank/a\nyes".into(),
+            props: vec!["dredge:ttl=30d".into(), "readonly=on".into()],
+        }];
+        let s = build(&r);
+        assert!(
+            s.contains(
+                "  - it creates dataset \"tank/a\\nyes\" with properties a tenant could not set: \
+                 [\"dredge:ttl=30d\",\"readonly=on\"]"
+            ),
+            "{s}"
+        );
+        assert_eq!(r.reasons[0].kind(), "dataset_props");
     }
 
     #[test]
