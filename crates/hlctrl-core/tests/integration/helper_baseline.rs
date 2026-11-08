@@ -2,7 +2,7 @@
 //! allowances and the ratchet"): an admin run records a project's
 //! out-of-scope items, a tenant keeps them and can only drop them, a
 //! changed definition loses an elevated item, and a project with no record
-//! is seeded from its containers.
+//! is seeded from its containers' items that are not elevated.
 //!
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   cargo test -p hlctrl-core --test integration helper_baseline -- --ignored --test-threads=1
@@ -109,6 +109,27 @@ const PLAIN: &str = r#"services:
     command: ["sleep", "600"]
 "#;
 
+/// The fixture with a capability that is not elevated, for the seed.
+const SEEDED: &str = r#"services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    privileged: true
+    cap_add: [SYS_NICE]
+    volumes:
+      - /etc:/host-etc:ro
+"#;
+
+/// Whether `item` is the `SYS_NICE` capability, as docker or the render
+/// spells it.
+fn is_sys_nice(item: &Value) -> bool {
+    item["kind"] == "cap"
+        && item["name"].as_str().is_some_and(|n| {
+            n.trim_start_matches("CAP_")
+                .eq_ignore_ascii_case("SYS_NICE")
+        })
+}
+
 /// A privileged service; `command` varies.
 fn privileged_with(command: &str) -> String {
     format!(
@@ -127,8 +148,10 @@ fn privileged_with(command: &str) -> String {
 ///   unchanged, and is refused `capability:privileged` once it changes
 ///   `command` (the definition pin, R2);
 /// - with no record, the baseline is seeded from a container started over
-///   ssh: `compose.baseline` previews it, `compose.config` judges with it and
-///   writes nothing, and the tenant's `up` passes and records it.
+///   ssh: `compose.baseline` previews only its items that are not elevated,
+///   `compose.config` judges with it and writes nothing, and the tenant's
+///   `up` is refused the elevated ones; an admin `up` records them, and the
+///   tenant's `up` then passes.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -202,8 +225,10 @@ async fn helper_baseline_ratchet() {
         "{e:?}"
     );
 
-    // Seeding: no record, a container the owner started by hand.
-    write_compose(PRIVILEGED_WITH_ETC);
+    // Seeding: no record, a container the owner started by hand. The seed
+    // keeps only what is not elevated (`SYS_NICE`); the privileged flag and
+    // the `/etc` bind are elevated, so a seed never holds them (D12).
+    write_compose(SEEDED);
     compose_run(
         &client,
         json!({"project": PROJECT, "verb": "down", "role": helper::admin()}),
@@ -212,7 +237,8 @@ async fn helper_baseline_ratchet() {
     .expect("the admin's down");
     clear_baseline(PROJECT);
     guest_root_ok(&format!(
-        "docker run -d --name {PROJECT}-app-1 --privileged -v /etc:/host-etc:ro \
+        "docker run -d --name {PROJECT}-app-1 --privileged --cap-add SYS_NICE \
+         -v /etc:/host-etc:ro \
          --label com.docker.compose.project={PROJECT} \
          --label com.docker.compose.service=app \
          --label com.docker.compose.container-number=1 \
@@ -223,15 +249,30 @@ async fn helper_baseline_ratchet() {
     assert!(!v.exists, "a preview");
     assert_eq!(v.origin, BaselineOrigin::Seed);
     let items = app_items(&v);
-    assert!(items.contains(&etc_bind()), "{items:?}");
-    assert!(items.contains(&privileged()), "{items:?}");
+    assert!(items.iter().any(is_sys_nice), "{items:?}");
+    assert!(!items.contains(&etc_bind()), "{items:?}");
+    assert!(!items.contains(&privileged()), "{items:?}");
 
+    // The tenant's report judges with the seed and writes nothing: the
+    // capability is kept, the elevated items are refused.
     let report = call::<ComposeConfig>(&client, json!({"project": PROJECT, "role": tenant()}))
         .await
         .expect("compose.config");
-    assert!(report.ok, "{:?}", report.error);
-    let refused: Vec<_> = report.host_paths.iter().filter(|p| !p.allowed).collect();
-    assert!(refused.is_empty(), "{refused:?}");
+    let refused: Vec<_> = report
+        .host_paths
+        .iter()
+        .filter(|p| !p.allowed)
+        .map(|p| (p.path.clone(), p.rule.clone()))
+        .collect();
+    assert!(
+        refused.iter().any(|(_, r)| r == "capability:privileged"),
+        "{refused:?}"
+    );
+    assert!(refused.iter().any(|(p, _)| p == "/etc"), "{refused:?}");
+    assert!(
+        !refused.iter().any(|(p, _)| p.contains("SYS_NICE")),
+        "{refused:?}"
+    );
     assert_eq!(
         guest_root_ok(&format!(
             "test -e {} && echo yes || echo no",
@@ -242,13 +283,32 @@ async fn helper_baseline_ratchet() {
         "a report writes no record"
     );
 
-    up(&client, tenant())
+    // The tenant's up is refused the elevated items the seed did not keep.
+    let e = up(&client, tenant())
         .await
-        .expect("the tenant keeps the seeded baseline");
+        .expect_err("a seeded privileged service, for a tenant");
+    let refused = bind_denied(&e);
+    assert!(
+        refused
+            .iter()
+            .any(|(s, _, _, r)| s == "app" && r == "capability:privileged"),
+        "{refused:?}"
+    );
+
+    // An admin up records them, pinned to the definition; the tenant then
+    // keeps the unchanged service.
+    up(&client, helper::admin())
+        .await
+        .expect("the admin's up of the seeded service");
     let v = view(&client, tenant()).await;
     assert!(v.exists);
-    assert_eq!(v.origin, BaselineOrigin::Seed);
+    assert_eq!(v.origin, BaselineOrigin::AdminRun);
     let items = app_items(&v);
     assert!(items.contains(&etc_bind()), "{items:?}");
     assert!(items.contains(&privileged()), "{items:?}");
+    assert!(items.iter().any(is_sys_nice), "{items:?}");
+    assert!(v.services["app"].definition_digest.is_some());
+    up(&client, tenant())
+        .await
+        .expect("the tenant keeps what the admin recorded");
 }

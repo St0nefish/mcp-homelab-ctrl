@@ -29,9 +29,9 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, ProjectCleanup, bind_denied, call, call_with_input, compose_run, content_decl,
-    exec, oneshot, project_containers, read_file, request_line, sha256_hex, stream_data_line,
-    stream_end_line, unique, write_file,
+    GuestContainer, ProjectCleanup, baseline_file, bind_denied, call, call_with_input, compose_run,
+    content_decl, exec, oneshot, project_containers, read_file, request_line, sha256_hex,
+    stream_data_line, stream_end_line, unique, write_file,
 };
 
 /// `secret.copy` and `secret.generate` cannot be turned into a read or a
@@ -843,7 +843,8 @@ async fn helper_refuses_what_cannot_be_judged_for_every_role() {
 #[serial]
 async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     let client = helper::client();
-    // The admin's one-shots below record these projects' baselines.
+    // A one-shot records no baseline; the cleanup also clears any an earlier
+    // case's admin run left.
     let _cleanup = [
         ProjectCleanup("etcbind"),
         ProjectCleanup("secbind"),
@@ -934,7 +935,7 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 #[serial]
 async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
     let client = helper::client();
-    // The admin's one-shot below records the project's baseline.
+    // A one-shot records no baseline, the admin's included (checked below).
     let _cleanup = ProjectCleanup("privshot");
     guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     let run = |role: Role| {
@@ -982,6 +983,15 @@ async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
             project_containers("privshot"),
             "",
             "{who}: no container left"
+        );
+        assert_eq!(
+            guest_root_ok(&format!(
+                "test -e {} && echo yes || echo no",
+                baseline_file("privshot")
+            ))
+            .trim(),
+            "no",
+            "{who}: a one-shot records no baseline"
         );
     }
 }
