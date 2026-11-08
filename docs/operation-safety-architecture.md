@@ -1772,7 +1772,8 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   config rendered with the pin is judged again and the verb runs with it. The
   pulled image must then render its pin and have `RepoDigests` (an image
   built or tagged on the node has none), or those items are lost, refused as
-  `capability:image_unverified`. The pull closes the race of a local build
+  `capability:image_unverified`. A service the run does not start is not
+  checked: it runs no image, and the run that starts it is checked. The pull closes the race of a local build
   under the name and the containerd store's `RepoDigests`, which are not
   proof of a registry: what runs is the content the registry served. A
   service the run does not start is inspected only; a report pulls nothing

@@ -1127,7 +1127,11 @@ fn prepare(
                     .1;
                     rendered_facts(&rendered, o)?
                 };
-                unverified_images(rt, &facts, &pinned, Some(&pulled_pins))?
+                // Only a service the run starts runs its image: one it does
+                // not start is not inspected (LOW-1), and its items wait
+                // for the run that starts it.
+                let starting = started_only(&pinned, started.as_ref());
+                unverified_images(rt, &facts, &starting, Some(&pulled_pins))?
             } else {
                 BTreeMap::new()
             };
@@ -1254,10 +1258,11 @@ fn elevated_pin_candidates(
 
 /// The image check of a tenant's elevated baseline items (R2): each
 /// service of `pinned` (the services the definition pin alone keeps an
-/// elevated item for, [`Narrowed::pinned`]) must run an image that came from
+/// elevated item for, [`Narrowed::pinned`]; for a run, only those it starts,
+/// [`started_only`]) must run an image that came from
 /// a registry. A service the run pulled and pinned (`pulled`,
-/// [`elevated_pin_candidates`]) must render its pin; then, and for one the
-/// run does not start, its rendered image is inspected on the node: an
+/// [`elevated_pin_candidates`]) must render its pin; then its rendered
+/// image is inspected on the node: an
 /// image docker does not have, or whose `RepoDigests` are empty (built or
 /// tagged on the node), does not qualify. A service that builds its image,
 /// or runs one another service of the project builds, never keeps the pin
@@ -1300,6 +1305,19 @@ fn unverified_images(
         }
     }
     Ok(out)
+}
+
+/// The entries of `pinned` for the services a run starts (`started`;
+/// `None`: every service).
+fn started_only(
+    pinned: &BTreeMap<String, BTreeSet<Item>>,
+    started: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<Item>> {
+    pinned
+        .iter()
+        .filter(|(svc, _)| started.is_none_or(|s| s.contains(*svc)))
+        .map(|(svc, items)| (svc.clone(), items.clone()))
+        .collect()
 }
 
 /// `baseline` without the elevated items of the services whose image
@@ -1832,6 +1850,27 @@ mod tests {
             deployed_services(Judge::Pin(Starts::Closure), None, None, rendered).unwrap(),
             None
         );
+    }
+
+    /// A tenant run's image check covers only the services it starts: an
+    /// elevated service `up web` does not start, on a local or not yet
+    /// pulled tag, does not refuse the run (LOW-1). A whole-project run
+    /// checks every one.
+    #[test]
+    fn the_image_check_covers_only_the_services_a_run_starts() {
+        let pinned: BTreeMap<String, BTreeSet<Item>> = [
+            ("web".to_string(), [Item::Privileged].into()),
+            ("tool".to_string(), [Item::Privileged].into()),
+        ]
+        .into();
+        let web: BTreeSet<String> = ["web".to_string()].into();
+        assert_eq!(
+            started_only(&pinned, Some(&web))
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["web"]
+        );
+        assert_eq!(started_only(&pinned, None), pinned);
     }
 
     fn judged(facts: &ServiceFacts, paths: &[HostPath]) -> bool {

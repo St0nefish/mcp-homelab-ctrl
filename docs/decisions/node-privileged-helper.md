@@ -2652,7 +2652,7 @@ everything root-equivalent or reaching the host, and no more.
   (`ops::compose::unverified_images`): a pulled one whose render does not show its pin, an
   image docker does not have, or one whose `RepoDigests` are empty (built or tagged on the
   node), loses those items, and their refusals are `capability:image_unverified` with
-  `path` `image:<image>`. A service the run does not start is inspected only. A service
+  `path` `image:<image>`. A service the run does not start is not inspected: it runs no image, and the run that starts it checks it. A service
   that builds its image, or runs one another service of the project builds, never keeps
   the pin. The pull is what makes the check hold on the containerd image store, where
   `RepoDigests` is derived from the local record: what runs is the registry's content.

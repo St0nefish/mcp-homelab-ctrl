@@ -644,7 +644,9 @@ a tenant's runs with it.
     has that name; a pull that fails refuses the run (`image_pull_failed`) and one that
     outruns the node's pull budget is `limit_exceeded`. The pulled image must carry a
     registry digest: one without (built or tagged on the node, by any project) loses the
-    elevated items, refused as `capability:image_unverified`. A report pulls nothing.
+    elevated items, refused as `capability:image_unverified`. Only the services the
+    operation starts are checked: `up web` is not refused over another elevated service's
+    image. A report pulls nothing.
     Never build an image under the name of an elevated service.
   - **A writable mount over a file compose reads is never yours**, even when the
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
