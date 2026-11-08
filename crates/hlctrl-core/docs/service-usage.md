@@ -543,7 +543,8 @@ name, judged here.
 - `start` and `restart` start existing containers as they were created. For an admin
   that is all they do. For a tenant, a container created from another config than the
   current file renders (compose's config hash differs) is refused as `stale_container`,
-  and nothing starts: run `up`, which recreates it. A tenant's `start` naming services
+  and nothing starts: run `up`, which recreates it. A container an admin's `up` created
+  from the same file is not stale, although the tenant's run renders it with image pins. A tenant's `start` naming services
   also judges every service they depend on, since compose starts those too. For a tenant,
   a socket proxy's or allowance-pinned image is pulled only for a service the operation
   starts (for `restart` with `services` and for a one-shot, the named service only); after its upstream tag

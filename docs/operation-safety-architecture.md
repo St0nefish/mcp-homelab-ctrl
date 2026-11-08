@@ -1606,7 +1606,9 @@ in the render are compared (compose starts no other); with `services`, for
 the render, transitively and `required: false` edges included (compose
 starts those too, `compose::dependency_closure`), and for `restart`, which
 runs `--no-deps`, only the named services'. The render compared is the
-one judged, with the run's image pins (§8.5). The hash covers the service definition compose renders, not the
+one judged, with the run's image pins (§8.5), and the same files rendered
+without them: an admin's `up` pins nothing, so a container it created from
+the current file carries the unpinned render's hash and is not stale. The hash covers the service definition compose renders, not the
 allowance: a container created under a wider allowance from the same file has
 the same hash and is not caught, so an allowance that narrows what is admitted
 takes effect on running containers only at their next `up`. Compose's hash

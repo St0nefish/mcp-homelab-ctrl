@@ -528,6 +528,11 @@ fn run(
 /// older helper) is refused (`stale_container`, [`compose::stale_containers`])
 /// and the tenant runs `up`, which recreates it from the judged config. An
 /// admin's `start` and `restart` run what exists.
+///
+/// The config is the current files rendered both with the run's pins
+/// (`files`, what a tenant's `up` creates containers from) and without them
+/// (what an admin's `up`, which pins nothing, creates them from): a
+/// container of either was created from the files judged.
 fn refuse_stale(
     rt: &Runtime,
     o: &compose::Opened<'_>,
@@ -535,9 +540,18 @@ fn refuse_stale(
     profiles: &[ProfileName],
     services: Option<&BTreeSet<String>>,
 ) -> Result<(), HelperError> {
-    let hashes = compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
-        validation_failed("docker compose config refused the project", &stderr)
-    })?;
+    let hashes_of = |files: &Files<'_>| {
+        compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
+            validation_failed("docker compose config refused the project", &stderr)
+        })
+    };
+    let pinned = hashes_of(files)?;
+    let unpinned = match files {
+        Files::Pinned(_) => Some(hashes_of(&Files::Real)?),
+        Files::Real | Files::Copy(_) => None,
+    };
+    let hashes: Vec<&BTreeMap<String, String>> =
+        std::iter::once(&pinned).chain(unpinned.as_ref()).collect();
     let containers = docker::container_hashes(
         &rt.programs,
         &docker::args::LabelFilter::Project(o.project.name.clone()),
