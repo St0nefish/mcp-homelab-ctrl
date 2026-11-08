@@ -72,6 +72,9 @@ pub struct RenderCheck {
     pub items: Vec<RenderItem>,
     pub refusals: Vec<BindViolation>,
     pub baseline: BaselineSource,
+    /// Each rendered service's dependencies (`ConfigReport::depends_on`):
+    /// what a run naming services deploys besides them.
+    pub depends_on: std::collections::BTreeMap<String, Vec<String>>,
 }
 
 impl RenderCheck {
@@ -96,6 +99,7 @@ pub fn check_config_report(report: &ConfigReport) -> Result<RenderCheck> {
             items: report.items.clone(),
             refusals: report.refusals.clone(),
             baseline: report.baseline,
+            depends_on: report.depends_on.clone(),
         });
     }
     Err(HlError::ValidationFailed {

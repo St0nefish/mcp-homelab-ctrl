@@ -132,11 +132,11 @@ Everything else is **out of the project's scope**:
 |---|---|---|---|
 | `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). |
 | `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
-| `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and no allowance lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
-| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). |
+| `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and neither an allowance nor the baseline lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
+| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
 | Another project's directory | `floor:other_project` | admitted | Refused: projects are isolated from each other. A `binds` entry admits it. |
-| An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and no allowance field admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
-| `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and no allowance field admits it: the build context would include the secrets. Use a subdirectory as the context. |
+| An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
+| `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other host path outside the project | `not_allowed` | admitted | Refused unless `binds` covers it (a device node: `devices`, or the `gpu` class; a read-only metrics or log path: `bind_classes`). |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a vetted socket proxy | `not_allowed` | admitted | Refused unless `binds` names the socket. Use a vetted read-tier proxy instead. |
 | The docker socket mounted by a vetted socket proxy of the write tier (root-equivalent) | `socket_proxy_write_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy: write`. Run the proxy read-only. |
@@ -154,7 +154,7 @@ Everything else is **out of the project's scope**:
 | `include:` or `extends:` of a file outside the project | `outside_project` | admitted | Refused, and no allowance field admits it: keep the file inside the project. |
 | `include:` or `extends:` that is not a plain local path (`oci://...`, any URL, `user@host:path`, a `:` or `@` in the first path component) | `remote_include` | admitted | Refused whatever the grant holds: compose would fetch it, and what it names cannot be checked. Copy the file into the project and include the copy. |
 | A writable mount that is, or contains, a file compose reads: a compose file, `.env`, an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | admitted | Refused, whatever the tenant holds: compose reads those files again for the operation after the check, so a container must not be able to change them. Neither the baseline nor an allowance (`secret_mounts` included) admits it. Keep them in a directory no service writes, or make the mount `:ro`. |
-| A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | admitted | Refused: docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. A `binds` entry with `secret_mounts` lifts it. |
+| A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | admitted | Refused: docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. A `binds` entry with `secret_mounts` lifts it; the baseline never does. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | admitted | Refused whatever the grant holds: name the real path. |
 | `$` in an `env_file`, `include` or `extends` path | `interpolated` | admitted | Refused whatever the grant holds: paths that feed the check cannot depend on variables. |
 | A compose file or `.env` that exists but is a directory or special file; an `env_file`, `secrets:` or `configs:` file in `secrets/` that is not a regular file | `not_regular_file` | admitted | Refused whatever the grant holds: point it at a regular file. An optional `env_file` (`required: false`) that does not exist is skipped, not refused. |
@@ -328,10 +328,12 @@ name, judged here.
   deliver them with `secrets:`.
 - `.env` and every other env file beside the compose hold configuration only: hostnames,
   ports, UIDs, feature flags. Never put a secret in `.env`. A project may interpolate
-  from an env file in its own `secrets/` (an `include` `env_file` or `--env-file` there,
-  rule `secrets_source`), admin and tenant alike: every output scrubs the values it
-  supplies. Interpolating from another directory's `secrets/` is refused for every caller
-  (`secrets_interpolation`): those values are outside the project's scrub set.
+  from an env file directly in its own `secrets/` (an `include` `env_file` or
+  `--env-file` there, rule `secrets_source`), admin and tenant alike: every output scrubs
+  the values it supplies. Interpolating from another directory's `secrets/`, or from a
+  subdirectory of the project's own (`secrets/sub/x.env`, which the scrub reads only
+  best-effort), is refused for every caller (`secrets_interpolation`): those values are not
+  sure to be in the project's scrub set.
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - No tool returns a secret value, for any caller, admin and tenant alike. The node
@@ -547,7 +549,8 @@ name, judged here.
 - `start` and `restart` start existing containers as they were created. For an admin
   that is all they do. For a tenant, a container created from another config than the
   current file renders (compose's config hash differs) is refused as `stale_container`,
-  and nothing starts: run `up`, which recreates it. A tenant's `start` naming services
+  and nothing starts: run `up`, which recreates it. A container an admin's `up` created
+  from the same file is not stale, although the tenant's run renders it with image pins. A tenant's `start` naming services
   also judges every service they depend on, since compose starts those too. For a tenant,
   a socket proxy's or allowance-pinned image is pulled only for a service the operation
   starts (for `restart` with `services` and for a one-shot, the named service only); after its upstream tag
@@ -599,10 +602,13 @@ networks, volumes, capabilities and other out-of-scope items each service has, a
 project's network and volume definitions. The node helper keeps it per project and decides
 a tenant's runs with it.
 
-- **Admin:** every `up`, `rebuild`, build or one-shot of a project records its baseline:
-  what the run's compose files hand each service outside the project, and each service's
-  current definition, after the check passes and before compose runs. A later admin run
-  replaces it. `start` and `restart` record nothing: they deploy no new content. What
+- **Admin:** every `up`, `rebuild` or build of a project records its baseline: what the
+  run's compose files hand each service outside the project, and each service's current
+  definition, after the check passes and before compose runs. A later admin run replaces
+  it. A run naming `services` records only the services it deploys (those and what they
+  depend on), and asks only about theirs and the project's items; the other services
+  keep what was recorded. `start`, `restart` and a one-shot (`homelab_compose_run`)
+  record nothing of their own: a one-shot's approved items are recorded, nothing else. What
   the user approved (a compose-file write or a run that added new items) is added to it
   as well, a profiled service the run did not start included. For you the baseline holds
   an item whatever the service's definition is now: the definition pin below protects
@@ -623,7 +629,8 @@ a tenant's runs with it.
     `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
     `SYS_RESOURCE`, and `NET_ADMIN` or `NET_RAW` with the host's or another container's
     network; any host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup` or
-    `network_mode: host`; an unconfining `security_opt`; a device or a
+    `network_mode: host`, another container's network, or a `network_mode: service:`
+    chain ending at one of those; an unconfining `security_opt`; a device or a
     `device_cgroup_rules` entry; a bind of the docker socket in any mode; a bind, in any
     mode, of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`,
     `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
@@ -643,7 +650,9 @@ a tenant's runs with it.
     has that name; a pull that fails refuses the run (`image_pull_failed`) and one that
     outruns the node's pull budget is `limit_exceeded`. The pulled image must carry a
     registry digest: one without (built or tagged on the node, by any project) loses the
-    elevated items, refused as `capability:image_unverified`. A report pulls nothing.
+    elevated items, refused as `capability:image_unverified`. Only the services the
+    operation starts are checked: `up web` is not refused over another elevated service's
+    image. A report pulls nothing.
     Never build an image under the name of an elevated service.
   - **A writable mount over a file compose reads is never yours**, even when the
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it

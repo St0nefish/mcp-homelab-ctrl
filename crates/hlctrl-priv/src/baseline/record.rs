@@ -322,15 +322,29 @@ pub fn definition_digest(def: &Json) -> String {
 /// A service of `old` that `render` does not hold keeps its entry when
 /// `defined` (the services the project defines under every profile) holds
 /// it, and is dropped otherwise.
+///
+/// `deployed` is the services the run deploys, when it names some (`up
+/// web`: `web` and what it depends on); `None`, every service. Only those
+/// services' entries are replaced with the render's; every other service
+/// keeps its entry as recorded, since the run did not deploy it and the
+/// owner was not asked about it. The project items are the render's either
+/// way: they are asked about with any service's.
 pub fn admin_record(
     project: &str,
     render: &Render,
     old: Option<&Record>,
     defined: &BTreeSet<String>,
+    deployed: Option<&BTreeSet<String>>,
 ) -> Record {
     let mut r = Record::new(project, BaselineOrigin::AdminRun);
     r.project_items = render.project.clone();
     for (s, svc) in &render.services {
+        if deployed.is_some_and(|d| !d.contains(s)) {
+            if let Some(rec) = old.and_then(|o| o.services.get(s)) {
+                r.services.insert(s.clone(), rec.clone());
+            }
+            continue;
+        }
         if svc.items.is_empty() {
             continue;
         }

@@ -340,7 +340,11 @@ pub fn shares_network(service: &BTreeSet<Item>) -> bool {
 ///   an allowance or a baseline for, and an admin's approval asks for it
 ///   through `triggers.other`;
 /// - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of
-///   `host`, and `network_mode: host`;
+///   `host`; and a network namespace that may be the host's, as
+///   [`shares_network`] reads it: `network_mode: host`, another
+///   container's (`container:<x>`, not judged, so possibly the host's), or a
+///   `service:` chain the content check followed to one of those (it names
+///   no item for a chain ending at a service with a network of its own);
 /// - an unconfining `security_opt`;
 /// - a host device (`devices`, a host path or a CDI name) and a
 ///   `device_cgroup_rules` entry;
@@ -370,7 +374,9 @@ pub fn elevated(item: &Item, service: &BTreeSet<Item>, roots: &HostRoots) -> boo
                 || (NETWORK_CAPS.contains(&bare.as_str()) && shares_network(service))
         }
         Item::Namespace { target, .. } => target == "host",
-        Item::HostNetwork { mode } => mode == "host",
+        // The content check names this item only for a namespace that may
+        // be the host's, a `service:` chain resolved to its end included.
+        Item::HostNetwork { .. } => true,
         Item::Bind { source, rw } => {
             let Ok(p) = NormPath::parse(source) else {
                 // A source the judge did not spell as a path: nothing
@@ -782,11 +788,20 @@ mod tests {
             (ns(NamespaceKind::Pid, "service:db"), false),
             (ns(NamespaceKind::Ipc, "container:x"), false),
             (Item::HostNetwork { mode: s("host") }, true),
+            // Another container's network, or a `service:` chain the content
+            // check resolved to the host's or a container's: possibly the
+            // host's, as `network_mode: host` is (MED-2).
             (
                 Item::HostNetwork {
                     mode: s("container:vpn"),
                 },
-                false,
+                true,
+            ),
+            (
+                Item::HostNetwork {
+                    mode: s("service:vpn"),
+                },
+                true,
             ),
             (bind("/run/docker.sock", true), true),
             (bind("/var/run/docker.sock", true), true),

@@ -160,7 +160,9 @@ set costs usability:
   namespace (a WireGuard, Tailscale or VPN client) those two are contained. Any other
   capability is not elevated, but is still an out-of-scope item: a tenant needs an
   allowance or a baseline for it, and an admin is asked through `triggers.other`;
-- every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`;
+- every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`,
+  another container's network, or a `network_mode: service:` chain ending at one of those
+  (a share of a sibling with a network of its own is no item);
 - `devices` and `device_cgroup_rules`;
 - any docker socket bind, in any mode;
 - any bind whose source is one of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`,
@@ -186,7 +188,10 @@ Per role:
   produced by no `build:`. So a tenant can update the image but can't swap a locally
   built one, or a different image, into the admin's `privileged` service. A writable bind over the
   project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
-  by the baseline or an allowance.
+  by the baseline or an allowance. Nor does the baseline admit a path that reaches
+  another project's `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,
+  `floor:scan_limit`) or a writable mount above another mount's source
+  (`writable_contains_mount`): those take a grant's `binds` with `secret_mounts`.
 - **Admin:** the pin doesn't apply. An admin's change to a service with an elevated item
   (an env var, a `build:` service) leaves that item established and asks nothing, and the
   admin's run records the new definition.
@@ -201,6 +206,10 @@ what is new against `shared` + baseline.
   on a service with an elevated item too).
 - **`start` and `restart`** run the containers that exist and deploy nothing new: they ask
   nothing and record nothing.
+- **Named services:** an `up web` asks about, and records, only the services it deploys
+  (`web` and what it depends on) and the project's items; a whole-project `up` covers
+  every service. A one-shot asks about its own service only, and the helper records
+  nothing for it: only the items the admin approved reach the baseline.
 - **New item, admin:** asks for approval. On approval the item joins the baseline, so later
   runs don't ask again.
 - **New item, tenant:** refused, unless the allowance covers it. A tenant never prompts.

@@ -232,8 +232,11 @@ and disagree resolve to `required`.
     `elevated`, whatever its kind) and `other` (`ask`: every other new
     item). If any fires, the call asks once, its summary listing exactly
     those items (each quoted and escaped, an item several services carry
-    once). For `homelab_compose_run` only the run's service's items and the
-    project's count. Approved, the call runs and then sends the items to
+    once). Only the items of the services the call deploys and the
+    project's count: for `homelab_compose_run` the run's service; for an
+    `up` or `rebuild` naming `services`, those and every service they depend
+    on; for one naming none, every service. The helper's run records the
+    same services' items (a one-shot records none of its own). Approved, the call runs and then sends the items to
     `compose.baseline_add`, so the same items do not ask again (an
     operator's dry run reads the baseline without the tenant's definition
     pin, so an env var or a build on a service with an established elevated

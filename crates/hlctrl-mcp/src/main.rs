@@ -5167,6 +5167,7 @@ impl HomelabServer {
                     op,
                     target,
                     None,
+                    &auth.services,
                     Vec::new(),
                 )
                 .await
@@ -18550,6 +18551,16 @@ nodes:
         /// one is `in_baseline` once `compose.baseline_add` added it. The
         /// added items, as the helper received them.
         fn serve_render(h: &FakeHelper, items: Vec<RenderItem>) -> Arc<Mutex<Vec<Value>>> {
+            serve_render_with(h, items, std::collections::BTreeMap::new())
+        }
+
+        /// [`serve_render`] with the render's dependency edges
+        /// (`ConfigReport::depends_on`).
+        fn serve_render_with(
+            h: &FakeHelper,
+            items: Vec<RenderItem>,
+            depends_on: std::collections::BTreeMap<String, Vec<String>>,
+        ) -> Arc<Mutex<Vec<Value>>> {
             let added: Arc<Mutex<Vec<Value>>> = Arc::default();
             let seen = added.clone();
             h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
@@ -18571,6 +18582,7 @@ nodes:
                 Ok(ConfigReport {
                     ok: true,
                     items,
+                    depends_on: depends_on.clone(),
                     ..ConfigReport::default()
                 })
             });
@@ -19058,12 +19070,19 @@ nodes:
         }
 
         /// The dry run renders every profile: a new item of a profiled
-        /// service asks on an `up` of another service, and is recorded
-        /// under its own service.
+        /// service an `up` of another service starts (a dependency) asks,
+        /// and is recorded under its own service.
         #[tokio::test]
         async fn a_profiled_services_item_is_included() {
             let (_d, server, h) = compose_server_fixture();
-            let added = serve_render(&h, vec![net("debug", "net-lab", ItemStatus::New)]);
+            let added = serve_render_with(
+                &h,
+                vec![net("debug", "net-lab", ItemStatus::New)],
+                std::collections::BTreeMap::from([
+                    ("web".to_string(), vec!["debug".to_string()]),
+                    ("debug".to_string(), Vec::new()),
+                ]),
+            );
             let (Json(out), asked) = in_asking_session(
                 "homelab_compose",
                 &[Answer::Approved],
@@ -19081,6 +19100,35 @@ nodes:
                 *added.lock().unwrap(),
                 [json!({"service": "debug", "item": {"kind": "network", "name": "net-lab"}})]
             );
+        }
+
+        /// An `up` naming services asks only about those and what they
+        /// depend on (U5): a new item of a service it does not deploy asks
+        /// nothing and is not recorded; the project's own items still ask.
+        #[tokio::test]
+        async fn an_up_of_named_services_asks_only_about_what_it_deploys() {
+            let (_d, server, h) = compose_server_fixture();
+            let added = serve_render_with(
+                &h,
+                vec![net("other", "net-lab", ItemStatus::New)],
+                std::collections::BTreeMap::from([
+                    ("web".to_string(), Vec::new()),
+                    ("other".to_string(), Vec::new()),
+                ]),
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[],
+                server.homelab_compose(compose_params(
+                    ComposeLifecycleOperation::Up,
+                    &["web"],
+                    None,
+                )),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(added.lock().unwrap().is_empty());
         }
 
         /// A tenant's `up` renders nothing on the server and asks nothing:

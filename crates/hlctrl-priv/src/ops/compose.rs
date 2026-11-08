@@ -315,6 +315,7 @@ fn config(
         host_paths: pre.reports,
         refusals: pre.refusals,
         baseline: unjudged,
+        depends_on: BTreeMap::new(),
         redactions: 0,
     };
     if pre.refused() {
@@ -411,6 +412,7 @@ fn config(
         items: items(&[&pre_findings, &findings], &baseline),
         refusals,
         baseline: source,
+        depends_on: compose::dependency_edges(&rendered)?,
         redactions: 0,
     })
 }
@@ -478,16 +480,13 @@ fn run(
     };
     let caller = Caller::of(&p.role);
     let lock = exclusive(&scope, &o)?;
-    // `start` and `restart` run the containers that exist: they deploy no
-    // new content, so an admin's records nothing.
-    let deploys = !matches!(p.verb, ComposeVerb::Start | ComposeVerb::Restart);
     let prepared = prepare(
         rt,
         &caller,
         &o,
         p.services.as_deref(),
         judge,
-        deploys,
+        Records::of_verb(p.verb),
         &lock,
     )?;
     let profiles = prepared.profiles;
@@ -528,6 +527,11 @@ fn run(
 /// older helper) is refused (`stale_container`, [`compose::stale_containers`])
 /// and the tenant runs `up`, which recreates it from the judged config. An
 /// admin's `start` and `restart` run what exists.
+///
+/// The config is the current files rendered both with the run's pins
+/// (`files`, what a tenant's `up` creates containers from) and without them
+/// (what an admin's `up`, which pins nothing, creates them from): a
+/// container of either was created from the files judged.
 fn refuse_stale(
     rt: &Runtime,
     o: &compose::Opened<'_>,
@@ -535,9 +539,18 @@ fn refuse_stale(
     profiles: &[ProfileName],
     services: Option<&BTreeSet<String>>,
 ) -> Result<(), HelperError> {
-    let hashes = compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
-        validation_failed("docker compose config refused the project", &stderr)
-    })?;
+    let hashes_of = |files: &Files<'_>| {
+        compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
+            validation_failed("docker compose config refused the project", &stderr)
+        })
+    };
+    let pinned = hashes_of(files)?;
+    let unpinned = match files {
+        Files::Pinned(_) => Some(hashes_of(&Files::Real)?),
+        Files::Real | Files::Copy(_) => None,
+    };
+    let hashes: Vec<&BTreeMap<String, String>> =
+        std::iter::once(&pinned).chain(unpinned.as_ref()).collect();
     let containers = docker::container_hashes(
         &rt.programs,
         &docker::args::LabelFilter::Project(o.project.name.clone()),
@@ -592,7 +605,7 @@ fn build(
         &o,
         p.services.as_deref(),
         Judge::Predict,
-        true,
+        Records::BUILD,
         &lock,
     )?
     .profiles;
@@ -694,7 +707,7 @@ fn oneshot(
         &o,
         Some(std::slice::from_ref(&p.service)),
         Judge::Pin(Starts::Named),
-        true,
+        Records::ONESHOT,
         &lock,
     )?;
     let profiles = prepared.profiles;
@@ -918,11 +931,12 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 ///
 /// - a tenant's record is read first; the pre-check is decided with what it
 ///   admits before the render is judged ([`Baseline::provisional`]);
-/// - after the full check, when the verb `deploys` the render (every run
-///   but `start` and `restart`), an admin's record is replaced with the
-///   render's items, once the judge has admitted the run and before the verb
-///   runs (R11), so a verb that then fails still leaves the admin's intent
-///   recorded;
+/// - after the full check, when the verb `records` what it deploys
+///   ([`Records`]: `up`, `rebuild` and `compose.build`), an admin's record
+///   gets the render's items for the services the run deploys
+///   ([`deployed_services`]; every service when it names none), once the
+///   judge has admitted the run and before the verb runs (R11), so a verb
+///   that then fails still leaves the admin's intent recorded;
 /// - a tenant's record (seeded from the containers when there is none) is
 ///   intersected with the render and written back when it changed, then the
 ///   run is decided with it ([`tenant_baseline`]). A run that starts
@@ -941,7 +955,7 @@ fn prepare(
     o: &compose::Opened<'_>,
     services: Option<&[crate::proto::types::ServiceName]>,
     judge: Judge,
-    deploys: bool,
+    records: Records,
     lock: &ExclusiveProjectLock<'_>,
 ) -> Result<Prepared, HelperError> {
     let creates = judge != Judge::None;
@@ -1113,7 +1127,11 @@ fn prepare(
                     .1;
                     rendered_facts(&rendered, o)?
                 };
-                unverified_images(rt, &facts, &pinned, Some(&pulled_pins))?
+                // Only a service the run starts runs its image: one it does
+                // not start is not inspected (LOW-1), and its items wait
+                // for the run that starts it.
+                let starting = started_only(&pinned, started.as_ref());
+                unverified_images(rt, &facts, &starting, Some(&pulled_pins))?
             } else {
                 BTreeMap::new()
             };
@@ -1126,14 +1144,15 @@ fn prepare(
     if decision.refused() {
         return Err(bind::denied(decision.refusals));
     }
-    if deploys && caller.kind() == CallerKind::Admin {
+    if records == Records::Deployed && caller.kind() == CallerKind::Admin {
         let ctx = BaselineCtx {
             rt,
             o,
             key: &key,
             defined: defined.as_ref(),
         };
-        record_admin_run(&ctx, &render, lock)?;
+        let deployed = deployed_services(judge, services, started.as_ref(), &rendered)?;
+        record_admin_run(&ctx, &render, deployed.as_ref(), lock)?;
     }
     Ok(Prepared {
         profiles,
@@ -1239,10 +1258,11 @@ fn elevated_pin_candidates(
 
 /// The image check of a tenant's elevated baseline items (R2): each
 /// service of `pinned` (the services the definition pin alone keeps an
-/// elevated item for, [`Narrowed::pinned`]) must run an image that came from
+/// elevated item for, [`Narrowed::pinned`]; for a run, only those it starts,
+/// [`started_only`]) must run an image that came from
 /// a registry. A service the run pulled and pinned (`pulled`,
-/// [`elevated_pin_candidates`]) must render its pin; then, and for one the
-/// run does not start, its rendered image is inspected on the node: an
+/// [`elevated_pin_candidates`]) must render its pin; then its rendered
+/// image is inspected on the node: an
 /// image docker does not have, or whose `RepoDigests` are empty (built or
 /// tagged on the node), does not qualify. A service that builds its image,
 /// or runs one another service of the project builds, never keeps the pin
@@ -1285,6 +1305,19 @@ fn unverified_images(
         }
     }
     Ok(out)
+}
+
+/// The entries of `pinned` for the services a run starts (`started`;
+/// `None`: every service).
+fn started_only(
+    pinned: &BTreeMap<String, BTreeSet<Item>>,
+    started: Option<&BTreeSet<String>>,
+) -> BTreeMap<String, BTreeSet<Item>> {
+    pinned
+        .iter()
+        .filter(|(svc, _)| started.is_none_or(|s| s.contains(*svc)))
+        .map(|(svc, items)| (svc.clone(), items.clone()))
+        .collect()
 }
 
 /// `baseline` without the elevated items of the services whose image
@@ -1379,17 +1412,79 @@ fn seeded_record(ctx: &BaselineCtx<'_, '_>, render: &Render) -> Result<Record, H
     ))
 }
 
-/// An admin run's record: the render's items replace the record's
-/// ([`admin_record`]). A record this helper cannot read is overwritten.
+/// An admin run's record: the render's items replace the record's for the
+/// services it deploys (`deployed`; `None`, every service) ([`admin_record`]).
+/// A record this helper cannot read is overwritten.
 fn record_admin_run(
     ctx: &BaselineCtx<'_, '_>,
     render: &Render,
+    deployed: Option<&BTreeSet<String>>,
     lock: &ExclusiveProjectLock<'_>,
 ) -> Result<(), HelperError> {
     let old = ctx.rt.baseline.read(lock.shared(), ctx.key)?.for_admin();
     let defined = ctx.defined(old.as_ref(), render)?;
-    let r = admin_record(ctx.o.project.name.as_str(), render, old.as_ref(), &defined);
+    let r = admin_record(
+        ctx.o.project.name.as_str(),
+        render,
+        old.as_ref(),
+        &defined,
+        deployed,
+    );
     ctx.rt.baseline.write(lock, ctx.key, &r)
+}
+
+/// The services a run deploys, when it names some: the named services for
+/// a run that starts only those ([`Starts::Named`], `started`), else the
+/// named services and every service they depend on
+/// ([`compose::dependency_closure`]: `up`, `rebuild`, `compose.build`, which
+/// builds with `--with-dependencies`). `None` for a run that names none: it
+/// deploys every service.
+fn deployed_services(
+    judge: Judge,
+    services: Option<&[crate::proto::types::ServiceName]>,
+    started: Option<&BTreeSet<String>>,
+    rendered: &[u8],
+) -> Result<Option<BTreeSet<String>>, HelperError> {
+    let Some(named) = services else {
+        return Ok(None);
+    };
+    match (judge, started) {
+        (Judge::Pin(_), Some(s)) => Ok(Some(s.clone())),
+        _ => compose::dependency_closure(rendered, named).map(Some),
+    }
+}
+
+/// What an admin's run records in the project's baseline.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Records {
+    /// Nothing.
+    Nothing,
+    /// The render's items of the services the run deploys
+    /// ([`deployed_services`]).
+    Deployed,
+}
+
+impl Records {
+    /// `compose.build` records what it builds: the render the run that
+    /// starts it deploys.
+    const BUILD: Self = Records::Deployed;
+    /// `compose.oneshot` records nothing. Its container is removed when the
+    /// command ends, so it deploys nothing that lasts, and the owner is
+    /// asked about the one-shot service's items only: recording the render
+    /// would establish every other service's items, and re-pin their
+    /// definitions, unasked. The server records the items the owner
+    /// approved for the one-shot (`compose.baseline_add`), and nothing else.
+    const ONESHOT: Self = Records::Nothing;
+
+    /// `compose.run`'s: `start` and `restart` run the containers that exist
+    /// and deploy no new content, so they record nothing; every other verb
+    /// that judges a render records what it deploys.
+    fn of_verb(v: ComposeVerb) -> Self {
+        match v {
+            ComposeVerb::Start | ComposeVerb::Restart => Records::Nothing,
+            _ => Records::Deployed,
+        }
+    }
 }
 
 /// `candidates` split into those of the services a run starts (`started`;
@@ -1701,6 +1796,82 @@ mod tests {
     use crate::compose::extract::{HostPath, ServiceFacts};
     use crate::proto::docker_ops::HostPathKind as K;
     use crate::proto::types::ServiceName;
+
+    /// What an admin's run records: a one-shot nothing (the owner was asked
+    /// about its own service only, HIGH-3), `start`/`restart` nothing, and a
+    /// deploying verb the services it deploys: the named ones and their
+    /// dependencies for `up web`, the named ones only for a `--no-deps` run,
+    /// every service for a whole-project run.
+    #[test]
+    fn an_admin_run_records_only_what_it_deploys() {
+        assert_eq!(Records::ONESHOT, Records::Nothing);
+        assert_eq!(Records::of_verb(ComposeVerb::Start), Records::Nothing);
+        assert_eq!(Records::of_verb(ComposeVerb::Restart), Records::Nothing);
+        assert_eq!(Records::of_verb(ComposeVerb::Up), Records::Deployed);
+        assert_eq!(Records::of_verb(ComposeVerb::Rebuild), Records::Deployed);
+        assert_eq!(Records::BUILD, Records::Deployed);
+
+        let rendered = br#"{"services": {
+            "web": {"depends_on": {"db": {"condition": "service_started"}}},
+            "db": {}, "other": {"privileged": true}}}"#;
+        let web = [ServiceName::parse("web").unwrap()];
+        let names = |s: Option<BTreeSet<String>>| s.map(|s| s.into_iter().collect::<Vec<_>>());
+        let closure = compose::dependency_closure(rendered, &web).unwrap();
+        assert_eq!(
+            names(
+                deployed_services(
+                    Judge::Pin(Starts::Closure),
+                    Some(&web),
+                    Some(&closure),
+                    rendered
+                )
+                .unwrap()
+            ),
+            Some(vec!["db".to_string(), "web".to_string()])
+        );
+        assert_eq!(
+            names(deployed_services(Judge::Predict, Some(&web), None, rendered).unwrap()),
+            Some(vec!["db".to_string(), "web".to_string()])
+        );
+        let named: BTreeSet<String> = ["web".to_string()].into();
+        assert_eq!(
+            names(
+                deployed_services(
+                    Judge::Pin(Starts::Named),
+                    Some(&web),
+                    Some(&named),
+                    rendered
+                )
+                .unwrap()
+            ),
+            Some(vec!["web".to_string()])
+        );
+        assert_eq!(
+            deployed_services(Judge::Pin(Starts::Closure), None, None, rendered).unwrap(),
+            None
+        );
+    }
+
+    /// A tenant run's image check covers only the services it starts: an
+    /// elevated service `up web` does not start, on a local or not yet
+    /// pulled tag, does not refuse the run (LOW-1). A whole-project run
+    /// checks every one.
+    #[test]
+    fn the_image_check_covers_only_the_services_a_run_starts() {
+        let pinned: BTreeMap<String, BTreeSet<Item>> = [
+            ("web".to_string(), [Item::Privileged].into()),
+            ("tool".to_string(), [Item::Privileged].into()),
+        ]
+        .into();
+        let web: BTreeSet<String> = ["web".to_string()].into();
+        assert_eq!(
+            started_only(&pinned, Some(&web))
+                .into_keys()
+                .collect::<Vec<_>>(),
+            ["web"]
+        );
+        assert_eq!(started_only(&pinned, None), pinned);
+    }
 
     fn judged(facts: &ServiceFacts, paths: &[HostPath]) -> bool {
         let app = ServiceName::parse("app").unwrap();

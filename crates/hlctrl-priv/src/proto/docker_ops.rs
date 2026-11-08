@@ -1687,10 +1687,38 @@ pub struct ConfigReport {
     /// Where the baseline the report judged with came from.
     #[serde(default)]
     pub baseline: BaselineSource,
+    /// Each rendered service (every profile enabled) and the services it
+    /// depends on: every `depends_on` edge, `required: false` ones included.
+    /// A run naming services also deploys what they depend on
+    /// ([`dependency_closure`]), and that is what its approval covers.
+    /// Omitted when the project did not render.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub depends_on: std::collections::BTreeMap<String, Vec<String>>,
     /// How many secret values (§8.2) were replaced by `<redacted>` in
     /// `error`, the paths and the items. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+}
+
+/// `services` and every service they depend on in `depends_on` (each
+/// service's dependencies, [`ConfigReport::depends_on`]), transitively: what
+/// a compose run naming `services` starts. A dependency `depends_on` does
+/// not list is kept by name.
+pub fn dependency_closure<'a>(
+    depends_on: &std::collections::BTreeMap<String, Vec<String>>,
+    services: impl IntoIterator<Item = &'a str>,
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut todo: Vec<String> = services.into_iter().map(str::to_string).collect();
+    while let Some(s) = todo.pop() {
+        if !out.insert(s.clone()) {
+            continue;
+        }
+        if let Some(deps) = depends_on.get(&s) {
+            todo.extend(deps.iter().cloned());
+        }
+    }
+    out
 }
 
 /// One out-of-scope item of a `compose.config` render.

@@ -761,13 +761,16 @@ fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperErr
 /// from another config than the one judged (§10.3 "Bind sources at every
 /// start"): a container of a rendered service (one of `services` when the
 /// run is limited to some; not a `compose run` one-off) whose
-/// `com.docker.compose.config-hash` label differs from the service's hash
-/// in `hashes`. A container of a service the render does not hold (a
-/// profile not enabled, an orphan) is one compose does not start, and is
-/// not listed. Reports are `stale_container`, kind `capability`, path
-/// `container:<name>`.
+/// `com.docker.compose.config-hash` label is none of the service's hashes
+/// in `hashes`. Each map is one rendering of the same files (the run's
+/// pinned render, and the render without the helper's pins, which an
+/// admin's run creates its containers from); a container matching any of
+/// them was created from the config judged. A container of a service no
+/// map holds (a profile not enabled, an orphan) is one compose does not
+/// start, and is not listed. Reports are `stale_container`, kind
+/// `capability`, path `container:<name>`.
 pub fn stale_containers(
-    hashes: &BTreeMap<String, String>,
+    hashes: &[&BTreeMap<String, String>],
     containers: &[docker::parse::ContainerHash],
     services: Option<&BTreeSet<String>>,
 ) -> Vec<HostPathReport> {
@@ -777,8 +780,11 @@ pub fn stale_containers(
         .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
         .filter(|c| services.is_none_or(|s| s.contains(&c.service)))
         .filter_map(|c| {
-            let want = hashes.get(&c.service)?;
-            (want != &c.config_hash).then(|| HostPathReport {
+            let wanted: Vec<&String> = hashes.iter().filter_map(|h| h.get(&c.service)).collect();
+            if wanted.is_empty() {
+                return None;
+            }
+            (!wanted.contains(&&c.config_hash)).then(|| HostPathReport {
                 service: Some(c.service.clone()),
                 kind: HostPathKind::Capability,
                 path: format!("container:{}", c.names),
@@ -803,18 +809,30 @@ pub fn dependency_closure(
     rendered: &[u8],
     services: &[crate::proto::types::ServiceName],
 ) -> Result<BTreeSet<String>, HelperError> {
-    let graph = parse_service_graph(rendered)?;
-    let mut out = BTreeSet::new();
-    let mut todo: Vec<String> = services.iter().map(|s| s.as_str().to_string()).collect();
-    while let Some(s) = todo.pop() {
-        if !out.insert(s.clone()) {
-            continue;
-        }
-        if let Some(n) = graph.get(&s) {
-            todo.extend(n.depends_on.iter().chain(&n.optional).cloned());
-        }
-    }
-    Ok(out)
+    Ok(crate::proto::docker_ops::dependency_closure(
+        &dependency_edges(rendered)?,
+        services
+            .iter()
+            .map(crate::proto::types::ServiceName::as_str),
+    ))
+}
+
+/// Each rendered service and every service it depends on directly, every
+/// `depends_on` edge counted, `required: false` ones included
+/// ([`crate::proto::docker_ops::ConfigReport::depends_on`]).
+///
+/// # Errors
+///
+/// `internal` for a render that does not parse.
+pub fn dependency_edges(rendered: &[u8]) -> Result<BTreeMap<String, Vec<String>>, HelperError> {
+    Ok(parse_service_graph(rendered)?
+        .into_iter()
+        .map(|(s, n)| {
+            let mut deps = n.depends_on;
+            deps.extend(n.optional);
+            (s, deps)
+        })
+        .collect())
 }
 
 /// One service of a [`ServiceGraph`].
@@ -1519,7 +1537,7 @@ mod tests {
             hashed("app", "True", "old"),
             hashed("gone", "False", "x"),
         ];
-        let got: Vec<(String, String)> = stale_containers(&hashes, &containers, None)
+        let got: Vec<(String, String)> = stale_containers(&[&hashes], &containers, None)
             .into_iter()
             .map(|r| (r.path, r.rule))
             .collect();
@@ -1531,9 +1549,34 @@ mod tests {
             )]
         );
         let app: BTreeSet<String> = ["app".to_string()].into();
-        assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
+        assert!(stale_containers(&[&hashes], &containers, Some(&app)).is_empty());
         assert!(parse_config_hashes("app\n").is_err());
         assert!(parse_config_hashes("app a b\n").is_err());
+    }
+
+    /// A container an admin's `up` created from the render without the
+    /// helper's pins is not stale to a tenant's run, which judges the pinned
+    /// render: either rendering of the same files is the config judged. One
+    /// matching neither is.
+    #[test]
+    fn a_container_from_the_unpinned_render_is_not_stale() {
+        let pinned = parse_config_hashes("app pinned\ndb same\n").unwrap();
+        let unpinned = parse_config_hashes("app tagged\ndb same\n").unwrap();
+        let containers = [
+            hashed("app", "False", "tagged"),
+            hashed("db", "False", "same"),
+        ];
+        assert_eq!(
+            stale_containers(&[&pinned], &containers, None).len(),
+            1,
+            "judged against the pinned render alone, the admin's container is stale"
+        );
+        assert!(stale_containers(&[&pinned, &unpinned], &containers, None).is_empty());
+        let other = [hashed("app", "False", "edited")];
+        assert_eq!(
+            stale_containers(&[&pinned, &unpinned], &other, None).len(),
+            1
+        );
     }
 
     /// `start <service>` starts what it depends on, transitively and
@@ -1558,7 +1601,7 @@ mod tests {
             hashed("vol", "False", "old"),
             hashed("other", "False", "old"),
         ];
-        let got: Vec<String> = stale_containers(&hashes, &containers, Some(&closure))
+        let got: Vec<String> = stale_containers(&[&hashes], &containers, Some(&closure))
             .into_iter()
             .map(|r| r.path)
             .collect();
