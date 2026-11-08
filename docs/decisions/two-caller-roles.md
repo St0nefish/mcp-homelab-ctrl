@@ -186,7 +186,10 @@ Per role:
   produced by no `build:`. So a tenant can update the image but can't swap a locally
   built one, or a different image, into the admin's `privileged` service. A writable bind over the
   project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
-  by the baseline or an allowance.
+  by the baseline or an allowance. Nor does the baseline admit a path that reaches
+  another project's `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,
+  `floor:scan_limit`) or a writable mount above another mount's source
+  (`writable_contains_mount`): those take a grant's `binds` with `secret_mounts`.
 - **Admin:** the pin doesn't apply. An admin's change to a service with an elevated item
   (an env var, a `build:` service) leaves that item established and asks nothing, and the
   admin's run records the new definition.

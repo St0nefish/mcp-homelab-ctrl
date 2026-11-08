@@ -22,6 +22,11 @@
 //!   `env_file`), is refused whatever the tenant holds, its baseline
 //!   included: a container that rewrites one changes what compose runs after
 //!   the check judged the file ([`strict_for_tenant`]);
+//! - the baseline never admits a path that reaches another project's
+//!   `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,
+//!   `floor:scan_limit`) or a writable mount above another mount's source
+//!   (`writable_contains_mount`); only `secret_mounts`, through the wide
+//!   trail, gets past them ([`strict_for_tenant`]);
 //! - nor is the host's `/run/secrets` (`floor:run_secrets`): only the
 //!   baseline admits it;
 //! - the docker-state class (`bind_classes: [docker_state]`) is the one way
@@ -128,15 +133,36 @@ fn never_by_item(rule: &BindRule) -> bool {
     )
 }
 
-/// The out-of-scope rules nothing admits for a tenant, neither its baseline
-/// nor its allowance: a writable mount over a file compose reads for the
-/// project. Compose reads those files once for the render the check judges
-/// and again for the verb, so a container that writes one runs config that
-/// was never judged.
+/// The out-of-scope rules the baseline never admits for a tenant, nor any
+/// allowance field by the item:
+///
+/// - a writable mount over a file compose reads for the project
+///   (`floor:project_file`, `writable_contains_compose_file`). Compose reads
+///   those files once for the render the check judges and again for the
+///   verb, so a container that writes one runs config that was never
+///   judged;
+/// - a path that reaches another project's `secrets/` (`floor:secret_dir`,
+///   `floor:foreign_secret`, `floor:scan_limit`): the baseline is per service
+///   and survives an image swap, so an admin's backup mount of the projects
+///   root would hand every project's secrets to the tenant's own code;
+/// - a writable mount above another mount's source
+///   (`writable_contains_mount`): the container could replace that source
+///   before docker mounts it again at the next start.
+///
+/// A mount the allowance admits by `binds` with `secret_mounts` is walked by
+/// its wide trail, which carries none of the secret checks it skips and no
+/// `writable_contains_mount`: that is the one way past them.
 pub(super) fn strict_for_tenant(rule: &BindRule) -> bool {
     matches!(
         rule,
-        BindRule::Fixed(Fixed::ProjectFile | Fixed::WritableContainsComposeFile)
+        BindRule::Fixed(
+            Fixed::ProjectFile
+                | Fixed::WritableContainsComposeFile
+                | Fixed::SecretDir
+                | Fixed::ForeignSecret
+                | Fixed::ScanLimit
+                | Fixed::WritableContainsMount
+        )
     )
 }
 

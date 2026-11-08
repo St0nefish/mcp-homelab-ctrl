@@ -3234,3 +3234,69 @@ fn a_strict_finding_is_not_hidden_behind_an_out_of_scope_one() {
     let m = matrix(&findings, &fs, &granted());
     expect(&m, &[ADMIN], &["floor:other_project"], &["symlink"]);
 }
+
+/// The baseline admits nothing that reaches another project's `secrets/`
+/// (`floor:secret_dir`, `floor:foreign_secret`, `floor:scan_limit`) nor a
+/// writable mount above another mount's source (`writable_contains_mount`),
+/// even when it holds every item of the check: an admin's backup mount of
+/// the projects root survives an image swap in the baseline, and must not
+/// hand every project's secrets to the tenant's own code. `secret_mounts`
+/// with `binds` still admits the whole pool, through the wide trail.
+#[test]
+fn the_baseline_admits_no_secret_reaching_or_mount_covering_path() {
+    let fs = fs();
+    let env = Env::web().secrets(&["/pool1/docker/db/secrets", "/pool4/apps/vault/secrets"]);
+    let paths = [
+        HostPath::new(KOPIA, K::VolumeBind, "/pool1/docker", true),
+        HostPath::new(APP, K::VolumeBind, "/pool4", true),
+        HostPath::new(APP, K::VolumeBind, "/pool3", true),
+        HostPath::new(APP, K::EnvFile, "../db/secrets/creds.env", true),
+        HostPath::new(APP, K::VolumeBind, "./data", false),
+        HostPath::new(Some("db"), K::VolumeBind, "./data/sub", true),
+    ];
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    // A baseline holding every out-of-scope item every entry names.
+    let mut services: BTreeMap<String, BTreeSet<crate::baseline::item::Item>> = BTreeMap::new();
+    for j in f.ordered() {
+        for c in std::iter::once(j.trail()).chain(j.wide()).flatten() {
+            if let Class::OutOfScope { item, .. } = c {
+                services
+                    .entry(j.service.clone().unwrap())
+                    .or_default()
+                    .insert(item.clone());
+            }
+        }
+    }
+    let baseline = Baseline::of(BTreeSet::new(), services);
+    let with = |a: Allowance| render(&decide(&f, &tenant(a), &baseline, &fs));
+    assert_eq!(
+        with(Allowance::default()),
+        [
+            "floor:secret_dir",
+            "floor:secret_dir",
+            "floor:scan_limit",
+            "floor:foreign_secret",
+            "writable_contains_mount",
+            LOCAL,
+        ]
+    );
+    // `secret_mounts` admits kopia's pool mount: its wide trail carries no
+    // secret check, so what is left on it (the bind itself) the baseline
+    // holds. The rest stands.
+    assert_eq!(
+        with(kopia_allowance()),
+        [
+            "ok:baseline",
+            "floor:secret_dir",
+            "floor:scan_limit",
+            "floor:foreign_secret",
+            "writable_contains_mount",
+            LOCAL,
+        ]
+    );
+    // An admin is admitted all of it.
+    assert_eq!(
+        render(&decide(&f, &admin(), &baseline, &fs)),
+        [ADMIN, ADMIN, ADMIN, ADMIN, ADMIN, LOCAL]
+    );
+}
