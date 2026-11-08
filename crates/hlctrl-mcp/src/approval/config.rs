@@ -20,6 +20,7 @@
 //!     self_target: ask
 //!     root_itself: ask
 //!     secret_delete: ask
+//!     dataset_props: ask
 //!     other: ask
 //! ```
 //!
@@ -228,6 +229,10 @@ pub struct Triggers {
     pub root_itself: Ask,
     /// `homelab_secret_delete`: every admin delete asks.
     pub secret_delete: Ask,
+    /// `homelab_dataset_create`: an admin's create that uses a property a tenant
+    /// could not set (the reserved `dredge:` namespace, an admin-only native
+    /// property, a wider `sharenfs`). A create of ordinary properties never asks.
+    pub dataset_props: Ask,
     /// Every other new out-of-scope compose item.
     pub other: Ask,
 }
@@ -243,6 +248,7 @@ impl Default for Triggers {
             self_target: Ask::Ask,
             root_itself: Ask::Ask,
             secret_delete: Ask::Ask,
+            dataset_props: Ask::Ask,
             other: Ask::Ask,
         }
     }
@@ -328,6 +334,7 @@ mod tests {
             t.self_target,
             t.root_itself,
             t.secret_delete,
+            t.dataset_props,
             t.other,
         ] {
             assert_eq!(ask, Ask::Ask);
@@ -340,7 +347,8 @@ mod tests {
             "gate: {default: approve_tool, honours_flag: [], clients: {cc-headless: link, \
              cc: elicitation}, pending_ttl: 90s, link_ttl: 1h, unavailable: refuse}\n\
              tools: {homelab_dataset_destroy: never, homelab_docker_exec: always}\n\
-             triggers: {new_network: any, new_bind: never, elevated: never, other: never}\n",
+             triggers: {new_network: any, new_bind: never, elevated: never, other: never, \
+             dataset_props: never}\n",
         )
         .unwrap();
         assert_eq!(a.gate.default, GateSetting::ApproveTool);
@@ -353,6 +361,7 @@ mod tests {
         assert_eq!(a.tool_mode("homelab_compose_remove"), ToolMode::Always);
         assert_eq!(a.triggers.other, Ask::Never);
         assert_eq!(a.triggers.exec_privileged, Ask::Ask);
+        assert_eq!(a.triggers.dataset_props, Ask::Never);
     }
 
     #[test]

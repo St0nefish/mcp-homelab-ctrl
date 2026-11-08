@@ -153,7 +153,7 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     // The rest hold the same rules for every caller (H5.1-H5.4, H5.10-H5.12).
     reg!(ZfsSnapshot, snapshot);
     reg!(ZfsHold, hold);
-    reg!(ZfsCreate, create);
+    reg!(role ZfsCreate, create);
     reg!(role ZfsSet, set);
     reg!(role ZfsInherit, inherit);
     reg!(ZfsShare, share);
@@ -980,6 +980,7 @@ fn create(
     env: &ZfsEnv,
     ctx: &mut CallContext<'_>,
     p: ZfsCreateParams,
+    caller: &Caller,
 ) -> Result<ZfsCreateResult, HelperError> {
     let rt = &env.rt;
     let d = p.dataset.name();
@@ -991,13 +992,20 @@ fn create(
         ));
     };
     dataset_check(rt, d, Operation::Mutate)?;
-    // A create's properties take the strictest caller's rule whoever asks:
-    // the admin's relaxations (H5.5-H5.7) belong to `zfs.set` and
-    // `zfs.inherit`, whose tools ask the owner's approval, and a create's
-    // tool does not. A mountpoint is given as `mountpoint`, planned there.
-    let strict = Caller::unasserted();
+    // A create's properties take the caller's rule, as `zfs.set`'s do: an
+    // admin's relaxations (H5.5-H5.7) reach a create, behind the approval its
+    // tool asks. A mountpoint is given as `mountpoint`, planned there, for
+    // every caller.
+    let mountpoint_prop = SetProp::Native(SetNative::Mountpoint);
+    if p.props.contains_key(&mountpoint_prop) {
+        return Err(schema(
+            "props",
+            "mountpoint is given as the `mountpoint` argument, which is planned beneath a policy \
+             root",
+        ));
+    }
     for k in p.props.keys() {
-        refuse_unsettable(k, d, &strict)?;
+        refuse_unsettable(k, d, caller)?;
     }
     if p.props.len() > CREATE_PROPS_MAX {
         return Err(schema(
@@ -1005,14 +1013,31 @@ fn create(
             format!("at most {CREATE_PROPS_MAX} properties"),
         ));
     }
+    // `readonly=on` is set once the dataset is mounted and its mountpoint
+    // directory has its owner and mode: a read-only mount takes neither.
+    let readonly = SetProp::Native(SetNative::Readonly);
+    let read_only_after = p.props.get(&readonly).is_some_and(|v| v == "on");
+    // A dataset that is not to be mounted (`canmount` off or noauto) has no
+    // mountpoint directory to finish.
+    let canmount = SetProp::Native(SetNative::Canmount);
+    let mounts = p.props.get(&canmount).is_none_or(|v| v == "on");
     let assigns = p
         .props
         .iter()
+        .filter(|(k, _)| !(read_only_after && **k == readonly))
         .map(|(k, v)| {
-            PropAssign::new_for(k.clone(), v, strict.kind())
+            PropAssign::new_for(k.clone(), v, caller.kind())
                 .map_err(|rule| schema("props", format!("{k}: {rule}")))
         })
         .collect::<Result<Vec<_>, _>>()?;
+    let read_only_assign = if read_only_after {
+        Some(
+            PropAssign::new_for(readonly, "on", caller.kind())
+                .map_err(|rule| schema("props", format!("readonly: {rule}")))?,
+        )
+    } else {
+        None
+    };
     let target = d.to_string();
     if let Some(m) = p.mode {
         validate_mode(m.bits(), true).map_err(|e| helper_error(e, &target))?;
@@ -1044,7 +1069,7 @@ fn create(
     let _scope = rt.locker.scope_rechecked(ctx, &mut compute)?;
     // Planned again under the keys: the emptiness check holds against every
     // writer that takes the project key.
-    let plan = target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?;
+    let plan = target_mount(rt, &zfs, &parent, d, p.mountpoint.as_ref())?.filter(|_| mounts);
     let attrs_asked = p.owner.is_some() || p.group.is_some() || p.mode.is_some();
     if plan.is_none() && attrs_asked {
         return Err(conflict(
@@ -1088,6 +1113,7 @@ fn create(
     }
 
     let Some(plan) = plan else {
+        set_read_only(&zfs, d, read_only_assign.as_ref()).map_err(|e| undo_create(&zfs, d, e))?;
         return Ok(ZfsCreateResult {
             dataset: p.dataset,
             mountpoint: None,
@@ -1104,7 +1130,11 @@ fn create(
         mount_created(&zfs, d).and_then(|()| finish_mount(env, d, &plan, &requested))
     } else {
         finish_mount(env, d, &plan, &requested)
-    };
+    }
+    .and_then(|after| {
+        set_read_only(&zfs, d, read_only_assign.as_ref())?;
+        Ok(after)
+    });
     match finished {
         Ok(after) => Ok(ZfsCreateResult {
             dataset: p.dataset,
@@ -1114,6 +1144,20 @@ fn create(
         }),
         Err(e) => Err(undo_create(&zfs, d, e)),
     }
+}
+
+/// Set `readonly=on` on the dataset this create made, once it is finished.
+/// The caller undoes the create when this fails.
+fn set_read_only(
+    zfs: &Zfs<'_>,
+    d: &DatasetName,
+    assign: Option<&PropAssign>,
+) -> Result<(), HelperError> {
+    let Some(assign) = assign else {
+        return Ok(());
+    };
+    zfs.run(&argv(args::set(zfs.zfs()?, assign, d))?)?;
+    Ok(())
 }
 
 /// `zfs create`'s exit-1 line for a dataset it made but could not share.

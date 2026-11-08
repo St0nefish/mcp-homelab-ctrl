@@ -998,8 +998,10 @@ pub enum NodeCmd {
         mode: Option<String>,
         /// A property to create it with, `name=value` (repeatable, at most
         /// 16): compression, recordsize, atime, relatime, quota, refquota,
-        /// reservation, refreservation, xattr, acltype, sharenfs, or
-        /// `ns:name`.
+        /// reservation, refreservation, xattr, acltype, sharenfs, readonly,
+        /// canmount, snapdir, copies, sync, primarycache, volsize, or `ns:name`
+        /// (the reserved `dredge:` namespace included), each value as
+        /// `dataset-set` checks it. `mountpoint` is the option above.
         #[arg(long = "prop")]
         props: Vec<String>,
         /// Why; recorded in the changelog.
@@ -3892,6 +3894,67 @@ mod tests {
         .await
         .unwrap();
         assert_eq!(out["after"]["value"], "off");
+    }
+
+    /// The CLI is the owner: a create takes the properties a tenant may not
+    /// (the `dredge:` namespace, the admin-only natives), asks nothing and
+    /// asks the helper as the admin it is; a mountpoint is no property.
+    #[tokio::test]
+    async fn dataset_create_takes_the_owners_relaxed_properties() {
+        let h = zfs_helper();
+        h.on::<ZfsCreate, _>(|p| {
+            Ok(ZfsCreateResult {
+                dataset: p.dataset.clone(),
+                mountpoint: Some("/pool/new".into()),
+                after: None,
+                warnings: vec![],
+            })
+        });
+        let out = run_cmd(
+            &h,
+            &[
+                "dataset-create",
+                "pool/new",
+                "--prop",
+                "dredge:ttl=30d",
+                "--prop",
+                "readonly=on",
+                "--prop",
+                "sharenfs=on",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["mountpoint"], "/pool/new");
+        let calls = h.calls_of(hlctrl_core::priv_client::proto::Method::ZfsCreate);
+        assert_eq!(calls.len(), 1);
+        assert_eq!(calls[0].params["role"], serde_json::json!("admin"));
+        assert_eq!(calls[0].params["props"]["dredge:ttl"], "30d");
+        assert_eq!(calls[0].params["props"]["readonly"], "on");
+        for bad in ["dredge:ttl=soon", "mountpoint=/x", "encryption=on"] {
+            let e = run_cmd(
+                &h,
+                &["dataset-create", "pool/new", "--prop", bad],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(
+                    e.downcast_ref::<HlError>(),
+                    Some(HlError::InvalidInput { .. })
+                ),
+                "{bad}: {e:?}"
+            );
+        }
+        assert_eq!(
+            h.calls_of(hlctrl_core::priv_client::proto::Method::ZfsCreate)
+                .len(),
+            1,
+            "{:?}",
+            h.methods()
+        );
     }
 
     #[tokio::test]

@@ -693,8 +693,9 @@ tool's mode asks:
   (project or root rules, never a `node` rule).
 - `homelab_dataset_create` / `_set` / `_share` — dataset changes from a
   closed property set (`_set` also returns a property to its inherited value);
-  `sharenfs` is in the set, with a closed option grammar, for the operator
-  only.
+  `sharenfs` is in the set, with a closed option grammar. The operator also
+  sets the reserved and admin-only properties, on `_set` and on `_create`,
+  behind approval (`_create` asks only when it gives one); a grant never does.
 - `homelab_sanoid_set` / `homelab_sanoid_remove` — edit or remove one
   dataset's section of the node's `sanoid.conf` over a closed key set, behind a
   sha256 compare-and-swap and a sanoid check of the candidate; approval-flagged

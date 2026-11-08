@@ -19,11 +19,12 @@ use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetProp, SnapshotName,
-    SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot,
-    ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams, ZfsRollback,
-    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
-    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
+    Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetNative, SetProp,
+    SnapshotName, SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ZfsDestroySnapshot, ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams,
+    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
+    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -284,13 +285,19 @@ impl CreateRequest {
             .map(|m| MountpointPath::parse(m).map_err(|e| invalid(e.to_string())))
             .transpose()?;
         let attrs = AttrRequest::parse(owner, group, mode)?.to_proto()?;
-        // A create's properties take a tenant's rule whoever asks, as the
-        // helper judges them: the owner's relaxations belong to
-        // `parse_set` for a set or inherit, whose tools ask approval.
+        // A create's properties take the caller's rule, as the helper judges
+        // them and as `parse_set` does for a set: an admin's relaxations
+        // reach a create too. A mountpoint is the `mountpoint` argument, for
+        // every caller: the helper plans it beneath a policy root.
         let props = props
             .iter()
-            .map(|(k, v)| parse_set(k, v, CallerKind::Tenant))
+            .map(|(k, v)| parse_set(k, v, caller.kind()))
             .collect::<Result<BTreeMap<_, _>>>()?;
+        if props.contains_key(&SetProp::Native(SetNative::Mountpoint)) {
+            return Err(invalid(
+                "mountpoint is given as the `mountpoint` argument, not as a property".to_string(),
+            ));
+        }
         Ok(Self {
             params: ZfsCreateParams {
                 role: caller.role_outside_projects(),
@@ -308,6 +315,24 @@ impl CreateRequest {
     /// The helper's params.
     pub fn params(&self) -> &ZfsCreateParams {
         &self.params
+    }
+
+    /// The properties of this create that a tenant could not set as they
+    /// are named: one the helper keeps from a tenant (an admin-only native
+    /// property, the reserved `dredge:` namespace) or a value only an admin's
+    /// grammar admits (a wider `sharenfs`). A create of none of them is an
+    /// ordinary one; each is what the admin's approval of a create is for
+    /// (trigger `dataset_props`).
+    pub fn relaxed_props(&self) -> Vec<String> {
+        self.params
+            .props
+            .iter()
+            .filter(|(prop, value)| {
+                !prop.settable_by(CallerKind::Tenant)
+                    || prop.check_value_for(value, CallerKind::Tenant).is_err()
+            })
+            .map(|(prop, value)| format!("{}={value}", prop.as_str()))
+            .collect()
     }
 }
 
@@ -680,8 +705,6 @@ mod tests {
             ("tank/app", None, None, None, vec![("mountpoint", "/x")]),
             ("tank/app", None, None, None, vec![("sharenfs", "rw=a b")]),
             ("tank/app", None, None, None, vec![("compression", "bogus")]),
-            ("tank/app", None, None, None, vec![("readonly", "on")]),
-            ("tank/app", None, None, None, vec![("sharenfs", "on")]),
         ] {
             let e = CreateRequest::parse(
                 dataset,
@@ -698,6 +721,60 @@ mod tests {
                 "{dataset} {mountpoint:?} {owner:?} {mode:?} {p:?}: {e:?}"
             );
         }
+    }
+
+    /// A create's properties take the caller's rule, as a set's do: an
+    /// admin's relaxations reach it, a tenant's request is refused them, and
+    /// a mountpoint is never a property.
+    #[test]
+    fn create_props_follow_the_callers_rule() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        let parse = |p: &[(&str, &str)], caller: CallerRole| {
+            CreateRequest::parse("tank/app", None, None, None, None, &props(p), caller)
+        };
+        let tenant = || CallerRole::Tenant(TenantAllowance::none());
+        let relaxed = [
+            ("dredge:ttl", "30d"),
+            ("readonly", "on"),
+            ("canmount", "off"),
+            ("copies", "2"),
+            ("sharenfs", "on"),
+            ("sharenfs", "rw=*.lan"),
+        ];
+        for (prop, value) in relaxed {
+            let req = parse(&[(prop, value)], CallerRole::Admin).unwrap();
+            assert_eq!(req.relaxed_props(), [format!("{prop}={value}")]);
+            // A tenant's `dredge:` property is left to the helper, whose `denied`
+            // names it; the rest is refused here.
+            if prop != "dredge:ttl" {
+                assert!(parse(&[(prop, value)], tenant()).is_err(), "{prop}={value}");
+            }
+        }
+        assert!(
+            parse(&[("dredge:ttl", "soon")], CallerRole::Admin).is_err(),
+            "a retention is a TTL"
+        );
+        // Ordinary properties, including a strict `sharenfs`, relax nothing.
+        let ordinary = &[
+            ("compression", "lz4"),
+            ("quota", "1000"),
+            ("com.example:note", "x"),
+            ("sharenfs", "rw=@10.0.0.0/8"),
+        ];
+        for caller in [CallerRole::Admin, tenant()] {
+            assert!(parse(ordinary, caller).unwrap().relaxed_props().is_empty());
+        }
+        // The mountpoint is its own argument, for every caller.
+        for caller in [CallerRole::Admin, tenant()] {
+            let e = parse(&[("mountpoint", "/x")], caller).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+        }
+        let req = parse(&[("readonly", "on")], CallerRole::Admin).unwrap();
+        assert_eq!(
+            req.params().role,
+            CallerRole::Admin.role_outside_projects(),
+            "the helper is asked as the admin it is"
+        );
     }
 
     #[test]

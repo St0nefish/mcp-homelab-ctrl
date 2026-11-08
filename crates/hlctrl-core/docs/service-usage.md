@@ -443,13 +443,18 @@ name, judged here.
     `canmount`, `snapdir`, `copies`, `sync`, `primarycache` and `volsize`, and a
     `sharenfs` that exports widely (`on`, a `/0` network, a host wildcard, IPv6).
     `homelab_dataset_rollback` and `homelab_snapshot_destroy` take any snapshot, not only
-    a `pre-` one. `homelab_dataset_create` takes only the tenant's property set, for
-    every caller: set the rest afterwards. `encryption` is never settable.
-  - **tenant:** the properties a grant may set; `pre-` snapshots only for a rollback or
-    a snapshot destroy; a `dredge:` property is refused (`reserved_property`).
+    a `pre-` one. `homelab_dataset_create` takes the same properties, with `mountpoint` as its own
+    argument; it asks approval only when the create gives a property a tenant could not
+    set (the `dredge:` properties, `readonly`, `canmount`, a wide `sharenfs`, ...), and a
+    create of ordinary properties runs unasked. `encryption` is never settable.
+  - **tenant:** the properties a grant may set, on a create as on a set (`compression`,
+    `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `xattr`, `acltype`); `pre-`
+    snapshots only for a rollback or a snapshot destroy; any other property, on a create
+    or a set, is refused (a `dredge:` one with `reserved_property`).
   - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
     `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
-    destroy, an unmount and a property change (`helper_integrity`).
+    destroy, an unmount and a property change, and a create whose mountpoint, given or
+    inherited, is where those files are is refused (`helper_integrity`).
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares
   enabled. `*.yml`/`*.yaml`, `*.json` and `*.toml`
