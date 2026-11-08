@@ -7691,7 +7691,8 @@ async fn main() -> anyhow::Result<()> {
             );
             // After the reconcile: a policy it synced may have given a node
             // its `update` section. Nodes update concurrently; none holds a
-            // lock while it waits.
+            // lock while it waits. Each updated node is reconciled again, so
+            // a sync its old helper was refused runs on the new one.
             let report = propagator.update_helpers().await;
             info!(
                 summary = %propagate::summary(&report.actions),

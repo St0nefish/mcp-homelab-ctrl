@@ -62,7 +62,11 @@
 //! policy has no `update` section has not opted in and is skipped. There is no
 //! update retry: a node not updated then (unreachable, or the update failed)
 //! stays as it is until the next server start or `hlctrl privileges
-//! --update`, and a failed update step never enters the retry set.
+//! --update`, and a failed update step never enters the retry set. Each
+//! node it updated is then reconciled again (`policy_sync` steps, the
+//! reconcile's replaced in the startup report): an older helper is refused
+//! a `policy.sync` whose schema changed since its release, so a node whose
+//! policy changed with the release converges in the same startup.
 //!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
@@ -592,11 +596,39 @@ impl Propagator {
     /// appended to the startup report `/healthz` serves, logged, and audited
     /// ([`HELPER_UPDATE_TOOL`]). A node that failed or was unreachable is not
     /// retried: it is updated at the next server start or by hand.
+    ///
+    /// Every node whose helper was updated is then reconciled again, under
+    /// the node-sync lock (`policy_sync` steps after the `helper_update`
+    /// ones, audited as the reconcile). An older helper may have been
+    /// refused the reconcile's `policy.sync` (an op whose schema changed
+    /// since its release is refused before it is sent,
+    /// `helper_schema_mismatch`); the updated one serves it, so the node's
+    /// policy converges in the same startup instead of waiting for the next
+    /// push. In the startup report each such node's new `policy_sync` step
+    /// replaces the reconcile's, and the retry set is updated from it.
     pub async fn update_helpers(&self) -> ApplyReport {
         let at = Utc::now();
         let mut actions = self.update_steps().await;
         actions.sort_by(|a, b| a.target.cmp(&b.target));
         self.record(HELPER_UPDATE_TOOL, &actions, None).await;
+        let updated: BTreeSet<String> = actions
+            .iter()
+            .filter(|s| s.action == "helper_update" && s.outcome == Outcome::Ok)
+            .filter_map(|s| s.target.clone())
+            .collect();
+        let resynced = if updated.is_empty() {
+            Vec::new()
+        } else {
+            let _nodes = self.node_sync.lock().await;
+            let steps = match self.reconcile_steps(Some(&updated)).await {
+                Ok(steps) => steps,
+                Err(inventory) => vec![inventory],
+            };
+            self.remember_failures(&steps);
+            steps
+        };
+        self.record(CONFIG_RECONCILE_TOOL, &resynced, None).await;
+        actions.extend(resynced);
         let report = ApplyReport {
             delivery: STARTUP_DELIVERY.to_string(),
             at,
@@ -612,6 +644,18 @@ impl Propagator {
             .get()
             .filter(|r| r.delivery == STARTUP_DELIVERY)
         {
+            // A node reconciled again after its update: its new step
+            // replaces the one the reconcile reported.
+            let resynced: BTreeSet<&str> = report
+                .actions
+                .iter()
+                .filter(|s| s.action == "policy_sync")
+                .filter_map(|s| s.target.as_deref())
+                .collect();
+            startup.actions.retain(|s| {
+                s.action != "policy_sync"
+                    || s.target.as_deref().is_none_or(|t| !resynced.contains(t))
+            });
             startup.actions.extend(report.actions.iter().cloned());
             startup.outcome = ApplyReport::overall(&startup.actions);
             self.last_apply.set(startup);
@@ -677,7 +721,7 @@ impl Propagator {
     /// that does not load is one `inventory` step, unless `steps` already
     /// reports it.
     async fn extend_with_reconcile(&self, steps: &mut Vec<StepReport>) {
-        match self.reconcile_steps().await {
+        match self.reconcile_steps(None).await {
             Ok(more) => steps.extend(more),
             Err(inventory) => {
                 if steps.iter().all(|s| s.action != "inventory") {
@@ -842,10 +886,14 @@ impl Propagator {
         })
     }
 
-    /// Compare every helper node's policy digest with its file in the clone
-    /// and sync the ones that differ; `Err` is the `inventory` step when the
-    /// inventory does not load.
-    async fn reconcile_steps(&self) -> Result<Vec<StepReport>, StepReport> {
+    /// Compare every helper node's policy digest (or, with `only`, every one
+    /// of those nodes) with its file in the clone and sync the ones that
+    /// differ; `Err` is the `inventory` step when the inventory does not
+    /// load.
+    async fn reconcile_steps(
+        &self,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<StepReport>, StepReport> {
         let mut steps = Vec::new();
         let mut checks = Vec::new();
         {
@@ -853,7 +901,11 @@ impl Propagator {
             let _guard = self.state_guard.read().await;
             let inv = Inventory::load(&self.cfg.inventory_path())
                 .map_err(|e| StepReport::from_error("inventory", None, &e))?;
-            let hosts: Vec<String> = inv.helper_nodes().map(|(n, _)| n.to_string()).collect();
+            let hosts: Vec<String> = inv
+                .helper_nodes()
+                .map(|(n, _)| n.to_string())
+                .filter(|n| only.is_none_or(|o| o.contains(n)))
+                .collect();
             for host in hosts {
                 match self.expected_digest(&host) {
                     Ok(expected) => match self.node_target(&inv, &host) {

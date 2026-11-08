@@ -1570,26 +1570,100 @@ mod helper_update {
         let steps: Vec<_> = report
             .actions
             .iter()
-            .map(|s| (s.target.clone().unwrap(), s.outcome))
+            .map(|s| (s.action, s.target.clone().unwrap(), s.outcome))
             .collect();
         assert_eq!(
             steps,
             [
-                ("box4".to_string(), Outcome::Ok),
-                ("vega".to_string(), Outcome::Ok)
+                ("helper_update", "box4".to_string(), Outcome::Ok),
+                ("helper_update", "vega".to_string(), Outcome::Ok),
+                // Each updated node is reconciled again: box4 is in sync,
+                // vega still has no policy file.
+                ("policy_sync", "box4".to_string(), Outcome::Skipped),
+                ("policy_sync", "vega".to_string(), Outcome::Failed),
             ],
             "the helper-less node is not contacted"
         );
         assert_eq!(update_hosts(&h), ["box4-host", "vega-host"]);
-        assert!(report.actions.iter().all(|s| s.action == "helper_update"));
         assert!(!p.retry_set().contains("box4"));
 
+        // The startup report: the reconcile's policy_sync steps replaced by
+        // the ones after the update, one per node.
         let last = p.last_apply().get().unwrap();
         assert_eq!(last.delivery, STARTUP_DELIVERY);
         assert_eq!(
             last.actions.len(),
-            startup.actions.len() + report.actions.len()
+            startup.actions.len() + report.actions.len() - 2
         );
+        for host in ["box4", "vega"] {
+            let syncs = last
+                .actions
+                .iter()
+                .filter(|s| s.action == "policy_sync" && s.target.as_deref() == Some(host))
+                .count();
+            assert_eq!(syncs, 1, "{host}: {:#?}", last.actions);
+        }
+    }
+
+    /// The digests of a helper released before this build: `policy.sync`'s
+    /// result and a role-carrying op's params differ, as 0.3.32's do, while
+    /// `meta.hello`, `helper.update` and `helper.update_status` match.
+    fn old_digests() -> std::collections::BTreeMap<String, hlctrl_priv::proto::digest::OpDigest> {
+        let mut d = hlctrl_priv::proto::digest::op_digests().clone();
+        d.get_mut(Method::PolicySync.as_str()).unwrap().result = "0".repeat(64);
+        d.get_mut(Method::ComposeRun.as_str()).unwrap().params = "0".repeat(64);
+        d
+    }
+
+    /// An old helper (old digests) whose policy differs from the repo's: the
+    /// startup reconcile's `policy.sync` is refused before it is sent, the
+    /// update still runs, and the sync follows on the updated helper in the
+    /// same startup.
+    #[tokio::test]
+    async fn an_old_helper_refused_the_sync_is_updated_then_synced() {
+        let repo = Repo::new();
+        let want = file_digest(BOX4_POLICY.as_bytes());
+        let h = helper_syncing_to(&want);
+        h.with_policy(policy_with_digest("sha256:stale"));
+        h.with_helper_version("0.1.0");
+        h.with_op_digests(old_digests());
+        let flip = h.clone();
+        h.on::<HelperUpdate, _>(move |_| {
+            // The new binary: the target version and this build's digests.
+            flip.with_helper_version("0.2.0");
+            flip.with_op_digests(hlctrl_priv::proto::digest::op_digests().clone());
+            Ok(installed(Platform::Debian, UpdateAction::Installed))
+        });
+        let p = updating(&repo, &h);
+
+        let startup = p.reconcile().await;
+        let refused = step(&startup.actions, "policy_sync", Some("box4"));
+        assert_eq!(refused.outcome, Outcome::Failed, "{refused:?}");
+        assert_eq!(refused.error.as_deref(), Some("helper_schema_mismatch"));
+        assert!(h.calls_of(Method::PolicySync).is_empty(), "refused unsent");
+        assert!(p.retry_set().contains("box4"));
+
+        let report = p.update_helpers().await;
+        let update = step(&report.actions, "helper_update", Some("box4"));
+        assert_eq!(update.outcome, Outcome::Ok, "{update:?}");
+        let sync = step(&report.actions, "policy_sync", Some("box4"));
+        assert_eq!(sync.outcome, Outcome::Ok, "{sync:?}");
+        assert_eq!(sync.digest.as_deref(), Some(want.as_str()));
+        assert_eq!(hosts_synced(&h), ["box4-host"]);
+        // The sync came after the update.
+        let order: Vec<Method> = h
+            .calls()
+            .into_iter()
+            .filter(|c| c.host == "box4-host")
+            .map(|c| c.method)
+            .filter(|m| matches!(m, Method::HelperUpdate | Method::PolicySync))
+            .collect();
+        assert_eq!(order, [Method::HelperUpdate, Method::PolicySync]);
+        assert!(!p.retry_set().contains("box4"), "{:?}", p.retry_set());
+
+        let last = p.last_apply().get().unwrap();
+        let box4 = step(&last.actions, "policy_sync", Some("box4"));
+        assert_eq!(box4.outcome, Outcome::Ok, "the refused step is replaced");
     }
 
     #[tokio::test]
@@ -1795,7 +1869,16 @@ mod helper_update {
         });
         let p = updating(&repo, &h);
         let report = p.update_helpers().await;
-        assert_eq!(report.outcome, Outcome::Ok, "{:#?}", report.actions);
+        // The update steps; the reconcile after them is tested on its own.
+        assert!(
+            report
+                .actions
+                .iter()
+                .filter(|s| s.action == "helper_update")
+                .all(|s| s.outcome == Outcome::Ok),
+            "{:#?}",
+            report.actions
+        );
         assert_eq!(
             step(&report.actions, "helper_update", Some("box4")).outcome,
             Outcome::Ok

@@ -6655,7 +6655,11 @@ the status code. Any other method gets axum's 405. Body:
   server's version; each node adds one `helper_update` step (`target` is the
   node) to the startup report, and only while it is still the last apply. A
   node whose policy has no `update` section, or whose helper predates
-  `helper.update`, is `skipped` with no `error`.
+  `helper.update`, is `skipped` with no `error`. Each node whose update is
+  `ok` is then compared and synced again, and its new `policy_sync` step
+  replaces the reconcile's in the startup report (a helper too old for this
+  server's `policy.sync` is refused it with `helper_schema_mismatch` before
+  its update, and synced after).
   `outcome` is `ok` when every step was `ok` or `skipped`. A node step is
   `unreachable` when the node could not be reached, or when the connection
   was lost after the request was sent (whether the node applied it is then

@@ -276,7 +276,9 @@ On every managed node:
   helper that is older than its own version, so a server release brings its nodes with it;
   a node whose policy has no `update` section has not opted in and is skipped, as is a
   helper that predates `helper.update` (bootstrapped with `update-binary.sh`). Results are
-  in the startup report of `/healthz`. There is no update retry: a node not
+  in the startup report of `/healthz`. Each node it updated is then reconciled again, so a
+  `policy.sync` the old helper refused (an op whose schema changed is refused before it is
+  sent) runs on the new one in the same startup. There is no update retry: a node not
   updated at startup (unreachable, or the update failed) is updated at the next server start
   or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
   remains the way to update a helper that predates the op.
