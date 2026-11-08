@@ -1003,7 +1003,10 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   container, its own values of the env names those files assign.
 - **Which set.** An op on a project: that project's, and for the admin every
   `env_file` its compose files name in another directory's `secrets/`
-  (`Secrets::compose_read`). An op on a container: its compose project's,
+  (`Secrets::compose_read`); for a tenant, of each such file its raw compose
+  files name, what the project's containers hold (`Secrets::compose_delivered`,
+  the env-file half of `Secrets::delivered`: a second line, since the
+  tenant's pre-check refuses such a file before compose reads it). An op on a container: its compose project's,
   with what the container gets from another directory's `secrets/` that an
   admin wired in (`Secrets::delivered`: everything its mounts reach, a
   `secrets:` or `configs:` `file:` among them; of each `env_file` its

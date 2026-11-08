@@ -3747,8 +3747,10 @@ the tag. Any of these refuses the operation before compose runs.
   JSON-escaped form the baseline store keeps an unjudged key's value in. For
   an operator the set also holds every `env_file` the compose files name in
   another directory's `secrets/` (compose's own errors can quote a line of
-  one); a grant's compose files are its own to write, so nothing is added
-  for it. The CLI shows the scrubbed
+  one). A grant's compose files are its own to write, so of such a file its
+  set holds only what the project's containers hold, as for `homelab_logs`
+  (naming a file adds none of its other values); its compose check refuses
+  the file before compose reads it in any case. The CLI shows the scrubbed
   output. A project whose set cannot be established (an entry directly in a
   `secrets` directory unreadable, more than 16 MiB of values) is refused before
   compose runs. Best-effort against re-encoded output.

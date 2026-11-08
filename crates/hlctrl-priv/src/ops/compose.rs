@@ -136,8 +136,10 @@ pub const ADMIN_ONLY: &str = "admin_only";
 /// The project's whole secret set (§8.2) for `caller`, built before
 /// anything runs: an op whose output cannot be scrubbed does not run. For
 /// the admin it also holds what the compose files name to be read from
-/// another directory's `secrets/` ([`Secrets::compose_read`]).
-fn project_set(
+/// another directory's `secrets/` ([`Secrets::compose_read`]); for a
+/// tenant, what the project's containers hold from those files
+/// ([`Secrets::compose_delivered`]).
+pub(super) fn project_set(
     rt: &Runtime,
     caller: &Caller,
     project: &ProjectName,
@@ -153,7 +155,10 @@ fn project_secrets(
 ) -> Result<Secrets, HelperError> {
     let mut secrets = Secrets::for_project(rt, caller, project)?;
     match compose::open(rt, project) {
-        Ok(o) => secrets.merge_lenient(Secrets::compose_read(rt, caller, &o)),
+        Ok(o) => {
+            secrets.merge_lenient(Secrets::compose_read(rt, caller, &o));
+            secrets.merge_lenient(Secrets::compose_delivered(rt, caller, &o));
+        }
         Err(e) if e.kind == ErrorKind::NotFound => {}
         Err(e) => return Err(e),
     }

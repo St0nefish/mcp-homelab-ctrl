@@ -1345,6 +1345,53 @@ fn values_delivered_from_another_projects_secrets_are_scrubbed() {
     }
 }
 
+/// A tenant's compose ops scrub what the project's containers hold from a
+/// foreign `env_file` its compose files name, as an op on one of them does,
+/// though the tenant's pre-check refuses the file before compose reads it:
+/// a second line. A value of the file no container holds is not added (no
+/// oracle); with no container, nothing is.
+#[test]
+fn a_tenants_compose_set_holds_what_its_containers_hold_from_a_foreign_env_file() {
+    let Some(fx) = Fx::new() else { return };
+    foreign_secrets(&fx);
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "services:\n  web:\n    image: nginx\n    env_file: ../db/secrets/db.env\n",
+    )
+    .unwrap();
+    set_detail(&fx, &["DB_PASSWORD=foreign-pw-1", "A=1"], json!([]));
+    let web = ProjectName::parse("web").unwrap();
+    let tenant: crate::proto::role::Role = serde_json::from_value(web_tenant()).unwrap();
+    let set =
+        crate::ops::compose::project_set(&fx.rt, &crate::ops::caller::Caller::of(&tenant), &web)
+            .unwrap();
+    assert_eq!(
+        set.scrub_str("pw foreign-pw-1 user dbadmin1"),
+        "pw <redacted> user dbadmin1"
+    );
+    // The tenant's ops are refused before compose reads the file, and none
+    // returns the value.
+    std::fs::write(fx.path("fx/run.out"), "pw foreign-pw-1\n").unwrap();
+    let (out, err, r) = fx.call_in(
+        "compose.run",
+        as_role(json!({"project": "web", "verb": "down"}), &web_tenant()),
+        None,
+    );
+    let all = format!(
+        "{} {} {r}",
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap()
+    );
+    assert!(!all.contains("foreign-pw-1"), "{all}");
+    assert_eq!(r["error"]["data"]["kind"], "bind_denied", "{r}");
+    // With no container of the project, nothing is added.
+    std::fs::write(fx.path("fx/ps.out"), "").unwrap();
+    let set =
+        crate::ops::compose::project_set(&fx.rt, &crate::ops::caller::Caller::of(&tenant), &web)
+            .unwrap();
+    assert_eq!(set.scrub_str("pw foreign-pw-1"), "pw foreign-pw-1");
+}
+
 /// The compose files are the caller's to write: a foreign `env_file` the
 /// container does not get adds none of its values to the set, so a tenant
 /// cannot test a guess against another project's secrets by naming one.

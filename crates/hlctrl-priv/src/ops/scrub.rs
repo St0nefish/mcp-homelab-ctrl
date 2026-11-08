@@ -18,7 +18,10 @@
 //!   report or the baseline store holds inside a JSON text
 //!   (`crate::proto::digest::canonical_json`) is matched too.
 //!
-//! An op on a project uses that project's set ([`Secrets::for_project`]); an
+//! An op on a project uses that project's set ([`Secrets::for_project`]),
+//! with the foreign env files compose reads: in full for the admin
+//! ([`Secrets::compose_read`]), what the project's containers hold of them
+//! for a tenant ([`Secrets::compose_delivered`]); an
 //! op on a container, its compose project's ([`Secrets::delivered`] adds
 //! what the container gets from another directory's `secrets/`), or the
 //! node-wide set when it has none; a `file.read`, the set of the project
@@ -420,21 +423,42 @@ impl Secrets {
             let s = Self::reached(rt, m, false);
             out.merge_capped(s, m);
         }
-        let what = format!("the env files of project {project}");
-        let sources = match crate::compose::open(rt, project) {
-            Ok(o) => crate::compose::env_sources(rt, &o),
-            Err(e) if e.kind == ErrorKind::NotFound => Ok(Vec::new()),
-            Err(e) => Err(e),
-        };
-        let sources = match sources {
-            Ok(s) => s,
+        let opened = match crate::compose::open(rt, project) {
+            Ok(o) => o,
+            Err(e) if e.kind == ErrorKind::NotFound => return out,
             Err(e) => {
-                out.merge(Self::skipped(&what, e));
+                out.merge(Self::skipped(
+                    &format!("the env files of project {project}"),
+                    e,
+                ));
                 return out;
             }
         };
-        let held: BTreeSet<&[u8]> = env
+        match crate::compose::env_sources(rt, &opened) {
+            Ok(sources) => out.merge(Self::held_from_env_files(rt, sources, &[env])),
+            Err(e) => out.merge(Self::skipped(
+                &format!("the env files of project {project}"),
+                e,
+            )),
+        }
+        out
+    }
+
+    /// Of each of `sources` (the `env_file`, include `env_file` and `.env`
+    /// files a project's compose files name, [`crate::compose::env_sources`])
+    /// that lies in another directory's `secrets/`, what the containers
+    /// whose env is `envs` hold: their own values of the names the file
+    /// assigns, and the file's values one of them holds. Never a value no
+    /// container holds.
+    fn held_from_env_files(
+        rt: &Runtime,
+        sources: Vec<(NormPath, HostPathKind)>,
+        envs: &[&[EnvVar]],
+    ) -> Self {
+        let mut out = Self::empty();
+        let held: BTreeSet<&[u8]> = envs
             .iter()
+            .flat_map(|env| env.iter())
             .filter(|e| !e.truncated && !e.withheld)
             .map(|e| e.value.as_bytes())
             .collect();
@@ -454,7 +478,8 @@ impl Secrets {
             };
             if let Some(names) = &kept.names {
                 kept.values.extend(
-                    env.iter()
+                    envs.iter()
+                        .flat_map(|env| env.iter())
                         .filter(|e| names.contains(e.name.as_str()))
                         .map(|e| e.value.clone().into_bytes()),
                 );
@@ -462,6 +487,54 @@ impl Secrets {
             out.merge_capped(kept, &path.to_string());
         }
         out
+    }
+
+    /// For a tenant's compose ops on the project `o` opened: what its
+    /// containers (every one compose labels with the project, stopped and
+    /// one-off ones included) hold from the foreign env files its raw
+    /// compose files name ([`crate::compose::raw_env_sources`],
+    /// [`Self::held_from_env_files`]), as [`Self::delivered`] adds for an op
+    /// on one of them, so compose's own output and errors cannot quote one
+    /// either. The tenant's pre-check refuses a foreign env file
+    /// (`floor:foreign_secret`, `secrets_interpolation`) and an interpolated
+    /// one (`interpolated`) before compose reads it, so this is a second
+    /// line; nothing is rendered for it. The admin's compose ops get those
+    /// files in full ([`Self::compose_read`]), which holds all of this, so
+    /// nothing is added for the admin. A container that is gone by its
+    /// inspect is skipped; any other failure leaves the values incomplete,
+    /// which the compose ops refuse ([`Self::strict`]).
+    pub fn compose_delivered(
+        rt: &Runtime,
+        caller: &Caller,
+        o: &crate::compose::Opened<'_>,
+    ) -> Self {
+        if matches!(caller, Caller::Admin) {
+            return Self::empty();
+        }
+        let sources = crate::compose::raw_env_sources(o).0;
+        if sources.is_empty() {
+            return Self::empty();
+        }
+        let project = &o.project.name;
+        let what = format!("the containers of project {project}");
+        let filter = crate::docker::args::LabelFilter::Project(project.clone());
+        let rows = match crate::docker::ps(&rt.programs, Some(&filter), true) {
+            Ok(rows) => rows,
+            Err(e) => return Self::skipped(&what, e),
+        };
+        let mut envs = Vec::new();
+        for row in rows
+            .iter()
+            .filter(|r| r.row.project.as_deref() == Some(project.as_str()))
+        {
+            match crate::docker::inspect_detail(&rt.programs, &row.id) {
+                Ok(d) => envs.push(d.env),
+                Err(e) if e.kind == ErrorKind::NotFound => {}
+                Err(e) => return Self::skipped(&what, e),
+            }
+        }
+        let envs: Vec<&[EnvVar]> = envs.iter().map(Vec::as_slice).collect();
+        Self::held_from_env_files(rt, sources, &envs)
     }
 
     /// What the paths of a render that passed the bind check for this run
