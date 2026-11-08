@@ -407,8 +407,7 @@ Grant field `exec_privileged`:
 - **The live-stack audit** (`/home/user/handoff-live-stack-audit.md`): what the real nodes
   use, to check the floor, `shared` and the elevated set.
 - **The 0.4.0 release is abandoned** and will not be cut. This work lands before the next
-  release, and the upgrade record (`security-review-upgrade-steps.md`) is rewritten for the
-  combined change.
+  release; the upgrade record for the combined change is `two-caller-roles-upgrade.md`.
 
 Settled with the owner on 2026-11-07:
 

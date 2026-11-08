@@ -1,3 +1,5 @@
+> **Superseded** by [`two-caller-roles-upgrade.md`](two-caller-roles-upgrade.md): 0.4.0 was never released, and the node-policy allowlists below are retired.
+
 # Security review: upgrade steps for an existing deployment
 
 > **Point-in-time record.** The manual steps an existing deployment needs when it

@@ -124,7 +124,7 @@ the owner needs neither a config edit nor ssh to get past it.
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
   `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
-  infra-issue commands, `storage`, `usage`, `changelog`); each tool's *CLI* paragraph
+  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`); each tool's *CLI* paragraph
   in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
@@ -153,9 +153,13 @@ the owner needs neither a config edit nor ssh to get past it.
   for the tool inventory (naming, auth tiers, error model). Besides operator
   sessions (OAuth), it serves scoped grant tokens (`hlg_`, route `/mcp/grant`,
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
-  one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
-  an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  one choke point (`authz`, `ops`, `grants`), with per-grant approval flags,
+  per-rule compose allowances (resolved into the tenant role in `role`) and an
+  audit log. An operator's calls are approved as the server decides
+  (`approval`: gate per session, per-tool modes, content triggers); a grant is
+  never asked. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
+  (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the config clone, which it holds read-only
   (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
   serves both repos, each with its own secret: a config-repo push is applied
@@ -325,8 +329,9 @@ on both edges; each renders it for its reader.
   `hlctrl_core::line`, and only on the terminal sinks: `-o json` and MCP results carry the
   data as it is.
 - **What legitimately differs is the edge, not the capability:** the MCP
-  tool's auth tier, grant op key and approval flag; the CLI's typed-path
-  confirmation, `--yes` and table rendering. Surfaces that exist for only one
+  tool's auth tier, grant op key and approval mode; the CLI's typed
+  confirmation (only on the irreversible `dataset-destroy`, `dataset-rollback`
+  and `snapshot-destroy`), `--yes` and table rendering. Surfaces that exist for only one
   ingress by nature (OAuth sessions and grants are MCP; the TUI and config/state
   sync are CLI) are the exception, and a PR that adds a one-sided capability
   says why in its description.
