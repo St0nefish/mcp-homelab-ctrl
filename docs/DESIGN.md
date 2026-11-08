@@ -1154,10 +1154,11 @@ the OAuth `client_id` is the only client identity Authelia vouches for.
   must digest to what was approved (`approval_stale` otherwise).
 - **`link`:** the server's own approval page, which needs an OIDC login the
   server does not have yet: until it is built, a `link` session has no
-  usable gate, and `approval.gate.unavailable` decides its calls: `allow`
-  (default) runs them unasked, audited `no_gate_available` and warned in the
-  result (`approval_warning`); `refuse` answers `approval_unavailable`,
-  naming the setting to change.
+  usable gate, and `approval.gate.unavailable` decides its calls by why
+  they ask (`dynamic` for a trigger's call, default `allow`; `always` for a
+  call of an `always` tool, default `refuse`): `allow` runs them unasked,
+  audited `no_gate_available` and warned in the result (`approval_warning`);
+  `refuse` answers `approval_unavailable`, naming the setting to change.
 
 **One call, one prompt.** A call's gate points gather their reasons into one
 request (`approval::CallCtx`): the target resolution runs gathering
@@ -1561,7 +1562,7 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate (form elicitation, or `approval_required` + `homelab_approve`; the `link` page is not built, and a session with no usable gate runs unasked with a warning or is refused, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate (form elicitation, or `approval_required` + `homelab_approve`; the `link` page is not built, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval. Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |

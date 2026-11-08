@@ -27679,9 +27679,10 @@ nodes:
             /// a Claude Code session (elicitation chosen by auto, name in
             /// honours_flag) runs it unasked, flagged; another elicitation
             /// client is asked; a forced elicitation gate asks even Claude
-            /// Code; a client with no gate runs it unasked, warned, under the
-            /// default `unavailable: allow`, and gets approval_unavailable
-            /// naming the setting under `refuse`.
+            /// Code; a client with no gate is refused approval_unavailable
+            /// under the default `unavailable.always: refuse` (D17), naming
+            /// the setting, and runs it unasked, warned, under
+            /// `always: allow` (or the D13 scalar `allow`).
             #[tokio::test]
             async fn an_always_tool_is_gated_unless_the_client_asks_on_the_flag() {
                 let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
@@ -27725,26 +27726,69 @@ nodes:
                 assert_eq!(out["error"], "approval_declined", "{out}");
                 assert_eq!(cc_shown.lock().unwrap().len(), 1);
 
-                set(&mut server, "approval: {tools: {homelab_usage: always}}");
-                let c = connect(&server, oauth("me"), Client::new("other", false)).await;
-                let out = call(&c, "homelab_usage", usage.clone()).await;
-                assert!(ok(&out), "{out}");
-                let warning = out["approval_warning"].as_str().expect("warned");
-                assert!(warning.contains("approval.gate.unavailable"), "{warning}");
-                assert!(warning.contains("link_unavailable"), "{warning}");
-
-                set(
-                    &mut server,
+                for yaml in [
+                    "approval: {tools: {homelab_usage: always}}",
                     "approval: {gate: {unavailable: refuse}, tools: {homelab_usage: always}}",
-                );
+                    "approval: {gate: {unavailable: {dynamic: allow}}, \
+                     tools: {homelab_usage: always}}",
+                ] {
+                    set(&mut server, yaml);
+                    let c = connect(&server, oauth("me"), Client::new("other", false)).await;
+                    let tools = c.list_all_tools().await.unwrap();
+                    assert_eq!(flagged(&tools, "homelab_usage"), Some(false), "{yaml}");
+                    let out = call(&c, "homelab_usage", usage.clone()).await;
+                    assert_eq!(out["error"], "approval_unavailable", "{yaml}: {out}");
+                    assert_eq!(out["reason"], "link_unavailable");
+                    assert_eq!(
+                        out["config"],
+                        "approval.gate.clients.cc or approval.gate.default"
+                    );
+                    let message = out["message"].as_str().unwrap();
+                    assert!(
+                        message.contains("approval.gate.unavailable.always"),
+                        "{message}"
+                    );
+                }
+
+                for yaml in [
+                    "approval: {gate: {unavailable: {always: allow}}, \
+                     tools: {homelab_usage: always}}",
+                    "approval: {gate: {unavailable: allow}, tools: {homelab_usage: always}}",
+                ] {
+                    set(&mut server, yaml);
+                    let c = connect(&server, oauth("me"), Client::new("other", false)).await;
+                    let out = call(&c, "homelab_usage", usage.clone()).await;
+                    assert!(ok(&out), "{yaml}: {out}");
+                    let warning = out["approval_warning"].as_str().expect("warned");
+                    assert!(
+                        warning.contains("approval.gate.unavailable.always"),
+                        "{warning}"
+                    );
+                    assert!(warning.contains("link_unavailable"), "{warning}");
+                }
+            }
+
+            /// MED-A (D17): with no usable gate, an `always` tool that is
+            /// irreversible (`homelab_snapshot_destroy`) is refused by
+            /// default, and nothing reaches the helper.
+            #[tokio::test]
+            async fn an_irreversible_always_tool_is_refused_without_a_gate() {
+                let (_d, server, h) = privileged_exec_server().await;
                 let c = connect(&server, oauth("me"), Client::new("other", false)).await;
-                let out = call(&c, "homelab_usage", usage.clone()).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_snapshot_destroy"), Some(false));
+                let before = h.calls().len();
+                let out = call(
+                    &c,
+                    "homelab_snapshot_destroy",
+                    json!({"node": "box1", "snapshot": "tank/a@s1", "reason": "test"}),
+                )
+                .await;
                 assert_eq!(out["error"], "approval_unavailable", "{out}");
                 assert_eq!(out["reason"], "link_unavailable");
-                assert_eq!(
-                    out["config"],
-                    "approval.gate.clients.cc or approval.gate.default"
-                );
+                assert_eq!(h.calls().len(), before, "nothing reached the helper");
+                let rows = approval_rows(&server).await;
+                assert_eq!(rows.last().unwrap().1, "deny", "{rows:?}");
             }
 
             /// The approval rows' `reasons`, oldest first.
@@ -27832,12 +27876,13 @@ nodes:
                 assert_eq!(runs(&h), 1);
             }
 
-            /// U3 (D13): with no usable gate (a client without elicitation
-            /// outside honours_flag: `link`, not served; a static token:
-            /// `no_subject`) the default `approval.gate.unavailable: allow`
-            /// runs the call unasked: a `no_gate_available` row lists the
-            /// reasons and the result warns, naming the key. `refuse` answers
-            /// approval_unavailable, as before.
+            /// U3 (D13, D17): with no usable gate (a client without
+            /// elicitation outside honours_flag: `link`, not served; a static
+            /// token: `no_subject`) a trigger's call (here `exec_privileged`)
+            /// runs unasked under the default
+            /// `approval.gate.unavailable.dynamic: allow`: a
+            /// `no_gate_available` row lists the reasons and the result warns,
+            /// naming the key. `refuse` answers approval_unavailable.
             #[tokio::test]
             async fn no_usable_gate_runs_warned_or_refuses_by_config() {
                 let static_token = Principal::Operator {
@@ -27857,7 +27902,10 @@ nodes:
                     assert_eq!(execs(&h).len(), 1);
                     let warning = out["approval_warning"].as_str().expect("warned");
                     assert!(warning.contains("not asked"), "{warning}");
-                    assert!(warning.contains("approval.gate.unavailable"), "{warning}");
+                    assert!(
+                        warning.contains("approval.gate.unavailable.dynamic"),
+                        "{warning}"
+                    );
                     assert!(warning.contains(why), "{warning}");
                     assert!(warning.contains("exec_privileged"), "{warning}");
                     let rows = approval_rows(&server).await;

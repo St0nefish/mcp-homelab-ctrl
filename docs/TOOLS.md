@@ -280,15 +280,23 @@ and disagree resolve to `required`.
     `link` session has no usable gate; nor has a `link` session without an
     OAuth subject (the static token, the unauthenticated mode).
   - **No usable gate.** `approval.gate.unavailable` (§Configuration) decides
-    a call that needs approval in a session with no usable gate. `allow`
-    (default): the call runs unasked; its audit row (op `approval`, decision
+    a call that needs approval in a session with no usable gate, by why it
+    asks: `always` decides a call whose reasons include its tool's `always`
+    mode, `dynamic` one that asks only because a trigger fired. Under
+    `allow` the call runs unasked; its audit row (op `approval`, decision
     allow, reason `no_gate_available (<why>)`, `<why>` `link_unavailable` or
     `no_subject`) lists the reasons it would have asked about, and the
     result carries `approval_warning`, a short text saying the owner was not
-    asked and naming `approval.gate.unavailable`. `refuse`: the call is
-    `approval_unavailable`, with `config` naming the gate setting to change,
-    and nothing runs. Static-token and unauthenticated operators follow the
-    same rule.
+    asked and naming the key that let it run
+    (`approval.gate.unavailable.dynamic` or `.always`). Under `refuse` the
+    call is `approval_unavailable`, with `config` naming the gate setting to
+    change and the message naming the `unavailable` key, and nothing runs.
+    The defaults are `dynamic: allow` and `always: refuse`: a trigger's call
+    runs warned, while an `always` tool (`homelab_dataset_destroy`,
+    `homelab_dataset_rollback`, `homelab_snapshot_destroy`,
+    `homelab_grant_create`, `homelab_helper_update` and the rest) is refused
+    rather than run unasked. Static-token and unauthenticated operators
+    follow the same rule.
   - **The flag on `always` tools.** An `always` tool carries
     `requiresUserInteraction`, and the server does not gate it, when the
     session's gate is `approve_tool`, or is `elicitation` chosen by `auto`
@@ -492,8 +500,10 @@ and disagree resolve to `required`.
   - `approval_unavailable` (+`reason`, `config`) — the call needs approval
     and could not be asked: `reason` is `link_unavailable` (the session's
     gate is `link`, which this server does not serve yet) or `no_subject`
-    (`link` without an OAuth subject), both only under
-    `approval.gate.unavailable: refuse`; `no_session` (no MCP session to ask
+    (`link` without an OAuth subject), both only where the
+    `approval.gate.unavailable` key for the call is `refuse` (`always` by
+    default); `too_many_items` (the summary cannot show every new compose item
+    and an elevated one would be left out: split the change); `no_session` (no MCP session to ask
     in) or `too_many_pending` (64 calls already held for this caller);
     `config` names the `server.yaml` setting that changes the answer.
     Nothing ran.
@@ -5491,7 +5501,9 @@ grant's changes are always recorded*).
       clients: {}                # OAuth client_id -> elicitation | approve_tool | link
       pending_ttl: 5m            # <n>s | <n>m | <n>h, 30s to 1h
       link_ttl: 10m              # may not be shorter than pending_ttl
-      unavailable: allow         # allow | refuse: a call no gate can ask for
+      unavailable:               # a call no gate can ask for; a scalar allow | refuse sets both
+        dynamic: allow           # allow | refuse: a call a trigger made ask
+        always: refuse           # allow | refuse: a call of an `always` tool
     tools: {}                    # tool -> always | dynamic | never
     triggers:
       new_network: unshared      # unshared | any | never
@@ -5523,8 +5535,10 @@ grant's changes are always recorded*).
   every operator session `notifications/tools/list_changed`; a held call
   keeps the `pending_ttl` it was held with. `gate.unavailable` decides a
   call that needs approval in a session with no usable gate (*No usable
-  gate*): `allow` runs it, audited `no_gate_available` and warned in the
-  result; `refuse` answers `approval_unavailable`.
+  gate*), `dynamic` for a trigger's call and `always` for a call of an
+  `always` tool: `allow` runs it, audited `no_gate_available` and warned in
+  the result; `refuse` answers `approval_unavailable`. The scalar form
+  `unavailable: allow` or `unavailable: refuse` sets both keys.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -5656,7 +5670,7 @@ An admin's approval follows the tool's mode: a tool set to `never` in
 lets every guarded admin call run unasked (the carve-out and the two-role
 refusals stay). Outside an MCP session the call is `approval_unavailable`
 (`no_session`), never run; in a session with no usable gate,
-`approval.gate.unavailable` decides (§Conventions, *Approval*). The `hlctrl` CLI is not guarded: it is not
+`approval.gate.unavailable.dynamic` decides (`.always` for an `always` tool) (§Conventions, *Approval*). The `hlctrl` CLI is not guarded: it is not
 the server.
 
 The variables:

@@ -288,16 +288,27 @@ Further rules:
 - **One call, one prompt.** A call gathers every reason it needs (the tool's `always`
   mode, `self_target`, `exec_privileged`, `write_outside_roots`, `root_itself`, new
   compose items) and asks once, listing them all, before it acts. The approval covers
-  exactly what it listed, and every listed item joins the baseline. A tool whose call can
+  exactly what it listed, and every listed item joins the baseline. The summary is
+  capped (4 KiB, 256 bytes a line): a new item it cannot show in full is left out of the
+  request, stays unapproved and is asked about again next time, and the summary says how
+  many were left out. Elevated items are listed first; if one of them would be left
+  out, the call is refused (`approval_unavailable`, reason `too_many_items`) and the
+  change has to be split, so no elevated item is approved unseen. A tool whose call can
   find a reason of its own is never advertised with the approval flag, so the client's
   flag prompt never comes beside the server's; the flag stands for the server's gate only
   on the `always` tools that have no other reason. Flagging depends on the tool and the
   session, never on the call, so `tools/list` stays consistent.
 - **No usable gate** (`link` selected, which is not served, or `link` without an OAuth
-  subject, as for the static token): `approval.gate.unavailable` decides (owner decision
-  D13). `allow`, the default, runs the call unasked with an audit row `no_gate_available`
-  listing the reasons and an `approval_warning` in the result naming the key; `refuse`
-  answers `approval_unavailable`.
+  subject, as for the static token): `approval.gate.unavailable` decides, by why the
+  call asks (owner decisions D13 and D17). `dynamic` decides a call that asks only
+  because a trigger fired, `always` one whose reasons include its tool's `always` mode.
+  `allow` runs the call unasked with an audit row `no_gate_available` listing the
+  reasons and an `approval_warning` in the result naming the key; `refuse` answers
+  `approval_unavailable`. The defaults are `dynamic: allow` (D13) and `always: refuse`
+  (D17): a session with no usable gate also loses the client flag, so an irreversible
+  `always` tool (dataset destroy and rollback, snapshot destroy, grant create, helper
+  update) would otherwise run with nobody asked. The scalar form `unavailable: allow`
+  or `unavailable: refuse`, as D13 wrote it, sets both keys.
 
 ### Approval configuration (`server.yaml`)
 
@@ -311,7 +322,9 @@ approval:
     clients: {}                # oauth client_id -> gate
     pending_ttl: 5m
     link_ttl: 10m
-    unavailable: allow         # allow | refuse: a call no gate can ask for (D13)
+    unavailable:               # a call no gate can ask for (D13, D17); a scalar sets both
+      dynamic: allow           # allow | refuse: a call a trigger made ask
+      always: refuse           # allow | refuse: a call of an `always` tool
   tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
     homelab_dataset_destroy: always
     homelab_dataset_rollback: always

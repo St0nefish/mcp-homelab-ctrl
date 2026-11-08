@@ -177,7 +177,9 @@ approval:
     clients: {}                # OAuth client_id -> elicitation | approve_tool | link
     pending_ttl: 5m
     link_ttl: 10m
-    unavailable: allow         # allow | refuse: a call that needs approval where no gate can ask
+    unavailable:               # a call that needs approval where no gate can ask
+      dynamic: allow           # allow | refuse: a call a trigger made ask
+      always: refuse           # allow | refuse: a call of an `always` tool
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
@@ -233,11 +235,15 @@ approval:
 A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
 which this version does not serve, so no gate can ask in its sessions; nor can one in a
 `link` session of the static token or the unauthenticated mode. `gate.unavailable` decides
-those calls: `allow` (the default) runs them unasked, writes an audit row
-`no_gate_available` listing what they would have asked about, and adds an
-`approval_warning` to the result naming the key; `refuse` answers `approval_unavailable`
-naming the gate setting to change. Set `refuse` where an unasked admin call is not
-acceptable, or map such clients to a gate that asks. A `tools` key that names no tool, or `link_ttl` under
+those calls, `dynamic` for a call only a trigger made ask and `always` for a call of an
+`always` tool: `allow` runs it unasked, writes an audit row `no_gate_available` listing
+what it would have asked about, and adds an `approval_warning` to the result naming the
+key; `refuse` answers `approval_unavailable` naming the gate setting to change. The
+defaults are `dynamic: allow` and `always: refuse`, so in such a session dataset destroy
+and rollback, snapshot destroy, grant create, helper update and every other `always` tool
+are refused until the client is mapped to a gate that asks. A scalar
+`unavailable: allow` or `unavailable: refuse` sets both keys. Set `dynamic: refuse` where
+no unasked admin call is acceptable, or map such clients to a gate that asks. A `tools` key that names no tool, or `link_ttl` under
 `pending_ttl`, refuses the whole file. Held approvals live in memory; a restart drops them.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
