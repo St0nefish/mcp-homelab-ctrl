@@ -232,7 +232,7 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
     (
         "exec_into_privileged",
         "an admin may exec into a privileged container; a tenant needs \
-         `exec_privileged` in its grant's compose allowance",
+         `exec_privileged: true` on its grant's allow rule",
     ),
     (
         "bind",

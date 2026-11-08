@@ -3,11 +3,11 @@
 //! (`homelab_audit_list`). A grant has an expiry or none; one without lasts
 //! until it is revoked, and `homelab_grant_extend` refuses it (`no_expiry`).
 //!
-//! Each is served only to an operator principal holding
-//! [`GRANT_SCOPE`](crate::principal::GRANT_SCOPE), and only when the state
-//! directory is configured: `call_tool` refuses everyone else before the tool
-//! runs, and each handler checks the scope again itself. Their bodies live
-//! here; `main.rs` registers them.
+//! Each is served only to an operator signed in with OAuth
+//! ([`crate::principal::Principal::is_oauth_operator`]; the static token is
+//! refused), and only when the state directory is configured: `call_tool`
+//! refuses everyone else before the tool runs, and each handler checks again
+//! itself (`admin_caller`). Their bodies live here; `main.rs` registers them.
 //!
 //! No tool returns token material except `homelab_grant_create`, which
 //! returns the new grant's token exactly once.
