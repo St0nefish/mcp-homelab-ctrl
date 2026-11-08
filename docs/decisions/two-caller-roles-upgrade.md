@@ -162,6 +162,13 @@ is refused:
   Each node updated by one of these paths gets its policy synced by the next push that
   touches its directory, or the next server start.
 
+- [ ] Update the helpers with the controller, not after it. Besides the protocol change
+      above, the new controller sends `secret.scrub` the `container` a Loki line came
+      from, which an older helper rejects: until a node's helper is updated every Loki
+      read of that node is `scrub_unavailable`. The startup update (with `update:` on
+      the node) closes the gap on its own; a node without `update:` stays there until
+      `hlctrl privileges --update --node <n>`.
+
 ### 1.7 Grants and grant callers
 
 - [ ] Every agent or devbox using a grant token sends a non-empty `reason` on every tool
@@ -439,6 +446,21 @@ Both:
 - Compose interpolation from the project's own `secrets/` is no longer refused
   (`secrets_interpolation` now fires only for another directory's `secrets/`); the values
   are scrubbed from everything the run returns.
+- Approval with no usable gate: `approval.gate.unavailable` defaults to `dynamic: allow`,
+  `always: refuse`. A session whose gate is `link` (Claude Desktop and claude.ai
+  connectors: no form elicitation, not in `honours_flag`), which this release cannot
+  serve, therefore gets `approval_unavailable` for every
+  `always` tool (the secret writes, dataset destroy and rollback, `homelab_grant_create`,
+  `homelab_helper_update`, ...) instead of running it unasked; a call that asks only for
+  a dynamic reason still runs, with `approval_warning`. Run those tools from interactive
+  Claude Code or the CLI, or set `approval.gate.unavailable.always: allow` in
+  `server.yaml` to accept them unasked.
+- Approval of a whole-project admin `up`: the summary lists new items elevated first and
+  counts the ones past its size limit in "… and N more"; an elevated item is never among
+  them (the call is refused `too_many_items` instead). The helper's admin run records
+  every item of what it deploys, so those "N more" items, all non-elevated, join the
+  baseline unseen (`TOOLS.md`, *Approval*, *Summary*). A file write records only what the
+  summary showed.
 - New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`.
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.

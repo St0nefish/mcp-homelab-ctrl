@@ -369,21 +369,32 @@ administration without seeing one. Public material is readable. Commits C9 to C1
 S13 of the server plan (`two-caller-roles-server-plan.md`) built this; today:
 
 - **One exact-match scrub over every tool output (C9):** the helper's `ops/scrub.rs`
-  `Secrets` builds the set in one place and applies it to logs (Loki lines through the
-  `secret.scrub` op), exec and one-shot output, compose run output, the `compose.config`
-  errors and `host_paths`, inspect and file reads. Its values are the content of every
-  file under a project's `secrets/`, the value of every assignment in a `secrets/` file
-  that parses as dotenv, and a container's own values of the env names those files
-  assign. An op on a project uses that project's set; an op outside every project, the
-  node-wide set. A set that cannot be built refuses the op rather than answer
-  unscrubbed. The scrub is best effort against re-encoded output; the guarantee is that
-  no tool has a read path for a value. A scrubbed read cannot be the base of a write
-  (`scrubbed_file`).
+  `Secrets` builds the set in one place and applies it to logs (Docker logs as they
+  stream, and Loki lines through the `secret.scrub` op, with the container they came
+  from), exec and one-shot output, compose run and build output, the `compose.config`
+  errors and `host_paths`, the baseline view, inspect and file reads; each value is also
+  matched in its JSON-escaped forms. Its values are the content of every file under a
+  project's `secrets/`, the value of every assignment in a `secrets/` file that parses as
+  dotenv, and a container's own values of the env names those files assign. Which set:
+  - an op on a project uses that project's set. The admin's compose ops add, in full,
+    every env file its compose files name in another directory's `secrets/`; a tenant's
+    add only what the project's containers hold of those files, since a tenant writes its
+    own compose files and naming a file must not test a guess against it;
+  - an op on a container uses its project's set, plus what the admin wired into it from
+    another directory's `secrets/` (its mounts, and of its env files the values it holds);
+  - an op outside every project (a host journal, a container in no project) uses the
+    node-wide set, the admin's only; a tenant is refused (`tenant_scope`).
+  A project's own set that cannot be built refuses the op rather than answer
+  unscrubbed. The node-wide set and what a container gets from beyond its project are
+  lenient: what cannot be read is skipped with a warning and the result says
+  `scrub_incomplete`. The scrub is best effort against re-encoded output, and a rotated
+  value is no longer scrubbed from history; the guarantee is that no tool has a read path
+  for a value. A scrubbed read cannot be the base of a write (`scrubbed_file`).
 - **Interpolation from the project's own `secrets/` is allowed (C10):** an `include`
-  `env_file` or `--env-file` there is rule `secrets_source`, for both roles, since the
-  scrub covers the values it supplies. Interpolating from another directory's `secrets/`
-  stays refused for every caller (`secrets_interpolation`): those values are outside the
-  project's scrub set.
+  `env_file` or `--env-file` directly in it is rule `secrets_source`, for both roles,
+  since the scrub covers the values it supplies. Interpolating from another directory's
+  `secrets/`, or from a subdirectory of the project's own (which the scrub reads only
+  best-effort), stays refused for every caller (`secrets_interpolation`).
 - **Private keys are found by content (C11):** a file holding a `PRIVATE KEY` block is
   refused `secret_content`; certificates (`*.pem` without a key) and `id_*.pub` are
   readable. The name floor keeps `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`,

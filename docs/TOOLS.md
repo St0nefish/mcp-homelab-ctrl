@@ -326,10 +326,14 @@ and disagree resolve to `required`.
     covers exactly what the summary showed: new compose items are listed
     elevated first, and one whose line would pass 256 bytes or the whole
     4 KiB is left out of the request, counted in a closing line ("… and N
-    more new item(s)"), not approved and not recorded in the baseline, so a
-    later call asks about it again. When an elevated item would be left
-    out, the call is `approval_unavailable` with `reason` `too_many_items`
-    and nothing runs: split the change.
+    more new item(s)") and not approved: the server records it in no
+    baseline, so a later file write asks about it again. When an elevated
+    item would be left out, the call is `approval_unavailable` with
+    `reason` `too_many_items` and nothing runs: split the change. So an
+    item behind "N more" is never elevated. An admin `up` or `rebuild` that
+    runs still records it: the helper's admin run records every item of
+    the services it deploys (all of them for an `up` naming none), shown
+    or not.
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
     stale, unavailable or let through with no usable gate
     (`no_gate_available`) is an audit row of its own (op `approval`, target
