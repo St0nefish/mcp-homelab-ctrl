@@ -746,9 +746,10 @@ impl crate::HomelabServer {
             }
         };
         // The approval covers what the summary shows: the new items it
-        // cannot show in full leave the request (an elevated one refuses).
+        // cannot show in full leave the request (an elevated one refuses,
+        // as does a request too large to show).
         let mut req = req;
-        if let Err(too_many) = summary::fit(&mut req) {
+        if let Err(unshowable) = summary::fit(&mut req) {
             self.audit_approval(
                 principal,
                 &req.tool,
@@ -761,12 +762,12 @@ impl crate::HomelabServer {
                     &req.reason_kinds(),
                 ),
                 false,
-                "unavailable (too_many_items)".to_string(),
+                format!("unavailable ({})", unshowable.reason()),
             )
             .await;
             return Err(HlError::ApprovalUnavailable {
-                reason: "too_many_items",
-                message: too_many.message(),
+                reason: unshowable.reason(),
+                message: unshowable.message(),
                 config: None,
             });
         }

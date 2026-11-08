@@ -6069,7 +6069,27 @@ impl rmcp::ServerHandler for HomelabServer {
         ));
         // An `always` tool asks before it runs, whatever it would resolve to.
         if !approval::HANDLER_GATED.contains(&tool.as_str()) {
-            let req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
+            let mut req = approval::ApprovalRequest::always(&tool, request.arguments.as_ref());
+            // What the prompt shows beyond the arguments (a grant update's
+            // rule changes); a call that cannot be previewed is refused as
+            // its handler would refuse it, before anything is asked.
+            if matches!(principal, Principal::Operator { .. }) {
+                match self
+                    .approval_preview(&tool, request.arguments.as_ref())
+                    .await
+                {
+                    Ok(Some((key, value))) => {
+                        req.target.insert(key.to_string(), value);
+                    }
+                    Ok(None) => {}
+                    Err(refusal) => {
+                        completion.finish(false, cancel.is_cancelled());
+                        return rmcp::handler::server::tool::IntoCallToolResult::into_call_tool_result(
+                            settle(Err(refusal)),
+                        );
+                    }
+                }
+            }
             let gated = approval::scope(
                 Arc::clone(&call_ctx),
                 self.require_approval(&principal, req),
@@ -18666,6 +18686,8 @@ nodes:
                 assert_eq!(asked.len(), 1, "{asked:?}");
                 assert!(asked[0].contains("own compose project"), "{}", asked[0]);
                 assert!(asked[0].contains("net-ext"), "{}", asked[0]);
+                // The prompt shows the write as a diff (a compose file, rendered).
+                assert!(asked[0].contains("\nDiff (+"), "{}", asked[0]);
                 assert_eq!(
                     asked[0].contains("every call of this tool"),
                     always,
@@ -18693,6 +18715,12 @@ nodes:
                 assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
                 assert_eq!(asked.len(), 1, "{asked:?}");
                 assert!(asked[0].contains("own compose project"), "{}", asked[0]);
+                // A file that renders nothing shows its diff too: a new one.
+                assert!(
+                    asked[0].contains("\nDiff (+1 -0):\n") && asked[0].contains("\n  +hi\n"),
+                    "{}",
+                    asked[0]
+                );
                 assert!(!n.app("notes.txt").exists(), "nothing written");
             }
         }
@@ -18776,7 +18804,7 @@ nodes:
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(asked.len(), 1, "{asked:?}");
             assert!(asked[0].contains("net-ext"), "{}", asked[0]);
-            assert!(asked[0].contains("\"web\""), "{}", asked[0]);
+            assert!(asked[0].contains("  service web:\n"), "{}", asked[0]);
             assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
             assert_eq!(
                 *added.lock().unwrap(),
@@ -19095,7 +19123,7 @@ nodes:
             .await;
             assert_eq!(out.0["ok"], true, "{}", out.0);
             assert_eq!(asked.len(), 1, "{asked:?}");
-            assert!(asked[0].contains("\"debug\""), "{}", asked[0]);
+            assert!(asked[0].contains("  service debug:\n"), "{}", asked[0]);
             assert_eq!(
                 *added.lock().unwrap(),
                 [json!({"service": "debug", "item": {"kind": "network", "name": "net-lab"}})]
@@ -26389,6 +26417,65 @@ nodes:
             assert_eq!(out["status"], "revoked");
         }
 
+        /// The approval of a grant update shows its rule changes against
+        /// the stored spec (what the summary renders and the digest covers);
+        /// an update the handler would refuse is refused before anything is
+        /// asked, with the handler's error; other tools have no preview.
+        #[tokio::test]
+        async fn a_grant_update_approval_previews_its_rule_changes() {
+            let (_d, mut server, _h) = server_with(vec![compose_row("jellyfin", "jellyfin")]);
+            let f = GrantFixture::new().await;
+            server.store = Some(Arc::clone(&f.store));
+            let out = as_admin(server.grant_create(create(restart_jellyfin(), 60))).await;
+            let id = out["grant"]["id"].as_str().expect("id").to_string();
+            let hash = out["grant"]["spec_hash"]
+                .as_str()
+                .expect("hash")
+                .to_string();
+            let widened = json!({"allow": [{"ops": ["compose.restart", "compose.down"],
+                "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]});
+            let args = json!({"id": id, "spec": widened, "expected_spec_hash": hash});
+            let (key, changes) = server
+                .approval_preview("homelab_grant_update", args.as_object())
+                .await
+                .expect("preview")
+                .expect("a grant update has one");
+            assert_eq!(key, approval::summary::RULE_CHANGES);
+            assert_eq!(
+                changes["added"],
+                json!([{"ops": ["compose.down"],
+                        "target": {"type": "project", "node": "nodeA", "project": "jellyfin"}}]),
+                "{changes}"
+            );
+            let mut req =
+                approval::ApprovalRequest::always("homelab_grant_update", args.as_object());
+            req.reasons = vec![approval::Reason::AlwaysTool];
+            req.target.insert(key.to_string(), changes);
+            approval::summary::fit(&mut req).unwrap();
+            let summary = approval::summary::build(&req);
+            assert!(
+                summary.contains(
+                    "Rule changes (stored spec -> new spec):\n  + compose.down on project \
+                     node=nodeA project=jellyfin\n"
+                ),
+                "{summary}"
+            );
+
+            let stale = json!({"id": id, "spec": widened, "expected_spec_hash": "0".repeat(64)});
+            let refusal = server
+                .approval_preview("homelab_grant_update", stale.as_object())
+                .await
+                .unwrap_err();
+            assert_eq!(refusal["error"], "spec_changed", "{refusal}");
+            assert!(
+                server
+                    .approval_preview("homelab_grant_extend", args.as_object())
+                    .await
+                    .unwrap()
+                    .is_none()
+            );
+        }
+
         /// Through the MCP service: an update widens what the same grant
         /// token sees and may call, from its next request; the hash it was
         /// made against is then stale; the audit row carries both specs; an
@@ -27636,7 +27723,7 @@ nodes:
                 let summary = held["data"]["summary"].as_str().unwrap().to_string();
                 assert_eq!(held["data"]["gate"], "approve_tool");
                 assert!(summary.contains("privileged"), "{summary}");
-                assert!(summary.contains("\"authelia\""), "{summary}");
+                assert!(summary.contains("container authelia"), "{summary}");
 
                 let off = call(
                     &client,
@@ -27778,7 +27865,12 @@ nodes:
                 assert_eq!(execs(&h).len(), 1);
                 let shown = shown.lock().unwrap().clone();
                 assert_eq!(shown.len(), 5);
-                assert!(shown[0].starts_with("Approve homelab_docker_exec (docker.exec)?"));
+                assert!(
+                    shown[0].starts_with("Run a command in container "),
+                    "{}",
+                    shown[0]
+                );
+                assert!(shown[0].contains("\nTool: homelab_docker_exec (docker.exec)"));
                 let reasons: Vec<String> = approval_rows(&server)
                     .await
                     .into_iter()

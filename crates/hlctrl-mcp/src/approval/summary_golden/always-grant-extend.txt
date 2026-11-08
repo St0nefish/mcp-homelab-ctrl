@@ -1,0 +1,9 @@
+Extend grant g_7f3a9c by 240 minutes
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  id: g_7f3a9c
+  by_minutes: 240
+Tool: homelab_grant_extend (grant.extend)

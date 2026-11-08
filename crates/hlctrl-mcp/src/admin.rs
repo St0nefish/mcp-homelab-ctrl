@@ -836,6 +836,46 @@ impl HomelabServer {
         }))
     }
 
+    /// What the approval of an admin's `tool` call shows beyond its
+    /// arguments, as a target key and value: for `homelab_grant_update`, the
+    /// rule changes ([`grants::diff_specs`]) from the stored spec to the one
+    /// the update would write, by the same path as the write
+    /// ([`Self::update_draft`]), so the prompt shows the update's effect and
+    /// its digest covers it (a replay against a spec changed since is
+    /// `approval_stale`). `Err` is the refusal the update itself would answer,
+    /// returned before anything is asked; `None` for every other tool, and
+    /// for arguments the handler refuses anyway.
+    pub(crate) async fn approval_preview(
+        &self,
+        tool: &str,
+        arguments: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Option<(&'static str, Value)>, Value> {
+        if tool != "homelab_grant_update" {
+            return Ok(None);
+        }
+        let Some(Ok(p)) = arguments
+            .map(|a| serde_json::from_value::<GrantUpdateParams>(Value::Object(a.clone())))
+        else {
+            return Ok(None);
+        };
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        let draft = self
+            .update_draft(
+                &grants,
+                &id,
+                SpecChange::of(p.spec, p.patch)?,
+                p.expected_spec_hash.as_deref(),
+                true,
+            )
+            .await?;
+        let diff = grants::diff_specs(Some(&draft.base.spec), &draft.spec);
+        Ok(Some((
+            crate::approval::summary::RULE_CHANGES,
+            serde_json::to_value(diff).unwrap_or_default(),
+        )))
+    }
+
     /// The spec an update of grant `id` would write, and the hash the
     /// write is conditional on: the path `homelab_grant_update` and its
     /// preview (`homelab_grant_validate`) share, so the preview cannot

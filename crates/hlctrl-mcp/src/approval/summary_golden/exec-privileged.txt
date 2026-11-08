@@ -1,0 +1,14 @@
+Run a command in container media-jellyfin-1 on box1
+Why it asks: privileged container
+command: sh -c 'chown -R 1000:1000 /config && ls -la /config'
+
+Reasons:
+  - container media-jellyfin-1 is privileged: the command runs root-equivalent on the node
+Target (as the server resolved it):
+  node: box1
+  project: media
+  service: jellyfin
+  container: media-jellyfin-1
+Command:
+  $ sh -c 'chown -R 1000:1000 /config && ls -la /config'
+Tool: homelab_docker_exec (docker.exec)

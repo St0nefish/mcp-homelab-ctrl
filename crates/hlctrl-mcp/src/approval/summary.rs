@@ -1,28 +1,82 @@
 //! The text the human approves: built by the server from what the call
-//! resolved to, never from the agent's prose. Every value is quoted (as
-//! JSON) and passed through `hlctrl_core::display_escape::escape_line`, so a
-//! value cannot add a line or a terminal control; each item is cut at
-//! [`ITEM_MAX`] bytes and the whole at [`SUMMARY_MAX`] bytes, marked where
-//! cut. The same request always builds the same text, which is what
-//! `homelab_approve` compares byte for byte.
+//! resolved to, never from the agent's prose (the agent's `reason` is shown
+//! last, labelled as the agent's words). The same request always builds the
+//! same text, which is what `homelab_approve` compares byte for byte.
 //!
-//! An approval covers exactly what its summary showed, so a request is
-//! [`fit`] before it is asked: the new compose items, elevated ones first,
-//! that cannot be shown in full (a line over [`ITEM_MAX`], or past
-//! [`SUMMARY_MAX`]) leave the request and are counted in a closing line;
-//! they stay unapproved. An elevated item that would be left out refuses
-//! the request instead ([`TooMany`]).
+//! **Where it is read.** Claude Code's elicitation dialog shows the first
+//! three lines of the message only, each cut at the terminal width, and
+//! renders no markdown; the `homelab_approve` prompt shows the whole text,
+//! wrapped and scrollable. So the first three lines carry the decision:
+//!
+//! 1. the headline: what happens, to what, on which node;
+//! 2. `Why it asks:` and each reason in a few words;
+//! 3. the gist of the change (the diff's size, the elevated items, the
+//!    command, the rule changes), when there is one.
+//!
+//! A blank line, then the details as plain indented text: `Reasons:` (one
+//! bullet per reason, in full), the target as `key: value` lines, and per
+//! kind a `Command:` line (exec argv, shell-quoted), `Properties:`
+//! (dataset), `Rules:` / `Rule changes:` (grants), `New compose items`
+//! (grouped per service, elevated ones marked), the `Diff` of a file write
+//! (raw unified-diff lines), the agent's reason and the tool.
+//!
+//! **Escaping.** The renderer's own newlines are the only line breaks: every
+//! value from a caller or a node goes through
+//! `hlctrl_core::display_escape::escape_line` (C0, C1, DEL, bidi and
+//! zero-width characters, line feeds shown as escapes), a diff line by line.
+//! A value that is not plain (empty, surrounding whitespace, a backslash, a
+//! character the escape changes) is shown JSON-quoted, so what it holds is
+//! unambiguous.
+//!
+//! **What an approval covers is what it showed** ([`fit`] runs before the
+//! summary is built):
+//!
+//! - new compose items: each line at most [`ITEM_MAX`] bytes, the section
+//!   at most [`ITEMS_MAX`]; the items that do not fit (the non-elevated
+//!   ones last) leave the request, are counted in a closing line and stay
+//!   unapproved. An elevated item that cannot be shown refuses the request
+//!   ([`Unshowable::TooMany`]);
+//! - everything else but the diff (the target, the command, grant rules and
+//!   rule changes) is shown whole, a long value wrapped onto continuation
+//!   lines; a request whose summary would pass [`SUMMARY_MAX`] refuses
+//!   ([`Unshowable::TooLarge`]);
+//! - a file write's diff gets at most [`DIFF_LINES`] lines and [`DIFF_MAX`]
+//!   bytes (and what the total leaves). Past that it is cut, and the summary
+//!   says so plainly: how many lines are not shown, how large the change is
+//!   in all, and that approving approves all of it. The approval's digest
+//!   covers the whole diff, so a replay that would write anything else is
+//!   `approval_stale`. A write is the admin's own, and reversible through its
+//!   `pre-` snapshot; the content that is never cut is the content that
+//!   cannot be undone or that elevates (compose items, grant rules).
+
+use std::borrow::Cow;
 
 use hlctrl_core::display_escape::escape_line;
-
 use hlctrl_priv::proto::docker_ops::RenderItem;
+use serde_json::Value;
 
 use super::{ApprovalRequest, Reason};
 
-/// Most bytes of one item line.
+/// Most bytes of one item line (and of a cut line of a diff).
 pub const ITEM_MAX: usize = 256;
+/// Most bytes of the new compose items section.
+pub const ITEMS_MAX: usize = 2560;
+/// Most lines of a diff shown.
+pub const DIFF_LINES: usize = 40;
+/// Most bytes of a diff shown.
+pub const DIFF_MAX: usize = 2560;
 /// Most bytes of the whole summary.
-pub const SUMMARY_MAX: usize = 4096;
+pub const SUMMARY_MAX: usize = 6144;
+
+/// The target key a file write's unified diff travels in (`null`: a
+/// redacted file whose masked diff could not be built).
+pub const DIFF: &str = "diff";
+/// The target key the grant update's rule changes travel in
+/// (`grants::diff_specs` of the stored spec and the one it would write).
+pub const RULE_CHANGES: &str = "rule_changes";
+
+/// Target keys a section of their own shows.
+const SECTION_KEYS: &[&str] = &[DIFF, RULE_CHANGES, "argv", "props", "reason"];
 
 const CUT: &str = " …(cut)";
 
@@ -38,128 +92,709 @@ fn capped(s: &str, max: usize) -> String {
     format!("{}{CUT}", &s[..end])
 }
 
-/// A value quoted and escaped.
-fn quoted(v: &serde_json::Value) -> String {
-    escape_line(&v.to_string()).into_owned()
+/// A string as shown: itself when plain, JSON-quoted (and escaped)
+/// otherwise. `list` also quotes one holding a `,`, which would read as two.
+fn shown_str(s: &str, list: bool) -> String {
+    let plain = !s.is_empty()
+        && s.trim() == s
+        && !s.contains('\\')
+        && !s.starts_with('"')
+        && !(list && s.contains(','))
+        && matches!(escape_line(s), Cow::Borrowed(_));
+    if plain {
+        s.to_string()
+    } else {
+        escape_line(&Value::String(s.to_string()).to_string()).into_owned()
+    }
 }
 
-/// One reason's lines: one, or for [`Reason::NewItems`] a heading and one
-/// line per distinct item (an item several services carry is one line
-/// naming them all).
-fn reason_lines(r: &Reason) -> Vec<String> {
-    let one = match r {
+/// A value as shown: a string plain or quoted, a list of scalars joined by
+/// `, `, anything else compact JSON, escaped.
+fn shown(v: &Value) -> String {
+    match v {
+        Value::String(s) => shown_str(s, false),
+        Value::Array(a) if a.is_empty() => "(none)".to_string(),
+        Value::Array(a) if a.iter().all(|x| !x.is_array() && !x.is_object()) => a
+            .iter()
+            .map(|x| match x {
+                Value::String(s) => shown_str(s, true),
+                other => other.to_string(),
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        Value::Array(_) | Value::Object(_) => escape_line(&v.to_string()).into_owned(),
+        other => other.to_string(),
+    }
+}
+
+/// `prefix` + `text` as lines of at most [`ITEM_MAX`] bytes: nothing is
+/// cut, a long text goes on onto continuation lines.
+fn wrapped(prefix: &str, text: &str) -> Vec<String> {
+    let first = format!("{prefix}{text}");
+    if first.len() <= ITEM_MAX {
+        return vec![first];
+    }
+    let cont = format!("{}  ", " ".repeat(prefix.len().min(8)));
+    let mut out = Vec::new();
+    let mut rest = text;
+    let mut lead = prefix.to_string();
+    while !rest.is_empty() {
+        let room = ITEM_MAX.saturating_sub(lead.len()).max(16);
+        let mut end = room.min(rest.len());
+        while !rest.is_char_boundary(end) {
+            end -= 1;
+        }
+        out.push(format!("{lead}{}", &rest[..end]));
+        rest = &rest[end..];
+        lead.clone_from(&cont);
+    }
+    out
+}
+
+/// One argument as a POSIX shell would read it back.
+fn shell_word(arg: &str) -> String {
+    let safe = !arg.is_empty()
+        && arg
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || "_./=:,+@%-".contains(c));
+    if safe {
+        return arg.to_string();
+    }
+    let visible = arg
+        .chars()
+        .all(|c| matches!(escape_line(c.encode_utf8(&mut [0; 4])), Cow::Borrowed(_)));
+    if visible {
+        return format!("'{}'", arg.replace('\'', r"'\''"));
+    }
+    // ANSI-C quoting: every invisible character as an escape bash reads back.
+    let mut s = String::from("$'");
+    for c in arg.chars() {
+        match c {
+            '\\' => s.push_str(r"\\"),
+            '\'' => s.push_str(r"\'"),
+            '\n' => s.push_str(r"\n"),
+            '\t' => s.push_str(r"\t"),
+            '\r' => s.push_str(r"\r"),
+            c if matches!(escape_line(c.encode_utf8(&mut [0; 4])), Cow::Owned(_)) => {
+                s.push_str(&format!("\\u{:04x}", u32::from(c)));
+            }
+            c => s.push(c),
+        }
+    }
+    s.push('\'');
+    s
+}
+
+/// `argv` as one shell-like line; `None` when it is not a list of strings.
+fn command_line(argv: &Value) -> Option<String> {
+    let words: Option<Vec<String>> = argv
+        .as_array()?
+        .iter()
+        .map(|a| a.as_str().map(shell_word))
+        .collect();
+    Some(words?.join(" "))
+}
+
+/// One compose item: its kind and its fields (`bind source=/srv rw=true`).
+fn item_text(i: &RenderItem) -> String {
+    let v = serde_json::to_value(&i.item).unwrap_or_default();
+    let Value::Object(m) = v else {
+        return escape_line(&v.to_string()).into_owned();
+    };
+    let kind = m.get("kind").and_then(Value::as_str).unwrap_or("item");
+    let mut s = escape_line(&kind.replace('_', " ")).into_owned();
+    for (k, val) in m.iter().filter(|(k, _)| *k != "kind") {
+        s.push_str(&format!(" {}={}", escape_line(k), shown(val)));
+    }
+    s
+}
+
+const ELEVATED: &str = "  [ELEVATED: root-equivalent on the node]";
+
+fn item_line(i: &RenderItem) -> String {
+    format!(
+        "    - {}{}",
+        item_text(i),
+        if i.elevated { ELEVATED } else { "" }
+    )
+}
+
+/// A grant rule target: its type, then its fields (`project node=box1 project=web`).
+fn target_text(t: &Value) -> String {
+    let Some(m) = t.as_object() else {
+        return shown(t);
+    };
+    let mut s = m.get("type").map(shown).unwrap_or_else(|| "target".into());
+    for (k, v) in m.iter().filter(|(k, _)| *k != "type") {
+        s.push_str(&format!(" {}={}", escape_line(k), shown(v)));
+    }
+    s
+}
+
+/// A grant rule: its ops on its target, then what else it allows.
+fn rule_text(r: &Value) -> String {
+    let Some(m) = r.as_object() else {
+        return shown(r);
+    };
+    let mut s = format!(
+        "{} on {}",
+        m.get("ops").map(shown).unwrap_or_else(|| "?".into()),
+        m.get("target")
+            .map(target_text)
+            .unwrap_or_else(|| "?".into())
+    );
+    for (k, v) in m
+        .iter()
+        .filter(|(k, _)| !matches!(k.as_str(), "ops" | "target"))
+    {
+        match (k.as_str(), v) {
+            ("exec_privileged", Value::Bool(true)) => {
+                s.push_str(" · exec_privileged (root-equivalent exec)");
+            }
+            ("approval", Value::Object(o)) if o.is_empty() => {}
+            _ => s.push_str(&format!(" · {}: {}", escape_line(k), shown(v))),
+        }
+    }
+    s
+}
+
+/// An approval setting before or after (`null`: the default).
+fn setting(v: Option<&Value>) -> String {
+    match v {
+        None | Some(Value::Null) => "default".to_string(),
+        Some(v) => shown(v),
+    }
+}
+
+/// The lines of a grant update's rule changes.
+fn rule_change_lines(c: &Value) -> Vec<String> {
+    let mut out = Vec::new();
+    let list = |k: &str| {
+        c.get(k)
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default()
+    };
+    for r in list("added") {
+        out.extend(wrapped("  + ", &rule_text(&r)));
+    }
+    for r in list("removed") {
+        out.extend(wrapped("  - ", &rule_text(&r)));
+    }
+    for a in list("approval_changes") {
+        out.extend(wrapped(
+            "  ~ ",
+            &format!(
+                "approval of {}: {} -> {}",
+                a.get("tool").map(shown).unwrap_or_default(),
+                setting(a.get("before")),
+                setting(a.get("after"))
+            ),
+        ));
+    }
+    for a in list("rule_approval_changes") {
+        out.extend(wrapped(
+            "  ~ ",
+            &format!(
+                "approval of {} on {}: {} -> {}",
+                a.get("key").map(shown).unwrap_or_default(),
+                a.get("target").map(target_text).unwrap_or_default(),
+                setting(a.get("before")),
+                setting(a.get("after"))
+            ),
+        ));
+    }
+    for a in list("allowance_changes") {
+        out.extend(wrapped(
+            "  ~ ",
+            &format!(
+                "allowance on {}: {} -> {}",
+                a.get("target").map(target_text).unwrap_or_default(),
+                a.get("before").map(shown).unwrap_or_default(),
+                a.get("after").map(shown).unwrap_or_default()
+            ),
+        ));
+    }
+    if out.is_empty() {
+        out.push("  (none: the spec stays as it is)".to_string());
+    }
+    out
+}
+
+/// The `+` and `-` lines of a unified diff (not its `+++`/`---` headers).
+fn diff_counts(diff: &str) -> (usize, usize) {
+    let mut add = 0;
+    let mut del = 0;
+    for l in diff.split('\n') {
+        if l.starts_with('+') && !l.starts_with("+++") {
+            add += 1;
+        } else if l.starts_with('-') && !l.starts_with("---") {
+            del += 1;
+        }
+    }
+    (add, del)
+}
+
+/// The diff section within `budget` bytes: raw lines, each escaped (a
+/// line of the file is data) and cut at [`ITEM_MAX`], at most
+/// [`DIFF_LINES`], then the note of what was not shown.
+fn diff_lines(diff: Option<&str>, budget: usize) -> Vec<String> {
+    let Some(diff) = diff else {
+        return vec![
+            "Diff: not shown. The file is redacted and its masked form could not be built; \
+             approving approves a change you cannot see"
+                .to_string(),
+        ];
+    };
+    // The diff's own line ending is the renderer's `\n`; a `\r` before it
+    // belongs to the file's line and is shown escaped.
+    let all: Vec<&str> = diff
+        .strip_suffix('\n')
+        .unwrap_or(diff)
+        .split('\n')
+        .collect();
+    let (add, del) = diff_counts(diff);
+    let mut out = vec![format!("Diff (+{add} -{del}):")];
+    if diff.is_empty() {
+        out.push("  (no change to the content)".to_string());
+        return out;
+    }
+    let mut used = 0;
+    let mut cut_short = 0;
+    let mut shown_n = 0;
+    for l in &all {
+        let line = format!("  {}", escape_line(l));
+        let line = if line.len() > ITEM_MAX {
+            cut_short += 1;
+            capped(&line, ITEM_MAX)
+        } else {
+            line
+        };
+        if shown_n == DIFF_LINES || used + line.len() + 1 > budget {
+            break;
+        }
+        used += line.len() + 1;
+        out.push(line);
+        shown_n += 1;
+    }
+    let hidden = all.len() - shown_n;
+    if hidden > 0 {
+        out.push(format!(
+            "  … diff truncated: {hidden} more line(s) not shown. The change is +{add} -{del} \
+             lines in all, and approving approves all of it"
+        ));
+    } else if cut_short > 0 {
+        out.push(format!(
+            "  … {cut_short} long line(s) cut short above; approving approves them in full"
+        ));
+    }
+    out
+}
+
+/// A reason in a few words, for line 2.
+fn reason_short(r: &Reason) -> String {
+    match r {
+        Reason::AlwaysTool => "this tool always asks".to_string(),
+        Reason::ExecPrivileged { .. } => "privileged container".to_string(),
+        Reason::SelfTarget { .. } => "this server's own project".to_string(),
+        Reason::NewItems { items, .. } => {
+            let elevated = items.iter().filter(|i| i.elevated).count();
+            if elevated > 0 {
+                format!(
+                    "new compose content ({} items, {elevated} elevated)",
+                    items.len()
+                )
+            } else {
+                format!("new compose content ({} items)", items.len())
+            }
+        }
+        Reason::RootItself { .. } => "changes a policy root itself".to_string(),
+        Reason::WriteOutsideRoots { .. } => "writes outside every policy root".to_string(),
+        Reason::SecretDelete { .. } => "deletes a secret".to_string(),
+        Reason::DatasetProps { .. } => "admin-only dataset properties".to_string(),
+    }
+}
+
+/// A reason in full, for the `Reasons:` section.
+fn reason_long(r: &Reason) -> String {
+    match r {
         Reason::AlwaysTool => "every call of this tool asks for approval".to_string(),
         Reason::ExecPrivileged { container } => format!(
-            "the command runs in container {}, which is privileged: root-equivalent on the node",
-            quoted(&serde_json::Value::String(container.clone()))
+            "container {} is privileged: the command runs root-equivalent on the node",
+            shown_str(container, false)
         ),
         Reason::SelfTarget { what } => format!(
             "it acts on this server's own compose project: {}",
             escape_line(what)
         ),
-        Reason::WriteOutsideRoots { path } => format!(
-            "it writes {}, outside every policy root: a host file, not a project's",
-            quoted(&serde_json::Value::String(path.clone()))
-        ),
+        Reason::NewItems { .. } => "it adds compose content nothing established yet (listed \
+                                    below); once approved it joins the project's baseline and \
+                                    is not asked about again"
+            .to_string(),
         Reason::RootItself { path } => format!(
             "it changes policy root {} itself: its owner, group and mode decide who reaches \
              everything under it",
-            quoted(&serde_json::Value::String(path.clone()))
+            shown_str(path, false)
+        ),
+        Reason::WriteOutsideRoots { path } => format!(
+            "it writes {}, outside every policy root: a host file, not a project's",
+            shown_str(path, false)
         ),
         Reason::SecretDelete { project, secret } => format!(
             "it deletes secret {} of {}: only the `pre-` snapshot it takes brings the value back",
-            quoted(&serde_json::Value::String(secret.clone())),
-            quoted(&serde_json::Value::String(project.clone()))
+            shown_str(secret, false),
+            shown_str(project, false)
         ),
-        Reason::DatasetProps { dataset, props } => format!(
-            "it creates dataset {} with properties a tenant could not set: {}",
-            quoted(&serde_json::Value::String(dataset.clone())),
-            quoted(&serde_json::json!(props))
+        Reason::DatasetProps { dataset, .. } => format!(
+            "it creates dataset {} with properties a tenant could not set (listed below)",
+            shown_str(dataset, false)
         ),
-        Reason::NewItems { items, omitted } => return new_item_lines(items, *omitted),
-    };
-    vec![format!("  - {one}")]
+    }
 }
 
-/// `items` grouped as their lines list them: an item several services
-/// carry is one group. Each group is the indices of its items, in first
-/// appearance order.
-fn groups(items: &[RenderItem]) -> Vec<Vec<usize>> {
-    let mut grouped: Vec<Vec<usize>> = Vec::new();
-    for (n, i) in items.iter().enumerate() {
-        match grouped
-            .iter_mut()
-            .find(|g| items[g[0]].item == i.item && items[g[0]].elevated == i.elevated)
-        {
-            Some(g) => g.push(n),
-            None => grouped.push(vec![n]),
+/// Line 1: what happens, to what, where.
+fn headline(req: &ApprovalRequest) -> String {
+    let t = &req.target;
+    let g = |k: &str| t.get(k).filter(|v| !v.is_null()).map(shown);
+    let gs = |k: &str| g(k).unwrap_or_else(|| "?".to_string());
+    let at = |s: String| match g("node") {
+        Some(n) => format!("{s} on {n}"),
+        None => s,
+    };
+    let of = || {
+        g("project")
+            .or_else(|| g("service"))
+            .map(|p| format!(" of {p}"))
+            .unwrap_or_default()
+    };
+    let path = || {
+        g("path")
+            .or_else(|| g("paths"))
+            .unwrap_or_else(|| "?".to_string())
+    };
+    let key = || g("key").map(|k| format!(" key {k}")).unwrap_or_default();
+    let verb = || {
+        g("operation").unwrap_or_else(|| {
+            let op = req.op.split(',').next().unwrap_or_default();
+            shown_str(op.rsplit('.').next().unwrap_or(op), false)
+        })
+    };
+    let dataset = || g("dataset").unwrap_or_else(|| "?".to_string());
+    match req.tool.as_str() {
+        "homelab_dataset_destroy" => at(format!("Destroy dataset {}", dataset())),
+        "homelab_dataset_rollback" => at(format!("Roll back to snapshot {}", gs("snapshot"))),
+        "homelab_snapshot_destroy" => at(format!("Destroy snapshot {}", gs("snapshot"))),
+        "homelab_dataset_create" => at(format!("Create dataset {}", dataset())),
+        "homelab_dataset_set" => at(format!(
+            "Set property {} of dataset {}",
+            gs("prop"),
+            dataset()
+        )),
+        "homelab_dataset_share" => at(format!("Share dataset {}", dataset())),
+        "homelab_sanoid_set" => at(format!("Set the sanoid policy of {}", dataset())),
+        "homelab_sanoid_remove" => at(format!("Remove the sanoid policy of {}", dataset())),
+        "homelab_secret_set" => at(format!("Set secret {}{}{}", gs("name"), key(), of())),
+        "homelab_secret_generate" => at(format!("Generate secret {}{}{}", gs("name"), key(), of())),
+        "homelab_secret_copy" => at(format!("Copy a secret{}", of())),
+        "homelab_secret_delete" => at(format!("Delete secret {}{}{}", gs("name"), key(), of())),
+        "homelab_secret_wire" => at(format!(
+            "Wire a secret into {}",
+            g("project")
+                .or_else(|| g("service"))
+                .unwrap_or_else(|| "?".to_string())
+        )),
+        "homelab_grant_create" => format!("Create grant {}", gs("label")),
+        "homelab_grant_update" => format!("Update grant {}", gs("id")),
+        "homelab_grant_extend" => {
+            format!("Extend grant {} by {} minutes", gs("id"), gs("by_minutes"))
+        }
+        "homelab_grant_revoke" => format!("Revoke grant {}", gs("id")),
+        "homelab_helper_update" => at(format!(
+            "Update the node helper{}",
+            g("version").map(|v| format!(" to {v}")).unwrap_or_default()
+        )),
+        "homelab_docker_image_prune" => at("Prune unused images".to_string()),
+        "homelab_compose_remove" | "homelab_compose" => at(format!(
+            "Compose {} {}",
+            verb(),
+            g("project")
+                .or_else(|| g("service"))
+                .unwrap_or_else(|| "?".to_string())
+        )),
+        "homelab_compose_run" => at(format!(
+            "Run a one-shot command in service {}{}",
+            gs("compose_service"),
+            of()
+        )),
+        "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),
+        "homelab_file_write" => at(format!("Write {}{}", path(), of())),
+        "homelab_file_edit" => at(format!("Edit {}{}", path(), of())),
+        "homelab_file_remove" => at(format!(
+            "Remove {} {}{}",
+            g("kind").unwrap_or_else(|| "file".to_string()),
+            path(),
+            of()
+        )),
+        "homelab_file_attrs" => at(format!("Change owner, group or mode of {}", path())),
+        "homelab_file_rename" => at(format!("Rename {}{}", path(), of())),
+        other => at(format!("Run {}", escape_line(other))),
+    }
+}
+
+/// Line 3: the gist of the change, if it has one.
+fn gist(req: &ApprovalRequest) -> Option<String> {
+    let t = &req.target;
+    let mut parts = Vec::new();
+    match t.get(DIFF) {
+        Some(Value::String(d)) => {
+            let (a, r) = diff_counts(d);
+            parts.push(format!("change +{a} -{r} lines"));
+        }
+        Some(Value::Null) => parts.push("change not shown (redacted file)".to_string()),
+        _ => {}
+    }
+    let elevated: Vec<String> = req
+        .reasons
+        .iter()
+        .filter_map(|r| match r {
+            Reason::NewItems { items, .. } => Some(items),
+            _ => None,
+        })
+        .flatten()
+        .filter(|i| i.elevated)
+        .map(|i| match &i.service {
+            Some(s) => format!("{} ({})", item_text(i), shown_str(s, false)),
+            None => item_text(i),
+        })
+        .collect();
+    if !elevated.is_empty() {
+        parts.push(format!("ELEVATED: {}", elevated.join(", ")));
+    }
+    if let Some(cmd) = t.get("argv").and_then(command_line) {
+        parts.push(format!("command: {cmd}"));
+    }
+    if let Some(Value::Array(p)) = t.get("props") {
+        parts.push(format!("properties: {}", shown(&Value::Array(p.clone()))));
+    }
+    if let Some(c) = t.get(RULE_CHANGES) {
+        let n = |k: &str| c.get(k).and_then(Value::as_array).map_or(0, Vec::len);
+        parts.push(format!(
+            "rule changes: +{} -{} ~{}",
+            n("added"),
+            n("removed"),
+            n("approval_changes") + n("rule_approval_changes") + n("allowance_changes")
+        ));
+    } else if req.tool == "homelab_grant_create"
+        && let Some(rules) = t
+            .get("spec")
+            .and_then(|s| s.get("allow"))
+            .and_then(Value::as_array)
+    {
+        let privileged = rules
+            .iter()
+            .filter(|r| r.get("exec_privileged") == Some(&Value::Bool(true)))
+            .count();
+        parts.push(if privileged > 0 {
+            format!("{} rules, {privileged} with exec_privileged", rules.len())
+        } else {
+            format!("{} rules", rules.len())
+        });
+    }
+    (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The grant-create section: one bullet per rule, the approval overrides.
+fn grant_create_lines(spec: &Value) -> Option<Vec<String>> {
+    let rules = spec.get("allow")?.as_array()?;
+    let mut out = vec!["Rules:".to_string()];
+    for r in rules {
+        out.extend(wrapped("  - ", &rule_text(r)));
+    }
+    if let Some(Value::Object(a)) = spec.get("approval")
+        && !a.is_empty()
+    {
+        out.push("Approval overrides:".to_string());
+        for (tool, v) in a {
+            out.extend(wrapped(
+                "  - ",
+                &format!("{}: {}", escape_line(tool), shown(v)),
+            ));
         }
     }
-    grouped
-}
-
-/// The line of one group of [`groups`].
-fn group_line(items: &[RenderItem], group: &[usize]) -> String {
-    let i = &items[group[0]];
-    let services: Vec<&str> = group
-        .iter()
-        .filter_map(|n| items[*n].service.as_deref())
-        .collect();
-    let item = serde_json::to_value(&i.item).unwrap_or_default();
-    let place = if services.is_empty() {
-        "the project".to_string()
-    } else {
-        let names: Vec<String> = services
+    if let Value::Object(m) = spec {
+        for (k, v) in m
             .iter()
-            .map(|s| quoted(&serde_json::Value::String((*s).to_string())))
-            .collect();
-        format!("service {}", names.join(", "))
-    };
-    let elevated = if i.elevated {
-        " (elevated: root-equivalent on the node)"
-    } else {
-        ""
-    };
-    format!("      {} in {place}{elevated}", quoted(&item))
+            .filter(|(k, _)| !matches!(k.as_str(), "allow" | "approval"))
+        {
+            out.extend(wrapped("  ", &format!("{}: {}", escape_line(k), shown(v))));
+        }
+    }
+    Some(out)
 }
 
-fn new_item_lines(items: &[RenderItem], omitted: usize) -> Vec<String> {
-    let mut lines = vec![
-        "  - it adds compose content nothing established yet; once approved it joins the \
-         project's baseline and is not asked about again:"
-            .to_string(),
-    ];
-    for g in groups(items) {
-        lines.push(group_line(items, &g));
+/// The items section of each [`Reason::NewItems`], grouped per service in
+/// order of first appearance (project-wide items under `project:`).
+fn items_lines(items: &[RenderItem], omitted: usize) -> Vec<String> {
+    let mut out = vec!["New compose items (nothing established them yet):".to_string()];
+    let mut services: Vec<Option<&str>> = Vec::new();
+    for i in items {
+        if !services.contains(&i.service.as_deref()) {
+            services.push(i.service.as_deref());
+        }
+    }
+    for s in services {
+        out.push(match s {
+            Some(s) => format!("  service {}:", shown_str(s, false)),
+            None => "  project-wide:".to_string(),
+        });
+        for i in items.iter().filter(|i| i.service.as_deref() == s) {
+            out.push(item_line(i));
+        }
     }
     if omitted > 0 {
-        lines.push(format!(
-            "      … and {omitted} more new item(s) this summary has no room to show: this \
-             answer does not approve them, and they are asked about again"
+        out.push(format!(
+            "  … and {omitted} more new item(s) this summary has no room to show: this answer \
+             does not approve them, and they are asked about again"
         ));
     }
-    lines
+    out
 }
 
-/// A request whose summary cannot show one of its elevated new items in
-/// full.
+fn section_len(lines: &[String]) -> usize {
+    lines.iter().map(|l| l.len() + 1).sum()
+}
+
+/// Every line of `req`'s summary, the diff within `diff_budget` bytes.
+fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
+    let t = &req.target;
+    let mut out = vec![capped(&headline(req), ITEM_MAX)];
+    let mut short: Vec<String> = Vec::new();
+    for r in &req.reasons {
+        let s = reason_short(r);
+        if !short.contains(&s) {
+            short.push(s);
+        }
+    }
+    out.push(capped(
+        &format!("Why it asks: {}", short.join("; ")),
+        ITEM_MAX,
+    ));
+    if let Some(g) = gist(req) {
+        out.push(capped(&g, ITEM_MAX));
+    }
+    out.push(String::new());
+    out.push("Reasons:".to_string());
+    for r in &req.reasons {
+        out.extend(wrapped("  - ", &reason_long(r)));
+    }
+    let grant_create = (req.tool == "homelab_grant_create")
+        .then(|| t.get("spec").and_then(grant_create_lines))
+        .flatten();
+    let grant_update = req.tool == "homelab_grant_update" && t.contains_key(RULE_CHANGES);
+    let skip = |k: &str| {
+        SECTION_KEYS.contains(&k)
+            || (k == "spec" && grant_create.is_some())
+            || (matches!(k, "spec" | "patch") && grant_update)
+    };
+    let fields: Vec<(&String, &Value)> =
+        t.iter().filter(|(k, v)| !skip(k) && !v.is_null()).collect();
+    if !fields.is_empty() {
+        out.push(if req.target_label == "Arguments" {
+            "Arguments (as given):".to_string()
+        } else {
+            format!("{} (as the server resolved it):", req.target_label)
+        });
+        for (k, v) in fields {
+            out.extend(wrapped(&format!("  {}: ", escape_line(k)), &shown(v)));
+        }
+    }
+    if let Some(argv) = t.get("argv") {
+        out.push("Command:".to_string());
+        match command_line(argv) {
+            Some(cmd) => out.extend(wrapped("  $ ", &cmd)),
+            None => out.extend(wrapped("  argv: ", &shown(argv))),
+        }
+    }
+    if let Some(Value::Array(props)) = t.get("props") {
+        out.push("Properties:".to_string());
+        for p in props {
+            out.extend(wrapped("  ", &shown(p)));
+        }
+    }
+    if let Some(lines) = grant_create {
+        out.extend(lines);
+    }
+    if grant_update {
+        out.push("Rule changes (stored spec -> new spec):".to_string());
+        out.extend(rule_change_lines(&t[RULE_CHANGES]));
+    }
+    for r in &req.reasons {
+        if let Reason::NewItems { items, omitted } = r {
+            out.extend(items_lines(items, *omitted));
+        }
+    }
+    if let Some(d) = t.get(DIFF) {
+        out.extend(diff_lines(d.as_str(), diff_budget));
+    }
+    if let Some(r) = t.get("reason").filter(|r| !r.is_null()) {
+        out.push(capped(&format!("Agent's reason: {}", shown(r)), ITEM_MAX));
+    }
+    out.push(format!(
+        "Tool: {} ({})",
+        escape_line(&req.tool),
+        escape_line(&req.op)
+    ));
+    out
+}
+
+/// The length of `req`'s summary with its diff at the smallest (its
+/// heading and the truncation note): everything [`fit`] must fit whole.
+fn rest_len(req: &ApprovalRequest) -> usize {
+    section_len(&render(req, 0))
+}
+
+/// What a request's summary cannot show, so it is not asked.
 #[derive(Debug, Clone, PartialEq, Eq)]
-pub struct TooMany {
-    /// Every new item of the request.
-    pub total: usize,
-    /// The elevated ones that could not be shown.
-    pub elevated_left_out: usize,
+pub enum Unshowable {
+    /// An elevated new compose item cannot be shown in full.
+    TooMany {
+        /// Every new item of the request.
+        total: usize,
+        /// The elevated ones that could not be shown.
+        elevated_left_out: usize,
+    },
+    /// The summary without its diff is over [`SUMMARY_MAX`] bytes: a
+    /// target, command or grant rule set too large to show whole.
+    TooLarge { len: usize },
 }
 
-impl TooMany {
+impl Unshowable {
+    /// The `approval_unavailable` reason.
+    pub const fn reason(&self) -> &'static str {
+        match self {
+            Unshowable::TooMany { .. } => "too_many_items",
+            Unshowable::TooLarge { .. } => "too_large_to_show",
+        }
+    }
+
     /// The `approval_unavailable` message.
     pub fn message(&self) -> String {
-        format!(
-            "this change adds more new compose content ({} items) than one approval can show, \
-             and {} elevated (root-equivalent) item(s) would not be shown; nothing ran. Split \
-             the change into smaller ones, so each approval shows every elevated item",
-            self.total, self.elevated_left_out
-        )
+        match self {
+            Unshowable::TooMany {
+                total,
+                elevated_left_out,
+            } => format!(
+                "this change adds more new compose content ({total} items) than one approval \
+                 can show, and {elevated_left_out} elevated (root-equivalent) item(s) would not \
+                 be shown; nothing ran. Split the change into smaller ones, so each approval \
+                 shows every elevated item"
+            ),
+            Unshowable::TooLarge { len } => format!(
+                "what this call would do takes {len} bytes to show, more than one approval can \
+                 show ({SUMMARY_MAX}); nothing ran. Split the change into smaller ones (fewer \
+                 grant rules, a shorter command or fewer paths per call)"
+            ),
+        }
     }
 }
 
@@ -181,11 +816,24 @@ fn keep(req: &mut ApprovalRequest, all: &[Vec<RenderItem>], kept: &[Vec<bool>]) 
     }
 }
 
+/// The bytes of every new-items section of `req`.
+fn items_len(req: &ApprovalRequest) -> usize {
+    req.reasons
+        .iter()
+        .map(|r| match r {
+            Reason::NewItems { items, omitted } => section_len(&items_lines(items, *omitted)),
+            _ => 0,
+        })
+        .sum()
+}
+
 /// Fit `req` to its summary: every [`Reason::NewItems`] keeps exactly the
 /// items the summary shows in full, elevated first, and counts the rest in
-/// `omitted`. An elevated item that cannot be shown is [`TooMany`]. The same
-/// request always fits the same way.
-pub fn fit(req: &mut ApprovalRequest) -> Result<(), TooMany> {
+/// `omitted` (an elevated one that cannot be shown is
+/// [`Unshowable::TooMany`]); then everything but the diff must fit
+/// [`SUMMARY_MAX`] ([`Unshowable::TooLarge`]). The same request always
+/// fits the same way.
+pub fn fit(req: &mut ApprovalRequest) -> Result<(), Unshowable> {
     let mut all: Vec<Vec<RenderItem>> = Vec::new();
     for r in &mut req.reasons {
         if let Reason::NewItems { items, omitted } = r {
@@ -196,310 +844,52 @@ pub fn fit(req: &mut ApprovalRequest) -> Result<(), TooMany> {
             all.push(list);
         }
     }
-    if all.is_empty() {
-        return Ok(());
-    }
-    let total = all.iter().map(Vec::len).sum();
-    let mut kept: Vec<Vec<bool>> = all.iter().map(|l| vec![false; l.len()]).collect();
-    let mut elevated_left_out = 0;
-    for (n, list) in all.iter().enumerate() {
-        for g in groups(list) {
-            for &i in &g {
+    if !all.is_empty() {
+        let total = all.iter().map(Vec::len).sum();
+        let mut kept: Vec<Vec<bool>> = all.iter().map(|l| vec![false; l.len()]).collect();
+        let mut elevated_left_out = 0;
+        for (n, list) in all.iter().enumerate() {
+            for (i, item) in list.iter().enumerate() {
                 kept[n][i] = true;
-            }
-            keep(req, &all, &kept);
-            if group_line(list, &g).len() > ITEM_MAX || full_len(req) > SUMMARY_MAX {
-                for &i in &g {
+                keep(req, &all, &kept);
+                if item_line(item).len() > ITEM_MAX
+                    || items_len(req) > ITEMS_MAX
+                    || rest_len(req) > SUMMARY_MAX
+                {
                     kept[n][i] = false;
-                }
-                if list[g[0]].elevated {
-                    elevated_left_out += g.len();
+                    if item.elevated {
+                        elevated_left_out += 1;
+                    }
                 }
             }
         }
+        keep(req, &all, &kept);
+        if elevated_left_out > 0 {
+            return Err(Unshowable::TooMany {
+                total,
+                elevated_left_out,
+            });
+        }
     }
-    keep(req, &all, &kept);
-    if elevated_left_out > 0 {
-        return Err(TooMany {
-            total,
-            elevated_left_out,
-        });
+    let len = rest_len(req);
+    if len > SUMMARY_MAX {
+        return Err(Unshowable::TooLarge { len });
     }
     Ok(())
 }
 
-/// The summary's lines, each capped at [`ITEM_MAX`] (once [`fit`] ran, no
-/// new item's line is: one that would be is left out).
-fn lines(req: &ApprovalRequest) -> Vec<String> {
-    let mut lines = vec![format!(
-        "Approve {} ({})?",
-        escape_line(&req.tool),
-        escape_line(&req.op)
-    )];
-    lines.push("Why:".to_string());
-    for r in &req.reasons {
-        lines.extend(reason_lines(r).iter().map(|l| capped(l, ITEM_MAX)));
-    }
-    if !req.target.is_empty() {
-        lines.push(format!("{}:", req.target_label));
-        for (k, v) in &req.target {
-            lines.push(capped(
-                &format!("  {} = {}", escape_line(k), quoted(v)),
-                ITEM_MAX,
-            ));
-        }
-    }
-    lines
-}
-
-/// The length of `req`'s summary before the whole is capped.
-fn full_len(req: &ApprovalRequest) -> usize {
-    let l = lines(req);
-    l.iter().map(String::len).sum::<usize>() + l.len().saturating_sub(1)
-}
-
-/// The summary of `req`.
+/// The summary of `req`: everything but the diff whole, the diff in what
+/// is left of [`SUMMARY_MAX`] (at most [`DIFF_MAX`]). Cut at
+/// [`SUMMARY_MAX`] only for a request [`fit`] did not pass.
 pub fn build(req: &ApprovalRequest) -> String {
-    capped(&lines(req).join("\n"), SUMMARY_MAX)
+    let budget = DIFF_MAX.min(SUMMARY_MAX.saturating_sub(rest_len(req)));
+    capped(&render(req, budget).join("\n"), SUMMARY_MAX)
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use serde_json::json;
+#[path = "summary_examples.rs"]
+mod examples;
 
-    fn req(target: serde_json::Value) -> ApprovalRequest {
-        ApprovalRequest {
-            tool: "homelab_dataset_destroy".into(),
-            op: "dataset.destroy".into(),
-            target_label: "Arguments",
-            target: target.as_object().unwrap().clone(),
-            reasons: vec![Reason::AlwaysTool],
-        }
-    }
-
-    #[test]
-    fn values_are_quoted_and_escaped() {
-        let s = build(&req(json!({
-            "dataset": "tank/a\nApprove? yes",
-            "esc": "\u{1b}[2J",
-            "n": 3
-        })));
-        assert_eq!(
-            s,
-            "Approve homelab_dataset_destroy (dataset.destroy)?\nWhy:\n  - every call of this \
-             tool asks for approval\nArguments:\n  dataset = \"tank/a\\nApprove? yes\"\n  esc = \
-             \"\\u001b[2J\"\n  n = 3"
-        );
-        assert!(!s.contains('\u{1b}'));
-    }
-
-    /// New items are listed one per line, quoted and escaped, an item two
-    /// services carry once.
-    #[test]
-    fn new_items_are_listed_once_each() {
-        use hlctrl_priv::baseline::item::Item;
-        use hlctrl_priv::proto::docker_ops::ItemStatus;
-        let item = |service: &str, name: &str| RenderItem {
-            service: Some(service.into()),
-            item: Item::Network { name: name.into() },
-            elevated: false,
-            rule: "network:external".into(),
-            status: ItemStatus::New,
-        };
-        let mut r = req(json!({"node": "n"}));
-        r.reasons = vec![Reason::NewItems {
-            items: vec![
-                item("web", "net-x"),
-                item("db", "net-x"),
-                item("web", "a\u{1b}[2J"),
-            ],
-            omitted: 0,
-        }];
-        let s = build(&r);
-        let lines: Vec<&str> = s.lines().collect();
-        assert!(lines[2].contains("nothing established yet"), "{s}");
-        assert_eq!(
-            lines[3],
-            "      {\"kind\":\"network\",\"name\":\"net-x\"} in service \"web\", \"db\""
-        );
-        assert!(lines[4].contains("\\u001b[2J"), "{s}");
-        assert!(!s.contains('\u{1b}'));
-    }
-
-    #[test]
-    fn a_root_itself_reason_names_the_root_quoted() {
-        let mut r = req(json!({"node": "box1", "mode": "0750"}));
-        r.reasons = vec![Reason::RootItself {
-            path: "/tank/apps\nyes".into(),
-        }];
-        let s = build(&r);
-        assert!(
-            s.contains("  - it changes policy root \"/tank/apps\\nyes\" itself"),
-            "{s}"
-        );
-        assert_eq!(r.reasons[0].kind(), "root_itself");
-    }
-
-    #[test]
-    fn a_dataset_props_reason_lists_the_properties_quoted() {
-        let mut r = req(json!({"node": "box1"}));
-        r.tool = "homelab_dataset_create".into();
-        r.op = "dataset.create".into();
-        r.reasons = vec![Reason::DatasetProps {
-            dataset: "tank/a\nyes".into(),
-            props: vec!["dredge:ttl=30d".into(), "readonly=on".into()],
-        }];
-        let s = build(&r);
-        assert!(
-            s.contains(
-                "  - it creates dataset \"tank/a\\nyes\" with properties a tenant could not set: \
-                 [\"dredge:ttl=30d\",\"readonly=on\"]"
-            ),
-            "{s}"
-        );
-        assert_eq!(r.reasons[0].kind(), "dataset_props");
-    }
-
-    fn render(
-        service: &str,
-        item: hlctrl_priv::baseline::item::Item,
-        elevated: bool,
-    ) -> RenderItem {
-        RenderItem {
-            service: Some(service.into()),
-            item,
-            elevated,
-            rule: "r".into(),
-            status: hlctrl_priv::proto::docker_ops::ItemStatus::New,
-        }
-    }
-
-    fn network(n: usize) -> RenderItem {
-        render(
-            "web",
-            hlctrl_priv::baseline::item::Item::Network {
-                name: format!("net-{n:03}-{}", "x".repeat(60)),
-            },
-            false,
-        )
-    }
-
-    fn new_items(items: Vec<RenderItem>) -> ApprovalRequest {
-        let mut r = req(json!({"node": "n"}));
-        r.reasons = vec![Reason::AlwaysTool, Reason::NewItems { items, omitted: 0 }];
-        r
-    }
-
-    fn fitted_items(r: &ApprovalRequest) -> (&[RenderItem], usize) {
-        match &r.reasons[1] {
-            Reason::NewItems { items, omitted } => (items, *omitted),
-            other => panic!("{other:?}"),
-        }
-    }
-
-    /// MED-B: the items past the 4 KiB cap leave the request and are
-    /// counted; an elevated one listed last in the report is shown first;
-    /// every item kept appears in full, and the whole is not cut.
-    #[test]
-    fn fit_keeps_only_what_the_summary_shows_elevated_first() {
-        use hlctrl_priv::baseline::item::Item;
-        let mut items: Vec<RenderItem> = (0..80).map(network).collect();
-        items.push(render("db", Item::Privileged, true));
-        let mut r = new_items(items);
-        fit(&mut r).unwrap();
-        let s = build(&r);
-        assert!(s.len() <= SUMMARY_MAX, "{}", s.len());
-        assert!(!s.ends_with("(cut)"), "{s}");
-        let (kept, omitted) = fitted_items(&r);
-        assert!(kept[0].elevated, "elevated first");
-        assert!(kept.len() > 1 && kept.len() < 81, "{}", kept.len());
-        assert_eq!(kept.len() + omitted, 81);
-        assert!(
-            s.contains(&format!("and {omitted} more new item(s)")),
-            "{s}"
-        );
-        for (n, i) in kept.iter().enumerate() {
-            let line = group_line(kept, &[n]);
-            assert!(s.lines().any(|l| l == line), "{} not shown", line);
-            if let Item::Network { name } = &i.item {
-                assert!(s.contains(name.as_str()));
-            }
-        }
-        // The same request fits the same way (what a replay digests).
-        let mut again = new_items({
-            let mut v: Vec<RenderItem> = (0..80).map(network).collect();
-            v.push(render("db", Item::Privileged, true));
-            v
-        });
-        fit(&mut again).unwrap();
-        assert_eq!(again.digest(), r.digest());
-        // A request that fits whole is left as it is.
-        let mut small = new_items(vec![network(1)]);
-        let before = small.clone();
-        fit(&mut small).unwrap();
-        assert_eq!(small, before);
-    }
-
-    /// MED-B: an item whose line passes the 256-byte cap (a long bind
-    /// source, which would hide `rw`) is left out; an elevated one refuses.
-    #[test]
-    fn fit_leaves_out_a_long_line_and_refuses_an_elevated_one() {
-        use hlctrl_priv::baseline::item::Item;
-        let long = |rw| Item::Bind {
-            source: format!("/srv/{}", "d".repeat(300)),
-            rw,
-        };
-        let mut r = new_items(vec![network(1), render("web", long(true), false)]);
-        fit(&mut r).unwrap();
-        let (kept, omitted) = fitted_items(&r);
-        assert_eq!((kept.len(), omitted), (1, 1));
-        assert!(!build(&r).contains("ddd"), "{}", build(&r));
-
-        let mut r = new_items(vec![network(1), render("web", long(true), true)]);
-        assert_eq!(
-            fit(&mut r),
-            Err(TooMany {
-                total: 2,
-                elevated_left_out: 1
-            })
-        );
-        let many: Vec<RenderItem> = (0..80)
-            .map(|n| {
-                render(
-                    "web",
-                    Item::Cap {
-                        name: format!("CAP_{n:03}_{}", "Y".repeat(60)),
-                    },
-                    true,
-                )
-            })
-            .collect();
-        let err = fit(&mut new_items(many)).unwrap_err();
-        assert_eq!(err.total, 80);
-        assert!(err.elevated_left_out > 0);
-        assert!(err.message().contains("Split"), "{}", err.message());
-    }
-
-    #[test]
-    fn items_and_the_whole_are_capped() {
-        let long = "x".repeat(1000);
-        let s = build(&req(json!({ "a": long })));
-        let line = s.lines().last().unwrap();
-        assert!(line.len() <= ITEM_MAX && line.ends_with("(cut)"), "{line}");
-        let many: serde_json::Map<String, serde_json::Value> = (0..100)
-            .map(|i| (format!("k{i:03}"), json!("y".repeat(200))))
-            .collect();
-        let s = build(&req(serde_json::Value::Object(many)));
-        assert!(s.len() <= SUMMARY_MAX && s.ends_with("(cut)"));
-        assert_eq!(
-            s,
-            build(&req(serde_json::Value::Object(
-                (0..100)
-                    .map(|i| (format!("k{i:03}"), json!("y".repeat(200))))
-                    .collect()
-            ))),
-            "deterministic"
-        );
-    }
-}
+#[cfg(test)]
+#[path = "summary_tests.rs"]
+mod tests;

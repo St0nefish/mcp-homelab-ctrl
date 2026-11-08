@@ -1,0 +1,23 @@
+Edit /etc/nginx/nginx.conf on box1
+Why it asks: writes outside every policy root
+change +1 -1 lines
+
+Reasons:
+  - it writes /etc/nginx/nginx.conf, outside every policy root: a host file, not a project's
+Target (as the server resolved it):
+  node: box1
+  paths: /etc/nginx/nginx.conf
+  path: /etc/nginx/nginx.conf
+Diff (+1 -1):
+  --- /etc/nginx/nginx.conf
+  +++ /etc/nginx/nginx.conf
+  @@ -10,7 +10,7 @@
+   http {
+       sendfile on;
+       keepalive_timeout 65;
+  -    client_max_body_size 1m;
+  +    client_max_body_size 512m;
+   
+       include /etc/nginx/conf.d/*.conf;
+   }
+Tool: homelab_file_edit (file.edit)

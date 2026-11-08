@@ -1,0 +1,16 @@
+Create grant ci-web
+Why it asks: this tool always asks
+3 rules, 1 with exec_privileged
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  label: ci-web
+  ttl_minutes: 120
+Rules:
+  - compose.up, compose.pull, logs.read on project node=box1 project=web
+  - file.read, file.write on project node=box1 project=web · compose: {"services":["web"],"binds":["/srv/media"]}
+  - docker.exec on container node=box1 container=web-app-1 · exec_privileged (root-equivalent exec)
+Approval overrides:
+  - homelab_compose: required
+Tool: homelab_grant_create (grant.create)

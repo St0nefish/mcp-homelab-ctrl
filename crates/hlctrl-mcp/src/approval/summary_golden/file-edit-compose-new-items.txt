@@ -1,0 +1,31 @@
+Edit /tank/apps/web/compose.yaml of web on box1
+Why it asks: new compose content (3 items, 1 elevated)
+change +4 -1 lines · ELEVATED: privileged (web)
+
+Reasons:
+  - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+Target (as the server resolved it):
+  node: box1
+  project: web
+  path: /tank/apps/web/compose.yaml
+New compose items (nothing established them yet):
+  service web:
+    - privileged  [ELEVATED: root-equivalent on the node]
+    - bind source=/srv/media rw=true
+    - network name=proxy
+Diff (+4 -1):
+  --- /tank/apps/web/compose.yaml
+  +++ /tank/apps/web/compose.yaml
+  @@ -1,7 +1,10 @@
+   services:
+     web:
+  -    image: nginx:1.25
+  +    image: nginx:1.27
+  +    privileged: true
+       volumes:
+         - ./conf:/etc/nginx/conf.d:ro
+  +      - /srv/media:/media
+       networks:
+         - default
+  +      - proxy
+Tool: homelab_file_edit (file.edit)

@@ -319,21 +319,98 @@ and disagree resolve to `required`.
     session; a reload of `server.yaml` that changes `approval` sends every
     operator session `notifications/tools/list_changed`.
   - **Summary.** Built by the server from what the call resolved to (an
-    `always` tool: its arguments; `homelab_docker_exec`: node, project,
-    service, container and argv): one line per reason and per value, every
-    value JSON-quoted with its control and invisible characters escaped,
-    each line at most 256 bytes and the whole at most 4 KiB. An approval
-    covers exactly what the summary showed: new compose items are listed
-    elevated first, and one whose line would pass 256 bytes or the whole
-    4 KiB is left out of the request, counted in a closing line ("… and N
-    more new item(s)") and not approved: the server records it in no
-    baseline, so a later file write asks about it again. When an elevated
-    item would be left out, the call is `approval_unavailable` with
-    `reason` `too_many_items` and nothing runs: split the change. So an
-    item behind "N more" is never elevated. An admin `up` or `rebuild` that
-    runs still records it: the helper's admin run records every item of
-    the services it deploys (all of them for an `up` naming none), shown
-    or not.
+    `always` tool: its arguments as given; a gated handler: its resolved
+    target), never from the agent's prose (its `reason` is shown last, as
+    the agent's). Plain text, no markdown: Claude Code renders neither the
+    elicitation message nor a tool input as markdown. The elicitation dialog
+    shows only the first three lines, each cut at the terminal width; the
+    `homelab_approve` prompt shows the whole text, wrapped and scrollable.
+    So:
+    1. line 1, the headline: what happens, to what, on which node;
+    2. line 2, `Why it asks:` and each reason in a few words;
+    3. line 3, when there is one, the gist: the diff's size, the elevated
+       compose items, the command, the properties, the grant's rules or
+       rule changes;
+    then a blank line and the details: `Reasons:` (one bullet each, in
+    full), the target as `key: value` lines, and per kind `Command:` (an
+    exec or one-shot argv as one shell-quoted line), `Properties:`
+    (`name=value`, as written), `Rules:` and `Approval overrides:`
+    (`homelab_grant_create`: one bullet per rule, its ops, target and
+    allowance), `Rule changes (stored spec -> new spec):`
+    (`homelab_grant_update`: `+` and `-` per target's ops, `~` per approval
+    or allowance change, computed from the stored spec as the update
+    would write it, so a spec changed since is `approval_stale` on replay,
+    and an update the handler would refuse is refused before anything is
+    asked), `New compose items` (grouped per service, elevated ones
+    marked `[ELEVATED: …]`), `Diff (+A -R):` (a file write or edit, a
+    `homelab_secret_wire` included: the unified diff against the file as
+    the write found it, raw lines with three of context; for a redacted
+    file the masked diff, or a plain statement that it cannot be shown) and
+    the tool. Secret tools show names, keys and `op://` references, never
+    values. Every value from a caller or a node has its control, bidi and
+    zero-width characters escaped (a diff line by line); a value that is
+    empty, padded, holds a backslash or a character the escape changes is
+    shown JSON-quoted. The same request always builds the same text, which
+    `homelab_approve` compares byte for byte.
+
+    An approval covers exactly what the summary showed:
+    - New compose items are listed elevated first, the section at most
+      2560 bytes and each line at most 256. One that does not fit is left
+      out of the request, counted in a closing line ("… and N more new
+      item(s)") and not approved: the server records it in no baseline,
+      so a later file write asks about it again. When an elevated item
+      would be left out, the call is `approval_unavailable` with `reason`
+      `too_many_items` and nothing runs: split the change. So an item
+      behind "N more" is never elevated. An admin `up` or `rebuild` that
+      runs still records it: the helper's admin run records every item of
+      the services it deploys (all of them for an `up` naming none), shown
+      or not.
+    - Everything else but the diff (the target, the command, grant rules
+      and rule changes) is shown whole, a long value wrapped onto
+      continuation lines. A summary that would pass 6 KiB without its diff
+      is `approval_unavailable` with `reason` `too_large_to_show`.
+    - A diff is shown up to 40 lines and 2560 bytes (a line over 256 bytes
+      is cut short). Past that, a closing line says how many lines are not
+      shown, how large the change is in all, and that approving approves
+      all of it. The approval's digest covers the whole diff, so a replay
+      that would write anything else is `approval_stale`.
+
+    An example: a compose-file edit that adds an elevated item, as
+    `homelab_approve` shows it (the elicitation dialog shows lines 1 to 3):
+
+    ```text
+    Edit /tank/apps/web/compose.yaml of web on box1
+    Why it asks: new compose content (3 items, 1 elevated)
+    change +4 -1 lines · ELEVATED: privileged (web)
+
+    Reasons:
+      - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+    Target (as the server resolved it):
+      node: box1
+      project: web
+      path: /tank/apps/web/compose.yaml
+    New compose items (nothing established them yet):
+      service web:
+        - privileged  [ELEVATED: root-equivalent on the node]
+        - bind source=/srv/media rw=true
+        - network name=proxy
+    Diff (+4 -1):
+      --- /tank/apps/web/compose.yaml
+      +++ /tank/apps/web/compose.yaml
+      @@ -1,7 +1,10 @@
+       services:
+         web:
+      -    image: nginx:1.25
+      +    image: nginx:1.27
+      +    privileged: true
+           volumes:
+             - ./conf:/etc/nginx/conf.d:ro
+      +      - /srv/media:/media
+           networks:
+             - default
+      +      - proxy
+    Tool: homelab_file_edit (file.edit)
+    ```
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
     stale, unavailable or let through with no usable gate
     (`no_gate_available`) is an audit row of its own (op `approval`, target
@@ -517,7 +594,10 @@ and disagree resolve to `required`.
     (`link` without an OAuth subject), both only where the
     `approval.gate.unavailable` key for the call is `refuse` (`always` by
     default); `too_many_items` (the summary cannot show every new compose item
-    and an elevated one would be left out: split the change); `no_session` (no MCP session to ask
+    and an elevated one would be left out: split the change);
+    `too_large_to_show` (the summary, its diff aside, would pass 6 KiB: a
+    target, command or grant rule set too large to show whole; split the
+    change); `no_session` (no MCP session to ask
     in) or `too_many_pending` (64 calls already held for this caller);
     `config` names the `server.yaml` setting that changes the answer.
     Nothing ran.

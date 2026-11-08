@@ -1,0 +1,10 @@
+Compose pull hlctrl on box1
+Why it asks: this server's own project
+
+Reasons:
+  - it acts on this server's own compose project: compose.pull of 'hlctrl' on box1 pulls new images for this server's own project
+Target (as the server resolved it):
+  node: box1
+  project: hlctrl
+  services: (none)
+Tool: homelab_compose (compose.pull)

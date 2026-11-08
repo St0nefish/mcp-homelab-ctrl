@@ -124,11 +124,20 @@ pub fn bind_denied(node: &str, violations: Vec<BindViolation>) -> HlError {
     }
 }
 
+/// The content change a gated write would make: what the file holds now
+/// (`None`: it does not exist, the write creates it) and what it would hold.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct WriteChange<'a> {
+    pub before: Option<&'a str>,
+    pub after: &'a str,
+}
+
 /// Decides, from the out-of-lock render of a compose-file write, the gate
-/// its in-lock render faces. The server's admin judge asks its human here.
+/// its in-lock render faces. The server's admin judge asks its human here,
+/// shown `change`.
 pub trait ContentJudge: Send + Sync {
-    /// The gate for a write of `resolved` whose candidate rendered as
-    /// `check`.
+    /// The gate for a write of `resolved` making `change`, whose candidate
+    /// rendered as `check`.
     ///
     /// # Errors
     ///
@@ -137,10 +146,11 @@ pub trait ContentJudge: Send + Sync {
     fn judge<'a>(
         &'a self,
         resolved: &'a ResolvedFile,
+        change: WriteChange<'a>,
         check: &'a RenderCheck,
     ) -> Pin<Box<dyn Future<Output = Result<ContentGate>> + Send + 'a>>;
 
-    /// A write of `resolved` that renders nothing (the file is not one of
+    /// A write of `resolved` making `change` that renders nothing (the file is not one of
     /// its project's compose files): the server settles what else the call
     /// asks about here, at the same point a rendered write is judged, so a
     /// call asks once, before the lock, whether or not it renders.
@@ -151,6 +161,7 @@ pub trait ContentJudge: Send + Sync {
     fn unrendered<'a>(
         &'a self,
         resolved: &'a ResolvedFile,
+        change: WriteChange<'a>,
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
@@ -183,8 +194,8 @@ impl<'a> WriteGate<'a> {
         }
     }
 
-    /// The gate for `check`, the out-of-lock render of `resolved`, which it
-    /// must itself pass.
+    /// The gate for `check`, the out-of-lock render of `resolved` making
+    /// `change`, which it must itself pass.
     ///
     /// # Errors
     ///
@@ -192,11 +203,12 @@ impl<'a> WriteGate<'a> {
     pub async fn decide(
         &self,
         resolved: &ResolvedFile,
+        change: WriteChange<'_>,
         check: &RenderCheck,
     ) -> Result<ContentGate> {
         let gate = match self {
             WriteGate::Fixed(g) => (*g).clone(),
-            WriteGate::Judged { judge, .. } => judge.judge(resolved, check).await?,
+            WriteGate::Judged { judge, .. } => judge.judge(resolved, change, check).await?,
         };
         gate.check(&resolved.node, check)?;
         Ok(gate)
@@ -208,10 +220,14 @@ impl<'a> WriteGate<'a> {
     /// # Errors
     ///
     /// The judge's refusal.
-    pub async fn decide_unrendered(&self, resolved: &ResolvedFile) -> Result<()> {
+    pub async fn decide_unrendered(
+        &self,
+        resolved: &ResolvedFile,
+        change: WriteChange<'_>,
+    ) -> Result<()> {
         match self {
             WriteGate::Fixed(_) => Ok(()),
-            WriteGate::Judged { judge, .. } => judge.unrendered(resolved).await,
+            WriteGate::Judged { judge, .. } => judge.unrendered(resolved, change).await,
         }
     }
 }
