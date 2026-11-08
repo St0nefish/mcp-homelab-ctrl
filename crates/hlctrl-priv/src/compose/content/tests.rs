@@ -1568,3 +1568,59 @@ fn annotations_logging_and_oom_need_their_fields() {
         )]
     );
 }
+
+/// A `pid` or `ipc` share of a service is elevated when its chain ends at
+/// the host's namespace or a container's, as a network share is: the item
+/// names that end. A chain ending at a service with a namespace of its own
+/// keeps its value and is not elevated.
+#[test]
+fn a_namespace_share_chain_to_the_host_is_elevated() {
+    use crate::baseline::item::{HostRoots, elevated};
+    let item_of = |services: serde_json::Value, svc: &str, path: &str| {
+        let cfg = json!({ "services": services });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let j = check(&r.facts)
+            .into_iter()
+            .find(|j| j.service.as_deref() == Some(svc) && j.path == path)
+            .unwrap_or_else(|| panic!("{svc} {path}"));
+        match j.trail().last() {
+            Some(Class::OutOfScope { item, .. }) => item.clone(),
+            other => panic!("{other:?}"),
+        }
+    };
+    let roots = HostRoots::anywhere();
+    for key in ["pid", "ipc"] {
+        for (end, want) in [
+            ("host", Some("host")),
+            ("container:other", Some("container:other")),
+            ("private", None),
+        ] {
+            let mut db = json!({"image": "x"});
+            if end != "private" {
+                db[key] = json!(end);
+            }
+            let svcs = json!({
+                "db": db,
+                "relay": {"image": "x", key: "service:db"},
+                "side": {"image": "x", key: "service:relay"}
+            });
+            let item = item_of(svcs, "side", &format!("{key}:service:relay"));
+            let Item::Namespace { target, .. } = &item else {
+                panic!("{item:?}");
+            };
+            assert_eq!(target, want.unwrap_or("service:relay"), "{key} {end}");
+            assert_eq!(
+                elevated(&item, &BTreeSet::from([item.clone()]), &roots),
+                want.is_some(),
+                "{key} {end}"
+            );
+        }
+        // Another container's namespace, named directly, is elevated too.
+        let item = item_of(
+            json!({"side": {"image": "x", key: "container:other"}}),
+            "side",
+            &format!("{key}:container:other"),
+        );
+        assert!(elevated(&item, &BTreeSet::from([item.clone()]), &roots));
+    }
+}

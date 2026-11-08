@@ -49,7 +49,10 @@
 //! service's own `host_network`, as if it had set that value itself. A
 //! chain that names a service the project does not have, or loops, is
 //! refused for every caller. Any `service:` value of the other keys is
-//! judged like `host`. A tenant allowance that pins `image` admits nothing
+//! judged like `host`; its item follows that key's `service:` chain the
+//! same way and, at a service that shares the host's namespace or a
+//! container's, names that end's value (`host`, `container:<name>`), so the
+//! share is elevated as that value is. A tenant allowance that pins `image` admits nothing
 //! unless the rendered `image` equals the pin, the service has no `build`
 //! section and the image qualifies ([`super::image`]): otherwise each item
 //! it would admit is `capability:image_mismatch` or
@@ -71,40 +74,43 @@ use crate::proto::role::NamespaceKind;
 use super::extract::{DeviceCount, DeviceRequest, Reservation, ServiceFacts};
 use super::judge::{Class, Judged, Origin};
 
-/// Where a `network_mode: service:<target>` share ends, following the
+/// Where a `service:<target>` share of one of the
+/// [`super::extract::HOST_MODE_KEYS`] ends, following that key's
 /// `service:` chain through the rendered project.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum NetworkEnd {
-    /// A service with a network of its own: no capability.
-    Ordinary,
-    /// A service that shares the host's network or a container's.
-    Shared,
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ShareEnd {
+    /// A service with a namespace of its own: for the network, no
+    /// capability.
+    Own,
+    /// A service that shares the host's namespace or a container's: the
+    /// value it sets (`host` or `container:<name>`).
+    Shared(String),
     /// A target the project does not have, or a chain that loops.
     Unresolved,
 }
 
-/// Follow `network_mode: service:` from `target` to the service that owns
-/// the network the chain shares.
-fn network_end(facts: &BTreeMap<String, ServiceFacts>, target: &str) -> NetworkEnd {
+/// Follow `key: service:` from `target` to the service that owns the
+/// namespace the chain shares.
+fn share_end(facts: &BTreeMap<String, ServiceFacts>, key: &str, target: &str) -> ShareEnd {
     let mut seen = BTreeSet::new();
     let mut cur = target;
     loop {
         if !seen.insert(cur) {
-            return NetworkEnd::Unresolved;
+            return ShareEnd::Unresolved;
         }
         let Some(f) = facts.get(cur) else {
-            return NetworkEnd::Unresolved;
+            return ShareEnd::Unresolved;
         };
         let mode = f
             .host_modes
             .iter()
-            .find(|(k, _)| *k == "network_mode")
+            .find(|(k, _)| *k == key)
             .map(|(_, v)| v.as_str());
         match mode {
-            None => return NetworkEnd::Ordinary,
+            None => return ShareEnd::Own,
             Some(v) => match v.strip_prefix("service:") {
                 Some(next) => cur = next,
-                None => return NetworkEnd::Shared,
+                None => return ShareEnd::Shared(v.to_string()),
             },
         }
     }
@@ -182,9 +188,9 @@ fn oom_item(entry: &str) -> Item {
     }
 }
 
-/// Every capability `f` sets: its `path` and its finding. `net_end` says
-/// where a `network_mode: service:<target>` share ends.
-fn items(f: &ServiceFacts, net_end: impl Fn(&str) -> NetworkEnd) -> Vec<(String, Class)> {
+/// Every capability `f` sets: its `path` and its finding. `end` says
+/// where a `<key>: service:<target>` share ends.
+fn items(f: &ServiceFacts, end: impl Fn(&str, &str) -> ShareEnd) -> Vec<(String, Class)> {
     fn push(out: &mut Vec<(String, Class)>, path: String, rule: Fixed, item: Item) {
         out.push((path, Class::of(rule, item)));
     }
@@ -222,10 +228,10 @@ fn items(f: &ServiceFacts, net_end: impl Fn(&str) -> NetworkEnd) -> Vec<(String,
             // no service of the project or loops is refused whatever is
             // admitted.
             if let Some(target) = value.strip_prefix("service:") {
-                match net_end(target) {
-                    NetworkEnd::Ordinary => continue,
-                    NetworkEnd::Shared => {}
-                    NetworkEnd::Unresolved => {
+                match end(key, target) {
+                    ShareEnd::Own => continue,
+                    ShareEnd::Shared(_) => {}
+                    ShareEnd::Unresolved => {
                         out.push((path, Class::Keep(Fixed::CapHostNetwork.into())));
                         continue;
                     }
@@ -241,16 +247,22 @@ fn items(f: &ServiceFacts, net_end: impl Fn(&str) -> NetworkEnd) -> Vec<(String,
             );
             continue;
         }
-        // Any other key's `service:` share is judged like `host`.
+        // Any other key's `service:` share is judged like `host`. Its item
+        // names the namespace the chain ends at when that is the host's or
+        // a container's, so the share is elevated as that value is
+        // ([`crate::baseline::item::elevated`]); a chain ending at a
+        // service with a namespace of its own, or unresolved, keeps the
+        // value as rendered.
+        let target = match value.strip_prefix("service:").map(|t| end(key, t)) {
+            Some(ShareEnd::Shared(v)) => v,
+            _ => value.clone(),
+        };
         match namespace(key) {
             Some(namespace) => push(
                 &mut out,
                 path,
                 Fixed::CapHostNamespace,
-                Item::Namespace {
-                    namespace,
-                    target: value.clone(),
-                },
+                Item::Namespace { namespace, target },
             ),
             None => out.push((path, Class::Keep(Fixed::CapHostNamespace.into()))),
         }
@@ -342,7 +354,7 @@ fn items(f: &ServiceFacts, net_end: impl Fn(&str) -> NetworkEnd) -> Vec<(String,
 pub fn check(facts: &BTreeMap<String, ServiceFacts>) -> Vec<Judged> {
     let mut out = Vec::new();
     for (svc, f) in facts {
-        for (path, class) in items(f, |t| network_end(facts, t)) {
+        for (path, class) in items(f, |k, t| share_end(facts, k, t)) {
             out.push(Judged::one(
                 Some(svc.clone()),
                 HostPathKind::Capability,

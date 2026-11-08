@@ -339,8 +339,10 @@ pub fn shares_network(service: &BTreeSet<Item>) -> bool {
 ///   not elevated, though it is still an out-of-scope item a tenant needs
 ///   an allowance or a baseline for, and an admin's approval asks for it
 ///   through `triggers.other`;
-/// - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of
-///   `host`; and a network namespace that may be the host's, as
+/// - every namespace that may be the host's: `pid`, `ipc`, `uts`, `userns`
+///   or `cgroup` of `host` or of another container (`container:<x>`, not
+///   judged), a `service:` chain the content check followed to one of
+///   those included (its item names the chain's end); and a network namespace that may be the host's, as
 ///   [`shares_network`] reads it: `network_mode: host`, another
 ///   container's (`container:<x>`, not judged, so possibly the host's), or a
 ///   `service:` chain the content check followed to one of those (it names
@@ -373,7 +375,9 @@ pub fn elevated(item: &Item, service: &BTreeSet<Item>, roots: &HostRoots) -> boo
             ELEVATED_CAPS.contains(&bare.as_str())
                 || (NETWORK_CAPS.contains(&bare.as_str()) && shares_network(service))
         }
-        Item::Namespace { target, .. } => target == "host",
+        // A `service:` chain to the host's or a container's namespace
+        // carries that end's value (the content check resolves it).
+        Item::Namespace { target, .. } => target == "host" || target.starts_with("container:"),
         // The content check names this item only for a namespace that may
         // be the host's, a `service:` chain resolved to its end included.
         Item::HostNetwork { .. } => true,
@@ -785,8 +789,11 @@ mod tests {
             (ns(NamespaceKind::Uts, "host"), true),
             (ns(NamespaceKind::Userns, "host"), true),
             (ns(NamespaceKind::Cgroup, "host"), true),
+            // A `service:` chain the content check did not resolve to the
+            // host's or a container's namespace keeps its value.
             (ns(NamespaceKind::Pid, "service:db"), false),
-            (ns(NamespaceKind::Ipc, "container:x"), false),
+            (ns(NamespaceKind::Ipc, "container:x"), true),
+            (ns(NamespaceKind::Pid, "container:x"), true),
             (Item::HostNetwork { mode: s("host") }, true),
             // Another container's network, or a `service:` chain the content
             // check resolved to the host's or a container's: possibly the
