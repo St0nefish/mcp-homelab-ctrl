@@ -4028,9 +4028,10 @@ impl HomelabServer {
                        readonly, canmount, snapdir, copies, sync, primarycache, volsize and \
                        the reserved `dredge:` namespace (a `dredge:ttl` is a retention such \
                        as `30d`); a grant is refused those (`dredge:` is `denied`, rule \
-                       `reserved_property`). encryption is never settable. A dataset mounted \
-                       where the helper's own files are is `denied` (rule \
-                       `helper_integrity`). A sharenfs value is `off`, or \
+                       `reserved_property`). encryption is never settable. On a dataset mounted \
+                       where the helper's own files are, a change of mountpoint, canmount, \
+                       readonly or sharenfs is `denied` (rule `helper_integrity`); a tuning \
+                       property is not. A sharenfs value is `off`, or \
                        comma-separated NFS options with at least one ro=/rw=<clients> \
                        (plus sec=, anonuid=, anongid=, sync, no_root_squash, ...) whose \
                        clients are host names or IPv4 addresses (`@10.0.0.0/8` style \
@@ -5673,7 +5674,10 @@ fn advertise_approval(
 /// ZFS-only arguments are refused, never ignored.
 impl HomelabServer {
     /// `homelab_dataset_create` on a btrfs path: an empty subvolume with its
-    /// `.snapshots` directory.
+    /// `.snapshots` directory. Its approval settles where the target does,
+    /// before anything is created, as the ZFS create's: one prompt, for the
+    /// tool's `always` mode when set (a subvolume takes no properties, so
+    /// `dataset_props` never fires).
     async fn btrfs_create(
         &self,
         op: &'static str,
@@ -5698,7 +5702,10 @@ impl HomelabServer {
         self.enforce_policy(op, None, p.reason.as_deref())?;
         let principal = Self::caller()?;
         let auth = self
-            .btrfs_target(&principal, op, &p.dataset, p.node.as_deref())
+            .gathered(
+                &principal,
+                self.btrfs_target(&principal, op, &p.dataset, p.node.as_deref()),
+            )
             .await?;
         let out = self.btrfs_create_of(&auth).await?;
         let changelog = self
@@ -18911,6 +18918,98 @@ nodes:
             assert!(out.0.get("baseline").is_none(), "{}", out.0);
         }
 
+        /// MED-B: an `up` whose new items do not fit the 4 KiB summary asks
+        /// about the ones it can show (the elevated one first), records only
+        /// those, and the next `up` asks about the rest.
+        #[tokio::test]
+        async fn an_up_records_only_the_items_its_summary_showed() {
+            let (_d, server, h) = compose_server_fixture();
+            let name = |n: usize| format!("net-{n:03}-{}", "x".repeat(60));
+            let mut items: Vec<RenderItem> = (0..80)
+                .map(|n| net("web", &name(n), ItemStatus::New))
+                .collect();
+            items.push(RenderItem {
+                service: Some("db".into()),
+                item: Item::Privileged,
+                elevated: true,
+                rule: "capability:privileged".into(),
+                status: ItemStatus::New,
+            });
+            let added = serve_render(&h, items);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            let summary = &asked[0];
+            assert!(summary.len() <= approval::summary::SUMMARY_MAX);
+            assert!(summary.contains("privileged"), "{summary}");
+            assert!(summary.contains("more new item(s)"), "{summary}");
+            let recorded = added.lock().unwrap().clone();
+            assert!(
+                recorded.len() > 1 && recorded.len() < 81,
+                "{}",
+                recorded.len()
+            );
+            assert_eq!(out.0["baseline"]["added"], recorded.len(), "{}", out.0);
+            for v in &recorded {
+                if let Some(n) = v["item"]["name"].as_str() {
+                    assert!(summary.contains(n), "{n} recorded, not shown");
+                } else {
+                    assert_eq!(v["item"]["kind"], "privileged", "{v}");
+                }
+            }
+            assert!(!summary.contains(&name(79)), "the last is left out");
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "the rest ask again: {asked:?}");
+            // The privileged item and networks 0.. were recorded; the first
+            // network left out leads the second question.
+            let next = recorded.len() - 1;
+            assert!(asked[0].contains(&name(next)), "{}", asked[0]);
+            assert!(!asked[0].contains(&name(next - 1)), "{}", asked[0]);
+            assert!(!asked[0].contains("privileged"), "{}", asked[0]);
+        }
+
+        /// MED-B: an `up` whose elevated items cannot all be shown is
+        /// refused `too_many_items` before anything is asked or run.
+        #[tokio::test]
+        async fn an_up_with_too_many_elevated_items_is_refused() {
+            let (_d, server, h) = compose_server_fixture();
+            let items: Vec<RenderItem> = (0..80)
+                .map(|n| RenderItem {
+                    service: Some("web".into()),
+                    item: Item::Cap {
+                        name: format!("CAP_{n:03}_{}", "Y".repeat(60)),
+                    },
+                    elevated: true,
+                    rule: "capability:cap_add".into(),
+                    status: ItemStatus::New,
+                })
+                .collect();
+            let added = serve_render(&h, items);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert_eq!(out.0["reason"], "too_many_items", "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+            assert!(added.lock().unwrap().is_empty());
+        }
+
         /// Declined, the `up` does not run.
         #[tokio::test]
         async fn a_declined_up_runs_nothing() {
@@ -27679,9 +27778,10 @@ nodes:
             /// a Claude Code session (elicitation chosen by auto, name in
             /// honours_flag) runs it unasked, flagged; another elicitation
             /// client is asked; a forced elicitation gate asks even Claude
-            /// Code; a client with no gate runs it unasked, warned, under the
-            /// default `unavailable: allow`, and gets approval_unavailable
-            /// naming the setting under `refuse`.
+            /// Code; a client with no gate is refused approval_unavailable
+            /// under the default `unavailable.always: refuse` (D17), naming
+            /// the setting, and runs it unasked, warned, under
+            /// `always: allow` (or the D13 scalar `allow`).
             #[tokio::test]
             async fn an_always_tool_is_gated_unless_the_client_asks_on_the_flag() {
                 let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
@@ -27725,26 +27825,69 @@ nodes:
                 assert_eq!(out["error"], "approval_declined", "{out}");
                 assert_eq!(cc_shown.lock().unwrap().len(), 1);
 
-                set(&mut server, "approval: {tools: {homelab_usage: always}}");
-                let c = connect(&server, oauth("me"), Client::new("other", false)).await;
-                let out = call(&c, "homelab_usage", usage.clone()).await;
-                assert!(ok(&out), "{out}");
-                let warning = out["approval_warning"].as_str().expect("warned");
-                assert!(warning.contains("approval.gate.unavailable"), "{warning}");
-                assert!(warning.contains("link_unavailable"), "{warning}");
-
-                set(
-                    &mut server,
+                for yaml in [
+                    "approval: {tools: {homelab_usage: always}}",
                     "approval: {gate: {unavailable: refuse}, tools: {homelab_usage: always}}",
-                );
+                    "approval: {gate: {unavailable: {dynamic: allow}}, \
+                     tools: {homelab_usage: always}}",
+                ] {
+                    set(&mut server, yaml);
+                    let c = connect(&server, oauth("me"), Client::new("other", false)).await;
+                    let tools = c.list_all_tools().await.unwrap();
+                    assert_eq!(flagged(&tools, "homelab_usage"), Some(false), "{yaml}");
+                    let out = call(&c, "homelab_usage", usage.clone()).await;
+                    assert_eq!(out["error"], "approval_unavailable", "{yaml}: {out}");
+                    assert_eq!(out["reason"], "link_unavailable");
+                    assert_eq!(
+                        out["config"],
+                        "approval.gate.clients.cc or approval.gate.default"
+                    );
+                    let message = out["message"].as_str().unwrap();
+                    assert!(
+                        message.contains("approval.gate.unavailable.always"),
+                        "{message}"
+                    );
+                }
+
+                for yaml in [
+                    "approval: {gate: {unavailable: {always: allow}}, \
+                     tools: {homelab_usage: always}}",
+                    "approval: {gate: {unavailable: allow}, tools: {homelab_usage: always}}",
+                ] {
+                    set(&mut server, yaml);
+                    let c = connect(&server, oauth("me"), Client::new("other", false)).await;
+                    let out = call(&c, "homelab_usage", usage.clone()).await;
+                    assert!(ok(&out), "{yaml}: {out}");
+                    let warning = out["approval_warning"].as_str().expect("warned");
+                    assert!(
+                        warning.contains("approval.gate.unavailable.always"),
+                        "{warning}"
+                    );
+                    assert!(warning.contains("link_unavailable"), "{warning}");
+                }
+            }
+
+            /// MED-A (D17): with no usable gate, an `always` tool that is
+            /// irreversible (`homelab_snapshot_destroy`) is refused by
+            /// default, and nothing reaches the helper.
+            #[tokio::test]
+            async fn an_irreversible_always_tool_is_refused_without_a_gate() {
+                let (_d, server, h) = privileged_exec_server().await;
                 let c = connect(&server, oauth("me"), Client::new("other", false)).await;
-                let out = call(&c, "homelab_usage", usage.clone()).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_snapshot_destroy"), Some(false));
+                let before = h.calls().len();
+                let out = call(
+                    &c,
+                    "homelab_snapshot_destroy",
+                    json!({"node": "box1", "snapshot": "tank/a@s1", "reason": "test"}),
+                )
+                .await;
                 assert_eq!(out["error"], "approval_unavailable", "{out}");
                 assert_eq!(out["reason"], "link_unavailable");
-                assert_eq!(
-                    out["config"],
-                    "approval.gate.clients.cc or approval.gate.default"
-                );
+                assert_eq!(h.calls().len(), before, "nothing reached the helper");
+                let rows = approval_rows(&server).await;
+                assert_eq!(rows.last().unwrap().1, "deny", "{rows:?}");
             }
 
             /// The approval rows' `reasons`, oldest first.
@@ -27832,12 +27975,13 @@ nodes:
                 assert_eq!(runs(&h), 1);
             }
 
-            /// U3 (D13): with no usable gate (a client without elicitation
-            /// outside honours_flag: `link`, not served; a static token:
-            /// `no_subject`) the default `approval.gate.unavailable: allow`
-            /// runs the call unasked: a `no_gate_available` row lists the
-            /// reasons and the result warns, naming the key. `refuse` answers
-            /// approval_unavailable, as before.
+            /// U3 (D13, D17): with no usable gate (a client without
+            /// elicitation outside honours_flag: `link`, not served; a static
+            /// token: `no_subject`) a trigger's call (here `exec_privileged`)
+            /// runs unasked under the default
+            /// `approval.gate.unavailable.dynamic: allow`: a
+            /// `no_gate_available` row lists the reasons and the result warns,
+            /// naming the key. `refuse` answers approval_unavailable.
             #[tokio::test]
             async fn no_usable_gate_runs_warned_or_refuses_by_config() {
                 let static_token = Principal::Operator {
@@ -27857,7 +28001,10 @@ nodes:
                     assert_eq!(execs(&h).len(), 1);
                     let warning = out["approval_warning"].as_str().expect("warned");
                     assert!(warning.contains("not asked"), "{warning}");
-                    assert!(warning.contains("approval.gate.unavailable"), "{warning}");
+                    assert!(
+                        warning.contains("approval.gate.unavailable.dynamic"),
+                        "{warning}"
+                    );
                     assert!(warning.contains(why), "{warning}");
                     assert!(warning.contains("exec_privileged"), "{warning}");
                     let rows = approval_rows(&server).await;
@@ -28180,6 +28327,66 @@ nodes:
                 h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
                 json!({"role": "admin", "subvolume": pref("web")})
             );
+        }
+
+        /// LOW-C: a btrfs create settles its approval like the ZFS one:
+        /// with `homelab_dataset_create: always` it asks once, and a decline
+        /// creates nothing.
+        #[tokio::test]
+        async fn create_asks_when_the_tool_is_always() {
+            use approval::elicit::Answer;
+            let h = helper();
+            h.on::<BtrfsSubvolumeCreate, _>(|p| {
+                Ok(BtrfsSubvolumeCreateResult {
+                    snapshot_dir: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p.subvolume.rel.join(".snapshots").unwrap(),
+                    },
+                    subvolume: p.subvolume,
+                    subvolume_id: Some(310),
+                    uuid: Some("u-310".into()),
+                    after: None,
+                })
+            });
+            let (_dir, mut server) = server(&h);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval: {tools: {homelab_dataset_create: always}}",
+                )
+                .unwrap(),
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[Answer::Declined],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/web"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("every call of this tool"), "{}", asked[0]);
+            assert!(h.calls_of(Method::BtrfsSubvolumeCreate).is_empty());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[Answer::Approved],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/web"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "one prompt: {asked:?}");
+            assert_eq!(h.calls_of(Method::BtrfsSubvolumeCreate).len(), 1);
+
+            // The compiled-in `dynamic` mode asks nothing for a subvolume.
+            server.policy =
+                policy::SharedPolicy::new(policy::PolicyConfig::from_yaml("{}").unwrap());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/app"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
         }
 
         #[tokio::test]

@@ -26,10 +26,14 @@
 //!   never carries the flag: the server asks once for the `always` reason
 //!   and the others together, so the client's flag prompt never comes on
 //!   top of the server's.
-//! - **No usable gate:** `approval.gate.unavailable` decides. `allow` (the
-//!   default) runs the call unasked, with an audit row `no_gate_available`
-//!   listing the reasons and an `approval_warning` in the result; `refuse`
-//!   answers `approval_unavailable`.
+//! - **No usable gate:** `approval.gate.unavailable` decides, by why the
+//!   call asks: `always` for a call whose reasons hold its tool's `always`,
+//!   `dynamic` for one only a trigger made ask (D17). `allow` runs the call
+//!   unasked, with an audit row `no_gate_available` listing the reasons and
+//!   an `approval_warning` in the result; `refuse` answers
+//!   `approval_unavailable`. The defaults are `dynamic: allow` and
+//!   `always: refuse`, so an irreversible `always` tool never runs unasked
+//!   unless the file says so.
 //! - **Gates:** [`gate::select`]. `elicitation` asks inside the call
 //!   ([`elicit`]); `approve_tool` holds the call ([`pending`]) and answers
 //!   `approval_required`, and `homelab_approve {approval_id, summary}`
@@ -179,8 +183,12 @@ pub enum Reason {
     SelfTarget { what: String },
     /// `new_network`, `new_bind`, `elevated`, `other`: compose items the
     /// render reports that nothing establishes yet ([`triggers::evaluate`]).
+    /// Once [`summary::fit`] ran, `items` are exactly the ones its summary
+    /// shows in full, and `omitted` counts those left out: they are not
+    /// approved, and are asked about again by the next call.
     NewItems {
         items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+        omitted: usize,
     },
     /// `root_itself`: the call changes policy root `path` itself.
     RootItself { path: String },
@@ -218,7 +226,9 @@ impl Reason {
                 json!({"kind": self.kind(), "container": container})
             }
             Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
-            Reason::NewItems { items } => json!({"kind": self.kind(), "items": items}),
+            Reason::NewItems { items, omitted } => {
+                json!({"kind": self.kind(), "items": items, "omitted": omitted})
+            }
             Reason::RootItself { path } | Reason::WriteOutsideRoots { path } => {
                 json!({"kind": self.kind(), "path": path})
             }
@@ -343,11 +353,13 @@ pub struct PreApproved {
 }
 
 /// A call that ran unasked because no gate could ask in its session
-/// (`approval.gate.unavailable: allow`).
+/// (`approval.gate.unavailable`, the key that applied set to `allow`).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Unasked {
     /// Why no gate could ask (`link_unavailable`, `no_subject`).
     pub why: &'static str,
+    /// The `approval.gate.unavailable` key that let it run.
+    pub key: &'static str,
     /// The reasons it would have asked about.
     pub reasons: Vec<&'static str>,
 }
@@ -357,9 +369,9 @@ impl Unasked {
     pub fn warning(&self) -> String {
         format!(
             "the owner was not asked: no approval gate can ask in this session ({}), so the \
-             call ran unasked under approval.gate.unavailable: allow (it would have asked \
-             about: {})",
+             call ran unasked under {}: allow (it would have asked about: {})",
             self.why,
+            self.key,
             self.reasons.join(", ")
         )
     }
@@ -485,6 +497,27 @@ pub fn warn_result(ctx: &CallCtx, r: &mut rmcp::model::CallToolResult) {
     body.insert("approval_warning".to_string(), json!(unasked.warning()));
     let text = Value::Object(body.clone()).to_string();
     r.content = vec![rmcp::model::Content::text(text)];
+}
+
+/// Of `items`, the ones an answer of the call being served approved: each
+/// listed in full by a covered [`Reason::NewItems`]. An item the summary
+/// left out is not, so it is not recorded and asks again; none outside a
+/// call.
+pub fn approved_items(
+    items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+) -> Vec<hlctrl_priv::proto::docker_ops::RenderItem> {
+    CALL.try_with(|c| {
+        let st = c.state();
+        items
+            .into_iter()
+            .filter(|i| {
+                st.covered.iter().any(
+                    |r| matches!(r, Reason::NewItems { items: shown, .. } if shown.contains(i)),
+                )
+            })
+            .collect()
+    })
+    .unwrap_or_default()
 }
 
 /// The tool of the call being served (the held call's, on a replay);
@@ -712,6 +745,31 @@ impl crate::HomelabServer {
                 }
             }
         };
+        // The approval covers what the summary shows: the new items it
+        // cannot show in full leave the request (an elevated one refuses).
+        let mut req = req;
+        if let Err(too_many) = summary::fit(&mut req) {
+            self.audit_approval(
+                principal,
+                &req.tool,
+                audit_target(
+                    None,
+                    Some(selected.kind),
+                    &req.tool,
+                    &req.op,
+                    &req.digest(),
+                    &req.reason_kinds(),
+                ),
+                false,
+                "unavailable (too_many_items)".to_string(),
+            )
+            .await;
+            return Err(HlError::ApprovalUnavailable {
+                reason: "too_many_items",
+                message: too_many.message(),
+                config: None,
+            });
+        }
         let digest = req.digest();
         let kinds = req.reason_kinds();
         let covered = |ctx: &CallCtx, req: ApprovalRequest| {
@@ -742,7 +800,11 @@ impl crate::HomelabServer {
         let gate_kind = match selected.usable(principal.client_id(), has_sub(principal)) {
             Ok(g) => g,
             Err(u) => {
-                let allow = cfg.gate.unavailable == config::UnavailableGate::Allow;
+                let (setting, key) = cfg
+                    .gate
+                    .unavailable
+                    .for_call(req.reasons.contains(&Reason::AlwaysTool));
+                let allow = setting == config::UnavailableGate::Allow;
                 self.audit_approval(
                     principal,
                     &req.tool,
@@ -766,8 +828,7 @@ impl crate::HomelabServer {
                     return Err(HlError::ApprovalUnavailable {
                         reason: u.reason,
                         message: format!(
-                            "{}; or set approval.gate.unavailable to allow, to run such calls \
-                             unasked",
+                            "{}; or set {key} to allow, to run such calls unasked",
                             u.message
                         ),
                         config: u.config,
@@ -776,6 +837,7 @@ impl crate::HomelabServer {
                 let mut st = ctx.state();
                 let unasked = st.unasked.get_or_insert(Unasked {
                     why: u.reason,
+                    key,
                     reasons: Vec::new(),
                 });
                 for k in &kinds {

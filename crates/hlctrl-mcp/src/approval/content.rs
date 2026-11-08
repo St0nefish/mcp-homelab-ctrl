@@ -195,6 +195,7 @@ impl crate::HomelabServer {
         if !items.is_empty() {
             reasons.push(Reason::NewItems {
                 items: items.clone(),
+                omitted: 0,
             });
         }
         self.require_approval(
@@ -300,8 +301,14 @@ impl crate::HomelabServer {
     /// the response's `baseline` value, `{added, created}` or `{error}`
     /// (the call itself already succeeded and is not failed by it); `None`
     /// when nothing was approved.
+    /// Only the items the approval showed in full are recorded
+    /// ([`super::approved_items`]); the rest ask again.
     pub(crate) async fn record_approved(&self, approved: Option<Approved>) -> Option<Value> {
-        let a = approved?;
+        let mut a = approved?;
+        a.items = super::approved_items(std::mem::take(&mut a.items));
+        if a.items.is_empty() {
+            return None;
+        }
         Some(
             match hlctrl_core::compose_baseline::add(
                 self.runner.as_ref(),

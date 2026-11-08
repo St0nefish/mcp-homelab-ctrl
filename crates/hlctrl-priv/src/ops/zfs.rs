@@ -228,15 +228,50 @@ pub(crate) fn dataset_check(
     }
 }
 
+/// Whether setting or inheriting `prop` can change what is mounted where,
+/// or who reaches it: the mount itself (`mountpoint`, `canmount`), whether
+/// it can be written (`readonly`), or an export of it to the network
+/// (`sharenfs`). Only these are refused on a tree mounted at the helper's
+/// own files ([`refuse_helper_mounts`]); a tuning property (`compression`,
+/// `atime`, a quota, ...) changes how the files are stored, not which files
+/// the helper reads, so it is allowed on a ZFS-on-root `rpool`. The match is
+/// exhaustive, so a new settable property is judged here when it is added.
+const fn changes_mount(prop: &SetProp) -> bool {
+    match prop {
+        SetProp::Native(n) => match n {
+            SetNative::Mountpoint
+            | SetNative::Canmount
+            | SetNative::Readonly
+            | SetNative::Sharenfs => true,
+            SetNative::Compression
+            | SetNative::Recordsize
+            | SetNative::Atime
+            | SetNative::Relatime
+            | SetNative::Quota
+            | SetNative::Refquota
+            | SetNative::Reservation
+            | SetNative::Refreservation
+            | SetNative::Xattr
+            | SetNative::Acltype
+            | SetNative::Snapdir
+            | SetNative::Copies
+            | SetNative::Sync
+            | SetNative::Primarycache
+            | SetNative::Volsize => false,
+        },
+        SetProp::User(_) => false,
+    }
+}
+
 /// `denied` (`helper_integrity`) when any of `datasets` is, or would be,
 /// mounted where the helper's own files are ([`HelperFiles::within_mount`]):
 /// by its `mountpoint` property, or by a live mount of exactly it in the
 /// host's mount table (a `legacy` mount among them). An op that changes what
-/// such a dataset holds (a rollback, a destroy, an unmount, a property
-/// change) would change the helper's binary, policy, state or credentials
-/// outside the channels built for them, so it is refused for every role, as
-/// a file op on the path itself is. A mount point that cannot be read as a
-/// path is refused rather than skipped.
+/// such a dataset holds (a rollback, a destroy, an unmount, a change of a
+/// property [`changes_mount`] names) would change the helper's binary,
+/// policy, state or credentials outside the channels built for them, so it
+/// is refused for every role, as a file op on the path itself is. A mount
+/// point that cannot be read as a path is refused rather than skipped.
 ///
 /// [`HelperFiles::within_mount`]: super::integrity::HelperFiles::within_mount
 fn refuse_helper_mounts(
@@ -1358,7 +1393,9 @@ fn set(
         .map_err(|rule| schema("value", format!("{}: {rule}", p.prop)))?;
     let zfs = env.zfs();
     // An inheritable property reaches every child that inherits it.
-    refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
+    if changes_mount(&p.prop) {
+        refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
+    }
     let mut k = keys(d, LockMode::Ex);
     if let Some(project) =
         set_mount_target(&env.rt, &zfs, d, &p.prop, &p.value)?.and_then(|m| m.project)
@@ -1389,7 +1426,9 @@ fn inherit(
     dataset_check(&env.rt, d, Operation::Mutate)?;
     refuse_unsettable(&p.prop, d, caller)?;
     let zfs = env.zfs();
-    refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
+    if changes_mount(&p.prop) {
+        refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
+    }
     let mut k = keys(d, LockMode::Ex);
     if let Some(project) = inherit_mount_target(&env.rt, &zfs, d, &p.prop)?.and_then(|m| m.project)
     {

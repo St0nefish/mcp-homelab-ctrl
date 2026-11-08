@@ -9,7 +9,9 @@
 //!     clients: {}                # oauth client_id -> elicitation | approve_tool | link
 //!     pending_ttl: 5m
 //!     link_ttl: 10m
-//!     unavailable: allow         # allow | refuse: a call no gate can ask for
+//!     unavailable:               # what a call does when no gate can ask in its session
+//!       dynamic: allow           # allow | refuse: a call a trigger made ask
+//!       always: refuse           # allow | refuse: a call of an `always` tool
 //!   tools: {}                    # tool -> always | dynamic | never (over the compiled-in table)
 //!   triggers:
 //!     new_network: unshared      # unshared | any | never
@@ -28,6 +30,7 @@
 //! key must name a registered tool (a former name, `ops::TOOL_ALIASES`, is
 //! read as its current one), and `link_ttl` may not be shorter than
 //! `pending_ttl`: both are parse errors, refusing the whole file. The
+//! scalar `unavailable: allow|refuse` sets both of its keys. The
 //! compiled-in modes are [`super::DEFAULT_MODES`].
 
 use std::collections::BTreeMap;
@@ -80,9 +83,9 @@ impl fmt::Display for GateKind {
     }
 }
 
-/// `approval.gate.unavailable`: what a call that needs approval does when
-/// no gate can ask in its session (`link` selected, which is not served, or
-/// needs an OAuth subject the caller lacks).
+/// What one kind of call that needs approval does when no gate can ask in
+/// its session (`link` selected, which is not served, or needs an OAuth
+/// subject the caller lacks).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum UnavailableGate {
@@ -92,6 +95,89 @@ pub enum UnavailableGate {
     Allow,
     /// The call is refused (`approval_unavailable`).
     Refuse,
+}
+
+/// `approval.gate.unavailable`: what a call that needs approval does when no
+/// gate can ask in its session, by why it asks. A call whose reasons hold
+/// its tool's `always` follows `always`; any other (a trigger fired) follows
+/// `dynamic`. Written as a map, or as one scalar that sets both.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Unavailable {
+    /// A call a trigger made ask. Default `allow`.
+    pub dynamic: UnavailableGate,
+    /// A call of an `always` tool (dataset destroy and rollback, snapshot
+    /// destroy, grant create, helper update, ...). Default `refuse`.
+    pub always: UnavailableGate,
+}
+
+impl Default for Unavailable {
+    fn default() -> Self {
+        Self {
+            dynamic: UnavailableGate::Allow,
+            always: UnavailableGate::Refuse,
+        }
+    }
+}
+
+impl Unavailable {
+    /// Both kinds set to `v` (the scalar form).
+    pub const fn both(v: UnavailableGate) -> Self {
+        Self {
+            dynamic: v,
+            always: v,
+        }
+    }
+
+    /// The setting for a call whose reasons do (`always`) or do not hold
+    /// its tool's `always`, and the key that names it.
+    pub const fn for_call(&self, always: bool) -> (UnavailableGate, &'static str) {
+        if always {
+            (self.always, "approval.gate.unavailable.always")
+        } else {
+            (self.dynamic, "approval.gate.unavailable.dynamic")
+        }
+    }
+}
+
+impl<'de> Deserialize<'de> for Unavailable {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(deny_unknown_fields)]
+        struct Split {
+            #[serde(default = "allow")]
+            dynamic: UnavailableGate,
+            #[serde(default = "refuse")]
+            always: UnavailableGate,
+        }
+        fn allow() -> UnavailableGate {
+            UnavailableGate::Allow
+        }
+        fn refuse() -> UnavailableGate {
+            UnavailableGate::Refuse
+        }
+        struct V;
+        impl<'de> serde::de::Visitor<'de> for V {
+            type Value = Unavailable;
+            fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+                f.write_str("allow, refuse, or a map of dynamic and always")
+            }
+            fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Unavailable, E> {
+                UnavailableGate::deserialize(serde::de::value::StrDeserializer::<E>::new(v))
+                    .map(Unavailable::both)
+            }
+            fn visit_map<A: serde::de::MapAccess<'de>>(
+                self,
+                m: A,
+            ) -> Result<Unavailable, A::Error> {
+                let s = Split::deserialize(serde::de::value::MapAccessDeserializer::new(m))?;
+                Ok(Unavailable {
+                    dynamic: s.dynamic,
+                    always: s.always,
+                })
+            }
+        }
+        d.deserialize_any(V)
+    }
 }
 
 /// When an admin's call of a tool asks for approval.
@@ -199,7 +285,7 @@ pub struct GateSection {
     /// How long an approval link stays usable.
     pub link_ttl: ApprovalTtl,
     /// What a call does when no gate can ask in its session.
-    pub unavailable: UnavailableGate,
+    pub unavailable: Unavailable,
 }
 
 impl Default for GateSection {
@@ -210,7 +296,7 @@ impl Default for GateSection {
             clients: BTreeMap::new(),
             pending_ttl: ApprovalTtl(Duration::from_secs(300)),
             link_ttl: ApprovalTtl(Duration::from_secs(600)),
-            unavailable: UnavailableGate::Allow,
+            unavailable: Unavailable::default(),
         }
     }
 }
@@ -323,7 +409,13 @@ mod tests {
         assert!(a.gate.clients.is_empty());
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(300));
         assert_eq!(a.gate.link_ttl.duration(), Duration::from_secs(600));
-        assert_eq!(a.gate.unavailable, UnavailableGate::Allow);
+        assert_eq!(
+            a.gate.unavailable,
+            Unavailable {
+                dynamic: UnavailableGate::Allow,
+                always: UnavailableGate::Refuse,
+            }
+        );
         let t = a.triggers;
         assert_eq!(t.new_network, NetworkTrigger::Unshared);
         assert_eq!(t.new_bind, BindTrigger::OutsideProject);
@@ -355,7 +447,10 @@ mod tests {
         assert!(a.gate.honours_flag.is_empty());
         assert_eq!(a.gate.clients["cc-headless"], GateKind::Link);
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(90));
-        assert_eq!(a.gate.unavailable, UnavailableGate::Refuse);
+        assert_eq!(
+            a.gate.unavailable,
+            Unavailable::both(UnavailableGate::Refuse)
+        );
         assert_eq!(a.tool_mode("homelab_dataset_destroy"), ToolMode::Never);
         assert_eq!(a.tool_mode("homelab_docker_exec"), ToolMode::Always);
         assert_eq!(a.tool_mode("homelab_compose_remove"), ToolMode::Always);
@@ -382,6 +477,9 @@ mod tests {
             ("gate: {clients: {cc: auto}}", "unknown variant"),
             ("gate: {default: sometimes}", "unknown variant"),
             ("gate: {unavailable: ask}", "unknown variant"),
+            ("gate: {unavailable: {always: ask}}", "unknown variant"),
+            ("gate: {unavailable: {sometimes: allow}}", "unknown field"),
+            ("gate: {unavailable: [allow]}", "dynamic and always"),
             ("tools: {homelab_compose: sometimes}", "unknown variant"),
             ("triggers: {exec_privileged: maybe}", "unknown variant"),
             ("triggers: {unknown: ask}", "unknown field"),
@@ -391,6 +489,41 @@ mod tests {
             let err = parse(yaml).expect_err(yaml);
             assert!(err.contains(why), "{yaml}: {err}");
         }
+    }
+
+    /// D17: the map form sets each kind, a missing key keeps its default,
+    /// and the D13 scalar form sets both.
+    #[test]
+    fn unavailable_takes_a_map_or_the_scalar_of_both() {
+        use UnavailableGate::{Allow, Refuse};
+        for (yaml, dynamic, always) in [
+            (
+                "gate: {unavailable: {dynamic: refuse, always: allow}}",
+                Refuse,
+                Allow,
+            ),
+            ("gate: {unavailable: {dynamic: refuse}}", Refuse, Refuse),
+            ("gate: {unavailable: {always: allow}}", Allow, Allow),
+            ("gate: {unavailable: {}}", Allow, Refuse),
+            ("gate: {unavailable: allow}", Allow, Allow),
+            ("gate: {unavailable: refuse}", Refuse, Refuse),
+        ] {
+            let a = parse(yaml).unwrap();
+            assert_eq!(
+                a.gate.unavailable,
+                Unavailable { dynamic, always },
+                "{yaml}"
+            );
+        }
+        let u = Unavailable::default();
+        assert_eq!(
+            u.for_call(true),
+            (Refuse, "approval.gate.unavailable.always")
+        );
+        assert_eq!(
+            u.for_call(false),
+            (Allow, "approval.gate.unavailable.dynamic")
+        );
     }
 
     #[test]

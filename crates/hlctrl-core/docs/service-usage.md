@@ -54,8 +54,10 @@ server's `shared` set (`server.yaml`); the owner changes both.
   the user approves that call. A call asks at most once, its question listing every
   reason it needs. A decline is final: do not retry the call to ask again unless the user
   says so. A result with `approval_warning` ran without asking the user, because no
-  approval gate can ask in this session (`approval.gate.unavailable: allow`): tell the
-  user what ran. A grant (tenant) session is never asked; what it may not do is refused
+  approval gate can ask in this session (`approval.gate.unavailable.dynamic: allow`, or
+  `.always` for an `always` tool): tell the user what ran. By default an `always` tool
+  (dataset destroy or rollback, snapshot destroy, grant create, helper update, ...) is
+  refused `approval_unavailable` in such a session instead. A grant (tenant) session is never asked; what it may not do is refused
   instead.
 
 ## layout
@@ -476,7 +478,9 @@ name, judged here.
     or a set, is refused (a `dredge:` one with `reserved_property`).
   - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
     `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
-    destroy, an unmount and a property change, and a create whose mountpoint, given or
+    destroy, an unmount and a change of `mountpoint`, `canmount`, `readonly` or
+    `sharenfs` (a tuning property such as `compression` or `atime` is allowed), and a
+    create whose mountpoint, given or
     inherited, is where those files are is refused (`helper_integrity`).
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares
@@ -698,7 +702,7 @@ document that explains it.
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. | Never returned. |
-| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable: refuse`); `config` names the setting. | Tell the user; the server's `approval` configuration has to change. | Never returned. |
+| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out. | Tell the user; the server's `approval` configuration has to change. For `too_many_items`, split the change into smaller ones. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits
