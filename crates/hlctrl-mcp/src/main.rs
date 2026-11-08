@@ -4028,9 +4028,10 @@ impl HomelabServer {
                        readonly, canmount, snapdir, copies, sync, primarycache, volsize and \
                        the reserved `dredge:` namespace (a `dredge:ttl` is a retention such \
                        as `30d`); a grant is refused those (`dredge:` is `denied`, rule \
-                       `reserved_property`). encryption is never settable. A dataset mounted \
-                       where the helper's own files are is `denied` (rule \
-                       `helper_integrity`). A sharenfs value is `off`, or \
+                       `reserved_property`). encryption is never settable. On a dataset mounted \
+                       where the helper's own files are, a change of mountpoint, canmount, \
+                       readonly or sharenfs is `denied` (rule `helper_integrity`); a tuning \
+                       property is not. A sharenfs value is `off`, or \
                        comma-separated NFS options with at least one ro=/rw=<clients> \
                        (plus sec=, anonuid=, anongid=, sync, no_root_squash, ...) whose \
                        clients are host names or IPv4 addresses (`@10.0.0.0/8` style \

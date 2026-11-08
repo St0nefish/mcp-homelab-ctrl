@@ -478,7 +478,9 @@ name, judged here.
     or a set, is refused (a `dredge:` one with `reserved_property`).
   - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
     `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
-    destroy, an unmount and a property change, and a create whose mountpoint, given or
+    destroy, an unmount and a change of `mountpoint`, `canmount`, `readonly` or
+    `sharenfs` (a tuning property such as `compression` or `atime` is allowed), and a
+    create whose mountpoint, given or
     inherited, is where those files are is refused (`helper_integrity`).
 - Compose files (`compose.y*ml`, `docker-compose.y*ml`) are validated on write: YAML
   parse plus `docker compose config` on the node, with every profile the project declares

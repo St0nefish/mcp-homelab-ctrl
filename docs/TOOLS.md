@@ -4318,8 +4318,11 @@ node.
   mount) where the helper's own files are — `/`, `/etc`, `/var/lib`,
   `/var/lib/hlctrl-priv`, the policy directory, the binary's directory, … — or
   that has a child mounted there, is `denied` with `rule: helper_integrity`
-  for every caller: those files change only through the config repo and
-  `helper.update`.
+  for every caller when the property can change what is mounted there or who
+  reaches it (`mountpoint`, `canmount`, `readonly`, `sharenfs`): those files
+  change only through the config repo and `helper.update`. A tuning property
+  (`compression`, `atime`, a quota, ...) is not refused, so it can be set on
+  a ZFS-on-root pool.
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): a native
   property (`reservation`, `quota`) can starve other datasets, and a user
   property (`com.sun:auto-snapshot`) can switch off other tooling;

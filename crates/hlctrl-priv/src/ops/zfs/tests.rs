@@ -3188,7 +3188,9 @@ fn mounted_at(mp: &str) -> Case {
 
 /// An op that changes what a dataset holds is refused, for every role,
 /// when the dataset mounts where the helper's own files are: by its
-/// property, or by a live mount (a `legacy` one) in the host's table.
+/// property, or by a live mount (a `legacy` one) in the host's table. A
+/// property change is one only for the properties that move or expose the
+/// mount (`mountpoint`, `canmount`, `readonly`, `sharenfs`).
 #[test]
 fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
     let snap = "tank/data/x@pre-a-20260101T000000";
@@ -3196,11 +3198,24 @@ fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
         [
             (
                 "zfs.set",
-                json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+                json!({"dataset": "tank/data/x", "prop": "readonly", "value": "on"}),
+            ),
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "canmount", "value": "off"}),
+            ),
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "sharenfs",
+                       "value": "rw=10.0.0.5"}),
             ),
             (
                 "zfs.inherit",
-                json!({"dataset": "tank/data/x", "prop": "atime"}),
+                json!({"dataset": "tank/data/x", "prop": "mountpoint"}),
+            ),
+            (
+                "zfs.inherit",
+                json!({"dataset": "tank/data/x", "prop": "readonly"}),
             ),
             ("zfs.rollback", json!({"snapshot": snap})),
             (
@@ -3214,10 +3229,19 @@ fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
             return;
         };
         for (method, params) in ops() {
-            for params in [params.clone(), as_tenant(params)] {
-                let r = fx.call(method, params.clone());
-                assert_eq!(kind(&r), "denied", "{mp} {method} {params}: {r}");
+            // The admin-only properties are refused to a tenant before the
+            // mount is looked at; an admin meets helper_integrity.
+            let r = fx.call(method, params.clone());
+            assert_eq!(kind(&r), "denied", "{mp} {method} {params}: {r}");
+            assert_eq!(data(&r, "rule"), "helper_integrity", "{mp} {method}");
+            let tenant = as_tenant(params.clone());
+            if params["prop"] == "sharenfs" || params.get("prop").is_none() {
+                let r = fx.call(method, tenant.clone());
+                assert_eq!(kind(&r), "denied", "{mp} {method} {tenant}: {r}");
                 assert_eq!(data(&r, "rule"), "helper_integrity", "{mp} {method}");
+            } else {
+                let r = fx.call(method, tenant.clone());
+                assert!(r.get("error").is_some(), "{mp} {method} {tenant}: {r}");
             }
         }
         for verb in ["set", "inherit", "rollback", "destroy"] {
@@ -3238,6 +3262,43 @@ fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
     for (method, params) in ops() {
         let r = fx.call(method, params);
         assert_eq!(data(&r, "rule"), "helper_integrity", "{method}: {r}");
+    }
+    // LOW-Z: a tuning property on a tree mounted at the helper's files (a
+    // ZFS-on-root `rpool` holding `/`) is not refused, for either role,
+    // and the mount is not even looked up.
+    for (method, params, argv) in [
+        (
+            "zfs.set",
+            json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+            "set -- atime=off tank/data/x",
+        ),
+        (
+            "zfs.set",
+            json!({"dataset": "tank/data/x", "prop": "compression", "value": "zstd"}),
+            "set -- compression=zstd tank/data/x",
+        ),
+        (
+            "zfs.inherit",
+            json!({"dataset": "tank/data/x", "prop": "atime"}),
+            "inherit -- atime tank/data/x",
+        ),
+    ] {
+        let prop = params["prop"].as_str().unwrap();
+        let Some(fx) = Fx::new(vec![
+            mounted_at("/"),
+            ok(argv, ""),
+            ok(
+                &format!("get -Hp -o property,value,source -- {prop} tank/data/x"),
+                &format!("{prop}\ton\tdefault\n"),
+            ),
+        ]) else {
+            return;
+        };
+        fx.mounts(&[("tank/data/x", "/", fx.dev)]);
+        for params in [params.clone(), as_tenant(params.clone())] {
+            let r = fx.call(method, params.clone());
+            assert!(r.get("result").is_some(), "{method} {params}: {r}");
+        }
     }
     // A dataset mounted elsewhere is judged as before.
     let Some(fx) = Fx::new(vec![
