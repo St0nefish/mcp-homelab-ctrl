@@ -217,9 +217,12 @@ impl crate::HomelabServer {
     /// The approval of an admin's compose op `op` of `tool` on project `m`
     /// (`up`, `rebuild`, or with `oneshot` the one-shot
     /// run of that compose service): the project's dry run as it stands,
-    /// then [`Self::approve_render`] with `reasons`. For a one-shot only
-    /// that service's items and the project's count, and a `privileged`
-    /// service adds `exec_privileged`. What was approved, for
+    /// then [`Self::approve_render`] with `reasons`. Only the items of the
+    /// services the op deploys and the project's count ([`deployed`]): for
+    /// a one-shot that service alone, and a `privileged` service adds
+    /// `exec_privileged`; for an `up` naming `services`, those and every
+    /// service they depend on; for one naming none, every service. What
+    /// was approved, for
     /// [`Self::record_approved`] once the op succeeded; `None` when nothing
     /// was asked. A tenant asks nothing and renders nothing: the helper's
     /// run refuses what its role may not run.
@@ -233,6 +236,7 @@ impl crate::HomelabServer {
         op: &'static str,
         target: Value,
         oneshot: Option<&str>,
+        services: &[String],
         mut reasons: Vec<Reason>,
     ) -> Result<Option<Approved>, HlError> {
         if matches!(principal, Principal::Grant(_)) {
@@ -258,10 +262,8 @@ impl crate::HomelabServer {
             Some(&shared),
         )
         .await?;
+        keep_deployed(&mut check, oneshot, services);
         if let Some(service) = oneshot {
-            check
-                .items
-                .retain(|i| i.service.as_deref().is_none_or(|s| s == service));
             // The one privileged judgement (`hlctrl_priv::privilege`), as an
             // exec into the service's container would meet it from the
             // helper's inspect: a root-equivalent item asks, not only
@@ -320,5 +322,97 @@ impl crate::HomelabServer {
                 }
             },
         )
+    }
+}
+
+/// `check` with only the items its op deploys: the project's, and those of
+/// the services [`deployed`] names (all of them when it names none).
+fn keep_deployed(check: &mut RenderCheck, oneshot: Option<&str>, services: &[String]) {
+    if let Some(d) = deployed(check, oneshot, services) {
+        check
+            .items
+            .retain(|i| i.service.as_deref().is_none_or(|s| d.contains(s)));
+    }
+}
+
+/// The services a compose op deploys, whose items its approval covers (and
+/// the helper's run records): a one-shot's own service (it runs
+/// `--no-deps`); the named `services` and every service they depend on in
+/// the render (`check.depends_on`, as the helper's run starts them); `None`
+/// for an op naming none, which deploys every service.
+fn deployed(
+    check: &RenderCheck,
+    oneshot: Option<&str>,
+    services: &[String],
+) -> Option<std::collections::BTreeSet<String>> {
+    if let Some(service) = oneshot {
+        return Some([service.to_string()].into());
+    }
+    if services.is_empty() {
+        return None;
+    }
+    Some(hlctrl_priv::proto::docker_ops::dependency_closure(
+        &check.depends_on,
+        services.iter().map(String::as_str),
+    ))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use hlctrl_priv::baseline::item::Item;
+    use hlctrl_priv::proto::docker_ops::ItemStatus;
+
+    /// `up web` covers `web`, what it depends on and the project's items,
+    /// and no other service; a one-shot its own service; a whole-project op
+    /// every service (U5).
+    #[test]
+    fn an_op_naming_services_covers_them_and_their_dependencies() {
+        let check = RenderCheck {
+            depends_on: [
+                ("web".to_string(), vec!["db".to_string()]),
+                ("db".to_string(), Vec::new()),
+                ("other".to_string(), Vec::new()),
+            ]
+            .into(),
+            ..RenderCheck::default()
+        };
+        let names = |d: Option<std::collections::BTreeSet<String>>| {
+            d.map(|d| d.into_iter().collect::<Vec<_>>())
+        };
+        assert_eq!(
+            names(deployed(&check, None, &["web".to_string()])),
+            Some(vec!["db".to_string(), "web".to_string()])
+        );
+        assert_eq!(
+            names(deployed(&check, Some("web"), &[])),
+            Some(vec!["web".to_string()])
+        );
+        assert_eq!(deployed(&check, None, &[]), None);
+        // The items each op asks about.
+        let item = |service: Option<&str>| RenderItem {
+            service: service.map(str::to_string),
+            item: Item::Privileged,
+            elevated: true,
+            rule: "capability:privileged".into(),
+            status: ItemStatus::New,
+        };
+        let asked = |oneshot: Option<&str>, services: &[String]| {
+            let mut c = check.clone();
+            c.items = vec![
+                item(Some("web")),
+                item(Some("db")),
+                item(Some("other")),
+                item(None),
+            ];
+            keep_deployed(&mut c, oneshot, services);
+            c.items.into_iter().map(|i| i.service).collect::<Vec<_>>()
+        };
+        assert_eq!(
+            asked(None, &["web".to_string()]),
+            [Some("web".into()), Some("db".into()), None]
+        );
+        assert_eq!(asked(Some("db"), &[]), [Some("db".into()), None]);
+        assert_eq!(asked(None, &[]).len(), 4);
     }
 }

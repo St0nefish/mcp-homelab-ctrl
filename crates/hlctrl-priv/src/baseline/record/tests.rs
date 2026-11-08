@@ -355,7 +355,7 @@ fn an_admin_record_replaces_the_record_with_the_render() {
     let defined: BTreeSet<String> = ["web", "db", "plain", "profiled"]
         .map(str::to_string)
         .into();
-    let a = admin_record("app", &r, Some(&old), &defined);
+    let a = admin_record("app", &r, Some(&old), &defined, None);
     assert_eq!(a.origin, BaselineOrigin::AdminRun);
     assert_eq!(a.version, RECORD_VERSION);
     assert!(a.project_items.is_empty());
@@ -369,6 +369,42 @@ fn an_admin_record_replaces_the_record_with_the_render() {
     assert!(!a.services.contains_key("plain"));
     assert_eq!(a.services["profiled"].items, set(&[net("p")]));
     assert!(!a.services.contains_key("gone"));
+}
+
+/// An admin run that deploys some services (`up web`, which also starts
+/// what `web` depends on) records only theirs: a service it does not deploy
+/// keeps its entry as recorded, so an item the owner was never asked about
+/// (`db` gaining `privileged` by an edit nobody deployed) is not recorded,
+/// nor its definition pinned. One with no entry gets none.
+#[test]
+fn an_admin_record_of_named_services_leaves_the_others_as_recorded() {
+    let old = record(&[net("lan")], Some("d0"));
+    let mut r = render(&[net("lan"), cap("NET_RAW")], "d1", false);
+    r.services.insert(
+        "db".into(),
+        RenderService {
+            items: set(&[Item::Privileged]),
+            digest: "d2".into(),
+            builds: false,
+        },
+    );
+    r.project = set(&[net("proj")]);
+    let defined: BTreeSet<String> = ["web", "db"].map(str::to_string).into();
+    let web: BTreeSet<String> = ["web".to_string()].into();
+    let a = admin_record("app", &r, Some(&old), &defined, Some(&web));
+    assert_eq!(a.services["web"].items, set(&[net("lan"), cap("NET_RAW")]));
+    assert!(!a.services.contains_key("db"), "db was not deployed");
+    assert_eq!(a.project_items, set(&[net("proj")]));
+    // Deploying db only keeps web as recorded, its digest included.
+    let db: BTreeSet<String> = ["db".to_string()].into();
+    let a = admin_record("app", &r, Some(&old), &defined, Some(&db));
+    assert_eq!(a.services["web"], old.services["web"]);
+    assert_eq!(a.services["db"].items, set(&[Item::Privileged]));
+    assert_eq!(a.services["db"].definition_digest.as_deref(), Some("d2"));
+    // The whole project records every service.
+    let a = admin_record("app", &r, Some(&old), &defined, None);
+    assert_eq!(a.services["db"].items, set(&[Item::Privileged]));
+    assert_eq!(a.services["web"].definition_digest, None);
 }
 
 /// A seeded record holds no elevated item and pins no service (T1): an

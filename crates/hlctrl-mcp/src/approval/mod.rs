@@ -992,6 +992,7 @@ impl crate::HomelabServer {
             "compose.oneshot",
             target,
             Some(service),
+            &[],
             reasons,
         )
         .await

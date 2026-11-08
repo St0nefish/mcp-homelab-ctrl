@@ -5166,6 +5166,7 @@ impl HomelabServer {
                     op,
                     target,
                     None,
+                    &auth.services,
                     Vec::new(),
                 )
                 .await

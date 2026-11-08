@@ -809,18 +809,30 @@ pub fn dependency_closure(
     rendered: &[u8],
     services: &[crate::proto::types::ServiceName],
 ) -> Result<BTreeSet<String>, HelperError> {
-    let graph = parse_service_graph(rendered)?;
-    let mut out = BTreeSet::new();
-    let mut todo: Vec<String> = services.iter().map(|s| s.as_str().to_string()).collect();
-    while let Some(s) = todo.pop() {
-        if !out.insert(s.clone()) {
-            continue;
-        }
-        if let Some(n) = graph.get(&s) {
-            todo.extend(n.depends_on.iter().chain(&n.optional).cloned());
-        }
-    }
-    Ok(out)
+    Ok(crate::proto::docker_ops::dependency_closure(
+        &dependency_edges(rendered)?,
+        services
+            .iter()
+            .map(crate::proto::types::ServiceName::as_str),
+    ))
+}
+
+/// Each rendered service and every service it depends on directly, every
+/// `depends_on` edge counted, `required: false` ones included
+/// ([`crate::proto::docker_ops::ConfigReport::depends_on`]).
+///
+/// # Errors
+///
+/// `internal` for a render that does not parse.
+pub fn dependency_edges(rendered: &[u8]) -> Result<BTreeMap<String, Vec<String>>, HelperError> {
+    Ok(parse_service_graph(rendered)?
+        .into_iter()
+        .map(|(s, n)| {
+            let mut deps = n.depends_on;
+            deps.extend(n.optional);
+            (s, deps)
+        })
+        .collect())
 }
 
 /// One service of a [`ServiceGraph`].

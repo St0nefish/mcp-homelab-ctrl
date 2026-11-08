@@ -669,7 +669,11 @@ that nothing established yet, read from the helper's dry run (§8.8):
 - **When.** Before `homelab_file_write` / `homelab_file_edit` of one of the
   project's compose files (the candidate rendered in place of the file), and
   before `homelab_compose` `up`, `rebuild` and `homelab_compose_run` (the
-  project as it stands). `start` and `restart` run the containers that exist
+  project as it stands). An op asks about the project's items and those of
+  the services it deploys: every service for a whole-project op, the named
+  ones and every service they depend on (the report's `depends_on`) for one
+  naming `services`, the one-shot's own service for `homelab_compose_run`.
+  `start` and `restart` run the containers that exist
   and deploy nothing new: they ask nothing and record nothing. Every profile is
   enabled, and the server's `shared` set for the node goes as
   `report_shared`, which only marks items `in_shared`.
@@ -686,8 +690,9 @@ that nothing established yet, read from the helper's dry run (§8.8):
 - **After approval.** The call runs, then the approved items go to
   `compose.baseline_add` (admin only, EX project lock), so the same change
   never asks again. A failure there is the response's `baseline.error` and
-  does not fail the call. An admin run records its own render as well (§8.7);
-  the added items cover what that render did not enable (a profile).
+  does not fail the call. An admin `up` or `rebuild` records its own render
+  of the services it deploys as well (§8.7); the added items cover what that
+  render did not enable (a profile). A one-shot's are recorded only this way.
 - **Declined or cancelled:** nothing runs and nothing is written
   (`approval_declined`).
 - **The write's re-check.** A write renders the candidate again under the
@@ -1730,10 +1735,15 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
 §10.11):
 
 - **An admin run records it.** Every run that deploys the render (`up`,
-  `rebuild`, `compose.build`, `compose.oneshot`) replaces the record with the
-  render's items and each elevated service's definition digest once the check
-  admits the run, before the verb runs. `start` and `restart` run what exists
-  and record nothing. Only an admin run grows it.
+  `rebuild`, `compose.build`) replaces the record with the render's items and
+  each elevated service's definition digest once the check admits the run,
+  before the verb runs. A run naming services replaces only the entries of the
+  services it deploys, the named ones and what they depend on; every other
+  service keeps its entry as recorded, so an item the owner was not asked about
+  is never recorded by it. `start` and `restart` run what exists and record
+  nothing; nor does `compose.oneshot`, whose container does not outlast its
+  command: the server records the items the owner approved for it
+  (`compose.baseline_add`). Only an admin run grows it.
 - **A tenant run only shrinks it.** The record is intersected with the
   tenant's render, per service and per project, and written back when it
   changed; the run is then decided with it. An item the render drops is gone
@@ -1816,7 +1826,9 @@ the project's SH lock, writes nothing and never returns the rendered config.
   the render once per service, each with `elevated` (the one compiled-in
   definition, `baseline::item::elevated`), the rule that names it and its
   `status`: `in_baseline`, `in_allowance` (a tenant's allowance admits it),
-  `in_shared` or `new`. The server's content approval (§6) reads the `new`
+  `in_shared` or `new`; and `depends_on`, each rendered service's
+  dependencies, from which the server's approval of an op naming services
+  takes the services it deploys. The server's content approval (§6) reads the `new`
   items for an admin and the `refusals` for a tenant's write.
 - **`report_shared`.** The request may carry the server's `shared` allowance
   fields. They are matched exactly as a tenant allowance is (bind subsumption,

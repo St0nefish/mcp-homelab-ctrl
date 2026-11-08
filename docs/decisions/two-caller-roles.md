@@ -204,6 +204,10 @@ what is new against `shared` + baseline.
   on a service with an elevated item too).
 - **`start` and `restart`** run the containers that exist and deploy nothing new: they ask
   nothing and record nothing.
+- **Named services:** an `up web` asks about, and records, only the services it deploys
+  (`web` and what it depends on) and the project's items; a whole-project `up` covers
+  every service. A one-shot asks about its own service only, and the helper records
+  nothing for it: only the items the admin approved reach the baseline.
 - **New item, admin:** asks for approval. On approval the item joins the baseline, so later
   runs don't ask again.
 - **New item, tenant:** refused, unless the allowance covers it. A tenant never prompts.

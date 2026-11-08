@@ -596,10 +596,13 @@ networks, volumes, capabilities and other out-of-scope items each service has, a
 project's network and volume definitions. The node helper keeps it per project and decides
 a tenant's runs with it.
 
-- **Admin:** every `up`, `rebuild`, build or one-shot of a project records its baseline:
-  what the run's compose files hand each service outside the project, and each service's
-  current definition, after the check passes and before compose runs. A later admin run
-  replaces it. `start` and `restart` record nothing: they deploy no new content. What
+- **Admin:** every `up`, `rebuild` or build of a project records its baseline: what the
+  run's compose files hand each service outside the project, and each service's current
+  definition, after the check passes and before compose runs. A later admin run replaces
+  it. A run naming `services` records only the services it deploys (those and what they
+  depend on), and asks only about theirs and the project's items; the other services
+  keep what was recorded. `start`, `restart` and a one-shot (`homelab_compose_run`)
+  record nothing of their own: a one-shot's approved items are recorded, nothing else. What
   the user approved (a compose-file write or a run that added new items) is added to it
   as well, a profiled service the run did not start included. For you the baseline holds
   an item whatever the service's definition is now: the definition pin below protects
