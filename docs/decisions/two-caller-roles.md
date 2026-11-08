@@ -1,8 +1,12 @@
 # Two caller roles: admin and tenant
 
-Status: **being implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
-against master 0.4.0 (`9863c21`). 0.4.0 is not released, and it will not be released
-until this lands. The per-rule table is in
+Status: **implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
+against master 0.4.0 (`9863c21`), and brought in line with the code afterwards. 0.4.0 is
+not released, and it will not be released until this lands. Three callers appear in it:
+the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
+**tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
+client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm`).
+The code is the truth where this record and it differ. The per-rule table is in
 [`two-caller-roles-disposition.md`](two-caller-roles-disposition.md), where "R" rows are
 helper rules and "S" rows are server rules.
 
@@ -34,10 +38,12 @@ The model this record implements is stated in `CLAUDE.md`, "Who This Tool Serves
 Each helper request that judges or touches content carries a `role`, which the
 controller asserts:
 
-- **`admin`**: OAuth operator sessions, and the `hlctrl` CLI (always admin).
+- **`admin`**: OAuth operator sessions, and the `hlctrl` CLI (always admin). Trusted
+  automation (a headless operator client whose gate is `none`, below) is an operator
+  session too and carries this role.
   - The helper applies only the floor (below).
   - Everything else is allowed: some of it outright, the risky part behind an approval
-    (below).
+    (below). The CLI asks nothing: a human typed the command.
   - The relaxations are **compiled in**. Node policy has no per-role section.
     *(Decision D6: compiled-in, not per-role node-policy sections.)*
 - **`tenant`**: grant tokens (`hlg_`). *(Decision D5: name `tenant`; `worker` also
@@ -63,13 +69,15 @@ policing a caller:
 
 1. **Escaping the filesystem:** writes through a symlink or hard link that escapes, and a
    dataset mountpoint outside the policy roots.
-2. **Reads of `/proc`, `/sys` and `/dev`:** read side effects, or a read that blocks the
-   helper.
+2. **Reads and writes of `/proc`, `/sys` and `/dev`** (rule `pseudo_fs`): a read has side
+   effects or blocks the helper; a write reconfigures the kernel.
 3. **Writes under `.zfs` / `.snapshots`:** a `mkdir`/`rmdir` there creates or destroys a
    snapshot, around the destroy checks.
 4. **Mutations of `**/docker/system/**`:** dockerd's live layer store. Pruning has its own op.
 5. **Creating or destroying a pool root.**
-6. **Setting setuid/setgid bits:** the weakest entry. It may become an admin approval instead.
+6. **Set-id bits:** a setuid bit is never set, and setgid and sticky only on a directory;
+   writing a setuid or setgid file in place is refused too (a write would keep the bit).
+   The weakest entry. It may become an admin approval instead (open).
 7. **Helper integrity:** the peer uid, the update signature and staging, config-clone trust
    and sanoid directory trust; and the helper's own files, which no file op changes for any
    caller, the admin's absolute form included (rule `helper_integrity`, `ops::integrity`): its
@@ -80,9 +88,16 @@ policing a caller:
    allowed except the credentials. The config repo and `helper.update` are the channels.
 
 **Admin writes outside the project roots and `fs.allow_paths`** (for example `/etc/nginx`)
-are **allowed behind approval**, not floor, excluding the paths in floor items 2–4.
-*(Decision D7. The disposition draft had kept them as floor, under Q6.)* Admin reads
-outside the roots, `/etc` included, are allowed outright.
+are **allowed behind approval** (trigger `write_outside_roots`), not floor, excluding the
+paths in floor items 2–4 and 7. *(Decision D7.)* Admin reads outside the roots, `/etc`
+included, are allowed outright, except the floor's. A tenant has no absolute-path form.
+
+**Reads, by role.** An admin reads inside a `.zfs`/`.snapshots` tree and dockerd's
+`docker/system` tree and reads the helper's own files (not its credentials); a tenant
+never does. Secret content is write-only for every caller (the secrets floor:
+`secret_dir`, `secret_name`, `secret_content`, and `run_secrets` for file paths); see
+*Secrets*. `hlctrl_priv::floor::refuses` is the one table of which rule binds
+which role and direction.
 
 ## Node policy after the change
 
@@ -110,8 +125,9 @@ record, section 1.5).
 - `sanoid`
 - `btrfs.subvolumes`
 
-The full mapping and the proposed grant and `server.yaml` schema are in sections 1–2 of
-the disposition file.
+The full mapping is in section 1 of the disposition file. The grant and `server.yaml`
+schema as built is in `TOOLS.md` (`homelab_grant_schema`, Configuration); the disposition
+file's section 2 is the shape as first proposed.
 
 ## Tenant allowances and the ratchet
 
@@ -130,7 +146,12 @@ the project's **baseline**:
 - **It only shrinks for tenants.** Every tenant run intersects the baseline with the current
   render and writes the smaller set back. A tenant may remove an item, but once removed it
   never comes back for a tenant. It may not add a new one.
-- **Only an admin run grows it.**
+- **Only an admin run grows it,** and only for what the run deploys: an admin `up` of named
+  services replaces the entries of those services (and what they depend on) with the
+  render's items, and leaves every other entry as it was; a `start` or `restart` and a
+  one-shot record nothing of their own. A server-approved change reaches the baseline
+  through `compose.baseline_add`, which adds exactly the items the owner was shown. There is
+  no tool surface for `compose.baseline_add`.
 - **A read op exposes the baseline**, for visibility.
 
 Granularity:
@@ -181,6 +202,23 @@ set costs usability:
 The server's `shared` section refuses an elevated key by this same definition
 (`baseline::item::elevated_allowance`, in the helper's library).
 
+A grant allowance may pin a compose `image` for a service. A grant spec that is created,
+replaced or patched is refused when two of its allow rules that can apply to the same
+service of one project name different `image`s: `allowance_image_conflict`, with `index`
+the later rule (the message also names the earlier). Two rules can apply to one service
+when they are on one node, their targets can cover one project (a node rule covers every
+project on its node; root rules with the same root; a root rule and a project rule in that
+root or with no root; project rules with the same project name and compatible roots; a
+container rule overlaps any rule on its node) and their allowances can reach one service
+(both without `services`, or `services` lists that intersect, or a container rule with a
+rule that has `services`, or two container rules on one node, since their containers may run
+one service). A stored grant that already has such a pair still loads and fails closed at run
+time: the earlier rule's allowance and image pin hold, and the later rule adds nothing to
+that entry, because a union without a pin would admit the allowance's items for any image
+(the image is a pin on allowance-admitted items, `compose/decide/tenant.rs` `image_gate`). A
+patch that adds a second image to an existing rule's allowance is
+`patch_allowance_image_conflict`.
+
 Per role:
 
 - **Tenant:** a baseline elevated item is pinned by the service's definition (minus the
@@ -223,7 +261,11 @@ The other admin approvals are listed in section 3 of the disposition file, inclu
 
 - elevated compose content;
 - exec into a privileged container;
-- operating on the server's own project (self-target, today a refusal pointing at ssh);
+- operating on the server's own project (self-target, trigger `self_target`): a lifecycle
+  verb that would stop or recreate the server's own service
+  (`HLCTRL_MCP_SELF_SERVICE`) stays refused, with a pointer to `hlctrl compose`, because
+  the helper kills compose when the server's channel drops; `pull`, the other verbs on
+  other services of the project, and file, exec and secret mutations ask;
 - `dataset_share`;
 - `file_attrs` on a root;
 - non-`pre-*` rollback/destroy.
@@ -241,10 +283,11 @@ role's auth configuration can force or forbid a gate.
    id and a summary of what's new, built by the server. The server holds the pending call
    briefly.
 3. **An approval link** for every other client, including Claude Desktop and claude.ai
-   connectors, where neither 1 nor 2 is documented. The result carries a URL to the server's
-   own approval page. The owner approves there under OAuth, which the server checks itself,
-   and the agent retries with the id. This is the strongest gate, and it works in any
-   client.
+   connectors, where neither 1 nor 2 is documented. The result would carry a URL to the
+   server's own approval page, where the owner approves under an OAuth login the server
+   checks itself. **Not built:** the server has no approval page and no OIDC client, so
+   `link` is a gate name the configuration accepts and a session on it has no usable gate
+   (see *No usable gate* below). Whether to build it is open.
 
 Measured on Claude Code 2.1.319 (devbox test with a stub MCP server):
 
@@ -254,6 +297,13 @@ Measured on Claude Code 2.1.319 (devbox test with a stub MCP server):
 | Interactive bypass mode | not tested | not tested |
 | Headless `-p`, every mode (default, acceptEdits, auto, `bypassPermissions`, `--dangerously-skip-permissions`, dontAsk, `--permission-prompts none`) | cancelled in about 8 ms | denied; the call never reached the server |
 
+- **Headless operator clients.** Headless Claude Code declares elicitation and cancels it,
+  so under `auto` it can never approve, and `approve_tool` cannot help it either: the
+  flagged `homelab_approve` call is denied before it reaches the server, because the
+  prompt needs an interactive human. Interactive and headless sessions share the OAuth
+  `client_id` and `clientInfo.name` unless the headless one gets its own client. A
+  headless client that is trusted automation (dbm) maps to `none` (D19, below); an
+  untrusted one has no gate that can ask, and `unavailable` decides.
 - **Declared capabilities:** `elicitation: {form, url}` for directly configured servers. The
   docs say form only through a claude.ai connector.
 - **The one documented bypass:** a user's own `Elicitation` hook can answer silently. For
@@ -327,7 +377,9 @@ Further rules:
   mode, `self_target`, `exec_privileged`, `write_outside_roots`, `root_itself`, new
   compose items) and asks once, listing them all, before it acts. The approval covers
   exactly what it listed, and every listed item joins the baseline. The summary is
-  capped (4 KiB, 256 bytes a line): a new item it cannot show in full is left out of the
+  capped (6144 bytes in all, 256 bytes an item line, 2560 bytes for the new-items section;
+  a file write's diff gets at most 40 lines and 2560 bytes: `approval/summary.rs`
+  `SUMMARY_MAX`, `ITEM_MAX`, `ITEMS_MAX`, `DIFF_LINES`, `DIFF_MAX`): a new item it cannot show in full is left out of the
   request, stays unapproved and is asked about again next time, and the summary says how
   many were left out. Elevated items are listed first; if one of them would be left
   out, the call is refused (`approval_unavailable`, reason `too_many_items`) and the
@@ -351,7 +403,9 @@ Further rules:
   an `approval.tools` key included).
 - **`none`: trusted automation approved upstream** (owner decision D19). agent-sandbox's
   `dbm` mints, updates, revokes, shows and validates devbox grants as an operator, with a
-  client-credentials OAuth token (or the static bearer) and no elicitation; the human
+  client-credentials OAuth token and no elicitation (the grant and audit tools need an
+  operator signed in with OAuth, `admin_caller`; the static bearer is refused them, so
+  `static_token: none` matters only for the non-administration tools); the human
   approves the devbox at its creation, upstream of these calls. With the grant tools
   `always` and `unavailable.always: refuse` (D17), its calls would be refused
   `approval_unavailable`. The gate `none` asks nothing for any reason (an `always` tool,
@@ -362,51 +416,83 @@ Further rules:
   `default: none` is refused at load (it would run every unlisted session unasked), a
   grant never has it (tenants never prompt), and `clientInfo.name` cannot select it. A
   `none` session lists no `homelab_approve` and advertises no `requiresUserInteraction`.
+  A headless operator client is `none` or has no gate that can ask; mapping it to
+  `approve_tool` would only get its flagged call denied. The `clients` key is matched
+  against the client id the server reads from the verified access token: the `client_id`
+  claim, else `azp` (`oauth-resource-server`, `token.rs` `client_id_of`). That dbm's
+  Authelia client-credentials token carries it under the key written in `server.yaml` is
+  **unverified: not yet done** (upgrade record, 1.9).
 
 ### Approval configuration (`server.yaml`)
 
-The proposed defaults are still to be agreed with the owner:
+The defaults below are the ones the code ships (`approval/config.rs`, test
+`defaults_are_the_documented_ones`); an absent section gives exactly these. Owner decisions
+settled the `unavailable` split (D13, D17), the `none` gate (D19) and the per-call choice and
+`elicitation_max_lines` (D20). The remaining defaults (the trigger table, the `tools` table,
+the TTLs) are the implementation's; the owner's explicit agreement to them is not recorded
+(open, below).
 
 ```yaml
 approval:
   gate:
-    default: auto              # auto | elicitation | approve_tool | link
+    default: auto              # auto | elicitation | approve_tool | link (never none)
     honours_flag: [claude-code]
-    clients: {}                # oauth client_id -> gate, `none` included (D19)
+    clients: {}                # oauth client_id -> elicitation | approve_tool | link | none (D19)
     static_token:              # the static token's gate, `none` included (D19); unset: default
-    pending_ttl: 5m
-    link_ttl: 10m
+    pending_ttl: 5m            # 30s..1h
+    link_ttl: 10m              # not shorter than pending_ttl
     unavailable:               # a call no gate can ask for (D13, D17); a map only
       dynamic: allow           # allow | refuse: a call a trigger made ask
       always: refuse           # allow | refuse: a call of an `always` tool
     elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
-  tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
-    homelab_dataset_destroy: always
-    homelab_dataset_rollback: always
-    homelab_compose_remove: always
-    homelab_compose: dynamic
-    homelab_compose_run: dynamic
-    homelab_docker_exec: dynamic
-    homelab_file_write: dynamic
-    homelab_file_edit: dynamic
+  tools: {}                    # tool -> always | dynamic | never; overrides approval::DEFAULT_MODES
   triggers:                    # what `dynamic` asks about (admin; for a tenant these are refusals)
-    new_network: unshared      # a network not in `shared` and not in the baseline
-    new_bind: outside_project  # once per new bind source outside the project dir
-    elevated: ask              # privileged, root-equivalent caps, host namespaces, docker.sock, devices, binds outside the roots
+    new_network: unshared      # unshared | any | never: a network not in `shared` and not in the baseline
+    new_bind: outside_project  # outside_project | any | never: once per new bind source
+    elevated: ask              # ask | never: privileged, root-equivalent caps, host namespaces, docker.sock, devices, binds outside the roots
     write_outside_roots: ask
     exec_privileged: ask
     self_target: ask
+    root_itself: ask           # homelab_file_attrs on a policy root itself
+    secret_delete: ask
+    dataset_props: ask         # homelab_dataset_create with a property a tenant could not set
+    other: ask                 # every other new out-of-scope compose item
 shared:                        # one "typically allowed" set: the admin isn't asked; tenants may attach
   nodes:
     nas: {networks: [net-traefik, net-internet]}
 ```
 
-- **`always`** advertises `requiresUserInteraction` on the tool, and on a client without the
-  flag it routes every call through the session's gate.
+The compiled-in `tools` modes (`approval::DEFAULT_MODES`, held to the registered tools by
+a test):
+
+- **`always`:** `homelab_compose_remove`, `homelab_file_remove`, `homelab_secret_set`,
+  `homelab_dataset_destroy`, `homelab_dataset_set`, `homelab_dataset_share`,
+  `homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_sanoid_set`,
+  `homelab_sanoid_remove`, `homelab_docker_image_prune`, `homelab_helper_update` and the
+  four grant-changing tools (`homelab_grant_create`, `_revoke`, `_extend`, `_update`).
+- **`dynamic`:** `homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
+  `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`, `homelab_file_rename`,
+  `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`,
+  `homelab_secret_wire`, `homelab_dataset_create`.
+- **`never`:** everything else, `homelab_approve` included (its handling is fixed and not
+  configurable).
+
+Per mode:
+
+- **`always`** advertises `requiresUserInteraction` on the tool for a session whose client
+  asks by that flag, and otherwise routes every call through the session's gate (the F7
+  rule above). A trusted-automation (`none`) session is asked nothing.
 - **`dynamic`** asks only when a trigger fires.
 - **`never`** doesn't ask.
-- **Each approved item joins the baseline,** so it asks once.
-- **`shared` replaces the separate `grant_defaults` idea:** one list serves both roles.
+- **Each approved item joins the baseline,** so it asks once. An item the summary could not
+  show is not approved and is asked about again.
+- **`shared` is the one set both roles read:** the admin is not asked about what it
+  holds, and a tenant may attach it. It refuses an elevated key by the helper's own
+  definition (`elevated_allowance`), so a slip there cannot hand every grant host root.
+- **A `homelab_file_write` summary** (the write's path and the compose items it adds) lists
+  an owner, group or mode change passed with the write as a `chown <owner>:<group>` /
+  `chmod <mode>` line in its detail, so the owner approves the attributes as well as the
+  content.
 
 ## Secrets
 
@@ -467,30 +553,46 @@ Grant field `exec_privileged`:
 - **Migration:** today's node default (`exec_into_privileged: true`) changes for tenants, so
   the upgrade record lists the grants that need the field.
 
-## Docs to change with the code
+## Docs that carry the contract
 
-- `crates/hlctrl-core/docs/service-usage.md`: the intro currently tells every caller that
-  a refusal is final and not to ask for relaxation. Split it by role: for admin, a
-  refusal is the floor and anything else asks; for a tenant, the current wording stands.
-- `docs/operation-safety-architecture.md` §1 and §8: the default-deny rules become
-  tenant rules plus the floor.
-- `DESIGN.md` §5.4, §6.3 and §6.5.
+These describe the result; each changes in the same commit as the code it describes:
+
+- `crates/hlctrl-core/docs/service-usage.md`: split by role. For an admin a refusal is the
+  floor and anything else asks; for a tenant a refusal is final and the owner grants an
+  allowance.
+- `docs/operation-safety-architecture.md` §1, §6 and §8: tenant rules plus the floor, and
+  the approval contract.
+- `DESIGN.md` §5.4, §6.2, §6.3 and §6.5.
 - `node-privileged-helper.md` §2.2 and §10.
 - `file-management-design.md` §3.5.
-- `setup.md`: the policy schema.
-- `TOOLS.md`: the approval mechanism, the error codes and the new grant fields.
+- `setup.md`: the policy schema, the `approval` and `shared` sections, the gate per client.
+- `TOOLS.md`: the approval mechanism, the error codes and the grant fields.
 
 ## Open
 
-- **The approval defaults above** are to be agreed with the owner.
-- **A hash prefix or fingerprint in `homelab_secret_list`.**
+- **The approval defaults** (the trigger table, the compiled-in `tools` modes, the TTLs)
+  are the implementation's; the owner's explicit agreement to them is not recorded here.
+  D13, D17, D19 and D20 are settled.
+- **The `link` gate** (an approval page behind an OIDC login) is not built. A session on
+  it has no usable gate and `approval.gate.unavailable` decides. Whether to build it, or to
+  retire the gate name, is undecided.
+- **dbm's token claim.** That Authelia's client-credentials token for dbm carries the
+  client id the server reads (`client_id`, else `azp`) under the key written in
+  `approval.gate.clients` is unverified: not yet done (upgrade record, 1.9).
+- **Setuid/setgid** as a floor entry or an admin approval (floor item 6).
+- **A hash prefix or fingerprint in `homelab_secret_list`.** Not provided.
 - **The live-stack audit** (`/home/user/handoff-live-stack-audit.md`): what the real nodes
-  use, to check the floor, `shared` and the elevated set.
+  use, to check the floor, `shared` and the elevated set. Not done.
 - **The 0.4.0 release is abandoned** and will not be cut. This work lands before the next
   release; the upgrade record for the combined change is `two-caller-roles-upgrade.md`.
 
-Settled with the owner on 2026-11-07:
+Settled with the owner:
 
+- **D5:** the tenant role is named `tenant`. **D6:** the admin relaxations are compiled in.
+  **D7:** admin writes outside the roots ask. **D12:** the baseline seed admits no elevated
+  item. **D13, D17:** `approval.gate.unavailable` is a map, `dynamic: allow`,
+  `always: refuse`. **D19:** the `none` gate. **D20:** the per-call gate choice and the
+  retry of a mismatched summary.
 - **Q5:** secret values stay hidden for both roles, and public keys and certs are readable.
 - **Q7:** `exec_privileged` defaults to false and can be allowed.
 - **Q11:** values are scrubbed instead of refused.

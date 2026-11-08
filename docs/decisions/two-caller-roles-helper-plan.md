@@ -1,9 +1,14 @@
 # Two caller roles: helper and protocol implementation plan
 
 This is the point-in-time plan for the helper side of
-[`two-caller-roles.md`](two-caller-roles.md). The server side (approval engine, gates,
-grant schema, secrets) has a separate plan. Paths are relative to `crates/hlctrl-priv/src/`
-unless stated otherwise.
+[`two-caller-roles.md`](two-caller-roles.md), implemented; where a statement here and the
+code differ, the code is the truth, and the places that differ are corrected in the text
+(R3, R11, the floor table, the seed and the lifecycle in section 4, the report in section
+6). The server side (approval engine, gates, grant schema, secrets) has a separate plan.
+Callers: the **admin** (operator sessions, the CLI, and trusted automation whose gate is
+`none`; role `admin`, only the floor applies) and the **tenant** (grant tokens; role
+`tenant`, judged against its allowance and the baseline). Paths are relative to
+`crates/hlctrl-priv/src/` unless stated otherwise.
 
 ## Resolutions of the plan review (2026-11-07)
 
@@ -49,8 +54,12 @@ unless stated otherwise.
   - Reason: with only the repository pinned, a tenant could change `command`,
     `entrypoint`, `user` or `environment` and turn the admin's privileged service into
     host root.
-- **R3, `secrets_interpolation` stays a refusal for both roles until the exact-match scrub
-  lands** (server plan). Then it becomes a scrub (record Q11).
+- **R3, `secrets_interpolation` is a scrub for the project's own `secrets/`** (record Q11).
+  An `include` `env_file` or `--env-file` directly in the project's own `secrets/` is rule
+  `secrets_source`, allowed for both roles because the exact-match scrub covers the values it
+  supplies. Interpolating from another directory's `secrets/`, or from a subdirectory of the
+  project's own (which the scrub reads only best-effort), stays refused for every caller
+  (`secrets_interpolation`).
 - **R4, add `compose.baseline_add`** (admin only, EX lock, union). The server calls it after
   an approved change, so the next `up` doesn't ask again.
 - **R5, the `zfs.*` and `btrfs.*` params carry `role` too**, for the ADMIN rows H5.5–H5.9.
@@ -67,7 +76,12 @@ unless stated otherwise.
   - `group_add` stays a tenant out-of-scope item, `Item::GroupAdd{group}`, not deleted. It can
     reach the docker or disk groups.
 - **R11, the admin record is written after the judge and before the verb.** A failed verb
-  still leaves the admin's intent recorded.
+  still leaves the admin's intent recorded. It records only what the run deploys: an admin
+  `up` of named services replaces the entries of those services and what they depend on
+  (`ops/compose.rs` `deployed_services`, `baseline::admin_record`'s `deployed`) and keeps
+  every other entry; a whole-project run covers every service. `start` and `restart`
+  record nothing, and a one-shot records nothing of its own: the server adds exactly the
+  items the owner approved for it (`compose.baseline_add`).
 - **R12, `compose.ps` takes `PsParams{project, role}`.**
 - **R13, the `floor:*` bind rule ids keep their names** for wire stability. `hints` and the docs
   describe them by role.
@@ -231,9 +245,13 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
   |---|---|---|
   | `snapshot_dir` (H4.5) | writes | reads |
   | `docker_system` (H4.6, H5.3) | mutations | reads |
-  | `run_secrets`, `secret_dir`, `secret_name` (H4.7–H4.9) | everything | |
+  | `helper_integrity` (the helper's own files) | writes | reads |
+  | `pseudo_fs` (`/proc`, `/sys`, `/dev`) | everything | |
+  | `run_secrets`, `secret_dir`, `secret_name`, `secret_content` (H4.7–H4.9) | everything | |
 
-  The `secret_name` rule changes with the server plan's content sniffing.
+  `secret_name` keeps `.htpasswd`, `acme.json` and the key-file extensions that a sniff
+  cannot judge; `secret_content` is judged on the bytes (a PEM or RFC 4716 private-key
+  block, or a PuTTY key).
 - For admin reads, `guard.rs` `RuleSet` gains `evaluate_read_admin`. It skips the `allow_paths`
   closed fallthrough (H4.1) but still applies `block_paths` (H4.3) and the `run_secrets` hard
   block.
@@ -273,6 +291,12 @@ no longer take a `rt.policy.bind()` or `compose()` argument.
   `ro|rw`, and rw subsumes ro.
 - **Who does what:** the controller resolves the allowance (grant rule ∪ `shared`, narrowed by
   services). The helper only validates and matches it.
+- **`image`:** the server refuses a grant spec in which two allow rules that can apply to one
+  service of one project name different `image`s (`allowance_image_conflict`, `index` the
+  later rule, the message names the earlier; any two container rules on one node count; spec
+  create, replace and patch only). A stored grant with such a pair still loads and fails
+  closed at run time: the earlier rule's allowance and pin hold, and the later rule adds
+  nothing to that entry (`image_gate` pins allowance-admitted items to the image).
 - **`secret_mounts`** gives the old `contains_secrets` exemptions (the rule 3 ancestor half,
   the rule 4 scan, rule 8) to a bind that the same allowance admits.
 - **Capability matching** reuses `policy/caps.rs`.
@@ -323,8 +347,9 @@ gains `baseline: BaselineStore`, so tests can relocate it.
 
 **Lifecycle** (`ops/compose.rs` `prepare`):
 
-- **Admin:** after the judge, replace the record with the render's items for the whole project
-  (R11), then run the verb.
+- **Admin:** after the judge, replace the record's entries for the services the run deploys
+  (all of them for a whole-project run) and the project items with the render's, then run the
+  verb (R11). `start`, `restart` and a one-shot record nothing.
 - **Tenant, with a record:**
   - New baseline = old baseline ∩ the render's items, per service and per project.
   - An elevated item survives only if `definition_digest` is unchanged and the service doesn't
@@ -343,8 +368,9 @@ gains `baseline: BaselineStore`, so tests can relocate it.
   - mounts (bind source canonicalised by `HostFs`, RW), volumes, networks;
   - CapAdd, Privileged, NetworkMode, PidMode, IpcMode, UTSMode, CgroupnsMode, UsernsMode;
   - SecurityOpt minus docker's defaults, Devices, DeviceCgroupRules, LogConfig, GroupAdd.
-- **Elevated items:** seeding takes `definition_digest` from the current render, so the first
-  tenant run after seeding pins today's definition.
+- **Elevated items:** none is seeded (owner decision D12): a container does not show the
+  definition it was started from, so an elevated item reaches the baseline only through an
+  admin run or `compose.baseline_add`.
 - **Not seeded (R7):** project items and unknown keys.
 
 **Read op `compose.baseline`:**
@@ -376,10 +402,14 @@ gains `baseline: BaselineStore`, so tests can relocate it.
 
 ## 6. Approval hook: `compose.config` as the judge-only dry run
 
-- **Params:** `ConfigParams { project, candidate?, role }`. It renders with every profile
-  enabled (R8).
+- **Params:** `ConfigParams { project, candidate?, role, report_shared? }`. It renders with
+  every profile enabled (R8). `report_shared` is the server's `shared` allowance fields, for
+  the report only: an item they would admit is reported `in_shared`, and they admit nothing.
 - **`ConfigReport` gains:**
-  - `items: Vec<RenderItem{ service?, item, elevated, rule, status: in_baseline|in_allowance|in_shared?|new }>`;
+  - `items: Vec<RenderItem{ service?, item, elevated, rule, status: in_baseline|in_allowance|in_shared|new }>`
+    (an elevated baseline item is `in_baseline` only while its definition pin holds), and the
+    services' `depends_on` edges, which the server reads to ask only about what a named `up`
+    deploys;
   - `refusals: Vec<BindViolation>`, what a run by this role would refuse;
   - `baseline: recorded|seeded|none`.
 - **`BindViolation`** gains an optional `item`, so a tenant refusal can name the grant field

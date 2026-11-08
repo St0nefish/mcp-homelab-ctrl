@@ -1,30 +1,41 @@
 # Disposition table: two-role model (admin / tenant)
 
 Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), master 0.4.0
-(`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is a draft for
-the owner's decision; every open question is marked open.
+(`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is the table the
+two-caller model was built from; it classifies each rule of the 0.4.0 code (the "Today"
+wording in the rows describes 0.4.0, not the result). The owner's answers to the open
+questions are at the end (section 4), and the contract as built is in
+[`two-caller-roles.md`](two-caller-roles.md) and the living specs; where a row and the code
+differ, the code is the truth. Callers: **admin** (OAuth operator sessions and the `hlctrl`
+CLI), **tenant** (grant tokens, `hlg_`) and **trusted automation** (an operator client
+whose approval gate is `none`; it carries the admin role). A row's "admin" column applies
+to the first and the last, its "tenant" column to grant tokens only.
 
 ## Model recap and prerequisites
 
-- Every helper request gains a `role` field asserted by the controller: `admin` (OAuth
-  operator session, `hlctrl` CLI) or `tenant { allowance }` (grant token). Today no role
-  crosses the wire: `hlctrl-priv/src/proto/wire.rs` `Request { id, method, params }`, and
-  every params type is `deny_unknown_fields` (checked, no `role` anywhere). The new field
-  goes on `RunParams`, `BuildParams`, `OneshotParams`, `ExecParams`, `ConfigParams` and the
-  fs/secret params. This is a protocol change (`PROTOCOL` bump, schema digests).
+- Every helper request carries a `role` field asserted by the controller: `admin` (OAuth
+  operator session, `hlctrl` CLI) or `tenant { projects, allowance }` (grant token). In
+  0.4.0 no role crossed the wire (`hlctrl-priv/src/proto/wire.rs` `Request { id, method,
+  params }`, every params type `deny_unknown_fields`); the field is now on the compose,
+  exec, logs, fs, secret, zfs and btrfs params (`proto/role.rs`), a protocol change
+  (`PROTOCOL` 5, schema digests).
 - For `tenant`, the controller sends the resolved allowance (grant fields merged with
-  `server.yaml` grant defaults) and the project. The helper judges the render against
+  `server.yaml` `shared`) and the project set. The helper judges the render against
   allowance plus baseline. For `admin`, the helper applies only the FLOOR rows.
 - The helper trusts the asserted role. Whoever holds the `hlctrl` SSH key is admin. Today
   the same key already reaches everything node policy admits for every caller, so this
   moves the ceiling for a compromised controller from "node policy" to "the floor". Stated
   once; not re-argued below.
-- "Elevated" (used by ADMIN-APPROVE rows on compose content) is a proposed compiled-in set
-  of root-equivalent compose items: `privileged`, `cap_add` of `ALL`/`SYS_ADMIN`/`SYS_MODULE`/`SYS_RAWIO`,
-  `pid: host`, `security_opt` unconfined (seccomp/apparmor/label disable), a rw bind of the
-  docker socket or of `**/docker/system/**`, bind `propagation: shared|rshared` or
-  `recursive: writable`, and a local volume of a block device or overlay. Today no tool can
-  prompt for content; see Approval gaps, item 1, and open question Q4.
+- "Elevated" (used by ADMIN-APPROVE rows on compose content) is the compiled-in set of
+  root-equivalent or host-reaching compose items, one definition
+  (`hlctrl_priv::baseline::item::elevated`; `elevated_allowance` for the server's `shared`).
+  The set built is wider than this draft's first list (`privileged`, four capabilities,
+  `pid: host`, unconfined `security_opt`, a rw docker-socket or `docker/system` bind,
+  shared propagation or writable recursive binds, block or overlay volumes): it also holds
+  more root-equivalent capabilities, every host namespace and host network, `devices`, any
+  docker socket bind, binds of host system directories or outside the policy roots,
+  `use_api_socket` and `build.privileged`; the full list is in `two-caller-roles.md`.
+  Content-decided approval is built (`hlctrl-mcp/src/approval/`); see section 3.
 
 Disposition keys as in the brief. "Tenant" column states the tenant behaviour whenever the
 disposition is an ADMIN-* one.
@@ -50,23 +61,23 @@ baseline item admits the same source ro.
 | H1.9 | `floor:other_project` (another project's dir, compose file or `.env`) | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per service, item source+rw; never grantable for a dir the grant does not cover | cross-project containment core |
 | H1.10 | `floor:foreign_secret` (env_file/secret file from another project's `secrets/`) | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per service, item file path | |
 | H1.11 | `floor:scan_limit` (bind too big to prove free of `secrets/`) | ADMIN-ALLOW + KEEP (tenant) | allowed: no secret scan for admin | kept (fail closed); such a bind is out of scope anyway, so it is admitted only as a ratchet or grant `binds` item, and then the scan is skipped | |
-| H1.12 | `secrets_interpolation` (interpolating from `secrets/.env`) | ADMIN-ALLOW + TENANT-STRICT | allowed | refused, not ratchetable as written: the values appear in rendered output returned to the caller every run | Q11: scrub the values instead and DELETE |
+| H1.12 | `secrets_interpolation` (interpolating from `secrets/.env`) | ADMIN-ALLOW + TENANT-STRICT | allowed | as built (Q11): interpolating from the project's own `secrets/` is allowed for both roles (rule `secrets_source`; the scrub covers the values); another directory's `secrets/`, or a subdirectory of the project's own, stays refused for every caller | scrubbed instead of refused |
 | H1.13 | `outside_project` (`include`/`extends` outside the project) | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per project, item the resolved include path; the content is still judged | |
 | H1.14 | `remote_include` (URL/OCI/git include) | ADMIN-ALLOW + TENANT-STRICT | allowed (compose fetches it) | refused: unjudgeable and changes under the caller | |
 | H1.15 | `interpolated` (`$` left in an include path) | ADMIN-ALLOW + TENANT-STRICT | allowed | refused: unjudgeable | |
 | H1.16 | `not_regular_file` (symlinked/FIFO compose file or `.env`) | ADMIN-ALLOW + TENANT-STRICT | allowed | refused (TOCTOU) | |
 | H1.17 | `writable_contains_compose_file` | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per service, item source+rw | |
 | H1.18 | `writable_contains_mount` (rw mount containing another mount source) | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per service, item source+rw. The ratchet must key on the resolved source: the container (root inside) can plant a root-owned link in the rw tree, and the next judge resolves it | |
-| H1.19 | `not_allowed` (any host path not admitted) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`binds`, `bind_classes`) | allowed: any path, device, socket | in-project paths allowed; others need baseline (per service, source+rw) or grant `binds: [{source, mode}]`, `devices: [path]`, `bind_classes: [gpu, host-metrics, host-logs]`; server-wide `grant_defaults.binds` (e.g. `/etc/localtime:ro`) | the main hurt today; replaces `bind.allow`, `bind.classes`, `bind.profiles`, `bind.global_profiles`, `bind.grants` |
+| H1.19 | `not_allowed` (any host path not admitted) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`binds`, `bind_classes`) | allowed: any path, device, socket | in-project paths allowed; others need baseline (per service, source+rw) or grant `binds: [{source, mode}]`, `devices: [path]`, `bind_classes: [gpu, host-metrics, host-logs]`; server-wide `shared` (`binds`) (e.g. `/etc/localtime:ro`) | the main hurt today; replaces `bind.allow`, `bind.classes`, `bind.profiles`, `bind.global_profiles`, `bind.grants` |
 | H1.20 | `read_only_required:<name>` | DELETE (folded into H1.19) | n/a | the grant entry's `mode` carries it | |
 | H1.21 | `socket_proxy_write_not_allowed` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`socket_proxy: read\|write`) | allowed | ratchet per service, item image repository + tier | replaces `bind.write_proxies` |
 | H1.22 | `socket_proxy_unverified` | ADMIN-ALLOW + KEEP (tenant) | not checked: admin binds the socket anyway | kept: otherwise a project-built image named like a proxy gets the socket | |
 | H1.23 | `invalid_path` | KEEP | | | input error |
 | H1.24 | `io` | KEEP | | | |
 | H1.25 | `volume_driver` (non-local driver, NFS/CIFS opts, block device, overlay, plugins) | ADMIN-ALLOW (NFS/CIFS/plugins) + ADMIN-APPROVE (block device, overlay) + TENANT-RATCHET + TENANT-GRANT(`volume_drivers`) | NFS/CIFS allowed; block/overlay elevated | ratchet per project, item volume name + driver + `type`; grant `volume_drivers: [nfs, cifs]` | today nothing waives it |
-| H1.26 | `unowned_volume` (external or unlabelled volume) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`volumes`) | allowed | ratchet per service, item volume name + rw; grant `volumes: [{name, mode}]`; server-wide `grant_defaults.volumes` | replaces node `compose.grants.*.volumes` |
+| H1.26 | `unowned_volume` (external or unlabelled volume) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`volumes`) | allowed | ratchet per service, item volume name + rw; grant `volumes: [{name, mode}]`; server-wide `shared` (`volumes`) | replaces node `compose.grants.*.volumes` |
 | H1.27 | `other_project_volume` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`volumes`) | allowed | as H1.26 | |
-| H1.28 | `unowned_network` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`networks`) | allowed | ratchet per service, item network name; grant `networks: [name]`; server-wide `grant_defaults.networks` per node | replaces `compose.networks` and `compose.grants.*.networks` |
+| H1.28 | `unowned_network` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`networks`) | allowed | ratchet per service, item network name; grant `networks: [name]`; server-wide `shared` (`networks`) per node | replaces `compose.networks` and `compose.grants.*.networks` |
 | H1.29 | `other_project_network` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`networks`) | allowed | as H1.28 | |
 | H1.30 | `network_driver` (existing macvlan/ipvlan or unusual opts) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`networks`) | allowed | as H1.28; listing the name in the grant admits its driver | |
 | H1.31 | `stale_container` (`start`/`restart` of a container whose config hash differs) | DELETE (admin) + KEEP (tenant) | allowed (admin `restart` runs what exists) | kept: a stale container can still hold an item the ratchet removed, and restarting it would bring it back | `ops/compose.rs` `refuse_stale` |
@@ -78,18 +89,18 @@ Ratchet item identity: per service, the capability name or key path plus its can
 | # | rule | disposition | admin | tenant | note |
 |---|---|---|---|---|---|
 | H2.1 | `capability:privileged` | ADMIN-APPROVE + TENANT-RATCHET + TENANT-GRANT(`privileged`) | elevated | ratchet per service, item `privileged`; Q8 asks whether the item also pins the image repository | |
-| H2.2 | `capability:cap_add` | ADMIN-ALLOW (+ ADMIN-APPROVE for `ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`) + TENANT-RATCHET + TENANT-GRANT(`cap_add`) | allowed; the four caps elevated | ratchet per service, item cap name; grant `cap_add: [NAME]`; server-wide `grant_defaults.cap_add` (e.g. `CHOWN`, `NET_BIND_SERVICE`, `SETUID`, `SETGID`) | |
+| H2.2 | `capability:cap_add` | ADMIN-ALLOW (+ ADMIN-APPROVE for `ALL`, `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`) + TENANT-RATCHET + TENANT-GRANT(`cap_add`) | allowed; the four caps elevated | ratchet per service, item cap name; grant `cap_add: [NAME]`; server-wide `shared` (`cap_add`) (e.g. `CHOWN`, `NET_BIND_SERVICE`, `SETUID`, `SETGID`) | |
 | H2.3 | `capability:host_network` (`host`, `container:`, chain to host; broken/looping chain) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`host_network`); KEEP for broken or looping chains | allowed | ratchet per service, item network mode | |
 | H2.4 | `capability:host_namespace` (`pid`/`ipc`/`uts`/`cgroup`/`userns` host, `container:`, `service:`) | ADMIN-ALLOW (`pid: host` ADMIN-APPROVE) + TENANT-RATCHET + TENANT-GRANT(`host_namespaces`) + DELETE (`service:` inside the same project) | allowed; `pid: host` elevated | ratchet per service, item namespace kind + target; `service:` refs within the project are in scope and need nothing | |
 | H2.5 | `capability:unconfined` (`security_opt` outside the confining list) | ADMIN-APPROVE + TENANT-RATCHET + TENANT-GRANT(`security_opt`) | elevated | ratchet per service, item option string | |
 | H2.6 | `capability:device_cgroup_rules` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`device_cgroup_rules`) | allowed | ratchet per service, item rule string | |
 | H2.7 | `capability:gpu` (`gpus:`, reservations, non-runc runtime) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`gpu`) | allowed | ratchet per service, item `gpu` (+ runtime name) | |
 | H2.8 | `capability:devices` (CDI / `device_ids`) | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`devices`) | allowed | ratchet per service, item device id | |
-| H2.9 | `capability:group_add` | DELETE | allowed | allowed: a gid reaches nothing the bind and device checks have not already admitted | |
+| H2.9 | `capability:group_add` | TENANT-RATCHET (as built; was DELETE) | allowed | ratchet per service, item `group_add{group}`, grant `group_add`: a gid can reach the docker or disk groups | |
 | H2.10 | `capability:annotations` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`annotations`) | allowed | ratchet per service, item annotation key; some runtimes act on annotations | |
-| H2.11 | `capability:logging` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`log_drivers`) | allowed | ratchet per service, item driver + options; server-wide `grant_defaults.log_drivers` (e.g. `loki` to `loki.url`) | |
+| H2.11 | `capability:logging` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`log_drivers`) | allowed | ratchet per service, item driver + options; server-wide `shared` (`log_drivers`) (e.g. `loki` to `loki.url`) | |
 | H2.12 | `capability:oom` | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`oom`) | allowed | ratchet per service, item key + value | |
-| H2.13 | `capability:image_mismatch` (node grant image pin) | DELETE (admin) + TENANT-GRANT(`image`) | not checked | kept only when a grant allowance carries an `image` pin | moves with `CapGrant.image` into the grant |
+| H2.13 | `capability:image_mismatch` (node grant image pin) | DELETE (admin) + TENANT-GRANT(`image`) | not checked | kept only when a grant allowance carries an `image` pin | moves with `CapGrant.image` into the grant. Grant validation refuses two allow rules that can apply to one service of one project and name different `image`s (`allowance_image_conflict`, any two container rules on one node included; a stored pair fails closed at run time; a patch adding a second image to a rule's allowance is `patch_allowance_image_conflict`) |
 | H2.14 | `capability:image_unverified` | DELETE (admin) + KEEP (tenant, when pinned) | not checked | kept where H2.13 applies | |
 | H2.15 | `unjudged_key`: unknown service/top-level keys (`cgroup_parent`, `use_api_socket`, `models`, ...) | ADMIN-ALLOW + TENANT-RATCHET | allowed | ratchet per service (top-level: per project), item key path + canonical value; a new unknown key stays refused | `use_api_socket` gives the socket: elevated candidate |
 | H2.16 | `unjudged_key`: project-defined network with non-bridge driver or `driver_opts` (`bridge.name`), `ipam.driver` non-default | ADMIN-ALLOW + TENANT-RATCHET + TENANT-GRANT(`network_drivers`) | allowed | ratchet per project, item network key + driver; grant `network_drivers: [macvlan, ipvlan]` | |
@@ -211,7 +222,7 @@ Ratchet item identity: per service, the capability name or key path plus its can
 | S3.7 | `homelab_dataset_create`, `homelab_snapshot_create` | ADMIN-ALLOW | |
 | S3.8 | `homelab_dataset_share` | ADMIN-APPROVE (new flag) | outward-facing export (gap 4) |
 | S3.9 | `homelab_changelog_add`, `homelab_infra_issue_file` | ADMIN-ALLOW | |
-| S3.10 | operator cannot tune flags; `server.yaml` has no approval setting | new `server.yaml` `operator_approval` map (proposed) | gap 10 |
+| S3.10 | operator cannot tune flags; `server.yaml` has no approval setting | the `server.yaml` `approval` section as built (`approval.tools`, `triggers`, `gate`), not the proposed `operator_approval` map | gap 10; compiled-in modes are `approval::DEFAULT_MODES` |
 
 ## S4. Grant spec validation (`grants.rs` `GrantSpec::new`, `check_rule_op`, `check_rule_approval`; `admin.rs` `verify_grant_targets`)
 
@@ -256,7 +267,7 @@ All TENANT-STRICT; operators pass every check (`authz::permits`). Unchanged.
 
 | # | rule | disposition | admin | tenant |
 |---|---|---|---|---|
-| S6.1 | `self_target` compose (`authz.rs` `refuse_self_target`) | ADMIN-APPROVE + TENANT-STRICT | behind approval on `homelab_compose` / `homelab_compose_remove` for the self project (gap 3) | refused |
+| S6.1 | `self_target` compose (`authz.rs` `refuse_self_target`) | ADMIN-APPROVE + TENANT-STRICT | behind approval on `homelab_compose` / `homelab_compose_remove` for the self project (gap 3), except a lifecycle verb that would stop or recreate the server's own service (`HLCTRL_MCP_SELF_SERVICE`), which stays refused for the admin too (the helper kills compose when the server's channel drops) | refused |
 | S6.2 | `self_target` exec / oneshot (`docker_exec_on`) | ADMIN-APPROVE + TENANT-STRICT | approval on `homelab_docker_exec` / `homelab_compose_run` (gap 3): the server's env holds its tokens | refused |
 | S6.3 | `self_target` files (`refuse_self_file`) | ADMIN-APPROVE (mutations) + TENANT-STRICT | approval on `homelab_file_write`/`edit`/`remove`/`attrs`/`rename` for the self project; reads of its `secrets/` follow Q5 | refused |
 | S6.4 | `self_target` secret writes | ADMIN-APPROVE + TENANT-STRICT | approval on `homelab_secret_generate`/`copy` (and `set`, already flagged) | refused |
@@ -386,31 +397,38 @@ the six startup refusals share one row).
 | DELETE | 11 | 13 | 24 |
 | KEEP | 32 | 113 | 145 |
 
-(S5 rows count as both TENANT-STRICT and KEEP. FLOOR tags cover 7 distinct floors, listed next.)
+(S5 rows count as both TENANT-STRICT and KEEP. FLOOR tags cover 7 distinct floors, listed next.
+The counts are of the classification as drafted; they were not recomputed for the few rows
+whose class changed as built, such as H2.9.)
 
 ## FLOOR set (refused for every role)
 
 Grouped; the reason is why even ssh-as-root does not argue for lifting it through this tool.
+As built (`two-caller-roles.md`, *The floor*; `hlctrl_priv::floor::refuses` is the table of
+which rule binds which role and direction):
 
-1. **Writes outside the policy roots, and writes through a symlink or hard link** (H4.1 writes,
-   H4.2 writes, H4.10, H4.13, H5.6/H5.11/S11.52 mountpoint outside roots, S11.19, S11.27):
-   escaping the policy roots is the owner's named floor (CLAUDE.md "Who This Tool Serves"); a
-   followed link or a second hard link is how a write lands outside them.
-2. **Reads of `/proc`, `/sys`, `/dev`** (H4.2): pseudo-files and device nodes have read side
-   effects or block the helper; no file-tool workflow needs them. (Whether `file.read` already
-   refuses non-regular files is unverified.)
+1. **Writes through a symlink or hard link that escapes, and a dataset mountpoint outside the
+   policy roots** (H4.10, H4.13, H5.6/H5.11/S11.52, S11.27): a followed link or a second hard
+   link is how a write lands outside the roots. An admin write at an absolute path outside
+   the roots (H4.1 writes, H4.2 writes, S11.19) is not floor: it asks (trigger
+   `write_outside_roots`, owner decision D7); the draft's earlier floor reading is replaced.
+2. **Reads and writes of `/proc`, `/sys`, `/dev`** (H4.2, rule `pseudo_fs`): a read has side
+   effects or blocks the helper, a write reconfigures the kernel.
 3. **Writes under `.zfs`/`.snapshots`** (H4.5, S11.26): `mkdir`/`rmdir` there creates or destroys
-   snapshots, bypassing `zfs.destroy`'s preconditions, the lock and the pre-only rule.
+   snapshots, bypassing `zfs.destroy`'s preconditions, the lock and the pre-only rule. An admin
+   read there is allowed; a tenant's is not.
 4. **Mutations of `**/docker/system/**`** (paths and datasets: H4.6, H5.3, S11.11): dockerd's live
    layer store; a change breaks every container on the node and nothing in the tool's domain
-   needs it (prune goes through `docker.image_prune`).
+   needs it (prune goes through `docker.image_prune`). An admin read is allowed.
 5. **Pool root create/destroy** (H5.4, S11.47): one call loses every dataset on the pool.
-6. **setuid/setgid bits and writes into set-id files** (H4.11, H4.12, S11.36): a set-id file in a
-   data root is a privilege-escalation primitive for every local user and container that can
-   reach it. Weakest entry; could be ADMIN-APPROVE instead.
+6. **Set-id bits** (H4.11, H4.12, S11.36): a setuid bit is never set, setgid and sticky only on
+   a directory, and a setuid or setgid file is not written in place. A set-id file in a data
+   root is a privilege-escalation primitive for every local user and container that can reach
+   it. Weakest entry; could be ADMIN-APPROVE instead (open).
 7. **Helper integrity** (H5.16 sanoid trust, H6.1 peer uid, H6.3 update signature/staging,
-   H6.4 config-clone trust): these protect the root helper from third parties (a local user, a
-   tampered release, a rewritten config repo), not from the owner.
+   H6.4 config-clone trust, and the helper's own files, rule `helper_integrity`): these protect
+   the root helper from third parties (a local user, a tampered release, a rewritten config
+   repo), not from the owner; the owner's channels are the config repo and `helper.update`.
 
 ## 1. Node-policy keys
 
@@ -419,20 +437,22 @@ Grouped; the reason is why even ssh-as-root does not argue for lifting it throug
 | key | goes to |
 |---|---|
 | `exec_into_privileged` | grant `exec_privileged` (admin: approval) |
-| `bind.allow` | grant `binds`, `server.yaml` `grant_defaults.binds` |
+| `bind.allow` | grant `binds`, `server.yaml` `shared` (`all.binds`) |
 | `bind.classes` | grant `bind_classes` |
-| `bind.profiles`, `bind.global_profiles`, `bind.grants` | grant `binds` / `devices` / `bind_classes` / `secret_mounts`; `docker_state` becomes class `docker-state` |
+| `bind.profiles`, `bind.global_profiles`, `bind.grants` | grant `binds` / `devices` / `bind_classes` / `secret_mounts`; `docker_state` becomes class `docker_state` |
 | `bind.write_proxies` | grant `socket_proxy` |
 | `compose.grants."proj/svc".*` (all `CapGrant` fields incl. `image`, `volumes`, `networks`) | grant `compose` allowance fields |
-| `compose.networks` | `server.yaml` `grant_defaults.networks` (per node) and grant `networks` |
+| `compose.networks` | `server.yaml` `shared.nodes.<node>.networks` and grant `networks` |
 
 **Stay**: `version`, `peer_uid`, `roots.<n>.path`, `roots.<n>.projects`, `fs.allow_paths`,
-`fs.block_paths`, `fs.allow_datasets`, `fs.block_datasets`, `fs.redact` (pending Q5),
+`fs.block_paths`, `fs.allow_datasets`, `fs.block_datasets`, `fs.redact`,
 `compose.pull_budget_secs`, `update.*`, `snapshots.pre_ttl`, `sanoid.config`, `btrfs.subvolumes`.
 
-## 2. Proposed grant-spec and `server.yaml` fields
+## 2. Grant-spec and `server.yaml` fields, as first proposed
 
-Grant spec: an optional `compose` allowance on each rule whose target covers a project
+The shape built follows this (the allowance is `hlctrl_priv::proto::role::AllowanceFields`;
+a rule's `compose` and `exec_privileged` are rule-level; `homelab_grant_schema` and
+`TOOLS.md` are the authority). Grant spec: an optional `compose` allowance on each rule whose target covers a project
 (`project`, `root`, `container`), with an optional `services: [name]` to narrow it. All lists
 reject wildcards (`wildcard`) and are validated like other names (`malformed`).
 
@@ -445,7 +465,7 @@ allow:
       networks: [traefik]
       volumes:  [{name: certs, mode: ro}]
       binds:    [{source: /mnt/data/media, mode: ro}]
-      bind_classes: [gpu]        # gpu | host-metrics | host-logs | docker-state
+      bind_classes: [gpu]        # gpu | host_metrics | host_logs | docker_state
       devices:  [/dev/dri/renderD128, nvidia.com/gpu=0]
       gpu: false
       cap_add:  [NET_ADMIN]
@@ -467,45 +487,73 @@ allow:
 
 New target form: `project{node, root, project}` for a not-yet-existing project (S4.10).
 
-`server.yaml`:
+`server.yaml` as built:
 
 ```yaml
-grant_defaults:              # merged into every grant's allowance
+shared:                      # merged into every grant's allowance; an elevated key refuses the file
+  all: {}                    # every node
   nodes:
     nas:
       networks: [traefik, internet]
-  binds:   [{source: /etc/localtime, mode: ro}, {source: /etc/timezone, mode: ro}]
-  cap_add: [CHOWN, NET_BIND_SERVICE, SETUID, SETGID]
-  log_drivers: [loki]
-operator_approval:           # per-tool override of the compiled-in operator flags (gap 10)
-  homelab_docker_exec: not_required
-require_reason: {...}        # unchanged; built-in true defaults removed (S2)
+approval: {...}              # gates, per-tool modes, triggers (two-caller-roles.md, Approval)
+require_reason: {...}        # built-in true defaults removed (S2); opt in per op
 ```
 
-## 3. Approval flags admin needs that do not exist today
+## 3. Approvals the admin needs
+
+Built: the server decides per call from the content and asks once, listing every reason
+(`hlctrl-mcp/src/approval/`; mechanism and gates in `two-caller-roles.md`). The items:
 
 1. **Elevated compose content** on `homelab_compose` (`up`/`rebuild`/`start`/`restart`) and
    `homelab_compose_run` (H1.4 rw, H1.25 block/overlay, H2.1, H2.2 four caps, H2.4 `pid: host`,
-   H2.5, H2.15 `use_api_socket`, H2.17 `build.privileged`, H2.19). The flag is per tool
+   H2.5, H2.15 `use_api_socket`, H2.17 `build.privileged`, H2.19). The client flag is per tool
    (`GrantSpec::advertises_approval`, `requires_user_interaction`), so content-dependent approval
-   needs a new mechanism (Q4).
+   is decided by the server (Q4): trigger `elevated`, and `new_network`, `new_bind`, `other` for the rest.
 2. **`homelab_docker_exec` / `homelab_compose_run` into a privileged container** (H3.1, H3.2):
-   replaces node `exec_into_privileged`. Same per-target problem as 1.
+   replaces node `exec_into_privileged`: trigger `exec_privileged`.
 3. **Self-target for admin** (S6.1-S6.4) on `homelab_compose`, `homelab_compose_remove`,
    `homelab_docker_exec`, `homelab_compose_run`, the file mutation tools and
-   `homelab_secret_generate`/`copy`. Per target again.
-4. **`homelab_dataset_share`** (S3.8, H5.7): static flag, new.
-5. **`homelab_file_attrs` on a root itself** (H4.4, S11.28): per target.
+   `homelab_secret_generate`/`copy`: trigger `self_target`; a lifecycle verb on the server's own service stays refused.
+4. **`homelab_dataset_share`** (S3.8, H5.7): mode `always`.
+5. **`homelab_file_attrs` on a root itself** (H4.4, S11.28): trigger `root_itself`.
 6. **`homelab_dataset_set` with the new props** (H5.6): the tool is already flagged; only the
    value set widens. No new flag.
 7. **Non-`pre-*` rollback/destroy** (H5.8, H5.9): tools already flagged; no new flag.
 8. **Grant tools in an OAuth operator session without `hlctrl:grants`** (S1.7): mutating tools
    already flagged; no new flag.
-9. **Operator approval override** (`server.yaml` `operator_approval`, S3.10): no setting exists.
+9. **Operator approval override** (S3.10): the `server.yaml` `approval` section (`tools`, `triggers`, `gate`).
 
-Items 1, 2, 3 and 5 all need per-call approval; items 4 and 9 are static.
+Items 1, 2, 3 and 5 are per-call (a trigger); item 4 is a tool mode. Items 6 and 7 are the tools' `always` modes (`homelab_dataset_create` with a property a tenant could not set asks by trigger `dataset_props`). A trusted-automation (`none`) session is asked none of them.
 
-## 4. Open questions
+## 4. Questions, with the answers as built
+
+Each question below keeps its original wording and recommendation. The answers:
+
+- **Q1:** per service for what a service carries, per project for project-level objects, as
+  recommended. Renaming a service drops its baseline.
+- **Q2:** recorded by the helper, as recommended, with these refinements: the seed admits no
+  elevated item (D12); an admin run replaces only the entries of the services it deploys; a
+  `start`, `restart` or one-shot records nothing; `compose.baseline_add` adds what the owner
+  approved.
+- **Q3:** compiled-in (D6); the only admin tuning is the `server.yaml` `approval` section.
+- **Q4:** option B. The unflagged tool answers `approval_required`, and `homelab_approve
+  {approval_id, summary}` replays the held call once the summary matches. Elicitation is a
+  second gate, and `none` (D19) a third for trusted automation. The elevated set was widened
+  (see the model recap).
+- **Q5:** secret values stay hidden for both roles; public keys and certificates read; the
+  `secret_name` floor was narrowed to private-key content plus the names that cannot be
+  sniffed.
+- **Q6:** not floor. Admin writes outside the roots ask (D7, trigger `write_outside_roots`);
+  the floor keeps links that escape, `/proc` `/sys` `/dev`, `.zfs`/`.snapshots` writes,
+  `docker/system` mutations and the helper's own files.
+- **Q7:** `exec_privileged` defaults to false and is settable per grant rule.
+- **Q8:** stronger than the repository pin: a baseline elevated item is pinned by the
+  service's whole definition minus the image tag and digest, and the image must come from a
+  registry.
+- **Q9:** yes. The tenant role carries the call's project set (empty for a call that concerns
+  no project), and the helper refuses exec, logs and `secret.*` outside it (`tenant_scope`).
+- **Q10:** per rule, with optional `services`.
+- **Q11:** scrub. The project's own `secrets/` may be interpolated for both roles.
 
 **Q1. Ratchet granularity** (H1.1, H1.4-H1.10, H1.13, H1.17-H1.21, H1.25-H1.30, H2.1-H2.20).
 Recommendation: **per service** for everything a service carries (binds as resolved source + rw,
@@ -515,7 +563,7 @@ project** for project-level objects (project-defined network driver/IPAM, volume
 drivers, top-level secrets/configs, include/extends paths). Reason: per project would let a
 tenant agent add a new service and attach it to the admin's `traefik` network or give it the
 admin's `NET_ADMIN`, which is exactly a new out-of-scope item; the common cross-service case
-(shared proxy networks) is covered by `grant_defaults.networks`. Cost: renaming a service drops
+(shared proxy networks) is covered by `shared` networks. Cost: renaming a service drops
 its baseline (fails closed until an admin run or a grant field).
 
 **Q2. Where the baseline comes from** (all TENANT-RATCHET rows, H1.31).

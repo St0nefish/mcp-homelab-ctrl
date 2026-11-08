@@ -184,7 +184,6 @@ longer, so update them soon after the canary checks pass:
     (`setup.md`, Stage 2.1 and *Limits*).
   Each node updated by one of these paths gets its policy synced by the next push that
   touches its directory, or the next server start.
-
 - [ ] Update the helpers with the controller, not after it. Besides the protocol change
       above, the new controller sends `secret.scrub` the `container` a Loki line came
       from, which an older helper rejects: until a node's helper is updated every Loki
@@ -236,6 +235,10 @@ longer, so update them soon after the canary checks pass:
       `approval.gate.static_token: none`; the static token reaches no administration tool,
       though, so the grant tools need the OAuth client. Commit it with the rest of the
       draft right after the redeploy (3.2); until that commit, devbox creation fails.
+      The gate is `none`, never `approve_tool`: dbm is headless, and headless Claude Code
+      denies the flagged `homelab_approve` call, which needs an interactive human. The
+      key must equal the client id the server reads from dbm's token; confirm that
+      before the release (the pre-release check in 1.9).
 - [ ] Decide whether any op should still require a `reason` from an operator. The built-in
       `require_reason` defaults (`compose.up`/`down`, `secret.generate`/`copy`, sanoid,
       exec) are gone: an admin is required a reason only where `server.yaml` opts in. A
@@ -247,14 +250,73 @@ longer, so update them soon after the canary checks pass:
 
 - [ ] Optional, any time: give headless Claude Code (`claude -p`) its own OAuth client id
       if headless operator sessions use approval-gated tools. Headless sessions declare
-      elicitation and cancel it, so under `auto` they can never approve; map the id in
-      `approval.gate.clients` (3.2; `setup.md`, Stage 1).
+      elicitation and cancel it, so under `auto` they can never approve, and
+      `approve_tool` does not help them either: headless Claude Code denies the flagged
+      `homelab_approve` call, which needs an interactive human. The id is mapped in
+      `approval.gate.clients` (3.2; `setup.md`, Stage 1) to `none` when the client is
+      trusted automation (admin-owned, approved upstream, as dbm is); a headless client
+      that is not trusted has no gate that can ask (`link` is not served), so
+      `approval.gate.unavailable` decides its approval-needing calls (`dynamic: allow`
+      runs them unasked with an audit row `no_gate_available`; `always: refuse` refuses an
+      `always` tool).
 - [ ] The `hlctrl:grants` scope is no longer needed: every OAuth operator sees the grant
       tools, and the static token still cannot reach them. Dropping it from the client
       config is optional cleanup.
 - [ ] No approval-page OIDC client is needed: the `link` gate is not built in this release.
 - [ ] Note the `client_id` of agent-sandbox `dbm`'s client-credentials client, for its
       `none` gate (1.8).
+- [ ] **Pre-release check, unverified: not yet done.** Confirm that the access token
+      Authelia issues to dbm's client for the client-credentials grant carries a `client_id`
+      (or `azp`) claim equal to the key written under `approval.gate.clients` (1.8).
+      - **Which claim the server reads.** The server takes the client id from the verified
+      access token's claims: `client_id` (RFC 9068 section 2.2) first, else `azp`, the
+      first of the two that is a non-empty string (`oauth-resource-server` 0.4.0,
+      `token.rs` `client_id_of`, used for `AuthorizedToken::client_id` and for
+      `allowed_client_ids`). `hlctrl-mcp` copies it into `Principal::Operator.client_id`
+      (`principal.rs` `operator_principal`), and `approval::gate::select` looks it up in
+      `approval.gate.clients` by exact string. If both claims are present, `client_id`
+      wins. If neither is, the session has no client id, no `clients` entry can match, and
+      dbm falls to `approval.gate.default` / `auto` (no usable gate, so its `always` grant
+      tools answer `approval_unavailable`).
+      - **How to check.** Request a token with the client-credentials grant, using dbm's
+      client id and secret and the scopes and audience dbm requests. Hand the secret to
+      curl on stdin, not in argv, and keep the token out of logs:
+
+        ```sh
+        TOKEN=$(curl -sS --config - https://<authelia>/api/oidc/token \
+            -d grant_type=client_credentials -d 'scope=<dbm scopes>' \
+            -d 'audience=<MCP resource URL>' <<EOF | jq -r .access_token
+        user = "<dbm client_id>:$(cat <dbm secret file>)"
+        EOF
+        )
+        ```
+
+        (`user =` is HTTP basic client authentication; use the client's configured token
+        endpoint auth method if it is `client_secret_post`.) Then decode the payload
+        locally. A JWT's payload is base64url without padding, so translate the alphabet
+        and pad it back to a multiple of four before `base64 -d`:
+
+        ```sh
+        p=$(cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+')
+        case $(( ${#p} % 4 )) in 2) p="$p==" ;; 3) p="$p=" ;; esac
+        base64 -d <<<"$p" | jq '{client_id, azp, sub, aud, scope, iss, exp}'
+        ```
+
+        (`cut -d. -f2 <<<"$TOKEN" | tr '_-' '/+' | base64 -d 2>/dev/null | jq .` works too
+        when `jq` still parses the output; a missing pad shows up as a truncated tail.) Do
+        not paste the token into a web decoder: it is a bearer credential. `unset TOKEN`
+        afterwards. Compare `client_id` (else `azp`) with the gate key, character for
+        character; if they differ, write the value the token carries as the key.
+      - **An opaque token.** The server accepts JWT access tokens only
+        (`oauth-resource-server` has no RFC 7662 introspection), so if Authelia issued an
+        opaque token to this client (`cut -d. -f2` yields nothing decodable), the server
+        rejects dbm outright (a 401, not a gate mismatch). The fix is on the Authelia
+        side: configure the client to issue JWT access tokens
+        (`access_token_signed_response_alg`). Authelia's introspection endpoint
+        (`/api/oidc/introspection`) shows an opaque token's `client_id` as a diagnostic
+        only; it does not make the token acceptable. Interactive operator tokens are
+        already accepted as JWTs; whether dbm's client-credentials token is one is the
+        unverified part.
 
 ## 2. The release
 
@@ -321,12 +383,13 @@ network is refused it; operator sessions are unaffected.
           honours_flag: [claude-code]
           clients:                   # OAuth client_id -> elicitation | approve_tool | link | none
             <dbm client_id>: none    # agent-sandbox dbm (1.8, D19)
-          # static_token: none       # only if dbm uses the static bearer
+          # static_token: none       # the static bearer's gate; it reaches no grant tool, so not dbm's
           pending_ttl: 5m
           link_ttl: 10m
           unavailable:               # a map; a scalar refuses the file
             dynamic: allow           # allow | refuse
             always: refuse           # allow | refuse
+          elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
         tools: {}                    # tool -> always | dynamic | never
         triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
                    write_outside_roots: ask, exec_privileged: ask, self_target: ask,
@@ -345,7 +408,12 @@ network is refused it; operator sessions are unaffected.
     `default: none`, or `link_ttl` under `pending_ttl`, refuses the file.
 - [ ] dbm's `none` entry (1.8). Check: a devbox creation mints its grant, and
       `homelab_audit_list` shows an `approved_upstream (client_id <id>)` row for it.
-- [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: approve_tool}`.
+- [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: none}` for
+      trusted automation such as dbm (`approve_tool` would not work for it: headless Claude
+      Code denies the flagged call). A headless client that is not trusted gets no entry
+      and is decided by `unavailable`.
+- [ ] The pre-release token check of 1.9: the key written for dbm equals the `client_id`
+      (else `azp`) claim of its client-credentials token. **Unverified: not yet done.**
 - [ ] The `require_reason` entries decided in 1.8.
 - [ ] Check: `/healthz` stays `ok`, and the server log shows the reload with no parse error.
 
@@ -406,6 +474,15 @@ network is refused it; operator sessions are unaffected.
 - [ ] The `compose` allowances from 3.4, by `homelab_grant_update` (preview with
       `homelab_grant_validate`). A compose bind at or above a `projects: true` root needs
       `secret_mounts` (`secret_mounts_required`).
+- [ ] Two allow rules of one grant that can apply to the same service of one project (same
+      node, overlapping targets, overlapping `services`; any two container rules on one
+      node) and name different compose `image`s are refused when the spec is created,
+      replaced or patched (`allowance_image_conflict`, `index` the later rule; the message
+      names the earlier). A stored grant that already has such a pair still loads and fails
+      closed at run time: the earlier rule's allowance and pin hold, and the later rule adds
+      nothing to that entry. A patch that adds a second image to an existing rule's
+      allowance is `patch_allowance_image_conflict`. Check the grants listed in 1.7 for such
+      pairs before updating them.
 - [ ] Re-read `homelab_usage` in each grant's agent: the refusal rules and hints are now
       written per role, and a tenant refusal names the allowance field that would admit the
       item.
@@ -518,6 +595,13 @@ Both:
   every item of what it deploys, so those "N more" items, all non-elevated, join the
   baseline unseen (`TOOLS.md`, *Approval*, *Summary*). A file write records only what the
   summary showed.
+- Approval summaries: in an interactive Claude Code session each ask chooses between
+  elicitation (when the whole summary fits the dialog: at most
+  `approval.gate.elicitation_max_lines` lines, none wider than 76 columns) and
+  `homelab_approve` (D20); a `homelab_approve` whose summary differs is answered
+  `approval_mismatch` with the stored text and the call stays held for two such
+  answers. The summary of a `homelab_file_write` lists an owner, group or mode change
+  passed with the write as a `chown <owner>:<group>` / `chmod <mode>` line in its detail.
 - New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`.
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
