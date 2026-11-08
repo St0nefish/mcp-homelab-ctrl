@@ -114,12 +114,18 @@ pub(crate) fn caller_for(
     }
 }
 
-/// `fields` into `into`, the conflict (two images) logged.
+/// `fields` into `into`. Two images for one entry (a spec stored before
+/// [`grants::InvalidGrant::AllowanceImageConflict`] was checked) fail
+/// closed: the union would hold no pin, which would let the allowance's
+/// items through for any image, so `into` is kept as it was and `fields`
+/// adds nothing (logged).
 fn add(into: &mut AllowanceFields, fields: &AllowanceFields) {
+    let before = into.clone();
     if grants::union_fields(into, fields).is_err() {
+        *into = before;
         tracing::warn!(
-            "grant allowance: two rules covering one project name different images; \
-             neither is allowed"
+            "grant allowance: two rules covering one service name different images; \
+             the later rule's allowance adds nothing"
         );
     }
 }
@@ -379,6 +385,28 @@ mod tests {
             {"ops": ["compose.up"], "target": project("app"), "exec_privileged": true}]}))
         .unwrap_err();
         assert!(e.to_string().contains("exec_privileged"), "{e}");
+    }
+
+    /// Two images for one entry (a spec stored before the check) fail
+    /// closed: the earlier pin and its items stay, the later rule adds
+    /// nothing, so no item is admitted for an unpinned image.
+    #[test]
+    fn a_second_image_adds_nothing() {
+        let fields = |v: Value| -> AllowanceFields { serde_json::from_value(v).unwrap() };
+        let mut into = fields(json!({"image": "nginx", "cap_add": ["NET_ADMIN"]}));
+        add(
+            &mut into,
+            &fields(json!({"image": "httpd", "privileged": true})),
+        );
+        assert_eq!(
+            serde_json::to_value(&into).unwrap(),
+            json!({"image": "nginx", "cap_add": ["NET_ADMIN"]})
+        );
+        add(&mut into, &fields(json!({"image": "nginx", "oom": true})));
+        assert_eq!(
+            serde_json::to_value(&into).unwrap(),
+            json!({"image": "nginx", "cap_add": ["NET_ADMIN"], "oom": true})
+        );
     }
 
     #[test]

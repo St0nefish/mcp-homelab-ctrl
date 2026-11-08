@@ -1127,8 +1127,8 @@ impl GrantSpec {
             check_rule_allowance(index, rule)?;
         }
         // A stored spec keeps a pair it could no longer be written with, so
-        // a grant stored with one still loads; at run time the pair admits
-        // neither image (`role::resolve_allowance`).
+        // a grant stored with one still loads; at run time the later rule's
+        // allowance adds nothing to the entry they share (`role::add`).
         if check == Check::New {
             check_image_conflicts(&allow)?;
         }
@@ -2720,10 +2720,12 @@ fn check_rule_allowance(index: usize, rule: &AllowRule) -> Result<(), InvalidGra
 /// allowances: two rules naming different `image`s that can apply to one
 /// service of one project are refused
 /// ([`InvalidGrant::AllowanceImageConflict`]), since an allowance holds one
-/// image and their union at run time ([`union_fields`]) would admit
-/// neither. Two rules can apply to one service when their targets can cover
+/// image and their union ([`union_fields`]) holds no pin. Two rules can apply to one service when their targets can cover
 /// one project ([`may_share_project`]) and they add to the same entry of the
-/// resolved allowance ([`may_share_service`]).
+/// resolved allowance ([`may_share_service`]). A stored spec with such a
+/// pair loads; at run time the later rule's allowance adds nothing to the
+/// entry they share (`role::add`), since a union without a pin would admit
+/// the allowance's items for any image.
 fn check_image_conflicts(allow: &[AllowRule]) -> Result<(), InvalidGrant> {
     let image = |r: &AllowRule| r.compose.as_ref().and_then(|c| c.fields.image.clone());
     for (index, rule) in allow.iter().enumerate() {
@@ -2778,7 +2780,8 @@ fn may_share_project(a: &Target, b: &Target) -> bool {
 /// allowance (`role::resolve_allowance`): both to `all` (neither names
 /// `services`), or to one service's entry (`services` lists that meet; a
 /// container rule, which adds to its container's service, with a rule
-/// naming `services`; two rules on the same container).
+/// naming `services`; two container rules, whose containers may run one
+/// service).
 fn may_share_service(a: &AllowRule, b: &AllowRule) -> bool {
     let services = |r: &AllowRule| -> Vec<ServiceName> {
         r.compose
@@ -2788,7 +2791,7 @@ fn may_share_service(a: &AllowRule, b: &AllowRule) -> bool {
     };
     let (sa, sb) = (services(a), services(b));
     match (&a.target, &b.target) {
-        (Target::Container { container: x, .. }, Target::Container { container: y, .. }) => x == y,
+        (Target::Container { .. }, Target::Container { .. }) => true,
         (Target::Container { .. }, _) => !sb.is_empty(),
         (_, Target::Container { .. }) => !sa.is_empty(),
         _ if sa.is_empty() || sb.is_empty() => sa.is_empty() && sb.is_empty(),

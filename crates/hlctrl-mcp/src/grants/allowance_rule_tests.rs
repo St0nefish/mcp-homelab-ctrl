@@ -400,6 +400,10 @@ fn conflicting_image_pins_are_refused() {
             r(ctr("app-web-1"), nginx.clone()),
             r(ctr("app-web-1"), httpd.clone()),
         ),
+        (
+            r(ctr("app-web-1"), nginx.clone()),
+            r(ctr("app-web-2"), httpd.clone()),
+        ),
     ] {
         let e = refusal(json!({"allow": [a.clone(), b.clone()]}));
         assert_eq!(e.code(), "allowance_image_conflict", "{a} {b}: {e}");
@@ -437,10 +441,6 @@ fn conflicting_image_pins_are_refused() {
         (
             r(ctr("app-web-1"), nginx.clone()),
             r(project("app"), httpd.clone()),
-        ),
-        (
-            r(ctr("app-web-1"), nginx.clone()),
-            r(ctr("app-db-1"), httpd.clone()),
         ),
         (
             r(project("app"), nginx.clone()),
