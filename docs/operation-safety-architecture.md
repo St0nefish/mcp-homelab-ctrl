@@ -431,7 +431,7 @@ only; chosen with the
 directory that cannot be listed, or an entry directly in it that cannot be
 read (a symlink, a special file, a file over 1 MiB), refuses the exec before
 the child starts; the same kind of entry in a subdirectory, or past the depth
-(16) or file (4096) caps, is skipped with a warning and not scrubbed. Candidate values of 6 bytes or more may hold 4 MiB in all (`SCRUB_VALUES_MAX`); more refuses the exec (`limit_exceeded`) instead of scrubbing part of them. Matching is literal on bytes, longest value
+(16) or file (4096) caps, is skipped with a warning and not scrubbed. Candidate values of 6 bytes or more may hold 16 MiB in all (`SCRUB_VALUES_MAX`); more refuses the exec (`limit_exceeded`) instead of scrubbing part of them. Matching is literal on bytes, longest value
 first, and values under 6 bytes (`SCRUB_MIN_LEN`) are never scrubbed. The
 scrub is best-effort: it does not catch output the command transformed
 (base64, hex, reversed, hashed), a secret held only in a file outside the
@@ -994,33 +994,60 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   reads it (`env::assignment_values`: what compose interpolates from
   `secrets/.env` or an `env_file` held there), and, for an op on one
   container, its own values of the env names those files assign.
-- **Which set.** An op on a project: that project's. An op on a container: its
-  compose project's, or the node-wide set (every probed project's) for a
-  container in none. `file.read`: the project directories the path lies in,
-  or the node-wide set outside every project.
+- **Which set.** An op on a project: that project's, and for the admin every
+  `env_file` its compose files name in another directory's `secrets/`
+  (`Secrets::compose_read`). An op on a container: its compose project's,
+  with what the container gets from another directory's `secrets/` that an
+  admin wired in (`Secrets::delivered`: everything its mounts reach, a
+  `secrets:` or `configs:` `file:` among them; of each `env_file` its
+  compose files name there, the container's own values of the names the
+  file assigns and the file's values the container holds, never a value it
+  does not, so naming a file is no oracle). `compose.oneshot`: the project's,
+  and what the render the bind check passed delivers. A container in no
+  project, or in a project outside every projects root, and a `file.read`
+  outside every project: the node-wide set (every probed project's), the
+  admin's only; a tenant is `denied` (`tenant_scope`).
+- **Encoded forms.** Each value is also matched in its JSON string escape,
+  once and twice (`exec::scrub::encoded_variants`), so a value the baseline
+  store keeps as `canonical_json` is matched in `compose.baseline`.
 - **Where.** `docker.logs` and the `compose.run`, `compose.build`,
   `docker.exec` and `compose.oneshot` streams as they pass (exact match on
   bytes, a value split across reads still caught); `compose.config`'s
   `error`, host paths, refusals and items, and every error the compose ops
   return (identifier fields such as `rule` and `reason` excepted);
   `docker.container_detail`'s env values, health output, label values and
-  mount sources; `file.read` content. Results report `redactions`.
+  mount sources; `compose.baseline`'s items; `file.read` content. Results
+  report `redactions`.
 - **Loki.** History is read by the controller, not through a helper op, so it
-  sends the lines to the node's `secret.scrub` (with the container's project,
-  or none for a host journal, which only an admin may ask for) and returns
-  none unless every batch came back scrubbed (`scrub_unavailable` otherwise).
+  sends the lines to the node's `secret.scrub` (with the container and its
+  project, or none for a host journal, which only an admin may ask for) and
+  returns none unless every batch came back scrubbed (`scrub_unavailable`
+  otherwise).
 - **`file.read`'s view.** It keeps a value shorter than 16 bytes only when it
   looks random (`secret_shape::value_looks_random`), so a short plain value
   does not lock every file that mentions it; a read that scrubbed anything is
   refused as a write base (`scrubbed_file`, file-management-design.md §3.6).
-- **Fail closed.** A set that cannot be established (an entry directly in a
-  `secrets` directory unreadable, more than 4 MiB of values) refuses the op
-  before anything runs or is sent; `docker.container_detail` alone still
-  answers, with every env value, probe output, label value and mount source
-  withheld.
+- **Fail closed for a project.** A project's own set that cannot be
+  established (an entry directly in a `secrets` directory unreadable, more
+  than 16 MiB of values, `SCRUB_VALUES_MAX`) refuses the op before anything
+  runs or is sent; `docker.container_detail` alone still answers, with every
+  env value, probe output, label value and mount source withheld. The
+  compose ops and `compose.oneshot` hold what they add from beyond the
+  project to the same rule.
+- **Lenient for the node and for deliveries.** The node-wide set skips a
+  root, a project or an entry it cannot read, or a project that would take
+  it past the cap, with a warning in the helper's log; so does what a
+  container gets from another directory. The result then carries
+  `scrub_incomplete: true` (`docker.logs`, `docker.exec`,
+  `docker.container_detail`, `file.read`, `secret.scrub`): one bad
+  `secrets/` entry does not break every admin read on the node, and the
+  caller is told the scrub may have missed a value.
 - **Best effort.** Values under 6 bytes are never scrubbed, and output a
   program re-encodes (base64, hex, split, reversed) is not recognized. A
-  secret kept outside `secrets/` is unknown to the set.
+  secret kept outside `secrets/` is unknown to the set. The set holds the
+  values the `secrets/` files hold now: a rotated or deleted value is no
+  longer scrubbed, and log history (Loki, docker's own log files) can
+  return it.
 
 ---
 

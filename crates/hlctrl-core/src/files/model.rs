@@ -87,6 +87,12 @@ pub struct ReadResult {
     /// (`denied`, rule [`crate::files::read::SCRUBBED_FILE_RULE`]). Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// The path is outside every project and the node-wide scrub set was
+    /// incomplete: a project or an entry it needed could not be read and was
+    /// skipped (logged on the node). A value it held may be in `content` in
+    /// clear. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 fn is_zero(n: &u32) -> bool {

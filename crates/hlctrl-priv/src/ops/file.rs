@@ -145,7 +145,8 @@ fn read(
     // No value of the secret set's file-read view leaves (§8.2, F14). Built
     // before a byte is sent: a set that cannot be established refuses the
     // read.
-    let set = Secrets::path(rt, &c)?.file_read_set()?;
+    let secrets = Secrets::path(rt, &Caller::of(&p.role), &c)?;
+    let set = secrets.file_read_set()?;
     let sent = set.scrub_bytes(&bytes);
     ctx.write_output(STREAM_OUT, &sent)?;
     Ok(FileReadResult {
@@ -153,6 +154,7 @@ fn read(
         sha256: Sha256Hex::of(&sent),
         size: sent.len() as u64,
         redactions: set.redactions(),
+        scrub_incomplete: secrets.is_incomplete(),
     })
 }
 

@@ -544,27 +544,32 @@ async fn read_container_logs_at(
     )?;
     let out = loki.query(&query).await?;
     // Loki history never passed through a helper op: the node scrubs it
-    // with the container's project's set before a line is returned.
+    // with the container's set (its project's, and what it gets from beyond
+    // it) before a line is returned.
     let project = hlctrl_priv::proto::types::ProjectName::parse(&m.project).ok();
-    let (lines, redactions) = scrub_lines(
+    let container = ContainerRef::parse(&m.container).ok();
+    let scrubbed = scrub_lines(
         runner,
         inv,
         cfg,
         &m.node,
         project,
+        container,
         caller.role_for_label(&m.project),
-        out.lines,
+        out,
     )
     .await?;
+    let (out, scrub) = scrubbed;
     Ok(LogsResult {
         service: Some(m.service),
         node: m.node,
         unit: None,
         source: LogsSource::Loki,
-        lines,
+        lines: out.lines,
         timestamps: out.timestamps,
         truncated: out.truncated,
-        redactions,
+        redactions: scrub.redactions,
+        scrub_incomplete: scrub.incomplete,
     })
 }
 
@@ -601,27 +606,31 @@ async fn read_host_logs_at(
     now: SystemTime,
 ) -> Result<LogsResult> {
     let loki = loki.ok_or_else(|| loki_unavailable("host logs"))?;
-    let out = loki.query(&plan.query.at(now)?).await?;
+    let query = plan.query.at(now)?;
+    let out = loki.query(&query).await?;
     // The journal belongs to no project: the node-wide set, an admin's only.
-    let (lines, redactions) = scrub_lines(
+    let scrubbed = scrub_lines(
         runner,
         inv,
         cfg,
         &plan.node,
         None,
+        None,
         caller.role_outside_projects(),
-        out.lines,
+        out,
     )
     .await?;
+    let (out, scrub) = scrubbed;
     Ok(LogsResult {
         service: None,
         node: plan.node.clone(),
         unit: plan.unit.as_ref().map(|u| u.as_str().to_string()),
         source: LogsSource::Loki,
-        lines,
+        lines: out.lines,
         timestamps: out.timestamps,
         truncated: out.truncated,
-        redactions,
+        redactions: scrub.redactions,
+        scrub_incomplete: scrub.incomplete,
     })
 }
 
@@ -629,30 +638,76 @@ async fn read_host_logs_at(
 // secret.scrub
 // ---------------------------------------------------------------------------
 
-/// `lines` scrubbed by `node`'s helper (`secret.scrub`) with `project`'s
-/// secret set, or the node-wide one: the lines and how many values were
-/// replaced. Sent in batches within the op's bounds. No line is returned
-/// unless every batch was scrubbed.
+/// What the node's scrub said of a batch of Loki lines.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct ScrubReport {
+    /// How many values were replaced.
+    pub redactions: u32,
+    /// Some batch was scrubbed with an incomplete set (`scrub_incomplete`).
+    pub incomplete: bool,
+}
+
+/// `out`'s lines scrubbed by `node`'s helper (`secret.scrub`) with the set
+/// of `container` (when named), of `project`, or the node-wide one; and
+/// what the scrub said. Sent in batches within the op's bounds. No line is
+/// returned unless every batch was scrubbed.
 ///
 /// # Errors
 ///
 /// [`HlError::ScrubUnavailable`], the cause kept as its source: the node is
 /// not in the inventory, the helper call failed, or a line is past the op's
 /// byte bound alone.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the scrub's scope (node, project, container, role) is the call's own input"
+)]
 pub(crate) async fn scrub_lines(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
     node: &str,
     project: Option<hlctrl_priv::proto::types::ProjectName>,
+    container: Option<ContainerRef>,
+    role: hlctrl_priv::proto::role::Role,
+    out: crate::loki::LokiLines,
+) -> Result<(crate::loki::LokiLines, ScrubReport)> {
+    let crate::loki::LokiLines {
+        lines,
+        timestamps,
+        truncated,
+    } = out;
+    let (lines, report) =
+        scrub_text_lines(runner, inv, cfg, node, project, container, role, lines).await?;
+    Ok((
+        crate::loki::LokiLines {
+            lines,
+            timestamps,
+            truncated,
+        },
+        report,
+    ))
+}
+
+/// [`scrub_lines`] on bare lines.
+#[allow(
+    clippy::too_many_arguments,
+    reason = "the scrub's scope (node, project, container, role) is the call's own input"
+)]
+async fn scrub_text_lines(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    node: &str,
+    project: Option<hlctrl_priv::proto::types::ProjectName>,
+    container: Option<ContainerRef>,
     role: hlctrl_priv::proto::role::Role,
     lines: Vec<String>,
-) -> Result<(Vec<String>, u32)> {
+) -> Result<(Vec<String>, ScrubReport)> {
     use hlctrl_priv::proto::fs_ops::{
         SECRET_SCRUB_BYTES_MAX, SECRET_SCRUB_LINES_MAX, SecretScrub, SecretScrubParams,
     };
     if lines.is_empty() {
-        return Ok((lines, 0));
+        return Ok((lines, ScrubReport::default()));
     }
     let unavailable = |source: HlError| HlError::ScrubUnavailable {
         node: node.to_string(),
@@ -669,7 +724,7 @@ pub(crate) async fn scrub_lines(
     })?;
     let client = runner.priv_client(&entry.ssh_host, &cfg.deploy_user);
     let mut out = Vec::with_capacity(lines.len());
-    let mut redactions = 0u32;
+    let mut report = ScrubReport::default();
     let mut batch: Vec<String> = Vec::new();
     let mut bytes = 0usize;
     let mut rest = lines.into_iter().peekable();
@@ -688,16 +743,18 @@ pub(crate) async fn scrub_lines(
         let r = client
             .call::<SecretScrub>(&SecretScrubParams {
                 project: project.clone(),
+                container: container.clone(),
                 lines: std::mem::take(&mut batch),
                 role: role.clone(),
             })
             .await
             .map_err(unavailable)?;
         out.extend(r.lines);
-        redactions = redactions.saturating_add(r.redactions);
+        report.redactions = report.redactions.saturating_add(r.redactions);
+        report.incomplete |= r.scrub_incomplete;
         bytes = 0;
     }
-    Ok((out, redactions))
+    Ok((out, report))
 }
 
 // ---------------------------------------------------------------------------
@@ -805,6 +862,7 @@ pub async fn logs_of(
         // this sink (its line cap or its total budget).
         truncated: truncated || read.truncated || read.timed_out,
         redactions: read.redactions,
+        scrub_incomplete: read.scrub_incomplete,
     })
 }
 
@@ -917,6 +975,7 @@ nodes:
                     .map(|l| l.replace(FAKE_SECRET, "<redacted>"))
                     .collect(),
                 redactions: u32::try_from(redactions).unwrap(),
+                scrub_incomplete: false,
             })
         });
     }
@@ -969,6 +1028,7 @@ nodes:
         assert_eq!(out.redactions, 1);
         let scrub = &h.calls_of(Method::SecretScrub)[0];
         assert_eq!(scrub.params["project"], "traefik");
+        assert_eq!(scrub.params["container"], "traefik");
     }
 
     /// A failed scrub returns no line: `scrub_unavailable`, the cause kept.

@@ -68,6 +68,7 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
         group: model::stat_group(&read.stat),
         mode: model::mode_string(read.stat.mode),
         redactions: read.redactions,
+        scrub_incomplete: read.scrub_incomplete,
         content,
     })
 }
@@ -227,6 +228,7 @@ mod tests {
             group: "g".into(),
             mode: "0644".into(),
             redactions: 0,
+            scrub_incomplete: false,
         }
     }
 

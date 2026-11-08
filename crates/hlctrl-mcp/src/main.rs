@@ -20150,6 +20150,7 @@ nodes:
                 Ok(hlctrl_priv::proto::fs_ops::SecretScrubResult {
                     lines: p.lines,
                     redactions: 0,
+                    scrub_incomplete: false,
                 })
             });
             server.loki = authz::LiveLoki::fixed(Some(fake.loki()));
@@ -21120,6 +21121,7 @@ nodes:
                     restart_policy: "unless-stopped".into(),
                     truncated: false,
                     redactions: 0,
+                    scrub_incomplete: false,
                 })
             });
             (d, server, h)
@@ -21235,6 +21237,7 @@ nodes:
                 timed_out: false,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             }
         }
 
@@ -21466,6 +21469,7 @@ nodes:
                         timed_out,
                         truncated,
                         redactions: 0,
+                        scrub_incomplete: false,
                     },
                 );
                 let Parameters(mut p) = exec("authelia", &["sleep", "100"]);

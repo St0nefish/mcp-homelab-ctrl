@@ -338,9 +338,16 @@ name, judged here.
   labels, mount sources), compose output and errors, `homelab_docker_exec` and
   `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
   `redactions`. The values are every file under the project's `secrets/`, the values its
-  dotenv files there assign (as compose reads them), and a container's own values of the
-  env names they assign. The match is exact: re-encoded output (base64, hex, split) is not
+  dotenv files there assign (as compose reads them), a container's own values of the
+  env names they assign, and what a container gets from another project's `secrets/` that
+  the admin wired in (a mount, a `secrets:` or `configs:` `file:`, an `env_file`). Each
+  value is also matched in its JSON-escaped form (`homelab_compose_baseline` stores values
+  that way). The match is otherwise exact: re-encoded output (base64, hex, split) is not
   caught, so never print a secret on purpose.
+- A rotated or deleted value is no longer scrubbed: the node scrubs the values the
+  `secrets/` files hold now, so log history (Loki, or `docker` logs written before the
+  change) can return the old value in clear. Treat a value that was ever logged as
+  exposed, and rotate it at its source.
 - `homelab_file_read` skips a secret value shorter than 16 bytes unless it looks random,
   so a short plain value (`postgres`) does not scrub every mention of it. A file whose
   read was scrubbed cannot be edited, overwritten or wired (`denied`, rule
@@ -348,8 +355,15 @@ name, judged here.
   `secrets/` with `homelab_secret_set` and deliver it with `homelab_secret_wire`.
 - A host journal (`homelab_logs` with a `node` and no `service`) is scrubbed with every
   project's secrets, which only an operator (admin) may use: for a grant (tenant) the read
-  is `scrub_unavailable`. A Loki read whose lines the node cannot scrub returns none
-  (`scrub_unavailable`).
+  is `scrub_unavailable`. The same set serves a container in no project, or in a project
+  outside every projects root, and a `homelab_file_read` outside every project, and a grant
+  is refused there too (`denied`, rule `tenant_scope`; `scrub_unavailable` for a Loki
+  read). A Loki read whose lines the node cannot scrub returns none (`scrub_unavailable`).
+- The set of every project is built leniently: a project whose `secrets/` cannot be read
+  is skipped (a warning in the helper's log) instead of failing every read that needs the
+  set, and so is what a container gets from another project that cannot be read. The
+  result then carries `scrub_incomplete: true`: a value it held may be in the output in
+  clear. Fix the entry the helper's log names.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values, and one
   it cannot read makes every scrubbed tool fail for the project (logs, compose operations,
@@ -357,7 +371,7 @@ name, judged here.
   output, label value and mount source). Subdirectories are read too (to depth 16, 4096
   files and directories in all), but an unreadable entry in one (a symlink, a special file,
   a file over 1 MiB) is skipped for scrubbing instead. The values the node scrubs may total
-  4 MiB; a project whose `secrets/` holds more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
+  16 MiB; a project whose `secrets/` holds more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.

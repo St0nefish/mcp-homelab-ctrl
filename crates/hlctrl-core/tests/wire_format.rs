@@ -173,6 +173,7 @@ fn logs_result() {
         timestamps: vec![],
         truncated: false,
         redactions: 0,
+        scrub_incomplete: false,
     };
 
     insta::assert_json_snapshot!("logs_result", resp);
@@ -189,6 +190,7 @@ fn logs_result_loki_host() {
         timestamps: vec!["2026-06-02T12:00:01.000000000Z".to_string()],
         truncated: true,
         redactions: 0,
+        scrub_incomplete: false,
     };
 
     insta::assert_json_snapshot!("logs_result_loki_host", resp);

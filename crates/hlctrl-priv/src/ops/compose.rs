@@ -75,22 +75,25 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     // A tenant reaches only its own projects (`tenant_scope`), checked
     // before anything is opened or run.
     d.register::<ComposeConfig, _>(move |ctx, p| {
-        Caller::of(&p.role).require_project(&p.project)?;
-        let set = project_set(&r, &p.project)?;
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        let set = project_set(&r, &caller, &p.project)?;
         config(&r, ctx, p)
             .map(|report| scrub_report(&set, report))
             .map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeRun, _>(move |ctx, p| {
-        Caller::of(&p.role).require_project(&p.project)?;
-        let set = project_set(&r, &p.project)?;
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        let set = project_set(&r, &caller, &p.project)?;
         run(&r, ctx, &p, &set).map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeBuild, _>(move |ctx, p| {
-        Caller::of(&p.role).require_project(&p.project)?;
-        let set = project_set(&r, &p.project)?;
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        let set = project_set(&r, &caller, &p.project)?;
         build(&r, ctx, &p, &set).map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
@@ -103,7 +106,7 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
             if e.kind == ErrorKind::Schema {
                 return e;
             }
-            match project_set(&r, &p.project) {
+            match project_set(&r, &caller, &p.project) {
                 Ok(set) => scrub_error(&set, e),
                 Err(unscrubbable) => unscrubbable,
             }
@@ -116,8 +119,12 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     });
     let r = rt.clone();
     d.register::<ComposeBaseline, _>(move |ctx, p| {
-        Caller::of(&p.role).require_project(&p.project)?;
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        let set = project_set(&r, &caller, &p.project)?;
         baseline_view(&r, ctx, &p)
+            .map(|view| scrub_baseline(&set, view))
+            .map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeBaselineAdd, _>(move |ctx, p| baseline_add(&r, ctx, &p));
@@ -126,10 +133,49 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
 /// The rule id of an op a tenant may never call.
 pub const ADMIN_ONLY: &str = "admin_only";
 
-/// The project's whole secret set (§8.2), built before anything runs: an op
-/// whose output cannot be scrubbed does not run.
-fn project_set(rt: &Runtime, project: &ProjectName) -> Result<Arc<SecretSet>, HelperError> {
-    Secrets::project(rt, project)?.set()
+/// The project's whole secret set (§8.2) for `caller`, built before
+/// anything runs: an op whose output cannot be scrubbed does not run. For
+/// the admin it also holds what the compose files name to be read from
+/// another directory's `secrets/` ([`Secrets::compose_read`]).
+fn project_set(
+    rt: &Runtime,
+    caller: &Caller,
+    project: &ProjectName,
+) -> Result<Arc<SecretSet>, HelperError> {
+    project_secrets(rt, caller, project)?.set()
+}
+
+/// [`project_set`]'s values.
+fn project_secrets(
+    rt: &Runtime,
+    caller: &Caller,
+    project: &ProjectName,
+) -> Result<Secrets, HelperError> {
+    let mut secrets = Secrets::for_project(rt, caller, project)?;
+    match compose::open(rt, project) {
+        Ok(o) => secrets.merge_lenient(Secrets::compose_read(rt, caller, &o)),
+        Err(e) if e.kind == ErrorKind::NotFound => {}
+        Err(e) => return Err(e),
+    }
+    secrets.strict()
+}
+
+/// `view` with `set` scrubbed out of every text its items carry: values of
+/// unjudged keys (stored as `canonical_json`, whose escaped forms the set
+/// holds), definition options, bind sources.
+fn scrub_baseline(set: &Arc<SecretSet>, mut view: BaselineView) -> BaselineView {
+    if set.is_empty() {
+        return view;
+    }
+    for i in &mut view.project_items {
+        i.for_each_text(|s| set.scrub_in_place(s));
+    }
+    for svc in view.services.values_mut() {
+        for i in &mut svc.items {
+            i.item.for_each_text(|s| set.scrub_in_place(s));
+        }
+    }
+    view
 }
 
 /// `opts` with `set` scrubbing streams 1 and 2 (after compose's stderr
@@ -720,7 +766,7 @@ fn oneshot(
     }
     // Known secret values never leave the helper in the output. Built before
     // the child starts: if the set cannot be established nothing runs.
-    let secrets = oneshot_secrets(rt, &p.project, facts)?;
+    let secrets = oneshot_secrets(rt, caller, &o, &p.service, facts, &r.host_paths)?;
 
     let name = OneshotName::generate(&p.project, &p.service)?;
     let program = docker::docker(&rt.programs)?;
@@ -863,19 +909,40 @@ fn service_privilege(
     (privilege, mounts)
 }
 
-/// The values `compose.oneshot` scrubs from its output (§10.5): the content
-/// of the project's `secrets/` files, and the service's rendered values of
-/// the env vars those files assign (the values the container gets).
+/// The values `compose.oneshot` scrubs from its output (§10.5): the
+/// project's set ([`project_secrets`]), what the service's render (which
+/// passed the bind check for this run) delivers from another directory's
+/// `secrets/` ([`Secrets::rendered`]: its mounts, env files and the
+/// project's `secrets:`/`configs:` files), and the service's rendered values
+/// of the env vars those files assign (the values the container gets).
 ///
 /// # Errors
 ///
-/// As [`super::scrub::Secrets::project`] and [`super::scrub::Secrets::set`].
+/// As [`project_secrets`]; a delivered entry that cannot be read; as
+/// [`super::scrub::Secrets::set`].
 fn oneshot_secrets(
     rt: &Runtime,
-    project: &crate::proto::types::ProjectName,
+    caller: &Caller,
+    o: &compose::Opened<'_>,
+    service: &crate::proto::types::ServiceName,
     facts: &compose::extract::ServiceFacts,
+    host_paths: &[compose::extract::HostPath],
 ) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
-    let mut secrets = super::scrub::Secrets::project(rt, project)?;
+    let mut secrets = project_secrets(rt, caller, &o.project.name)?;
+    let paths: Vec<_> = host_paths
+        .iter()
+        .filter(|h| h.service.as_deref().is_none_or(|s| s == service.as_str()))
+        .filter_map(|h| {
+            let base = h
+                .base
+                .as_deref()
+                .and_then(|b| crate::path::NormPath::parse(b).ok())
+                .unwrap_or_else(|| o.project.abs_dir.clone());
+            compose::bind::lexical(&h.path, &base).map(|p| (p, h.kind))
+        })
+        .collect();
+    secrets.merge_lenient(Secrets::rendered(rt, &paths));
+    let mut secrets = secrets.strict()?;
     let names = secrets.names.clone().unwrap_or_default();
     secrets.extend(
         facts

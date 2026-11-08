@@ -232,6 +232,7 @@ impl FakeHelper {
                 restart_policy: "always".into(),
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         })
     }

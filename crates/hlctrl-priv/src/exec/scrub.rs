@@ -29,7 +29,31 @@ pub const SCRUB_MIN_LEN: usize = 6;
 /// The most bytes of candidate values one [`SecretSet`] takes (values shorter
 /// than [`SCRUB_MIN_LEN`] do not count). A set past it is refused rather than
 /// scrubbed partly: an exec whose secrets cannot all be matched does not run.
-pub const SCRUB_VALUES_MAX: usize = 4 * 1024 * 1024;
+pub const SCRUB_VALUES_MAX: usize = 16 * 1024 * 1024;
+
+/// The forms `value` takes once a store or a report re-encodes it, beside
+/// the value itself: its JSON string escape (`"` as `\"`, `\` as `\\`, a
+/// control character as `\n` or `\u00XX`), once and twice, as
+/// `crate::proto::digest::canonical_json` stores a value inside an item and
+/// a JSON text holding that item escapes it again. Only the forms that differ
+/// from the value are returned; a value that is not UTF-8 has none.
+pub fn encoded_variants(value: &[u8]) -> Vec<Vec<u8>> {
+    let Ok(text) = std::str::from_utf8(value) else {
+        return Vec::new();
+    };
+    let escape = |s: &str| {
+        let quoted = serde_json::Value::String(s.to_string()).to_string();
+        quoted[1..quoted.len() - 1].to_string()
+    };
+    let mut out = Vec::new();
+    let once = escape(text);
+    if once != text {
+        let twice = escape(&once);
+        out.push(once.into_bytes());
+        out.push(twice.into_bytes());
+    }
+    out
+}
 
 /// `file.read`'s view of a set (F14): a value shorter than this is kept only
 /// when it looks random ([`crate::secret_shape::value_looks_random`]). A
@@ -401,6 +425,23 @@ mod tests {
         // At the cap exactly is fine.
         let half = vec![b'y'; SCRUB_VALUES_MAX / 2];
         assert!(SecretSet::new([half.as_slice(), half.as_slice()]).is_ok());
+    }
+
+    /// A value with a quote, a backslash or a control character is also
+    /// matched in its JSON-escaped forms; a plain one has none.
+    #[test]
+    fn a_value_is_matched_in_its_json_escaped_forms() {
+        assert!(encoded_variants(b"plain-value").is_empty());
+        assert!(encoded_variants(b"\xff\xfe-not-utf8").is_empty());
+        let value = "pa\"ss\\wd\n1";
+        let mut values = vec![value.as_bytes().to_vec()];
+        values.extend(encoded_variants(value.as_bytes()));
+        let set = SecretSet::new(&values).unwrap();
+        let stored = crate::proto::digest::canonical_json(&serde_json::json!({"k": value}));
+        assert_eq!(set.scrub_str(&stored), r#"{"k":"<redacted>"}"#);
+        let twice = serde_json::Value::String(stored).to_string();
+        assert_eq!(set.scrub_str(&twice), r#""{\"k\":\"<redacted>\"}""#);
+        assert_eq!(set.scrub_str(value), "<redacted>");
     }
 
     #[test]

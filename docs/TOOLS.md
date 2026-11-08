@@ -1011,7 +1011,7 @@ Loki (container history across recreation, and the nodes' host journals).
     `stderr`.
   - `source` (optional, default `auto`) — `auto`, `docker` or `loki`.
 - **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki",
-  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"? }`. `service` is present for
+  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"?, "scrub_incomplete"? }`. `service` is present for
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
@@ -1084,20 +1084,34 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Secret scrub.** No line carries a known secret value, for any caller: the
   node's helper replaces each by `<redacted>` and `redactions` counts the
   replacements (omitted when 0). A `docker` read is scrubbed as it streams,
-  with the container's compose project's secret set (every file under its
+  with the container's set: its compose project's (every file under its
   `secrets/` trees, the values its dotenv files there assign as compose reads
-  them, and the container's own values of the env names they assign; a
-  container in no project gets the node-wide set). A `loki` read never passes
-  through a helper op, so the server sends the lines to the node's
-  `secret.scrub` before returning any: a container's with its project's set,
-  a host journal's with the node-wide set (every project's, at most 4 MiB),
-  which only an operator may use, so a grant's host read is
-  `scrub_unavailable`. A set the helper cannot establish (an entry directly in
-  a `secrets` directory unreadable, more than 4 MiB of values) fails the read:
-  `docker.logs` errors before the read starts, a Loki read is
-  `scrub_unavailable`. The match is exact: a value the image logs re-encoded
-  (base64, hex, split) is not recognized, so the scrub narrows what a log
-  shows and is not a boundary. `tail` is hard-capped to bound transcript size.
+  them, and the container's own values of the env names they assign), and
+  what the container gets from another directory's `secrets/` that an admin
+  wired in: everything a mount of it reaches (a `secrets:` or `configs:`
+  `file:` is a bind), and of each `env_file` its compose files name there,
+  the container's own values of the names the file assigns. A container in
+  no project, or in a project outside every projects root, gets the
+  node-wide set (every project's, at most 16 MiB), which is an operator's
+  only: a grant is refused (`denied`, rule `tenant_scope`). A `loki` read
+  never passes through a helper op, so the server sends the lines to the
+  node's `secret.scrub` before returning any: a container's with that
+  container's set (its project's only when the container is gone, then
+  `scrub_incomplete`), a host journal's with the node-wide set, so a grant's
+  host read is `scrub_unavailable`. A project's own set the helper cannot
+  establish (an entry directly in its `secrets` directory unreadable, more
+  than 16 MiB of values) fails the read: `docker.logs` errors before the read
+  starts, a Loki read is `scrub_unavailable`. The node-wide set and the
+  values delivered from another directory are built leniently instead: a
+  project or an entry that cannot be read is skipped (a warning in the
+  helper's log), and `scrub_incomplete: true` (omitted when false) says a
+  value it held may be in `lines` in clear. Each value is also matched in
+  its JSON-escaped forms. The match is otherwise exact: a value the image
+  logs re-encoded (base64, hex, split) is not recognized, and a value no
+  longer in a `secrets/` file (rotated, or removed with
+  `homelab_secret_delete`) is no longer scrubbed, so history from Loki or
+  docker can return it in clear. The scrub narrows what a log shows and is
+  not a boundary. `tail` is hard-capped to bound transcript size.
 - **CLI.** `hlctrl logs [SERVICE] [--node N] [--tail N] [--since S] [--unit U]
   [--until T] [--grep TEXT] [--level L] [--stream S] [--source
   auto|docker|loki] [--timestamps]`: the same core function and the same
@@ -1159,8 +1173,10 @@ Never `docker exec`.
 - **Secret scrub.** The helper also replaces every known secret value (its
   set as for `homelab_logs`) in the env values it returns, the health-probe
   output, the label values and the mount sources by `<redacted>`;
-  `redactions` counts them (omitted when 0). When the set cannot be
-  established it withholds every env value and replaces every non-empty
+  `redactions` counts them (omitted when 0), and `scrub_incomplete` is as for
+  logs. An env var an `env_file` from another project's `secrets/` assigns is
+  withheld like one the project's own `secrets/` assigns. When the set cannot
+  be established it withholds every env value and replaces every non-empty
   probe output, label value and mount source whole, `redactions` counting
   those. Best-effort, as for logs.
 - **Env masking.** Every other value arrives unmasked; the server masks it
@@ -1378,7 +1394,7 @@ directory.
   `target: "env"` is the `.env` beside it.
 - **Returns:** `{ "node": "...", "path": "...", "content": "...",
   "sha256": "...", "size": 412, "owner": "root", "group": "docker",
-  "mode": "0644", "redactions"? }`. `path` is the **resolved real path**. A path that is a
+  "mode": "0644", "redactions"?, "scrub_incomplete"? }`. `path` is the **resolved real path**. A path that is a
   symlink is refused (`denied`). For every caller role, a path the secret floor
   covers is `denied`: under a project's `secrets/` (`secret_dir`), named
   `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
@@ -1415,8 +1431,12 @@ directory.
   read is no base for a write: `homelab_file_edit`, `homelab_file_write` and
   `homelab_secret_wire` refuse the file (`denied`, rule `scrubbed_file`), since
   an edit would write `<redacted>` over the secret; move the value into
-  `secrets/` and deliver it with `homelab_secret_wire` instead. A set the
-  helper cannot establish refuses the read.
+  `secrets/` and deliver it with `homelab_secret_wire` instead. A project
+  directory's set the helper cannot establish refuses the read. Outside every
+  project the node-wide set is used, which a grant never gets (`denied`,
+  rule `tenant_scope`); a project or an entry of it that cannot be read is
+  skipped, and the result carries `scrub_incomplete: true` (omitted when
+  false).
 - Refuses a file over the 1 MiB cap as `helper` with `kind: limit_exceeded`
   (the helper stops at the cap), and one that is not valid UTF-8 or contains
   NUL bytes as `invalid_input`.
@@ -3692,9 +3712,15 @@ the tag. Any of these refuses the operation before compose runs.
   errors), and in the errors it returns (`validation_failed` stderr,
   `bind_denied` paths and items); `compose.config`, behind the compose
   validation of the file tools, scrubs its `error`, host paths, refusals and
-  items the same way and reports `redactions`. The CLI shows the scrubbed
+  items the same way and reports `redactions`; `homelab_compose_baseline`'s
+  items are scrubbed the same way, each value also matched in the
+  JSON-escaped form the baseline store keeps an unjudged key's value in. For
+  an operator the set also holds every `env_file` the compose files name in
+  another directory's `secrets/` (compose's own errors can quote a line of
+  one); a grant's compose files are its own to write, so nothing is added
+  for it. The CLI shows the scrubbed
   output. A project whose set cannot be established (an entry directly in a
-  `secrets` directory unreadable, more than 4 MiB of values) is refused before
+  `secrets` directory unreadable, more than 16 MiB of values) is refused before
   compose runs. Best-effort against re-encoded output.
 - **Limits.** Every compose child the helper runs is killed after a time
   limit and an output cap: `build` (`compose.build`), `up`, `pull` and
@@ -3733,6 +3759,11 @@ again (§Conventions, *Content approval*). Never writes.
   `definition_digest` present when the service holds an elevated item (it
   stays the tenant's only while the definition keeps that digest and the
   service runs a registry image; an admin is not held to it).
+- **Secret scrub.** Every text the items carry (an unjudged key's value, a
+  definition's options, a bind source) is scrubbed by the helper with the
+  project's set, as `homelab_compose`'s output is; an unjudged key's value is
+  stored as canonical JSON, so each value is also matched in its JSON-escaped
+  forms. A set the helper cannot establish refuses the read.
 - **Errors:** `not_found` for a project the node does not define; a grant
   outside its rules is `forbidden_by_grant`; the helper's `conflict`
   (`baseline_unreadable`) for a record it cannot read.
@@ -4977,7 +5008,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   grant only when every candidate is in scope, and is otherwise
   `forbidden_by_grant`, as is `not_found`.
 - **Returns:** `{ "node", "service", "container", "exit_code", "stdout",
-  "stderr", "timed_out", "truncated", "duration_ms", "redactions",
+  "stderr", "timed_out", "truncated", "duration_ms", "redactions", "scrub_incomplete"?,
   "changelog" }`, plus
   `"note"` when `timed_out` or `truncated` is true. A command that exits
   non-zero is a successful call with that `exit_code` (128 + signal for a
@@ -5049,8 +5080,12 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   text after the first `=` of each line, leaving out comment lines (`#`) and
   PEM armor lines (`-----`), and, for any file that parses as dotenv, each
   assignment's value as compose reads it (a compose `secrets:` file kept outside
-  `secrets/` is not read; a container in no compose project gets every
-  project's, the node-wide set); the container's own values of every environment variable a
+  `secrets/` is not read; a container in no compose project, or in one outside
+  every projects root, gets every project's, the node-wide set, which a grant
+  is refused); what the container gets from another directory's `secrets/`
+  that an admin wired in (everything its mounts reach, a `secrets:` or
+  `configs:` `file:` among them, and the container's values of the names an
+  `env_file` there assigns); the container's own values of every environment variable a
   dotenv file under `secrets/` assigns, whatever its name; and the values of the
   container's environment variables whose names the server sends (names only,
   never values). The server picks
@@ -5069,8 +5104,10 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
   call before the command starts (`helper`). In a subdirectory such an entry,
   and anything past the depth (16) or file (4096) caps, is skipped with a
-  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 4 MiB refuse the
-  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. It does **not** catch output the
+  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 16 MiB refuse the
+  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. The node-wide set and the values
+  delivered from another directory are lenient: what cannot be read is skipped with a warning, and the result
+  carries `scrub_incomplete: true`. Each value is also matched in its JSON-escaped forms. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous
@@ -5225,8 +5262,10 @@ node whose helper predates it is `unsupported_operation` until it is updated
   container may still be running, under the name in `note`'s pattern.
 - **Output scrub.** As `homelab_docker_exec`'s, over the project's `secrets/`
   files (the same walk, the same refusal of a `secrets` directory or entry that
-  cannot be read, before the command starts), plus the service's rendered
-  values of every variable a dotenv file under `secrets/` assigns. There is no
+  cannot be read, before the command starts), plus what the service's render
+  (the one the bind check passed for this run) delivers from another
+  directory's `secrets/` (refused, not flagged, when it cannot be read), plus
+  the service's rendered values of every variable those files assign. There is no
   container to read before the run, so no secret-looking variable is named by
   the server: a secret the service gets from anywhere but `secrets/` (an
   inline `environment:` value, a `.env` interpolation) is not scrubbed.

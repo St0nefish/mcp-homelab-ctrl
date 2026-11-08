@@ -1440,6 +1440,7 @@ mod tests {
             restart_policy: "no".into(),
             truncated: false,
             redactions: 0,
+            scrub_incomplete: false,
         }
     }
 

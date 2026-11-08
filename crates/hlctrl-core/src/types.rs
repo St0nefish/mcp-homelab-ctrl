@@ -162,6 +162,12 @@ pub struct LogsResult {
     /// when 0.
     #[serde(default, skip_serializing_if = "crate::types::is_zero")]
     pub redactions: u32,
+    /// The node's scrub set was incomplete: a project or an entry it needed
+    /// could not be read and was skipped (logged on the node), or a Loki
+    /// line's container is gone. A value it held may be in `lines` in clear.
+    /// Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 // ---------------------------------------------------------------------------

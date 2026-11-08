@@ -435,7 +435,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   (a symlink, a special file, a file over 1 MiB, an unreadable one) or a `secrets/` directory
   it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
-  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 4 MiB in all refuse the exec (`limit_exceeded`).
+  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 16 MiB in all refuse the exec (`limit_exceeded`).
   It reads no other file for this. The same walk, of the op's project (or of every
   project a filesystem probe of each `projects = true` root finds, for the node-wide set),
   feeds the scrub of every other op's output: `docker.logs`, `docker.container_detail`,
