@@ -13,23 +13,30 @@ use std::path::{Path, PathBuf};
 
 use super::op_cli::OpResolver;
 
-/// Writes an executable `dir/op-stub` that ignores its arguments and runs
-/// `body`; returns its path.
+/// Writes `contents` verbatim to `path` and makes it executable (mode 755),
+/// from a short-lived `/bin/sh` (see the module note). Use it for every test
+/// fixture that is written and then executed: a stub, a git hook.
 #[allow(
     clippy::disallowed_methods,
     reason = "a test fixture writer, not an operation's child"
 )]
-pub fn script_stub(dir: &Path, body: &str) -> PathBuf {
-    let path = dir.join("op-stub");
+pub fn write_executable(path: &Path, contents: &str) {
     let status = std::process::Command::new("/bin/sh")
         .arg("-c")
-        .arg(r#"printf '#!/bin/sh\n%s\n' "$1" > "$2" && chmod 755 "$2""#)
+        .arg(r#"printf '%s' "$1" > "$2" && chmod 755 "$2""#)
         .arg("sh")
-        .arg(body)
-        .arg(&path)
+        .arg(contents)
+        .arg(path)
         .status()
-        .expect("spawn the stub writer");
+        .expect("spawn the fixture writer");
     assert!(status.success(), "writing {path:?} failed: {status}");
+}
+
+/// Writes an executable `dir/op-stub` that ignores its arguments and runs
+/// `body`; returns its path.
+pub fn script_stub(dir: &Path, body: &str) -> PathBuf {
+    let path = dir.join("op-stub");
+    write_executable(&path, &format!("#!/bin/sh\n{body}\n"));
     path
 }
 

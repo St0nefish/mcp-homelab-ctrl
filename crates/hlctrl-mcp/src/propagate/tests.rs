@@ -688,8 +688,6 @@ async fn an_inventory_push_is_validated() {
 /// the clone and synced where it differs.
 #[tokio::test]
 async fn a_failed_diff_reconciles_every_node() {
-    use std::os::unix::fs::PermissionsExt;
-
     let repo = Repo::new();
     let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     h.with_policy(policy_with_digest("sha256:stale"));
@@ -698,13 +696,12 @@ async fn a_failed_diff_reconciles_every_node() {
     // After the pull moves HEAD, delete the old root tree: the pull itself
     // succeeds, the diff against it cannot.
     let hook = repo.clone.join(".git/hooks/post-merge");
-    std::fs::write(
+    // Not `std::fs::write`: see `test_stub` (ETXTBSY under parallel tests).
+    hlctrl_core::resolver::test_stub::write_executable(
         &hook,
         "#!/bin/sh\nt=$(git rev-parse 'HEAD~1^{tree}')\n\
          rm -f \"$(git rev-parse --git-dir)/objects/${t%${t#??}}/${t#??}\"\n",
-    )
-    .unwrap();
-    std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    );
     // A global `core.hooksPath` would hide the clone's own hooks.
     git(
         &repo.clone,

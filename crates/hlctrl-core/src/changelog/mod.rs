@@ -1863,8 +1863,6 @@ nodes:
     #[cfg(unix)]
     #[tokio::test]
     async fn changelog_add_rebuilds_on_non_fast_forward_and_keeps_concurrent_entry() {
-        use std::os::unix::fs::PermissionsExt;
-
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
@@ -1899,9 +1897,10 @@ nodes:
             &["config", "core.hooksPath", hooks_dir.to_str().unwrap()],
         );
         let hook = hooks_dir.join("pre-push");
-        std::fs::write(
+        // Not `std::fs::write`: see `test_stub` (ETXTBSY under parallel tests).
+        crate::resolver::test_stub::write_executable(
             &hook,
-            format!(
+            &format!(
                 "#!/bin/sh\n\
                  marker='{marker}'\n\
                  [ -e \"$marker\" ] && exit 0\n\
@@ -1913,9 +1912,7 @@ nodes:
                 marker = marker.display(),
                 other = other.display(),
             ),
-        )
-        .unwrap();
-        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+        );
 
         let before = local_state(&work);
 
