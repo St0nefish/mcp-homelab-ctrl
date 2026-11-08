@@ -385,12 +385,19 @@ Tenant (a grant token):
 
 Both:
 
-- [ ] `homelab_logs` works on every node (the controller refuses `docker.logs` against an
-      old helper). Its scrubbing of secret values is **not built in this release**: the
-      plan's C9 has not landed, and `TOOLS.md` `homelab_logs` documents logs as unfiltered.
-      Output scrubbing applies to `homelab_docker_exec` and `homelab_compose_run`
-      (`redactions` in the result); check one exec that prints a known secret shows it
-      replaced.
+- [ ] `homelab_logs` works on every updated node (the controller refuses `docker.logs`
+      against an old helper, and a Loki read needs the node's `secret.scrub`, which an old
+      helper does not serve: `scrub_unavailable`).
+- [ ] Log scrubbing (`TOOLS.md` `homelab_logs`, *Secret scrub*): on a container that logs
+      a value from its project's `secrets/`, a `source=docker` read and a `source=loki`
+      read each show `<redacted>` in its place and a non-zero `redactions`. An operator's
+      host-journal read (`unit`, Loki) answers, scrubbed with the node-wide set; a grant's
+      host-journal read is refused `scrub_unavailable` (`cause` `denied`, rule
+      `tenant_scope`). With the node's helper stopped, a Loki read of that node returns no
+      line (`scrub_unavailable`, `cause` `unreachable`).
+- [ ] Other output scrubbing: one `homelab_docker_exec` that prints a known secret shows it
+      replaced (`redactions`); `homelab_file_read` of a file that holds one shows it
+      replaced, and an edit based on that read is refused `denied` rule `scrubbed_file`.
 - [ ] CI's next PR run passes the `vm` job with the pinned host key.
 
 ### 3.8 Behaviour changes to know (no action)
@@ -417,6 +424,21 @@ Both:
   `homelab_secret_list` reports kinds and lengths. `homelab_docker_exec` and
   `homelab_compose_run` refuse a project whose `secrets/` holds more than 4 MiB of values to
   scrub.
+- Scrubbing: no tool output carries a known secret value, for any role. `homelab_logs`
+  (container logs from Docker and from Loki, and host journals from Loki), the compose run
+  and build streams, the `compose.config` report and compose errors,
+  `homelab_inspect`, exec and one-shot output, and `homelab_file_read` replace each value
+  by `<redacted>` and report `redactions`. The match is exact, so a re-encoded value is
+  not caught. A Loki read is scrubbed on its node (`secret.scrub`) and returns no line
+  when that fails (`scrub_unavailable`, also for a node that is down). A scrubbed
+  `homelab_file_read` is no base for a write (`scrubbed_file`; use
+  `homelab_secret_wire`).
+- Grants lose host-journal reads: a grant's `homelab_logs` with `unit` (`logs.host_read`)
+  needs the node-wide secret set, which a tenant is refused, so it is now
+  `scrub_unavailable`. Operator sessions and the CLI still read host journals.
+- Compose interpolation from the project's own `secrets/` is no longer refused
+  (`secrets_interpolation` now fires only for another directory's `secrets/`); the values
+  are scrubbed from everything the run returns.
 - New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`.
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
