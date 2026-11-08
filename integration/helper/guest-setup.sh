@@ -311,16 +311,17 @@ project remotescp 'services:
       file: deploy@git.example.org:infra/stack.yml
       service: base
 '
-# A value compose interpolates from a file in secrets/ (secrets_interpolation): refused for
-# every caller, the admin included.
+# A value compose interpolates from another directory's secrets/ (secrets_interpolation):
+# outside the project's scrub set, so refused for every caller, the admin included.
 project keepinterp 'include:
   - path: ./inc.yml
-    env_file: ./secrets/vars.env
+    env_file: ../interpsrc/secrets/vars.env
 '
 printf 'services:\n  app:\n    image: alpine:3.21\n    command: ["sleep", "600"]\n' >/testpool/hl/apps/keepinterp/inc.yml
-install -d -o root -g root -m 0700 /testpool/hl/apps/keepinterp/secrets
-printf 'TAG=3.21\n' >/testpool/hl/apps/keepinterp/secrets/vars.env
-chmod 0400 /testpool/hl/apps/keepinterp/secrets/vars.env
+install -d -o root -g root -m 0755 /testpool/hl/apps/interpsrc
+install -d -o root -g root -m 0700 /testpool/hl/apps/interpsrc/secrets
+printf 'TAG=3.21\n' >/testpool/hl/apps/interpsrc/secrets/vars.env
+chmod 0400 /testpool/hl/apps/interpsrc/secrets/vars.env
 
 # Bind rules (§10.3): the host-metrics class and vetted socket proxies, judged per
 # caller (a tenant needs an allowance for them, an admin none). Only rendered

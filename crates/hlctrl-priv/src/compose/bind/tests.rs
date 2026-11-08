@@ -5,7 +5,8 @@
 //!
 //! - **admin**: everything but a `Keep` finding is admitted, so most rows
 //!   read `ok:admin`; a path the project may use on its own keeps its own
-//!   rule (`ok:project_local`, `ok:secrets_delivery`, `ok:socket_proxy:read`).
+//!   rule (`ok:project_local`, `ok:secrets_delivery`, `ok:secrets_source`,
+//!   `ok:socket_proxy:read`).
 //! - **bare**: a tenant whose allowance is empty: refused whatever is
 //!   outside its project, with the rule the judge named.
 //! - **granted**: a tenant holding the allowance the table documents
@@ -107,6 +108,7 @@ fn fs() -> FakeFs {
         files: [
             "/pool1/docker/web/compose.yml",
             "/pool1/docker/web/secrets/db.env",
+            "/pool1/docker/web/secrets/.env",
             "/pool1/docker/web/secrets/db",
             "/pool1/docker/web/app.env",
             "/pool1/docker/web/certs/server.key",
@@ -562,15 +564,17 @@ fn cases() -> Vec<Case> {
             true,
             tenants_refused("floor:foreign_secret"),
         ),
-        // What compose interpolates from is not delivery: its values reach
-        // the rendered config. Nothing judges it, for any caller.
+        // What compose interpolates from the project's own `secrets/` reaches
+        // the rendered config, whose every output is scrubbed of the
+        // project's set: admitted for every caller. From another project's
+        // `secrets/` its values are outside that set: refused for every caller.
         case(
             "own secrets via include env_file",
             None,
             K::IncludeEnvFile,
             "/pool1/docker/web/secrets/db.env",
             true,
-            everyone("secrets_interpolation"),
+            everyone("ok:secrets_source"),
         ),
         case(
             "other project's secrets via include env_file",
@@ -586,7 +590,7 @@ fn cases() -> Vec<Case> {
             K::Dotenv,
             "./secrets/.env",
             true,
-            everyone("secrets_interpolation"),
+            everyone("ok:secrets_source"),
         ),
         case(
             "a project-local include env_file",

@@ -773,8 +773,8 @@ async fn helper_admin_is_admitted_the_binds_a_tenant_is_refused() {
     }
 }
 
-/// What cannot be judged at all is refused for every role: a value compose
-/// interpolates from a file in `secrets/` (`secrets_interpolation`) is
+/// What no scrub covers is refused for every role: a value compose
+/// interpolates from another directory's `secrets/` (`secrets_interpolation`) is
 /// reported refused to the admin, to a tenant with no allowance and to one
 /// holding every allowance that could reach it, and `compose.run up` is
 /// `bind_denied` for each, creating nothing.
@@ -815,7 +815,7 @@ async fn helper_refuses_what_cannot_be_judged_for_every_role() {
             json!({"project": "keepinterp", "verb": "up", "role": role}),
         )
         .await
-        .expect_err("a value interpolated from secrets/");
+        .expect_err("a value interpolated from another directory's secrets/");
         let violations = bind_denied(&e);
         assert!(
             violations

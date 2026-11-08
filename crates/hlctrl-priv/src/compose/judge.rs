@@ -53,7 +53,8 @@ pub enum RuleClass {
 pub const fn class_of(rule: Fixed) -> RuleClass {
     use RuleClass::{Keep, OutOfScope, Strict};
     match rule {
-        // Nothing can judge these.
+        // Nothing can judge these, and no scrub covers values interpolated
+        // from another directory's `secrets/`.
         Fixed::InvalidPath | Fixed::Io | Fixed::SecretsInterpolation => Keep,
         // Nothing the helper checked holds between the check and the verb.
         Fixed::RemoteInclude

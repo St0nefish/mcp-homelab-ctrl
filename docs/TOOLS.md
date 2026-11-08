@@ -660,6 +660,8 @@ and disagree resolve to `required`.
     allowance field that would admit it). The check is the helper's,
     compiled in and decided by the caller's role. An operator session or the
     CLI (admin) is refused only `invalid_path`, `io`, `secrets_interpolation`
+    (interpolation from another directory's `secrets/`; the project's own is
+    admitted, `secrets_source`, its values scrubbed from every output)
     and a `network_mode: service:` chain that names no service or loops;
     everything else it is admitted. A grant token (tenant) is refused
     `symlink`, `remote_include`, `interpolated`, `not_regular_file` and

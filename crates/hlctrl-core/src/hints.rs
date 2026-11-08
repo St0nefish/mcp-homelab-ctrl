@@ -65,7 +65,8 @@ pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
 /// The hint of a `bind_denied` rule. Per role:
 ///
 /// - An **admin** is refused only what no caller gets past (`invalid_path`,
-///   `io`, `secrets_interpolation`, a `network_mode: service:` chain that
+///   `io`, `secrets_interpolation` from another project's `secrets/`, a
+///   `network_mode: service:` chain that
 ///   names no service or loops): those hints say what to change, for every
 ///   caller.
 /// - Every other rule refuses only a **tenant** (a grant token). Its hint
@@ -86,8 +87,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::SecretsInterpolation) => h(
             "secrets",
-            "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
-             a container only through `env_file:`, `secrets:` or `configs:`.",
+            "Interpolate only from the project's own `secrets/`: copy the value there with \
+             `homelab_secret_copy` instead of reading another project's.",
         ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,

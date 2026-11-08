@@ -1232,7 +1232,7 @@ the request's `role` names:
 
 | Class | Rules | Admin (operator sessions, the CLI) | Tenant (grant token) |
 |---|---|---|---|
-| Keep | `invalid_path`, `io`, `secrets_interpolation`, a `network_mode: service:` chain that names no service or loops (§8.6) | refused | refused |
+| Keep | `invalid_path`, `io`, `secrets_interpolation` (from another directory's `secrets/`), a `network_mode: service:` chain that names no service or loops (§8.6) | refused | refused |
 | Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file`, `socket_proxy_unverified` | admitted (`admin`) | refused, whatever the allowance holds |
 | OutOfScope | every other bind, capability, volume, network, network-driver, unjudged-key and volume-driver rule | admitted (`admin`) | refused unless the project's baseline holds the item (`baseline`, §8.7) or the grant's allowance admits it (`allowance:<field>`) |
 | InScope | `project_local`, `secrets_delivery`, `socket_proxy:read` | admitted (its own rule) | admitted (its own rule) |
@@ -1276,9 +1276,12 @@ later Strict one:
    regular file reached with no symlink. Delivery from any other `secrets/`
    directory, another project's or a nested project's included, is
    `floor:foreign_secret`. A file compose interpolates from
-   (`include[].env_file`, `.env`) is `secrets_interpolation` there, for every
-   caller: its values could be rendered into a host path, which the helper
-   returns. Any other kind is `floor:secret_dir`. Another project's
+   (`include[].env_file`, `.env`) is admitted from the project's own `secrets/`
+   on the same terms (`secrets_source`): the values it supplies are in the
+   project's scrub set, which every output passes through (§7.4). From any
+   other `secrets/` directory it is `secrets_interpolation`, for every caller:
+   those values are outside that set and could be rendered into a host path,
+   which the helper returns. Any other kind is `floor:secret_dir`. Another project's
    directory, its compose files and its `.env` are `floor:other_project`. A
    path at or above a projects root is scanned: `floor:secret_dir` if it
    contains a `secrets/` directory, `floor:scan_limit` if the scan cannot

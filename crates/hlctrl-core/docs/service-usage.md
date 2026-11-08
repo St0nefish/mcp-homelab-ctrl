@@ -325,9 +325,11 @@ name, judged here.
   mount source (`floor:run_secrets`). A project's secrets live in its own `secrets/`;
   deliver them with `secrets:`.
 - `.env` and every other env file beside the compose hold configuration only: hostnames,
-  ports, UIDs, feature flags. Never put a secret in `.env` and never interpolate one
-  with `${X}` in the compose file. An env file in `secrets/` cannot be used for
-  interpolation (`secrets_interpolation`, refused for every caller, admin included).
+  ports, UIDs, feature flags. Never put a secret in `.env`. A project may interpolate
+  from an env file in its own `secrets/` (an `include` `env_file` or `--env-file` there,
+  rule `secrets_source`), admin and tenant alike: every output scrubs the values it
+  supplies. Interpolating from another directory's `secrets/` is refused for every caller
+  (`secrets_interpolation`): those values are outside the project's scrub set.
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - No tool returns a secret value, for any caller, admin and tenant alike. The node
@@ -391,8 +393,10 @@ name, judged here.
 - `env_file` content is container environment only; it is not available for `${...}`
   substitution.
 - To give a container a secret value, deliver the file (`homelab_secret_wire`: `env_file`
-  for an env secret, `secrets:` with a `*_FILE` variable for a whole one); never
-  interpolate it into the compose file.
+  for an env secret, `secrets:` with a `*_FILE` variable for a whole one). Interpolating
+  it from the project's own `secrets/` works and is scrubbed from every output, but puts
+  the value in the rendered config and the container's environment; delivery keeps it out
+  of both.
 
 ## editing-files
 
@@ -669,7 +673,7 @@ document that explains it.
 
 | Code | Meaning | Admin | Tenant |
 |---|---|---|---|
-| `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
+| `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |

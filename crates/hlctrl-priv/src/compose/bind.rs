@@ -14,7 +14,8 @@
 //!
 //! The rules below name what each finding is, not whom it refuses. For an
 //! **admin** only what cannot be judged is refused (`invalid_path`, `io`,
-//! `secrets_interpolation`); every other finding is admitted. For a
+//! `secrets_interpolation`, from another project's `secrets/`); every other
+//! finding is admitted. For a
 //! **tenant** a `Strict` finding is refused whatever it holds, and an
 //! out-of-scope one unless its grant's allowance admits it (rule 7's
 //! allowances, the docker-state class and `secret_mounts` exemptions are the
@@ -60,12 +61,15 @@
 //!      (`secrets_delivery`); an optional `env_file` (`required: false`) may
 //!      also be missing there. Any other `secrets/` directory (another
 //!      project's, a nested project's, or one deeper in this project's tree)
-//!      is `floor:foreign_secret`: the scrub of exec and inspect output
-//!      covers the container's own project's `secrets/` only.
+//!      is `floor:foreign_secret`: the scrub set covers the project's own
+//!      `secrets/` only.
 //!    - `include_env_file` and `dotenv` are what compose interpolates from:
 //!      a value they supply can land in any rendered field, a host path
-//!      included, and host paths leave the helper. Inside a `secrets/`
-//!      directory they are `secrets_interpolation`.
+//!      included. From the project's own `secrets/` they are admitted as
+//!      delivery is (`secrets_source`, the same regular-file and symlink
+//!      rules): their values are in the project's scrub set, which every
+//!      output passes through. From any other `secrets/` directory they are
+//!      `secrets_interpolation`, for every caller: those values are not.
 //!    - Nothing else (a `label_file` included: labels are public) may be equal to or inside any
 //!      `<projects root>/<dir>/secrets` (`floor:secret_dir`).
 //!    - Another project's directory itself, and its compose files and `.env`
@@ -511,16 +515,22 @@ fn phase_b(
     // 4. Secrets and other projects. The project's own directory is judged
     // by rule 5.
     // Only these deliver a file into a container. A file compose
-    // interpolates from puts its values into the rendered config, whose host
-    // paths leave the helper.
+    // interpolates from puts its values into the rendered config; from the
+    // project's own `secrets/` they are in the project's scrub set, which
+    // every output the helper returns passes through (`ops::scrub`).
     let delivery = matches!(kind, K::EnvFile | K::SecretFile | K::ConfigFile);
     let interpolation = matches!(kind, K::IncludeEnvFile | K::Dotenv);
     match placement(lex, scope).max(placement(real, scope)) {
-        Placement::Secrets if delivery => {
-            // Only the project's own `secrets/` is delivered: it is what the
-            // exec and inspect scrub covers, and another project's secrets
-            // are that project's.
+        Placement::Secrets if delivery || interpolation => {
+            // Only the project's own `secrets/` is delivered or interpolated
+            // from: it is what the project's scrub set holds, and another
+            // project's secrets are that project's. A value interpolated from
+            // another one would reach the render outside the set.
             if !both.iter().all(|p| in_own_secrets(p, scope)) {
+                if interpolation {
+                    out.push(Class::of(Fixed::SecretsInterpolation, item()));
+                    return out;
+                }
                 out.push(Class::of(
                     Fixed::ForeignSecret,
                     Item::ForeignSecret {
@@ -538,11 +548,14 @@ fn phase_b(
                 out.push(Class::of(Fixed::NotRegularFile, item()));
                 return out;
             }
-            out.push(Class::InScope("secrets_delivery".into()));
-            return out;
-        }
-        Placement::Secrets if interpolation => {
-            out.push(Class::of(Fixed::SecretsInterpolation, item()));
+            out.push(Class::InScope(
+                if interpolation {
+                    "secrets_source"
+                } else {
+                    "secrets_delivery"
+                }
+                .into(),
+            ));
             return out;
         }
         Placement::Secrets => out.push(Class::of(Fixed::SecretDir, item())),

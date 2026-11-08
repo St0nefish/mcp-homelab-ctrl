@@ -4868,12 +4868,15 @@ fn includes_and_extends_are_followed_before_compose_runs() {
     );
 }
 
-/// An `include[].env_file` interpolates the included file: a secret it
-/// supplies would be rendered into whatever field names it, and a host path
-/// is returned by `compose.config` and named in `bind_denied`. Under
-/// `secrets/` it is refused before compose runs (`secrets_interpolation`).
+/// An `include[].env_file` interpolates the included file: a value it
+/// supplies is rendered into whatever field names it, and a host path is
+/// returned by `compose.config` and the run's errors. From the project's own
+/// `secrets/` the project runs, for an admin and a tenant alike
+/// (`secrets_source`), and no output carries the value: every one passes
+/// through the project's scrub set (§8.2). From another project's `secrets/`
+/// the value is outside that set: `secrets_interpolation`, for every caller.
 #[test]
-fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it() {
+fn interpolating_from_secrets_runs_for_every_role_and_never_shows_the_value() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
@@ -4882,65 +4885,124 @@ fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it()
     std::fs::create_dir(fx.path("apps/web/inc")).unwrap();
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::fs::write(fx.path("apps/web/secrets/db.env"), "DB_PASSWORD=hunter2\n").unwrap();
-    std::fs::write(fx.path("apps/web/inc/vars.env"), "DB_PASSWORD=hunter2\n").unwrap();
     std::fs::write(
         fx.path("apps/web/inc/a.yml"),
-        "services:\n  a:\n    image: x\n    volumes: [\"/leak/${DB_PASSWORD}:/m\"]\n",
+        "services:\n  a:\n    image: x\n    volumes: [\"/leak/${DB_PASSWORD}:/m:ro\"]\n",
     )
     .unwrap();
     // What compose renders from that include: the value in a host path.
     fx.set_config(
         json!({"name": "web", "services": {"a": {"image": "x", "volumes": [
-            {"type": "bind", "source": "/leak/hunter2", "target": "/m"}
+            {"type": "bind", "source": "/leak/hunter2", "target": "/m", "read_only": true}
         ]}}})
         .to_string(),
     );
-    let compose = |env_file: &str| {
-        std::fs::write(
-            fx.path("apps/web/compose.yml"),
-            format!("include:\n  - path: inc/a.yml\n    env_file: {env_file}\n"),
-        )
-        .unwrap();
-    };
-
-    // The channel: an interpolating env_file outside `secrets/` is the
-    // project's own configuration, and what it supplies is rendered into a
-    // reported host path; a value that is also one of the project's secrets
-    // is scrubbed from it (§8.2).
-    compose("inc/vars.env");
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    let res = ok(&r);
-    assert_eq!(res["ok"], true, "{r}");
-    assert!(
-        res["host_paths"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .any(|p| p["path"] == "/leak/<redacted>"),
-        "{r}"
-    );
-
-    // Under `secrets/`, the same include is refused and compose never runs.
-    compose("secrets/db.env");
-    fx.clear_log();
-    let r = fx.call("compose.config", json!({"project": "web"}));
-    assert!(!r.to_string().contains("hunter2"), "leaked: {r}");
-    let res = ok(&r);
-    assert_eq!(res["ok"], false, "{r}");
+    std::fs::write(fx.path("fx/run.out"), "mounted /leak/hunter2\n").unwrap();
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - path: inc/a.yml\n    env_file: secrets/db.env\n",
+    )
+    .unwrap();
     let want = format!("{root}/apps/web/secrets/db.env");
+
+    for role in [json!("admin"), web_tenant()] {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &role);
+        assert!(!r.to_string().contains("hunter2"), "{role}: leaked: {r}");
+        let res = ok(&r);
+        assert!(
+            res["host_paths"].as_array().unwrap().iter().any(|p| {
+                p["kind"] == "include_env_file"
+                    && p["path"] == want.as_str()
+                    && p["allowed"] == true
+                    && p["rule"] == "secrets_source"
+            }),
+            "{role}: {r}"
+        );
+        assert!(
+            res["host_paths"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|p| p["path"] == "/leak/<redacted>"),
+            "{role}: {r}"
+        );
+        assert!(res["redactions"].as_u64().unwrap() >= 1, "{role}: {r}");
+        assert!(
+            !res["refusals"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|v| v["rule"] == "secrets_interpolation"),
+            "{role}: {r}"
+        );
+    }
+
+    // The admin's run: compose runs, and its output is scrubbed.
+    fx.clear_log();
+    let (out, err, r) = fx.call_in("compose.run", json!({"project": "web", "verb": "up"}), None);
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(fx.runs().iter().any(|r| r.argv[0] == "compose"));
     assert!(
-        res["host_paths"].as_array().unwrap().iter().any(|p| {
-            p["kind"] == "include_env_file"
-                && p["path"] == want.as_str()
+        !out.contains("hunter2") && !err.contains("hunter2"),
+        "{out}{err}"
+    );
+    assert!(out.contains("mounted /leak/<redacted>"), "{out}");
+    assert!(ok(&r)["redactions"].as_u64().unwrap() >= 1, "{r}");
+
+    // A tenant's run of the same interpolation into what its project may
+    // use (the service's environment): compose runs, output scrubbed.
+    fx.set_config(
+        json!({"name": "web", "services": {"a": {"image": "nginx",
+            "environment": {"DB_PASSWORD": "hunter2"}}}})
+        .to_string(),
+    );
+    fx.clear_log();
+    let (out, err, r) = fx.call_in(
+        "compose.run",
+        as_role(json!({"project": "web", "verb": "up"}), &web_tenant()),
+        None,
+    );
+    let (out, err) = (
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    assert!(
+        !out.contains("hunter2") && !err.contains("hunter2"),
+        "{out}{err}"
+    );
+    assert!(!r.to_string().contains("hunter2"), "{r}");
+
+    // Another project's `secrets/`: refused for every caller, nothing run.
+    std::fs::create_dir_all(fx.path("apps/db/secrets")).unwrap();
+    std::fs::write(fx.path("apps/db/compose.yml"), "services: {}\n").unwrap();
+    std::fs::write(
+        fx.path("apps/db/secrets/creds.env"),
+        "DB_PASSWORD=other22\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "include:\n  - path: inc/a.yml\n    env_file: ../db/secrets/creds.env\n",
+    )
+    .unwrap();
+    let foreign = format!("{root}/apps/db/secrets/creds.env");
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert!(
+        ok(&r)["host_paths"].as_array().unwrap().iter().any(|p| {
+            p["path"] == foreign.as_str()
                 && p["allowed"] == false
                 && p["rule"] == "secrets_interpolation"
         }),
         "{r}"
     );
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
-
+    fx.clear_log();
     let r = fx.call("compose.run", json!({"project": "web", "verb": "up"}));
-    assert!(!r.to_string().contains("hunter2"), "leaked: {r}");
     assert_eq!(err_kind(&r), "bind_denied", "{r}");
     assert!(
         r["error"]["data"]["violations"]
@@ -4950,7 +5012,11 @@ fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it()
             .any(|v| v["rule"] == "secrets_interpolation"),
         "{r}"
     );
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "compose"));
+    assert!(
+        !fx.runs()
+            .iter()
+            .any(|r| r.argv[0] == "compose" && r.argv.contains(&"up".to_string()))
+    );
 }
 
 #[test]

@@ -1476,7 +1476,9 @@ crate::floor::id_enum! {
         NotRegularFile => "not_regular_file",
         /// A raw path that still holds `$`.
         Interpolated => "interpolated",
-        /// A file in `secrets/` compose interpolates from.
+        /// A file compose interpolates from in a `secrets/` directory other
+        /// than the project's own: its values are outside the project's
+        /// scrub set.
         SecretsInterpolation => "secrets_interpolation",
         /// An `include` or `extends` file outside the project.
         OutsideProject => "outside_project",

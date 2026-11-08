@@ -1378,11 +1378,13 @@ caller it binds:
   own top-level `secrets/` directory, reached with no symlink at all. Another `secrets/`
   directory is `floor:foreign_secret`: admitted for an admin, refused to a tenant (no
   allowance field admits it).
-- **No interpolation from `secrets/`** (every caller, admin included). A file compose
-  interpolates the configuration from (an `include[].env_file`, a `.env`) may not lie inside
-  any `secrets` directory below a top-level directory (`<root>/<dir>/…/secrets`): a value
-  it supplies can be rendered into a host path, and host paths are returned by
-  `compose.config` and named in `bind_denied` (`secrets_interpolation`).
+- **Interpolation from the project's own `secrets/` only** (every caller, admin
+  included). A file compose interpolates the configuration from (an `include[].env_file`,
+  a `.env`) may lie in the project's own top-level `secrets/` (`secrets_source`, a regular
+  file reached with no symlink): its values are in the project's scrub set (§8.2), so a
+  host path or error they reach is scrubbed. Inside any other `secrets` directory below a
+  top-level directory (`<root>/<dir>/…/secrets`) it is refused (`secrets_interpolation`):
+  those values are outside the set.
 - **No mount of `secrets/`** (tenant). No bind mount, device, `driver_opts` or existing bind
   volume, build context or other host path may be equal to or inside any `secrets` directory
   below a top-level directory (`<root>/<dir>/…/secrets`) of a `projects: true` root, nor
@@ -2015,7 +2017,7 @@ choosing its class. The decider then gives every path its verdict for the reques
 
 | Class | Rules | `admin` | `tenant` |
 |---|---|---|---|
-| Keep | `invalid_path`, `io`, `secrets_interpolation`; a `network_mode: service:` chain that names no service or loops (§10.10) | refused | refused |
+| Keep | `invalid_path`, `io`, `secrets_interpolation` (from another directory's `secrets/`); a `network_mode: service:` chain that names no service or loops (§10.10) | refused | refused |
 | Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file`, `socket_proxy_unverified` | admitted | refused, whatever the allowance holds |
 | OutOfScope | `container_ref`, `floor:docker_system`, `floor:run_secrets`, `floor:project_dir`, `floor:project_file`, `floor:secret_dir`, `floor:other_project`, `floor:foreign_secret`, `floor:scan_limit`, `outside_project`, `writable_contains_mount`, `writable_contains_compose_file`, `not_allowed`, `socket_proxy_write_not_allowed`; every `capability:*` rule; `unjudged_key`, `volume_driver`, `other_project_volume`, `unowned_volume`, `network_driver`, `other_project_network`, `unowned_network`, `stale_container` | admitted | refused unless the allowance admits the finding's item |
 | InScope | `project_local`, `secrets_delivery`, `socket_proxy:read` | admitted | admitted |
@@ -2078,9 +2080,10 @@ a later Strict one.
      (`required: false`) may be missing, since compose then skips it. Delivery from any
      other `secrets/` directory is `floor:foreign_secret`, which no allowance field admits;
    - for `include_env_file` and `dotenv`, the files compose interpolates from, it is
-     `secrets_interpolation` (Keep, every caller): an interpolated value can be rendered
-     into any field, including a host path, and host paths leave the helper
-     (`compose.config`'s `host_paths`, `bind_denied`'s message and `data.violations`);
+     admitted on the same terms as delivery (`secrets_source`): an interpolated value can
+     be rendered into any field, a host path included, and every output the helper
+     returns is scrubbed of the project's set (§8.2). From any other `secrets/` directory
+     it is `secrets_interpolation` (Keep, every caller): those values are outside the set;
    - for every other kind, `label_file` included (labels are public), it is
      `floor:secret_dir`;
    - another project's top-level directory `<root>/<dir>`, or a compose file (the four names
