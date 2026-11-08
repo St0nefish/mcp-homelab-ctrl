@@ -25,17 +25,24 @@
 - The new server, at startup, pulls the config clone, reconciles node policy (a
   `policy.sync` only where a node's policy digest differs from its file in the clone), then
   updates the helper on every node whose loaded policy has an `update:` section
-  (`propagate.rs` `Propagator::update_helpers`). Nodes without one, and nodes it fails on,
-  stay as they are until `hlctrl privileges --update` or the next server start.
+  (`propagate.rs` `Propagator::update_helpers`), then reconciles each node it updated
+  again, so a `policy.sync` the old helper was refused runs on the new one in the same
+  startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
+  `hlctrl privileges --update` or the next server start.
 - **Helper protocol 5.** The new controller speaks helper protocol 5 (0.3.32 speaks 4).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
   their params, every op that carries the caller's role among them, `docker.logs`
-  included), and so is `policy.sync` (its result gained `warnings`). Running containers are not affected. `meta.hello`,
-  `helper.update` and `helper.update_status` are unchanged, so the new server can still
-  update an old helper. (Derived from the two `proto-schema.json` snapshots and
-  `proto::version`; not run against a live 0.3.32 helper.)
+  included), and so is `policy.sync` (its result gained `warnings`; refused before it is
+  sent, `helper_schema_mismatch`). Running containers are not affected. `meta.hello`,
+  `helper.update` and `helper.update_status` are unchanged (params and result schemas
+  identical in the two `proto-schema.json` snapshots), so the new server still updates an
+  old helper, and then syncs its policy. With `update:` on every node, a fleet of 0.3.32
+  helpers is brought to the new version and its policy at the first startup with no
+  per-node step (the test `an_old_helper_refused_the_sync_is_updated_then_synced` in
+  `propagate/tests.rs` runs this against a fake helper with old digests; not run against a
+  live 0.3.32 helper).
 - **Two config files reject unknown keys on the old build.** A 0.3.32 helper refuses any
   node-policy key it does not know (`compose.pull_budget_secs` included), and a 0.3.32
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
@@ -111,22 +118,34 @@ Follow `setup.md` §3.5 with these adjustments, apply with the old image still r
 - [ ] Do not remove the retired keys (`exec_into_privileged`, `bind`, `compose.grants`,
       `compose.networks`) yet: the 0.3.32 helper still enforces them, and the new helper
       only ignores them (section 3.4 says when they go).
-- [ ] From the release until a node's helper is updated, commit no change under that node's
-      directory: the new server's `policy.sync` to an old helper is refused (see *How the
-      release behaves*), and the failed sync only repeats on every push.
+- [ ] A node that is not updated at the new server's startup (no `update:` section, or
+      its update failed): commit no change under its directory until its helper is
+      updated by hand. The new server's `policy.sync` to an old helper is refused (see
+      *How the release behaves*), and the failed sync only repeats on every push. A node
+      updated at startup is synced right after, so it needs no such pause.
 - [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table).
       None of it is needed for operator sessions or the CLI; it matters only for grants.
 
-### 1.6 Stage the helper update (canary)
+### 1.6 The helper update
 
-The new server updates every opted-in helper at startup, in parallel. To update one node
-first:
+The new server updates every opted-in helper at startup, in parallel, and then syncs each
+updated node's policy. This is the default and needs no per-node step:
+
+- [ ] Every node policy has an `update:` section (with `update.public_key`), loaded by the
+      node's helper. Confirm with `hlctrl privileges --status --all-nodes` (old CLI).
+- [ ] NixOS nodes: `helper.update` starts `nixos-upgrade.service`, which picks up the new
+      version only once the flake bump (the release's `nixbump` PR, or a hand bump) is
+      merged; merge it before the redeploy, or the node's update times out and is retried
+      at the next start or by `hlctrl privileges --update`. **(unverified)**
+
+Optional canary (update one node first). This is the one path that stays manual, because
+putting `update:` back through the new server is a `policy.sync` to an old helper, which
+is refused:
 
 - [ ] Remove the `update:` section from every node policy except the canary's, commit, and
       let the **old** server's webhook sync it (or restart the old server). Confirm with
       `hlctrl privileges --status --all-nodes` (old CLI) that only the canary is opted in.
-- [ ] Know how each other node will be updated afterwards, because putting `update:` back
-      through the new server is a `policy.sync` to an old helper, which is refused:
+- [ ] Know how each other node will be updated afterwards:
   - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`):
     restore `update:` in the config repo, then on the node, as root, fast-forward the
     helper's clone (`/var/lib/hlctrl-config` by default; the role's
@@ -140,7 +159,8 @@ first:
   - **Hand-installed** (static policy): copy the new binary over
     `/usr/local/libexec/hlctrl-priv` and install `packaging/systemd/hlctrl-priv.tmpfiles.conf`
     (`setup.md`, Stage 2.1 and *Limits*).
-- [ ] Without a canary, keep `update:` everywhere and every opted-in node updates at once.
+  Each node updated by one of these paths gets its policy synced by the next push that
+  touches its directory, or the next server start.
 
 ### 1.7 Grants and grant callers
 
@@ -185,8 +205,11 @@ first:
 - [ ] Watch the release workflow to the end (check, notes, image, crate, binaries, nixbump,
       deploy, roll). `deploy` must see `/healthz` report the new version and tree.
 - [ ] The new server's startup report (`/healthz`, the logs' `startup helper update done`)
-      shows a `helper_update` step per node: `updated` for the canary (or every opted-in
-      node), `skipped` with "no update section" for the others.
+      shows a `helper_update` step per node: `ok` for every opted-in node (or only the
+      canary), `skipped` with "no update section" for the others. Each node updated `ok`
+      then has one `policy_sync` step, `ok` (synced after the update) or `skipped` (already
+      in sync); a `policy_sync` failed with `helper_schema_mismatch` is left only on a node
+      that was not updated.
 
 ## 3. After the release
 
@@ -283,9 +306,11 @@ network is refused it; operator sessions are unaffected.
 
 ### 3.4 Remaining nodes, then the retired keys
 
-- [ ] Update each remaining node by the path chosen in 1.6, confirm with
-      `hlctrl privileges --status --all-nodes`, and repeat 3.3 on each.
-- [ ] Restore the `update:` sections removed in 1.6 (from now on `policy.sync` succeeds).
+- [ ] Without a canary, every opted-in node was updated at startup: confirm with
+      `hlctrl privileges --status --all-nodes` and repeat 3.3 on each.
+- [ ] With a canary only: update each remaining node by the path chosen in 1.6, confirm
+      with `hlctrl privileges --status --all-nodes`, repeat 3.3 on each, and restore the
+      `update:` sections removed in 1.6 (from now on `policy.sync` succeeds).
 - [ ] Move the retired keys' content where a grant needs it. An admin needs none of it.
 
       | Retired node-policy key | Goes to |
