@@ -1,0 +1,11 @@
+Remove file conf/old.conf of web
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  service: web
+  path: conf/old.conf
+  kind: file
+  read_sha256: 9c56cc51b374c3ba189210d5b6d4bf57790d351c96c47c02190ecf1e430635ab
+Tool: homelab_file_remove (file.remove,dir.remove)

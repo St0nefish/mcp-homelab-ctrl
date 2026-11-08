@@ -38,7 +38,7 @@ use std::pin::Pin;
 use std::sync::Mutex;
 
 use hlctrl_core::HlError;
-use hlctrl_core::approval_gate::{ContentGate, ContentJudge, WriteGate, item_key};
+use hlctrl_core::approval_gate::{ContentGate, ContentJudge, WriteChange, WriteGate, item_key};
 use hlctrl_core::files::target::ResolvedFile;
 use hlctrl_core::files::validate::{RenderCheck, dry_run, project_dir};
 use hlctrl_core::types::ServiceMatch;
@@ -106,14 +106,11 @@ impl ContentJudge for WriteJudge<'_> {
     fn judge<'b>(
         &'b self,
         resolved: &'b ResolvedFile,
+        change: WriteChange<'b>,
         check: &'b RenderCheck,
     ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<ContentGate>> + Send + 'b>> {
         Box::pin(async move {
-            let target = json!({
-                "node": resolved.node,
-                "project": resolved.project.as_ref().map(ProjectName::as_str),
-                "path": resolved.path,
-            });
+            let target = write_target(resolved, change);
             let asked = self
                 .server
                 .approve_render(
@@ -137,10 +134,50 @@ impl ContentJudge for WriteJudge<'_> {
 
     fn unrendered<'b>(
         &'b self,
-        _resolved: &'b ResolvedFile,
+        resolved: &'b ResolvedFile,
+        change: WriteChange<'b>,
     ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<()>> + Send + 'b>> {
-        Box::pin(self.server.settle_approval(self.principal))
+        Box::pin(async move {
+            // The diff joins what the call asks about (a `self_target`, a
+            // `write_outside_roots`, the tool's `always`), so its one
+            // prompt shows the change; it asks nothing on its own.
+            if super::current_tool().is_some() {
+                super::deferring(self.server.require_approval(
+                    self.principal,
+                    ApprovalRequest {
+                        tool: self.tool.to_string(),
+                        op: self.op.to_string(),
+                        target_label: "Target",
+                        target: match write_target(resolved, change) {
+                            Value::Object(m) => m,
+                            _ => Map::new(),
+                        },
+                        reasons: Vec::new(),
+                    },
+                ))
+                .await?;
+            }
+            self.server.settle_approval(self.principal).await
+        })
     }
+}
+
+/// The target of a file write's approval: where, and the change as a
+/// unified diff (masked for a redacted file; `null` when it cannot be
+/// masked), which the summary shows and the approval's digest covers.
+fn write_target(resolved: &ResolvedFile, change: WriteChange<'_>) -> Value {
+    let diff = hlctrl_core::files::change::shown_diff(
+        resolved,
+        change.before.unwrap_or_default(),
+        change.after,
+    );
+    let mut target = json!({
+        "node": resolved.node,
+        "project": resolved.project.as_ref().map(ProjectName::as_str),
+        "path": resolved.path,
+    });
+    target[super::summary::DIFF] = json!(diff);
+    target
 }
 
 impl crate::HomelabServer {

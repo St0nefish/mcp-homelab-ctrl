@@ -50,8 +50,9 @@ server's `shared` set (`server.yaml`); the owner changes both.
   change that adds something new outside the project (**compose-operations**), a change
   of a policy root's own attributes, and a change of a host file outside every root. The
   client shows the question, or the call answers `approval_required`: then call
-  `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given, and
-  the user approves that call. A call asks at most once, its question listing every
+  `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given (the
+  summary is several lines of plain text, a diff among them: pass every line and every
+  space unchanged), and the user approves that call. A call asks at most once, its question listing every
   reason it needs. A decline is final: do not retry the call to ask again unless the user
   says so. A result with `approval_warning` ran without asking the user, because no
   approval gate can ask in this session (`approval.gate.unavailable.dynamic: allow`, or
@@ -730,7 +731,7 @@ document that explains it.
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. | Never returned. |
-| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out. | Tell the user; the server's `approval` configuration has to change. For `too_many_items`, split the change into smaller ones. | Never returned. |
+| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits

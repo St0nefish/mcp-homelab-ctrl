@@ -1,0 +1,10 @@
+Destroy snapshot tank/apps/web@manual-1 on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  snapshot: tank/apps/web@manual-1
+  release_hold: keep
+  node: box1
+Tool: homelab_snapshot_destroy (snapshot.destroy,snapshot.release)

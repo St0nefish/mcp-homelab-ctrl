@@ -1,0 +1,11 @@
+Destroy dataset tank/apps/old-wiki on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  dataset: tank/apps/old-wiki
+  node: box1
+  release_holds: [{"snapshot":"tank/apps/old-wiki@pre-1","tag":"keep"}]
+Agent's reason: the wiki moved to box2
+Tool: homelab_dataset_destroy (dataset.destroy)

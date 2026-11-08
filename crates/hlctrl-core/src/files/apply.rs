@@ -531,10 +531,17 @@ pub async fn write_file_gated(
 ) -> Result<WriteOutcome> {
     check_size(&resolved.node, after)?;
     let shared = gate.report_shared();
+    let change = crate::approval_gate::WriteChange {
+        before: match expect {
+            Precondition::Absent => None,
+            Precondition::Content(before) => Some(before),
+        },
+        after,
+    };
     let content_gate = match validate_compose_shared(runner, resolved, after, shared).await? {
-        Some(check) => Some(gate.decide(resolved, &check).await?),
+        Some(check) => Some(gate.decide(resolved, change, &check).await?),
         None => {
-            gate.decide_unrendered(resolved).await?;
+            gate.decide_unrendered(resolved, change).await?;
             None
         }
     };

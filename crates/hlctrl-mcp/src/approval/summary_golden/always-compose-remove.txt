@@ -1,0 +1,12 @@
+Compose down web on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  service: web
+  node: box1
+  operation: down
+  services: (none)
+Agent's reason: retire the old stack
+Tool: homelab_compose_remove (compose.down,compose.rm,compose.rmi)

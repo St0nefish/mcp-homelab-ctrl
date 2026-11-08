@@ -163,6 +163,23 @@ pub fn attr_warnings_value(warnings: &[AttrWarning]) -> Value {
     )
 }
 
+/// The diff of a write of `resolved` from `before` to `after` as it may be
+/// shown: a redacted file's is between the two masked renderings, and when
+/// either cannot be masked there is no diff at all, never a raw one. What
+/// the write's response and its approval show.
+pub fn shown_diff(resolved: &ResolvedFile, before: &str, after: &str) -> Option<String> {
+    match resolved.redaction.as_ref() {
+        None => Some(unified_diff(&resolved.path, before, after)),
+        Some(spec) => match (
+            redact::masked(&resolved.path, before, spec),
+            redact::masked(&resolved.path, after, spec),
+        ) {
+            (Ok(b), Ok(a)) => Some(unified_diff(&resolved.path, &b, &a)),
+            _ => None,
+        },
+    }
+}
+
 /// Validate `after`, lock, snapshot, write, and describe the change.
 ///
 /// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
@@ -215,18 +232,7 @@ pub(crate) async fn write_validated(
             .await
             .map_err(withhold)?;
 
-    // A redacted file's diff is between the two masked renderings; when
-    // either cannot be masked there is no diff at all, never a raw one.
-    let diff = match redacted {
-        None => Some(unified_diff(&resolved.path, before, after)),
-        Some(spec) => match (
-            redact::masked(&resolved.path, before, spec),
-            redact::masked(&resolved.path, after, spec),
-        ) {
-            (Ok(b), Ok(a)) => Some(unified_diff(&resolved.path, &b, &a)),
-            _ => None,
-        },
-    };
+    let diff = shown_diff(resolved, before, after);
 
     Ok(FileChange {
         node: resolved.node.clone(),
