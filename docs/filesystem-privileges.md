@@ -28,6 +28,14 @@ The artifacts that provide these requirements are in `packaging/` (see its `READ
   which only root can edit.
 - **Elevation is the helper's alone.** `hlctrl` has no sudo grant and no group that confers
   privilege; it has nothing beyond the relay.
+- **The helper judges by the caller's role.** A request that judges or touches content carries
+  the role the controller asserts: `admin` (operator sessions and the `hlctrl` CLI) or `tenant`
+  (a grant token, with its projects and allowance). The helper trusts it: whoever holds the
+  controller's SSH key is already root-equivalent on the node, so the ceiling for a compromised
+  controller is the floor, not the node policy. An admin is refused only the floor (§4); a
+  tenant is also held to its allowance and the project's baseline. The privileges below are the
+  same for both roles, since the helper is root either way; what differs is what each role may
+  ask it to do.
 
 ## 2. What the helper needs on a node
 
@@ -118,7 +126,9 @@ reboots:
 
 `baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
 items an admin run established, which a tenant may keep (the baseline ratchet,
-`docs/decisions/node-privileged-helper.md` §10.11). The helper writes it as root, under the
+`docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
+`compose.build` replace the entries of the services they deploy, and `compose.baseline_add`
+(admin only) adds the items the owner approved; a tenant's run only shrinks the record. The helper writes it as root, under the
 project's EX lock, by a temp file renamed over the record. It needs the directory to be
 reached from `/` without a symlink, owned by root and not writable by group or others, and
 refuses every read and write otherwise (`denied`, rule `baseline_dir_untrusted`); it
@@ -416,7 +426,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
   calls the helper already makes as root. What the command can reach is the container's: in a privileged
   container that is root on the node. The caller's role decides whether the helper execs
-  into one: for an admin it does, for a tenant only when its allowance carries
+  into one: for an admin it does (the server asks the owner first, trigger
+  `exec_privileged`), for a tenant only when its allowance carries
   `exec_privileged` (otherwise `denied`, rule `exec_into_privileged`). The helper
   judges a container privileged, from `docker inspect`, when it runs in privileged mode,
   with `pid: host` or `network_mode: host`, with an added `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`

@@ -98,7 +98,12 @@ the owner needs neither a config edit nor ssh to get past it.
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
   helper: runs as root, socket-activated, and serves a closed set of typed
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
-  depends on its lib, which owns `line` and the path newtypes.
+  depends on its lib, which owns `line` and the path newtypes. Each op that
+  judges or touches content carries the caller's `role` (`proto::role`: `admin`,
+  or `tenant` with its projects and allowance). The helper applies the floor
+  (`floor`, `ops::integrity`) to every role, the compose and path rules and the
+  per-project baseline (`baseline`) to a tenant, and scrubs known secret values
+  from tool output (`ops::scrub`).
 - `crates/hlctrl-validate` (lib) — file-format syntax checks for the file tools (YAML,
   JSON, `.env`, and `.toml` files written through them). The only crate that depends on a
   TOML parser; no other crate may parse TOML. `hlctrl-core` calls it.
@@ -108,6 +113,10 @@ the owner needs neither a config edit nor ssh to get past it.
   and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
   destroy), the service-usage rules served to agents (`usage`, from
   `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
+  Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
+  admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
+  `approval_gate` is the content gate of a compose-file write; `compose_baseline`
+  reads a project's baseline.
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
   `compose.build` over `SshRunner::priv_client`; the helper runs `docker compose
@@ -155,9 +164,13 @@ the owner needs neither a config edit nor ssh to get past it.
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
   one choke point (`authz`, `ops`, `grants`), with per-grant approval flags,
   per-rule compose allowances (resolved into the tenant role in `role`) and an
-  audit log. An operator's calls are approved as the server decides
-  (`approval`: gate per session, per-tool modes, content triggers); a grant is
-  never asked. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  audit log. An operator's (admin's) calls are approved as the server decides
+  (`approval`: gate per session or per call, per-tool modes, content triggers).
+  An operator client or the static token whose gate is `none` in `server.yaml`
+  (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
+  automation: asked nothing, every would-be ask audited `approved_upstream`. A
+  grant (tenant) is never asked: what its grant and `shared` do not cover is
+  refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
   (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the config clone, which it holds read-only

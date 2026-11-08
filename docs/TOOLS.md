@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-58 tools: 20 base, 29 write, 9 admin. `*` marks an `always` tool
+59 tools: 21 base, 29 write, 9 admin. `*` marks an `always` tool
 (§Conventions, *Approval*): the sixteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
@@ -310,13 +310,16 @@ and disagree resolve to `required`.
         clients:
           agent-sandbox-dbm: none    # dbm's OAuth client_id
     ```
+
   - **`elicitation`:** the call sends one form elicitation, the server's
     summary as its message and one required boolean `approve`, and waits up
     to `pending_ttl` for the answer. Only `accept` with `approve: true` runs
     the call; anything else is `approval_declined`, final. Claude Code
     interactive shows the dialog and waits; headless Claude Code declares
-    elicitation but cancels at once, so a headless session needs a client id
-    mapped to another gate.
+    elicitation but cancels it at once, and denies a flagged call before it
+    reaches the server, so neither `elicitation` nor `approve_tool` can ask
+    in a headless session: a headless operator client is trusted automation,
+    mapped to `none` by its client id (*`none`*, above), or meets *No usable gate*.
   - **`approve_tool`:** the call answers `approval_required` with
     `data.approval_id` and `data.summary` and is held, bound to the caller
     and the MCP session, for `pending_ttl`, used once. `homelab_approve`
@@ -375,11 +378,17 @@ and disagree resolve to `required`.
     1. line 1, the headline: what happens, to what, on which node;
     2. line 2, `Why it asks:` and each reason in a few words;
     3. line 3, when there is one, the gist: the diff's size, the elevated
-       compose items, the command, the properties, the grant's rules or
-       rule changes;
+       compose items, the command, the owner, group and mode a file write
+       sets, the properties, the grant's rules or rule changes;
     then a blank line and the details: `Reasons:` (one bullet each, in
     full), the target as `key: value` lines, and per kind `Command:` (an
-    exec or one-shot argv as one shell-quoted line), `Properties:`
+    exec or one-shot argv as one shell-quoted line), `Owner, group and mode
+    it sets:` (a `homelab_file_write` given `owner`, `group` or `mode`,
+    whenever its approval asks: a `$ chown <owner>:<group>` line, or `chown
+    <owner>` / `chown :<group>`, and a `$ chmod <mode>` line, each only for
+    what the write sets; the same commands are in the gist line, and the
+    target's `attrs` key `{owner?, group?, mode?}` is covered by the
+    approval's digest), `Properties:`
     (`name=value`, as written), `Rules:` and `Approval overrides:`
     (`homelab_grant_create`: one bullet per rule, its ops, target and
     allowance), `Rule changes (stored spec -> new spec):`
@@ -457,6 +466,7 @@ and disagree resolve to `required`.
       +      - proxy
     Tool: homelab_file_edit (file.edit)
     ```
+
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
     stale, unavailable, let through with no usable gate
     (`no_gate_available`) or run under the `none` gate (`approved_upstream`) is an audit row of its own (op `approval`, target
@@ -718,8 +728,11 @@ and disagree resolve to `required`.
     ends of a copy), or the compose project label of the container of an
     exec, logs read or container inspect. An operator session (admin) is
     never refused it.
-    A mutation of a path no `allow_paths` entry allows is refused this way
-    too — writes are default-deny.
+    A mutation beneath a policy root that no `allow_paths` entry allows is
+    refused this way too (rule `allow_paths`), for every caller: within the
+    roots, writes are default-deny. An admin's mutation of an absolute path
+    outside every root needs no `allow_paths` entry; it asks approval
+    instead (`write_outside_roots`).
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
     changed between that check and the write (the helper's compare-and-swap,
@@ -1039,8 +1052,9 @@ Locate a service across nodes.
   entry when it reads the label. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
-  resolve internally from `service` (+`node`); neither tool takes an absolute
-  path (see Deferred / candidate tools).
+  resolve internally from `service` (+`node`). `homelab_compose` takes no
+  path; the file tools take an absolute one only in the operator's `node`
+  form (§File tools, *Addressing*).
 - A project defined on a node's disk (a directory directly under a
   `projects = true` policy root, with or without a compose file) that has no
   container is reported as one match with
@@ -1370,8 +1384,9 @@ Never `docker exec`.
   counts the masked and withheld values. The masking is a heuristic: a secret
   under an innocuous name with an ordinary-looking value is shown. Mount
   sources are host paths, shown as they are.
-- **Health-probe output is returned unmasked**, like `homelab_logs`: a probe
-  command that prints a secret shows it.
+- **Health-probe output is not env-masked**, like `homelab_logs`: only the
+  scrub above applies to it, so a probe command that prints a secret no
+  `secrets/` file holds shows it.
 - **Errors:** `not_found`, `ambiguous`, `unknown_node`, `forbidden_by_grant`
   (`op` `container.inspect`), `unreachable`, `denied`, `helper`, and
   `unsupported_operation` from a node whose helper does not serve
@@ -1459,8 +1474,11 @@ asks no approval.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
 Of the file tools only `homelab_file_remove` (for a file and a directory
-alike) carries the client-enforced approval flag (see the Conventions section above, which
-lists every tool that does).
+alike) is an `always` tool. A grant's tool list carries its approval flag by
+default (the grant's `approval` maps can change that); an operator's never
+does, since the tool finds reasons of its own and the server asks for its
+`always` reason with them (§Conventions, *Approval*, which lists every tool
+of each mode).
 
 **Owner, group and mode.** Wherever a tool takes them, they are checked before
 anything touches a node, and anything else is `invalid_input`:
@@ -1937,7 +1955,7 @@ the secrets without ever seeing a value. Every caller, each in its scope.
   fingerprint is an open question with the owner; none is provided. A
   service with no secret directory lists empty; an entry whose name is not
   UTF-8 is left out.
-- **Grantable** (`secret.list`) on a `project` or `root` rule; a tenant lists
+- **Grantable** (`secret.list`) on a `project`, `root` or `node` rule; a tenant lists
   only its projects' secrets (the helper confines `secret.list` too).
 - **Errors:** target resolution (`not_found`, `ambiguous`, `unknown_node`,
   `unreachable`), `forbidden_by_grant`, `helper`.
@@ -2026,7 +2044,7 @@ Conventions section and DESIGN.md.
 Resolve a 1Password reference and report what it is, **without writing
 anything**: the dry run to make before `homelab_secret_set`. It exists so an
 admin session learns that a reference resolves (and that the value suits the
-key and transform of the set to come) before it spends a flagged
+key and transform of the set to come) before it spends a
 `homelab_secret_set` approval on a write that was going to fail. No approval
 flag, no `reason`, no changelog entry. Tier: base.
 
@@ -2085,7 +2103,8 @@ row or the changelog.
   `reason?`, `changelog?` (as for `homelab_file_edit`). An unknown argument is
   refused.
 - **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule.
-  Policy `require_reason` defaults to true.
+  A grant's call needs a `reason` (§Conventions); an operator's only where
+  `server.yaml` sets `require_reason` for the op or project.
 - A new whole secret is created `0400` in the project's `secrets/` (created
   `0700` when missing), owned as that directory is; a new env file is created
   `0600`, holding `KEY='value'`. Both alphabets are values an env file holds
@@ -2141,9 +2160,9 @@ already holds.
 - **Grantable** (`secret.copy`), on a `project` or `root` rule covering the
   source's project **and** one covering the destination's: each service is
   resolved and authorized on its own, and either one out of scope is the
-  uniform `forbidden_by_grant`. A `node` rule may not list it. Policy
-  `require_reason` defaults to true, and a per-project override of either
-  side applies.
+  uniform `forbidden_by_grant`. A `node` rule may not list it. A grant's
+  call needs a `reason` (§Conventions); for an operator, `require_reason`
+  defaults to false, and a per-project override of either side applies.
 - One lock session holds both projects' locks; the pre-write snapshot is of
   the destination. The destination is written as `homelab_secret_generate`
   writes (modes, `replace`, `conflict` `exists`).
@@ -3168,8 +3187,25 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   the project's rule, a container rule for the container the call resolved,
   narrowed to that container's service), plus the server's `shared` set for
   the node (§Configuration, *Per-operation policy*); a rule on another
-  project adds nothing. Two rules naming different `image`s for one project
-  allow neither. `exec_privileged: true` on a rule listing `docker.exec` or
+  project adds nothing. An allowance holds one `image`, so a spec in which
+  two rules that can apply to one service of one project name different
+  `image`s is refused (`allowance_image_conflict`: `index` is the later
+  rule, 0-based in `allow`, and the message names the earlier one too).
+  Two rules can apply to one service when both are on one node, their targets can cover one project (a
+  node rule covers every project on its node; root rules with the same
+  `root`; a root rule and a project rule in that root or with no `root`;
+  project rules with the same `project` and compatible roots; a container
+  rule meets any rule on its node), and they add to the same part of the
+  allowance (neither names `services`; both name `services` and the lists
+  share one; a container rule and a rule naming `services`; any two
+  container rules, whose containers may run one service). A rule naming
+  `services` and one without do not meet. The check is made on a spec being
+  created, replaced or patched; a stored grant is not checked again and
+  still loads. Its run time fails closed: of two such rules, the earlier
+  one's allowance and pin hold and the later one's adds nothing to the
+  service (a union without a pin would admit the allowance's items for any
+  image).
+  `exec_privileged: true` on a rule listing `docker.exec` or
   `compose.oneshot` lets those ops reach a privileged container (default
   `false`); on any other rule it is `exec_privileged_unused`. Each of these
   is omitted from the stored spec when unset, so a spec written without them
@@ -3222,9 +3258,10 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
   `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
   `allowance_target_mismatch`, `allowance_services_on_container`,
-  `allowance_empty`, `exec_privileged_unused` for one the spec checks
-  refuse; `secret_mounts_required` for the bind check; `malformed` for
-  a label or id), and `index` when it names a rule (0-based, in `allow`).
+  `allowance_empty`, `allowance_image_conflict`, `exec_privileged_unused`
+  for one the spec checks refuse; `secret_mounts_required` for the bind
+  check; `malformed` for a label or id), and `index` when it names a rule
+  (0-based, in `allow`).
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_list`
@@ -3553,10 +3590,11 @@ scheduler (the engine powering `hlctrl compose`), which sends `compose.run`
 (and, for a `rebuild` with build options, `compose.build` before it) to
 the node's helper, and both fixed-shape: a bounded `operation` — no per-container verbs, no passthrough. The destructive
 verbs are split into their own tool, `homelab_compose_remove` (`down`, `rm`,
-`rmi`), so they alone carry the client-enforced
-approval flag — Claude Code's permission rules match tool names only, so
-`down` and `restart` sharing one tool would mean sharing one approval
-treatment.
+`rmi`), so they alone are an `always` tool: an operator's call of them
+always asks (with any other reason the call finds, in one prompt), and a
+grant's tool list flags them by default — Claude Code's permission rules
+match tool names only, so `down` and `restart` sharing one tool would mean
+sharing one approval treatment.
 
 ### `homelab_compose`
 
@@ -3822,12 +3860,14 @@ the tag. Any of these refuses the operation before compose runs.
   (§Conventions, *Content approval*); declined, nothing runs
   (`approval_declined`). `start` and `restart` run the containers that exist
   and deploy nothing new: they ask nothing, and neither they nor the helper
-  record anything in the baseline. The run itself records its render in the
-  baseline; the approved items are then added on top (`compose.baseline_add`,
-  which also covers a profiled service the run did not enable), and the
-  success body carries `baseline` (`{"added", "created"}` or `{"error"}`).
-  `stop`, `kill` and `pull` render nothing. A tenant's run is judged by the
-  helper alone.
+  record anything in the baseline. An operator's `up` or `rebuild` (admin)
+  records in the baseline the items of the services it deploys; the approved
+  items are then added on top (`compose.baseline_add`, which also covers a
+  profiled service the run did not enable), and the success body carries
+  `baseline` (`{"added", "created"}` or `{"error"}`) when something was
+  asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
+  by the helper alone and never grows the baseline: it narrows it to what
+  the current render still holds.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
@@ -3965,7 +4005,7 @@ again (§Conventions, *Content approval*). Never writes.
 Take down a service's compose project, or remove its containers or its
 containers and images, through its node's helper. Shares its implementation with `homelab_compose`
 (same target resolution, lock handling, progress notifications, auto-changelog and error shapes above)
-except for its verbs and its approval flag. The helper locates the project's
+except for its verbs and its approval mode (`always`). The helper locates the project's
 compose files and runs `docker compose`.
 
 - **Args:**
@@ -4009,7 +4049,7 @@ compose files and runs `docker compose`.
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks
-  for no confirmation: approval is the tool's approval flag, on the MCP edge.
+  for no confirmation: approval is the MCP edge's (the CLI is the admin).
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested.
@@ -4416,7 +4456,7 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   property's rule — sizes are plain decimal bytes, `none` where the property
   takes it, `sharenfs` as in `homelab_dataset_set`), `reason?`.
 - **Properties by role.** Every value is checked by that property's rule.
-  - *Admin* (an OAuth operator session, the CLI): the set above, and what
+  - *Admin* (an operator session, the CLI): the set above, and what
     `homelab_dataset_set` lets the owner set: a `dredge:*` property (a
     `dredge:ttl` is a retention such as `30d`), `readonly`, `canmount`,
     `snapdir`, `copies`, `sync`, `primarycache`, `volsize`, and the owner's
@@ -4435,8 +4475,10 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   - *Grant (tenant):* an admin-only native property is `invalid_input` and a
     `dredge:` property is `forbidden_by_grant` (`fs-dredge` reaps `pre-`
     snapshots by `dredge:ttl`; the helper itself answers a tenant's `dredge:`
-    property `denied`, `rule: reserved_property`); `sharenfs` takes the
-    grant's grammar of `homelab_dataset_set`. A grant is never asked.
+    property `denied`, `rule: reserved_property`); `sharenfs` is an
+    operator's alone (`forbidden_by_grant`, below; the helper keeps a
+    tenant's strict grammar of `homelab_dataset_set` behind it). A grant is
+    never asked.
   - *Every caller:* a mountpoint, given or inherited, where the helper's own
     files are is `denied` with `rule: helper_integrity` (the mountpoint is
     checked as a mutation of that path). A mountpoint that already exists
@@ -4475,7 +4517,7 @@ node.
   `false`), `reason?` — `prop` one of the properties `homelab_dataset_create`
   takes (`sharenfs` included), `value` checked by its rule and required
   unless `inherit` is true.
-- The owner (an OAuth operator session, the CLI) may also name, behind this
+- The owner (an operator session, the CLI) may also name, behind this
   tool's approval: a `dredge:*` property (a `dredge:ttl` value is a retention,
   1 to 6 digits and one unit of `s`, `m`, `h`, `d`, `w` or `y`, e.g. `30d`);
   `mountpoint` (`none`, `legacy`, or a normalized absolute path that must lie
@@ -5217,7 +5259,8 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
 - Mode `dynamic` by default (§Conventions, *Approval*): it carries no
   `_meta["anthropic/requiresUserInteraction"]` flag, and a grant's `approval`
   map can set it for that grant (`"homelab_docker_exec": "required"`). Tier:
-  write. Policy key `docker.exec`, with `require_reason = true` by default; the
+  write. Policy key `docker.exec` (`require_reason` false by default for an
+  operator; a grant always needs a `reason`); the
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
@@ -5465,8 +5508,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   `homelab_docker_exec` meets, §Conventions *Approval*), in one request. After an
   approved run with new items the body carries `baseline`. A grant is
   never asked. Tier: write. Policy key
-  `compose.oneshot`, `require_reason = true` by
-  default, resolved for the resolved project after resolution.
+  `compose.oneshot` (`require_reason` false by default for an operator; a
+  grant always needs a `reason`), resolved for the resolved project after resolution.
 - **Grants.** Grantable on a project or root target only: a container rule
   never covers it (the run creates a container no rule names), and a node rule
   listing `compose.oneshot` is refused when a spec is created or replaced (a
@@ -5599,10 +5642,9 @@ A grant's change needs a reason whatever this file says (§Conventions, *A
 grant's changes are always recorded*).
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
-  else `reason_required`. This is the only thing the policy engine governs;
-  approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on specific tools and is not configurable
-  through this file — see the Conventions section and DESIGN.md.
+  else `reason_required`. Approval (whether the owner is asked before an
+  operator's call runs) is not part of this resolution: it is the file's
+  separate `approval` section, below (§Conventions, *Approval*).
 - **`require_reason` is enforced on** every file, dir, secret, compose,
   dataset (except `dataset.list`, `dataset.diff` and
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
@@ -5672,7 +5714,7 @@ grant's changes are always recorded*).
 
   approval:
     gate:
-      clients: {claude-code-headless: approve_tool}
+      clients: {agent-sandbox-dbm: none}
   ```
 
 - **`shared`: what every grant may use outside its projects.** Optional:
@@ -6691,6 +6733,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_inspect` | `container.inspect` | container | yes |
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
+| `homelab_compose_baseline` | `compose.baseline` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
 | `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |

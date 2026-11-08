@@ -8,11 +8,13 @@ binds. There are two callers:
   Mounting host paths, attaching to shared networks, adding capabilities, devices or host
   networking and running elevated services are normal admin actions: they need no
   node-policy entry and no grant. A compose refusal an admin meets is the **floor**, what
-  no caller gets past (a path that cannot be resolved, interpolation from `secrets/`, a
-  broken `network_mode: service:` chain); a file-tool refusal is a host-safety floor or
-  the node's path layout (`fs.*`). Fix the compose file or choose another path. Anything
-  short of the floor is admitted, or asked for approval; the owner never has to edit node
-  policy to get past a refusal.
+  no caller gets past (a path that cannot be resolved, interpolation from another
+  directory's `secrets/`, a broken `network_mode: service:` chain); a file-tool refusal is
+  a host-safety floor or the node's path layout (`fs.*`). Fix the compose file or choose
+  another path. Anything short of the floor is admitted, or asked for approval; the owner
+  never has to edit node policy to get past a refusal.
+  An operator client the owner configured as trusted automation (approval gate `none`)
+  is an admin that is never asked: see the approval paragraph under **principles**.
 - **Tenant**: a grant token (`hlg_`), working on the projects its grant names. Inside them
   it may do everything. Outside them it is contained: whatever its project reaches beyond
   its own directory, networks and volumes is refused unless the grant's allowance admits
@@ -46,13 +48,18 @@ server's `shared` set (`server.yaml`); the owner changes both.
 - A refusal lists every violation at once and runs nothing. Read all of them, fix all of
   them, then retry once.
 - In an operator (admin) session the server may ask the user to approve a call before it
-  runs: every call of a destructive tool, an exec into a privileged container, a compose
-  change that adds something new outside the project (**compose-operations**), a change
-  of a policy root's own attributes, and a change of a host file outside every root. The
-  client shows the question, or the call answers `approval_required`: then call
-  `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given (the
-  summary is several lines of plain text, a diff among them: pass every line and every
-  space unchanged), and the user approves that call. If `homelab_approve` answers
+  runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
+  `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
+  destroy, sanoid changes, image prune, helper update, grant create, update, extend and
+  revoke), and on the other tools only when a trigger fires: a compose change that adds
+  something new outside the project (**compose-operations**), an exec or one-shot into a
+  privileged container, a call on the server's own project, a change of a policy root's
+  own attributes, a change of a host file outside every root, a secret delete, a dataset
+  create with a property a tenant could not set. The owner's `server.yaml` can change any
+  of these. The client shows the question, or the call answers `approval_required`: then
+  call `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given
+  (the summary is several lines of plain text, a diff among them: pass every line and
+  every space unchanged), and the user approves that call. If `homelab_approve` answers
   `approval_mismatch` with a `data.summary`, your copy differed: call `homelab_approve`
   again with `data.approval_id` and `data.summary` of that answer, exactly as given, never
   a summary you edited. After the third mismatch the held call is discarded
@@ -62,8 +69,15 @@ server's `shared` set (`server.yaml`); the owner changes both.
   approval gate can ask in this session (`approval.gate.unavailable.dynamic: allow`, or
   `.always` for an `always` tool): tell the user what ran. By default an `always` tool
   (dataset destroy or rollback, snapshot destroy, grant create, helper update, ...) is
-  refused `approval_unavailable` in such a session instead. A grant (tenant) session is never asked; what it may not do is refused
-  instead.
+  refused `approval_unavailable` in such a session instead.
+- **Trusted automation** is an authenticated operator client (an OAuth client of the
+  client-credentials kind, or the static token) whose approval gate the owner set to
+  `none`. It is an admin that is asked nothing: every call that would ask runs, the audit
+  log records each would-be ask as `approved_upstream`, and the compose items it adds join
+  the project's baseline as approved. It has no `homelab_approve`. Nothing a session says
+  about itself selects it. A headless operator client otherwise has no way to answer a
+  question, and its flagged call is denied by the client.
+- A grant (tenant) session is never asked; what it may not do is refused instead.
 
 ## layout
 
@@ -228,7 +242,11 @@ For a tenant:
   large for it, run `pull` first, or ask the owner to raise the budget. The pin is a
   helper-owned `-f` override; a container's `config_files` label (`compose_path`) still
   shows the project's real files only. Do not change the image of a pinned service; ask
-  the owner.
+  the owner. A grant holds one image per service: it is refused when it is created, replaced
+  or patched if two of its rules that can apply to the same service of a project name
+  different images (`allowance_image_conflict`); a stored grant still loads. Two container
+  rules for different containers of one service that name different images admit neither
+  image for that service.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no allowance field
   admits it.
@@ -270,7 +288,8 @@ name, judged here.
   line of an env file, after a `pre-` snapshot under the project lock; that snapshot is
   the only way back. Delete the delivery in the compose file first (or with it), then
   recreate the service. A missing secret or key is `not_found`.
-  - **Admin session:** every delete asks the user first; nothing else needs setting up.
+  - **Admin session:** every delete asks the user first by default (the owner's
+    `approval.triggers.secret_delete`); nothing else needs setting up.
   - **Tenant (grant token):** a delete runs unasked inside the projects the grant
     covers, and is `forbidden_by_grant` anywhere else.
 - **Admin session: check, then set, then wire.** Before `homelab_secret_set`, call
@@ -302,8 +321,14 @@ name, judged here.
     the tools write are always single-quoted.
   - An existing secret or key is refused (`conflict`, reason `exists`) unless
     `replace` is true. Then deliver the secret as below and recreate the service.
+  - **Admin session:** neither asks unless the project is the server's own
+    (**compose-operations**); `homelab_secret_set` always asks. **Tenant (grant token):**
+    both run unasked inside the grant's projects (a copy needs both projects).
 - `homelab_secret_wire` delivers a secret without you writing YAML: it edits the compose
   file, keeping its comments and layout, and never puts a value in it.
+  - `compose_service` names the compose service to deliver to (optional when the file
+    defines one service); `file` names one of the project's compose files (default: the
+    main one).
   - `file_var` `VAR` with `name`: the service's `secrets: [name]`, a top-level
     `secrets.name.file: ./secrets/name`, and `VAR_FILE: /run/secrets/name` (give `VAR`
     without `_FILE`, e.g. `POSTGRES_PASSWORD`). Use it when the image reads `*_FILE`.
@@ -313,8 +338,11 @@ name, judged here.
     also sets directly, or an edit that would change anything else is `invalid_input`:
     edit the file by hand then. It writes like `homelab_file_edit` (lock, `pre-`
     snapshot, compare-and-swap); recreate the service afterwards.
-  - **Admin session:** it asks only when the project already renders something new, as
-    any compose write does. **Tenant (grant token):** inside the grant's projects only.
+  - **Admin session:** it asks only when the project already renders something new that
+    nothing established, or the project is the server's own (**compose-operations**), as
+    any compose write does. **Tenant (grant token):** inside the grant's projects only;
+    the edit is refused as any compose write is when the render holds an item the grant
+    does not admit.
 - Deliver a secret to a container with, in order of preference:
   1. A top-level `secrets:` entry with `file: ./secrets/<name>`, mounted at
      `/run/secrets/<name>`, and the image's `*_FILE` variable pointing at it
@@ -460,7 +488,8 @@ name, judged here.
     service or root form.
 - An admin reads inside the roots without an `allow_paths` entry: anywhere beneath a
   root that `block_paths` and the floor leave open. A tenant reads only what
-  `allow_paths` admits. Writes need an `allow_paths` entry for every caller.
+  `allow_paths` admits. Writes inside the roots need an `allow_paths` entry for every
+  caller; an admin's absolute path outside them needs none (its write asks instead).
 - An admin can read past versions of a file through its filesystem's snapshot
   directory: `<dataset mountpoint>/.zfs/snapshot/<snapshot>/<path>` for ZFS (the
   `pre-` snapshots a file write takes included), `<dir>/.snapshots/<name>/<path>` for
@@ -475,7 +504,11 @@ name, judged here.
   projects root a path in no project still takes its top-level directory's lock; in a
   root that holds no projects a write takes no lock.
 - `homelab_file_write` needs `read_sha256` when the file exists and rejects it when
-  the file is new. A mismatch is `stale_read`: read again and redo the edit.
+  the file is new. A mismatch is `stale_read`: read again and redo the edit. When an
+  admin's write asks the user, the `owner`, `group` and `mode` passed with it are listed
+  in the question as `chown` and `chmod` lines.
+- A file whose read was scrubbed of a secret value cannot be the base of a write
+  (`scrubbed_file`, see **secrets**), whichever caller read it.
 - In `homelab_file_edit` each `old` string must match exactly once, or set
   `replace_all`.
 - Every write takes the project lock (waits up to 5 s, else `locked`; none in a root
@@ -612,11 +645,14 @@ name, judged here.
   - **admin:** a compose operation, exec, one-shot, secret write or file change on it
     asks the user for approval. A lifecycle verb (`up`, `start`, `stop`, `restart`,
     `rebuild`, `kill`, `rm`, `down`, `rmi`) that touches the server's own service is
-    refused, and so is every lifecycle verb on the project when the server does not know
-    which service is its own: the server would stop itself mid-call. The user redeploys
-    it with `hlctrl compose` from a workstation. `pull` asks.
-  - **tenant:** nothing reaches it; the refusal is final.
-  - **both:** its `secrets/` cannot be read.
+    refused (`self_target`): a verb on the whole project (no `services`; `down` and `rmi`
+    always are), one that names that service, or `up`, `start` or `rebuild` of a service
+    that depends on it. So is every lifecycle verb on the project when the server does not
+    know which service is its own (`HLCTRL_MCP_SELF_SERVICE` unset): the server would stop
+    itself mid-call. The user redeploys it with `hlctrl compose` from a workstation. A
+    lifecycle verb that touches only other services of the project asks, and so does `pull`.
+  - **tenant:** nothing reaches it (`self_target`); the refusal is final.
+  - **both:** its `secrets/` cannot be read (`self_target`).
 - For why something is down, look before changing anything.
 
 ### The baseline
@@ -660,7 +696,9 @@ a tenant's runs with it.
     `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
     `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`,
     `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id`;
-    ...), the baseline holds only while the service's definition is unchanged
+    a writable bind under `docker/system`; a write-tier socket proxy; a volume of a block
+    or overlay type; `use_api_socket`, `build.privileged`, shared bind propagation and a
+    writable recursive bind), the baseline holds only while the service's definition is unchanged
     apart from its image tag: changing its `command`, `entrypoint`, `user`,
     `environment`, mounts or anything else, or building its image, loses the item
     (refused as `capability:privileged`, ...), and restoring the definition does not
@@ -682,11 +720,13 @@ a tenant's runs with it.
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
     `:ro`.
   - **A project the owner never ran through the tools** starts from its running
-    containers: the first run of yours records what they show (mounts, networks,
-    capabilities, namespaces, devices, security options, logging, groups), but no
-    elevated item, not the project's network or volume definitions and no key the check
-    does not judge. A stopped container records nothing. An elevated item is the status
-    quo only once an admin `up` recorded it: until then it is refused like a new one.
+    containers: the first run of yours records the non-elevated items they show (mounts,
+    networks, capabilities, security options, logging, groups), but no elevated item (a
+    container's `privileged`, host namespaces, devices and the rest of the list above are
+    left out, because a container does not show the definition it was started from), not
+    the project's network or volume definitions and no key the check does not judge. A
+    stopped container records nothing. An elevated item is the status quo only once an
+    admin `up` recorded it: until then it is refused like a new one.
   - **To see it:** every report and refusal says `baseline` for an item it holds, and
     `homelab_compose_baseline` (`hlctrl compose-baseline`) returns the whole record per
     service, with each item marked `elevated` when it is root on the host or reaches it
@@ -717,6 +757,8 @@ document that explains it.
 |---|---|---|---|
 | `helper` / `bind_denied` | The compose check refused the compose file. `data.violations` lists `service`, `kind`, `path`, `rule`, and for an out-of-scope item a tenant was refused, `item`. | Only the floor reaches an admin (`invalid_path`, `secrets_interpolation` from another directory's `secrets/`, a broken `network_mode: service:` chain): fix the file. | Fix every listed mount per **bind-mounts** and every `capability` entry per **capabilities**. An item the project needs outside its scope is the owner's to admit: ask for the allowance field the hint names. |
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
+| `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
+| `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
@@ -735,7 +777,7 @@ document that explains it.
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
-| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
+| `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits

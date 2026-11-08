@@ -13,7 +13,8 @@ catalogue, approval, reversibility) and `decisions/node-privileged-helper.md`
 
 MCP tools and `hlctrl` commands (`file-list`, `file-read`, `file-edit`,
 `file-write`, `file-attrs`, `file-remove`, `file-rename`, `dir-create`,
-`dir-remove`, `secret-list`, `secret-set`) over the same core functions, to
+`dir-remove`, `secret-list`, `secret-set`, `secret-check`, `secret-generate`,
+`secret-copy`, `secret-delete`, `secret-wire`) over the same core functions, to
 list, read, and edit files under each project's root on a node (a `projects = true` root of its policy): compose files, `.env`, and config that
 services expect to be managed by file edits (Traefik file provider, homepage).
 Docker secrets are writable by reference and never readable. Config files that
@@ -35,7 +36,7 @@ and, for an admin, a host file outside the roots, named one of three ways:
   node's helper reports; the `compose` and `env` keywords need a service.
 - **By absolute path (admin only).** `node` alone and an absolute path in
   its one spelling (`hlctrl_priv::proto::types::FsAbsPath`; the wire form
-  `{"abs"}`, §2). A grant is refused before anything is resolved, and the
+  `{"abs"}`). A grant is refused before anything is resolved, and the
   helper refuses a tenant's (`abs_path`). A path at or beneath a policy root
   is resolved as that root's path, with everything the root form implies.
   Any other path is a host file: an admin reads and lists it outright; every
@@ -75,8 +76,11 @@ Out of scope:
 - **Allow-list:** the root the project lives in, as the helper reports it (a node can have
   several), or the root a root-addressed call names, narrowed by the node
   policy's `fs` mapping (`allow_paths`). A tenant's reads and every caller's
-  writes need an `allow_paths` entry; an admin's read anywhere inside the
-  roots does not (`block_paths` and the floor still apply to it).
+  writes inside the roots need an `allow_paths` entry; an admin's read anywhere inside the
+  roots does not (`block_paths` and the floor still apply to it). An admin's absolute
+  path outside every root needs no entry for a read or a write: `allow_paths` scopes the
+  roots, and the approval of a write stands in for one (§7). `block_paths` and the floor
+  bind it there as well.
 - **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
@@ -121,7 +125,9 @@ path of §5 with its content gate (§7).
 
 Compiled into the guard's floor; they apply to every tool, every operation and
 every caller role alike, admin and tenant, except the secret tools' own entry
-points (`homelab_secret_list`, `homelab_secret_set`). The controller applies
+points (the `homelab_secret_*` tools, which reach `secrets/` through the helper's
+`secret.*` ops). The floor is the one place the roles meet: nothing below it is lifted for
+the admin, and the admin's other relaxations (§1, §7) never reach it. The controller applies
 the path rules with the helper's own functions (`hlctrl_priv::floor`), so the
 two match on case and depth; content is the helper's alone to judge:
 
@@ -153,12 +159,22 @@ two match on case and depth; content is the helper's alone to judge:
   a redaction — would miss it. This one also applies in the secret tools' own
   entry points.
 - dockerd's own tree, `/**/docker/system/**` (`docker_system`).
+- the kernel's pseudo-filesystems and device nodes, `/proc/**`, `/sys/**` and `/dev/**`
+  (`pseudo_fs`): a read there can have side effects or block the helper. Refused for
+  every op and every caller.
+- the helper's own files (`helper_integrity`): its binary and install directory, the node
+  policy and its directory, the config clone, `/var/lib/hlctrl-priv`, the packaged units,
+  socket, tmpfiles entry and sshd drop-in, the `hlctrl` login's `authorized_keys` and the
+  helper's credentials, and any directory above them. They change only through the config
+  repo and `helper.update`.
 
-The last two are split by role, unlike the rest: **writes are refused for
-every caller** (a `mkdir`/`rmdir` under `.zfs/snapshot` creates or destroys a
-snapshot; `docker/system` is dockerd's live layer store), and **reads are
-refused for a tenant only**. An admin reads, stats and lists inside a
-snapshot directory and `docker/system`; a tenant's listing hides such
+The snapshot, `docker/system` and `helper_integrity` rules are split by role, unlike the
+rest: **writes are refused for every caller** (a `mkdir`/`rmdir` under `.zfs/snapshot`
+creates or destroys a snapshot; `docker/system` is dockerd's live layer store; the
+helper's files decide what the helper may do), whatever approved the call, and **reads
+are refused for a tenant only**. An admin reads, stats and lists inside a snapshot
+directory, `docker/system` and the helper's own files (its credentials excepted, which
+are write-only for an admin as a secret by name); a tenant's listing hides such
 entries. Every other rule still judges an admin's read there: a file under
 `.zfs/snapshot/<s>/<project>/secrets/` is `secret_dir`, a `.htpasswd` is
 `secret_name`, a private key is `secret_content`, and a `block_paths` entry
@@ -193,6 +209,18 @@ raw puts the secrets in the transcript. A file matched by a node's
 `fs.redact` rule is instead **served masked**: every secret value is
 replaced by `<redacted>`, and everything else is byte-identical.
 Design record: [`decisions/redacted-files-masked-read-edit.md`](decisions/redacted-files-masked-read-edit.md).
+
+**Roles.** Redaction binds the admin and the tenant alike: the masked view is the only
+view of a redacted file that any tool returns, in every addressing form (service, root
+and an admin's absolute path), and the CLI has no raw-read flag. The roles differ in
+which files they reach, not in what they see of a redacted one. A tenant reaches a file
+only inside its grant's projects and where `allow_paths` admits a read (§2); an admin
+reads anywhere inside the roots, a snapshot copy of the file included (§3.2). The rules
+themselves are node policy (`fs.redact`, changed by the owner in the config repo), and
+no tool, for either role, adds or changes one. Both roles edit through the masked view
+under the same refusals (below); a tenant's edit also needs its grant to cover the
+project and a `reason`, while an admin's asks nothing for a redacted file as such (the
+file tools' triggers of §7 still apply).
 
 **Precedence.** Redaction sits behind the path guard and the §3.2 path floor
 (`read_denied`): a redact rule on a path under `secrets/` or matching the
@@ -638,6 +666,23 @@ The dry run of `homelab_secret_set`: admin sessions only, not grantable
 - An admin session checks, then sets, then delivers the secret to the
   container through the service's compose file.
 
+### `homelab_secret_wire`
+
+Deliver an existing secret to a compose service with no value in the compose file
+(§3.1). Mode `dynamic`; grantable on a project or root rule, never a node rule.
+
+- **Args:** `service`, `node?`, `compose_service?` (optional when the file defines one
+  service), `file?` (one of the project's compose files; default the main one), and
+  either `env_file` (`NAME.env`) or `file_var` with `name`; `reason?`, `changelog?`.
+- The secret must exist (`not_found`). A repeat call changes nothing
+  (`changed: false`). Anything the textual edit cannot do alone (flow style, anchors,
+  several documents, a variable the service also sets directly) is `invalid_input`.
+- It writes through §5 as `homelab_file_edit` does, with the content gate and approval of
+  §7: an admin is asked only when the project already renders something new that nothing
+  established, or is the server's own; a tenant is refused as any compose write is when
+  the render holds an item its grant does not admit. A file whose read was scrubbed is
+  no base for it (`scrubbed_file`, §3.6).
+
 ---
 
 ## 5. Write mechanics
@@ -648,8 +693,9 @@ the same code):
 
 1. Check `require_reason` for the operation and reject a missing `reason` before
    anything else runs; this is server-enforced (policy.rs). Approval for the
-   operations that need it (§7) is enforced by the MCP client, not the server.
-   Arguments become typed values here: `owner` and `group` must be 1–32
+   operations that need it (§7) is asked by the server, for an admin only, once the call
+   has resolved its target and, for a compose file, rendered the candidate, and before
+   the lock is taken or anything is written; a grant is never asked. Arguments become typed values here: `owner` and `group` must be 1–32
    characters of `[A-Za-z0-9._-]` not starting with `-` or `.` (no colon,
    whitespace or wildcard) or a numeric id that fits a `u32`, and `mode` three or
    four octal digits no higher than `2777` — setgid allowed (the helper refuses
@@ -787,17 +833,30 @@ Approval of an admin (operator) call is decided by the server and asked
 through the session's gate; a grant is never asked (`DESIGN.md` §6.2,
 `docs/TOOLS.md` Conventions, *Approval*). Each tool has a mode from
 `server.yaml` `approval.tools`: `always` (by default `homelab_compose_remove`,
-`homelab_secret_set`, `homelab_file_remove`, the dataset, snapshot and sanoid
-changes, `homelab_docker_image_prune`, `homelab_helper_update` and the four
-grant administration tools), `dynamic` (the file writes and edits, compose,
-exec and the secret generate and copy, which ask when a trigger fires) or
-`never`.
+`homelab_secret_set`, `homelab_file_remove`, the dataset set, share, destroy and
+rollback, snapshot destroy and sanoid changes, `homelab_docker_image_prune`,
+`homelab_helper_update` and the four grant administration tools), `dynamic` (the
+file writes, edits, attribute changes and renames, compose and its one-shots, exec,
+dataset create and the secret generate, copy, delete and wire, which ask when a trigger
+fires) or `never` (the reads, `homelab_secret_list` and `homelab_secret_check`
+among them). The gate that asks (form elicitation, `homelab_approve`, or none)
+is chosen per session and, for a client that honours the flag, per ask
+(`docs/TOOLS.md` Conventions, *Approval*).
 
-- **The flag.** An `always` tool carries
-  `_meta["anthropic/requiresUserInteraction"]: true`, and is not gated by the
-  server, in a session whose client asks on it (interactive Claude Code);
+- **The flag.** An `always` tool that has no trigger of its own (the dataset,
+  snapshot and sanoid changes, image prune, helper update and the grant tools)
+  carries `_meta["anthropic/requiresUserInteraction"]: true`, and is not gated by
+  the server, in a session whose client asks on it (interactive Claude Code);
   elsewhere the server asks itself, by form elicitation or by
-  `approval_required` and `homelab_approve`.
+  `approval_required` and `homelab_approve`. A tool whose call can find a reason
+  of its own (`homelab_file_remove` and `homelab_secret_set` among them) never
+  carries the flag: the server asks once, its `always` reason and the triggers
+  together, so the client's prompt never comes beside the server's.
+- **Trusted automation.** An authenticated operator client (client credentials, or the
+  static token) whose gate the owner set to `none` is an admin that is asked nothing:
+  every call that would ask runs, with an audit row `approved_upstream`, and the compose
+  items it adds join the baseline as approved. It is never selected by the client's
+  self-declared name or by a grant.
 - **`root_itself`.** `homelab_file_attrs` on a policy root itself asks an
   admin (trigger `root_itself`; `never` lets it run unasked): a root's owner
   and mode decide who reaches everything under it. A tenant is refused it.
@@ -805,7 +864,14 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   (the absolute form) asks an admin: a write, edit, attrs, remove,
   directory create or remove, or rename, once per call for every such path
   (`never` lets it run unasked). A read or listing never asks. The CLI asks
-  nothing, as for every approval.
+  nothing, as for every approval. A tenant has no such form (§1).
+- **What the question shows.** A write's or edit's question lists the target, the reasons it asks
+  and, in its detail (and the gist), the `owner`, `group` and `mode` passed with the write
+  as `chown [owner][:group]` and `chmod <mode>` lines, each only when set, so the
+  approval covers the attribute change as well as the content.
+- **`self_target`.** A file change inside this server's own compose project asks an admin
+  (trigger `self_target`: its files decide what the server runs with); a grant is refused
+  (`self_target`). Its `secrets/` is read by no one (`self_target`).
 - **`secret_delete`.** Every `homelab_secret_delete` asks an admin (`never`
   lets it run unasked): the value is gone once deleted, and only the `pre-`
   snapshot brings it back. A tenant deletes within its grant unasked; the CLI
@@ -820,7 +886,8 @@ exec and the secret generate and copy, which ask when a trigger fires) or
   baseline (`compose.baseline_add`, the response's `baseline`). A tenant's
   write is refused by the render's `refusals` (`bind_denied`) instead. Other
   files compose reads (`.env`, `env_file`, `include`, `extends`) are not
-  rendered at write time; the next `up` asks about them.
+  rendered at write time; the next `up` asks about them. `homelab_secret_wire` writes
+  through the same path and the same triggers (§3.1).
 - **`require_reason` is separate and server-enforced.** No op requires a
   `reason` from an admin by default; an op `server.yaml` opts in does, and a
   grant's change always does, checked before anything else runs,

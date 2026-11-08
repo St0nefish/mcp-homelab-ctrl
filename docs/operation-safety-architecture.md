@@ -13,15 +13,42 @@ those pieces implement.
 
 ## 1. Threat model
 
-The actor designed against is a **capable, well-intentioned agent that can be
-wrong**: it misreads an instruction and targets the wrong object, takes a
-destructive action to verify a code path, or is steered by content it read.
+There are two callers, and the controls differ by caller (the model is stated in
+`CLAUDE.md`, *Who This Tool Serves*; the design record is
+`docs/decisions/two-caller-roles.md`):
+
+- **Admin** (first-class): the owner's interactive OAuth operator sessions and
+  the `hlctrl` CLI (always admin). The tool exists to give the owner better
+  sysadmin control than ssh does, so the baseline is ssh as root: an admin is
+  refused only the **floor** (§7.1, §8.2, §8.5 class Keep), the host-safety
+  rules that bind every caller. Everything else is allowed; the risky part of
+  it asks the owner once (§6) and is then remembered in the project baseline
+  (§8.7).
+- **Tenant**: a grant token (`hlg_`, described below), for a headless agent such as a
+  devbox working one project unsupervised. Inside its projects it may do
+  anything. Outside them it is contained by its grant's allowance plus the
+  server's `shared` set and the project's baseline (the status-quo ratchet: what
+  the admin set up stays usable, a removed item never returns, nothing new is
+  added beyond the grant). A tenant is never asked: a refusal is final.
+- **Trusted automation**: an authenticated operator OAuth client or the static
+  token whose approval gate is `none` (§6, *Gates*), such as agent-sandbox's
+  `dbm`. It is an admin that asks nothing; every would-be ask is audited
+  `approved_upstream` and its content items join the baseline.
+
+The actor the controls are designed against, for a tenant and for an admin's
+session alike, is a **capable, well-intentioned agent that can be wrong**: it
+misreads an instruction and targets the wrong object, takes a destructive action
+to verify a code path, or is steered by content it read. The tenant's
+containment rules (§8.5, §8.6, §8.7) exist for that caller and never apply to the
+admin.
 
 A deliberately hostile agent is **out of scope**. Controls whose only purpose is
 to stop a hostile insider are not built; controls that stop mistakes becoming
 permanent are the priority. The operator stays in the loop: the tools whose
-effect cannot be undone or that write secrets ask the operator's approval
-(§6), through the session's gate or the client's own flag.
+effect cannot be undone or that write secrets ask the owner's approval
+(§6), through the session's gate or the client's own flag. Where this document
+says a rule refuses, it names the caller it refuses: `admin`, `tenant`, or the
+floor that binds both.
 
 **The boundary is the closed operation set.** Every operation on a node is a
 typed request to the node helper (`hlctrl-priv`, §2) with a fixed shape. No
@@ -85,7 +112,18 @@ root-equivalent on the node). An **admin** (OAuth operator sessions and the
 `hlctrl` CLI: the owner as sysadmin) is refused only the floor: the
 host-safety floors of §7.1 and §8.2 and the compose findings no caller gets
 past (§8.5, class Keep); every other compose rule admits an admin, and the
-risky part of what it admits is the server's to ask about (§6). A **tenant**
+risky part of what it admits is the server's to ask about (§6). The floor, which
+binds both callers, is: writes that escape through a symlink or hard link, and a
+dataset mountpoint outside the policy roots; any operation on `/proc`, `/sys`
+and `/dev`; writes under `.zfs` and `.snapshots`; mutations of
+`**/docker/system/**`; creating or destroying a pool root; the setuid bit (and
+setgid or sticky on a non-directory); and the helper's own integrity
+(`helper_integrity`: its binary, policy, state, units and credentials, and the
+update signature, peer-uid, config-clone and sanoid-directory trust checks).
+An admin's write to a path outside every policy root (for example
+`/etc/nginx`) is not floor: it asks the owner (trigger `write_outside_roots`,
+§6), and an admin's read outside the roots is allowed except where the floor
+refuses it. A **tenant**
 (a grant token) is contained to its projects: the compose rules refuse
 whatever its project reaches outside its own directory, secrets, networks and
 volumes unless its allowance admits the item, and what the helper cannot vouch
@@ -219,9 +257,9 @@ Every operation falls in one class. The class is a property of the verb:
 
 | Class | Meaning | Operations |
 |---|---|---|
-| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.session`, `lock.status`, `sanoid.get`, `path.*`, `dir.list`, `file.read`, `secret.env_keys`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps}` |
-| Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy` (the file and secret tools take the snapshot) |
-| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `btrfs.subvolume_create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `sanoid.set`, `sanoid.remove` (the file is replaced atomically; the result and changelog entry carry the before/after section), `compose.run` (all verbs), `compose.build`, `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
+| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.session`, `lock.status`, `sanoid.get`, `path.*`, `dir.list`, `file.read`, `secret.{env_keys,list,scrub}`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df}`, `compose.{discover,locate,config,ps,baseline}` |
+| Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete` (the file and secret tools take the snapshot) |
+| Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `btrfs.subvolume_create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `sanoid.set`, `sanoid.remove` (the file is replaced atomically; the result and changelog entry carry the before/after section), `compose.run` (all verbs), `compose.build`, `compose.baseline_add` (admin only; it adds to the record, which an admin run or the tenant ratchet rewrites), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
 | Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `btrfs.subvolume_delete`, `btrfs.snapshot_delete`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` and `compose.oneshot` (the command's effects in the container, and through its mounts, are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
 `btrfs.snapshot` takes a read-only snapshot and is recoverable by hand.
@@ -346,13 +384,14 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_file_rename` | session: snapshot, `file.rename` | reversible |
 | `homelab_secret_list` | `secret.list` | read |
 | `homelab_secret_set` | session: snapshot, `secret.set` or `secret.env_set`, `file.attrs` | reversible; approval |
+| `homelab_secret_check` | none (the controller resolves the `op://` reference; admin sessions only, §4.2) | read |
 | `homelab_secret_generate` | session: snapshot, `secret.generate`, `file.attrs` | reversible |
 | `homelab_secret_copy` | session holding both projects: snapshot of the destination, `secret.copy`, `file.attrs` | reversible |
 | `homelab_secret_wire` | `compose.locate`, `path.resolve` (the secret exists), `file.read`, `compose.config` of the file as it is and as edited (no new item); then as `homelab_file_edit`: `compose.config{candidate}`, session: snapshot, `compose.config{candidate}` again, `file.write` | reversible |
 | `homelab_secret_delete` | `path.resolve` and, for one key, `secret.env_keys` (it must exist); session: snapshot anchored on the secret, `secret.delete` | reversible (by the snapshot); approval (admin, trigger `secret_delete`) |
-| `homelab_dataset_create` | `zfs.create`; on btrfs `btrfs.subvolume_create` | recoverable by hand |
+| `homelab_dataset_create` | `zfs.create`; on btrfs `btrfs.subvolume_create` | recoverable by hand; approval (admin, trigger `dataset_props`, only when the create gives an admin-only property) |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
-| `homelab_dataset_share` | `zfs.share` | recoverable by hand |
+| `homelab_dataset_share` | `zfs.share` | recoverable by hand; approval |
 | `homelab_sanoid_get` | `zfs.list` (resolution), `sanoid.get` | read |
 | `homelab_sanoid_set`, `homelab_sanoid_remove` | `zfs.list` (resolution), `sanoid.set` / `sanoid.remove`: under the helper's `.sanoid` lock, a compare-and-swap on the file's sha256, a check of the candidate by sanoid itself, an atomic replace; no pre-operation snapshot, no backup file | recoverable by hand (the result and the changelog entry carry the section before and after); approval |
 | `homelab_snapshot_create` | `zfs.snapshot` (a `pre-` snapshot of one dataset, with `hold` also `zfs hold` of it, with `ttl` stamped with that `dredge:ttl`; a pool root is refused by the tool); with `snapshot`: `zfs.snapshots`, `zfs.hold`; on btrfs `btrfs.snapshot` | recoverable by hand |
@@ -377,6 +416,9 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_usage` | none (compiled-in text) | read |
 | `homelab_infra_issue_search` | none (Gitea API) | read |
 | `homelab_infra_issue_file` | none (Gitea API: issue and label create) | write |
+| `homelab_report_status` | none (controller-local; grant callers only) | write |
+| `homelab_approve` | none (replays a held call, §6; listed only in sessions whose gate is `approve_tool`) | not a node action |
+| `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate`, `homelab_audit_list` | none (controller-local state; operator sessions only) | the mutating grant tools are `always` |
 
 The CLI mirrors these (`hlctrl compose`, `file-*`, `dataset-destroy`,
 `lock-status`, `privileges --check`, …) through the same core
@@ -639,7 +681,11 @@ gives one (trigger `dataset_props`); a `dredge:ttl` value must be a TTL.
 
 Approval is **server-decided, for admin calls only** (DESIGN.md §6.2,
 `crates/hlctrl-mcp/src/approval/`). A tenant (grant) call is never asked: it
-is confined by its spec and the helper instead. For an operator, each tool has
+is confined by its spec and the helper instead, and what its allowance does not
+admit is refused. An admin's risky call asks the owner once, never refuses
+(short of the floor); the `hlctrl` CLI is admin and does not go through the
+server's gate. Trusted automation (gate `none`) is an admin session that asks
+nothing, with each would-be ask audited `approved_upstream`. For an operator, each tool has
 a mode from `server.yaml` `approval.tools` over the compiled-in table
 (`approval::DEFAULT_MODES`, held to the registered tools by a test):
 
@@ -759,6 +805,21 @@ as agent-sandbox's `dbm`) asks nothing: the call runs, audited
 `clientInfo.name`. The summary is the server's, built from what the call
 resolved to, with every value quoted and escaped. Every outcome is an audit
 row (op `approval`).
+
+**What the summary shows (`approval/summary.rs`).** The approval covers exactly
+the text the owner saw. New compose items are shown one line each (cut at
+`ITEM_MAX` bytes) within a section cap (`ITEMS_MAX`); items that do not fit,
+non-elevated ones first, leave the request, stay unapproved and are counted in
+a closing line, and an elevated item that cannot be shown refuses the call
+(`approval_unavailable`, reason `too_many_items`) so the change is split. A
+target, command or rule set that would push the whole summary past
+`SUMMARY_MAX` refuses it (`too_large_to_show`). A `homelab_file_write`'s diff is
+cut at `DIFF_LINES` lines or `DIFF_MAX` bytes with the cut stated, and the
+digest covers the whole diff. The owner, group and mode passed with a
+`homelab_file_write` are listed in the summary's detail as a
+`chown <owner>:<group>` and a `chmod <mode>` line. The first three lines carry
+the decision (headline, why it asks, gist), because an elicitation dialog shows
+no more.
 
 **The flag.** An `always` tool carries
 `_meta["anthropic/requiresUserInteraction"]: true`, and the server does not
@@ -899,8 +960,8 @@ the real path. Names fold case.
 
 | Rule id | Match | Effect |
 |---|---|---|
-| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `file.remove`, `file.attrs`, `dir.create`; `file.write` refuses. `secret.copy` reads a source here, and its value never leaves the helper |
-| `secret_name` | `.htpasswd`, `acme.json`; extensions `p12`, `pfx` (binary key stores a sniff does not parse) | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
+| `secret_dir` | `<root>/<dir>/…/secrets/**` under a root with `projects = true`: a `secrets` directory at any depth below a top-level directory | **Write-only.** `file.read` refuses; `dir.list` shows name, kind, size and mtime only. Writes go through `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete`, `file.remove`, `file.attrs`, `dir.create`; `secret.list` shows metadata and value lengths; `file.write` refuses. `secret.copy` reads a source here, and its value never leaves the helper |
+| `secret_name` | `.htpasswd`, `acme.json`; extensions `key`, `ppk`, `jks`, `keystore`, `p12`, `pfx` (key formats a sniff does not parse); `id_*` other than the public half `id_*.pub` (`floor::is_secret_file_name`) | `file.read` refuses; `dir.list` shows metadata only. `file.write` accepts `expect.absent` only; a sha256 expectation is `denied` (it would be a content oracle) |
 | `secret_content` | a regular file whose bytes hold a PEM private-key block: a `-----BEGIN <label>-----` line whose label contains `PRIVATE KEY` (plain, `RSA`, `EC`, `DSA`, `OPENSSH`, `ENCRYPTED`, PGP's `PRIVATE KEY BLOCK`), any case, at any offset, whatever the name. Sniffed by the op on at most 1 MiB (`floor::SNIFF_MAX_BYTES`, the largest file any op returns whole) | `file.read` refuses; `file.write` over it is `denied` whatever `expect` says; `file.remove` with a sha256 expectation is `denied`, with `expect.any` it removes; `file.rename` of it is `denied` (a larger file is renamed unjudged: no op returns it). `dir.list` does not sniff and shows full metadata. A file an `fs.redact` rule covers is exempt for `file.read` and `file.write`: the controller masks it before anything is shown |
 | `snapshot_dir` | any component `.zfs` or `.snapshots` | every mutating path operation refuses, for every caller; a read or listing refuses for a tenant only, so an admin reads inside a snapshot (`btrfs.subvolume_show` is the one exception for a tenant, for inspecting a pre-op snapshot) |
 | `docker_system` | `/**/docker/system/**`; datasets `**/docker/system/**` | every mutating operation refuses, for every caller; a path read or listing refuses for a tenant only (the bind check's docker-state exception, §8.5, is the one exception for a tenant: a read-only mount of image or container state by one granted service) |
@@ -1131,6 +1192,17 @@ A pure module — no I/O, no async — evaluated before any operation runs. The
 grammar, matcher and evaluation live in `hlctrl_priv::guard` and are shared by
 the helper and the controller, so a pattern means one thing everywhere.
 
+**Whom the default-deny binds.** The closed fallthrough below (a target no
+allow entry covers is refused) is a **tenant** rule for paths, reads and writes
+alike, and an **admin** rule for a write beneath a policy root. An admin's read,
+beneath a root or outside every root, and an admin's write outside every root
+(the absolute form, which asks the owner, §6) need no allow entry; the block
+lists, the compiled-in blocks and the floor (§7.1) still apply to them
+(`RuleSet::evaluate_read_admin`, `evaluate_outside_roots_admin`). The dataset
+lists bind both roles alike: a dataset mutation outside `allow_datasets` is
+refused to an admin too, because they hold the node's facts (which datasets the
+tool may touch at all), not a per-caller allowance.
+
 **Default-deny, an allow-list that inherits, a block-list that overrides it.**
 Reachability is a property of configuration, not of shape. There is no depth
 rule: a pool root is not special, and `<pool>/<app>` needs no exception.
@@ -1165,8 +1237,9 @@ there* across the whole fleet, including datasets nobody has written a rule
 about; default-deny reads would report an empty fleet until every dataset had
 been listed in configuration. A read is also recoverable in a way a `zfs
 destroy` is not. Rows for blocked datasets are hidden and counted, never named.
-**Paths are closed in both directions** (`RuleSet::evaluate_closed`): a path
-matching no `allow_paths` entry is refused for reads as well.
+**Paths are closed in both directions for a tenant** (`RuleSet::evaluate_closed`):
+a path matching no `allow_paths` entry is refused for reads as well. An admin's
+read is open (`evaluate_read_admin`).
 
 **An entry is written in one of two languages, and the caller says which.**
 `*`, `**`, `?` and `[` are either syntax or data, and nothing decides that
@@ -2211,6 +2284,7 @@ unless marked unverified.
 | Output scrub (§7.4) | Done in code. One set per op (`hlctrl_priv::ops::scrub::Secrets`) over `docker.logs`, `docker.container_detail`, `docker.exec`, the `compose.run`, `compose.build` and `compose.oneshot` streams, `compose.config` reports and every compose op's errors, and `file.read` (its 16-byte view); `secret.scrub` for Loki history (`hlctrl_core::logs::scrub_lines`, `scrub_unavailable` on failure); `scrubbed_file` refuses a write computed from a scrubbed read (`files::read::read_write_base`). Unit-tested against the real helper ops over a tempdir with a fake `docker`, and on the controller against canned helpers; no VM test exercises it. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
+| Caller roles | Done. Every helper request that judges or touches content carries a `role` (`hlctrl_priv::proto::role::Role`: `admin`, or `tenant` with its projects and `Allowance`), asserted by the controller (`hlctrl_core::caller::CallerRole`, no default): `admin` for operator sessions and the CLI, `tenant` with the grant's resolved allowance for grant tokens. The helper trusts it. The floor is one table of rule, direction and role (`hlctrl_priv::floor::refuses`); compose findings are classed and decided per role (§8.5); the baseline is per project on the node (§8.7). Node policy holds no per-role rule. |
 | Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition and a registry image (`ops::compose::unverified_images`), judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
 | Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, with an optional pinned `image` that each tenant run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pin_candidates`). A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
@@ -2220,7 +2294,7 @@ unless marked unverified.
 | Filesystem capabilities | Done for `zfs` and `directory`; `btrfs` serves the pre-write snapshot, the storage report, subvolume create/destroy/preflight and snapshot list/create/destroy (unit-tested against fixture `btrfs` output, not captured from a live system; VM suite case: `btrfs_node` in `crates/hlctrl-mcp/tests/integration`), and not properties, quotas, rollback, diff, share or retention. Each node declares `filesystem: zfs \| btrfs \| directory` (absent means `directory`; the boolean `zfs` key and unknown values fail the load); `Filesystem::supports` maps it to capabilities, shown by `homelab_nodes`. Storage tools are hidden when no enabled node supports their capability (recomputed at startup and on a config pull) and answer `unsupported` for a node that lacks it; file writes on a `directory` node carry `snapshot: null` and a `no_snapshot_backend` warning. `meta.hello` features that disagree with the declaration are a warning only. No storage report for `directory` nodes (it would need a new helper op). Unit-tested; VM suite case: `directory_node` in `crates/hlctrl-mcp/tests/integration`. |
 | Operation catalogue | Helper side: done, a closed enum with typed params and results. Tools are hand-written over the catalogue (§4.4); there is no generated surface and no `OpClass`/`DataFlow` type: the classes in §4.1 are documentation. `homelab_compose` resolves `service` through discovery and takes `operation` as an enum. |
 | Attribute validation | Done. Owner, group and mode are validated types (`Account`, `ModeBits`); setuid is refused on every kind, setgid and sticky on non-directories; numeric ids and names are accepted. |
-| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte, digest-checked replay) built and tested against an rmcp client; `link` not built (no usable gate: `approval.gate.unavailable`, split `dynamic` (default allow, with an audit row and a result warning) and `always` (default refuse)); one prompt per call (reasons gathered in `approval::CallCtx`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7), except the `HANDLER_GATED` tools; trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); trigger `self_target` (§4.5); triggers `root_itself` and `write_outside_roots` for the file tools; compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`) on compose-file writes and on `up`/`rebuild`/`homelab_compose_run` from the `compose.config` dry run (not on `start`/`restart`, which deploy nothing new), approved items recorded by `compose.baseline_add`, a write re-checked under the lock (`approval_stale`), `homelab_compose_run`'s `exec_privileged` from the service's rendered `privileged` item (`approval/content.rs`, `approval/triggers.rs`, `hlctrl_core::approval_gate`; tests `content_approval` in `crates/hlctrl-mcp/src/main.rs`); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
+| Approval | Server-decided for admin calls (`crates/hlctrl-mcp/src/approval/`): per-tool modes from `server.yaml` `approval` over `DEFAULT_MODES` (sixteen `always` tools, pinned by a test); gate per session (`clients`, `static_token`, `default`, `auto`); form elicitation and `approve_tool` + `homelab_approve` (held calls in memory, bound to caller and session, single use, summary compared byte for byte with at most two recoverable mismatches, digest-checked replay) built and tested against an rmcp client; per-call choice between the two for a `honours_flag` client when `auto` chose elicitation (`gate::fits_dialog`, D20); gate `none` for trusted automation (`clients.<client_id>` or `static_token` only, audited `approved_upstream`, D19); `link` not built (no usable gate: `approval.gate.unavailable`, split `dynamic` (default allow, with an audit row and a result warning, D13) and `always` (default refuse, D17)); one prompt per call (reasons gathered in `approval::CallCtx`); the flag stands for the gate on `always` tools in flag-honouring sessions (F7), except the `HANDLER_GATED` tools; trigger `exec_privileged` for `homelab_docker_exec` (via `docker.container_inspect`); trigger `self_target` (§4.5); triggers `root_itself` and `write_outside_roots` for the file tools; compose-content triggers (`new_network`, `new_bind`, `elevated`, `other`) on compose-file writes and on `up`/`rebuild`/`homelab_compose_run` from the `compose.config` dry run (not on `start`/`restart`, which deploy nothing new), approved items recorded by `compose.baseline_add`, a write re-checked under the lock (`approval_stale`), `homelab_compose_run`'s `exec_privileged` from the service's rendered `privileged` item (`approval/content.rs`, `approval/triggers.rs`, `hlctrl_core::approval_gate`; tests `content_approval` in `crates/hlctrl-mcp/src/main.rs`); an audit row per outcome. Tenants are never asked: a grant's `approval` maps, and its rules', override the advertised flag per tool (`advertise_approval`, `GrantSpec::advertises_approval`). `require_reason` is server-enforced (`policy.rs`). `PlanHash` binding is not implemented. |
 | Dataset destroy | Done for ZFS: preflight (twelve blocker kinds), re-verification under a destroy-set lock session, `-R` never emitted, no pre-operation snapshot. Helper behaviour covered by the VM suite (`integration/`); **unverified against live nodes**: NFS state keeps a superblock busy for `zfs unmount`; what `unlock_filesystem` releases on other kernels; `mount_covered` false-positive behaviour on a real host mount table; overlay detection against a real overlay's mountinfo options (fixtures only); that OpenZFS's "not currently mounted" stderr wording is the line the tolerance matches. |
 | Sanoid configuration | Done in code, covered by unit tests over a fake `sanoid` and a VM-suite case against the guest's real sanoid (`helper_sanoid_get_set_remove_and_refusal`). `sanoid.get`, `sanoid.set`, `sanoid.remove` are off unless the node policy has `sanoid.config`, and refused on NixOS. They edit one dataset's section over a closed key set (`use_template`, `autosnap`, `autoprune`, `recursive`, `process_children_only`) behind a sha256 compare-and-swap and a check of the candidate by sanoid (`--take-snapshots --readonly` in a private directory; sanoid has no check-only flag), and replace the file atomically. `homelab_sanoid_get`, `_set`, `_remove` and `hlctrl sanoid` (`get`, `set`, `remove`); grantable on a dataset rule, a grant may set `use_template`, `autosnap` and `autoprune` only, and not on a section that already carries `recursive` or `process_children_only`. The mutations need sanoid 2.1.0 or newer. |
 | Node-helper mutations | Done. `homelab_file_remove` (files and directories), `homelab_file_write` with `kind: dir`, `homelab_file_rename`, `homelab_dataset_create`, `_set` (set and inherit), `_share`, `_rollback`, `homelab_snapshot_create`, `homelab_snapshot_destroy`, `homelab_compose` `kill` (one signal of a closed set to named services; nothing removed; VM suite case in `helper_compose_up_down`), `homelab_docker_image_prune`, `homelab_docker_exec` (argv in a running container resolved through exact-name discovery; helper-side timeout and output cap; output scrubbed of known secret values (the project's `secrets/` files and controller-named env values), best-effort; no argv allowlist; an operator's exec into a privileged container asks for approval (§6); changelog names the program only; grantable on container, project and root rules only; no `PlanHash` binding, `docs/decisions/docker-exec-without-plan-binding.md`, proposed), plus read-only `homelab_snapshot_list`, `homelab_dataset_diff` (`zfs.diff` between two snapshots of one dataset, never against the live filesystem; changed paths the path policy does not show are counted, not named; bounded by `limit`, with the child stopped and `truncated` set past it; helper behaviour covered by unit tests with a fake `zfs`, no VM test runs `zfs diff` against real ZFS), `homelab_docker_usage`, `homelab_lock_status`. Dataset properties are limited to the helper's settable set (`sharenfs` included, with a closed option grammar; grants cannot set it); the owner's `homelab_dataset_set` also takes `dredge:*`, `mountpoint` (beneath a policy root), `readonly`, `canmount`, `snapdir`, `copies`, `sync`, `primarycache`, `volsize` and a wider `sharenfs` grammar, and its rollback and snapshot destroy any snapshot; `encryption` is settable by no one. A rollback, destroy, unmount, or change of `mountpoint`, `canmount`, `readonly` or `sharenfs`, of a dataset mounted where the helper's own files are is refused (`helper_integrity`); a tuning property is not (`ops::zfs` `changes_mount`). |
