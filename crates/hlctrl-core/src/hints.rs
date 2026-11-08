@@ -87,8 +87,8 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::SecretsInterpolation) => h(
             "secrets",
-            "Interpolate only from the project's own `secrets/`: copy the value there with \
-             `homelab_secret_copy` instead of reading another project's.",
+            "Interpolate only from a file directly in this project's `secrets/`: copy the \
+             value there with `homelab_secret_copy`.",
         ),
         // Not a policy refusal: the helper failed to inspect the path.
         B::Fixed(F::Io) => None,

@@ -248,6 +248,12 @@ fn in_own_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
         && p.components()[scope.dir.depth()].eq_ignore_ascii_case(SECRETS_DIR)
 }
 
+/// Whether `p` is an entry directly in the project's own top-level
+/// `secrets/` (`<dir>/secrets/<name>`): what the scrub scan reads strictly.
+fn directly_in_own_secrets(p: &NormPath, scope: &Scope<'_>) -> bool {
+    in_own_secrets(p, scope) && p.depth() == scope.dir.depth() + 2
+}
+
 /// Join `path` to `base` and normalize `.` and `..` lexically, as compose's
 /// own `filepath.Join`/`Clean` does. `~` is root's home (`HOME=/root`).
 pub fn lexical(path: &str, base: &NormPath) -> Option<NormPath> {
@@ -537,6 +543,16 @@ fn phase_b(
                         path: real.to_string(),
                     },
                 ));
+            }
+            // A value compose interpolates reaches the render, which the
+            // helper returns scrubbed: only from a file the scrub scan is
+            // sure to read. That is one directly in the project's `secrets/`
+            // (a failure to read one fails the scan, and every op with it);
+            // one nested deeper the scan skips when it cannot read it, past
+            // its depth or its file cap (`ops::secret::scan_project_secrets`).
+            if interpolation && !both.iter().all(|p| directly_in_own_secrets(p, scope)) {
+                out.push(Class::of(Fixed::SecretsInterpolation, item()));
+                return out;
             }
             if canon.via_symlink {
                 out.push(Class::of(Fixed::Symlink, item()));

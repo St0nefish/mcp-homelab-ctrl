@@ -326,10 +326,12 @@ name, judged here.
   deliver them with `secrets:`.
 - `.env` and every other env file beside the compose hold configuration only: hostnames,
   ports, UIDs, feature flags. Never put a secret in `.env`. A project may interpolate
-  from an env file in its own `secrets/` (an `include` `env_file` or `--env-file` there,
-  rule `secrets_source`), admin and tenant alike: every output scrubs the values it
-  supplies. Interpolating from another directory's `secrets/` is refused for every caller
-  (`secrets_interpolation`): those values are outside the project's scrub set.
+  from an env file directly in its own `secrets/` (an `include` `env_file` or
+  `--env-file` there, rule `secrets_source`), admin and tenant alike: every output scrubs
+  the values it supplies. Interpolating from another directory's `secrets/`, or from a
+  subdirectory of the project's own (`secrets/sub/x.env`, which the scrub reads only
+  best-effort), is refused for every caller (`secrets_interpolation`): those values are not
+  sure to be in the project's scrub set.
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
 - No tool returns a secret value, for any caller, admin and tenant alike. The node

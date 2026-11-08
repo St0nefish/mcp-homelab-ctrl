@@ -3300,3 +3300,51 @@ fn the_baseline_admits_no_secret_reaching_or_mount_covering_path() {
         [ADMIN, ADMIN, ADMIN, ADMIN, ADMIN, LOCAL]
     );
 }
+
+/// A file compose interpolates from is admitted only directly in the
+/// project's own `secrets/`: the scrub scan reads every entry there or
+/// fails, while one nested deeper it skips when it cannot read it, so its
+/// values could reach the render unscrubbed. Refused for every caller.
+/// Delivery into a container from a nested file is unchanged.
+#[test]
+fn interpolation_from_a_nested_secrets_file_is_refused_for_every_caller() {
+    let mut fs = fs();
+    fs.dirs.insert("/pool1/docker/web/secrets/sub");
+    fs.files.insert("/pool1/docker/web/secrets/sub/x.env");
+    let env = Env::web();
+    let cases = [
+        case(
+            "a dotenv directly in secrets",
+            None,
+            K::Dotenv,
+            "./secrets/.env",
+            true,
+            everyone("ok:secrets_source"),
+        ),
+        case(
+            "an include env_file nested in secrets",
+            None,
+            K::IncludeEnvFile,
+            "./secrets/sub/x.env",
+            true,
+            everyone("secrets_interpolation"),
+        ),
+        case(
+            "a dotenv nested in secrets",
+            None,
+            K::Dotenv,
+            "./secrets/sub/x.env",
+            true,
+            everyone("secrets_interpolation"),
+        ),
+        case(
+            "an env_file nested in secrets is still delivered",
+            APP,
+            K::EnvFile,
+            "./secrets/sub/x.env",
+            true,
+            everyone("ok:secrets_delivery"),
+        ),
+    ];
+    run_table(&env, &fs, &granted(), &cases);
+}
