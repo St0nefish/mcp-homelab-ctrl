@@ -16820,24 +16820,18 @@ nodes:
 
         const CANARY: &str = "CANARY-hunter2-s3cret";
 
-        /// A server whose 1Password CLI prints `value`.
+        /// A server whose 1Password CLI prints `value`. The stub is the
+        /// shared one, written outside this process: a stub written here
+        /// can fail to exec with `ETXTBSY` while another test forks
+        /// (`hlctrl_core::resolver::test_stub`).
         fn server_resolving_to(dir: &std::path::Path, value: &str) -> HomelabServer {
-            use std::os::unix::fs::PermissionsExt;
-            let op = dir.join("fake-op");
-            let value_file = dir.join("fake-op-value");
-            std::fs::write(&value_file, value).unwrap();
-            std::fs::write(
-                &op,
-                format!("#!/bin/sh\nexec cat '{}'\n", value_file.display()),
-            )
-            .unwrap();
-            std::fs::set_permissions(&op, std::fs::Permissions::from_mode(0o755)).unwrap();
             let mock = Arc::new(MockSshRunner::new(vec![]));
             let runner: Arc<dyn SshRunner> = mock;
             let mut server = test_server(dir, runner);
-            server.resolver = Some(Arc::new(
-                OpResolver::new("test-token".to_string()).with_program(op),
-            ));
+            server.resolver = Some(Arc::new(hlctrl_core::resolver::test_stub::value_resolver(
+                dir,
+                Some(value),
+            )));
             server
         }
 
