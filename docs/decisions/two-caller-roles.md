@@ -292,9 +292,33 @@ The server decides once per session, in this order:
    The self-declared name only selects among gates. It never skips one, and it never
    selects `none`.
 
+- **Per-call choice when `auto` offers both** (owner decision D20). When `auto` picks
+  elicitation for a client whose name is in `honours_flag` (interactive Claude Code), the
+  session can use both elicitation and `approve_tool`, and each ask chooses between them:
+  elicitation when the whole summary fits the client's dialog, at most
+  `approval.gate.elicitation_max_lines` lines (default 3), none wider than 76 columns (an
+  80-column terminal less the dialog's border, a non-ASCII character counted as two);
+  otherwise `approve_tool`. Measured on Claude Code 2.1.319, the elicitation dialog shows
+  only the first three lines of a message, cuts each at the terminal width and cannot be
+  expanded, while the `homelab_approve` prompt shows its whole `summary` input, wrapped.
+  A summary whose detail the dialog would hide is never sent to elicitation. A gate forced
+  by `clients`, `static_token` or `default` stays forced, and a call still asks once.
+
 Further rules:
 
-- **`homelab_approve` is listed only in sessions whose gate is `approve_tool`.**
+- **`homelab_approve` is listed only in sessions that can use `approve_tool`:** its gate,
+  or the per-call choice above (D20). The F7 rule for `always` tools is unchanged: in a
+  per-call session they keep the flag and get no server gate.
+- **A mismatched summary can be retried** (D20). An agent copies the summary byte for
+  byte, and a model was measured miscounting a long run of repeated characters, so a
+  real approval was rejected. When `homelab_approve`'s summary differs (same caller and
+  session), `approval_mismatch` carries the stored summary in its `data` and the call
+  stays held, for at most two mismatches; the third discards it (`approval_stale`). An
+  altered summary is never accepted. This cannot show the owner different text: the owner
+  approves on the `homelab_approve` call's own client prompt, which shows what the agent
+  sent, and the server runs the call only when that is the stored text, so a retry with
+  the returned text shows the owner exactly what runs. A caller or session mismatch
+  returns no summary and does not count.
 - **No fallthrough:** a decline or cancel is final, and it never falls through to another
   gate.
 - **Changing a client's gate is config only.** If elicitation misbehaves in practice,
@@ -355,6 +379,7 @@ approval:
     unavailable:               # a call no gate can ask for (D13, D17); a map only
       dynamic: allow           # allow | refuse: a call a trigger made ask
       always: refuse           # allow | refuse: a call of an `always` tool
+    elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
   tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)
     homelab_dataset_destroy: always
     homelab_dataset_rollback: always

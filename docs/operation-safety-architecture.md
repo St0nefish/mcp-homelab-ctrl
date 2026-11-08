@@ -741,7 +741,13 @@ cancel, a missing answer or a timeout refuse the call, finally.
 session, `pending_ttl`, used once) and answers `approval_required`; the
 flagged `homelab_approve {approval_id, summary}` replays it when the summary
 matches byte for byte, and the replay must ask exactly what was approved
-(`approval_stale` otherwise). `link` is not built: its sessions have no
+(`approval_stale` otherwise). A differing summary is `approval_mismatch`,
+which hands back the stored text for a verbatim retry; the third discards the
+held call (`approval_stale`), and an altered summary is never accepted. Where
+`auto` chose elicitation for a client in `honours_flag`, each ask uses
+elicitation only when the whole summary fits the client's dialog
+(`approval.gate.elicitation_max_lines`, default 3 lines), else `approve_tool`
+(D20); a forced gate is never changed per call. `link` is not built: its sessions have no
 usable gate, and `approval.gate.unavailable` decides, `dynamic` for a call
 only a trigger made ask (default `allow`: the call runs unasked, audited
 `no_gate_available`, with an `approval_warning` in the result) and `always`

@@ -4919,14 +4919,16 @@ impl HomelabServer {
         description = "Run a call that answered `approval_required`, once the user approves it. \
                        Pass that answer's `data.approval_id` and `data.summary` exactly as \
                        given: the user is shown the summary and approves it, and a summary \
-                       that differs by one byte is `approval_mismatch`. The held call runs as \
+                       that differs by one byte is `approval_mismatch`, whose `data.summary` \
+                       is the stored text: retry with it exactly (after 2 mismatches the next \
+                       discards the held call, `approval_stale`). The held call runs as \
                        it was made (its target resolved again) and this call answers what it \
                        answers. A held call is used once, by the caller and in the MCP session \
                        that made it, within the server's `pending_ttl` (default 5 minutes): \
                        after that, or after a server restart, the answer is `approval_expired` \
                        and the call must be redone. If what the call would do changed since it \
                        was held, the answer is `approval_stale` and nothing runs. Listed only \
-                       in sessions whose approval gate is approve_tool."
+                       in sessions that can use the approve_tool gate."
     )]
     async fn homelab_approve(&self, Parameters(p): Parameters<ApproveParams>) -> Json<ToolOutput> {
         error!(
@@ -5642,7 +5644,7 @@ const REQUIRES_USER_INTERACTION: &str = "anthropic/requiresUserInteraction";
 ///   flag is all there is.
 /// - An operator: flagged when the tool's mode is `always` and the
 ///   session's client asks on the flag (`approval::operator_flag`, F7);
-///   `homelab_approve` in an `approve_tool` session.
+///   `homelab_approve` in a session that can use `approve_tool`.
 fn advertise_approval(
     tool: &mut rmcp::model::Tool,
     principal: &Principal,
@@ -5834,8 +5836,10 @@ impl HomelabServer {
     /// lists, and `homelab_usage`, which every grant sees
     /// ([`ops::grant_sees`]).
     ///
-    /// `homelab_approve` is seen only by an operator whose session gate
-    /// (`selected`) is `approve_tool`; with no session, by no one.
+    /// `homelab_approve` is seen only by an operator whose session
+    /// (`selected`) can use `approve_tool`: its gate, or the gate an ask
+    /// whose summary the elicitation dialog cannot show uses (D20); with no
+    /// session, by no one.
     fn tool_visibility_in(
         &self,
         principal: &Principal,
@@ -5844,9 +5848,11 @@ impl HomelabServer {
     ) -> Result<(), &'static str> {
         if tool == approval::APPROVE_TOOL
             && !(matches!(principal, Principal::Operator { .. })
-                && selected.is_some_and(|s| s.kind == approval::GateKind::ApproveTool))
+                && selected.is_some_and(approval::gate::Selected::offers_approve_tool))
         {
-            return Err("homelab_approve is listed only in sessions whose gate is approve_tool");
+            return Err(
+                "homelab_approve is listed only in sessions that can use the approve_tool gate",
+            );
         }
         let entry = ops::for_tool(tool);
         if entry.is_some_and(|e| e.infra_issue) && self.infra_issues.is_none() {
@@ -13831,6 +13837,9 @@ mod tests {
             "homelab_grant_revoke",
             "homelab_grant_extend",
             "homelab_grant_update",
+            // The session can use approve_tool for a summary the
+            // elicitation dialog cannot show whole (D20).
+            approval::APPROVE_TOOL,
         ]
         .iter()
         .map(|s| s.to_string())
@@ -27745,11 +27754,17 @@ nodes:
                 .await;
                 assert_eq!(off["error"], "approval_mismatch", "{off}");
                 assert!(execs(&h).is_empty());
+                // D20: the answer hands back the stored text; a retry with
+                // it, verbatim, runs the held call.
+                assert_eq!(off["data"]["approval_id"], id.as_str());
+                assert_eq!(off["data"]["summary"], summary.as_str());
+                assert_eq!(off["data"]["mismatches_left"], 1);
 
                 let ran = call(
                     &client,
                     approval::APPROVE_TOOL,
-                    json!({"approval_id": id, "summary": summary}),
+                    json!({"approval_id": off["data"]["approval_id"],
+                           "summary": off["data"]["summary"]}),
                 )
                 .await;
                 assert!(ran.get("error").is_none(), "{ran}");
@@ -27848,13 +27863,151 @@ nodes:
                 assert_eq!(execs(&h).len(), 1);
             }
 
+            /// D20: a mismatch from another caller or session tells nothing
+            /// of the held call; three summary mismatches discard it
+            /// (`approval_stale`), and nothing runs, even with the right text.
+            #[tokio::test]
+            async fn three_summary_mismatches_discard_the_held_call() {
+                let (_d, server, h) = privileged_exec_server().await;
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let held = call(&client, "homelab_docker_exec", exec_args()).await;
+                let id = held["data"]["approval_id"].as_str().unwrap().to_string();
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                for left in [1, 0] {
+                    let off = call(
+                        &client,
+                        approval::APPROVE_TOOL,
+                        json!({"approval_id": id, "summary": "Approve it"}),
+                    )
+                    .await;
+                    assert_eq!(off["error"], "approval_mismatch", "{off}");
+                    assert_eq!(off["data"]["mismatches_left"], left, "{off}");
+                }
+                let third = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": "Approve it"}),
+                )
+                .await;
+                assert_eq!(third["error"], "approval_stale", "{third}");
+                let late = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": id, "summary": summary}),
+                )
+                .await;
+                assert_eq!(late["error"], "approval_expired", "{late}");
+                assert!(execs(&h).is_empty(), "nothing ran");
+                let reasons: Vec<String> = approval_rows(&server)
+                    .await
+                    .into_iter()
+                    .map(|r| r.2)
+                    .collect();
+                assert_eq!(reasons.len(), 4, "{reasons:?}");
+                assert_eq!(reasons[3], "stale (summary mismatch 3 times; discarded)");
+            }
+
+            /// One ask of `req` in a call of a session that declared `view`
+            /// (session id `s1`), its asker approving: the answer, and what
+            /// the elicitation dialog was shown.
+            async fn ask_in(
+                server: &HomelabServer,
+                view: &approval::gate::SessionView,
+                req: approval::ApprovalRequest,
+            ) -> (Result<(), HlError>, Vec<String>) {
+                let asker = Arc::new(FakeAsker::answering(&[Answer::Approved]));
+                let ctx = Arc::new(approval::CallCtx::new(
+                    asker.clone(),
+                    Some("s1".into()),
+                    view.clone(),
+                    CallToolRequestParams::new(req.tool.clone()),
+                    None,
+                ));
+                let r = approval::scope(ctx, server.require_approval(&oauth("me"), req)).await;
+                let asked = asker.asked.lock().unwrap().clone();
+                (r, asked)
+            }
+
+            /// D20: in a session that can use both gates (Claude Code with
+            /// form elicitation, gate chosen by `auto`), each ask chooses by
+            /// its summary: one the dialog shows whole is elicited, a longer
+            /// one is held for homelab_approve. A forced elicitation gate
+            /// elicits both.
+            #[tokio::test]
+            async fn the_gate_is_chosen_per_call_by_the_summary() {
+                let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
+                let set = |server: &mut HomelabServer, yaml: &str| {
+                    server.policy =
+                        policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(yaml).unwrap());
+                };
+                let req = |what: String| approval::ApprovalRequest {
+                    tool: "homelab_compose".into(),
+                    op: "compose.pull".into(),
+                    target_label: "Target",
+                    target: json!({"node": "box1"}).as_object().cloned().unwrap(),
+                    reasons: vec![approval::Reason::SelfTarget { what }],
+                };
+                let short = || req("x".into());
+                let long = || req("y".repeat(100));
+                let cc = approval::gate::SessionView {
+                    client_name: Some("claude-code".into()),
+                    form_elicitation: true,
+                };
+                let short_summary = {
+                    let mut r = short();
+                    approval::summary::fit(&mut r).unwrap();
+                    approval::summary::build(&r)
+                };
+                let lines = short_summary.split('\n').count();
+                assert!(lines > 3, "{short_summary}");
+                assert!(approval::gate::fits_dialog(&short_summary, lines));
+
+                // The dialog taken to show the short summary whole: it is
+                // elicited, and the long one, in the same session, held.
+                set(
+                    &mut server,
+                    &format!("approval: {{gate: {{elicitation_max_lines: {lines}}}}}"),
+                );
+                let (r, asked) = ask_in(&server, &cc, short()).await;
+                assert!(r.is_ok(), "{r:?}");
+                assert_eq!(asked, std::slice::from_ref(&short_summary));
+                let (r, asked) = ask_in(&server, &cc, long()).await;
+                match r {
+                    Err(HlError::ApprovalRequired { gate, summary, .. }) => {
+                        assert_eq!(gate, "approve_tool");
+                        assert!(summary.contains(&"y".repeat(100)), "{summary}");
+                    }
+                    other => panic!("{other:?}"),
+                }
+                assert!(asked.is_empty(), "not elicited");
+
+                // The default three lines: no real summary fits, so held.
+                set(&mut server, "approval: {}");
+                let (r, asked) = ask_in(&server, &cc, short()).await;
+                assert!(matches!(r, Err(HlError::ApprovalRequired { .. })), "{r:?}");
+                assert!(asked.is_empty());
+
+                // A forced elicitation gate is never overridden.
+                for yaml in [
+                    "approval: {gate: {clients: {cc: elicitation}}}",
+                    "approval: {gate: {default: elicitation}}",
+                ] {
+                    set(&mut server, yaml);
+                    let (r, asked) = ask_in(&server, &cc, long()).await;
+                    assert!(r.is_ok(), "{yaml}: {r:?}");
+                    assert_eq!(asked.len(), 1, "{yaml}");
+                }
+            }
+
             /// Elicitation: the client is shown the server's summary; only
             /// accept with approve true runs the call; decline, cancel,
             /// accept without content and approve false refuse it, finally.
+            /// The client is outside honours_flag, so elicitation is its
+            /// only gate and every summary is elicited.
             #[tokio::test]
             async fn the_elicitation_gate_runs_only_an_accepted_call() {
                 let (_d, server, h) = privileged_exec_server().await;
-                let client = Client::new("claude-code", true).answering(vec![
+                let client = Client::new("other", true).answering(vec![
                     answer(ElicitationAction::Decline, None),
                     answer(ElicitationAction::Cancel, None),
                     answer(ElicitationAction::Accept, None),
@@ -28182,10 +28335,11 @@ nodes:
                 };
                 let runs = |h: &FakeHelper| h.calls_of(Method::ComposeRun).len();
 
-                // Elicitation (Claude Code: auto, in honours_flag).
+                // Elicitation (a client outside honours_flag: elicitation
+                // is its only gate).
                 let dir = tempfile::tempdir().unwrap();
                 let (h, server) = server_for(dir.path());
-                let client = Client::new("claude-code", true).answering(vec![answer(
+                let client = Client::new("other", true).answering(vec![answer(
                     ElicitationAction::Accept,
                     Some(json!({"approve": true})),
                 )]);
@@ -28193,7 +28347,7 @@ nodes:
                 let c = connect(&server, oauth("me"), client).await;
                 let tools = c.list_all_tools().await.unwrap();
                 assert_eq!(flagged(&tools, "homelab_compose_remove"), Some(false));
-                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(true));
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(false));
                 let out = call(&c, "homelab_compose_remove", args.clone()).await;
                 assert!(out.get("error").is_none(), "{out}");
                 assert_eq!(runs(&h), 1);
@@ -28201,6 +28355,32 @@ nodes:
                 assert_eq!(shown.len(), 1, "{shown:?}");
                 assert!(shown[0].contains("every call of this tool"), "{}", shown[0]);
                 assert!(shown[0].contains("own compose project"), "{}", shown[0]);
+
+                // Claude Code with elicitation (auto, in honours_flag): the
+                // summary is longer than the dialog shows, so the one ask is
+                // an approval_required (D20), and nothing is elicited.
+                let dir = tempfile::tempdir().unwrap();
+                let (h, server) = server_for(dir.path());
+                let client = Client::new("claude-code", true);
+                let shown = client.shown.clone();
+                let c = connect(&server, oauth("me"), client).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_compose_remove"), Some(false));
+                assert_eq!(flagged(&tools, "homelab_dataset_destroy"), Some(true));
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), Some(true));
+                let held = call(&c, "homelab_compose_remove", args.clone()).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                assert_eq!(held["data"]["gate"], "approve_tool");
+                let ran = call(
+                    &c,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"],
+                           "summary": held["data"]["summary"]}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(runs(&h), 1);
+                assert!(shown.lock().unwrap().is_empty(), "never elicited");
 
                 // approve_tool (Claude Code without elicitation).
                 let dir = tempfile::tempdir().unwrap();
@@ -28368,8 +28548,11 @@ nodes:
                     form_elicitation: form,
                 };
                 let me = oauth("me");
+                // Claude Code with elicitation can use both gates (D20): its
+                // always tools ask on the flag (F7) and homelab_approve is
+                // listed, flagged.
                 for (v, destroy, approve) in [
-                    (view(Some("claude-code"), true), Some(true), None),
+                    (view(Some("claude-code"), true), Some(true), Some(true)),
                     (view(Some("claude-code"), false), Some(true), Some(true)),
                     (view(Some("other"), true), Some(false), None),
                     (view(None, false), Some(false), None),
@@ -28379,6 +28562,24 @@ nodes:
                     assert_eq!(flagged(&tools, approval::APPROVE_TOOL), approve, "{v:?}");
                     assert_eq!(flagged(&tools, "homelab_docker_exec"), Some(false));
                 }
+                // A forced elicitation gate: no homelab_approve, and the
+                // server asks for the always tools itself.
+                for yaml in [
+                    "approval: {gate: {clients: {cc: elicitation}}}",
+                    "approval: {gate: {default: elicitation}}",
+                ] {
+                    server.policy =
+                        policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(yaml).unwrap());
+                    let tools = server.tools_for_in(&me, &view(Some("claude-code"), true));
+                    assert_eq!(
+                        flagged(&tools, "homelab_dataset_destroy"),
+                        Some(false),
+                        "{yaml}"
+                    );
+                    assert_eq!(flagged(&tools, approval::APPROVE_TOOL), None, "{yaml}");
+                }
+                server.policy =
+                    policy::SharedPolicy::new(policy::PolicyConfig::from_yaml("{}").unwrap());
                 // A grant: the mode is the base its overrides apply to.
                 let tenant = grant(
                     json!({"allow": [{"ops": ["dataset.destroy", "dataset.list"],

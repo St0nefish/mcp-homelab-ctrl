@@ -1139,7 +1139,12 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
 unless `auto`, then `auto`: form elicitation if the client declared it at
 `initialize`, else `approve_tool` if its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. The self-declared name only chooses among gates;
-the OAuth `client_id` is the only client identity Authelia vouches for.
+the OAuth `client_id` is the only client identity Authelia vouches for. Where
+`auto` chose elicitation for a client in `honours_flag`, each ask chooses
+between elicitation and `approve_tool` (D20, `approval::gate::Selected::for_summary`):
+elicitation only when the whole summary fits the client's dialog
+(`approval.gate.elicitation_max_lines` lines, 76 columns), and such a session
+lists `homelab_approve`. A forced gate is never changed per call.
 
 - **`elicitation`:** one form elicitation from inside the tool call, the
   server-built summary as its message and one required boolean. Only

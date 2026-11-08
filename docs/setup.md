@@ -181,6 +181,7 @@ approval:
     unavailable:               # a call that needs approval where no gate can ask
       dynamic: allow           # allow | refuse: a call a trigger made ask
       always: refuse           # allow | refuse: a call of an `always` tool
+    elicitation_max_lines: 3   # lines the client's elicitation dialog shows
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
@@ -220,7 +221,15 @@ never asked; the same items are refused for them unless their allowance or the b
 admits them.
 
 Under `auto`, interactive Claude Code gets form elicitation (a dialog in the session) and
-keeps the approval flag on the destructive tools. Headless Claude Code (`claude -p`)
+keeps the approval flag on the destructive tools. Its dialog shows only the first three
+lines of a message, each cut at the terminal width, so each ask chooses its gate: a
+summary that fits `elicitation_max_lines` lines (default 3) of at most 76 columns is
+elicited, a longer one answers `approval_required` and the agent calls `homelab_approve`,
+whose prompt shows the whole summary. Every summary the server builds is longer than
+three lines, so under the default Claude Code approves through `homelab_approve`. Set
+`elicitation_max_lines` only if Claude Code's dialog changes how many lines it shows;
+`0` sends every ask to `homelab_approve`. A gate set under `clients`, `static_token` or
+`default` is never changed per call. Headless Claude Code (`claude -p`)
 declares elicitation too but cancels it at once, so it can never approve under `auto`, and
 it shares its `client_id` with the interactive client. Give headless use its own OAuth
 client id in Authelia and map it to `approve_tool` (the agent then calls

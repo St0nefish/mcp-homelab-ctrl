@@ -37,9 +37,20 @@
 //! - **Gates:** [`gate::select`]. `elicitation` asks inside the call
 //!   ([`elicit`]); `approve_tool` holds the call ([`pending`]) and answers
 //!   `approval_required`, and `homelab_approve {approval_id, summary}`
-//!   (flagged, listed only in `approve_tool` sessions) replays it once its
-//!   summary matches; `link` is not served yet, so a `link` session has no
-//!   usable gate. A refusal never falls through to another gate. `none`
+//!   (flagged, listed only in sessions that can use `approve_tool`) replays
+//!   it once its summary matches; `link` is not served yet, so a `link`
+//!   session has no usable gate. A refusal never falls through to another
+//!   gate. Where `auto` chose elicitation for a client in `honours_flag`,
+//!   each ask chooses between the two (D20, [`gate::Selected::for_summary`]):
+//!   elicitation when the whole summary fits the client's dialog, else
+//!   `approve_tool`. A forced gate stays forced.
+//! - **Summary mismatch:** a `homelab_approve` whose summary differs
+//!   answers `approval_mismatch` with the stored summary in its data, and
+//!   the call stays held for [`pending::MAX_MISMATCHES`] such answers; the
+//!   next one discards it (`approval_stale`). Only the stored text is ever
+//!   accepted, and the human approves on the `homelab_approve` call's own
+//!   prompt, which shows what the agent sent: a retry with the returned
+//!   text shows the human exactly what the server runs. `none`
 //!   (D19) asks nothing: a call that would ask runs, with an audit row
 //!   `approved_upstream` naming the client, and its content items are
 //!   recorded as approved; only `approval.gate.clients.<client_id>` (the
@@ -567,7 +578,7 @@ pub fn operator_flag(
     view: &SessionView,
 ) -> bool {
     if tool == APPROVE_TOOL {
-        return selected.kind == GateKind::ApproveTool;
+        return selected.offers_approve_tool();
     }
     cfg.tool_mode(tool) == ToolMode::Always && flag_stands_in(tool, selected, view, &cfg.gate)
 }
@@ -903,6 +914,9 @@ impl crate::HomelabServer {
             }
         };
         let summary = summary::build(&req);
+        // D20: a session that can use both gates asks a summary the
+        // elicitation dialog cannot show whole through approve_tool.
+        let gate_kind = selected.for_summary(gate_kind, &summary, cfg.gate.elicitation_max_lines);
         let ttl = cfg.gate.pending_ttl.duration();
         match gate_kind {
             GateKind::Elicitation => {
@@ -1448,6 +1462,57 @@ impl crate::HomelabServer {
                     message: format!(
                         "{why}; pass data.approval_id and data.summary of the approval_required \
                          answer exactly, from the session that made the call"
+                    ),
+                    retry: None,
+                })
+            }
+            Err(pending::TakeError::SummaryMismatch { stored, left }) => {
+                self.audit_approval(
+                    principal,
+                    APPROVE_TOOL,
+                    json!({"approval_id": id, "gate": "approve_tool", "mismatches_left": left}),
+                    false,
+                    "mismatch: the summary differs from the one the server built".to_string(),
+                )
+                .await;
+                Err(HlError::ApprovalMismatch {
+                    message: format!(
+                        "the summary differs from the one the server built, so nothing ran and \
+                         the call is still held; call homelab_approve again with data.approval_id \
+                         and data.summary of this answer exactly as given ({left} more \
+                         mismatch(es) and the held call is discarded)"
+                    ),
+                    retry: Some(hlctrl_core::error::MismatchRetry {
+                        approval_id: id,
+                        summary: stored,
+                        mismatches_left: left,
+                    }),
+                })
+            }
+            Err(pending::TakeError::Discarded(p)) => {
+                self.audit_approval(
+                    principal,
+                    &p.tool,
+                    audit_target(
+                        Some(&p.id),
+                        Some(GateKind::ApproveTool),
+                        &p.tool,
+                        "",
+                        &p.digest,
+                        &p.reasons,
+                    ),
+                    false,
+                    format!(
+                        "stale (summary mismatch {} times; discarded)",
+                        pending::MAX_MISMATCHES + 1
+                    ),
+                )
+                .await;
+                Err(HlError::ApprovalStale {
+                    message: format!(
+                        "the summary differed from the one the server built {} times, so the \
+                         held call was discarded; nothing ran. Redo the call to be asked again",
+                        pending::MAX_MISMATCHES + 1
                     ),
                 })
             }

@@ -52,7 +52,11 @@ server's `shared` set (`server.yaml`); the owner changes both.
   client shows the question, or the call answers `approval_required`: then call
   `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given (the
   summary is several lines of plain text, a diff among them: pass every line and every
-  space unchanged), and the user approves that call. A call asks at most once, its question listing every
+  space unchanged), and the user approves that call. If `homelab_approve` answers
+  `approval_mismatch` with a `data.summary`, your copy differed: call `homelab_approve`
+  again with `data.approval_id` and `data.summary` of that answer, exactly as given, never
+  a summary you edited. After the third mismatch the held call is discarded
+  (`approval_stale`): redo the original call. A call asks at most once, its question listing every
   reason it needs. A decline is final: do not retry the call to ask again unless the user
   says so. A result with `approval_warning` ran without asking the user, because no
   approval gate can ask in this session (`approval.gate.unavailable.dynamic: allow`, or
@@ -729,8 +733,8 @@ document that explains it.
 | `unreachable` | The node is down or unreachable. | Skip it; do not retry in a loop. | Same. |
 | `approval_required` | The call needs the user's approval; nothing ran. `data` has `approval_id` and `summary`. | Call `homelab_approve` with both, exactly as given. | Never returned: a grant's call never asks; what an admin is asked, a tenant is refused. |
 | `approval_declined` | The user did not approve; nothing ran. | Stop, and tell the user; do not ask again on your own. | Never returned. |
-| `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. | Pass `data.approval_id` and `data.summary` byte for byte, in the session that made the call. | Never returned. |
-| `approval_expired`, `approval_stale` | The held call is gone, or what it would do changed. | Redo the original call. | Never returned. |
+| `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
+| `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
 | `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
 | `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 

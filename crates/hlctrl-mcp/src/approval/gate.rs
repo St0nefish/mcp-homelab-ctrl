@@ -12,6 +12,18 @@
 //! those two authenticated keys can name ([`select_for`]). Selection is
 //! computed per call from the session's `initialize` (fixed for the
 //! session) and the policy in force, so nothing is kept per session.
+//!
+//! **Per-call choice (D20).** When `auto` picks elicitation for a client
+//! whose name is in `honours_flag`, the session can use both gates, and
+//! each ask chooses ([`Selected::for_summary`]): elicitation when the whole
+//! summary fits the dialog ([`fits_dialog`]: at most
+//! `approval.gate.elicitation_max_lines` lines, each at most
+//! [`DIALOG_WIDTH`] columns), else `approve_tool`, whose prompt shows the
+//! whole text. Claude Code's dialog shows only the first three lines of a
+//! message and cuts each at the terminal width, with no way to expand it:
+//! a summary that does not fit would ask the human to approve detail they
+//! cannot read. A gate forced by `clients`, `static_token` or `default`
+//! is never changed per call.
 
 use rmcp::RoleServer;
 use rmcp::service::Peer;
@@ -63,6 +75,26 @@ pub enum GateSource {
 pub struct Selected {
     pub kind: GateKind,
     pub source: GateSource,
+    /// The gate an ask whose summary does not fit `kind`'s dialog uses
+    /// instead: `approve_tool` when `auto` chose elicitation for a client in
+    /// `honours_flag` (D20); `None` otherwise, a forced gate always.
+    pub overflow: Option<GateKind>,
+}
+
+/// The widest line, in terminal columns, that the elicitation dialog is
+/// taken to show whole. Claude Code cuts a dialog line at the terminal
+/// width; 76 is an 80-column terminal, the narrowest in common use, less
+/// the dialog's border and padding. A non-ASCII character counts as two
+/// columns, the most one takes.
+pub const DIALOG_WIDTH: usize = 76;
+
+/// Whether `summary` shows whole in the elicitation dialog: at most
+/// `max_lines` lines (every `\n` starts one, a trailing one too), none
+/// wider than [`DIALOG_WIDTH`].
+pub fn fits_dialog(summary: &str, max_lines: usize) -> bool {
+    let width = |l: &str| -> usize { l.chars().map(|c| if c.is_ascii() { 1 } else { 2 }).sum() };
+    let lines: Vec<&str> = summary.split('\n').collect();
+    lines.len() <= max_lines && lines.iter().all(|l| width(l) <= DIALOG_WIDTH)
 }
 
 /// Select the gate of `principal`'s session, which declared `view`: an
@@ -83,6 +115,7 @@ pub fn select_for(principal: &Principal, view: &SessionView, cfg: &GateSection) 
             Some(kind) => Selected {
                 kind,
                 source: GateSource::StaticToken,
+                overflow: None,
             },
             None => select(None, view, cfg),
         },
@@ -102,6 +135,7 @@ pub fn select(client_id: Option<&str>, view: &SessionView, cfg: &GateSection) ->
         return Selected {
             kind: *kind,
             source: GateSource::Client,
+            overflow: None,
         };
     }
     let fixed = match cfg.default {
@@ -114,11 +148,13 @@ pub fn select(client_id: Option<&str>, view: &SessionView, cfg: &GateSection) ->
         return Selected {
             kind,
             source: GateSource::Default,
+            overflow: None,
         };
     }
+    let flag = honours_flag(view, cfg);
     let kind = if view.form_elicitation {
         GateKind::Elicitation
-    } else if honours_flag(view, cfg) {
+    } else if flag {
         GateKind::ApproveTool
     } else {
         GateKind::Link
@@ -126,6 +162,7 @@ pub fn select(client_id: Option<&str>, view: &SessionView, cfg: &GateSection) ->
     Selected {
         kind,
         source: GateSource::Auto,
+        overflow: (kind == GateKind::Elicitation && flag).then_some(GateKind::ApproveTool),
     }
 }
 
@@ -146,6 +183,22 @@ pub struct Unavailable {
 }
 
 impl Selected {
+    /// Whether the session can be asked through `approve_tool`, so lists
+    /// `homelab_approve`: its gate, or its overflow gate.
+    pub fn offers_approve_tool(&self) -> bool {
+        self.kind == GateKind::ApproveTool || self.overflow == Some(GateKind::ApproveTool)
+    }
+
+    /// The gate one ask uses, its usable gate being `usable` and its summary
+    /// `summary`: the overflow gate when `usable` is elicitation and the
+    /// summary does not fit the dialog ([`fits_dialog`]), else `usable`.
+    pub fn for_summary(&self, usable: GateKind, summary: &str, max_lines: usize) -> GateKind {
+        match self.overflow {
+            Some(o) if usable == GateKind::Elicitation && !fits_dialog(summary, max_lines) => o,
+            _ => usable,
+        }
+    }
+
     /// The gate, when it can ask (`none` asks nothing, so it always can).
     /// `link` cannot in this version (the approval page is not served), and
     /// never without an OAuth subject (`has_sub`), which is what a link
@@ -221,10 +274,15 @@ mod tests {
         let auto = |kind| Selected {
             kind,
             source: GateSource::Auto,
+            overflow: None,
         };
+        // Both gates usable: elicitation, overflowing to approve_tool (D20).
         assert_eq!(
             pick(&view(Some("claude-code"), true)),
-            auto(GateKind::Elicitation)
+            Selected {
+                overflow: Some(GateKind::ApproveTool),
+                ..auto(GateKind::Elicitation)
+            }
         );
         assert_eq!(
             pick(&view(Some("other"), true)),
@@ -252,7 +310,8 @@ mod tests {
             select(Some("cc-headless"), &v, &c),
             Selected {
                 kind: GateKind::Link,
-                source: GateSource::Client
+                source: GateSource::Client,
+                overflow: None,
             }
         );
         assert_eq!(select(Some("cc"), &v, &c).kind, GateKind::Elicitation);
@@ -260,7 +319,8 @@ mod tests {
             select(Some("unlisted"), &view(None, true), &c),
             Selected {
                 kind: GateKind::ApproveTool,
-                source: GateSource::Default
+                source: GateSource::Default,
+                overflow: None,
             }
         );
         // No client id (static token): `clients` cannot apply.
@@ -297,7 +357,8 @@ mod tests {
             select_for(&oauth("dbm-id"), &v, &c),
             Selected {
                 kind: GateKind::None,
-                source: GateSource::Client
+                source: GateSource::Client,
+                overflow: None,
             }
         );
         let st = Principal::Operator {
@@ -309,7 +370,8 @@ mod tests {
             select_for(&st, &v, &c),
             Selected {
                 kind: GateKind::None,
-                source: GateSource::StaticToken
+                source: GateSource::StaticToken,
+                overflow: None,
             }
         );
         // Another client that calls itself dbm-id (or anything else).
@@ -332,11 +394,79 @@ mod tests {
         assert_eq!(
             Selected {
                 kind: GateKind::None,
-                source: GateSource::Client
+                source: GateSource::Client,
+                overflow: None,
             }
             .usable(Some("dbm-id"), false),
             Ok(GateKind::None)
         );
+    }
+
+    #[test]
+    fn a_summary_fits_the_dialog_by_lines_and_width() {
+        let three =
+            "Destroy snapshot tank/a@b on box1\nWhy it asks: this tool always asks\nTool: x";
+        assert!(fits_dialog(three, 3));
+        assert!(!fits_dialog(three, 2));
+        assert!(
+            !fits_dialog(&format!("{three}\n"), 3),
+            "a trailing newline is a line"
+        );
+        assert!(!fits_dialog(&format!("{three}\nmore"), 3));
+        assert!(fits_dialog(&"x".repeat(DIALOG_WIDTH), 1));
+        assert!(!fits_dialog(&"x".repeat(DIALOG_WIDTH + 1), 1));
+        assert!(
+            !fits_dialog(&"é".repeat(DIALOG_WIDTH / 2 + 1), 1),
+            "two columns each"
+        );
+        assert!(!fits_dialog("", 0));
+    }
+
+    /// D20: in a session that can use both, each ask picks by its summary;
+    /// a forced gate never changes.
+    #[test]
+    fn the_gate_is_chosen_per_summary_only_when_auto_offers_both() {
+        let short = "line one\nline two\nline three";
+        let long = "1\n2\n3\n4";
+        let wide = "x".repeat(DIALOG_WIDTH + 1);
+        let c = cfg(GateSetting::Auto, &[]);
+        let both = select(None, &view(Some("claude-code"), true), &c);
+        assert!(both.offers_approve_tool());
+        let pick = |s: &Selected, summary: &str| s.for_summary(s.kind, summary, 3);
+        assert_eq!(pick(&both, short), GateKind::Elicitation);
+        assert_eq!(pick(&both, long), GateKind::ApproveTool);
+        assert_eq!(pick(&both, &wide), GateKind::ApproveTool);
+        assert_eq!(both.for_summary(both.kind, long, 4), GateKind::Elicitation);
+        // Elicitation for a client outside honours_flag: no approve_tool.
+        let only = select(None, &view(Some("other"), true), &c);
+        assert!(!only.offers_approve_tool());
+        assert_eq!(pick(&only, long), GateKind::Elicitation);
+        // Forced elicitation, by `clients`, `static_token` or `default`.
+        let forced_client = cfg(GateSetting::Auto, &[("cc", GateKind::Elicitation)]);
+        let forced_default = cfg(GateSetting::Elicitation, &[]);
+        let forced_static = GateSection {
+            static_token: Some(GateKind::Elicitation),
+            ..GateSection::default()
+        };
+        let st = Principal::Operator {
+            credential: OperatorCredential::StaticToken,
+            sub: None,
+            client_id: None,
+        };
+        let v = view(Some("claude-code"), true);
+        for s in [
+            select(Some("cc"), &v, &forced_client),
+            select(None, &v, &forced_default),
+            select_for(&st, &v, &forced_static),
+        ] {
+            assert_eq!(s.overflow, None, "{s:?}");
+            assert!(!s.offers_approve_tool());
+            assert_eq!(pick(&s, long), GateKind::Elicitation, "{s:?}");
+        }
+        // Forced approve_tool lists homelab_approve and stays approve_tool.
+        let at = select(None, &v, &cfg(GateSetting::ApproveTool, &[]));
+        assert!(at.offers_approve_tool());
+        assert_eq!(pick(&at, short), GateKind::ApproveTool);
     }
 
     #[test]
@@ -356,6 +486,7 @@ mod tests {
         let auto_link = Selected {
             kind: GateKind::Link,
             source: GateSource::Auto,
+            overflow: None,
         };
         let e = auto_link.usable(Some("cc"), true).unwrap_err();
         assert_eq!(e.reason, "link_unavailable");
@@ -368,6 +499,7 @@ mod tests {
         let forced = Selected {
             kind: GateKind::Link,
             source: GateSource::Client,
+            overflow: None,
         };
         assert_eq!(
             forced
@@ -381,6 +513,7 @@ mod tests {
             let s = Selected {
                 kind,
                 source: GateSource::Auto,
+                overflow: None,
             };
             assert_eq!(s.usable(None, false), Ok(kind), "no sub needed");
         }

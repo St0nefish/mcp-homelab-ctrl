@@ -3,6 +3,11 @@
 //! force when it was held, bound to the caller and the MCP session it came
 //! from, and taken once. A restart loses them; the call is then redone.
 //!
+//! A `homelab_approve` whose summary differs, from the caller and session
+//! the call was held for, leaves the call held for [`MAX_MISMATCHES`] such
+//! answers (each told the stored summary, to retry with verbatim); the next
+//! one discards it. An altered summary is never accepted.
+//!
 //! Expired entries are swept on every access and handed back, so the server
 //! writes an `expired` audit row for each.
 
@@ -14,6 +19,9 @@ use rmcp::model::CallToolRequestParams;
 
 /// Most calls held for one caller at once.
 pub const MAX_PER_CALLER: usize = 64;
+
+/// Summary mismatches a held call survives; the next one discards it.
+pub const MAX_MISMATCHES: u32 = 2;
 
 /// Who held a call: the audit name (with the OAuth subject), and the OAuth
 /// client.
@@ -37,6 +45,8 @@ pub struct Pending {
     pub summary: String,
     pub tool: String,
     pub reasons: Vec<&'static str>,
+    /// Summary mismatches answered so far.
+    mismatches: u32,
     created: Instant,
     ttl: Duration,
 }
@@ -66,8 +76,13 @@ pub enum TakeError {
     Unknown,
     /// Held, and its time ran out (removed).
     Expired(Box<Pending>),
-    /// Held for another caller or session, or the summary differs (kept).
+    /// Held for another caller or session (kept, and nothing of it told).
     Mismatch(&'static str),
+    /// The right caller and session, another summary: kept, with `left`
+    /// more mismatches to go; `stored` is the summary the server built.
+    SummaryMismatch { stored: String, left: u32 },
+    /// A summary mismatch past [`MAX_MISMATCHES`]: the call was discarded.
+    Discarded(Box<Pending>),
 }
 
 /// Why [`PendingStore::hold`] refused.
@@ -122,6 +137,7 @@ impl PendingStore {
             summary: h.summary,
             tool: h.tool,
             reasons: h.reasons,
+            mismatches: 0,
             created: now,
             ttl: h.ttl,
         };
@@ -131,7 +147,9 @@ impl PendingStore {
 
     /// Take the call held under `id`, for `caller` on `session`, approved
     /// with `summary`; and the entries the sweep removed as expired. A
-    /// mismatch leaves the entry held: a caller cannot use up another's.
+    /// caller or session mismatch leaves the entry held and untouched: a
+    /// caller cannot use up another's. A summary mismatch counts against
+    /// the entry, which past [`MAX_MISMATCHES`] is discarded.
     pub fn take(
         &self,
         id: &str,
@@ -156,20 +174,28 @@ impl PendingStore {
             let p = expired.remove(i);
             return (Err(TakeError::Expired(Box::new(p))), expired);
         }
-        let Some(p) = map.get(id) else {
+        let Some(p) = map.get_mut(id) else {
             return (Err(TakeError::Unknown), expired);
         };
-        let why = if &p.caller != caller {
-            Some("the call was held for another caller")
-        } else if p.session.as_deref() != session {
-            Some("the call was held in another MCP session")
-        } else if p.summary != summary {
-            Some("the summary differs from the one the server built")
-        } else {
-            None
-        };
-        if let Some(why) = why {
+        if &p.caller != caller {
+            let why = "the call was held for another caller";
             return (Err(TakeError::Mismatch(why)), expired);
+        }
+        if p.session.as_deref() != session {
+            let why = "the call was held in another MCP session";
+            return (Err(TakeError::Mismatch(why)), expired);
+        }
+        if p.summary != summary {
+            p.mismatches += 1;
+            if p.mismatches > MAX_MISMATCHES {
+                let p = map.remove(id).expect("present");
+                return (Err(TakeError::Discarded(Box::new(p))), expired);
+            }
+            let err = TakeError::SummaryMismatch {
+                stored: p.summary.clone(),
+                left: MAX_MISMATCHES - p.mismatches,
+            };
+            return (Err(err), expired);
         }
         let p = map.remove(id).expect("present");
         (Ok(p), expired)
@@ -233,22 +259,52 @@ mod tests {
             client_id: Some("x".into()),
             ..me()
         };
-        for (caller, session, summary, why) in [
-            (&other, Some("s1"), "the summary", "another caller"),
-            (&other_client, Some("s1"), "the summary", "another caller"),
-            (&me(), Some("s2"), "the summary", "another MCP session"),
-            (&me(), None, "the summary", "another MCP session"),
-            (&me(), Some("s1"), "the summary ", "summary differs"),
-            (&me(), Some("s1"), "The summary", "summary differs"),
-        ] {
-            let (r, _) = s.take(&id, caller, session, summary);
+        // Another caller or session, any number of times: kept, untold.
+        for _ in 0..=MAX_MISMATCHES {
+            for (caller, session, why) in [
+                (&other, Some("s1"), "another caller"),
+                (&other_client, Some("s1"), "another caller"),
+                (&me(), Some("s2"), "another MCP session"),
+                (&me(), None, "another MCP session"),
+            ] {
+                let (r, _) = s.take(&id, caller, session, "the summary");
+                match r {
+                    Err(TakeError::Mismatch(w)) => assert!(w.contains(why), "{w}"),
+                    other => panic!("{other:?}"),
+                }
+            }
+        }
+        // A differing summary: told the stored one, kept.
+        for (summary, left) in [("the summary ", 1), ("The summary", 0)] {
+            let (r, _) = s.take(&id, &me(), Some("s1"), summary);
             match r {
-                Err(TakeError::Mismatch(w)) => assert!(w.contains(why), "{w}"),
+                Err(TakeError::SummaryMismatch { stored, left: l }) => {
+                    assert_eq!((stored.as_str(), l), ("the summary", left));
+                }
                 other => panic!("{other:?}"),
             }
         }
         assert_eq!(s.len(), 1);
         assert!(s.take(&id, &me(), Some("s1"), "the summary").0.is_ok());
+    }
+
+    #[test]
+    fn a_third_summary_mismatch_discards_the_call() {
+        let s = PendingStore::default();
+        let (p, _) = s.hold(hold(me(), Duration::from_secs(60)));
+        let id = p.unwrap().id;
+        for _ in 0..MAX_MISMATCHES {
+            let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+            assert!(matches!(r, Err(TakeError::SummaryMismatch { .. })), "{r:?}");
+        }
+        let (r, _) = s.take(&id, &me(), Some("s1"), "x");
+        assert!(matches!(r, Err(TakeError::Discarded(p)) if p.id == id));
+        assert_eq!(s.len(), 0);
+        let (r, _) = s.take(&id, &me(), Some("s1"), "the summary");
+        assert!(
+            matches!(r, Err(TakeError::Unknown)),
+            "even with the right text"
+        );
     }
 
     #[test]

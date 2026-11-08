@@ -97,6 +97,18 @@ pub use hlctrl_priv::proto::ops::LockHolder;
 
 use serde_json::{Value, json};
 
+/// What an `approval_mismatch` for a differing summary hands back, so the
+/// agent can retry `homelab_approve` with the server's own text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MismatchRetry {
+    pub approval_id: String,
+    /// The summary the server built, byte for byte.
+    pub summary: String,
+    /// How many more mismatches the held call survives; the next one past
+    /// that discards it (`approval_stale`).
+    pub mismatches_left: u32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HlError {
     #[error("not_found: {message}")]
@@ -370,9 +382,15 @@ pub enum HlError {
     ApprovalStale { message: String },
     /// `homelab_approve` named a held call it may not run: the summary
     /// differs from the one the server built, or the call was held for
-    /// another caller or session. The held call stays held.
+    /// another caller or session. The held call stays held. For a summary
+    /// that differs, `retry` carries the held call's id and the summary the
+    /// server built, to pass back verbatim, and how many more mismatches the
+    /// call stays held for; for another caller or session it is `None`.
     #[error("approval_mismatch: {message}")]
-    ApprovalMismatch { message: String },
+    ApprovalMismatch {
+        message: String,
+        retry: Option<MismatchRetry>,
+    },
     /// The call needs approval and this session has no gate that can ask
     /// for it. `reason` is a code (`link_unavailable`, `no_subject`,
     /// `no_session`, `too_many_pending`, `too_many_items`: the summary cannot
@@ -885,10 +903,20 @@ fn body(e: &HlError) -> Value {
             "error": "approval_stale",
             "message": message,
         }),
-        HlError::ApprovalMismatch { message } => json!({
-            "error": "approval_mismatch",
-            "message": message,
-        }),
+        HlError::ApprovalMismatch { message, retry } => {
+            let mut body = json!({
+                "error": "approval_mismatch",
+                "message": message,
+            });
+            if let Some(r) = retry {
+                body["data"] = json!({
+                    "approval_id": r.approval_id,
+                    "summary": r.summary,
+                    "mismatches_left": r.mismatches_left,
+                });
+            }
+            body
+        }
         HlError::ApprovalUnavailable {
             reason,
             message,

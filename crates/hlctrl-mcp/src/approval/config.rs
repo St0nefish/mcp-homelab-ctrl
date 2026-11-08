@@ -13,6 +13,7 @@
 //!     unavailable:               # what a call does when no gate can ask in its session
 //!       dynamic: allow           # allow | refuse: a call a trigger made ask
 //!       always: refuse           # allow | refuse: a call of an `always` tool
+//!     elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
 //!   tools: {}                    # tool -> always | dynamic | never (over the compiled-in table)
 //!   triggers:
 //!     new_network: unshared      # unshared | any | never
@@ -326,6 +327,12 @@ pub struct GateSection {
     pub link_ttl: ApprovalTtl,
     /// What a call does when no gate can ask in its session.
     pub unavailable: Unavailable,
+    /// The most lines the client's elicitation dialog shows: in a session
+    /// whose gate `auto` chose that can use both elicitation and
+    /// `approve_tool`, a call whose summary is longer (or has a line wider
+    /// than [`super::gate::DIALOG_WIDTH`]) asks through `approve_tool`
+    /// (D20). `0` sends every such call to `approve_tool`.
+    pub elicitation_max_lines: usize,
 }
 
 impl Default for GateSection {
@@ -338,6 +345,7 @@ impl Default for GateSection {
             pending_ttl: ApprovalTtl(Duration::from_secs(300)),
             link_ttl: ApprovalTtl(Duration::from_secs(600)),
             unavailable: Unavailable::default(),
+            elicitation_max_lines: 3,
         }
     }
 }
@@ -449,6 +457,7 @@ mod tests {
         assert!(a.gate.clients.is_empty());
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(300));
         assert_eq!(a.gate.link_ttl.duration(), Duration::from_secs(600));
+        assert_eq!(a.gate.elicitation_max_lines, 3);
         assert_eq!(
             a.gate.unavailable,
             Unavailable {
@@ -478,7 +487,8 @@ mod tests {
         let a = parse(
             "gate: {default: approve_tool, honours_flag: [], clients: {cc-headless: link, \
              cc: elicitation, dbm-id: none}, static_token: approve_tool, pending_ttl: 90s, \
-             link_ttl: 1h, unavailable: {dynamic: refuse, always: refuse}}\n\
+             link_ttl: 1h, unavailable: {dynamic: refuse, always: refuse}, \
+             elicitation_max_lines: 5}\n\
              tools: {homelab_dataset_destroy: never, homelab_docker_exec: always}\n\
              triggers: {new_network: any, new_bind: never, elevated: never, other: never, \
              dataset_props: never}\n",
@@ -486,6 +496,7 @@ mod tests {
         .unwrap();
         assert_eq!(a.gate.default, GateSetting::ApproveTool);
         assert!(a.gate.honours_flag.is_empty());
+        assert_eq!(a.gate.elicitation_max_lines, 5);
         assert_eq!(a.gate.clients["cc-headless"], GateKind::Link);
         assert_eq!(a.gate.clients["dbm-id"], GateKind::None);
         assert_eq!(a.gate.static_token, Some(GateKind::ApproveTool));

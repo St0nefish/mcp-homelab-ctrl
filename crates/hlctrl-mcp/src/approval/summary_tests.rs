@@ -448,17 +448,18 @@ fn the_summary_matches_byte_for_byte_through_json() {
             .unwrap()
             .id
     };
-    let id = held(&store);
     for altered in [
         summary.replace('\n', "\r\n"),
         format!("{summary}\n"),
         summary.replacen("  ", " ", 1),
     ] {
+        let id = held(&store);
         match store.take(&id, &me, Some("s1"), &altered).0 {
-            Err(TakeError::Mismatch(_)) => {}
+            Err(TakeError::SummaryMismatch { stored, .. }) => assert_eq!(stored, summary),
             other => panic!("{other:?}"),
         }
     }
+    let id = held(&store);
     let wire = serde_json::to_string(&json!({"data": {"summary": summary}})).unwrap();
     let back: serde_json::Value = serde_json::from_str(&wire).unwrap();
     let given = back["data"]["summary"].as_str().unwrap();

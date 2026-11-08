@@ -269,6 +269,23 @@ and disagree resolve to `required`.
     `clientInfo.name` is in `approval.gate.honours_flag` (default
     `[claude-code]`), else `link`. The unauthenticated mode has neither key;
     the static token has no `client_id`, so `clients` never applies to it.
+  - **Per-call choice (D20).** When `auto` picks `elicitation` for a client
+    whose `clientInfo.name` is in `honours_flag` (interactive Claude Code),
+    the session can use both `elicitation` and `approve_tool`, and each ask
+    chooses: `elicitation` when the whole summary fits the client's dialog,
+    at most `approval.gate.elicitation_max_lines` lines (default 3) and no
+    line wider than 76 columns (a non-ASCII character counted as two);
+    otherwise `approve_tool`. Claude Code's elicitation dialog shows only
+    the first three lines of the message, each cut at the terminal width,
+    with no way to expand it, while the `homelab_approve` prompt shows the
+    whole summary: a summary whose detail the dialog would hide is never
+    elicited. The approval summaries the server builds run to more than
+    three lines, so under the default every such ask is an
+    `approval_required`. Such a session lists `homelab_approve`. A call
+    still asks once, through one gate. A gate set by `clients`,
+    `static_token` or `default` is never changed per call, and `auto`'s
+    elicitation for a client outside `honours_flag` (no `approve_tool` to
+    fall back to) stays elicitation.
   - **`none`:** no gate, for trusted automation whose approval happens
     upstream, such as agent-sandbox's `dbm`, which mints devbox grants
     (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
@@ -304,7 +321,10 @@ and disagree resolve to `required`.
     `data.approval_id` and `data.summary` and is held, bound to the caller
     and the MCP session, for `pending_ttl`, used once. `homelab_approve`
     (§Approval), which carries `requiresUserInteraction` and is listed only in
-    these sessions, runs it when given the summary byte for byte.
+    these sessions and the per-call ones, runs it when given the summary
+    byte for byte. A summary that differs is `approval_mismatch` with the
+    stored summary in its `data`, and the call stays held for two such
+    answers; the third discards it (`approval_stale`).
   - **`link`:** the approval page is not served by this server yet, so a
     `link` session has no usable gate; nor has a `link` session without an
     OAuth subject (the static token, the unauthenticated mode).
@@ -606,14 +626,27 @@ and disagree resolve to `required`.
     field), `not_approved` (the field false), `timeout` (no answer within
     `pending_ttl`) or `failed` (the request could not be sent). Final: no
     other gate is tried. Nothing ran.
-  - `approval_mismatch` — `homelab_approve` named a held call it may not run:
-    the summary differs from the server's by any byte, or the call was held
-    for another caller or MCP session. The held call stays held.
+  - `approval_mismatch` (+`data` for a differing summary) —
+    `homelab_approve` named a held call it may not run: the summary differs
+    from the server's by any byte, or the call was held for another caller
+    or MCP session. The held call stays held. When the caller and session
+    are the ones the call was held for and only the summary differs,
+    `data` carries `approval_id`, `summary` (the stored text, byte for
+    byte) and `mismatches_left`: retry `homelab_approve` with `data.summary`
+    exactly. The call stays held for two summary mismatches; the third
+    discards it and answers `approval_stale`, and nothing ran. An altered
+    summary is never accepted. A mismatch of caller or session carries no
+    `data` and does not count. Handing the text back shows the owner
+    nothing new: the owner approves on the `homelab_approve` call's own
+    prompt, which shows the summary the agent sent, and the server runs the
+    call only when that is the stored text.
   - `approval_expired` — no call is held under that `approval_id`: it
     expired (`pending_ttl`), was already run, or the server restarted. Redo
     the call.
   - `approval_stale` — the held call, replayed, no longer asks what was
-    approved (what it resolves to changed). Nothing ran; redo the call.
+    approved (what it resolves to changed), or `homelab_approve` was given
+    a differing summary a third time and the held call was discarded.
+    Nothing ran; redo the call.
   - `approval_unavailable` (+`reason`, `config`) — the call needs approval
     and could not be asked: `reason` is `link_unavailable` (the session's
     gate is `link`, which this server does not serve yet) or `no_subject`
@@ -3490,12 +3523,19 @@ once the user approves it.
   as given.
 - Carries `_meta["anthropic/requiresUserInteraction"]: true`: the client
   shows the user this call's input, the summary, and the user approves it.
-  Listed, and callable, only in an operator's session whose gate is
-  `approve_tool`; anywhere else it does not exist for the caller (`tool not
-  found`).
+  Listed, and callable, only in an operator's session that can use
+  `approve_tool`: its gate is `approve_tool`, or `auto` chose elicitation for
+  a client in `honours_flag` and asks a summary the dialog cannot show
+  whole through `approve_tool` (D20). Anywhere else it does not exist for
+  the caller (`tool not found`).
 - The held call must have been made by the same caller (audit name and OAuth
   client) in the same MCP session, and `summary` must equal the server's byte
-  for byte; otherwise `approval_mismatch`, and the call stays held. An id
+  for byte; otherwise `approval_mismatch`, and the call stays held. For a
+  summary that differs, the answer's `data.summary` is the stored text and
+  `data.mismatches_left` how many more mismatches the call survives: retry
+  with `data.summary` exactly. The third summary mismatch discards the held
+  call (`approval_stale`); a caller or session mismatch neither counts nor
+  tells anything of the held call. An id
   that is not held (expired after `pending_ttl`, already used, or lost to a
   restart) is `approval_expired`.
 - The held call then runs as it was made: its target is resolved again, and
@@ -5677,6 +5717,7 @@ grant's changes are always recorded*).
       unavailable:               # a call no gate can ask for; a map, a scalar is refused
         dynamic: allow           # allow | refuse: a call a trigger made ask
         always: refuse           # allow | refuse: a call of an `always` tool
+      elicitation_max_lines: 3   # lines the elicitation dialog shows (D20); 0: never elicit there
     tools: {}                    # tool -> always | dynamic | never
     triggers:
       new_network: unshared      # unshared | any | never
@@ -5715,7 +5756,12 @@ grant's changes are always recorded*).
   refuses the whole file, its message naming the map form.
   `gate.default: none` refuses the whole file too: `none` is set per
   identity, under `clients` or `static_token` (*`none`*, §Conventions,
-  *Approval*).
+  *Approval*). `gate.elicitation_max_lines` is the most lines the client's
+  elicitation dialog shows (Claude Code: 3): where `auto` chose elicitation
+  for a client in `honours_flag`, a summary longer than that, or with a
+  line wider than 76 columns, asks through `approve_tool` (*Per-call
+  choice*); `0` sends every such ask there. Change it only when the
+  client's dialog changes.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
