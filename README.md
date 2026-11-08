@@ -1,6 +1,45 @@
 # homelab-ctrl
 
-A Rust control plane for the homelab. Crate layout:
+A Rust control plane for the homelab: the owner's sysadmin tool, and a contained way to
+hand one project to a headless agent. Every node operation is a typed op served by a
+privileged helper on the node; the controller decides who may ask for what.
+
+## Who uses it
+
+Three kinds of caller, in this order of priority. Each behaviour in the docs says which
+one it applies to.
+
+- **Admin (first-class).** The owner, through interactive Claude Code sessions over OAuth
+  (the operator tier of `hlctrl-mcp`) and through the `hlctrl` CLI, which is always admin.
+  The baseline it is measured against is ssh as root, so the admin may do everything
+  except the host-safety floor (writes escaping through links, `/proc`/`/sys`/`/dev`,
+  writes under `.zfs`/`.snapshots`, dockerd's own storage, pool roots, the helper's own
+  integrity). A risky change asks once: the server decides from the content what the
+  change adds (a new network, bind, capability, privileged service, a write outside the
+  policy roots), asks the owner by elicitation, a flagged `homelab_approve` or an approval
+  link, and records what was approved in the project's baseline so it is not asked again.
+  A change that adds nothing risky just runs.
+- **Tenant.** A grant token (`hlg_`, route `/mcp/grant`) handed to a headless agent,
+  usually on a devbox. Inside the grant's projects it may do everything (edit, deploy,
+  update, restart, rebuild, read logs) without asking. Outside them it is confined to the
+  grant's allowances (networks, binds, capabilities and the like, per rule) plus the
+  server's `shared` set in `server.yaml`. What the admin set up in the project stays
+  usable (the status-quo ratchet): the tenant may remove such an item, a removed item
+  never comes back for it, and it can add nothing new beyond the grant. A tenant never
+  prompts; what is not allowed is refused.
+- **Trusted automation.** An authenticated OAuth client approved upstream, such as
+  agent-sandbox's `dbm`, which mints and manages devbox grants with a client-credentials
+  token. Its gate is `none` (`approval.gate.clients.<client_id>: none` in `server.yaml`):
+  it is never asked, and every call that would have asked is audited `approved_upstream`.
+  Only an authenticated identity selects `none`; it is never a default.
+
+The node policy (`nodes/<host>/policy.yaml`) holds only the node's own facts (filesystem
+layout, roots, update settings); per-caller scope and approval live in the server
+(`server.yaml` and the grant definitions). The model is stated in `CLAUDE.md`, "Who This
+Tool Serves", and recorded in
+[`docs/decisions/two-caller-roles.md`](docs/decisions/two-caller-roles.md).
+
+## Crates
 
 - **`hlctrl-priv`** (library + binary `hlctrl-priv`) — the node-side privileged helper:
   runs as root on each node and serves a closed set of typed JSON-RPC ops. Every node

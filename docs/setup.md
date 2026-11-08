@@ -5,6 +5,31 @@ A runbook for standing up a working instance: one controller (the `hlctrl-mcp` s
 coding agent with a human at the keyboard for the steps that need one, and it reads just as
 well top to bottom for a person.
 
+## Who uses the controller
+
+The controller serves three kinds of caller. Each step below says which one it sets up.
+
+- **Admin** (first-class): the owner's interactive Claude Code sessions, signed in with an
+  OAuth client of the identity provider (or the static `HOMELAB_MCP_TOKEN`), and the `hlctrl`
+  CLI, which is always admin. An admin may do everything except the host-safety floor (writes
+  that escape through links, `/proc` `/sys` `/dev`, `.zfs`/`.snapshots`, dockerd's own
+  storage, pool roots, the helper's integrity). A risky change asks the owner once, the server
+  deciding from what the change adds, and what was approved is remembered in the project's
+  baseline on the node. The CLI asks nothing of the server's gates; it has its own typed
+  confirmations for destructive commands. Set up in Stage 4.
+- **Tenant**: a grant token (`hlg_...`) handed to a headless agent, usually on an
+  agent-sandbox devbox. Full freedom inside the grant's projects; outside them, only what its
+  grant's allowances and `server.yaml` `shared` admit. What the admin set up in a project stays
+  usable, an item the tenant removes cannot be brought back, and nothing new is added beyond
+  the grant. A tenant is never asked anything: what would ask an admin is refused. Set up in
+  Stage 5.
+- **Trusted automation**: an OAuth client (client credentials) whose approval happens
+  upstream, such as agent-sandbox's `dbm`, which mints grants once a human approved the devbox.
+  `server.yaml` gives its `client_id` the gate `none`: it is asked nothing, and every call that
+  would have asked is audited `approved_upstream`. Set up in Stage 5.
+
+## Owner docs
+
 This is a setup guide, not the specification. Where a rule has an owner doc, this runbook
 links to it instead of copying it:
 
@@ -58,11 +83,11 @@ Ask the operator these and record the answers. Defaults are the simplest working
 | # | Question | Default | Why it matters |
 |---|---|---|---|
 | 1 | Where do the config repo and the state repo live? Any git remote works for cloning; live reload needs a Gitea webhook (see [Limits](#limits-and-sharp-edges)). | One Gitea or Forgejo instance, two private repos | Stage 1, Stage 3 |
-| 2 | How does the operator authenticate to the server? | Static bearer token (`HOMELAB_MCP_TOKEN`) | OAuth needs an identity provider; grants (Stage 5) need OAuth |
+| 2 | How does the admin authenticate to the server? | Static bearer token (`HOMELAB_MCP_TOKEN`) for a first run; an OAuth client (Stage 4.2) for daily use | OAuth needs an identity provider; the grant tools and so tenants and automation (Stage 5) need OAuth |
 | 3 | Node OS: Ubuntu/Debian, or NixOS? | Ubuntu, manual install | Stage 2 |
 | 4 | Node filesystem: plain directories, ZFS or btrfs? | Plain directories (`filesystem: directory`) | Plain directories mean no pre-write snapshot safety net |
 | 5 | Where does the server container run, and what hostname and TLS front end does it get? | Any Docker host behind a reverse proxy | Stage 3 |
-| 6 | Will sandboxed agents (the sibling `agent-sandbox` project) use it? | No | Stage 5 |
+| 6 | Will sandboxed agents (tenants) and agent-sandbox's `dbm` (trusted automation) use it? | No | Stage 5 |
 
 ## Stage 0: what you need, and what you do not
 
@@ -125,13 +150,31 @@ peer_uid: 990        # must equal the uid of the node's `hlctrl` account (Stage 
 roots:
   srv: {path: /srv, projects: true}   # compose projects live in /srv/<project>/
 fs:
-  allow_paths: ["/srv/**"]            # default-deny; the file tools may touch only these
+  allow_paths: ["/srv/**"]            # where writes inside the roots may land
 ```
 
+`fs.allow_paths` (each entry at or beneath a root) is default-deny for writes inside the
+roots, for every caller, and for a tenant's reads too. An admin's read inside a root needs no
+entry (only `fs.block_paths` and the floor refuse it), and an admin's path outside every root
+needs none either: a write there asks for approval (trigger `write_outside_roots`), refused
+only by the floor and `fs.block_paths`. A tenant never reaches a path outside the roots.
+
 Node policy holds the node's own facts and the floor every caller shares, nothing per
-caller or per project: `version`, `peer_uid`, `roots`, `fs.*`, `compose.pull_budget_secs`,
-`update.*`, `snapshots.pre_ttl`, `sanoid` and `btrfs.subvolumes`, all documented in
-[`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). The compose content
+caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/schema.rs`):
+
+| Key | What |
+|---|---|
+| `version` | must be `1` |
+| `peer_uid` | the `hlctrl` account's uid; not 0 |
+| `roots.<name>` | `path`, and `projects: true` for a root compose projects live in |
+| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, no write lands in a root and a tenant reads nothing there |
+| `compose.pull_budget_secs` | longest all image pulls of one compose operation may take together; absent, 15 minutes; 1 to 7200 |
+| `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
+| `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
+| `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
+| `btrfs.subvolumes` | where the btrfs subvolume ops may create and delete; absent, those ops are refused |
+
+All are documented in [`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). The compose content
 rules (binds, capabilities, networks, volumes) are compiled into the helper and judged per
 caller: an operator session or the CLI (admin) is refused only the floor, and a grant token
 (tenant) is held to its project plus its grant's allowance, which the server resolves from
@@ -141,41 +184,50 @@ Every unknown key fails the load. The keys that held per-project allowlists,
 `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks`, are unknown keys
 too: a policy that sets one is refused (`hlctrl-priv check-policy`, the helper's start and
 `policy.sync` alike), with an error naming the key and where its content goes: a grant's
-compose allowance (`binds`, `networks`, `privileged`, ...), its `exec_privileged`, or the
-`server.yaml` `shared` section. Remove them from every `nodes/<host>/policy.yaml` before
+compose allowance (`binds`, `networks`, `privileged`, ...), a grant rule's
+`exec_privileged`, or the `server.yaml` `shared` section. An admin needs none of them.
+Remove them from every `nodes/<host>/policy.yaml` before
 installing a helper that refuses them.
 
-Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
-project, the Loki URL, the `shared` set and the `approval` section; unknown keys are parse errors
-([`TOOLS.md`](TOOLS.md), Configuration).
+Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
+`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared` and
+`approval`; every key at every level is optional, and an unknown key or a YAML anchor is a
+parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
+startup and, at a reload, leaves the previous policy in force.
 
-`shared` is what every grant (a tenant) may use outside its projects without its spec naming
-it, per node or for all nodes. Put there the networks a new service behind the reverse proxy
-needs:
+`shared` (tenant only) is what every grant may use outside its projects without its spec
+naming it, on every node (`all`) or on one (`nodes.<node>`). Absent, it admits nothing. Put
+there the networks a new service behind the reverse proxy needs:
 
 ```yaml
 shared:
+  all: {}                                   # allowance fields for every node
   nodes:
     node1: {networks: [net-traefik, net-internet]}
 ```
 
-It takes the allowance fields of a grant rule's `compose` ([`TOOLS.md`](TOOLS.md),
-`homelab_grant_create`). An elevated item (`privileged`, `host_network`, host namespaces,
-`security_opt`, `socket_proxy: write`, `secret_mounts`, `image`, a root-equivalent capability)
-refuses the whole file: grant it in the one grant that needs it. A node name not in the
-inventory is logged at `warn`. Operator sessions and the CLI (the admin) are not limited by
-it: they need neither `shared` nor a grant.
+Each entry takes the allowance fields of a grant rule's `compose` (`AllowanceFields` in
+`crates/hlctrl-priv/src/proto/role.rs`; `homelab_grant_schema` lists them as
+`compose_fields`). An elevated item refuses the whole file: `privileged`, `host_network`,
+`host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`, `socket_proxy: write`, a
+root-equivalent `cap_add`, a bind (or bind class) of the docker socket or a host directory, a
+writable bind of a host path, `secret_mounts` and `image`. Grant such an item in the one grant
+that needs it. A node name not in the inventory is logged at `warn` at each load, not refused.
+The admin (operator sessions and the CLI) is not limited by `shared`: it needs neither
+`shared` nor a grant. For the admin, `shared` only narrows what asks: a compose item it
+admits is not new, so no trigger asks about it (except under `new_network: any`).
 
-`approval` decides how an operator session's calls are approved ([`TOOLS.md`](TOOLS.md),
-Conventions, *Approval*). Grants are never asked. The defaults, which an absent section
-gives:
+`approval` (admin only) decides how an operator session's calls are approved
+([`TOOLS.md`](TOOLS.md), Conventions, *Approval*). A tenant is never asked. The defaults, which
+an absent section gives (`ApprovalSection` in `crates/hlctrl-mcp/src/approval/config.rs`):
 
 ```yaml
 approval:
   gate:
-    default: auto              # auto | elicitation | approve_tool | link
+    default: auto              # auto | elicitation | approve_tool | link (never none)
     honours_flag: [claude-code]
-    clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+    clients: {}                # OAuth client_id -> elicitation | approve_tool | link | none
+    # static_token:            # unset | elicitation | approve_tool | link | none
     pending_ttl: 5m
     link_ttl: 10m
     unavailable:               # a call that needs approval where no gate can ask
@@ -187,6 +239,10 @@ approval:
              write_outside_roots: ask, exec_privileged: ask, self_target: ask,
              root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
 ```
+
+`static_token` unset means the static token's sessions are chosen like an OAuth client that
+`clients` does not list. `pending_ttl` and `link_ttl` are `<n>s`, `<n>m` or `<n>h`, from 30s
+to 1h.
 
 The compose triggers decide what an operator's compose-file write, `up`, `start`,
 `restart`, `rebuild` and `homelab_compose_run` ask about. The server dry-runs the render
@@ -203,8 +259,13 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
   socket), whatever its kind; it wins over the other three.
 - `other`: `ask` for every other new item (a capability, a device, a foreign volume, an
   unknown key, ...).
-- `exec_privileged` also asks before `homelab_compose_run` of a privileged service, and
-  `self_target` before a call on the server's own project.
+- `exec_privileged` asks before `homelab_docker_exec` into, and `homelab_compose_run` of, a
+  privileged container, and `self_target` before a call on the server's own project (Stage
+  3.3).
+- `write_outside_roots`: `ask` before an admin's write of an absolute path outside every
+  policy root (a host file such as `/etc/nginx/nginx.conf`).
+- `root_itself`: `ask` before an admin's `homelab_file_attrs` on a policy root itself.
+- `secret_delete`: `ask` before every admin `homelab_secret_delete`.
 - `dataset_props`: `ask` (the default) before an admin's `homelab_dataset_create` that gives
   a property a tenant could not set (a `dredge:` property, an admin-only native property
   such as `readonly`, a wider `sharenfs`); `never` lets it run unasked. A create of
@@ -220,26 +281,38 @@ compose reads besides the compose files (the root `.env`, an `env_file`, an `inc
 never asked; the same items are refused for them unless their allowance or the baseline
 admits them.
 
-Under `auto`, interactive Claude Code gets form elicitation (a dialog in the session) and
-keeps the approval flag on the destructive tools. Its dialog shows only the first three
-lines of a message, each cut at the terminal width, so each ask chooses its gate: a
-summary that fits `elicitation_max_lines` lines (default 3) of at most 76 columns is
-elicited, a longer one answers `approval_required` and the agent calls `homelab_approve`,
-whose prompt shows the whole summary. Every summary the server builds is longer than
-three lines, so under the default Claude Code approves through `homelab_approve`. Set
-`elicitation_max_lines` only if Claude Code's dialog changes how many lines it shows;
-`0` sends every ask to `homelab_approve`. A gate set under `clients`, `static_token` or
-`default` is never changed per call. Headless Claude Code (`claude -p`)
-declares elicitation too but cancels it at once, so it can never approve under `auto`, and
-it shares its `client_id` with the interactive client. Give headless use its own OAuth
-client id in Authelia and map it to `approve_tool` (the agent then calls
-`homelab_approve`, which a headless session denies too) or keep such sessions off the
-approval-gated tools:
+The gate of a session is chosen in this order: `clients.<client_id>` (the verified OAuth
+client of the token) or, for the static token, `static_token`; then `default` unless it is
+`auto`; then `auto`, which picks `elicitation` when the client declared form elicitation at
+`initialize`, else `approve_tool` when its self-declared `clientInfo.name` is in
+`honours_flag`, else `link`. The self-declared name only chooses among gates; it never
+selects `none`.
+
+Under `auto`, interactive Claude Code (the admin's usual client) gets form elicitation (a
+dialog in the session) and keeps the approval flag on the `always` tools. Its dialog shows
+only the first three lines of a message, each cut at the terminal width, so each ask chooses
+its gate: a summary that fits `elicitation_max_lines` lines (default 3) of at most 76 columns
+is elicited, a longer one answers `approval_required` and the agent calls `homelab_approve`,
+whose prompt shows the whole summary. Every summary the server builds is longer than three
+lines (a headline, the reasons, a blank line, then the detail), so under the default Claude
+Code approves through `homelab_approve`. Set `elicitation_max_lines` only if Claude Code's
+dialog changes how many lines it shows; `0` sends every ask to `homelab_approve`. A gate set
+under `clients`, `static_token` or `default` is never changed per call.
+
+Headless Claude Code (`claude -p`) declares elicitation too but cancels it at once (the call
+answers `approval_declined`), and it denies a flagged call, `homelab_approve` included, so it
+can approve nothing under any gate. It also shares its `client_id` with the interactive
+client. Do not map a headless client to `approve_tool`. Give headless admin use its own OAuth
+client id and map it to `link`, so `gate.unavailable` below decides its asks (under the
+defaults a trigger-only ask runs and is audited, an `always` tool is refused); or, when its
+approval truly happens upstream, treat it as trusted automation (`none`, below); or keep such
+sessions off the approval-gated tools. A headless agent that needs no admin powers should hold
+a grant (Stage 5) instead.
 
 ```yaml
 approval:
   gate:
-    clients: {claude-code-headless: approve_tool}
+    clients: {claude-code-headless: link}
 ```
 
 A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
@@ -254,34 +327,24 @@ and rollback, snapshot destroy, grant create, helper update and every other `alw
 are refused until the client is mapped to a gate that asks. `unavailable` is always the
 map `{dynamic, always}`; a scalar `unavailable: allow` or `unavailable: refuse` refuses the
 whole file. Set `dynamic: refuse` where no unasked admin call is acceptable, or map such
-clients to a gate that asks. A `tools` key that names no tool or a former tool name, or
-`link_ttl` under `pending_ttl`, refuses the whole file. Held approvals live in memory; a
-restart drops them.
+clients to a gate that asks. Each of these refuses the whole file: a `tools` key that names
+no tool, a former tool name (the error names the current one) or `homelab_approve`;
+`link_ttl` under `pending_ttl`; a TTL outside 30s..1h; a scalar `unavailable`;
+`default: none`. Held approvals live in memory; a restart drops them.
 
-Trusted automation whose approval happens upstream gets the `none` gate: nothing is asked
-in its sessions, every call that would have asked runs, and each writes an audit row
-`approved_upstream` naming the client (new compose items it ran with are recorded in the
-baseline). agent-sandbox's `dbm` is the case: it calls `homelab_grant_create`, `_update`,
-`_revoke`, `_show`, `_schema` and `_validate` as an operator once a human approved the
-devbox, declares no elicitation, and under the defaults would be refused
-`approval_unavailable` on every `always` grant tool. Map its OAuth client id (the
-`client_id` of its client-credentials token in Authelia) to `none`; for a deployment where
-it authenticates with the static `HOMELAB_MCP_TOKEN` instead, set `static_token: none`
-(the static token reaches no administration tool, so the grant tools need the OAuth
-client):
+**Trusted automation** whose approval happens upstream gets the `none` gate: nothing is
+asked in its sessions, every call that would have asked runs, and each writes an audit row
+`approved_upstream` naming the client; new compose items it ran with join the project's
+baseline as approved. A `none` session lists no `homelab_approve` and no tool flagged.
+agent-sandbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
+`clients.<client_id>` and `static_token`: `gate.default: none` refuses the whole file (it
+would run every unnamed session's calls unasked), a grant never has it, and the self-declared
+`clientInfo.name` never selects it. `static_token: none` exists, but the static token reaches
+no administration tool, so automation that mints grants needs an OAuth client.
 
-```yaml
-approval:
-  gate:
-    clients:
-      agent-sandbox-dbm: none      # dbm's OAuth client_id
-    # static_token: none           # only when dbm uses the static token
-```
-
-`none` is accepted only there: `gate.default: none` refuses the whole file, a grant never
-has it, and the self-declared `clientInfo.name` never selects it.
-
-Commit and push to `master`. The operator also keeps the controller's **public** key here as
+Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
+the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
+them (and `HL_STATE_WEBHOOK_BRANCH`, Stage 3.4) for repos on another branch. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
 
 The state repo needs no content; the server writes `changes/` into it. Its remote must accept
@@ -404,9 +467,12 @@ Point the CLI at your repos and key (add these to your shell profile):
 ```bash
 export HL_CONFIG_URL=ssh://git@git.example.org/acme/homelab-ctrl-config.git
 export HL_STATE_URL=ssh://git@git.example.org/acme/homelab-state.git
-export HL_SSH_USER=hlctrl
+export HL_SSH_USER=hlctrl                     # the default; set it when the login differs
 export SSH_IDENTITY_FILE=$HOME/.ssh/hlctrl_key
 ```
+
+The CLI is always the admin: its commands are refused only the floor, never asked through a
+gate, and its destructive commands take a typed confirmation (or `--yes`).
 
 The CLI clones both under `$XDG_DATA_HOME/hlctrl/` when missing. There is no default URL.
 
@@ -601,8 +667,22 @@ Notes:
   (the proxy must pass the client's `Host` through, or set it to that name).
 - An MCP request body is limited to 16 MiB (413 beyond it); a proxy in front may set its own
   limit, which must not be lower.
-- `HOMELAB_MCP_STATE_DIR` enables grants, the audit log and the `/mcp/grant` route; leave it
-  unset if you do not need them.
+- `HOMELAB_MCP_STATE_DIR` enables grants, the audit log, the `/mcp/grant` route and the
+  last-good copy of `server.yaml`; leave it unset if you do not need them. The audit log's
+  limits are `HOMELAB_MCP_AUDIT_RETENTION_DAYS` (default 90), `HOMELAB_MCP_AUDIT_MAX_ROWS`
+  (default 1000000), `HOMELAB_MCP_AUDIT_MAX_DENIALS_PER_MINUTE` (default 60) and
+  `HOMELAB_MCP_FORGE_LOG_MAX_LINES_PER_MINUTE` (default 600).
+- OAuth (the admin's daily sign-in, and required for the grant tools) is configured with
+  `HOMELAB_MCP_OAUTH_*`: Stage 4.2.
+- Optional features, each off until its variables are set ([`TOOLS.md`](TOOLS.md),
+  Configuration): the infra-issue tools need `HOMELAB_MCP_GITEA_URL`,
+  `HOMELAB_MCP_GITEA_TOKEN(_FILE)` and `HOMELAB_MCP_INFRA_ISSUE_REPO` (any one missing hides
+  them); Loki reads take `loki.url` in `server.yaml` and `LOKI_TOKEN(_FILE)` (a `LOKI_URL`
+  variable is not read, and startup warns that it is ignored); `HOMELAB_MCP_DESCRIPTIONS_FILE`
+  overrides tool descriptions.
+- `HOMELAB_MCP_POLICY_FILE` and `HOMELAB_MCP_POLICY_FILE_FILE` are not read: the server
+  refuses to start while either is set, naming `server.yaml` in the config repo as where its
+  content goes.
 - Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither), and
   optionally `HLCTRL_MCP_SELF_SERVICE` (the compose service the server runs as, e.g. `mcp`),
   to guard the server's own compose project. One of the pair alone, or the service without
@@ -744,9 +824,12 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
 To roll back, restore the previous image tag and the step 7 edits. A root process reads the
 `$PUID` files, so nothing needs to be chowned back.
 
-## Stage 4: connect an agent
+## Stage 4: connect the admin
 
-**AGENT** for the registration command, **HUMAN** for the token.
+Every operator session on `/mcp` is the admin. **AGENT** for the registration command,
+**HUMAN** for the token, the identity-provider client and the browser sign-in.
+
+### 4.1 With the static token
 
 With the static token (Claude Code; the endpoint is `/mcp`, streamable HTTP):
 
@@ -756,42 +839,180 @@ claude mcp add --transport http controller https://hlctrl.example.org/mcp \
 ```
 
 The server also accepts the token in an `X-Homelab-Token` header. Other MCP clients that
-support streamable HTTP and custom headers work the same way. For OAuth instead, see
-[`mcp-oauth-design.md`](mcp-oauth-design.md) section 3 (a pre-registered public PKCE client)
-and [`TOOLS.md`](TOOLS.md) (OAuth).
+support streamable HTTP and custom headers work the same way. A static-token session is the
+admin for every tool except the administration tools (grants, audit log), which need an
+OAuth sign-in; its gate is `approval.gate.static_token`, else chosen as for an unlisted OAuth
+client.
+
+### 4.2 With an OAuth admin client (Authelia)
+
+**HUMAN**, at the identity provider. Register a public client for the owner's interactive
+Claude Code ([`mcp-oauth-design.md`](mcp-oauth-design.md) section 3 is the reference; written
+against Authelia): `public: true`, `token_endpoint_auth_method: none`, `require_pkce: true`
+(S256), grant types `authorization_code` and `refresh_token`, redirect URIs
+`http://127.0.0.1/callback` and `http://localhost:<port>/callback`, scopes including
+`mcp:read` and `offline_access`, `access_token_signed_response_alg: RS256` (otherwise
+Authelia's access tokens are opaque and refused), and `audience: [https://hlctrl.example.org/mcp]`
+with `requested_audience_mode: implicit` (Authelia puts only the configured audience in `aud`).
+
+**AGENT**, on the server (the Stage 3.3 compose `environment:`, then restart; OAuth is read
+once at startup). **Untested** as a sequence in this runbook; each setting is from the code and
+[`TOOLS.md`](TOOLS.md), OAuth:
+
+```yaml
+      HOMELAB_MCP_OAUTH_ISSUER: https://auth.example.org          # byte-exact `iss`; Authelia's has no trailing slash
+      HOMELAB_MCP_OAUTH_AUDIENCE: https://hlctrl.example.org/mcp  # what Authelia stamps into `aud`
+      HOMELAB_MCP_OAUTH_RESOURCE: https://hlctrl.example.org/mcp
+      HOMELAB_MCP_OAUTH_REQUIRE_AT_JWT: "true"                    # Authelia: accept only at+jwt tokens
+      # HOMELAB_MCP_OAUTH_JWKS_URI:            unset: discovered from the issuer
+      # HOMELAB_MCP_OAUTH_REQUIRED_SCOPE:      unset (and _SCOPES unset): mcp:read
+      # HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS:  whitespace-separated; unset: no client check
+      # HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER: "false" ignores HOMELAB_MCP_TOKEN; default true
+```
+
+Any of `ISSUER`, `JWKS_URI`, `AUDIENCE`, `AUDIENCES` or `RESOURCE` set turns OAuth on, and then
+`ISSUER`, `RESOURCE` and `AUDIENCE` (or `AUDIENCES`) are required: a partial set stops the
+server, naming what is missing. `HOMELAB_MCP_OAUTH_ENABLED` forces it on or off. Every
+`HOMELAB_MCP_OAUTH_*` variable also has a `_FILE` form. `ISSUER`, `RESOURCE` and `JWKS_URI`
+must be `https` except on loopback. The full table and the crate settings read under the same
+prefix (`REQUIRE_AT_JWT` among them) are in [`TOOLS.md`](TOOLS.md), OAuth. Set
+`ALLOWED_CLIENT_IDS` to the admin client and any automation client (Stage 5.3) where the
+audience is shared with other clients.
+
+**AGENT**, on the owner's workstation (Claude Code; `--client-id` and `--callback-port` as
+registered):
+
+```bash
+claude mcp add --transport http --client-id <client id> --callback-port <port> \
+  controller https://hlctrl.example.org/mcp
+```
+
+**HUMAN:** sign in in the browser when Claude Code asks (`/mcp` in the session).
+
+Which gate this session gets: none of `clients`, `static_token` or a fixed `default` names
+interactive Claude Code, so `auto` decides. Claude Code declares form elicitation and its
+`clientInfo.name` is `claude-code` (in `honours_flag`), so the session can use both
+elicitation and `homelab_approve`, and each ask picks one by its summary's length (Stage 1,
+`approval`); under the defaults every ask goes through `homelab_approve`. Leave this client out
+of `approval.gate.clients`: mapping it would fix one gate for every call.
+
+Gate: `curl -fsS https://hlctrl.example.org/.well-known/oauth-protected-resource | jq .resource`
+prints the `RESOURCE` value, and in the signed-in session `homelab_status` answers; with
+`HOMELAB_MCP_STATE_DIR` set, `homelab_grant_list` answers too (a static-token session is
+refused it).
+
+### 4.3 Smoke test
 
 First-session smoke test, in order:
 
 1. `homelab_usage`: returns the service-layout, bind, secrets and file-editing rules. Agents
    read it before writing any compose file.
 2. `homelab_status`: lists nodes and projects; each node `reachable`.
-3. A new project is a directory that already exists on the node: the file tools resolve a
-   service with no containers only by its directory, and `homelab_dataset_create` is not
-   served on a `filesystem: directory` node. **HUMAN:** on `node1` run
-   `install -d -m 0755 /srv/hello`. Then write its first `compose.yaml` with
-   `homelab_file_write` and bring it up with
-   `homelab_compose` (`up`; a `reason` is optional for you and recorded when given). Then `homelab_which hello`,
-   `homelab_logs`, and take it down with `homelab_compose_remove` (`down`), which asks for
-   your approval (a dialog in interactive Claude Code).
+3. A new project is a directory in a projects root: the file tools resolve a service with no
+   containers only by its directory, and `homelab_dataset_create` is not served on a
+   `filesystem: directory` node. Create it with `homelab_file_write` in the root form (`node:
+   node1`, `root: srv`, `path: hello`, kind `dir`), then write `hello/compose.yaml` the same
+   way and bring it up with `homelab_compose` (`up`; a `reason` is optional for the admin and
+   recorded when given). Then `homelab_which hello`, `homelab_logs`, and take it down with
+   `homelab_compose_remove` (`down`), an `always` tool, which asks for your approval.
 
 Gate: step 2 shows `node1` reachable, and step 3's project is running and then removed.
 
-## Stage 5 (optional): agent-sandbox and grants
+## Stage 5 (optional): tenants and trusted automation
 
 The `agent-sandbox` project runs agents in containers that hold no credentials. It reaches
 this server through a sidecar proxy with a scoped **grant token** (`hlg_...`) on the
 `/mcp/grant` route; the proxy also polls this server's `/mcp/grant/sandbox-agent/liveness`
 endpoint and posts to `/mcp/grant/sandbox-agent/log`. Everything else in this runbook stands alone without it.
 
-To enable grants on this server:
+### 5.1 Enable grants
 
 1. Set `HOMELAB_MCP_STATE_DIR` (Stage 3.3).
-2. Configure OAuth (Stage 4). Minting grants uses `homelab_grant_create`, which any operator
-   signed in with OAuth may call (it asks for your approval); no extra scope is configured,
-   and the static bearer cannot mint grants.
-3. Mint a grant limited to the ops and nodes the sandbox needs, then give the token to the
-   sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox repository, covers
-   the rest, including registering the `controller` MCP route in the box.
+2. Configure OAuth (Stage 4.2). The grant tools (`homelab_grant_create`, `_list`, `_show`,
+   `_update`, `_extend`, `_revoke`, `_schema`, `_validate`) are administration tools: served
+   to any operator signed in with OAuth, whatever its token's scopes beyond the required one,
+   and refused (`denied`) to the static token. There is no `hlctrl` command for them: grants
+   are an MCP-only surface.
+3. Optionally fill `server.yaml` `shared` (Stage 1) with what every tenant may use, such as the
+   reverse proxy's networks.
+
+### 5.2 Mint a tenant grant (admin)
+
+In the admin's OAuth session, read `homelab_grant_schema` (the spec language, from the code
+that validates it), draft the spec, check it with `homelab_grant_validate`, then call
+`homelab_grant_create` with a `label`, the `spec`, and exactly one of `ttl_minutes` (1 to
+10080) or `no_expiry: true`. `homelab_grant_create`, `_update`, `_extend` and `_revoke` are
+`always` tools: each call asks the owner. The token (`hlg_` + 64 hex digits) is returned once;
+only its hash is stored.
+
+A spec is `{"allow": [rule, ...], "approval": {tool: ...}}`. Each rule names `ops` and one
+`target` (`project`, `root`, `container`, `path`, `dataset`, `node` or `global`); every name is
+exact, no wildcards, and must exist now, except a `project` target that names its `root` (a
+project that does not exist yet). Inside the grant's projects the tenant may do everything its
+ops list. Outside them it gets only:
+
+- **`compose`** (on a `project`, `root`, `container` or `node` rule): the allowance, what the
+  tenant may use outside its projects in the compose content of a project the rule covers,
+  optionally narrowed by `services` (not on a container rule). Its fields are
+  `homelab_grant_schema`'s `compose_fields` (`AllowanceFields`): `networks`, `volumes`,
+  `binds`, `bind_classes`, `devices`, `gpu`, `cap_add`, `group_add`, `privileged`,
+  `host_network`, `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
+  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`,
+  `image`. An empty allowance is refused.
+- **`secret_mounts: true`** (in `compose`): a bind this same allowance admits by `binds` skips
+  the secret checks (the project directory's ancestors, the `secrets/` scan, other projects'
+  `secrets/`), for a backup service reading whole pools. A `binds` source at or above a
+  projects root needs it.
+- **`exec_privileged: true`** (on the rule, beside `compose`): the rule's `docker.exec` and
+  `compose.oneshot` may reach a privileged container. Only on a rule that lists one of them.
+- **`server.yaml` `shared`**, which every grant gets without naming it.
+
+```json
+{"allow": [
+  {"ops": ["compose.up", "compose.restart", "file.edit", "file.write"],
+   "target": {"type": "project", "node": "node1", "project": "hello", "root": "srv"},
+   "compose": {"services": ["web"], "networks": ["net-media"],
+               "binds": [{"source": "/mnt/media", "mode": "ro"}]}}
+]}
+```
+
+Two allow rules that can apply to the same service of one project may not name different
+compose `image`s: the spec is refused `allowance_image_conflict`, naming the later rule and
+the earlier one. A patch that adds a second image to an existing rule's allowance is refused
+`patch_allowance_image_conflict`.
+
+Give the token to the sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox
+repository, covers the rest, including registering the `controller` MCP route in the box.
+
+### 5.3 A `none` client for trusted automation (agent-sandbox's `dbm`)
+
+`dbm` mints, updates, shows and revokes grants as an operator once a human approved the
+devbox; that approval is upstream, so the server must not ask again. It declares no
+elicitation and is not in `honours_flag`, so under the defaults `auto` gives it `link`, no gate
+can ask, and every `always` grant tool answers `approval_unavailable`.
+
+1. **HUMAN**, at the identity provider: a confidential client for `dbm` with the
+   `client_credentials` grant, the required scope (`mcp:read` by default) and the same
+   audience as the admin client (Stage 4.2), its access tokens signed (`RS256`). Authelia
+   puts the client's id in the token's `client_id` claim (unverified here; the server reads
+   `client_id`, else `azp`). The client secret goes to `dbm`'s own setup
+   (agent-sandbox `docs/setup.md`, *The admin surface*).
+2. **AGENT**, in the config repo's `server.yaml`, map that client id to `none`:
+
+   ```yaml
+   approval:
+     gate:
+       clients:
+         dbm-manager: none        # dbm's OAuth client_id
+   ```
+
+3. When `HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS` is set, add the client id to it.
+
+The static token is not an alternative: it reaches no administration tool, so the grant tools
+need the OAuth client.
+
+Gate: a `homelab_grant_validate` from `dbm` answers, and a `homelab_grant_create` from it runs
+without asking and shows as `approved_upstream` in `homelab_audit_list`.
 
 See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 [`DESIGN.md`](DESIGN.md) sections 5.4 (agent principals) and 6.1 (administration).
@@ -805,7 +1026,8 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 - **No snapshot safety net on `filesystem: directory`.** File writes then return
   `snapshot: null` with a `no_snapshot_backend` warning. Snapshots, rollback, diff and sanoid
   tools need ZFS (btrfs has a subset).
-- **The static token is not enough for grants** and is documented as transitional.
+- **The static token is not enough for grants** (it reaches no administration tool) and is
+  documented as transitional; tenants and trusted automation need OAuth.
 - **Image portability.** The server image builds for x86_64 only (the 1Password CLI layer).
 - **1Password at startup.** With any `*_OP_REF` variable set, the server needs 1Password reachable
   to start, and `HOMELAB_MCP_SECRET_DIR` (default `/dev/shm`) must be tmpfs when the SSH key is
@@ -834,5 +1056,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); no YAML anchors, duplicate keys or unknown keys |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
-| Server exits at start | The log names the variable: both `X` and `X_FILE` set, equal config and state tokens, equal clone paths, a non-loopback bind without auth, or an incomplete OAuth set |
+| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an unknown key) |
+| An admin call answers `approval_unavailable` | The session has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
+| Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |
