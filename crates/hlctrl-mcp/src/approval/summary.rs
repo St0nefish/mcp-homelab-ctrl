@@ -17,8 +17,10 @@
 //! bullet per reason, in full), the target as `key: value` lines, and per
 //! kind a `Command:` line (exec argv, shell-quoted), `Properties:`
 //! (dataset), `Rules:` / `Rule changes:` (grants), `New compose items`
-//! (grouped per service, elevated ones marked), the `Diff` of a file write
-//! (raw unified-diff lines), the agent's reason and the tool.
+//! (grouped per service, elevated ones marked), the owner, group and mode
+//! a file write sets (`chown` / `chmod` lines, also in the gist), the `Diff`
+//! of a file write (raw unified-diff lines), the agent's reason and the
+//! tool.
 //!
 //! **Escaping.** The renderer's own newlines are the only line breaks: every
 //! value from a caller or a node goes through
@@ -75,8 +77,12 @@ pub const DIFF: &str = "diff";
 /// (`grants::diff_specs` of the stored spec and the one it would write).
 pub const RULE_CHANGES: &str = "rule_changes";
 
+/// The target key the owner, group and mode a file write sets travel in
+/// (`{owner?, group?, mode?}`; absent when the write sets none).
+pub const ATTRS: &str = "attrs";
+
 /// Target keys a section of their own shows.
-const SECTION_KEYS: &[&str] = &[DIFF, RULE_CHANGES, "argv", "props", "reason"];
+const SECTION_KEYS: &[&str] = &[DIFF, RULE_CHANGES, ATTRS, "argv", "props", "reason"];
 
 const CUT: &str = " …(cut)";
 
@@ -573,6 +579,12 @@ fn gist(req: &ApprovalRequest) -> Option<String> {
     if let Some(cmd) = t.get("argv").and_then(command_line) {
         parts.push(format!("command: {cmd}"));
     }
+    if let Some(a) = t.get(ATTRS) {
+        let lines = attrs_lines(a);
+        if !lines.is_empty() {
+            parts.push(lines.join(", "));
+        }
+    }
     if let Some(Value::Array(p)) = t.get("props") {
         parts.push(format!("properties: {}", shown(&Value::Array(p.clone()))));
     }
@@ -601,6 +613,29 @@ fn gist(req: &ApprovalRequest) -> Option<String> {
         });
     }
     (!parts.is_empty()).then(|| parts.join(" · "))
+}
+
+/// The [`ATTRS`] of a file write as the commands that would set them: a
+/// `chown owner:group` (`chown owner`, `chown :group`) line and a
+/// `chmod mode` line, each only when the write sets it.
+fn attrs_lines(attrs: &Value) -> Vec<String> {
+    let get = |k: &str| {
+        attrs
+            .get(k)
+            .and_then(Value::as_str)
+            .map(|s| shown_str(s, false))
+    };
+    let mut out = Vec::new();
+    match (get("owner"), get("group")) {
+        (Some(o), Some(g)) => out.push(format!("chown {o}:{g}")),
+        (Some(o), None) => out.push(format!("chown {o}")),
+        (None, Some(g)) => out.push(format!("chown :{g}")),
+        (None, None) => {}
+    }
+    if let Some(m) = get("mode") {
+        out.push(format!("chmod {m}"));
+    }
+    out
 }
 
 /// The grant-create section: one bullet per rule, the approval overrides.
@@ -713,6 +748,15 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
         match command_line(argv) {
             Some(cmd) => out.extend(wrapped("  $ ", &cmd)),
             None => out.extend(wrapped("  argv: ", &shown(argv))),
+        }
+    }
+    if let Some(a) = t.get(ATTRS) {
+        let lines = attrs_lines(a);
+        if !lines.is_empty() {
+            out.push("Owner, group and mode it sets:".to_string());
+            for l in lines {
+                out.extend(wrapped("  $ ", &l));
+            }
         }
     }
     if let Some(Value::Array(props)) = t.get("props") {

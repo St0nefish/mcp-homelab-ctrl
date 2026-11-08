@@ -162,9 +162,10 @@ impl ContentJudge for WriteJudge<'_> {
     }
 }
 
-/// The target of a file write's approval: where, and the change as a
-/// unified diff (masked for a redacted file; `null` when it cannot be
-/// masked), which the summary shows and the approval's digest covers.
+/// The target of a file write's approval: where, the change as a unified
+/// diff (masked for a redacted file; `null` when it cannot be masked) and
+/// the owner, group and mode it sets (`attrs`, when it sets any), which the
+/// summary shows and the approval's digest covers.
 fn write_target(resolved: &ResolvedFile, change: WriteChange<'_>) -> Value {
     let diff = hlctrl_core::files::change::shown_diff(
         resolved,
@@ -177,6 +178,20 @@ fn write_target(resolved: &ResolvedFile, change: WriteChange<'_>) -> Value {
         "path": resolved.path,
     });
     target[super::summary::DIFF] = json!(diff);
+    if !change.attrs.is_empty() {
+        let mut attrs = Map::new();
+        let a = change.attrs;
+        for (k, v) in [
+            ("owner", a.owner.as_ref().map(ToString::to_string)),
+            ("group", a.group.as_ref().map(ToString::to_string)),
+            ("mode", a.mode.map(|m| m.as_octal())),
+        ] {
+            if let Some(v) = v {
+                attrs.insert(k.to_string(), json!(v));
+            }
+        }
+        target[super::summary::ATTRS] = Value::Object(attrs);
+    }
     target
 }
 

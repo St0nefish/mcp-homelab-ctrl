@@ -307,6 +307,21 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
                 }],
             ),
         ),
+        (
+            "always-file-write-attrs",
+            target(
+                "homelab_file_write",
+                "file.write",
+                if after {
+                    json!({"node": "box1", "project": "web", "path": "/tank/apps/web/conf/site.conf",
+                           "diff": "--- /tank/apps/web/conf/site.conf\n+++ /tank/apps/web/conf/site.conf\n@@ -1 +1 @@\n-listen 80;\n+listen 8080;\n",
+                           "attrs": {"owner": "www-data", "group": "media", "mode": "0640"}})
+                } else {
+                    json!({"node": "box1", "project": "web", "path": "/tank/apps/web/conf/site.conf"})
+                },
+                vec![Reason::AlwaysTool],
+            ),
+        ),
     ];
     if after {
         // The grant update as the server enriches it: the rule changes it

@@ -537,6 +537,7 @@ pub async fn write_file_gated(
             Precondition::Content(before) => Some(before),
         },
         after,
+        attrs: request,
     };
     let content_gate = match validate_compose_shared(runner, resolved, after, shared).await? {
         Some(check) => Some(gate.decide(resolved, change, &check).await?),

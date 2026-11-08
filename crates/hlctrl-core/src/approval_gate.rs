@@ -124,12 +124,14 @@ pub fn bind_denied(node: &str, violations: Vec<BindViolation>) -> HlError {
     }
 }
 
-/// The content change a gated write would make: what the file holds now
-/// (`None`: it does not exist, the write creates it) and what it would hold.
+/// The change a gated write would make: what the file holds now (`None`:
+/// it does not exist, the write creates it), what it would hold, and the
+/// owner, group and mode the write sets with it (empty: none).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct WriteChange<'a> {
     pub before: Option<&'a str>,
     pub after: &'a str,
+    pub attrs: &'a crate::files::attrs::AttrRequest,
 }
 
 /// Decides, from the out-of-lock render of a compose-file write, the gate

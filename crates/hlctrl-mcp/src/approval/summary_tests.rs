@@ -469,3 +469,43 @@ fn the_summary_matches_byte_for_byte_through_json() {
     fit(&mut again).unwrap();
     assert_eq!(build(&again), summary);
 }
+
+/// The owner, group and mode a file write sets are shown as the commands
+/// that would set them, each only when set, and change the digest.
+#[test]
+fn a_write_shows_the_attributes_it_sets() {
+    for (attrs, want) in [
+        (
+            json!({"owner": "1000", "group": "media"}),
+            vec!["chown 1000:media"],
+        ),
+        (json!({"owner": "alice"}), vec!["chown alice"]),
+        (
+            json!({"group": "media", "mode": "2775"}),
+            vec!["chown :media", "chmod 2775"],
+        ),
+        (json!({"mode": "0600"}), vec!["chmod 0600"]),
+        (json!({}), vec![]),
+    ] {
+        assert_eq!(attrs_lines(&attrs), want, "{attrs}");
+    }
+    let write = |attrs: Option<serde_json::Value>| {
+        let mut t = json!({"node": "box1", "path": "/tank/apps/web/a.conf", "diff": "+x\n"});
+        if let Some(a) = attrs {
+            t[ATTRS] = a;
+        }
+        ApprovalRequest {
+            tool: "homelab_file_write".into(),
+            op: "file.write".into(),
+            target_label: "Target",
+            target: t.as_object().unwrap().clone(),
+            reasons: vec![Reason::AlwaysTool],
+        }
+    };
+    let plain = write(None);
+    let chmod = write(Some(json!({"mode": "0777"})));
+    let text = build(&chmod);
+    assert!(text.contains("\n  $ chmod 0777\n"), "{text}");
+    assert!(!build(&plain).contains("chmod"));
+    assert_ne!(plain.digest(), chmod.digest());
+}
