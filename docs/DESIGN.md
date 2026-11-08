@@ -1132,8 +1132,9 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   refused those items instead;
 - `never` never asks.
 
-**Which gate asks** (`approval::gate::select`), per session:
-`approval.gate.clients[<OAuth client_id>]`, then `approval.gate.default`
+**Which gate asks** (`approval::gate::select_for`), per session:
+`approval.gate.clients[<OAuth client_id>]` (or, for the static token,
+`approval.gate.static_token`), then `approval.gate.default`
 unless `auto`, then `auto`: form elicitation if the client declared it at
 `initialize`, else `approve_tool` if its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. The self-declared name only chooses among gates;
@@ -1159,6 +1160,13 @@ the OAuth `client_id` is the only client identity Authelia vouches for.
   call of an `always` tool, default `refuse`): `allow` runs them unasked,
   audited `no_gate_available` and warned in the result (`approval_warning`);
   `refuse` answers `approval_unavailable`, naming the setting to change.
+- **`none`:** no gate, for trusted automation approved upstream
+  (agent-sandbox's `dbm`, D19). Nothing is asked for any reason; each call
+  that would have asked writes an audit row `approved_upstream` naming the
+  client, and its new compose items join the baseline as approved. Only
+  `clients.<client_id>` or `static_token` can name it (`default: none` is
+  refused at load), never a grant or the self-declared name; its sessions
+  list no `homelab_approve` and no flagged tool.
 
 **One call, one prompt.** A call's gate points gather their reasons into one
 request (`approval::CallCtx`): the target resolution runs gathering

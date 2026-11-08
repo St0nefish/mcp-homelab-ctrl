@@ -187,6 +187,32 @@ is refused:
 
 - [ ] Draft the `shared` and `approval` sections (3.2) on a branch of the config repo. The
       0.3.32 server rejects both keys.
+- [ ] Write the draft in the release's shapes only: the release accepts no older form and
+      refuses the whole file on one. `approval.gate.unavailable` is the map
+      `{dynamic: allow|refuse, always: allow|refuse}` (a scalar `allow`/`refuse` is
+      refused), every `approval.tools` key is a current tool name (a former name such as
+      `homelab_dataset_inherit` is refused, the message naming the current one), and
+      `approval.gate.default` is never `none`.
+- [ ] **agent-sandbox `dbm` (D19): put its gate in the draft, or devbox grant minting is
+      refused after the upgrade.** dbm calls `homelab_grant_create`, `_update`, `_revoke`,
+      `_show`, `_schema` and `_validate` as an operator, declares no elicitation, and is
+      approved upstream at devbox creation. The grant tools that change a grant are
+      `always`, and `approval.gate.unavailable.always` defaults to `refuse`, so without a
+      gate entry each such call answers `approval_unavailable` and no devbox gets its
+      grant. Look up the `client_id` of dbm's client-credentials client in Authelia (1.9)
+      and add it with `none`:
+
+      ```yaml
+      approval:
+        gate:
+          clients:
+            <dbm client_id>: none
+      ```
+
+      If dbm authenticates with the static bearer instead, the entry is
+      `approval.gate.static_token: none`; the static token reaches no administration tool,
+      though, so the grant tools need the OAuth client. Commit it with the rest of the
+      draft right after the redeploy (3.2); until that commit, devbox creation fails.
 - [ ] Decide whether any op should still require a `reason` from an operator. The built-in
       `require_reason` defaults (`compose.up`/`down`, `secret.generate`/`copy`, sanoid,
       exec) are gone: an admin is required a reason only where `server.yaml` opts in. A
@@ -204,6 +230,8 @@ is refused:
       tools, and the static token still cannot reach them. Dropping it from the client
       config is optional cleanup.
 - [ ] No approval-page OIDC client is needed: the `link` gate is not built in this release.
+- [ ] Note the `client_id` of agent-sandbox `dbm`'s client-credentials client, for its
+      `none` gate (1.8).
 
 ## 2. The release
 
@@ -265,24 +293,34 @@ network is refused it; operator sessions are unaffected.
       ```yaml
       approval:
         gate:
-          default: auto              # auto | elicitation | approve_tool | link
+          default: auto              # auto | elicitation | approve_tool | link (never none)
           honours_flag: [claude-code]
-          clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+          clients:                   # OAuth client_id -> elicitation | approve_tool | link | none
+            <dbm client_id>: none    # agent-sandbox dbm (1.8, D19)
+          # static_token: none       # only if dbm uses the static bearer
           pending_ttl: 5m
           link_ttl: 10m
-          unavailable: allow         # allow | refuse
+          unavailable:               # a map; a scalar refuses the file
+            dynamic: allow           # allow | refuse
+            always: refuse           # allow | refuse
         tools: {}                    # tool -> always | dynamic | never
         triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
                    write_outside_roots: ask, exec_privileged: ask, self_target: ask,
                    root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
       ```
 
-  - `unavailable: allow` runs a call that needs approval, in a session where no gate can
-    ask (a client with no elicitation outside `honours_flag`, or the static token on the
-    `link` gate), with an audit row `no_gate_available` and an `approval_warning` in the
-    result. Set `refuse` if such a client must never run an admin call unasked.
+  - `unavailable.dynamic: allow` runs a call a trigger made ask, in a session where no
+    gate can ask (a client with no elicitation outside `honours_flag`, or the static token
+    on the `link` gate), with an audit row `no_gate_available` and an `approval_warning`
+    in the result; `unavailable.always: refuse` refuses an `always` tool's call there.
+    Set `dynamic: refuse` if such a client must never run an admin call unasked.
+  - `none` (dbm's entry) asks nothing in that client's sessions; each call that would
+    have asked writes an audit row `approved_upstream` naming the client.
   - `link` is not served in this release: a session on it has no gate.
-  - A `tools` key naming no tool, or `link_ttl` under `pending_ttl`, refuses the file.
+  - A `tools` key naming no tool or a former tool, a scalar `unavailable`,
+    `default: none`, or `link_ttl` under `pending_ttl`, refuses the file.
+- [ ] dbm's `none` entry (1.8). Check: a devbox creation mints its grant, and
+      `homelab_audit_list` shows an `approved_upstream (client_id <id>)` row for it.
 - [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: approve_tool}`.
 - [ ] The `require_reason` entries decided in 1.8.
 - [ ] Check: `/healthz` stays `ok`, and the server log shows the reload with no parse error.

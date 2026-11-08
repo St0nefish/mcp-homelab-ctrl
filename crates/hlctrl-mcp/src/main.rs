@@ -5891,7 +5891,7 @@ impl HomelabServer {
     ) -> Vec<rmcp::model::Tool> {
         let policy = self.policy.current();
         let cfg = policy.approval();
-        let selected = approval::gate::select(principal.client_id(), view, &cfg.gate);
+        let selected = approval::gate::select_for(principal, view, &cfg.gate);
         Self::tool_router()
             .list_all()
             .into_iter()
@@ -5985,11 +5985,8 @@ impl rmcp::ServerHandler for HomelabServer {
         let audit = self.audit_log();
         let session = sessions::session_id(&context).map(str::to_owned);
         let view = approval::gate::SessionView::of(&context.peer);
-        let selected = approval::gate::select(
-            principal.client_id(),
-            &view,
-            &self.policy.current().approval().gate,
-        );
+        let selected =
+            approval::gate::select_for(&principal, &view, &self.policy.current().approval().gate);
         // `homelab_approve` answers for the call it runs: the held call
         // replaces it, under the approval it was given.
         let mut request = request;
@@ -18930,6 +18927,43 @@ nodes:
             assert!(out.0.get("baseline").is_none(), "{}", out.0);
         }
 
+        /// D19: in a session whose gate is `none` (here the static token's,
+        /// `approval.gate.static_token: none`) an `up` with a new network asks
+        /// nothing, runs, and records the network as approved, as an
+        /// approved `up` does; the next `up` asks nothing either.
+        #[tokio::test]
+        async fn a_none_session_runs_an_up_and_records_its_items() {
+            let (_d, mut server, h) = compose_server_fixture();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml("approval: {gate: {static_token: none}}").unwrap(),
+            );
+            let static_token = Principal::Operator {
+                credential: principal::OperatorCredential::StaticToken,
+                sub: None,
+                client_id: None,
+            };
+            let added = serve_render(&h, vec![net("web", "net-ext", ItemStatus::New)]);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[],
+                principal::scope(
+                    static_token,
+                    server.homelab_compose(compose_params(
+                        ComposeLifecycleOperation::Up,
+                        &[],
+                        None,
+                    )),
+                ),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(out.0.get("approval_warning").is_none(), "{}", out.0);
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+            assert_eq!(out.0["baseline"]["added"], 1, "{}", out.0);
+            assert_eq!(added.lock().unwrap().len(), 1);
+        }
+
         /// MED-B: an `up` whose new items do not fit the 4 KiB summary asks
         /// about the ones it can show (the elevated one first), records only
         /// those, and the next `up` asks about the rest.
@@ -27830,7 +27864,7 @@ nodes:
             /// Code; a client with no gate is refused approval_unavailable
             /// under the default `unavailable.always: refuse` (D17), naming
             /// the setting, and runs it unasked, warned, under
-            /// `always: allow` (or the D13 scalar `allow`).
+            /// `always: allow`.
             #[tokio::test]
             async fn an_always_tool_is_gated_unless_the_client_asks_on_the_flag() {
                 let (_d, mut server, _h) = exec_server(b"", b"", exited(0));
@@ -27876,7 +27910,8 @@ nodes:
 
                 for yaml in [
                     "approval: {tools: {homelab_usage: always}}",
-                    "approval: {gate: {unavailable: refuse}, tools: {homelab_usage: always}}",
+                    "approval: {gate: {unavailable: {dynamic: refuse, always: refuse}}, \
+                     tools: {homelab_usage: always}}",
                     "approval: {gate: {unavailable: {dynamic: allow}}, \
                      tools: {homelab_usage: always}}",
                 ] {
@@ -27901,7 +27936,8 @@ nodes:
                 for yaml in [
                     "approval: {gate: {unavailable: {always: allow}}, \
                      tools: {homelab_usage: always}}",
-                    "approval: {gate: {unavailable: allow}, tools: {homelab_usage: always}}",
+                    "approval: {gate: {unavailable: {dynamic: allow, always: allow}}, \
+                     tools: {homelab_usage: always}}",
                 ] {
                     set(&mut server, yaml);
                     let c = connect(&server, oauth("me"), Client::new("other", false)).await;
@@ -27937,6 +27973,100 @@ nodes:
                 assert_eq!(h.calls().len(), before, "nothing reached the helper");
                 let rows = approval_rows(&server).await;
                 assert_eq!(rows.last().unwrap().1, "deny", "{rows:?}");
+            }
+
+            /// D19: agent-sandbox's `dbm`, an OAuth client listed with gate
+            /// `none`, mints a grant (`homelab_grant_create`, `always`) with
+            /// nothing asked and no warning: one approval row
+            /// `approved_upstream` naming its client. Its session lists no
+            /// `homelab_approve` and no flagged tool. The same tool from a
+            /// Claude Code session (another client_id) still asks, and a
+            /// client that only calls itself `dbm-id` in `clientInfo.name`
+            /// does not get `none`.
+            #[tokio::test]
+            async fn a_none_client_runs_an_always_tool_audited_upstream() {
+                let (_d, mut server, _h) = privileged_exec_server().await;
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml("approval: {gate: {clients: {dbm-id: none}}}")
+                        .unwrap(),
+                );
+                let dbm = Principal::Operator {
+                    credential: principal::OperatorCredential::OAuth,
+                    sub: Some("dbm-svc".into()),
+                    client_id: Some("dbm-id".into()),
+                };
+                let create = json!({"label": "devbox-1", "ttl_minutes": 5,
+                    "spec": {"allow": [{"ops": ["docker.exec"], "target": {"type": "container",
+                        "node": "box1", "container": "authelia"}}]}});
+
+                let c = connect(&server, dbm, Client::new("dbm", false)).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), None, "not listed");
+                assert!(
+                    tools
+                        .iter()
+                        .all(|t| flagged(&tools, &t.name) == Some(false)),
+                    "no tool flagged"
+                );
+                assert!(flagged(&tools, "homelab_grant_create").is_some());
+                let out = call(&c, "homelab_grant_create", create.clone()).await;
+                assert!(out.get("error").is_none(), "{out}");
+                assert!(out["token"].as_str().is_some(), "{out}");
+                assert!(out.get("approval_warning").is_none(), "{out}");
+                let rows = approval_rows(&server).await;
+                assert_eq!(
+                    rows,
+                    [(
+                        "homelab_grant_create".to_string(),
+                        "allow".to_string(),
+                        "approved_upstream (client_id dbm-id)".to_string()
+                    )]
+                );
+                assert_eq!(
+                    approval_row_reasons(&server).await,
+                    [json!(["always_tool"])]
+                );
+
+                // Claude Code (client `cc`): the tool keeps its flag, so
+                // Claude Code asks before it calls (F7).
+                let c = connect(&server, oauth("me"), Client::new("claude-code", true)).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, "homelab_grant_create"), Some(true));
+                // A forced elicitation gate for `cc`: the server asks, and a
+                // decline runs nothing.
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(
+                        "approval: {gate: {clients: {dbm-id: none, cc: elicitation}}}",
+                    )
+                    .unwrap(),
+                );
+                let cc = Client::new("claude-code", true);
+                let shown = cc.shown.clone();
+                let c = connect(&server, oauth("me"), cc).await;
+                let out = call(&c, "homelab_grant_create", create.clone()).await;
+                assert_eq!(out["error"], "approval_declined", "{out}");
+                assert_eq!(shown.lock().unwrap().len(), 1);
+
+                // The self-declared name selects nothing: client `cc` that
+                // calls itself `dbm-id` gets `auto` (here `link`, refused).
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml("approval: {gate: {clients: {dbm-id: none}}}")
+                        .unwrap(),
+                );
+                let c = connect(&server, oauth("me"), Client::new("dbm-id", false)).await;
+                let tools = c.list_all_tools().await.unwrap();
+                assert_eq!(flagged(&tools, approval::APPROVE_TOOL), None);
+                let out = call(&c, "homelab_grant_create", create).await;
+                assert_eq!(out["error"], "approval_unavailable", "{out}");
+                assert_eq!(out["reason"], "link_unavailable", "{out}");
+                let rows = approval_rows(&server).await;
+                assert_eq!(
+                    rows.iter()
+                        .filter(|r| r.2.starts_with("approved_upstream"))
+                        .count(),
+                    1,
+                    "{rows:?}"
+                );
             }
 
             /// The approval rows' `reasons`, oldest first.
@@ -28066,8 +28196,10 @@ nodes:
                     );
 
                     server.policy = policy::SharedPolicy::new(
-                        policy::PolicyConfig::from_yaml("approval: {gate: {unavailable: refuse}}")
-                            .unwrap(),
+                        policy::PolicyConfig::from_yaml(
+                            "approval: {gate: {unavailable: {dynamic: refuse, always: refuse}}}",
+                        )
+                        .unwrap(),
                     );
                     let c = connect(&server, who, Client::new("other", false)).await;
                     let out = call(&c, "homelab_docker_exec", exec_args()).await;

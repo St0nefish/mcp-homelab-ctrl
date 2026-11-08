@@ -261,12 +261,38 @@ and disagree resolve to `required`.
     same way by the helper's run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
   - **Which gate.** Chosen per session, in this order:
-    `approval.gate.clients[<OAuth client_id>]`, then `approval.gate.default`
-    unless `auto`, then `auto`: `elicitation` when the client declared form
-    elicitation at `initialize`, else `approve_tool` when its self-declared
+    `approval.gate.clients[<OAuth client_id>]` (the client of the verified
+    access token) for an OAuth operator, or `approval.gate.static_token` for
+    the static token, then `approval.gate.default` unless `auto`, then
+    `auto`: `elicitation` when the client declared form elicitation at
+    `initialize`, else `approve_tool` when its self-declared
     `clientInfo.name` is in `approval.gate.honours_flag` (default
-    `[claude-code]`), else `link`. The static token and the unauthenticated
-    mode have no `client_id`, so `clients` never applies to them.
+    `[claude-code]`), else `link`. The unauthenticated mode has neither key;
+    the static token has no `client_id`, so `clients` never applies to it.
+  - **`none`:** no gate, for trusted automation whose approval happens
+    upstream, such as agent-sandbox's `dbm`, which mints devbox grants
+    (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
+    `_validate`) once a human approved the devbox's creation and declares no
+    elicitation. Only an authenticated identity selects it:
+    `approval.gate.clients.<client_id>: none` or `approval.gate.static_token:
+    none`. `approval.gate.default: none` refuses the whole file, a grant
+    never has it, and the self-declared `clientInfo.name` can never select
+    it. In a `none` session no call asks, for any reason (an `always` tool,
+    a trigger, new compose items): it runs, with an audit row (op
+    `approval`, decision allow, reason `approved_upstream (client_id <id>)`
+    or `approved_upstream (static_token)`, target `gate: none`,
+    `client_id` and the reasons it would have asked about) and no
+    `approval_warning`. New compose items it ran with are recorded in the
+    project's baseline as approved. The session lists no
+    `homelab_approve` and no tool with `requiresUserInteraction`. For dbm,
+    with the client id its client-credentials token carries:
+
+    ```yaml
+    approval:
+      gate:
+        clients:
+          agent-sandbox-dbm: none    # dbm's OAuth client_id
+    ```
   - **`elicitation`:** the call sends one form elicitation, the server's
     summary as its message and one required boolean `approve`, and waits up
     to `pending_ttl` for the answer. Only `accept` with `approve: true` runs
@@ -335,8 +361,8 @@ and disagree resolve to `required`.
     the services it deploys (all of them for an `up` naming none), shown
     or not.
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
-    stale, unavailable or let through with no usable gate
-    (`no_gate_available`) is an audit row of its own (op `approval`, target
+    stale, unavailable, let through with no usable gate
+    (`no_gate_available`) or run under the `none` gate (`approved_upstream`) is an audit row of its own (op `approval`, target
     `{approval_id?, gate, tool, op, digest, reasons}`), beside the call's own
     row. Without a state directory they are only logged. Held calls live in
     memory: a restart loses them.
@@ -5564,12 +5590,13 @@ grant's changes are always recorded*).
   ```yaml
   approval:
     gate:
-      default: auto              # auto | elicitation | approve_tool | link
+      default: auto              # auto | elicitation | approve_tool | link; `none` refused
       honours_flag: [claude-code]
-      clients: {}                # OAuth client_id -> elicitation | approve_tool | link
+      clients: {}                # OAuth client_id -> elicitation | approve_tool | link | none
+      static_token:              # unset, or elicitation | approve_tool | link | none
       pending_ttl: 5m            # <n>s | <n>m | <n>h, 30s to 1h
       link_ttl: 10m              # may not be shorter than pending_ttl
-      unavailable:               # a call no gate can ask for; a scalar allow | refuse sets both
+      unavailable:               # a call no gate can ask for; a map, a scalar is refused
         dynamic: allow           # allow | refuse: a call a trigger made ask
         always: refuse           # allow | refuse: a call of an `always` tool
     tools: {}                    # tool -> always | dynamic | never
@@ -5588,9 +5615,9 @@ grant's changes are always recorded*).
 
   `tools` sets a tool's mode over the compiled-in table: the sixteen tools
   marked `*` in the tool index are `always`, the tools a trigger can fire for
-  are `dynamic`, every other tool `never`. A key that names no tool (a former
-  name, §Tool index, is read as its current one), two keys naming one tool,
-  and `homelab_approve` refuse the whole file. A mode applies to operators;
+  are `dynamic`, every other tool `never`. A key that names no tool, a
+  former tool name (§Tool index; the message names the current one) and
+  `homelab_approve` refuse the whole file. A mode applies to operators;
   for a grant it is the base of its advertised approval flag (flagged when
   `always`), under its `approval` maps. `triggers` decide what a `dynamic`
   tool asks about; `exec_privileged`, `self_target` (*Self identity*),
@@ -5605,8 +5632,12 @@ grant's changes are always recorded*).
   call that needs approval in a session with no usable gate (*No usable
   gate*), `dynamic` for a trigger's call and `always` for a call of an
   `always` tool: `allow` runs it, audited `no_gate_available` and warned in
-  the result; `refuse` answers `approval_unavailable`. The scalar form
-  `unavailable: allow` or `unavailable: refuse` sets both keys.
+  the result; `refuse` answers `approval_unavailable`. `unavailable` is
+  always the map: a scalar `unavailable: allow` or `unavailable: refuse`
+  refuses the whole file, its message naming the map form.
+  `gate.default: none` refuses the whole file too: `none` is set per
+  identity, under `clients` or `static_token` (*`none`*, §Conventions,
+  *Approval*).
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the

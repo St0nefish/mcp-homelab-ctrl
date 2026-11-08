@@ -731,7 +731,8 @@ that nothing established yet, read from the helper's dry run (§8.8):
 | `homelab_grant_extend` | prolongs a credential |
 | `homelab_grant_update` | changes what a credential allows |
 
-**Gates.** The session's gate is `approval.gate.clients[<OAuth client_id>]`,
+**Gates.** The session's gate is `approval.gate.clients[<OAuth client_id>]`
+(the static token: `approval.gate.static_token`),
 else `approval.gate.default`, else `auto`: form elicitation when the client
 declared it, else `approve_tool` when its self-declared `clientInfo.name` is in
 `honours_flag`, else `link`. Elicitation asks inside the call; a decline, a
@@ -745,7 +746,11 @@ usable gate, and `approval.gate.unavailable` decides, `dynamic` for a call
 only a trigger made ask (default `allow`: the call runs unasked, audited
 `no_gate_available`, with an `approval_warning` in the result) and `always`
 for a call of an `always` tool (default `refuse`: `approval_unavailable`). A call asks once, for every
-reason it gathered. The summary is the server's, built from what the call
+reason it gathered. `none` (D19, trusted automation approved upstream, such
+as agent-sandbox's `dbm`) asks nothing: the call runs, audited
+`approved_upstream` with the client, and only `clients.<client_id>` or
+`static_token` can select it, never `default`, a grant or the self-declared
+`clientInfo.name`. The summary is the server's, built from what the call
 resolved to, with every value quoted and escaped. Every outcome is an audit
 row (op `approval`).
 

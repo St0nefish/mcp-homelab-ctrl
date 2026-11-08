@@ -4,9 +4,10 @@
 //! ```yaml
 //! approval:
 //!   gate:
-//!     default: auto              # auto | elicitation | approve_tool | link
+//!     default: auto              # auto | elicitation | approve_tool | link (never none)
 //!     honours_flag: [claude-code]
-//!     clients: {}                # oauth client_id -> elicitation | approve_tool | link
+//!     clients: {}                # oauth client_id -> elicitation | approve_tool | link | none
+//!     static_token:              # unset | elicitation | approve_tool | link | none
 //!     pending_ttl: 5m
 //!     link_ttl: 10m
 //!     unavailable:               # what a call does when no gate can ask in its session
@@ -27,11 +28,15 @@
 //! ```
 //!
 //! Every key is optional and every level refuses an unknown key. A `tools`
-//! key must name a registered tool (a former name, `ops::TOOL_ALIASES`, is
-//! read as its current one), and `link_ttl` may not be shorter than
-//! `pending_ttl`: both are parse errors, refusing the whole file. The
-//! scalar `unavailable: allow|refuse` sets both of its keys. The
-//! compiled-in modes are [`super::DEFAULT_MODES`].
+//! key must be the current name of a registered tool (a former name,
+//! `ops::TOOL_ALIASES`, is refused, naming the current one), `link_ttl` may
+//! not be shorter than `pending_ttl`, `unavailable` is a map (a scalar is
+//! refused), and `default: none` is refused: each is a parse error,
+//! refusing the whole file. `none` (D19) is a gate only an authenticated
+//! identity selects: an OAuth `client_id` under `clients`, or the static
+//! token under `static_token`; it asks nothing, because that caller's
+//! approval happened upstream. The compiled-in modes are
+//! [`super::DEFAULT_MODES`].
 
 use std::collections::BTreeMap;
 use std::fmt;
@@ -40,9 +45,10 @@ use std::time::Duration;
 use serde::{Deserialize, Deserializer, Serialize};
 
 /// `approval.gate.default`: a fixed gate, or `auto` (chosen per session from
-/// what the client declared, [`super::gate::select`]).
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize)]
-#[serde(rename_all = "snake_case")]
+/// what the client declared, [`super::gate::select`]). `none` is refused:
+/// it would let every session that no other key names run unasked, and it
+/// is a gate only for an authenticated identity (D19).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum GateSetting {
     #[default]
     Auto,
@@ -51,7 +57,34 @@ pub enum GateSetting {
     Link,
 }
 
-/// A gate: how the server asks the human.
+impl<'de> Deserialize<'de> for GateSetting {
+    fn deserialize<D: Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
+        #[derive(Deserialize)]
+        #[serde(rename_all = "snake_case")]
+        enum Raw {
+            Auto,
+            Elicitation,
+            ApproveTool,
+            Link,
+            None,
+        }
+        Ok(match Raw::deserialize(d)? {
+            Raw::Auto => GateSetting::Auto,
+            Raw::Elicitation => GateSetting::Elicitation,
+            Raw::ApproveTool => GateSetting::ApproveTool,
+            Raw::Link => GateSetting::Link,
+            Raw::None => {
+                return Err(serde::de::Error::custom(
+                    "approval.gate.default may not be `none`: it would run every session's \
+                     calls unasked; set `none` for the one trusted identity instead, under \
+                     approval.gate.clients.<client_id> or approval.gate.static_token",
+                ));
+            }
+        })
+    }
+}
+
+/// A gate: how the server asks the human, or (`none`) that it does not.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Deserialize, Serialize)]
 #[serde(rename_all = "snake_case")]
 pub enum GateKind {
@@ -63,6 +96,13 @@ pub enum GateKind {
     ApproveTool,
     /// The server's own approval page. Not served by this version.
     Link,
+    /// No gate (D19): the call runs with nothing asked, because the
+    /// caller's approval happened upstream (agent-sandbox's `dbm`, approved
+    /// at devbox creation). Each call that would have asked writes an audit
+    /// row `approved_upstream` naming the client. Selected only by an
+    /// authenticated identity: `approval.gate.clients.<client_id>` or
+    /// `approval.gate.static_token`, never `default`, never a grant.
+    None,
 }
 
 impl GateKind {
@@ -73,6 +113,7 @@ impl GateKind {
             GateKind::Elicitation => "elicitation",
             GateKind::ApproveTool => "approve_tool",
             GateKind::Link => "link",
+            GateKind::None => "none",
         }
     }
 }
@@ -100,7 +141,7 @@ pub enum UnavailableGate {
 /// `approval.gate.unavailable`: what a call that needs approval does when no
 /// gate can ask in its session, by why it asks. A call whose reasons hold
 /// its tool's `always` follows `always`; any other (a trigger fired) follows
-/// `dynamic`. Written as a map, or as one scalar that sets both.
+/// `dynamic`. Written as a map; a scalar is refused, naming the map form.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Unavailable {
     /// A call a trigger made ask. Default `allow`.
@@ -120,14 +161,6 @@ impl Default for Unavailable {
 }
 
 impl Unavailable {
-    /// Both kinds set to `v` (the scalar form).
-    pub const fn both(v: UnavailableGate) -> Self {
-        Self {
-            dynamic: v,
-            always: v,
-        }
-    }
-
     /// The setting for a call whose reasons do (`always`) or do not hold
     /// its tool's `always`, and the key that names it.
     pub const fn for_call(&self, always: bool) -> (UnavailableGate, &'static str) {
@@ -159,11 +192,13 @@ impl<'de> Deserialize<'de> for Unavailable {
         impl<'de> serde::de::Visitor<'de> for V {
             type Value = Unavailable;
             fn expecting(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-                f.write_str("allow, refuse, or a map of dynamic and always")
+                f.write_str("a map of dynamic and always")
             }
             fn visit_str<E: serde::de::Error>(self, v: &str) -> Result<Unavailable, E> {
-                UnavailableGate::deserialize(serde::de::value::StrDeserializer::<E>::new(v))
-                    .map(Unavailable::both)
+                Err(E::custom(format!(
+                    "approval.gate.unavailable is a map, not the scalar `{v}`: write \
+                     `unavailable: {{dynamic: {v}, always: {v}}}` (each key allow or refuse)"
+                )))
             }
             fn visit_map<A: serde::de::MapAccess<'de>>(
                 self,
@@ -277,8 +312,13 @@ pub struct GateSection {
     /// The self-declared `clientInfo.name`s that honour the
     /// `anthropic/requiresUserInteraction` flag.
     pub honours_flag: Vec<String>,
-    /// OAuth `client_id` to the gate its sessions use; `auto` is not a value.
+    /// OAuth `client_id` (from the verified access token) to the gate its
+    /// sessions use; `auto` is not a value, `none` is (D19).
     pub clients: BTreeMap<String, GateKind>,
+    /// The gate of a session authenticated with the static token
+    /// (`HOMELAB_MCP_TOKEN`); unset, `default` then `auto` decide, as for
+    /// an OAuth client `clients` does not list. `none` is a value (D19).
+    pub static_token: Option<GateKind>,
     /// How long a held call (`approve_tool`) waits, and how long an
     /// elicitation waits for its answer.
     pub pending_ttl: ApprovalTtl,
@@ -294,6 +334,7 @@ impl Default for GateSection {
             default: GateSetting::Auto,
             honours_flag: vec!["claude-code".to_string()],
             clients: BTreeMap::new(),
+            static_token: None,
             pending_ttl: ApprovalTtl(Duration::from_secs(300)),
             link_ttl: ApprovalTtl(Duration::from_secs(600)),
             unavailable: Unavailable::default(),
@@ -346,38 +387,37 @@ impl Default for Triggers {
 pub struct ApprovalSection {
     pub gate: GateSection,
     /// Per tool, over [`super::DEFAULT_MODES`]; keys are current tool names
-    /// once [`Self::checked`] ran.
+    /// ([`Self::checked`] refuses any other).
     pub tools: BTreeMap<String, ToolMode>,
     pub triggers: Triggers,
 }
 
 impl ApprovalSection {
-    /// The section with every `tools` key a current tool name, or why it is
-    /// refused: a key no tool answers to, `homelab_approve` (its handling is
-    /// fixed), two keys naming one tool, or `link_ttl` under `pending_ttl`.
-    pub fn checked(mut self) -> Result<Self, String> {
+    /// The section, or why it is refused: a `tools` key that is a former
+    /// tool name (`ops::TOOL_ALIASES`; the message names the current one),
+    /// a key no tool answers to, `homelab_approve` (its handling is fixed),
+    /// or `link_ttl` under `pending_ttl`.
+    pub fn checked(self) -> Result<Self, String> {
         if self.gate.link_ttl < self.gate.pending_ttl {
             return Err("approval.gate.link_ttl may not be shorter than pending_ttl".to_string());
         }
-        let mut tools = BTreeMap::new();
-        for (key, mode) in std::mem::take(&mut self.tools) {
-            let current = crate::ops::current_tool_name(&key);
-            if crate::ops::for_tool(current).is_none() {
+        for key in self.tools.keys() {
+            let current = crate::ops::current_tool_name(key);
+            if current != key {
+                return Err(format!(
+                    "approval.tools.{key}: a former tool name; write approval.tools.{current}"
+                ));
+            }
+            if crate::ops::for_tool(key).is_none() {
                 return Err(format!("approval.tools.{key}: no tool has this name"));
             }
-            if current == super::APPROVE_TOOL {
+            if key == super::APPROVE_TOOL {
                 return Err(format!(
                     "approval.tools.{key}: {} is not configurable",
                     super::APPROVE_TOOL
                 ));
             }
-            if tools.insert(current.to_string(), mode).is_some() {
-                return Err(format!(
-                    "approval.tools.{key}: {current} is already set under another name"
-                ));
-            }
         }
-        self.tools = tools;
         Ok(self)
     }
 
@@ -437,7 +477,8 @@ mod tests {
     fn every_key_parses() {
         let a = parse(
             "gate: {default: approve_tool, honours_flag: [], clients: {cc-headless: link, \
-             cc: elicitation}, pending_ttl: 90s, link_ttl: 1h, unavailable: refuse}\n\
+             cc: elicitation, dbm-id: none}, static_token: approve_tool, pending_ttl: 90s, \
+             link_ttl: 1h, unavailable: {dynamic: refuse, always: refuse}}\n\
              tools: {homelab_dataset_destroy: never, homelab_docker_exec: always}\n\
              triggers: {new_network: any, new_bind: never, elevated: never, other: never, \
              dataset_props: never}\n",
@@ -446,10 +487,15 @@ mod tests {
         assert_eq!(a.gate.default, GateSetting::ApproveTool);
         assert!(a.gate.honours_flag.is_empty());
         assert_eq!(a.gate.clients["cc-headless"], GateKind::Link);
+        assert_eq!(a.gate.clients["dbm-id"], GateKind::None);
+        assert_eq!(a.gate.static_token, Some(GateKind::ApproveTool));
         assert_eq!(a.gate.pending_ttl.duration(), Duration::from_secs(90));
         assert_eq!(
             a.gate.unavailable,
-            Unavailable::both(UnavailableGate::Refuse)
+            Unavailable {
+                dynamic: UnavailableGate::Refuse,
+                always: UnavailableGate::Refuse,
+            }
         );
         assert_eq!(a.tool_mode("homelab_dataset_destroy"), ToolMode::Never);
         assert_eq!(a.tool_mode("homelab_docker_exec"), ToolMode::Always);
@@ -465,9 +511,13 @@ mod tests {
             ("tools: {homelab_snapshot_rollback: always}", "no tool"),
             ("tools: {homelab_approve: never}", "not configurable"),
             (
-                "tools: {homelab_dataset_set: never, homelab_dataset_inherit: always}",
-                "already",
+                "tools: {homelab_dataset_inherit: never}",
+                "a former tool name; write approval.tools.homelab_dataset_set",
             ),
+            ("gate: {default: none}", "may not be `none`"),
+            ("gate: {unavailable: allow}", "not the scalar `allow`"),
+            ("gate: {unavailable: refuse}", "not the scalar `refuse`"),
+            ("gate: {static_token: auto}", "unknown variant"),
             ("gate: {pending_ttl: 10m, link_ttl: 5m}", "shorter"),
             ("gate: {pending_ttl: 10s}", "outside"),
             ("gate: {pending_ttl: 2h}", "outside"),
@@ -476,7 +526,7 @@ mod tests {
             ("gate: {pending_ttl: -5m}", "not <n>s"),
             ("gate: {clients: {cc: auto}}", "unknown variant"),
             ("gate: {default: sometimes}", "unknown variant"),
-            ("gate: {unavailable: ask}", "unknown variant"),
+            ("gate: {unavailable: ask}", "a map"),
             ("gate: {unavailable: {always: ask}}", "unknown variant"),
             ("gate: {unavailable: {sometimes: allow}}", "unknown field"),
             ("gate: {unavailable: [allow]}", "dynamic and always"),
@@ -491,10 +541,10 @@ mod tests {
         }
     }
 
-    /// D17: the map form sets each kind, a missing key keeps its default,
-    /// and the D13 scalar form sets both.
+    /// D17: the map form sets each kind and a missing key keeps its
+    /// default; the scalar form is refused (`refusals`).
     #[test]
-    fn unavailable_takes_a_map_or_the_scalar_of_both() {
+    fn unavailable_takes_a_map() {
         use UnavailableGate::{Allow, Refuse};
         for (yaml, dynamic, always) in [
             (
@@ -505,8 +555,6 @@ mod tests {
             ("gate: {unavailable: {dynamic: refuse}}", Refuse, Refuse),
             ("gate: {unavailable: {always: allow}}", Allow, Allow),
             ("gate: {unavailable: {}}", Allow, Refuse),
-            ("gate: {unavailable: allow}", Allow, Allow),
-            ("gate: {unavailable: refuse}", Refuse, Refuse),
         ] {
             let a = parse(yaml).unwrap();
             assert_eq!(
@@ -526,10 +574,20 @@ mod tests {
         );
     }
 
+    /// D19: `none` is a value of `clients` and `static_token`, never of
+    /// `default`.
     #[test]
-    fn a_former_tool_name_sets_its_current_tool() {
-        let a = parse("tools: {homelab_dataset_inherit: never}").unwrap();
-        assert_eq!(a.tool_mode("homelab_dataset_set"), ToolMode::Never);
-        assert!(!a.tools.contains_key("homelab_dataset_inherit"));
+    fn none_is_a_gate_for_a_named_identity_only() {
+        let a = parse("gate: {clients: {dbm-id: none}}").unwrap();
+        assert_eq!(a.gate.clients["dbm-id"], GateKind::None);
+        assert_eq!(a.gate.default, GateSetting::Auto);
+        let a = parse("gate: {static_token: none}").unwrap();
+        assert_eq!(a.gate.static_token, Some(GateKind::None));
+        let err = parse("gate: {default: none}").unwrap_err();
+        assert!(
+            err.contains("approval.gate.default may not be `none`"),
+            "{err}"
+        );
+        assert!(err.contains("approval.gate.clients"), "{err}");
     }
 }

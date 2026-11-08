@@ -277,7 +277,8 @@ Spec churn:
 The server decides once per session, in this order:
 
 1. **`approval.gate.clients[<oauth client_id>]`**, if set. The OAuth `client_id` is the only
-   client identity the server can trust, since Authelia issues it.
+   client identity the server can trust, since Authelia issues it. For the static token,
+   **`approval.gate.static_token`**, if set.
 2. **`approval.gate.default`**, if not `auto`.
 3. **`auto`:**
    - `elicitation`, if the client declared form elicitation at `initialize`;
@@ -285,7 +286,8 @@ The server decides once per session, in this order:
      `honours_flag`;
    - otherwise `link`.
 
-   The self-declared name only selects among gates. It never skips one.
+   The self-declared name only selects among gates. It never skips one, and it never
+   selects `none`.
 
 Further rules:
 
@@ -316,8 +318,23 @@ Further rules:
   `approval_unavailable`. The defaults are `dynamic: allow` (D13) and `always: refuse`
   (D17): a session with no usable gate also loses the client flag, so an irreversible
   `always` tool (dataset destroy and rollback, snapshot destroy, grant create, helper
-  update) would otherwise run with nobody asked. The scalar form `unavailable: allow`
-  or `unavailable: refuse`, as D13 wrote it, sets both keys.
+  update) would otherwise run with nobody asked. `unavailable` is written only as the
+  map; the scalar form `unavailable: allow` or `unavailable: refuse` that D13 wrote is
+  refused at load, as is any other retired form in `server.yaml` (a former tool name as
+  an `approval.tools` key included).
+- **`none`: trusted automation approved upstream** (owner decision D19). agent-sandbox's
+  `dbm` mints, updates, revokes, shows and validates devbox grants as an operator, with a
+  client-credentials OAuth token (or the static bearer) and no elicitation; the human
+  approves the devbox at its creation, upstream of these calls. With the grant tools
+  `always` and `unavailable.always: refuse` (D17), its calls would be refused
+  `approval_unavailable`. The gate `none` asks nothing for any reason (an `always` tool,
+  a trigger, new compose items): the call runs, writes an audit row `approved_upstream`
+  naming the client, and its content items join the baseline as approved, since the
+  upstream approval stands for them. Only an authenticated identity selects it:
+  `approval.gate.clients.<client_id>: none` or `approval.gate.static_token: none`.
+  `default: none` is refused at load (it would run every unlisted session unasked), a
+  grant never has it (tenants never prompt), and `clientInfo.name` cannot select it. A
+  `none` session lists no `homelab_approve` and advertises no `requiresUserInteraction`.
 
 ### Approval configuration (`server.yaml`)
 
@@ -328,10 +345,11 @@ approval:
   gate:
     default: auto              # auto | elicitation | approve_tool | link
     honours_flag: [claude-code]
-    clients: {}                # oauth client_id -> gate
+    clients: {}                # oauth client_id -> gate, `none` included (D19)
+    static_token:              # the static token's gate, `none` included (D19); unset: default
     pending_ttl: 5m
     link_ttl: 10m
-    unavailable:               # a call no gate can ask for (D13, D17); a scalar sets both
+    unavailable:               # a call no gate can ask for (D13, D17); a map only
       dynamic: allow           # allow | refuse: a call a trigger made ask
       always: refuse           # allow | refuse: a call of an `always` tool
   tools:                       # always | dynamic | never  (per tool; overrides the compiled-in default)

@@ -39,14 +39,22 @@
 //!   `approval_required`, and `homelab_approve {approval_id, summary}`
 //!   (flagged, listed only in `approve_tool` sessions) replays it once its
 //!   summary matches; `link` is not served yet, so a `link` session has no
-//!   usable gate. A refusal never falls through to another gate.
+//!   usable gate. A refusal never falls through to another gate. `none`
+//!   (D19) asks nothing: a call that would ask runs, with an audit row
+//!   `approved_upstream` naming the client, and its content items are
+//!   recorded as approved; only `approval.gate.clients.<client_id>` (the
+//!   verified OAuth client) or `approval.gate.static_token` selects it,
+//!   never `default`, a grant or the self-declared `clientInfo.name`
+//!   ([`gate::select_for`]). A `none` session lists no `homelab_approve`
+//!   and no tool flagged.
 //! - **Replay:** the replayed call runs again from the top (it re-resolves
 //!   its target) inside [`CallCtx::pre_approved`]; the gate it reaches must
 //!   ask exactly what was approved ([`ApprovalRequest::digest`]), else
 //!   `approval_stale`.
 //! - **Audit:** a row per approval asked, approved, declined, expired,
-//!   stale, mismatched, unavailable or let through with no gate
-//!   (`no_gate_available`; op `approval`), beside the call's own.
+//!   stale, mismatched, unavailable, let through with no gate
+//!   (`no_gate_available`) or approved upstream (`approved_upstream`, gate
+//!   `none`; op `approval`), beside the call's own.
 
 pub mod config;
 pub mod content;
@@ -534,7 +542,7 @@ pub fn flag_carries(selected: &Selected, view: &SessionView, cfg: &config::GateS
         GateKind::Elicitation => {
             selected.source == gate::GateSource::Auto && gate::honours_flag(view, cfg)
         }
-        GateKind::Link => false,
+        GateKind::Link | GateKind::None => false,
     }
 }
 
@@ -574,6 +582,15 @@ pub fn caller_key(principal: &Principal) -> pending::CallerKey {
 
 fn has_sub(principal: &Principal) -> bool {
     matches!(principal, Principal::Operator { sub: Some(_), .. })
+}
+
+/// The identity whose upstream approval a `none` call runs under, as its
+/// audit row names it: `client_id <id>` or `static_token`.
+fn upstream_identity(principal: &Principal) -> String {
+    match principal.client_id() {
+        Some(c) => format!("client_id {c}"),
+        None => "static_token".to_string(),
+    }
 }
 
 /// The target of an approval's audit row.
@@ -619,6 +636,29 @@ impl crate::HomelabServer {
         }
     }
 
+    /// The audit row of a call a `none` session runs unasked: approved,
+    /// `approved_upstream (<identity>)`, with the reasons it would have
+    /// asked about.
+    async fn audit_upstream(&self, principal: &Principal, req: &ApprovalRequest) {
+        let mut target = audit_target(
+            None,
+            Some(GateKind::None),
+            &req.tool,
+            &req.op,
+            &req.digest(),
+            &req.reason_kinds(),
+        );
+        target["client_id"] = json!(principal.client_id());
+        self.audit_approval(
+            principal,
+            &req.tool,
+            target,
+            true,
+            format!("approved_upstream ({})", upstream_identity(principal)),
+        )
+        .await;
+    }
+
     /// Gather `req` into the call's one request and, unless a gathering
     /// scope is open ([`deferring`]), ask for everything gathered. `Ok`
     /// lets the call go on; every refusal is final for this call.
@@ -638,7 +678,7 @@ impl crate::HomelabServer {
             return Ok(());
         }
         let Ok(ctx) = CALL.try_with(Arc::clone) else {
-            let selected = gate::select(principal.client_id(), &SessionView::default(), &cfg.gate);
+            let selected = gate::select_for(principal, &SessionView::default(), &cfg.gate);
             let always = mode == ToolMode::Always
                 && !flag_stands_in(&req.tool, &selected, &SessionView::default(), &cfg.gate);
             if req.reasons.is_empty() && !always {
@@ -647,6 +687,10 @@ impl crate::HomelabServer {
             let mut req = req;
             if always && !req.reasons.contains(&Reason::AlwaysTool) {
                 req.reasons.insert(0, Reason::AlwaysTool);
+            }
+            if selected.kind == GateKind::None {
+                self.audit_upstream(principal, &req).await;
+                return Ok(());
             }
             self.audit_approval(
                 principal,
@@ -712,7 +756,7 @@ impl crate::HomelabServer {
     async fn ask_gathered(&self, principal: &Principal, ctx: &CallCtx) -> Result<(), HlError> {
         let policy = self.policy.current();
         let cfg = policy.approval();
-        let selected = gate::select(principal.client_id(), &ctx.view, &cfg.gate);
+        let selected = gate::select_for(principal, &ctx.view, &cfg.gate);
         let req = {
             let mut st = ctx.state();
             let tool = st
@@ -745,6 +789,14 @@ impl crate::HomelabServer {
                 }
             }
         };
+        // `none`: the caller's approval happened upstream. Nothing is asked
+        // and nothing is fitted to a summary no one reads: every reason is
+        // covered, so every content item is recorded as approved.
+        if selected.kind == GateKind::None {
+            self.audit_upstream(principal, &req).await;
+            ctx.state().covered.extend(req.reasons);
+            return Ok(());
+        }
         // The approval covers what the summary shows: the new items it
         // cannot show in full leave the request (an elevated one refuses).
         let mut req = req;
@@ -931,6 +983,8 @@ impl crate::HomelabServer {
                     }
                 }
             }
+            // Answered above, before anything is asked.
+            GateKind::None => Ok(()),
             // `usable` never returns `link`.
             GateKind::Link => Err(HlError::ApprovalUnavailable {
                 reason: "link_unavailable",

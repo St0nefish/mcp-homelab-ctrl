@@ -241,10 +241,35 @@ what it would have asked about, and adds an `approval_warning` to the result nam
 key; `refuse` answers `approval_unavailable` naming the gate setting to change. The
 defaults are `dynamic: allow` and `always: refuse`, so in such a session dataset destroy
 and rollback, snapshot destroy, grant create, helper update and every other `always` tool
-are refused until the client is mapped to a gate that asks. A scalar
-`unavailable: allow` or `unavailable: refuse` sets both keys. Set `dynamic: refuse` where
-no unasked admin call is acceptable, or map such clients to a gate that asks. A `tools` key that names no tool, or `link_ttl` under
-`pending_ttl`, refuses the whole file. Held approvals live in memory; a restart drops them.
+are refused until the client is mapped to a gate that asks. `unavailable` is always the
+map `{dynamic, always}`; a scalar `unavailable: allow` or `unavailable: refuse` refuses the
+whole file. Set `dynamic: refuse` where no unasked admin call is acceptable, or map such
+clients to a gate that asks. A `tools` key that names no tool or a former tool name, or
+`link_ttl` under `pending_ttl`, refuses the whole file. Held approvals live in memory; a
+restart drops them.
+
+Trusted automation whose approval happens upstream gets the `none` gate: nothing is asked
+in its sessions, every call that would have asked runs, and each writes an audit row
+`approved_upstream` naming the client (new compose items it ran with are recorded in the
+baseline). agent-sandbox's `dbm` is the case: it calls `homelab_grant_create`, `_update`,
+`_revoke`, `_show`, `_schema` and `_validate` as an operator once a human approved the
+devbox, declares no elicitation, and under the defaults would be refused
+`approval_unavailable` on every `always` grant tool. Map its OAuth client id (the
+`client_id` of its client-credentials token in Authelia) to `none`; for a deployment where
+it authenticates with the static `HOMELAB_MCP_TOKEN` instead, set `static_token: none`
+(the static token reaches no administration tool, so the grant tools need the OAuth
+client):
+
+```yaml
+approval:
+  gate:
+    clients:
+      agent-sandbox-dbm: none      # dbm's OAuth client_id
+    # static_token: none           # only when dbm uses the static token
+```
+
+`none` is accepted only there: `gate.default: none` refuses the whole file, a grant never
+has it, and the self-declared `clientInfo.name` never selects it.
 
 Commit and push to `master`. The operator also keeps the controller's **public** key here as
 `hlctrl_key.pub` (the Ansible role and the NixOS example read it).

@@ -1,19 +1,23 @@
 //! Which gate asks an admin session's human ([`select`]), and whether it
 //! can ([`Selected::usable`]).
 //!
-//! The order is the design record's: `approval.gate.clients[<client_id>]`,
-//! then `approval.gate.default` unless it is `auto`, then `auto`, which picks
+//! The order is the design record's: `approval.gate.clients[<client_id>]`
+//! (for an OAuth operator, keyed by the verified token's client) or
+//! `approval.gate.static_token` (for the static token), then
+//! `approval.gate.default` unless it is `auto`, then `auto`, which picks
 //! elicitation when the client declared form elicitation at `initialize`,
 //! else `approve_tool` when its self-declared `clientInfo.name` is in
 //! `honours_flag`, else `link`. The self-declared name only chooses among
-//! gates; it never skips one. Selection is computed per call from the
-//! session's `initialize` (fixed for the session) and the policy in force,
-//! so nothing is kept per session.
+//! gates; it never skips one, and never selects `none` (D19), which only
+//! those two authenticated keys can name ([`select_for`]). Selection is
+//! computed per call from the session's `initialize` (fixed for the
+//! session) and the policy in force, so nothing is kept per session.
 
 use rmcp::RoleServer;
 use rmcp::service::Peer;
 
 use super::config::{GateKind, GateSection, GateSetting};
+use crate::principal::{OperatorCredential, Principal};
 
 /// What a session declared at `initialize` that selection reads.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -46,6 +50,8 @@ impl SessionView {
 pub enum GateSource {
     /// `approval.gate.clients[<client_id>]`.
     Client,
+    /// `approval.gate.static_token`.
+    StaticToken,
     /// `approval.gate.default`.
     Default,
     /// `auto`, from what the client declared.
@@ -59,9 +65,38 @@ pub struct Selected {
     pub source: GateSource,
 }
 
+/// Select the gate of `principal`'s session, which declared `view`: an
+/// OAuth operator's by its verified `client_id`, the static token's by
+/// `static_token`, then the default. A grant and the unauthenticated mode
+/// name no key, so they are never `none`; a grant never meets a gate at all.
+pub fn select_for(principal: &Principal, view: &SessionView, cfg: &GateSection) -> Selected {
+    match principal {
+        Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            client_id,
+            ..
+        } => select(client_id.as_deref(), view, cfg),
+        Principal::Operator {
+            credential: OperatorCredential::StaticToken,
+            ..
+        } => match cfg.static_token {
+            Some(kind) => Selected {
+                kind,
+                source: GateSource::StaticToken,
+            },
+            None => select(None, view, cfg),
+        },
+        Principal::Operator {
+            credential: OperatorCredential::Unauthenticated,
+            ..
+        }
+        | Principal::Grant(_) => select(None, view, cfg),
+    }
+}
+
 /// Select the gate of a session whose OAuth client is `client_id` (`None`
-/// for the static token and the unauthenticated mode) and which declared
-/// `view`.
+/// when the caller has no verified client) and which declared `view`.
+/// Without a `clients` entry it is never `none`: `default` cannot be.
 pub fn select(client_id: Option<&str>, view: &SessionView, cfg: &GateSection) -> Selected {
     if let Some(kind) = client_id.and_then(|c| cfg.clients.get(c)) {
         return Selected {
@@ -111,14 +146,16 @@ pub struct Unavailable {
 }
 
 impl Selected {
-    /// The gate, when it can ask. `link` cannot in this version (the
-    /// approval page is not served), and never without an OAuth subject
-    /// (`has_sub`), which is what a link approval is checked against.
+    /// The gate, when it can ask (`none` asks nothing, so it always can).
+    /// `link` cannot in this version (the approval page is not served), and
+    /// never without an OAuth subject (`has_sub`), which is what a link
+    /// approval is checked against.
     pub fn usable(&self, client_id: Option<&str>, has_sub: bool) -> Result<GateKind, Unavailable> {
         if self.kind != GateKind::Link {
             return Ok(self.kind);
         }
         let config = match (self.source, client_id) {
+            (GateSource::StaticToken, _) => "approval.gate.static_token".to_string(),
             (GateSource::Client, Some(c)) => format!("approval.gate.clients.{c}"),
             (GateSource::Default, _) => "approval.gate.default".to_string(),
             (_, Some(c)) => format!("approval.gate.clients.{c} or approval.gate.default"),
@@ -140,7 +177,9 @@ impl Selected {
                 "the client declared no form elicitation and its clientInfo.name is not in \
                  approval.gate.honours_flag, so this session's gate is `link`"
             }
-            GateSource::Client | GateSource::Default => "this session's gate is set to `link`",
+            GateSource::Client | GateSource::StaticToken | GateSource::Default => {
+                "this session's gate is set to `link`"
+            }
         };
         Err(Unavailable {
             reason: "link_unavailable",
@@ -234,6 +273,69 @@ mod tests {
         assert_eq!(
             select(None, &view(Some("claude-code"), true), &auto).kind,
             GateKind::Elicitation
+        );
+    }
+
+    /// D19: `none` comes only from an authenticated identity's key: the
+    /// verified OAuth client, or the static token. The self-declared
+    /// `clientInfo.name` never selects it, nor does a grant or the
+    /// unauthenticated mode.
+    #[test]
+    fn none_is_selected_only_by_an_authenticated_identity() {
+        let c = GateSection {
+            clients: [("dbm-id".to_string(), GateKind::None)].into(),
+            static_token: Some(GateKind::None),
+            ..GateSection::default()
+        };
+        let oauth = |client: &str| Principal::Operator {
+            credential: OperatorCredential::OAuth,
+            sub: Some("me".into()),
+            client_id: Some(client.into()),
+        };
+        let v = view(Some("dbm-id"), false);
+        assert_eq!(
+            select_for(&oauth("dbm-id"), &v, &c),
+            Selected {
+                kind: GateKind::None,
+                source: GateSource::Client
+            }
+        );
+        let st = Principal::Operator {
+            credential: OperatorCredential::StaticToken,
+            sub: None,
+            client_id: None,
+        };
+        assert_eq!(
+            select_for(&st, &v, &c),
+            Selected {
+                kind: GateKind::None,
+                source: GateSource::StaticToken
+            }
+        );
+        // Another client that calls itself dbm-id (or anything else).
+        for name in ["dbm-id", "dbm", "claude-code"] {
+            let s = select_for(&oauth("cc"), &view(Some(name), false), &c);
+            assert_ne!(s.kind, GateKind::None, "{name}");
+        }
+        let unauth = Principal::Operator {
+            credential: OperatorCredential::Unauthenticated,
+            sub: None,
+            client_id: Some("dbm-id".into()),
+        };
+        assert_ne!(select_for(&unauth, &v, &c).kind, GateKind::None);
+        // The static token's key is its own: without it, no `none`.
+        let only_clients = GateSection {
+            static_token: None,
+            ..c.clone()
+        };
+        assert_ne!(select_for(&st, &v, &only_clients).kind, GateKind::None);
+        assert_eq!(
+            Selected {
+                kind: GateKind::None,
+                source: GateSource::Client
+            }
+            .usable(Some("dbm-id"), false),
+            Ok(GateKind::None)
         );
     }
 
