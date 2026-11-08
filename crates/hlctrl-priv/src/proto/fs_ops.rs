@@ -311,6 +311,12 @@ pub struct FileReadResult {
     /// Omitted when 0.
     #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
     pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): the path is outside every
+    /// project, and a project or an entry of the node-wide set could not be
+    /// read and was skipped (logged on the node). A value it held may be in
+    /// the content in clear. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 impl Op for FileRead {
@@ -778,6 +784,12 @@ pub struct SecretScrubParams {
     /// The project whose secrets apply; absent for the node-wide set.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub project: Option<ProjectName>,
+    /// The container the lines came from: its set (its project's, and what
+    /// it gets from another directory's `secrets/`); when it no longer
+    /// exists, `project`'s, and the result is `scrub_incomplete`. Its
+    /// project must be `project` when both are given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<super::docker_ops::ContainerRef>,
     /// At most [`SECRET_SCRUB_LINES_MAX`] lines and
     /// [`SECRET_SCRUB_BYTES_MAX`] bytes.
     pub lines: Vec<String>,
@@ -793,6 +805,12 @@ pub struct SecretScrubResult {
     /// How many values were replaced. Omitted when 0.
     #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
     pub redactions: u32,
+    /// The set was incomplete: a project or an entry the node-wide set or a
+    /// delivered value needed could not be read and was skipped (logged on
+    /// the node), or the container is gone. A value it held may be in the
+    /// lines in clear. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 impl Op for SecretScrub {

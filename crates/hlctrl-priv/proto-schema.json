@@ -12266,6 +12266,9 @@
           "restart_policy": {
             "type": "string"
           },
+          "scrub_incomplete": {
+            "type": "boolean"
+          },
           "state": {
             "properties": {
               "exit_code": {
@@ -13335,6 +13338,9 @@
             "minimum": 0,
             "type": "integer"
           },
+          "scrub_incomplete": {
+            "type": "boolean"
+          },
           "timed_out": {
             "type": "boolean"
           },
@@ -13912,6 +13918,9 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scrub_incomplete": {
+            "type": "boolean"
           },
           "timed_out": {
             "type": "boolean"
@@ -15088,6 +15097,9 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scrub_incomplete": {
+            "type": "boolean"
           },
           "sha256": {
             "type": "string"
@@ -23570,6 +23582,12 @@
       "params": {
         "additionalProperties": false,
         "properties": {
+          "container": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "lines": {
             "items": {
               "type": "string"
@@ -23987,6 +24005,9 @@
             "format": "uint32",
             "minimum": 0,
             "type": "integer"
+          },
+          "scrub_incomplete": {
+            "type": "boolean"
           }
         },
         "required": [

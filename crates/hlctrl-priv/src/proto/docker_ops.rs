@@ -798,6 +798,13 @@ pub struct ContainerDetail {
     /// Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 /// `.State`, and `.RestartCount`.
@@ -934,6 +941,13 @@ pub struct LogsResult {
     /// streamed output. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1044,6 +1058,13 @@ pub struct ExecResult {
     /// in the output. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 pub(crate) fn is_zero(n: &u32) -> bool {

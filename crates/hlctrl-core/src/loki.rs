@@ -41,8 +41,14 @@
 //!   asked; [`Selector::Host`] renders `{job="journald",node="…"}`, with
 //!   `,unit="…"` for a validated [`Unit`]. `level` and `stream` are container
 //!   labels; on a host selector they are refused.
-//! - [`Grep`] renders a `|= "…"` line filter: a plain substring, never a
-//!   pattern.
+//! - [`Grep`] is never sent to Loki. Loki would evaluate a line filter on
+//!   the raw lines, before the node scrubs them, and which lines come back
+//!   would then tell the caller whether a raw line holds the substring: a
+//!   scrubbed value could be learnt one byte at a time. A query with a
+//!   `grep` fetches up to [`GREP_FETCH_MAX`] lines of the window instead
+//!   ([`LokiQuery::fetch_limit`]); the caller scrubs them, then keeps the
+//!   scrubbed lines that hold the substring and cuts them to `limit`
+//!   ([`LokiLines::grep`]).
 //! - Every value spliced into the query passes through one function,
 //!   [`quote`]: a value with a control character, or empty, or too long, is
 //!   refused; `\` and `"` are escaped. Nothing is stripped or replaced, so a
@@ -66,7 +72,11 @@
 //! oldest first, as `docker logs` prints them ([`LokiLines`]). Loki is asked
 //! for one line more than the limit: when it returns more than the limit, the
 //! line outside the direction's end is dropped and the result is `truncated`;
-//! a window holding exactly the limit is not.
+//! a window holding exactly the limit is not. With a `grep` the limit asked
+//! is the fetch cap ([`GREP_FETCH_MAX`], or `limit` when larger): the match
+//! is made within the newest (or, with [`Direction::Oldest`], the oldest)
+//! that many lines of the window, and `truncated` also says the window held
+//! more than that, so a match beyond them was not looked for.
 //!
 //! A response body larger than [`MAX_RESPONSE_BYTES`] is refused as
 //! `bad_query` (the caller narrows the window or the filter, or lowers the
@@ -123,6 +133,10 @@ pub const MAX_GREP_BYTES: usize = 512;
 pub const MAX_UNIT_BYTES: usize = 256;
 /// Largest response body read from Loki, in bytes.
 pub const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+/// How many lines of the window a query with a [`Grep`] fetches (or its
+/// `limit`, when larger): the substring is matched on the controller, on the
+/// scrubbed lines, never by Loki on the raw ones.
+pub const GREP_FETCH_MAX: u32 = 5_000;
 /// Longest Loki message kept from an error body, in bytes.
 const MAX_LOKI_MESSAGE: usize = 512;
 /// Most digits of a [`LokiTime`] day count.
@@ -234,7 +248,8 @@ impl Unit {
 }
 
 /// A line filter: a plain substring (never a pattern), 1 to
-/// [`MAX_GREP_BYTES`] bytes, no control character.
+/// [`MAX_GREP_BYTES`] bytes, no control character. Matched on the scrubbed
+/// lines ([`LokiLines::grep`]), never sent to Loki.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Grep(String);
 
@@ -411,6 +426,7 @@ pub struct LokiArgs<'a> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct LokiQuery {
     logql: String,
+    grep: Option<Grep>,
     start_ns: i128,
     end_ns: i128,
     limit: u32,
@@ -467,7 +483,7 @@ impl LokiQuery {
         now: SystemTime,
     ) -> Result<Self> {
         let grep = args.grep.map(Grep::parse).transpose()?;
-        let logql = render(selector, grep.as_ref(), args.level, args.stream)?;
+        let logql = render(selector, args.level, args.stream)?;
 
         let since = args
             .since
@@ -481,6 +497,7 @@ impl LokiQuery {
 
         Ok(Self {
             logql,
+            grep,
             start_ns,
             end_ns,
             limit: args.limit.clamp(1, cfg.log_tail_max.max(1)),
@@ -532,18 +549,29 @@ impl LokiQuery {
         self.limit
     }
 
+    /// The line filter, matched on the scrubbed lines ([`LokiLines::grep`]).
+    pub fn grep(&self) -> Option<&str> {
+        self.grep.as_ref().map(Grep::as_str)
+    }
+
+    /// How many lines Loki is asked for (one more is fetched, to tell a full
+    /// window apart): `limit`, or with a `grep` at least [`GREP_FETCH_MAX`],
+    /// since the filter runs after the fetch.
+    pub fn fetch_limit(&self) -> u32 {
+        match self.grep {
+            Some(_) => GREP_FETCH_MAX.max(self.limit),
+            None => self.limit,
+        }
+    }
+
     pub fn direction(&self) -> Direction {
         self.direction
     }
 }
 
-/// The LogQL of a selector, its optional label matchers and line filter.
-fn render(
-    selector: &Selector,
-    grep: Option<&Grep>,
-    level: Option<Level>,
-    stream: Option<Stream>,
-) -> Result<String> {
+/// The LogQL of a selector and its optional label matchers. It has no line
+/// filter: a `grep` is matched after the scrub ([`LokiLines::grep`]).
+fn render(selector: &Selector, level: Option<Level>, stream: Option<Stream>) -> Result<String> {
     let mut q = String::from("{");
     match selector {
         Selector::Container { node, container } => {
@@ -575,10 +603,6 @@ fn render(
         }
     }
     q.push('}');
-    if let Some(g) = grep {
-        q.push_str(" |= ");
-        q.push_str(&quote("grep", g.as_str(), MAX_GREP_BYTES)?);
-    }
     Ok(q)
 }
 
@@ -599,9 +623,42 @@ pub struct LokiLines {
     pub lines: Vec<String>,
     /// RFC 3339 UTC with nanoseconds ([`rfc3339_nanos`]).
     pub timestamps: Vec<String>,
-    /// The window holds more lines than the query's `limit`; the ones outside
-    /// the direction's end were dropped.
+    /// The window holds more lines than the query's `limit` (its fetch limit
+    /// before [`Self::grep`]); the ones outside the direction's end were
+    /// dropped.
     pub truncated: bool,
+}
+
+impl LokiLines {
+    /// The lines that hold `grep`, cut to `limit` from the end `direction`
+    /// keeps. Run on lines already scrubbed, so the filter sees what the
+    /// caller is shown. `truncated` when the fetch was cut or more than
+    /// `limit` lines match.
+    #[must_use]
+    pub fn grep(self, grep: &str, limit: u32, direction: Direction) -> Self {
+        let mut kept: Vec<(String, String)> = self
+            .lines
+            .into_iter()
+            .zip(self.timestamps)
+            .filter(|(l, _)| l.contains(grep))
+            .collect();
+        let limit = limit as usize;
+        let over = kept.len() > limit;
+        if over {
+            match direction {
+                Direction::Newest => {
+                    kept.drain(..kept.len() - limit);
+                }
+                Direction::Oldest => kept.truncate(limit),
+            }
+        }
+        let (lines, timestamps) = kept.into_iter().unzip();
+        Self {
+            lines,
+            timestamps,
+            truncated: self.truncated || over,
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -1091,7 +1148,7 @@ impl Loki {
             ("end", q.end_ns.to_string()),
             // One more than the limit, so a window holding exactly the limit
             // is told apart from one holding more.
-            ("limit", (u64::from(q.limit) + 1).to_string()),
+            ("limit", (u64::from(q.fetch_limit()) + 1).to_string()),
             ("direction", q.direction.as_param().to_string()),
         ];
         let mut req = self
@@ -1128,8 +1185,8 @@ impl Loki {
                 LokiErrorKind::BadQuery,
                 None,
                 format!(
-                    "Loki's answer is larger than {max} bytes; narrow since/until or grep, or \
-                     lower tail"
+                    "Loki's answer is larger than {max} bytes; narrow since/until, level or \
+                     stream, or lower tail"
                 ),
                 None,
             ));
@@ -1259,7 +1316,7 @@ fn parse_response(body: &[u8], q: &LokiQuery) -> Result<LokiLines> {
     }
     entries.sort_by_key(|(ns, _)| *ns);
 
-    let limit = q.limit as usize;
+    let limit = q.fetch_limit() as usize;
     // Loki was asked for `limit + 1`: more than `limit` means the window
     // holds more.
     let truncated = entries.len() > limit;
@@ -1617,7 +1674,7 @@ mod tests {
                     stream: Some(Stream::Stderr),
                     ..args(10)
                 },
-                r#"{job="docker",node="box4",container="jellyfin",stream="stderr",level="error"} |= "error: disk""#,
+                r#"{job="docker",node="box4",container="jellyfin",stream="stderr",level="error"}"#,
             ),
             (
                 container(),
@@ -1644,12 +1701,68 @@ mod tests {
                     grep: Some("Accepted"),
                     ..args(10)
                 },
-                r#"{job="journald",node="box4",unit="sshd.service"} |= "Accepted""#,
+                r#"{job="journald",node="box4",unit="sshd.service"}"#,
             ),
         ];
         for (sel, a, want) in cases {
-            assert_eq!(q(&sel, &a).unwrap().logql(), want);
+            let query = q(&sel, &a).unwrap();
+            assert_eq!(query.logql(), want);
+            assert_eq!(query.grep(), a.grep);
         }
+    }
+
+    /// MED-S2: a `grep` never reaches Loki, which would match it on the raw
+    /// lines before the scrub: the LogQL has no line filter, and the fetch
+    /// takes up to `GREP_FETCH_MAX` lines for the match made afterwards.
+    #[test]
+    fn grep_is_never_sent_to_loki() {
+        let plain = q(&container(), &args(10)).unwrap();
+        assert_eq!(plain.fetch_limit(), 10);
+        let grep = q(
+            &container(),
+            &LokiArgs {
+                grep: Some("password=a"),
+                ..args(10)
+            },
+        )
+        .unwrap();
+        assert!(!grep.logql().contains("password"), "{}", grep.logql());
+        assert!(!grep.logql().contains("|="), "{}", grep.logql());
+        assert_eq!(grep.fetch_limit(), GREP_FETCH_MAX);
+        assert_eq!(grep.limit(), 10);
+    }
+
+    /// The match runs on the lines as given (the scrubbed ones), keeps the
+    /// direction's end, and says when it cut.
+    #[test]
+    fn grep_filters_the_lines_it_is_given() {
+        let lines = LokiLines {
+            lines: vec!["a x".into(), "b".into(), "c x".into(), "d x".into()],
+            timestamps: vec!["1".into(), "2".into(), "3".into(), "4".into()],
+            truncated: false,
+        };
+        let newest = lines.clone().grep("x", 2, Direction::Newest);
+        assert_eq!(newest.lines, ["c x", "d x"]);
+        assert_eq!(newest.timestamps, ["3", "4"]);
+        assert!(newest.truncated);
+        let oldest = lines.clone().grep("x", 2, Direction::Oldest);
+        assert_eq!(oldest.lines, ["a x", "c x"]);
+        assert!(oldest.truncated);
+        let all = lines.clone().grep("x", 3, Direction::Newest);
+        assert_eq!(all.lines, ["a x", "c x", "d x"]);
+        assert!(!all.truncated);
+        // A value already replaced by the scrub cannot be matched.
+        let scrubbed = LokiLines {
+            lines: vec!["password=<redacted>".into()],
+            timestamps: vec!["1".into()],
+            truncated: false,
+        };
+        assert!(
+            scrubbed
+                .grep("password=a", 5, Direction::Newest)
+                .lines
+                .is_empty()
+        );
     }
 
     #[test]
@@ -1695,14 +1808,21 @@ mod tests {
                 },
             )
             .unwrap();
+            // A grep is not part of the LogQL at all.
             assert_eq!(
                 grep.logql(),
-                format!(r#"{{job="docker",node="box4",container="jellyfin"}} |= {literal}"#),
+                r#"{job="docker",node="box4",container="jellyfin"}"#,
                 "{value:?}"
             );
+            assert_eq!(grep.grep(), Some(value));
+            let named = Selector::Container {
+                node: "box4".into(),
+                container: value.into(),
+            };
             assert_eq!(
-                skeleton(grep.logql()),
-                r#"{job="",node="",container=""} |= """#
+                q(&named, &args(1)).unwrap().logql(),
+                format!(r#"{{job="docker",node="box4",container={literal}}}"#),
+                "{value:?}"
             );
             let sel = Selector::Container {
                 node: value.into(),
@@ -2339,7 +2459,10 @@ mod tests {
                 ..
             } => {
                 assert!(message.contains("larger than 64 bytes"), "{message}");
-                assert!(message.contains("since/until or grep"), "{message}");
+                assert!(
+                    message.contains("since/until, level or stream"),
+                    "{message}"
+                );
             }
             other => panic!("{other:?}"),
         }

@@ -872,7 +872,7 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
 fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
     let Some(fx) = Fx::new() else { return };
     std::fs::create_dir_all(fx.path("apps/web/secrets/sub")).unwrap();
-    for i in 0..5u8 {
+    for i in 0..17u8 {
         let body = vec![b'a' + i; 1 << 20];
         std::fs::write(fx.path(&format!("apps/web/secrets/sub/blob{i}")), body).unwrap();
     }
@@ -1240,6 +1240,168 @@ fn exec_scrubs_the_container_value_of_every_var_a_secrets_env_file_assigns() {
     assert_eq!(ok(&r)["redactions"], 1, "{r}");
 }
 
+/// `web`'s detail answers `env` and `mounts` (docker's inspect fields).
+fn set_detail(fx: &Fx, env: &[&str], mounts: Value) {
+    std::fs::write(
+        fx.path("fx/detail.out"),
+        json!({
+            "id": id('a'), "name": "/web-1", "config_image": "nginx", "restart_count": 0,
+            "state": {"Status": "running", "ExitCode": 0, "StartedAt": "t", "FinishedAt": "f", "OOMKilled": false},
+            "env": env, "mounts": mounts, "networks": {}, "labels": null,
+            "restart_policy": {"Name": "always"}
+        })
+        .to_string()
+            + "\n",
+    )
+    .unwrap();
+}
+
+/// Another project, `db`, with `secrets/db.env` and `secrets/key`.
+fn foreign_secrets(fx: &Fx) {
+    std::fs::create_dir_all(fx.path("apps/db/secrets")).unwrap();
+    std::fs::write(
+        fx.path("apps/db/compose.yml"),
+        "services:\n  db:\n    image: pg\n",
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("apps/db/secrets/db.env"),
+        "DB_PASSWORD=foreign-pw-1\nDB_USER=dbadmin1\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/db/secrets/key"), "foreign-key-material\n").unwrap();
+}
+
+/// MED-S1: what the admin wires into `web` from `db`'s `secrets/` (an
+/// `env_file`, a `secrets:` file compose binds) is scrubbed from `web`'s
+/// detail, exec and logs, for the admin and for a tenant of `web`.
+#[test]
+fn values_delivered_from_another_projects_secrets_are_scrubbed() {
+    let Some(fx) = Fx::new() else { return };
+    foreign_secrets(&fx);
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "services:\n  web:\n    image: nginx\n    env_file: ../db/secrets/db.env\n",
+    )
+    .unwrap();
+    let r = fx.root.display().to_string();
+    set_detail(
+        &fx,
+        &["DB_PASSWORD=foreign-pw-1", "DB_USER=dbadmin1", "A=1"],
+        json!([{"Type": "bind", "Source": format!("{r}/apps/db/secrets/key"),
+                "Destination": "/run/secrets/key", "RW": false}]),
+    );
+    std::fs::write(
+        fx.path("fx/leak.out"),
+        "pw foreign-pw-1 user dbadmin1 key foreign-key-material a=1\n",
+    )
+    .unwrap();
+    let want = "pw <redacted> user <redacted> key <redacted> a=1\n";
+    for role in [admin(), web_tenant()] {
+        let r = fx.call_as(
+            "docker.container_detail",
+            json!({"container": "web-1"}),
+            &role,
+        );
+        let d = ok(&r);
+        assert_eq!(
+            d["env"],
+            json!([
+                {"name": "DB_PASSWORD", "value": "", "withheld": true},
+                {"name": "DB_USER", "value": "", "withheld": true},
+                {"name": "A", "value": "1"},
+            ]),
+            "{d}"
+        );
+        assert!(!d.to_string().contains("foreign-key-material"), "{d}");
+        let (out, _, r) = fx.call_in(
+            "docker.exec",
+            as_role(json!({"container": "web-1", "argv": ["leak"]}), &role),
+            None,
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), want, "{r}");
+        assert!(ok(&r).get("scrub_incomplete").is_none(), "{r}");
+        std::fs::copy(fx.path("fx/leak.out"), fx.path("fx/logs.out")).unwrap();
+        let (out, err, r) = fx.call_in(
+            "docker.logs",
+            as_role(json!({"container": "web-1", "tail": 10}), &role),
+            None,
+        );
+        assert_eq!(String::from_utf8(out).unwrap(), want, "{r}");
+        assert_eq!(String::from_utf8(err).unwrap(), want, "{r}");
+        std::fs::remove_file(fx.path("fx/logs.out")).unwrap();
+        // The Loki path names the container.
+        let r = fx.call_as(
+            "secret.scrub",
+            json!({"project": "web", "container": "web-1",
+                   "lines": ["pw foreign-pw-1 key foreign-key-material"]}),
+            &role,
+        );
+        assert_eq!(
+            ok(&r)["lines"],
+            json!(["pw <redacted> key <redacted>"]),
+            "{r}"
+        );
+    }
+}
+
+/// The compose files are the caller's to write: a foreign `env_file` the
+/// container does not get adds none of its values to the set, so a tenant
+/// cannot test a guess against another project's secrets by naming one.
+#[test]
+fn a_named_foreign_env_file_adds_only_what_the_container_holds() {
+    let Some(fx) = Fx::new() else { return };
+    foreign_secrets(&fx);
+    std::fs::write(
+        fx.path("apps/web/compose.yml"),
+        "services:\n  web:\n    image: nginx\n    env_file: ../db/secrets/db.env\n",
+    )
+    .unwrap();
+    set_detail(&fx, &["A=1"], json!([]));
+    std::fs::write(fx.path("fx/leak.out"), "guess foreign-pw-1\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        as_role(
+            json!({"container": "web-1", "argv": ["leak"]}),
+            &web_tenant(),
+        ),
+        None,
+    );
+    assert_eq!(
+        String::from_utf8(out).unwrap(),
+        "guess foreign-pw-1\n",
+        "{r}"
+    );
+}
+
+/// LOW: a container labelled with a project outside every root falls back
+/// to the node-wide set for the admin; a tenant, which never gets it, is
+/// refused rather than served with an empty set.
+#[test]
+fn a_project_outside_every_root_gets_the_node_set_for_the_admin_only() {
+    let Some(fx) = Fx::new() else { return };
+    foreign_secrets(&fx);
+    std::fs::write(fx.path("fx/resolve_mode"), "missing").unwrap();
+    std::fs::write(fx.path("fx/leak.out"), "key foreign-key-material\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "web-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "key <redacted>\n", "{r}");
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        as_role(
+            json!({"container": "web-1", "argv": ["leak"]}),
+            &web_tenant(),
+        ),
+        None,
+    );
+    assert_eq!(err_kind(&r), "denied", "{r}");
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    assert!(out.is_empty());
+}
+
 /// A comment and a PEM armor line in a secrets file hold no secret: output
 /// that prints them is left alone, while the value next to them is not.
 #[test]
@@ -1445,8 +1607,13 @@ fn exec_into_a_privileged_container_follows_the_role() {
         fx.clear_log();
         let (_, _, r) = fx.call_in("docker.exec", params, None);
         assert!(r.get("result").is_some(), "{who}: {r}");
+        // The detail inspect the scrub set reads (mounts, env) is not the
+        // privilege inspect.
         assert!(
-            !fx.runs().iter().any(|r| r.argv[0] == "inspect"),
+            !fx.runs()
+                .iter()
+                .any(|r| r.argv[0] == "inspect"
+                    && !r.argv.iter().any(|a| a.contains("restart_count"))),
             "{who}: the target is not inspected"
         );
         assert!(fx.runs().iter().any(|r| r.argv[0] == "exec"), "{who}");
@@ -5978,6 +6145,34 @@ fn baseline_add_unions_items_into_the_record() {
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
 }
 
+/// LOW: `compose.baseline` is scrubbed with the project's set, and a value
+/// the store holds as `canonical_json` (escaped inside a JSON text) is
+/// matched in that form too.
+#[test]
+fn the_baseline_view_is_scrubbed_in_its_stored_form() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    set_web_config(&fx, &r, json!({}));
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/.env"), "TOKEN='tok\"en-123456'\n").unwrap();
+    let stored = crate::proto::digest::canonical_json(&json!({"token": "tok\"en-123456"}));
+    assert!(stored.contains("tok\\\"en-123456"), "{stored}");
+    let added = fx.baseline_add_as(
+        &admin(),
+        json!([{"item": {"kind": "top_level", "path": "x-app", "value": stored}}]),
+    );
+    ok(&added);
+    for role in [admin(), web_tenant()] {
+        let view = fx.call_as("compose.baseline", json!({"project": "web"}), &role);
+        let text = ok(&view).to_string();
+        assert!(!text.contains("en-123456"), "{text}");
+        assert!(text.contains("<redacted>"), "{text}");
+    }
+}
+
 /// `compose.baseline_add` holds the project's lock in EX while it works.
 #[test]
 fn baseline_add_holds_the_project_lock_in_ex() {
@@ -6273,18 +6468,61 @@ fn secret_scrub_filters_lines_with_the_project_or_node_set() {
     assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
 }
 
-/// A set that cannot be established is an error, never unscrubbed lines.
+/// A project's own set that cannot be established is an error, never
+/// unscrubbed lines. The node-wide set skips that project's bad entry, keeps
+/// every other value, and says it is incomplete (D18): one bad `secrets/`
+/// entry does not break the admin's reads node-wide.
 #[test]
-fn secret_scrub_fails_closed() {
+fn secret_scrub_fails_closed_for_a_project_and_flags_the_node_set() {
     let Some(fx) = Fx::new() else { return };
     std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
     std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
-    for params in [
-        json!({"project": "web", "lines": ["x"]}),
-        json!({"lines": ["x"]}),
-    ] {
-        let r = fx.call("secret.scrub", params);
-        assert!(r.get("error").is_some(), "{r}");
-        assert!(r.get("result").is_none(), "{r}");
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+    std::fs::create_dir_all(fx.path("apps/db/secrets")).unwrap();
+    std::fs::write(
+        fx.path("apps/db/compose.yml"),
+        "services:\n  db:\n    image: pg\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/db/secrets/pw"), "db-password-1\n").unwrap();
+    let r = fx.call("secret.scrub", json!({"project": "web", "lines": ["x"]}));
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(r.get("result").is_none(), "{r}");
+
+    let lines = ["a tok-abcdef-123456 b", "c db-password-1 d"];
+    let r = fx.call("secret.scrub", json!({"lines": lines}));
+    let res = ok(&r);
+    assert_eq!(
+        res["lines"],
+        json!(["a <redacted> b", "c <redacted> d"]),
+        "{r}"
+    );
+    assert_eq!(res["scrub_incomplete"], true, "{r}");
+    // A complete set says nothing.
+    std::fs::remove_file(fx.path("apps/web/secrets/plain")).unwrap();
+    let r = fx.call("secret.scrub", json!({"lines": lines}));
+    assert!(ok(&r).get("scrub_incomplete").is_none(), "{r}");
+}
+
+/// The node-wide set skips a project that would take it past the byte cap
+/// and says it is incomplete, instead of failing every read that needs it.
+#[test]
+fn the_node_set_skips_a_project_past_the_cap() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::create_dir_all(fx.path("apps/big/secrets/sub")).unwrap();
+    std::fs::write(
+        fx.path("apps/big/compose.yml"),
+        "services:\n  b:\n    image: x\n",
+    )
+    .unwrap();
+    for i in 0..17u8 {
+        let body = vec![b'a' + i; 1 << 20];
+        std::fs::write(fx.path(&format!("apps/big/secrets/sub/blob{i}")), body).unwrap();
     }
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+    let r = fx.call("secret.scrub", json!({"lines": ["a tok-abcdef-123456 b"]}));
+    let res = ok(&r);
+    assert_eq!(res["lines"], json!(["a <redacted> b"]), "{r}");
+    assert_eq!(res["scrub_incomplete"], true, "{r}");
 }

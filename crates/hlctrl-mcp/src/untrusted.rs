@@ -715,6 +715,7 @@ mod tests {
             timestamps: vec![],
             truncated: false,
             redactions: 1,
+            scrub_incomplete: false,
         };
         assert_paths_resolve("homelab_logs", &serde_json::to_value(r).unwrap());
     }
@@ -732,6 +733,7 @@ mod tests {
             group: s("root"),
             mode: s("0644"),
             redactions: 1,
+            scrub_incomplete: false,
         };
         let list = ListResult {
             node: s("n1"),
@@ -830,6 +832,7 @@ mod tests {
             labels: [(s("com.docker.compose.project"), s("p"))].into(),
             restart_policy: s("no"),
             redactions: 0,
+            scrub_incomplete: false,
             truncated: false,
         };
         let r = InspectResult {

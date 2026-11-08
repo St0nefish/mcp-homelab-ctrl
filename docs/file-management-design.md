@@ -441,12 +441,18 @@ and each value their dotenv files there assign, as compose reads it.
   refuse the placeholder's hash anyway; the controller's refusal says why. A
   rename moves the file on the node and writes no content, so it is not
   refused.
-- **Fail closed.** A set the helper cannot establish (an entry directly in a
-  `secrets` directory it cannot read, more than 4 MiB of values) refuses the
-  read.
-- **Best effort.** The match is exact and on bytes: a value stored encoded
-  (base64, URL-escaped) is not recognized. The guarantee is the floor
-  (§3.2): no tool has a read path for a file under `secrets/`.
+- **Fail closed in a project.** A set the helper cannot establish for the
+  project directories the path lies in (an entry directly in a `secrets`
+  directory it cannot read, more than 16 MiB of values) refuses the read.
+- **Outside every project.** The node-wide set is used, the admin's only (a
+  tenant is `denied`, `tenant_scope`). It is built leniently: a project or an
+  entry it cannot read is skipped with a warning in the helper's log, and the
+  result carries `scrub_incomplete: true` (`ReadResult::scrub_incomplete`).
+- **Best effort.** The match is exact and on bytes, each value also in its
+  JSON-escaped forms: a value stored otherwise encoded (base64, URL-escaped)
+  is not recognized, and a value no longer in a `secrets/` file (rotated,
+  deleted) is no longer scrubbed. The guarantee is the floor (§3.2): no tool
+  has a read path for a file under `secrets/`.
 
 ## 4. Tools
 

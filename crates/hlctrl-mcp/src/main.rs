@@ -20297,6 +20297,7 @@ nodes:
                 Ok(hlctrl_priv::proto::fs_ops::SecretScrubResult {
                     lines: p.lines,
                     redactions: 0,
+                    scrub_incomplete: false,
                 })
             });
             server.loki = authz::LiveLoki::fixed(Some(fake.loki()));
@@ -20922,11 +20923,8 @@ nodes:
             }
             let queries = loki_queries(&fake);
             assert_eq!(queries.len(), 3);
-            assert_eq!(
-                queries[0],
-                r#"{job="docker",node="box1",container="authelia-whoami"} |= "loki""#
-            );
-            for q in &queries[1..] {
+            // A `grep` is matched after the scrub, never sent to Loki.
+            for q in &queries {
                 assert_eq!(
                     q,
                     r#"{job="docker",node="box1",container="authelia-whoami"}"#
@@ -20995,7 +20993,7 @@ nodes:
             assert_eq!(out.0["source"], "loki", "{}", out.0);
             assert_eq!(
                 loki_queries(&fake),
-                [r#"{job="docker",node="box1",container="authelia-whoami"} |= "x""#]
+                [r#"{job="docker",node="box1",container="authelia-whoami"}"#]
             );
             let Json(other) = principal::scope(
                 me.clone(),
@@ -21267,6 +21265,7 @@ nodes:
                     restart_policy: "unless-stopped".into(),
                     truncated: false,
                     redactions: 0,
+                    scrub_incomplete: false,
                 })
             });
             (d, server, h)
@@ -21382,6 +21381,7 @@ nodes:
                 timed_out: false,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             }
         }
 
@@ -21613,6 +21613,7 @@ nodes:
                         timed_out,
                         truncated,
                         redactions: 0,
+                        scrub_incomplete: false,
                     },
                 );
                 let Parameters(mut p) = exec("authelia", &["sleep", "100"]);

@@ -287,6 +287,90 @@ pub fn precheck(
     })
 }
 
+/// What the project's raw compose files name to be read into an
+/// environment or interpolated from (`env_file`, include `env_file`, an
+/// include's `.env`), each resolved against its base as compose resolves it,
+/// and whether some such path is interpolated (it holds `$`: known only once
+/// compose renders it). Nothing is judged: the secret scrub
+/// ([`crate::ops::scrub`]) reads what these reach.
+pub fn raw_env_sources(o: &Opened<'_>) -> (Vec<(NormPath, HostPathKind)>, bool) {
+    let dir = &o.project.abs_dir;
+    let mut start = Vec::new();
+    for f in &o.project.files {
+        if let Ok(p) = join(dir, f.as_str()) {
+            start.push((p, None));
+        }
+    }
+    let (refs, _) = collect_refs(dir, start, &mut |abs| {
+        let rel = abs.components()[dir.depth()..].join("/");
+        read_project_file(o, &rel).map_err(|e| e.message)
+    });
+    let mut out = Vec::new();
+    let mut interpolated = false;
+    for hp in refs {
+        if !matches!(
+            hp.kind,
+            HostPathKind::EnvFile | HostPathKind::IncludeEnvFile | HostPathKind::Dotenv
+        ) {
+            continue;
+        }
+        if hp.path.contains('$') {
+            interpolated = true;
+            continue;
+        }
+        let base = hp
+            .base
+            .as_deref()
+            .and_then(|b| NormPath::parse(b).ok())
+            .unwrap_or_else(|| dir.clone());
+        if let Some(p) = bind::lexical(&hp.path, &base) {
+            out.push((p, hp.kind));
+        }
+    }
+    (out, interpolated)
+}
+
+/// [`raw_env_sources`], and when one is interpolated, every `env_file` of
+/// the config compose renders with every profile enabled, after the
+/// pre-check the admin's run makes ([`precheck`]).
+///
+/// # Errors
+///
+/// An interpolated source, and the pre-check refuses the project or
+/// compose does not render it; as [`service_graph`].
+pub fn env_sources(
+    rt: &Runtime,
+    o: &Opened<'_>,
+) -> Result<Vec<(NormPath, HostPathKind)>, HelperError> {
+    let (mut out, interpolated) = raw_env_sources(o);
+    if !interpolated {
+        return Ok(out);
+    }
+    precheck(o, None)?
+        .decide(&Caller::Admin, &Baseline::empty())
+        .into_result()?;
+    let graph = service_graph(rt, o)?.map_err(|stderr| {
+        validation_failed("docker compose config refused the project", &stderr)
+    })?;
+    let r = extract::rendered(&graph.rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let dir = &o.project.abs_dir;
+    for hp in r.host_paths {
+        if hp.kind != HostPathKind::EnvFile {
+            continue;
+        }
+        let base = hp
+            .base
+            .as_deref()
+            .and_then(|b| NormPath::parse(b).ok())
+            .unwrap_or_else(|| dir.clone());
+        if let Some(p) = bind::lexical(&hp.path, &base) {
+            out.push((p, hp.kind));
+        }
+    }
+    Ok(out)
+}
+
 /// `findings` decided for `caller`: one report per entry, each
 /// `(service, kind, path)` once (the first), and the refusals among them.
 pub fn decide_for(caller: &Caller, baseline: &Baseline, findings: &Findings) -> Decision {

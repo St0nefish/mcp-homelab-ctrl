@@ -308,6 +308,10 @@ pub struct CommandResult {
     /// How many occurrences of a known secret value the helper replaced with
     /// `<redacted>` in `stdout` and `stderr`.
     pub redactions: u32,
+    /// The helper's scrub set was incomplete (`docker.exec`): a project or
+    /// an entry it needed could not be read and was skipped (logged on the
+    /// node). A value it held may be in the output in clear.
+    pub scrub_incomplete: bool,
     /// Wall time of the call, as the controller measured it.
     pub duration_ms: u64,
     /// A [`compose_oneshot`] only: after killing the run, the helper could
@@ -368,6 +372,7 @@ pub async fn docker_exec(
         timed_out: r.timed_out,
         truncated: r.truncated,
         redactions: r.redactions,
+        scrub_incomplete: r.scrub_incomplete,
         duration_ms,
         container_left: false,
     })
@@ -429,6 +434,7 @@ pub async fn compose_oneshot(
         timed_out: r.timed_out,
         truncated: r.truncated,
         redactions: r.redactions,
+        scrub_incomplete: false,
         duration_ms,
         container_left: r.container_left,
     })
@@ -632,6 +638,9 @@ pub fn exec_response_body(
     body["timed_out"] = serde_json::json!(out.timed_out);
     body["truncated"] = serde_json::json!(out.truncated);
     body["redactions"] = serde_json::json!(out.redactions);
+    if out.scrub_incomplete {
+        body["scrub_incomplete"] = serde_json::json!(true);
+    }
     body["duration_ms"] = serde_json::json!(out.duration_ms);
     body["changelog"] = changelog;
     if out.timed_out || out.truncated {
@@ -1073,6 +1082,7 @@ mod tests {
             timed_out,
             truncated,
             redactions: 0,
+            scrub_incomplete: false,
             duration_ms: 12,
             container_left: false,
         }
@@ -1184,6 +1194,7 @@ mod tests {
                 timed_out: false,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let req = exec_request(
@@ -1230,6 +1241,7 @@ mod tests {
                 timed_out: false,
                 truncated: false,
                 redactions: 3,
+                scrub_incomplete: false,
             })
         });
         let out = docker_exec(
@@ -1281,6 +1293,7 @@ mod tests {
                 timed_out: true,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let out = docker_exec(
@@ -1303,6 +1316,7 @@ mod tests {
                 timed_out: false,
                 truncated: true,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let out = docker_exec(

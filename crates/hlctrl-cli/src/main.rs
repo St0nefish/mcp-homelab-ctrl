@@ -4163,6 +4163,7 @@ mod tests {
             },
             truncated,
             redactions: 0,
+            scrub_incomplete: false,
         }
     }
 

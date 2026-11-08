@@ -334,16 +334,7 @@ pub(super) fn scan_dir_secrets(
     dir_rel: &RelPath,
     target: &str,
 ) -> Result<SecretScan, HelperError> {
-    let mut walk = Walk {
-        root,
-        target,
-        scan: SecretScan::empty(),
-        files: 0,
-        cap_warned: false,
-        value_bytes: 0,
-        values_full: false,
-        warnings: 0,
-    };
+    let mut walk = Walk::new(root, target);
     for secrets in read_dir_names(root, dir_rel, target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
             continue;
@@ -360,6 +351,37 @@ pub(super) fn scan_dir_secrets(
             continue;
         }
         walk.dir(&secrets_rel, "", 0)?;
+    }
+    Ok(walk.scan)
+}
+
+/// One entry at or beneath a `secrets` directory, `rel` beneath `root`
+/// (`target` names it in an error): a file another project delivers (an
+/// `env_file`, a `secrets:` or `configs:` `file:`, a bind), or a directory
+/// whose whole tree is bound. Read as an entry directly in `secrets/` is
+/// ([`SecretScan`]): a file that cannot be read leaves `values_error` set.
+/// `is_env` reads the file as an env file whatever its name (it is delivered
+/// as one).
+///
+/// # Errors
+///
+/// The entry cannot be opened, or is a symlink.
+pub(super) fn scan_secret_entry(
+    root: &RootFd,
+    rel: &RelPath,
+    target: &str,
+    is_env: bool,
+) -> Result<SecretScan, HelperError> {
+    let mut walk = Walk::new(root, target);
+    let (_, st) = open_path(root, rel).map_err(|e| helper_error(e, target))?;
+    match kind_of(st.st_mode) {
+        Kind::Dir => walk.dir(rel, "", 0)?,
+        Kind::Symlink => return Err(helper_error(FsOpError::Symlink, target)),
+        _ => {
+            let shown = rel.components().last().unwrap_or_default().to_string();
+            let is_env = is_env || shown.to_ascii_lowercase().ends_with(".env");
+            walk.file(rel, target, &shown, is_env, false);
+        }
     }
     Ok(walk.scan)
 }
@@ -386,7 +408,20 @@ struct Walk<'a> {
 /// The most skip warnings one walk logs; the rest are counted in one line.
 const SECRET_WARN_MAX: usize = 16;
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(root: &'a RootFd, target: &'a str) -> Self {
+        Self {
+            root,
+            target,
+            scan: SecretScan::empty(),
+            files: 0,
+            cap_warned: false,
+            value_bytes: 0,
+            values_full: false,
+            warnings: 0,
+        }
+    }
+
     /// Walk the directory `dir_rel` (`prefix` is its path under `secrets/`,
     /// empty or ending `/`; `depth` 0 is `secrets/` itself). The files of a
     /// directory are read before its subdirectories.
@@ -616,8 +651,11 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
         if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"-----") {
             continue;
         }
-        out.push(exact.to_vec());
-        if line != exact {
+        // A one-line file's line is its whole content: counted once.
+        if exact != whole {
+            out.push(exact.to_vec());
+        }
+        if line != exact && line != whole {
             out.push(line.to_vec());
         }
         // Only an env file's line is `KEY=value`; elsewhere `=` is content

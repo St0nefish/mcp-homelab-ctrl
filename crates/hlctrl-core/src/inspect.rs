@@ -313,6 +313,7 @@ nodes:
         ContainerDetail {
             env_withheld: 0,
             redactions: 0,
+            scrub_incomplete: false,
             id: "0".repeat(64),
             name: name.into(),
             image_ref: "img:latest".into(),

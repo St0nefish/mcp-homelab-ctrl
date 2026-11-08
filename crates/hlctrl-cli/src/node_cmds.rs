@@ -4842,6 +4842,7 @@ mod tests {
                 sha256: Sha256Hex::of(content.as_bytes()),
                 size: content.len() as u64,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let writes = Arc::new(std::sync::Mutex::new(Vec::new()));
@@ -6229,6 +6230,7 @@ mod tests {
                 restart_policy: "always".into(),
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let out = run_file_cmd(&h, &inv, &["inspect", "myapp"], &never_asked)
@@ -6273,6 +6275,7 @@ mod tests {
                 timed_out: false,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         (h, inv)
@@ -6296,6 +6299,7 @@ mod tests {
                 timed_out: true,
                 truncated: false,
                 redactions: 0,
+                scrub_incomplete: false,
             })
         });
         let out = run_file_cmd(
