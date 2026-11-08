@@ -18911,6 +18911,98 @@ nodes:
             assert!(out.0.get("baseline").is_none(), "{}", out.0);
         }
 
+        /// MED-B: an `up` whose new items do not fit the 4 KiB summary asks
+        /// about the ones it can show (the elevated one first), records only
+        /// those, and the next `up` asks about the rest.
+        #[tokio::test]
+        async fn an_up_records_only_the_items_its_summary_showed() {
+            let (_d, server, h) = compose_server_fixture();
+            let name = |n: usize| format!("net-{n:03}-{}", "x".repeat(60));
+            let mut items: Vec<RenderItem> = (0..80)
+                .map(|n| net("web", &name(n), ItemStatus::New))
+                .collect();
+            items.push(RenderItem {
+                service: Some("db".into()),
+                item: Item::Privileged,
+                elevated: true,
+                rule: "capability:privileged".into(),
+                status: ItemStatus::New,
+            });
+            let added = serve_render(&h, items);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            let summary = &asked[0];
+            assert!(summary.len() <= approval::summary::SUMMARY_MAX);
+            assert!(summary.contains("privileged"), "{summary}");
+            assert!(summary.contains("more new item(s)"), "{summary}");
+            let recorded = added.lock().unwrap().clone();
+            assert!(
+                recorded.len() > 1 && recorded.len() < 81,
+                "{}",
+                recorded.len()
+            );
+            assert_eq!(out.0["baseline"]["added"], recorded.len(), "{}", out.0);
+            for v in &recorded {
+                if let Some(n) = v["item"]["name"].as_str() {
+                    assert!(summary.contains(n), "{n} recorded, not shown");
+                } else {
+                    assert_eq!(v["item"]["kind"], "privileged", "{v}");
+                }
+            }
+            assert!(!summary.contains(&name(79)), "the last is left out");
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "the rest ask again: {asked:?}");
+            // The privileged item and networks 0.. were recorded; the first
+            // network left out leads the second question.
+            let next = recorded.len() - 1;
+            assert!(asked[0].contains(&name(next)), "{}", asked[0]);
+            assert!(!asked[0].contains(&name(next - 1)), "{}", asked[0]);
+            assert!(!asked[0].contains("privileged"), "{}", asked[0]);
+        }
+
+        /// MED-B: an `up` whose elevated items cannot all be shown is
+        /// refused `too_many_items` before anything is asked or run.
+        #[tokio::test]
+        async fn an_up_with_too_many_elevated_items_is_refused() {
+            let (_d, server, h) = compose_server_fixture();
+            let items: Vec<RenderItem> = (0..80)
+                .map(|n| RenderItem {
+                    service: Some("web".into()),
+                    item: Item::Cap {
+                        name: format!("CAP_{n:03}_{}", "Y".repeat(60)),
+                    },
+                    elevated: true,
+                    rule: "capability:cap_add".into(),
+                    status: ItemStatus::New,
+                })
+                .collect();
+            let added = serve_render(&h, items);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+            assert_eq!(out.0["reason"], "too_many_items", "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+            assert!(h.calls_of(Method::ComposeRun).is_empty());
+            assert!(added.lock().unwrap().is_empty());
+        }
+
         /// Declined, the `up` does not run.
         #[tokio::test]
         async fn a_declined_up_runs_nothing() {

@@ -183,8 +183,12 @@ pub enum Reason {
     SelfTarget { what: String },
     /// `new_network`, `new_bind`, `elevated`, `other`: compose items the
     /// render reports that nothing establishes yet ([`triggers::evaluate`]).
+    /// Once [`summary::fit`] ran, `items` are exactly the ones its summary
+    /// shows in full, and `omitted` counts those left out: they are not
+    /// approved, and are asked about again by the next call.
     NewItems {
         items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+        omitted: usize,
     },
     /// `root_itself`: the call changes policy root `path` itself.
     RootItself { path: String },
@@ -222,7 +226,9 @@ impl Reason {
                 json!({"kind": self.kind(), "container": container})
             }
             Reason::SelfTarget { what } => json!({"kind": self.kind(), "what": what}),
-            Reason::NewItems { items } => json!({"kind": self.kind(), "items": items}),
+            Reason::NewItems { items, omitted } => {
+                json!({"kind": self.kind(), "items": items, "omitted": omitted})
+            }
             Reason::RootItself { path } | Reason::WriteOutsideRoots { path } => {
                 json!({"kind": self.kind(), "path": path})
             }
@@ -493,6 +499,27 @@ pub fn warn_result(ctx: &CallCtx, r: &mut rmcp::model::CallToolResult) {
     r.content = vec![rmcp::model::Content::text(text)];
 }
 
+/// Of `items`, the ones an answer of the call being served approved: each
+/// listed in full by a covered [`Reason::NewItems`]. An item the summary
+/// left out is not, so it is not recorded and asks again; none outside a
+/// call.
+pub fn approved_items(
+    items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+) -> Vec<hlctrl_priv::proto::docker_ops::RenderItem> {
+    CALL.try_with(|c| {
+        let st = c.state();
+        items
+            .into_iter()
+            .filter(|i| {
+                st.covered.iter().any(
+                    |r| matches!(r, Reason::NewItems { items: shown, .. } if shown.contains(i)),
+                )
+            })
+            .collect()
+    })
+    .unwrap_or_default()
+}
+
 /// The tool of the call being served (the held call's, on a replay);
 /// `None` outside a call.
 pub fn current_tool() -> Option<String> {
@@ -718,6 +745,31 @@ impl crate::HomelabServer {
                 }
             }
         };
+        // The approval covers what the summary shows: the new items it
+        // cannot show in full leave the request (an elevated one refuses).
+        let mut req = req;
+        if let Err(too_many) = summary::fit(&mut req) {
+            self.audit_approval(
+                principal,
+                &req.tool,
+                audit_target(
+                    None,
+                    Some(selected.kind),
+                    &req.tool,
+                    &req.op,
+                    &req.digest(),
+                    &req.reason_kinds(),
+                ),
+                false,
+                "unavailable (too_many_items)".to_string(),
+            )
+            .await;
+            return Err(HlError::ApprovalUnavailable {
+                reason: "too_many_items",
+                message: too_many.message(),
+                config: None,
+            });
+        }
         let digest = req.digest();
         let kinds = req.reason_kinds();
         let covered = |ctx: &CallCtx, req: ApprovalRequest| {

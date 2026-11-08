@@ -319,7 +319,14 @@ and disagree resolve to `required`.
     `always` tool: its arguments; `homelab_docker_exec`: node, project,
     service, container and argv): one line per reason and per value, every
     value JSON-quoted with its control and invisible characters escaped,
-    each line at most 256 bytes and the whole at most 4 KiB.
+    each line at most 256 bytes and the whole at most 4 KiB. An approval
+    covers exactly what the summary showed: new compose items are listed
+    elevated first, and one whose line would pass 256 bytes or the whole
+    4 KiB is left out of the request, counted in a closing line ("… and N
+    more new item(s)"), not approved and not recorded in the baseline, so a
+    later call asks about it again. When an elevated item would be left
+    out, the call is `approval_unavailable` with `reason` `too_many_items`
+    and nothing runs: split the change.
   - **Audit.** Every approval asked, approved, declined, expired, mismatched,
     stale, unavailable or let through with no usable gate
     (`no_gate_available`) is an audit row of its own (op `approval`, target
