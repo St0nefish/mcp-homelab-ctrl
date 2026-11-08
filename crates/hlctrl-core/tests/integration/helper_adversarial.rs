@@ -843,7 +843,7 @@ async fn helper_refuses_what_cannot_be_judged_for_every_role() {
 #[serial]
 async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     let client = helper::client();
-    // A one-shot records no baseline; the cleanup also clears any an earlier
+    // The helper's one-shot records no baseline; the cleanup also clears any an earlier
     // case's admin run left.
     let _cleanup = [
         ProjectCleanup("etcbind"),
@@ -935,7 +935,8 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
 #[serial]
 async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
     let client = helper::client();
-    // A one-shot records no baseline, the admin's included (checked below).
+    // The helper's one-shot records no baseline, the admin's included (checked
+    // below; the server records what an approval showed).
     let _cleanup = ProjectCleanup("privshot");
     guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     let run = |role: Role| {
