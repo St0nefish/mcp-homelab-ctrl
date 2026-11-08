@@ -831,14 +831,13 @@ btrfs:                           # optional; absent, no btrfs subvolume is creat
     - /srv/volumes
 ```
 
-**Retired keys.** `exec_into_privileged`, `bind` (every member), `compose.grants` and
-`compose.networks` are accepted and ignored (`policy::schema::Retired`, which reads any
-value and is never serialized). Each one set yields a `PolicyWarning {key, message}`
-(`PolicyFile::retired_warnings`) whose message names where its content is configured now:
-a tenant's grant allowance fields (DESIGN.md §6.1) or the server's `shared` set; an admin
-needs none of it. The warnings are logged to the journal at load and on `policy.sync`,
-printed by `hlctrl-priv check-policy` (`warning: <key>: <message>`), and returned in
-`policy.sync`'s `warnings` (§11.2). Every other unknown key still fails the load.
+**Retired keys.** `exec_into_privileged`, `bind`, `compose.grants` and
+`compose.networks` are not in the schema: like any unknown key they fail the load. When the
+typed parse fails and the file sets one of them (`policy::schema::RETIRED_KEYS`), the error
+is `LoadError::RetiredKey`, naming the key and where its content is configured now: a
+tenant's grant compose allowance or `exec_privileged` (DESIGN.md §6.1), or the server's
+`shared` section; an admin needs none of it. `hlctrl-priv check-policy`, the helper's start
+and `policy.sync` (`validation_failed`, reason `policy`) all refuse such a file.
 
 A value that begins with `&` or `*` is refused even when quoted (§5.1); every path and
 pattern in the policy is absolute, so none begins with either. The `fs` mapping is `FsSection` (`crates/hlctrl-priv/src/policy/schema.rs`), redact fields included.
@@ -905,7 +904,7 @@ The helper refuses to serve when any of the following is true. It answers a root
    missing, is not root-owned at mode 0700, or is a symlink; or `/run/hlctrl-priv/locks` is
    not on tmpfs (`LockDirs::check`, §9.1).
 7. **Bad policy.** Any validation in §5.2 fails, including an unknown key (a retired one
-   only warns, §5.2), a `peer_uid` absent from `/etc/passwd`, or a root that does not open as a
+   too, §5.2), a `peer_uid` absent from `/etc/passwd`, or a root that does not open as a
    directory without a symlink component.
 
 The checks run in the order 1, 2, 3, 6, 7 (4 and 5 are part of 7), and the first failure
@@ -2426,8 +2425,8 @@ The client is `hlctrl_compose::registry`:
 ### 10.9 Retired node-policy compose keys
 
 Node policy holds no compose content rule and nothing per caller. The keys that once held
-per-project allowlists are retired (§5.2 "Retired keys"): they load, are ignored, and each
-yields a `PolicyWarning`.
+per-project allowlists are retired (§5.2 "Retired keys"): a policy that sets one fails to
+load, with an error naming where its content goes.
 
 | Retired key | Where its content is configured |
 |---|---|
@@ -2745,7 +2744,7 @@ repaired by a good one. It is registered outside the policy-dependent runtime, a
 
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
-| `policy.sync` | none | `{digest, warnings?}` (`digest`: `sha256:<hex>` of the node's policy file as read back after the checkout; `warnings`: one `{key, message}` per retired key the synced policy sets (§5.2), also logged to the journal, omitted when there is none) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
+| `policy.sync` | none | `{digest}` (`sha256:<hex>` of the node's policy file as read back after the checkout) | exclusive `flock` on the clone's `.git` for the whole sync (10 s wait, then `locked`, reason `policy_sync`) | - | the hlctrl-mcp webhook apply and policy reconcile, through `PrivClient` | in the node's config clone: `git fetch origin <branch>`; `git rev-parse --verify FETCH_HEAD^{commit}` once, the pinned commit every later step names; `git merge-base --is-ancestor <installed> <fetched>`; the policy file of the fetched commit is the configured policy path, which must end in `.yaml` or `.yml` (§5.1): `git --literal-pathspecs ls-tree -z --full-tree <fetched> -- <policy path in the clone>` must list it as a regular file (a symlink, a directory or a submodule is refused; no other file is read in its place); the `check-policy` validation of its blob as YAML (`git cat-file blob <fetched>:<path in the clone>`); only if it passed `git reset --hard <fetched>`, then the live file is read back as the loader reads it, which must be the same path with the validated digest. The credential helper is a get-only wrapper around `git credential-store --file=/root/.config/git/credentials-hlctrl-config get`, passed per command, so git never rewrites or erases the file; no request value reaches argv or the environment | Mutating. The clone path, remote and branch come from the helper's own policy path and the clone's config, never from the request. Refused, with the work tree and live policy left as they were: a fetched file that fails validation (`validation_failed`, reason `policy`); a `peer_uid` other than the connection's policy names (`validation_failed`, reason `peer_uid`; in recovery the `hlctrl` account's uid, nothing when it does not exist), so a sync cannot lock the controller out; a fetched commit that does not descend from the installed one (`conflict`, reason `not_fast_forward`); a git lock file left in `.git` (`conflict`, reason `clone_locked`); a policy file in no git work tree (`unavailable`, feature `config_clone`; with `HLCTRL_CONFIG_URL` set the op first runs `git clone --depth 1 --filter=blob:none --sparse` and `sparse-checkout set --no-cone /nodes/<host>/` into `<dir>.bootstrap` and renames it onto `HLCTRL_CONFIG_DIR`, refusing a non-empty target as `denied`/`config_clone` and an unusable setting as `unavailable`/`config_bootstrap`) or an unsafe work tree, `.git` or `.git/config` (`denied`, rule `config_clone`); a missing credentials file (`unavailable`, feature `config_credentials`) or an unsafe one (`denied`, rule `config_credentials`): not a root-owned regular file at mode 0600 or tighter. A symlink is accepted only when the file it resolves to passes those checks and every directory above it is root-owned and not group- or other-writable; the credential helper then names the resolved path. A fetched commit without the policy file, and a policy path that does not end in `.yaml` or `.yml`, are refused as `validation_failed`, reason `policy`. A checkout that does not read back as the validated blob (a `.gitattributes` conversion) is reset to the installed commit and refused (`validation_failed`, reason `checkout_differs`). The policy file is rewritten in place by `git reset`, not renamed over: a `serve` process that starts during the write can read a partial file |
 
 `helper.update` and `helper.update_status` serve the helper's own binary. Both are registered
 in the policy-dependent runtime, so a broken policy makes them unavailable like any other op.

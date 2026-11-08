@@ -132,9 +132,10 @@ On every managed node:
   redaction rules, the compose pull budget and the update, snapshot, sanoid
   and btrfs settings: the node's facts and the floor every caller shares,
   nothing per caller. The compose content rules are compiled into the helper
-  and judged by the caller's role (§6.3). The retired keys
-  `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks`
-  load and are ignored with a warning; any other unknown key fails the load. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
+  and judged by the caller's role (§6.3). Any unknown key fails the load,
+  the former per-project allowlists (`exec_into_privileged`, `bind`,
+  `compose.grants`, `compose.networks`) included, with an error naming where
+  that content goes now. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
   key fails to load.
 - **Locks** are `flock(2)` files under `/run/hlctrl-priv/locks` (tmpfs), held by
   the helper process and released by the kernel when it exits. Keys are

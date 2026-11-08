@@ -70,9 +70,9 @@ whether an `id` is given
 flag share a tool, since the flag is the tool's.
 
 **Former tool names.** These names are no longer tools; a call under one is
-an unknown tool. Data naming one is read as the tool that replaced it: a
-grant's `approval` key, whether in a new spec or a stored one, and a
-description-overrides key (§Description overrides). The table is
+an unknown tool. A grant's `approval` key naming one, whether in a new spec
+or a stored one, is read as the tool that replaced it; a description-overrides
+key naming one is refused (§Description overrides). The table is
 `ops::TOOL_ALIASES`. The tool that replaced a former one performs more ops
 than it did, so a former name never relaxes it: `required` under a former
 name carries across, but `not_required` applies only when the former names
@@ -5495,10 +5495,8 @@ grant's changes are always recorded*).
   commit an empty file. Without `HOMELAB_MCP_STATE_DIR` there is no copy, so
   a restart with the file absent starts on the defaults. A copy that cannot
   be read or parsed stops the server. `HOMELAB_MCP_POLICY_FILE` and
-  `HOMELAB_MCP_POLICY_FILE_FILE` are not read. If either is set to a non-blank
-  value and the built-in defaults would be in force (`server_config:
-  defaults`), the server refuses to start; otherwise it logs at `error` that
-  the variable is ignored. Settings
+  `HOMELAB_MCP_POLICY_FILE_FILE` are not read: if either is set to a non-blank
+  value, the server refuses to start, naming the variable. Settings
   that need a restart are not in this file: authentication, the bind address,
   OAuth and secrets (the Loki token included) stay environment-only.
 
@@ -5668,12 +5666,10 @@ params:
   the server refuses to start (`failed to load HOMELAB_MCP_DESCRIPTIONS_FILE`).
   An override therefore cannot go stale silently after a rename. Parameters
   reached through a nested schema type are not addressable.
-- **Former tool names.** A key naming a former tool (§Tool index, *Former tool
-  names*) is applied to the tool that replaced it, with a warning in the
-  server log; `params.homelab_changelog_show.file` applies to
-  `homelab_changelog_list`'s `id`. Entries for one tool under several names
-  are all applied, the current name's first, the rest in the order of
-  `ops::TOOL_ALIASES`.
+- **Former tool names.** A key under `tools` or `params` naming a former tool
+  (§Tool index, *Former tool names*) is refused at startup with an error naming
+  the tool that replaced it; key the override by the current tool and its
+  parameter names.
 - **Applied once.** The file is read at startup; a change takes effect on
   restart. The effective text is what `initialize` and `tools/list` return.
 

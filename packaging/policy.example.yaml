@@ -20,9 +20,9 @@ fs:
 #     outside them (binds, bind classes, devices, a write-tier socket proxy,
 #     networks, volumes, capabilities, an image pin) is its grant's allowance,
 #     set in the server's grants and server.yaml `shared`.
-# The retired keys exec_into_privileged, bind, compose.grants and compose.networks
-# load, ignored, each with a warning that check-policy prints and policy.sync
-# returns; every other unknown key fails the load.
+# An unknown key fails the load. The keys that held per-project allowlists
+# (exec_into_privileged, bind, compose.grants, compose.networks) are unknown
+# keys too; the load error names each and where its content goes now.
 
 # pull_budget_secs: the longest, in whole seconds, all the image pulls of one
 # compose operation may take together (they run under the project's lock). Only

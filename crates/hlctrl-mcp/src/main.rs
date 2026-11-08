@@ -7252,36 +7252,22 @@ const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
 /// `server.yaml` in the config clone.
 const RETIRED_POLICY_VARS: &[&str] = &["HOMELAB_MCP_POLICY_FILE", "HOMELAB_MCP_POLICY_FILE_FILE"];
 
-/// Refuse to start when a retired policy variable is set and no
-/// server policy file was ever loaded (`source` is the defaults): the
-/// operator's policy file would be ignored and its reason gates silently
-/// dropped. With a policy from the config repo in force the variable is only
-/// stale, and is logged at `error` so it gets removed.
-fn check_retired_policy_var(
-    get: impl Fn(&str) -> Option<String>,
-    source: policy::PolicySource,
-) -> anyhow::Result<()> {
+/// Refuse to start when a retired policy variable is set (blank counts as
+/// unset): the file it names is not read, so the operator moves its content
+/// to `server.yaml` in the config repo and unsets the variable first.
+fn check_retired_policy_var(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
     let Some(&var) = RETIRED_POLICY_VARS
         .iter()
         .find(|v| get(v).is_some_and(|value| !value.trim().is_empty()))
     else {
         return Ok(());
     };
-    if source == policy::PolicySource::Defaults {
-        anyhow::bail!(
-            "{var} is set but no longer read: the policy is {} in the config repo, which is \
-             absent. Refusing to start on the built-in defaults, which would drop that file's \
-             reason requirements. Move its content to {} in homelab-ctrl-config, then unset {var}.",
-            policy::SERVER_CONFIG_PATH,
-            policy::SERVER_CONFIG_PATH,
-        );
-    }
-    error!(
-        var,
-        "{var} is set but no longer read — the policy is {} in the config repo; unset it",
-        policy::SERVER_CONFIG_PATH
-    );
-    Ok(())
+    anyhow::bail!(
+        "{var} is set but no longer read: the policy is {} in the config repo. Move the \
+         file's content to {} in homelab-ctrl-config, then unset {var}.",
+        policy::SERVER_CONFIG_PATH,
+        policy::SERVER_CONFIG_PATH,
+    )
 }
 
 #[tokio::main]
@@ -7460,7 +7446,7 @@ async fn main() -> anyhow::Result<()> {
     }
     let policy = policy::SharedPolicy::load(&policy_path, state_dir.as_deref())
         .with_context(|| format!("failed to load {}", policy_path.display()))?;
-    check_retired_policy_var(|v| std::env::var(v).ok(), policy.source())?;
+    check_retired_policy_var(|v| std::env::var(v).ok())?;
 
     // Description overrides: deployment wording for the server instructions
     // and for tool and parameter descriptions. Every key is checked against
@@ -7836,29 +7822,21 @@ mod tests {
         fut.await.unwrap_or_else(|e| e)
     }
 
-    /// A retired policy variable stops startup when the defaults would be in
-    /// force, is only logged when a config-repo policy is, and blank or unset
-    /// is nothing.
+    /// A retired policy variable stops startup, whatever policy is in force;
+    /// blank or unset is nothing.
     #[test]
-    fn a_retired_policy_variable_refuses_the_defaults() {
-        use policy::PolicySource;
+    fn a_retired_policy_variable_refuses_to_start() {
         let set = |var: &'static str, value: &'static str| {
             move |v: &str| (v == var).then(|| value.to_string())
         };
         for &var in RETIRED_POLICY_VARS {
-            let err =
-                check_retired_policy_var(set(var, "/etc/policy.yaml"), PolicySource::Defaults)
-                    .expect_err("refused on the defaults");
+            let err = check_retired_policy_var(set(var, "/etc/policy.yaml"))
+                .expect_err("a retired variable is refused");
             assert!(err.to_string().contains(var), "{err}");
             assert!(err.to_string().contains("server.yaml"), "{err}");
-            for source in [PolicySource::File, PolicySource::LastGood] {
-                check_retired_policy_var(set(var, "/etc/policy.yaml"), source)
-                    .expect("only stale with a config-repo policy");
-            }
         }
-        check_retired_policy_var(|_| None, PolicySource::Defaults).expect("unset");
-        check_retired_policy_var(set("HOMELAB_MCP_POLICY_FILE", " "), PolicySource::Defaults)
-            .expect("blank is unset");
+        check_retired_policy_var(|_| None).expect("unset");
+        check_retired_policy_var(set("HOMELAB_MCP_POLICY_FILE", " ")).expect("blank is unset");
     }
 
     // -----------------------------------------------------------------------

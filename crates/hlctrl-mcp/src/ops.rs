@@ -576,9 +576,9 @@ pub fn for_tool(tool: &str) -> Option<&'static ToolOps> {
 
 /// Former tool names, each with the tool that now performs its ops. Stored
 /// data written under a former name keeps loading: a grant's `approval`
-/// key ([`crate::grants::GrantSpec`]) and a descriptions-file key
-/// (`descriptions.rs`) are read as the current name. A call under a former
-/// name is an unknown tool.
+/// key ([`crate::grants::GrantSpec`]) is read as the current name. A call
+/// under a former name is an unknown tool, and a descriptions-file key
+/// (`descriptions.rs`) that names one is refused with the current name.
 ///
 /// A grant's `approval` override stored under a former name relaxes the
 /// current tool only where former names cover every op it performs
@@ -646,11 +646,6 @@ pub fn former_tool_ops(tool: &str) -> &'static [&'static str] {
         .map_or(&[], |a| a.ops)
 }
 
-/// Parameters a former tool had under another name than its current tool
-/// does: `(former tool, former parameter, current parameter)`. Only a
-/// descriptions-file key uses it.
-pub const PARAM_ALIASES: &[(&str, &str, &str)] = &[("homelab_changelog_show", "file", "id")];
-
 /// The current name of `tool`: its [`TOOL_ALIASES`] target when it is a
 /// former name, else `tool` itself.
 pub fn current_tool_name(tool: &str) -> &str {
@@ -658,15 +653,6 @@ pub fn current_tool_name(tool: &str) -> &str {
         .iter()
         .find(|a| a.former == tool)
         .map_or(tool, |a| a.current)
-}
-
-/// The current name of parameter `param` of `tool` (current or former):
-/// its [`PARAM_ALIASES`] rename, else `param` itself.
-pub fn current_param_name<'a>(tool: &str, param: &'a str) -> &'a str {
-    PARAM_ALIASES
-        .iter()
-        .find(|(t, old, _)| *t == tool && *old == param)
-        .map_or(param, |(_, _, new)| new)
 }
 
 /// The table entry of the tool performing `op`, if any tool does.
@@ -870,12 +856,6 @@ mod tests {
         }
         assert_eq!(current_tool_name("homelab_compose"), "homelab_compose");
         assert_eq!(current_tool_name("homelab_nope"), "homelab_nope");
-        for (tool, _, _) in PARAM_ALIASES {
-            assert!(TOOL_ALIASES.iter().any(|a| a.former == *tool), "{tool}");
-        }
-        assert_eq!(current_param_name("homelab_changelog_show", "file"), "id");
-        assert_eq!(current_param_name("homelab_changelog_show", "node"), "node");
-        assert_eq!(current_param_name("homelab_changelog_list", "file"), "file");
     }
 
     /// The compose lifecycle ops may be granted on a container rule; `down`,

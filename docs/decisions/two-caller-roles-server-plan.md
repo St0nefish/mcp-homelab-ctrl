@@ -774,7 +774,7 @@ Also `pub fn new_items(report: &ConfigReport) -> Vec<RenderItem>` (`status == Ne
 
 Replace `docs/decisions/security-review-upgrade-steps.md` with `docs/decisions/two-caller-roles-upgrade.md`: delete the old file and fix the link in `two-caller-roles.md` "Open". It carries the still-valid 0.4.0 steps, since 0.4.0 never shipped, plus:
 
-1. **Order.** PROTOCOL 5 means the helper and the server must match (`PrivClient` refuses digest skew). Use the existing "server updates helpers at startup" path, and commit node-policy key removals only after the node's helper runs the new version. Retired keys load with warnings (C5 of the helper plan) for one release.
+1. **Order.** PROTOCOL 5 means the helper and the server must match (`PrivClient` refuses digest skew). Use the existing "server updates helpers at startup" path, and remove the retired node-policy keys while the old helpers still run, as the last step before the release: the new helper refuses a policy that sets them (no compatibility window, helper plan §5), and the old helper only gets stricter without them.
 2. **Per node, `policy.yaml`.** Each retired key and where its content goes: grant `compose` fields (with the mapping table from disposition §1) or `server.yaml` `shared`.
    - Optional aid: a read-only `hlctrl policy-migrate --node N` that reads the config clone's `nodes/<host>/policy.yaml` as raw YAML and prints suggested `shared` and grant allowance blocks. It replaces the removed `policy_audit`.
    - If it is adopted, it is a separate small commit after C4. It is CLI-only by nature (it reads the config clone), and the PR says so.

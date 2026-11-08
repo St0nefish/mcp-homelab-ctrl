@@ -137,12 +137,13 @@ caller: an operator session or the CLI (admin) is refused only the floor, and a 
 (tenant) is held to its project plus its grant's allowance, which the server resolves from
 the grant's own fields and `server.yaml` `shared` (below).
 
-The keys `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are retired:
-a policy that sets them still loads, and each is ignored with a warning naming where its
-content lives now (a grant's allowance fields, or `server.yaml` `shared`). The warning is
-written to the helper's journal at load and on `policy.sync`, printed by `hlctrl-priv
-check-policy` (`warning: <key>: <message>`), and returned in `policy.sync`'s `warnings`.
-Every other unknown key still fails the load.
+Every unknown key fails the load. The keys that held per-project allowlists,
+`exec_into_privileged`, `bind`, `compose.grants` and `compose.networks`, are unknown keys
+too: a policy that sets one is refused (`hlctrl-priv check-policy`, the helper's start and
+`policy.sync` alike), with an error naming the key and where its content goes: a grant's
+compose allowance (`binds`, `networks`, `privileged`, ...), its `exec_privileged`, or the
+`server.yaml` `shared` section. Remove them from every `nodes/<host>/policy.yaml` before
+installing a helper that refuses them.
 
 Optional `server.yaml`: absent, built-in defaults apply. It sets `require_reason` per op or
 project, the Loki URL, the `shared` set and the `approval` section; unknown keys are parse errors

@@ -671,13 +671,8 @@ pub fn sync(cfg: &SyncConfig, current_peer_uid: u32) -> Result<PolicySyncResult,
     let read_back = check(&cfg.load, cfg.check);
     match read_back {
         Ok(on_disk) if on_disk.digest == checked.digest && on_disk.path == checked.path => {
-            let warnings = on_disk.policy.warnings().to_vec();
-            for w in &warnings {
-                eprintln!("policy.sync: {}: {w}", on_disk.path);
-            }
             Ok(PolicySyncResult {
                 digest: on_disk.digest,
-                warnings,
             })
         }
         other => {

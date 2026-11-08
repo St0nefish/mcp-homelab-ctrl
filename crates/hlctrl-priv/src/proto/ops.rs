@@ -181,10 +181,8 @@ impl PolicyGetResult {
         crate::policy::schema::PolicyFile {
             version: crate::policy::POLICY_VERSION,
             peer_uid: self.peer_uid,
-            retired_exec: None,
             roots: self.roots.clone(),
             fs: self.fs.clone(),
-            retired_bind: None,
             compose: self.compose.clone(),
             update: None,
             snapshots: None,
@@ -214,10 +212,6 @@ pub struct PolicySyncResult {
     /// `sha256:<hex of the policy file bytes>`, the form of
     /// [`PolicyGetResult::digest`].
     pub digest: String,
-    /// The retired keys the synced policy still sets: it loads, and they are
-    /// ignored. Omitted when there are none.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub warnings: Vec<crate::policy::schema::PolicyWarning>,
 }
 
 // ---------------------------------------------------------------------------

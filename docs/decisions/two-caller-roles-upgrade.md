@@ -34,15 +34,23 @@
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
   their params, every op that carries the caller's role among them, `docker.logs`
-  included), and so is `policy.sync` (its result gained `warnings`; refused before it is
-  sent, `helper_schema_mismatch`). Running containers are not affected. `meta.hello`,
-  `helper.update` and `helper.update_status` are unchanged (params and result schemas
-  identical in the two `proto-schema.json` snapshots), so the new server still updates an
-  old helper, and then syncs its policy. With `update:` on every node, a fleet of 0.3.32
+  included). Running containers are not affected. `meta.hello`, `helper.update`,
+  `helper.update_status` and `policy.sync` are unchanged (params and result schemas
+  identical in the two `proto-schema.json` snapshots, so their digests are equal), so the
+  new server still updates an old helper, and syncs the policy of a helper it has not
+  updated yet (not run against a live 0.3.32 helper). With `update:` on every node, a fleet of 0.3.32
   helpers is brought to the new version and its policy at the first startup with no
   per-node step (the test `an_old_helper_refused_the_sync_is_updated_then_synced` in
-  `propagate/tests.rs` runs this against a fake helper with old digests; not run against a
-  live 0.3.32 helper).
+  `propagate/tests.rs` runs this against a fake helper whose `policy.sync` digest differs;
+  not run against a live 0.3.32 helper).
+- **The retired node-policy keys are refused, with no compatibility window.** The new
+  helper fails to load a policy that sets `exec_into_privileged`, `bind`, `compose.grants`
+  or `compose.networks` (`LoadError::RetiredKey`, naming where the content goes): it serves
+  no op but `policy.sync` until the policy is fixed, and `policy.sync` refuses to install
+  such a file. The 0.3.32 helper is the reverse: it enforces those keys for every caller,
+  so without them it refuses the binds, networks and capability grants they admitted.
+  The keys must be gone from every `nodes/<host>/policy.yaml` before the release; the order
+  is section 1.5.
 - **Two config files reject unknown keys on the old build.** A 0.3.32 helper refuses any
   node-policy key it does not know (`compose.pull_budget_secs` included), and a 0.3.32
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
@@ -111,20 +119,37 @@ Follow `setup.md` §3.5 with these adjustments, apply with the old image still r
       in a user. Move any `user@host` into `ssh_user`. An invalid entry makes the new server
       refuse the inventory (`setup.md`, Stage 1).
 
-### 1.5 Node policy: leave it alone
+### 1.5 Node policy: remove the retired keys, last before the release
 
-- [ ] Add nothing to any `nodes/<host>/policy.yaml`. In particular do not add
+The two helpers cannot share one policy: the new helper refuses the retired keys, and the
+0.3.32 helper enforces them. Remove them while the old helpers run, as the last step before
+the release, so the gap is only the release workflow's run plus the startup helper update.
+
+- [ ] Add nothing else to any `nodes/<host>/policy.yaml`. In particular do not add
       `compose.pull_budget_secs` yet: the 0.3.32 helper rejects it.
-- [ ] Do not remove the retired keys (`exec_into_privileged`, `bind`, `compose.grants`,
-      `compose.networks`) yet: the 0.3.32 helper still enforces them, and the new helper
-      only ignores them (section 3.4 says when they go).
-- [ ] A node that is not updated at the new server's startup (no `update:` section, or
-      its update failed): commit no change under its directory until its helper is
-      updated by hand. The new server's `policy.sync` to an old helper is refused (see
-      *How the release behaves*), and the failed sync only repeats on every push. A node
-      updated at startup is synced right after, so it needs no such pause.
 - [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table).
       None of it is needed for operator sessions or the CLI; it matters only for grants.
+- [ ] Right before `tea releases create` (section 2), commit the removal of
+      `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` from every
+      `nodes/<host>/policy.yaml` and let the **old** server's webhook sync it to the old
+      helpers. Confirm with `hlctrl privileges --status --all-nodes` (old CLI) that every
+      node's policy digest moved. A node with a hand-installed static policy: edit
+      `/etc/hlctrl/policy.yaml` on the node the same way.
+- [ ] **The window.** From that sync until a node runs the new helper, its 0.3.32 helper
+      refuses, for every caller (it has no roles), each compose operation whose services
+      need a bind, network or capability grant the removed keys admitted. Running
+      containers are not touched. Run no `up`, `pull`, `rebuild` or one-shot of such a
+      project in the window. It closes per node when the new server's startup updates its
+      helper (section 2); for an admin nothing more is needed, for a grant once 3.2 and 3.5
+      are applied.
+- [ ] A node that is not updated at the new server's startup (no `update:` section, or its
+      update failed, or the canary path below): it stays in the window until its helper is
+      updated by hand (1.6), so update it right after the release. Its policy still syncs
+      from the new server (`policy.sync` is unchanged), so keep its policy one the 0.3.32
+      helper accepts until then.
+- [ ] Do not do it the other way round. Removing the keys after the helper update leaves
+      every node's new helper refusing its policy, so every op on the node but
+      `policy.sync` is refused until the removal is pushed.
 
 ### 1.6 The helper update
 
@@ -138,19 +163,17 @@ updated node's policy. This is the default and needs no per-node step:
       merged; merge it before the redeploy, or the node's update times out and is retried
       at the next start or by `hlctrl privileges --update`. **(unverified)**
 
-Optional canary (update one node first). This is the one path that stays manual, because
-putting `update:` back through the new server is a `policy.sync` to an old helper, which
-is refused:
+Optional canary (update one node first). It keeps the other nodes in the 1.5 window
+longer, so update them soon after the canary checks pass:
 
 - [ ] Remove the `update:` section from every node policy except the canary's, commit, and
       let the **old** server's webhook sync it (or restart the old server). Confirm with
       `hlctrl privileges --status --all-nodes` (old CLI) that only the canary is opted in.
 - [ ] Know how each other node will be updated afterwards:
   - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`):
-    restore `update:` in the config repo, then on the node, as root, fast-forward the
-    helper's clone (`/var/lib/hlctrl-config` by default; the role's
-    `hlctrl_priv_config_dir`) or re-run the Ansible role, so the helper's next connection
-    loads it; then `hlctrl privileges --update --node <n>`. **(unverified** as a sequence**)**
+    restore `update:` in the config repo and let the new server sync it (`policy.sync` to
+    an old helper is unchanged, so it is served); then `hlctrl privileges --update --node
+    <n>`. **(unverified** as a sequence**)**
   - **Ansible, binary only:** `packaging/ansible/update-binary.yml` (needs
     `hlctrl_priv_public_key` or the policy's `update.public_key`).
   - **NixOS:** the helper's `helper.update` starts `nixos-upgrade.service`, which picks up
@@ -215,8 +238,9 @@ is refused:
       shows a `helper_update` step per node: `ok` for every opted-in node (or only the
       canary), `skipped` with "no update section" for the others. Each node updated `ok`
       then has one `policy_sync` step, `ok` (synced after the update) or `skipped` (already
-      in sync); a `policy_sync` failed with `helper_schema_mismatch` is left only on a node
-      that was not updated.
+      in sync). A node that was not updated is synced on its old helper; a `policy_sync`
+      failed with `validation_failed` (reason `policy`) means a retired key is still in that
+      node's policy (1.5).
 
 ## 3. After the release
 
@@ -291,9 +315,9 @@ network is refused it; operator sessions are unaffected.
 
 - [ ] `hlctrl privileges --status --node <canary>` shows the new version, and
       `hlctrl privileges --check --node <canary>` lists no refused op.
-- [ ] Policy warnings: `hlctrl-priv check-policy /etc/hlctrl/policy.yaml` on the node (or
-      the journal of `hlctrl-priv@*`) prints `warning: <key>: ...` for each retired key the
-      policy still sets. These are expected until 3.4.
+- [ ] `hlctrl-priv check-policy /etc/hlctrl/policy.yaml` on the node prints `policy ok`.
+      A `policy refused` naming a retired key means 1.5 missed this node: remove the key in
+      the config repo and let it sync.
 - [ ] Baseline directory: `stat -c '%U %a' /var/lib/hlctrl-priv/baseline` is `root 700`.
       The Ansible role and the NixOS module install it through
       `packaging/systemd/hlctrl-priv.tmpfiles.conf`; `helper.update` replaces only the
@@ -311,7 +335,7 @@ network is refused it; operator sessions are unaffected.
       nodes**)**
 - [ ] Run the per-role checks of 3.7 on this node.
 
-### 3.4 Remaining nodes, then the retired keys
+### 3.4 Remaining nodes, and where the retired keys' content goes
 
 - [ ] Without a canary, every opted-in node was updated at startup: confirm with
       `hlctrl privileges --status --all-nodes` and repeat 3.3 on each.
@@ -333,11 +357,6 @@ network is refused it; operator sessions are unaffected.
       project's baseline stays usable by the tenant (3.6). Add an allowance for what a
       tenant must add new, or for an elevated item on a service whose definition the tenant
       edits.
-- [ ] Delete the retired keys from every node policy once every node runs the new helper
-      and a helper rollback is no longer planned: a 0.3.32 helper given a policy without
-      them refuses the binds, networks and grants they admitted. They load with a warning
-      for one release (the plan, `two-caller-roles-helper-plan.md` C5); the code names no
-      removal version.
 
 ### 3.5 Grants
 
@@ -476,8 +495,9 @@ Both:
 - **A helper downgrade** is refused by `helper.update` (`validation_failed`, `downgrade`).
   Reinstall 0.3.32 by hand (the update leaves the previous binary beside the installed one
   as `.prev`, `packaging/policy.example.yaml`), by the Ansible role, or by the NixOS flake.
-- **Node policy** must still hold the retired keys for a 0.3.32 helper (3.4), and must not
-  hold `compose.pull_budget_secs`.
+- **Node policy** needs the retired keys back for a 0.3.32 helper to admit what they
+  admitted, and must not hold `compose.pull_budget_secs`. Restore them only after the node's
+  helper is back on 0.3.32: the new helper refuses a policy that sets them (1.5).
 - **`server.yaml`** must lose `shared` and `approval` for a 0.3.32 server, or it runs on
   its last good copy, degraded.
 - **The controller container**: restore the previous image tag; the 1.3 changes work on

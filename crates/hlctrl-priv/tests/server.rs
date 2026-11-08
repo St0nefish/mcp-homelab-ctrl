@@ -308,7 +308,6 @@ fn recovery_dispatcher() -> Dispatcher {
     d.register::<PolicySync, _>(|_ctx, NoParams {}| {
         Ok(PolicySyncResult {
             digest: "sha256:synced".into(),
-            warnings: Vec::new(),
         })
     });
     d

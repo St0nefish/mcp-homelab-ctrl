@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
 use crate::proto::types::{NameError, RootName};
-use schema::{ComposeSection, FsSection, PolicyFile, PolicyWarning, RedactRule};
+use schema::{ComposeSection, FsSection, PolicyFile, RedactRule};
 
 pub use schema::POLICY_VERSION;
 
@@ -389,7 +389,6 @@ pub struct Policy {
     dataset_rules: RuleSet,
     redact: Vec<(Pattern, RedactRule)>,
     compose: Compose,
-    warnings: Vec<PolicyWarning>,
     update: Option<Update>,
     sanoid: Option<Sanoid>,
     btrfs_subvolumes: Option<RuleSet>,
@@ -456,7 +455,6 @@ impl Policy {
         let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
 
         let compose = validate_compose(&file.compose)?;
-        let warnings = file.retired_warnings();
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
         let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
         let btrfs_subvolumes = file
@@ -481,7 +479,6 @@ impl Policy {
             dataset_rules,
             redact,
             compose,
-            warnings,
             update,
             sanoid,
             btrfs_subvolumes,
@@ -564,12 +561,6 @@ impl Policy {
     /// The `compose` section: the pull budget.
     pub fn compose(&self) -> &Compose {
         &self.compose
-    }
-
-    /// The retired keys the file still sets: logged at load and on
-    /// `policy.sync`, printed by `check-policy`, returned by `policy.sync`.
-    pub fn warnings(&self) -> &[PolicyWarning] {
-        &self.warnings
     }
 
     /// The validated file, as `meta.policy_get` returns it.
@@ -961,55 +952,29 @@ pub(crate) mod tests {
         );
     }
 
-    /// The retired keys load, whatever they hold, each with one warning;
-    /// they configure nothing and are not served back.
+    /// The retired keys are unknown keys: a file that sets one does not
+    /// parse, whatever the key holds.
     #[test]
-    fn retired_keys_load_with_warnings() {
-        let mut v = base();
-        v["exec_into_privileged"] = false.into();
-        v["bind"] = serde_json::json!({
-            "allow": ["/pool1/media"],
-            "classes": ["gpu"],
-            "profiles": {"backup": {"sources": ["/pool1/**"], "contains_secrets": true}},
-            "grants": {"app/web": ["backup"]},
-            "write_proxies": ["app"]
-        });
-        v["compose"] = serde_json::json!({
-            "grants": {"app/web": {"privileged": true, "networks": ["lan"]}},
-            "networks": ["net-traefik"],
-            "pull_budget_secs": 60
-        });
-        let p = policy(v).unwrap();
-        let keys: Vec<&str> = p.warnings().iter().map(|w| w.key.as_str()).collect();
-        assert_eq!(
-            keys,
-            [
-                "exec_into_privileged",
-                "bind",
-                "compose.grants",
-                "compose.networks"
-            ]
-        );
-        for w in p.warnings() {
-            assert!(w.message.contains("retired and ignored"), "{w}");
-            assert!(w.message.contains("tenant"), "{w}");
+    fn retired_keys_do_not_parse() {
+        for (key, value) in [
+            ("exec_into_privileged", serde_json::json!(false)),
+            ("bind", serde_json::json!({"allow": ["/pool1/media"]})),
+        ] {
+            let mut v = base();
+            v[key] = value;
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{key}");
         }
-        assert_eq!(
-            p.compose().pull_budget(),
-            std::time::Duration::from_secs(60)
-        );
-        let served = serde_json::to_value(p.file()).unwrap();
-        assert!(served.get("bind").is_none());
-        assert!(served.get("exec_into_privileged").is_none());
-        assert_eq!(
-            served["compose"],
-            serde_json::json!({"pull_budget_secs": 60})
-        );
-        assert!(policy(base()).unwrap().warnings().is_empty());
+        for compose in [
+            serde_json::json!({"grants": {"app/web": {"privileged": true}}}),
+            serde_json::json!({"networks": ["net-traefik"], "pull_budget_secs": 60}),
+        ] {
+            let mut v = base();
+            v["compose"] = compose;
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err());
+        }
     }
 
-    /// A key that never existed, beside or inside a retired one's section,
-    /// still fails the load.
+    /// A key that never existed still fails the load.
     #[test]
     fn a_still_unknown_key_fails_the_load() {
         for (key, value) in [

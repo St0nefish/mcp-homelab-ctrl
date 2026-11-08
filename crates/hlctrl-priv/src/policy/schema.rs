@@ -10,11 +10,11 @@
 //! patterns) are [`super::Policy::from_file`]'s.
 //!
 //! The keys that held per-project allowlists (`exec_into_privileged`,
-//! `bind`, `compose.grants`, `compose.networks`) are [`Retired`]: they load
-//! and are ignored with a [`PolicyWarning`].
+//! `bind`, `compose.grants`, `compose.networks`) are unknown keys like any
+//! other: a policy that sets one fails the load, and [`retired_key`] names
+//! where its content is configured now.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
@@ -38,18 +38,10 @@ pub struct PolicyFile {
     pub version: u32,
     /// The `hlctrl` account's uid; not 0.
     pub peer_uid: u32,
-    /// `exec_into_privileged`: retired ([`Retired`]).
-    #[serde(rename = "exec_into_privileged", default, skip_serializing)]
-    #[cfg_attr(test, schemars(skip))]
-    pub retired_exec: Option<Retired>,
     #[serde(default)]
     pub roots: BTreeMap<RootName, RootEntry>,
     #[serde(default)]
     pub fs: FsSection,
-    /// `bind`: retired ([`Retired`]).
-    #[serde(rename = "bind", default, skip_serializing)]
-    #[cfg_attr(test, schemars(skip))]
-    pub retired_bind: Option<Retired>,
     /// `compose` (§10.10): the node's compose facts (the pull budget).
     #[serde(default, skip_serializing_if = "ComposeSection::is_empty")]
     pub compose: ComposeSection,
@@ -218,135 +210,82 @@ pub struct ComposeSection {
     /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_budget_secs: Option<u64>,
-    /// `compose.grants`: retired ([`Retired`]).
-    #[serde(rename = "grants", default, skip_serializing)]
-    #[cfg_attr(test, schemars(skip))]
-    pub retired_grants: Option<Retired>,
-    /// `compose.networks`: retired ([`Retired`]).
-    #[serde(rename = "networks", default, skip_serializing)]
-    #[cfg_attr(test, schemars(skip))]
-    pub retired_networks: Option<Retired>,
 }
 
 impl ComposeSection {
-    /// Nothing that is read is set (a retired key does not count).
+    /// Nothing is set.
     pub fn is_empty(&self) -> bool {
         self.pull_budget_secs.is_none()
     }
 }
 
-/// A key this release no longer reads: it loads, whatever its value, and is
-/// ignored with a [`PolicyWarning`]. Never serialized. Every other unknown
-/// key still fails the load.
+/// The keys that held the per-project allowlists node policy no longer
+/// has, dotted (`bind`, `compose.grants`), each with where its content is
+/// configured now. Node policy cannot tell the owner from a grant token, so
+/// it holds only the node's own facts and the floor every caller shares;
+/// what a tenant may use outside its project is its grant's allowance (and
+/// the server's `shared` set), and an admin needs no entry at all.
 ///
-/// The retired keys are the per-project allowlists node policy used to
-/// hold. Node policy cannot tell the owner from a grant token, so it holds
-/// only the node's own facts and the floor every caller shares; what a
-/// tenant may use outside its project is its grant's allowance (and the
-/// server's `shared` set), and an admin needs no entry at all.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub struct Retired;
+/// They are not part of the schema: a policy that sets one fails the load
+/// like any unknown key. The loader only uses this table to say so.
+pub const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "exec_into_privileged",
+        "an admin may exec into a privileged container; a tenant needs \
+         `exec_privileged` in its grant's compose allowance",
+    ),
+    (
+        "bind",
+        "an admin's binds need no node policy; a tenant's host paths outside its \
+         project go in its grant's compose allowance (`binds`, `bind_classes`, \
+         `devices`, `socket_proxy`, `secret_mounts`) or the `server.yaml` `shared` \
+         section",
+    ),
+    (
+        "compose.grants",
+        "an admin needs no grant; a tenant's capabilities, volumes, networks and \
+         image pin go in its grant's compose allowance (`privileged`, `cap_add`, \
+         `volumes`, `networks`, `image`, ...)",
+    ),
+    (
+        "compose.networks",
+        "an admin attaches to any network; a tenant's shared networks go in the \
+         `server.yaml` `shared` section (`shared.nodes.<node>.networks`) or its \
+         grant's compose allowance (`networks`)",
+    ),
+];
 
-impl<'de> Deserialize<'de> for Retired {
-    fn deserialize<D: serde::Deserializer<'de>>(d: D) -> Result<Self, D::Error> {
-        serde::de::IgnoredAny::deserialize(d)?;
-        Ok(Retired)
-    }
-}
-
-/// A warning about a policy that loaded: a retired key it still sets.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct PolicyWarning {
-    /// The key, dotted (`bind`, `compose.grants`).
-    pub key: String,
-    /// What is ignored, and where it is configured now.
-    pub message: String,
-}
-
-impl fmt::Display for PolicyWarning {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "{}: {}", self.key, self.message)
-    }
-}
-
-impl PolicyFile {
-    /// One warning per retired key the file sets, in file-schema order.
-    pub fn retired_warnings(&self) -> Vec<PolicyWarning> {
-        let warn = |key: &str, message: &str| PolicyWarning {
-            key: key.to_string(),
-            message: message.to_string(),
-        };
-        let mut out = Vec::new();
-        if self.retired_exec.is_some() {
-            out.push(warn(
-                "exec_into_privileged",
-                "retired and ignored: an admin may exec into a privileged container; a \
-                 tenant needs `exec_privileged` in its grant's allowance",
-            ));
-        }
-        if self.retired_bind.is_some() {
-            out.push(warn(
-                "bind",
-                "retired and ignored: an admin's binds need no node policy; a tenant's host \
-                 paths outside its project come from its grant's allowance (`binds`, \
-                 `bind_classes`, `devices`, `socket_proxy`, `secret_mounts`) or the server's \
-                 `shared` set",
-            ));
-        }
-        if self.compose.retired_grants.is_some() {
-            out.push(warn(
-                "compose.grants",
-                "retired and ignored: an admin needs no grant; a tenant's capabilities, \
-                 volumes, networks and image pin come from its grant's allowance \
-                 (`privileged`, `cap_add`, `volumes`, `networks`, `image`, ...)",
-            ));
-        }
-        if self.compose.retired_networks.is_some() {
-            out.push(warn(
-                "compose.networks",
-                "retired and ignored: an admin attaches to any network; a tenant's shared \
-                 networks come from `server.yaml` `shared.nodes.<node>.networks` or its \
-                 grant's `networks`",
-            ));
-        }
-        out
-    }
+/// Where the content of retired key `key` (dotted) is configured now, when
+/// it is one of [`RETIRED_KEYS`].
+pub fn retired_key(key: &str) -> Option<&'static str> {
+    RETIRED_KEYS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, moved)| *moved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    /// Every retired key loads, whatever its value, warns once, and is never
-    /// written back.
+    /// Every retired key is an unknown key: the typed parse refuses it.
     #[test]
-    fn retired_keys_load_with_warnings() {
-        let file: PolicyFile = serde_json::from_value(serde_json::json!({
-            "version": 1, "peer_uid": 1000,
-            "exec_into_privileged": false,
-            "bind": {"allow": ["/srv"], "profiles": {"x": {"sources": ["/y"]}}},
-            "compose": {"grants": {"a/b": {"privileged": true}}, "networks": ["lan"],
-                        "pull_budget_secs": 60}
-        }))
-        .unwrap();
-        let keys: Vec<String> = file.retired_warnings().into_iter().map(|w| w.key).collect();
-        assert_eq!(
-            keys,
-            [
-                "exec_into_privileged",
-                "bind",
-                "compose.grants",
-                "compose.networks"
-            ]
-        );
-        let back = serde_json::to_value(&file).unwrap();
-        assert!(back.get("bind").is_none() && back.get("exec_into_privileged").is_none());
-        assert_eq!(back["compose"], serde_json::json!({"pull_budget_secs": 60}));
-        let plain: PolicyFile =
-            serde_json::from_value(serde_json::json!({"version": 1, "peer_uid": 1000})).unwrap();
-        assert!(plain.retired_warnings().is_empty());
+    fn retired_keys_are_unknown() {
+        for v in [
+            serde_json::json!({"version": 1, "peer_uid": 1000, "exec_into_privileged": false}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "bind": {"allow": ["/srv"]}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"grants": {}}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"networks": []}}),
+        ] {
+            assert!(
+                serde_json::from_value::<PolicyFile>(v.clone()).is_err(),
+                "{v}"
+            );
+        }
+        for (key, _) in RETIRED_KEYS {
+            assert!(retired_key(key).is_some());
+        }
+        assert!(retired_key("compose.pull_budget_secs").is_none());
     }
 
     #[test]

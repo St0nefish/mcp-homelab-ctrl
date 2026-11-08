@@ -359,27 +359,20 @@ gains `baseline: BaselineStore`, so tests can relocate it.
 - Takes `{project, role: admin, items}`.
 - Admin only. It takes the EX lock and unions the items into the record.
 
-## 5. Retiring node-policy keys, compatible for one release
+## 5. Retiring node-policy keys
 
-- **`Retired` type:** `pub struct Retired;` deserializes through `serde::de::IgnoredAny`. It
-  has a hand-written `JsonSchema` that returns `true`, and is never serialized.
-- **`PolicyFile`** gets `#[serde(rename = "exec_into_privileged", default, skip_serializing)]
-  retired_exec: Option<Retired>`, and the same for `bind`.
-- **`ComposeSection`** keeps `pull_budget_secs` and gains `retired_grants` and
-  `retired_networks`.
-- **Unknown keys still fail the load:** `deny_unknown_fields` keeps refusing every other
-  unknown key.
+- **No compatibility window.** The retired keys (`exec_into_privileged`, `bind`,
+  `compose.grants`, `compose.networks`) are not in the schema: `deny_unknown_fields` refuses
+  them like any unknown key. The owner removes them from every node policy before the
+  release (`two-caller-roles-upgrade.md`).
+- **Guidance:** `policy::schema::RETIRED_KEYS` names, per key, where its content goes (grant
+  compose allowance, `exec_privileged`, or the `server.yaml` `shared` section). When the
+  typed parse fails and the file sets one, the loader returns `LoadError::RetiredKey` with
+  that text instead of serde's message.
 - **Delete:** `BindSection`, `BindProfile`, `CapGrant`, `GrantKey`, `Bind`,
   `Compose::grant/networks`, `Profile`, and the profile/grant `PolicyError` variants.
-- **Warnings:** `Policy::from_file` returns `warnings: Vec<PolicyWarning{key, message}>`. The
-  message points to grant fields or the `server.yaml` `shared` set. Warnings are carried on
-  `Loaded` and surface in four places:
-  - logged at load and on `policy.sync`;
-  - printed by `hlctrl-priv check-policy`;
-  - returned in the `policy.sync` result;
-  - shown by the server's policy status.
+- **No warnings:** nothing loads with a warning; `policy.sync`'s result is `{digest}`.
 - **`PolicyGetResult`** drops `exec_into_privileged`, `bind` and `compose.grants/networks`.
-- **Next release:** delete `Retired`.
 
 ## 6. Approval hook: `compose.config` as the judge-only dry run
 
@@ -414,7 +407,8 @@ gains `baseline: BaselineStore`, so tests can relocate it.
   - the seed is built from the inspect fixtures.
 - **`proto/role.rs`:** unknown fields, wildcards and `ALL` are refused. A missing `role` is a
   `schema` error with field `role`, for every op.
-- **`policy/*`:** retired keys load and produce warnings; a still-unknown key fails the load.
+- **`policy/*`:** a retired key fails the load with `LoadError::RetiredKey`, naming where its
+  content goes; a still-unknown key fails it with a parse error.
 - **`ops/docker/tests.rs`:** `tenant_scope` and `exec_privileged`.
 - **`tests/fs_ops.rs`:**
   - admin reads of `.zfs` and `docker/system` are admitted and writes are refused;

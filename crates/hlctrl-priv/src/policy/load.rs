@@ -199,6 +199,13 @@ pub enum LoadError {
     },
     #[error("policy file does not parse as YAML: {message}")]
     Parse { message: String },
+    /// A key node policy no longer has (`schema::RETIRED_KEYS`): an unknown
+    /// key, refused like any other, with where its content goes now.
+    #[error(
+        "policy file sets `{key}`, which node policy no longer has; remove it \
+         ({moved})"
+    )]
+    RetiredKey { key: String, moved: &'static str },
     /// A YAML anchor or alias, refused before the YAML is parsed.
     #[error("policy file is refused: {at}")]
     Anchor { at: AnchorAt },
@@ -314,7 +321,8 @@ fn check_dir(path: &str, expected_owner: u32, exact_0700: bool) -> Result<(), Di
 ///
 /// # Errors
 ///
-/// [`LoadError::Anchor`], [`LoadError::Parse`] or [`LoadError::Policy`].
+/// [`LoadError::Anchor`], [`LoadError::Parse`], [`LoadError::RetiredKey`]
+/// or [`LoadError::Policy`].
 pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
     if let Some(at) = find_anchor_or_alias(text) {
         return Err(LoadError::Anchor { at });
@@ -326,9 +334,29 @@ pub fn parse_policy(text: &str) -> Result<Policy, LoadError> {
     // `PolicyConfig::from_yaml` runs the same check. The typed parse then
     // reports positions.
     crate::yaml_guard::check_duplicate_keys(text).map_err(|e| parse_error(e.to_string()))?;
-    let file: super::schema::PolicyFile =
-        serde_yaml_ng::from_str(text).map_err(|e| parse_error(e.to_string()))?;
+    let file: super::schema::PolicyFile = serde_yaml_ng::from_str(text)
+        .map_err(|e| retired_key_in(text).unwrap_or_else(|| parse_error(e.to_string())))?;
     Policy::from_file(file).map_err(|source| LoadError::Policy { source })
+}
+
+/// The first key of [`super::schema::RETIRED_KEYS`] that `text` sets, as
+/// the error that names it. Asked only once the typed parse has failed, so
+/// it explains a refusal and never decides one.
+fn retired_key_in(text: &str) -> Option<LoadError> {
+    let doc: serde_yaml_ng::Value = serde_yaml_ng::from_str(text).ok()?;
+    super::schema::RETIRED_KEYS
+        .iter()
+        .find(|(key, _)| {
+            let mut at = Some(&doc);
+            for part in key.split('.') {
+                at = at.and_then(|v| v.as_mapping()).and_then(|m| m.get(part));
+            }
+            at.is_some()
+        })
+        .map(|(key, moved)| LoadError::RetiredKey {
+            key: (*key).to_string(),
+            moved,
+        })
 }
 
 /// Step 1 of [`load`]: the configured policy file, opened without following a
