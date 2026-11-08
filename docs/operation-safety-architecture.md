@@ -1083,11 +1083,10 @@ authoritative; the controller's copy is an early error only.
    Ansible and unreachable from the helper's own roots): `roots`, the `fs`
    allow/block lists for paths and datasets, `fs.redact`, and the node's
    other facts (`compose.pull_budget_secs`, `update`, `snapshots`, `sanoid`,
-   `btrfs`). It holds no compose content rule and nothing per caller: the
-   retired keys `exec_into_privileged`, `bind`, `compose.grants` and
-   `compose.networks` load and are ignored, each with a warning (logged at
-   load and on `policy.sync`, printed by `hlctrl-priv check-policy`, returned
-   in `policy.sync`'s `warnings`); any other unknown key fails the load. The
+   `btrfs`). It holds no compose content rule and nothing per caller. Any
+   unknown key fails the load; the former per-project allowlists
+   (`exec_into_privileged`, `bind`, `compose.grants`, `compose.networks`)
+   are unknown keys, refused with an error naming where their content goes. The
    helper loads it per connection and refuses to serve on a bad file. The controller fetches it with `meta.policy_get` and builds its
    `PathGuard` from the `fs` table (`hlctrl_core::node_policy::NodePolicy`).
 2. **Resolution** (`openat2`): every `PathRef {root, rel}` is resolved from a
@@ -1273,8 +1272,8 @@ full bind check for the verbs that create or start containers (`up`, `rebuild`, 
 runs on the same real files, under the same project lock.
 
 **The rules are compiled into the helper and judged per caller.** Node policy
-holds none of them (its retired `bind`, `compose.grants`, `compose.networks`
-and `exec_into_privileged` keys load with a warning and are ignored, §8.1).
+holds none of them (a policy that still sets `bind`, `compose.grants`,
+`compose.networks` or `exec_into_privileged` fails to load, §8.1).
 The judge (`compose::judge`) gives every finding one class, from one
 exhaustive match per rule (`judge::class_of`, `judge::floor_class`), and the
 deciders (`compose::decide`) turn the classes into verdicts for the caller
@@ -1571,7 +1570,7 @@ there is root on the host. For a tenant whose allowance lacks
 `exec_privileged`, `docker.exec` into a privileged container, or into one with
 a mount whose reach to the docker socket cannot be judged, is refused
 (`denied`, rule `exec_into_privileged`); with `exec_privileged` it runs. Node
-policy has no say (its `exec_into_privileged` key is retired and ignored). The helper judges a container privileged
+policy has no say (a policy that sets `exec_into_privileged` fails to load). The helper judges a container privileged
 (`docker::parse::container_inspect_with`, from `docker inspect`) when any of
 these holds:
 
@@ -2196,8 +2195,8 @@ unless marked unverified.
 | Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `policy`, `helper`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`, `sanoid`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
-| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `compose.pull_budget_secs`, `update`, `snapshots`, `sanoid`, `btrfs`; the retired `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` load with a `PolicyWarning` and are ignored), fetched with `meta.policy_get` (digest, `peer_uid`, `roots`, `fs`, `compose`), controller `PathGuard` built from it (`hlctrl_core::node_policy`). A `nodes.yaml` that carries `fs_rules` (or the boolean `zfs`) fails to load. |
-| Policy propagation (`policy.sync` + reconcile) | Done in code. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree (its result carries one `warnings` entry per retired key the policy still sets, also logged to the journal); the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). **Unverified** against live nodes. |
+| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `compose.pull_budget_secs`, `update`, `snapshots`, `sanoid`, `btrfs`; any other key, the former `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` included, fails the load), fetched with `meta.policy_get` (digest, `peer_uid`, `roots`, `fs`, `compose`), controller `PathGuard` built from it (`hlctrl_core::node_policy`). A `nodes.yaml` that carries `fs_rules` (or the boolean `zfs`) fails to load. |
+| Policy propagation (`policy.sync` + reconcile) | Done in code. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). **Unverified** against live nodes. |
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |

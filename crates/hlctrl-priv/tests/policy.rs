@@ -747,8 +747,7 @@ proptest! {
     }
 
     /// Unknown keys in the `fs` section are a parse error, never ignored (the
-    /// top level and `roots` are `unknown_yaml_fields_are_refused`; the retired
-    /// `bind` section is ignored whole).
+    /// top level and `roots` are `unknown_yaml_fields_are_refused`).
     #[test]
     fn unknown_section_fields_are_refused(key in "[a-z_]{1,14}") {
         prop_assume!(!["allow_paths", "block_paths", "allow_datasets", "block_datasets", "redact"].contains(&key.as_str()));
@@ -911,7 +910,6 @@ fn a_policy_using_every_section_parses() {
     let yaml = r#"
 version: 1
 peer_uid: 1000
-exec_into_privileged: false
 roots:
   srv:
     path: /srv
@@ -924,16 +922,6 @@ fs:
     - "/srv/**/secrets/**"
   allow_datasets: [tank/srv]
   block_datasets: [tank/srv/keep]
-bind:
-  classes: [gpu]
-  allow: [/data/media]
-  profiles:
-    backup-src:
-      sources: [/srv, /data]
-      read_only: true
-      contains_secrets: true
-  grants:
-    backup/restic: [backup-src]
 snapshots:
   pre_ttl: 30d
 "#;
@@ -944,15 +932,9 @@ snapshots:
     assert_eq!(file.roots.len(), 2);
     assert_eq!(file.fs.block_paths, ["/srv/**/secrets/**"]);
     assert_eq!(file.fs.block_datasets, ["tank/srv/keep"]);
-    // The retired `bind` section and `exec_into_privileged` key load, are
-    // ignored with a warning each, and are not served back.
-    let mut retired: Vec<&str> = y.warnings().iter().map(|w| w.key.as_str()).collect();
-    retired.sort_unstable();
-    assert_eq!(retired, ["bind", "exec_into_privileged"]);
-    assert!(serde_json::to_value(file).unwrap().get("bind").is_none());
 }
 
-/// The repository's YAML policies parse, and set no retired key.
+/// The repository's YAML policies parse.
 #[test]
 fn the_repository_yaml_policies_parse() {
     for (name, text) in [
@@ -965,26 +947,45 @@ fn the_repository_yaml_policies_parse() {
             include_str!("../../../integration/helper/policy.yaml"),
         ),
     ] {
-        let p = parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
-        assert!(p.warnings().is_empty(), "{name}: {:?}", p.warnings());
+        parse_policy(text).unwrap_or_else(|e| panic!("{name}: {e}"));
     }
 }
 
-/// A retired `compose.grants` section loads whatever its entries hold
-/// (they are no longer validated); an unknown key beside it still fails.
+/// A key node policy no longer has fails the load, whatever it holds, with
+/// an error that names the key and where its content goes now; a key that
+/// never existed stays a plain parse error.
 #[test]
-fn a_retired_compose_grants_section_loads_with_a_warning() {
-    let yaml = |body: &str| format!("version: 1\npeer_uid: 1000\ncompose:\n{body}");
-    for body in [
-        "  grants:\n    box/app:\n      group_add: [-1]\n",
-        "  grants:\n    box: {privileged: true}\n",
-        "  networks: [host]\n",
+fn a_retired_key_fails_the_load_and_says_where_it_moved() {
+    for (body, key, moved) in [
+        (
+            "exec_into_privileged: false\n",
+            "exec_into_privileged",
+            "exec_privileged",
+        ),
+        ("bind:\n  allow: [/srv]\n", "bind", "`shared` section"),
+        (
+            "compose:\n  grants:\n    box/app:\n      group_add: [-1]\n",
+            "compose.grants",
+            "compose allowance",
+        ),
+        (
+            "compose:\n  pull_budget_secs: 60\n  networks: [host]\n",
+            "compose.networks",
+            "`shared` section",
+        ),
     ] {
-        let p = parse_policy(&yaml(body)).unwrap_or_else(|e| panic!("{body}: {e}"));
-        assert_eq!(p.warnings().len(), 1, "{body}");
+        let yaml = format!("version: 1\npeer_uid: 1000\n{body}");
+        let e = parse_policy(&yaml).expect_err(body);
+        assert!(
+            matches!(&e, LoadError::RetiredKey { key: k, .. } if k == key),
+            "{body}: {e:?}"
+        );
+        let text = e.to_string();
+        assert!(text.contains(&format!("`{key}`")), "{text}");
+        assert!(text.contains(moved), "{text}");
     }
     assert!(matches!(
-        parse_policy(&yaml("  grant: {}\n")),
+        parse_policy("version: 1\npeer_uid: 1000\ncompose:\n  grant: {}\n"),
         Err(LoadError::Parse { .. })
     ));
 }
@@ -1024,7 +1025,7 @@ proptest! {
     /// Unknown keys anywhere in YAML are a parse error, never ignored.
     #[test]
     fn unknown_yaml_fields_are_refused(key in "[a-z_]{1,10}") {
-        prop_assume!(!["version", "peer_uid", "exec_into_privileged", "roots", "fs", "bind"].contains(&key.as_str()));
+        prop_assume!(!["version", "peer_uid", "roots", "fs", "bind"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\n{key}: 1\n");
         prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
         prop_assume!(!["path", "projects"].contains(&key.as_str()));

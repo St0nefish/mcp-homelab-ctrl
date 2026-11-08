@@ -94,7 +94,10 @@ outside the roots, `/etc` included, are allowed outright.
 - `compose.grants`
 - `compose.networks`
 
-Their content moves to grant fields and `server.yaml` `shared`.
+Their content moves to grant fields and `server.yaml` `shared`. There is no compatibility
+window: a policy that still sets one fails to load, with an error naming where its content
+goes, so the keys are removed from every node policy before the release (the upgrade
+record, section 1.5).
 
 **Kept (node facts and the shared floor):**
 

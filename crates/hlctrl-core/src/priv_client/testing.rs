@@ -1146,7 +1146,6 @@ mod tests {
         h.on::<PolicySync, _>(|NoParams {}| {
             Ok(PolicySyncResult {
                 digest: "sha256:synced".into(),
-                warnings: Vec::new(),
             })
         });
         let c = h.client("box4");
@@ -1177,7 +1176,6 @@ mod tests {
             fixer.with_broken_policy("box4", false);
             Ok(PolicySyncResult {
                 digest: "sha256:good".into(),
-                warnings: Vec::new(),
             })
         });
         h.with_broken_policy("box4", true);

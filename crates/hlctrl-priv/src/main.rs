@@ -114,9 +114,6 @@ fn check_policy(path: &str, flags: &[&str]) -> ExitCode {
     match check(&config, opts) {
         Ok(checked) => {
             println!("policy ok: {}", checked.path);
-            for w in checked.policy.warnings() {
-                println!("warning: {w}");
-            }
             ExitCode::SUCCESS
         }
         Err(e) => {
@@ -204,10 +201,6 @@ fn serve() -> ExitCode {
     };
     let policy: Box<dyn PolicySource> = match loaded {
         Ok(loaded) => {
-            // Stderr goes to the journal.
-            for w in loaded.policy.warnings() {
-                eprintln!("hlctrl-priv: policy {}: {w}", loaded.path);
-            }
             let rt = Arc::new(Runtime::new(
                 loaded,
                 locker.clone(),

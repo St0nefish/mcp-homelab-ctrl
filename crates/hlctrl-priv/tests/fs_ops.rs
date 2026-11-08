@@ -341,8 +341,6 @@ fn policy_get_returns_the_parsed_policy_and_digest() {
     let r = result(&r);
     assert_eq!(r["digest"], fx.rt.digest);
     assert_eq!(r["peer_uid"], own_uid());
-    // The retired key is not served.
-    assert!(r.get("exec_into_privileged").is_none(), "{r}");
     assert_eq!(r["roots"]["apps"]["projects"], true);
     assert_eq!(r["roots"]["data"]["projects"], false);
     assert_eq!(r["fs"]["block_paths"].as_array().unwrap().len(), 2);

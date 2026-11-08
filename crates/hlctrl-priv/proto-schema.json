@@ -19067,25 +19067,6 @@
         "properties": {
           "digest": {
             "type": "string"
-          },
-          "warnings": {
-            "items": {
-              "additionalProperties": false,
-              "properties": {
-                "key": {
-                  "type": "string"
-                },
-                "message": {
-                  "type": "string"
-                }
-              },
-              "required": [
-                "key",
-                "message"
-              ],
-              "type": "object"
-            },
-            "type": "array"
           }
         },
         "required": [

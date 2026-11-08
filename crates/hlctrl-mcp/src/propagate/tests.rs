@@ -192,10 +192,7 @@ fn helper_syncing_to(digest: &str) -> FakeHelper {
     let node = h.clone();
     h.on::<PolicySync, _>(move |NoParams {}| {
         node.with_policy(policy_with_digest(&d));
-        Ok(PolicySyncResult {
-            digest: d.clone(),
-            warnings: Vec::new(),
-        })
+        Ok(PolicySyncResult { digest: d.clone() })
     });
     h
 }
@@ -545,10 +542,7 @@ async fn a_node_that_failed_is_retried_by_the_next_apply_only() {
         if f.load(std::sync::atomic::Ordering::SeqCst) {
             Err(HelperError::new(ErrorKind::ValidationFailed, "bad"))
         } else {
-            Ok(PolicySyncResult {
-                digest: d.clone(),
-                warnings: Vec::new(),
-            })
+            Ok(PolicySyncResult { digest: d.clone() })
         }
     });
     let p = propagator(&repo, &h, None);
@@ -624,7 +618,6 @@ async fn a_removed_node_is_skipped_and_leaves_the_retry_set() {
     h.on::<PolicySync, _>(|NoParams {}| {
         Ok(PolicySyncResult {
             digest: "sha256:x".into(),
-            warnings: Vec::new(),
         })
     });
 
@@ -747,10 +740,7 @@ async fn the_retry_set_survives_a_failed_pull() {
         if f.load(std::sync::atomic::Ordering::SeqCst) {
             Err(HelperError::new(ErrorKind::ValidationFailed, "bad"))
         } else {
-            Ok(PolicySyncResult {
-                digest: d.clone(),
-                warnings: Vec::new(),
-            })
+            Ok(PolicySyncResult { digest: d.clone() })
         }
     });
     let p = propagator(&repo, &h, None);
@@ -808,7 +798,6 @@ async fn an_unreachable_node_does_not_fail_the_batch() {
     h.on::<PolicySync, _>(move |NoParams {}| {
         Ok(PolicySyncResult {
             digest: vega_digest.clone(),
-            warnings: Vec::new(),
         })
     });
     // box4 cannot be reached: its runner answers with the transport error.
@@ -1204,10 +1193,7 @@ async fn reconcile_repairs_a_node_whose_policy_does_not_load() {
     let d = digest.clone();
     h.on::<PolicySync, _>(move |NoParams {}| {
         fixer.with_broken_policy("box4-host", false);
-        Ok(PolicySyncResult {
-            digest: d.clone(),
-            warnings: Vec::new(),
-        })
+        Ok(PolicySyncResult { digest: d.clone() })
     });
     let mut good = hlctrl_core::priv_client::testing::policy(&[], Default::default());
     good.digest = digest;

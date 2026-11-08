@@ -139,9 +139,9 @@ packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, 
 are in `node-privileged-helper.md`. It holds the node's facts and the floor every caller
 shares, nothing per caller: the compose content rules are compiled into the helper and
 judged by the caller's role (an admin is refused only the floor; a tenant is held to its
-project plus the allowance the server resolved for its grant). The retired keys
-`exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` load and are ignored,
-each with a warning (journal, `check-policy`, `policy.sync`'s `warnings`). Each helper process loads
+project plus the allowance the server resolved for its grant). The former per-project
+allowlists `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are unknown
+keys: they fail the load, with an error naming where their content goes. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
 The helper refuses to serve, answering a root peer with `internal` (reason `policy`) and any
@@ -153,7 +153,7 @@ other peer with `unauthorized`, when:
    symlink, or (for `locks`) not on tmpfs;
 4. a root is `/`, or equals, contains or lies inside `/etc`, `/usr`, `/boot`, `/root`, `/run`,
    `/proc`, `/sys` or `/dev`; or two roots overlap;
-5. any other policy validation fails: an unknown key (a retired one only warns), a `peer_uid`
+5. any other policy validation fails: an unknown key (a former allowlist key included), a `peer_uid`
    not in `/etc/passwd`, a root that is not a directory reachable without a symlink.
 
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
