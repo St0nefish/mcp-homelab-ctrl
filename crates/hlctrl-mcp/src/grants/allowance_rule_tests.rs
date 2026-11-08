@@ -353,3 +353,112 @@ async fn a_stored_grant_from_before_loads_unchanged() {
     // container: said once at startup.
     assert_eq!(grants.warn_exec_privileged().await.unwrap(), 1);
 }
+
+/// Two rules naming different images that can apply to one service are
+/// refused when the spec is written; rules that cannot meet keep their
+/// own images; a stored spec with such a pair still loads.
+#[test]
+fn conflicting_image_pins_are_refused() {
+    let r = |target: serde_json::Value, compose: serde_json::Value| json!({"ops": ["compose.up"], "target": target, "compose": compose});
+    let node = json!({"type": "node", "node": "box4"});
+    let other_node = json!({"type": "project", "node": "box5", "project": "app"});
+    let root = |r: &str| json!({"type": "root", "node": "box4", "root": r});
+    let in_root =
+        |p: &str, r: &str| json!({"type": "project", "node": "box4", "project": p, "root": r});
+    let ctr = |c: &str| json!({"type": "container", "node": "box4", "container": c});
+    let nginx = json!({"image": "nginx"});
+    let httpd = json!({"image": "httpd"});
+    let web = |img: &str| json!({"services": ["web"], "image": img});
+    let db = |img: &str| json!({"services": ["db"], "image": img});
+
+    for (a, b) in [
+        (
+            r(project("app"), nginx.clone()),
+            r(project("app"), httpd.clone()),
+        ),
+        (
+            r(node.clone(), nginx.clone()),
+            r(project("app"), httpd.clone()),
+        ),
+        (
+            r(root("docker"), nginx.clone()),
+            r(project("app"), httpd.clone()),
+        ),
+        (
+            r(root("docker"), nginx.clone()),
+            r(in_root("app", "docker"), httpd.clone()),
+        ),
+        (
+            r(project("app"), web("nginx")),
+            r(project("app"), web("httpd")),
+        ),
+        (
+            r(ctr("app-web-1"), nginx.clone()),
+            r(project("app"), web("httpd")),
+        ),
+        (
+            r(ctr("app-web-1"), nginx.clone()),
+            r(ctr("app-web-1"), httpd.clone()),
+        ),
+    ] {
+        let e = refusal(json!({"allow": [a.clone(), b.clone()]}));
+        assert_eq!(e.code(), "allowance_image_conflict", "{a} {b}: {e}");
+        assert_eq!(e.index(), Some(1), "{a} {b}");
+    }
+    for (a, b) in [
+        (
+            r(project("app"), nginx.clone()),
+            r(project("api"), httpd.clone()),
+        ),
+        (
+            r(project("app"), nginx.clone()),
+            r(other_node.clone(), httpd.clone()),
+        ),
+        (
+            r(root("docker"), nginx.clone()),
+            r(root("media"), httpd.clone()),
+        ),
+        (
+            r(root("docker"), nginx.clone()),
+            r(in_root("app", "media"), httpd.clone()),
+        ),
+        (
+            r(in_root("app", "docker"), nginx.clone()),
+            r(in_root("app", "media"), httpd.clone()),
+        ),
+        (
+            r(project("app"), web("nginx")),
+            r(project("app"), db("httpd")),
+        ),
+        (
+            r(project("app"), nginx.clone()),
+            r(project("app"), web("httpd")),
+        ),
+        (
+            r(ctr("app-web-1"), nginx.clone()),
+            r(project("app"), httpd.clone()),
+        ),
+        (
+            r(ctr("app-web-1"), nginx.clone()),
+            r(ctr("app-db-1"), httpd.clone()),
+        ),
+        (
+            r(project("app"), nginx.clone()),
+            r(project("app"), nginx.clone()),
+        ),
+    ] {
+        spec(json!({"allow": [a, b]}));
+    }
+
+    // A patch that appends a conflicting rule is refused by the same check.
+    let base = spec(json!({"allow": [r(project("app"), web("nginx"))]}));
+    let e = base
+        .patched(GrantPatch::parse(json!({"add_rules": [r(node.clone(), web("httpd"))]})).unwrap())
+        .unwrap_err();
+    assert_eq!(e.code(), "allowance_image_conflict");
+    assert!(!e.is_patch_refusal());
+
+    // Stored before the check: it still loads.
+    let stored = json!({"allow": [r(project("app"), nginx), r(project("app"), httpd)]});
+    GrantSpec::from_stored(&stored.to_string()).unwrap();
+}
