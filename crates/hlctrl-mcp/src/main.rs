@@ -5673,7 +5673,10 @@ fn advertise_approval(
 /// ZFS-only arguments are refused, never ignored.
 impl HomelabServer {
     /// `homelab_dataset_create` on a btrfs path: an empty subvolume with its
-    /// `.snapshots` directory.
+    /// `.snapshots` directory. Its approval settles where the target does,
+    /// before anything is created, as the ZFS create's: one prompt, for the
+    /// tool's `always` mode when set (a subvolume takes no properties, so
+    /// `dataset_props` never fires).
     async fn btrfs_create(
         &self,
         op: &'static str,
@@ -5698,7 +5701,10 @@ impl HomelabServer {
         self.enforce_policy(op, None, p.reason.as_deref())?;
         let principal = Self::caller()?;
         let auth = self
-            .btrfs_target(&principal, op, &p.dataset, p.node.as_deref())
+            .gathered(
+                &principal,
+                self.btrfs_target(&principal, op, &p.dataset, p.node.as_deref()),
+            )
             .await?;
         let out = self.btrfs_create_of(&auth).await?;
         let changelog = self
@@ -28320,6 +28326,66 @@ nodes:
                 h.calls_of(Method::BtrfsSubvolumeCreate)[0].params,
                 json!({"role": "admin", "subvolume": pref("web")})
             );
+        }
+
+        /// LOW-C: a btrfs create settles its approval like the ZFS one:
+        /// with `homelab_dataset_create: always` it asks once, and a decline
+        /// creates nothing.
+        #[tokio::test]
+        async fn create_asks_when_the_tool_is_always() {
+            use approval::elicit::Answer;
+            let h = helper();
+            h.on::<BtrfsSubvolumeCreate, _>(|p| {
+                Ok(BtrfsSubvolumeCreateResult {
+                    snapshot_dir: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p.subvolume.rel.join(".snapshots").unwrap(),
+                    },
+                    subvolume: p.subvolume,
+                    subvolume_id: Some(310),
+                    uuid: Some("u-310".into()),
+                    after: None,
+                })
+            });
+            let (_dir, mut server) = server(&h);
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval: {tools: {homelab_dataset_create: always}}",
+                )
+                .unwrap(),
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[Answer::Declined],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/web"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("every call of this tool"), "{}", asked[0]);
+            assert!(h.calls_of(Method::BtrfsSubvolumeCreate).is_empty());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[Answer::Approved],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/web"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "one prompt: {asked:?}");
+            assert_eq!(h.calls_of(Method::BtrfsSubvolumeCreate).len(), 1);
+
+            // The compiled-in `dynamic` mode asks nothing for a subvolume.
+            server.policy =
+                policy::SharedPolicy::new(policy::PolicyConfig::from_yaml("{}").unwrap());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[],
+                server.homelab_dataset_create(Parameters(create("/mnt/data/app"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
         }
 
         #[tokio::test]

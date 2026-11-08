@@ -307,8 +307,8 @@ and disagree resolve to `required`.
     its own (`homelab_compose`, `homelab_compose_remove`,
     `homelab_compose_run`, `homelab_docker_exec`, the file tools that
     change, `homelab_secret_set`, `homelab_secret_generate`,
-    `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`)
-    never carries the flag, in any session: the
+    `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`,
+    `homelab_dataset_create`, ZFS and btrfs alike) never carries the flag, in any session: the
     server asks for its `always` reason together with the others, so the
     client's flag prompt never comes on top of the server's. Whether a tool
     is flagged depends only on the tool and the session, never on the call,
