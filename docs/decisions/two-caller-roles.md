@@ -160,7 +160,9 @@ set costs usability:
   namespace (a WireGuard, Tailscale or VPN client) those two are contained. Any other
   capability is not elevated, but is still an out-of-scope item: a tenant needs an
   allowance or a baseline for it, and an admin is asked through `triggers.other`;
-- every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`;
+- every host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup`, and network `host`,
+  another container's network, or a `network_mode: service:` chain ending at one of those
+  (a share of a sibling with a network of its own is no item);
 - `devices` and `device_cgroup_rules`;
 - any docker socket bind, in any mode;
 - any bind whose source is one of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`,

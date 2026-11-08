@@ -1661,7 +1661,8 @@ against the item's service: everything root-equivalent or reaching the host,
 and no more, since an elevated item asks the owner when new and is lost to a
 tenant when the definition changes) are `privileged`; an unconfining
 `security_opt`; any host namespace (`pid`, `ipc`, `uts`, `userns` or `cgroup`
-of `host`, `network_mode: host`); a `cap_add` of `ALL`, `SYS_ADMIN`,
+of `host`, `network_mode: host`, another container's network, or a
+`network_mode: service:` chain ending at one of those); a `cap_add` of `ALL`, `SYS_ADMIN`,
 `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
 `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
 `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or `SYS_RESOURCE`, and of

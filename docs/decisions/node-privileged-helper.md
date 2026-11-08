@@ -2593,7 +2593,8 @@ everything root-equivalent or reaching the host, and no more.
   `Item::HostNetwork` (`baseline::item::shares_network`: `host`, another container's, or a
   `service:` chain ending at one). Any other capability is OutOfScope, not elevated;
 - every host namespace: `pid`, `ipc`, `uts`, `userns` or `cgroup` of `host`, and
-  `network_mode: host`;
+  `network_mode: host`, another container's network (`container:<x>`), or a
+  `network_mode: service:` chain the content check followed to one of those;
 - a device (`devices`: a host node or a CDI name) and a `device_cgroup_rules` entry;
 - a bind, in any mode, of the docker socket, of `/`, `/etc`, `/root`, `/boot`, `/usr`,
   `/var/lib/docker`, `/run`, `/proc`, `/sys` or `/dev`, or of any source outside the

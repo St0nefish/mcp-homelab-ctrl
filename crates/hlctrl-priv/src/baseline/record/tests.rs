@@ -729,3 +729,30 @@ fn widened_elevated_items_are_pinned() {
     let n = narrow(&old, &render(&items, "d1", false), &none(), &never);
     assert_eq!(n.pinned["web"], set(&[sock, outside, userns]));
 }
+
+/// A `network_mode: service:vpn` share whose chain ends at the host's
+/// network is elevated as `network_mode: host` is (MED-2): a tenant that
+/// swaps the service's image (a new definition) loses it, while the
+/// unchanged definition keeps it.
+#[test]
+fn a_service_network_chain_to_the_host_is_pinned_by_the_definition() {
+    let share = Item::HostNetwork {
+        mode: "service:vpn".into(),
+    };
+    let old = record(std::slice::from_ref(&share), Some("d1"));
+    let defined: BTreeSet<String> = ["web".to_string()].into();
+    let same = narrow(
+        &old,
+        &render(std::slice::from_ref(&share), "d1", false),
+        &defined,
+        &never,
+    );
+    assert!(same.baseline.admits(Some("web"), &share));
+    let swapped = narrow(
+        &old,
+        &render(std::slice::from_ref(&share), "d2", false),
+        &defined,
+        &never,
+    );
+    assert!(!swapped.baseline.admits(Some("web"), &share));
+}

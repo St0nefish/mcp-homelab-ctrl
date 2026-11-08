@@ -623,7 +623,8 @@ a tenant's runs with it.
     `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
     `SYS_RESOURCE`, and `NET_ADMIN` or `NET_RAW` with the host's or another container's
     network; any host namespace: `pid`, `ipc`, `uts`, `userns`, `cgroup` or
-    `network_mode: host`; an unconfining `security_opt`; a device or a
+    `network_mode: host`, another container's network, or a `network_mode: service:`
+    chain ending at one of those; an unconfining `security_opt`; a device or a
     `device_cgroup_rules` entry; a bind of the docker socket in any mode; a bind, in any
     mode, of `/`, `/etc`, `/root`, `/boot`, `/usr`, `/var/lib/docker`, `/run`, `/proc`,
     `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
