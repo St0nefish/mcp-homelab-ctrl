@@ -545,7 +545,7 @@ async fn read_container_logs_at(
     let out = loki.query(&query).await?;
     // Loki history never passed through a helper op: the node scrubs it
     // with the container's set (its project's, and what it gets from beyond
-    // it) before a line is returned.
+    // it) before a line is returned, and only then is `grep` matched.
     let project = hlctrl_priv::proto::types::ProjectName::parse(&m.project).ok();
     let container = ContainerRef::parse(&m.container).ok();
     let scrubbed = scrub_lines(
@@ -559,7 +559,7 @@ async fn read_container_logs_at(
         out,
     )
     .await?;
-    let (out, scrub) = scrubbed;
+    let (out, scrub) = filter_scrubbed(&query, scrubbed);
     Ok(LogsResult {
         service: Some(m.service),
         node: m.node,
@@ -620,7 +620,7 @@ async fn read_host_logs_at(
         out,
     )
     .await?;
-    let (out, scrub) = scrubbed;
+    let (out, scrub) = filter_scrubbed(&query, scrubbed);
     Ok(LogsResult {
         service: None,
         node: plan.node.clone(),
@@ -645,6 +645,18 @@ pub(crate) struct ScrubReport {
     pub redactions: u32,
     /// Some batch was scrubbed with an incomplete set (`scrub_incomplete`).
     pub incomplete: bool,
+}
+
+/// `scrubbed` with the query's `grep` applied to the scrubbed lines and cut
+/// to its `limit` ([`crate::loki::LokiLines::grep`]); unchanged without one.
+fn filter_scrubbed(
+    query: &LokiQuery,
+    (lines, report): (crate::loki::LokiLines, ScrubReport),
+) -> (crate::loki::LokiLines, ScrubReport) {
+    match query.grep() {
+        Some(g) => (lines.grep(g, query.limit(), query.direction()), report),
+        None => (lines, report),
+    }
 }
 
 /// `out`'s lines scrubbed by `node`'s helper (`secret.scrub`) with the set
@@ -1029,6 +1041,58 @@ nodes:
         let scrub = &h.calls_of(Method::SecretScrub)[0];
         assert_eq!(scrub.params["project"], "traefik");
         assert_eq!(scrub.params["container"], "traefik");
+    }
+
+    /// MED-S2: `grep` is matched on the scrubbed lines, never by Loki on the
+    /// raw ones, so a guess at a scrubbed value matches nothing, whatever
+    /// the guess; the substring the caller sees still matches. `tail` cuts
+    /// the matches, and the node's `scrub_incomplete` is passed on.
+    #[tokio::test]
+    async fn grep_cannot_probe_a_scrubbed_value() {
+        let fake = FakeLoki::start().await;
+        fake.push(
+            &[("container", "traefik")],
+            &[
+                (now_ns() - 6_000_000_000, "password=hunter22"),
+                (now_ns() - 5_000_000_000, "password=<other> 1"),
+                (now_ns() - 4_000_000_000, "password=<other> 2"),
+            ],
+        );
+        let loki = fake.loki();
+        let h = traefik_helper();
+        let runner = Nodes::new().up("nodea.host", h.clone());
+        let read = |grep: &'static str, tail: u32| {
+            let mut req = svc("traefik");
+            req.grep = Some(grep);
+            req.tail = tail;
+            let (runner, loki) = (&runner, &loki);
+            async move {
+                logs(
+                    runner,
+                    &inv(INV_ONE_NODE),
+                    &test_cfg(),
+                    crate::caller::CallerRole::Admin,
+                    Some(loki),
+                    &req,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        for guess in ["password=h", "password=hu", "hunter22", "=hunter2"] {
+            let out = read(guess, 10).await;
+            assert!(out.lines.is_empty(), "{guess}: {:?}", out.lines);
+        }
+        let out = read("password=<redacted>", 10).await;
+        assert_eq!(out.lines, ["password=<redacted>"]);
+        let out = read("<other>", 1).await;
+        assert_eq!(out.lines, ["password=<other> 2"]);
+        assert!(out.truncated);
+        assert!(!out.scrub_incomplete);
+        for r in fake.requests() {
+            assert!(!r.params["query"].contains("|="), "{:?}", r.params);
+            assert!(!r.params["query"].contains("password"), "{:?}", r.params);
+        }
     }
 
     /// A failed scrub returns no line: `scrub_unavailable`, the cause kept.
@@ -1523,7 +1587,7 @@ nodes:
             ("day since", |r| r.since = Some("7d"), LogsSource::Loki),
             ("day+h since", |r| r.since = Some("1d12h"), LogsSource::Loki),
             ("until", |r| r.until = Some("1m"), LogsSource::Loki),
-            ("grep", |r| r.grep = Some("error"), LogsSource::Loki),
+            ("grep", |r| r.grep = Some("loki"), LogsSource::Loki),
             ("level", |r| r.level = Some(Level::Error), LogsSource::Loki),
             (
                 "stream",
@@ -1909,13 +1973,17 @@ nodes:
         assert_eq!(out.service.as_deref(), Some("myapp"));
         assert_eq!(out.node, "nodeA");
         let r = &fake.requests()[0];
+        // The `grep` is never sent: it is matched on the scrubbed lines.
         assert_eq!(
             r.params["query"],
-            r#"{job="docker",node="nodeA",container="myapp-app-1"} |= "say \"hi\"""#
+            r#"{job="docker",node="nodeA",container="myapp-app-1"}"#
         );
-        // Loki is asked for one more than `tail`, to tell a full window from
-        // a truncated one.
-        assert_eq!(r.params["limit"], "43");
+        // Loki is asked for one more than the fetch cap a `grep` read takes,
+        // to tell a full window from a truncated one.
+        assert_eq!(
+            r.params["limit"],
+            (crate::loki::GREP_FETCH_MAX + 1).to_string()
+        );
         assert_eq!(r.params["direction"], "backward");
         // The default window: an hour back from now.
         let start: i128 = r.params["start"].parse().unwrap();

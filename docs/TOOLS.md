@@ -1003,7 +1003,17 @@ Loki (container history across recreation, and the nodes' host journals).
     that long before now. Default: now.
   - `grep` (string, optional; Loki only) — keep lines containing this text: a
     plain, case-sensitive substring, never a pattern. 1 to 512 bytes, no
-    control character.
+    control character. It is matched on the server, on the lines **after**
+    the node scrubbed them, never sent to Loki: a filter Loki ran on the raw
+    lines would tell, by which lines come back, whether a raw line holds a
+    guessed value, one byte at a time. A `grep` read fetches up to 5000 lines
+    of the window (or `tail`, when larger): the newest ones, or the oldest
+    with `direction=oldest`. It keeps those holding the text, then cuts them
+    to `tail` from the same end. A match outside the fetched lines is not
+    found, and `truncated` says the window held more than was fetched or more
+    than `tail` lines matched: narrow `since`/`until`, `level` or `stream` to
+    see the rest. A value already replaced by `<redacted>` cannot be
+    matched.
   - `level` (optional; Loki only; container logs only) — one of `debug`,
     `info`, `warn` (also matches `warning`), `error`, `fatal`, `critical`,
     `panic`: the level label Alloy assigns a container line.
@@ -1065,9 +1075,9 @@ Loki (container history across recreation, and the nodes' host journals).
   (default 168) is `invalid_input`. `tail` is the limit, capped by
   `LOG_TAIL_MAX`. A Loki answer larger than 16 MiB is not parsed: it is
   `loki` with `kind` `bad_query` (no `status`), its message saying to
-  narrow `since`/`until` or `grep`, or lower `tail`. Loki's
-  queries are typed: the caller never supplies LogQL, and each value spliced
-  into one is quoted or refused.
+  narrow `since`/`until`, `level` or `stream`, or lower `tail`. Loki's
+  queries are typed: the caller never supplies LogQL, each value spliced
+  into one is quoted or refused, and the LogQL has no line filter.
 - **Target resolution (container logs) is per container, not per project** —
   logs belong to one container, so a multi-service project cannot collapse to
   a single target the way the location-based tools do (§Conventions). When

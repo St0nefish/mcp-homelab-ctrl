@@ -364,6 +364,11 @@ name, judged here.
   set, and so is what a container gets from another project that cannot be read. The
   result then carries `scrub_incomplete: true`: a value it held may be in the output in
   clear. Fix the entry the helper's log names.
+- `homelab_logs` `grep` is matched after the scrub, on the lines as returned, never by
+  Loki: a `<redacted>` value cannot be matched. It looks at most at the newest 5000 lines
+  of the window (or `tail`, when larger; the oldest with `direction=oldest`) and keeps
+  `tail` of the matches; `truncated` says there may be more. Narrow `since`/`until`,
+  `level` or `stream` to see further.
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
   or other special files: the node reads every entry there to scrub secret values, and one
   it cannot read makes every scrubbed tool fail for the project (logs, compose operations,

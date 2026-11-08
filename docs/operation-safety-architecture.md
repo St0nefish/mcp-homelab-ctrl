@@ -1022,7 +1022,13 @@ one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
   sends the lines to the node's `secret.scrub` (with the container and its
   project, or none for a host journal, which only an admin may ask for) and
   returns none unless every batch came back scrubbed (`scrub_unavailable`
-  otherwise).
+  otherwise). No line filter reaches Loki: one would run on the raw lines,
+  and which lines come back would tell any role whether a raw line holds a
+  guessed value, one byte at a time. A `grep` query fetches up to 5000 lines
+  of the window (`loki::GREP_FETCH_MAX`, or `limit` when larger), and the
+  controller matches the substring on the scrubbed lines, then cuts to
+  `limit` (`LokiLines::grep`); `truncated` says the window held more than the
+  fetch or more than `limit` matched.
 - **`file.read`'s view.** It keeps a value shorter than 16 bytes only when it
   looks random (`secret_shape::value_looks_random`), so a short plain value
   does not lock every file that mentions it; a read that scrubbed anything is

@@ -20776,11 +20776,8 @@ nodes:
             }
             let queries = loki_queries(&fake);
             assert_eq!(queries.len(), 3);
-            assert_eq!(
-                queries[0],
-                r#"{job="docker",node="box1",container="authelia-whoami"} |= "loki""#
-            );
-            for q in &queries[1..] {
+            // A `grep` is matched after the scrub, never sent to Loki.
+            for q in &queries {
                 assert_eq!(
                     q,
                     r#"{job="docker",node="box1",container="authelia-whoami"}"#
@@ -20849,7 +20846,7 @@ nodes:
             assert_eq!(out.0["source"], "loki", "{}", out.0);
             assert_eq!(
                 loki_queries(&fake),
-                [r#"{job="docker",node="box1",container="authelia-whoami"} |= "x""#]
+                [r#"{job="docker",node="box1",container="authelia-whoami"}"#]
             );
             let Json(other) = principal::scope(
                 me.clone(),
