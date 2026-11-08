@@ -970,13 +970,55 @@ cannot be established (a `*.env` file that is not UTF-8, does not parse or
 cannot be read, an unlistable directory, or the depth or file cap exceeded). A
 file under `secrets/` whose name does not end `.env` and that does not parse
 as dotenv (a certificate, a raw password file) contributes no names; its content is
-still scrubbed from `docker.exec` and `compose.oneshot` output. The result reports the number
+still scrubbed from every output (§7.4). The result reports the number
 withheld as `env_withheld`. Only the remaining values reach the controller,
 which masks them with the `fs.redact` heuristic.
 
 **Drift lint.** `files::secrets::lint_content` reports `.env` and config keys
 whose values look like secrets, by key name only. Nothing runs it unprompted, so
 the separation rests on operator discipline.
+
+### 7.4 The output scrub
+
+**No tool returns a secret value, for any role.** The admin administers
+secrets without seeing one; the floor (§7.1) is the guarantee, since no op
+has a read path for a file under `secrets/`. On top of it the helper replaces
+every value it knows is secret by `<redacted>` in everything it returns, with
+one set built in one place (`hlctrl_priv::ops::scrub::Secrets`):
+
+- **Values.** The content of every regular file under a project's `secrets/`
+  trees (whole, per line, and for a `*.env` file the text after each `=`), the
+  value of every assignment in a file there that parses as dotenv, as compose
+  reads it (`env::assignment_values`: what compose interpolates from
+  `secrets/.env` or an `env_file` held there), and, for an op on one
+  container, its own values of the env names those files assign.
+- **Which set.** An op on a project: that project's. An op on a container: its
+  compose project's, or the node-wide set (every probed project's) for a
+  container in none. `file.read`: the project directories the path lies in,
+  or the node-wide set outside every project.
+- **Where.** `docker.logs` and the `compose.run`, `compose.build`,
+  `docker.exec` and `compose.oneshot` streams as they pass (exact match on
+  bytes, a value split across reads still caught); `compose.config`'s
+  `error`, host paths, refusals and items, and every error the compose ops
+  return (identifier fields such as `rule` and `reason` excepted);
+  `docker.container_detail`'s env values, health output, label values and
+  mount sources; `file.read` content. Results report `redactions`.
+- **Loki.** History is read by the controller, not through a helper op, so it
+  sends the lines to the node's `secret.scrub` (with the container's project,
+  or none for a host journal, which only an admin may ask for) and returns
+  none unless every batch came back scrubbed (`scrub_unavailable` otherwise).
+- **`file.read`'s view.** It keeps a value shorter than 16 bytes only when it
+  looks random (`secret_shape::value_looks_random`), so a short plain value
+  does not lock every file that mentions it; a read that scrubbed anything is
+  refused as a write base (`scrubbed_file`, file-management-design.md §3.6).
+- **Fail closed.** A set that cannot be established (an entry directly in a
+  `secrets` directory unreadable, more than 4 MiB of values) refuses the op
+  before anything runs or is sent; `docker.container_detail` alone still
+  answers, with every env value, probe output, label value and mount source
+  withheld.
+- **Best effort.** Values under 6 bytes are never scrubbed, and output a
+  program re-encodes (base64, hex, split, reversed) is not recognized. A
+  secret kept outside `secrets/` is unknown to the set.
 
 ---
 
@@ -2091,6 +2133,7 @@ unless marked unverified.
 | Path resolution | Done. `openat2` beneath root fds, no symlinks, no hardlink mutation, a clippy ban on path-taking `std::fs` calls. |
 | File tools by policy root | Done. Every file tool and `hlctrl` file command takes `service`, `root` + `node`, or (an admin's) `node` alone with an absolute path (`hlctrl_core::files::target::FileAddress`, `resolve_absolute_file`: a path inside a root resolves as the root's; one outside every root goes to the helper's `{abs}` form, `ops::check_fs`, with no lock and no snapshot, its writes behind `write_outside_roots`; a grant is refused before resolution); a root-addressed path is relative (absolute and `..` refused), its root a lookup key into the helper-reported policy, resolved by `files::target::resolve_root_file` with the same guard, secret floor and symlink refusal; the enclosing project from `compose.discover` gives its lock, compose validation and grant target, a path in no project is `OpTarget::Path` without `project` (covered by `root`, unscoped `path` and `node` rules only), a compose file name in no project is refused (`unvalidated_compose`), the root itself is read-only. No helper or protocol change. Unit-tested against the real helper ops over a tempdir and a canned helper; no VM test exercises it. |
 | Secrets floor | Done. `crates/hlctrl-priv/src/floor.rs`; write-only `secrets/`; private keys by content (`holds_private_key`, sniffed in `ops/file.rs`), credential stores by name, the controller's path floor on the helper's functions; `secret.set`/`env_keys`/`env_set`/`generate`/`copy`/`list`/`delete`; `homelab_secret_list` returns names, kinds, sizes, times, owner, group, mode, value lengths and env key names with their value lengths, never content or a hash; `homelab_secret_delete` (`hlctrl secret-delete`) removes a secret or one env key after a `pre-` snapshot, asking an admin first. Unit-tested against the real helper ops over a tempdir and a canned helper; VM suite case `helper_secret_list_and_delete`. `homelab_secret_wire` (`hlctrl secret-wire`, `hlctrl_core::files::wire`) writes a secret's delivery into a compose file (`env_file`, or `secrets:` with a `*_FILE` variable) as a comment-keeping textual edit, verified by a parse against the intended additions and a render before and after, through the compose-file write path; unit-tested on golden YAML, against the real helper file ops with a canned render, and on both edges; no VM test exercises it. |
+| Output scrub (§7.4) | Done in code. One set per op (`hlctrl_priv::ops::scrub::Secrets`) over `docker.logs`, `docker.container_detail`, `docker.exec`, the `compose.run`, `compose.build` and `compose.oneshot` streams, `compose.config` reports and every compose op's errors, and `file.read` (its 16-byte view); `secret.scrub` for Loki history (`hlctrl_core::logs::scrub_lines`, `scrub_unavailable` on failure); `scrubbed_file` refuses a write computed from a scrubbed read (`files::read::read_write_base`). Unit-tested against the real helper ops over a tempdir with a fake `docker`, and on the controller against canned helpers; no VM test exercises it. |
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition and a registry image (`ops::compose::unverified_images`), judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |

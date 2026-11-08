@@ -81,6 +81,16 @@ pub struct ReadResult {
     pub owner: String,
     pub group: String,
     pub mode: String,
+    /// How many secret values the node replaced by `<redacted>` in
+    /// `content` (the helper's file-read scrub). A read with any is no base
+    /// for a write: the file tools refuse to write the file
+    /// (`denied`, rule [`crate::files::read::SCRUBBED_FILE_RULE`]). Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+}
+
+fn is_zero(n: &u32) -> bool {
+    *n == 0
 }
 
 /// The outcome of a write, an edit, or an attribute change.

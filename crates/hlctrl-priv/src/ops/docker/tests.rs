@@ -81,6 +81,7 @@ inspect)
   esac ;;
 logs)
   if [ -e "$T/fx/logs.flood" ]; then head -c 20000000 /dev/zero; exit 0; fi
+  if [ -e "$T/fx/logs.out" ]; then cat "$T/fx/logs.out"; cat "$T/fx/logs.out" >&2; exit 0; fi
   printf 'line1\n'; printf 'err1\n' >&2 ;;
 exec)
   case "$*" in
@@ -109,7 +110,7 @@ compose)
   case "$*" in
   *" config --format json"*)
     if secret; then exit 15; fi
-    if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; exit 15; fi
+    if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; if [ -e "$T/fx/config_err.out" ]; then cat "$T/fx/config_err.out" >&2; fi; exit 15; fi
     if [ -n "$pinned" ] && [ -e "$T/fx/config_pinned.json" ]; then cat "$T/fx/config_pinned.json"; exit 0; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
@@ -126,7 +127,7 @@ compose)
     *' leak') cat "$T/fx/leak.out"; printf 'e %s\n' "$(cat "$T/fx/leak.out")" >&2; exit 0 ;;
     *) printf 'out\n'; printf 'err\n' >&2; exit 4 ;;
     esac ;;
-  *) printf '{"status":"ok"}\n'; secret; printf 'progress\n' >&2 ;;
+  *) printf '{"status":"ok"}\n'; if [ -e "$T/fx/run.out" ]; then cat "$T/fx/run.out"; cat "$T/fx/run.out" >&2; fi; secret; printf 'progress\n' >&2 ;;
   esac ;;
 esac
 "#;
@@ -866,7 +867,7 @@ fn secrets_file_cap_withholds_all_names_but_exec_continues() {
 }
 
 /// Secrets too large to scrub in full refuse the exec (the output would go
-/// out unscrubbed otherwise); the detail, which needs only names, still works.
+/// out unscrubbed otherwise); the detail still answers, every value withheld.
 #[test]
 fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
     let Some(fx) = Fx::new() else { return };
@@ -882,8 +883,8 @@ fn secrets_past_the_scrub_byte_cap_refuse_exec_but_not_the_detail() {
         None,
     );
     assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
-    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
-    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+    // The detail still answers, with nothing that could hold a value.
+    assert_all_withheld(&fx);
 }
 
 /// Only a project that does not resolve has no `secrets/` to scrub; a
@@ -930,9 +931,8 @@ fn a_top_level_special_file_still_fails_exec() {
         None,
     );
     assert!(r.get("error").is_some(), "{r}");
-    // Not an `.env` name: the detail's names are unaffected.
-    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
-    assert_eq!(ok(&r)["env"][0], json!({"name": "PW", "value": "hunter2"}));
+    // The values are incomplete: the detail withholds every env value.
+    assert_all_withheld(&fx);
 }
 
 /// The floor matches a `secrets` directory and an `.env` suffix in any case;
@@ -1101,7 +1101,7 @@ fn a_logs_read_that_hit_a_bound_is_a_result() {
         r,
         LogsResult {
             timed_out: true,
-            truncated: false
+            ..LogsResult::default()
         }
     );
     assert_eq!(serde_json::to_value(r).unwrap(), json!({"timed_out": true}));
@@ -4905,7 +4905,8 @@ fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it()
 
     // The channel: an interpolating env_file outside `secrets/` is the
     // project's own configuration, and what it supplies is rendered into a
-    // reported host path.
+    // reported host path; a value that is also one of the project's secrets
+    // is scrubbed from it (§8.2).
     compose("inc/vars.env");
     let r = fx.call("compose.config", json!({"project": "web"}));
     let res = ok(&r);
@@ -4915,7 +4916,7 @@ fn an_include_env_file_under_secrets_is_refused_before_compose_interpolates_it()
             .as_array()
             .unwrap()
             .iter()
-            .any(|p| p["path"] == "/leak/hunter2"),
+            .any(|p| p["path"] == "/leak/<redacted>"),
         "{r}"
     );
 
@@ -5968,4 +5969,256 @@ fn a_bind_inside_the_policy_roots_is_not_elevated() {
     assert!(elevated(bind("/mnt/elsewhere".into(), false)));
     assert!(!elevated(bind("/etc/localtime".into(), false)));
     assert!(elevated(bind("/etc/localtime".into(), true)));
+}
+
+// ---------------------------------------------------------------------------
+// The one scrub over every output (§8.2)
+// ---------------------------------------------------------------------------
+
+/// `secrets/db.env` with a value compose would interpolate, and a raw token.
+fn put_scrub_secrets(fx: &Fx) {
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::fs::write(
+        fx.path("apps/web/secrets/.env"),
+        "DB_PASSWORD=\"s3cret pass\" # the db\nPLAIN=plain-value-1 # comment\n",
+    )
+    .unwrap();
+    std::fs::write(fx.path("apps/web/secrets/token"), "tok-abcdef-123456\n").unwrap();
+}
+
+#[test]
+fn docker_logs_are_scrubbed_on_both_streams() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    std::fs::write(
+        fx.path("fx/logs.out"),
+        "login with s3cret pass\ntoken tok-abcdef-123456 ok\nplain-value-1\nfine\n",
+    )
+    .unwrap();
+    let (out, err, r) = fx.call_in(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 10}),
+        None,
+    );
+    let want = "login with <redacted>\ntoken <redacted> ok\n<redacted>\nfine\n";
+    assert_eq!(String::from_utf8(out).unwrap(), want);
+    assert_eq!(String::from_utf8(err).unwrap(), want);
+    assert_eq!(ok(&r)["redactions"], 6, "{r}");
+}
+
+#[test]
+fn docker_logs_of_a_project_whose_secrets_cannot_be_read_are_not_read() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
+    std::fs::write(fx.path("fx/logs.out"), "anything\n").unwrap();
+    fx.clear_log();
+    let (out, _, r) = fx.call_in(
+        "docker.logs",
+        json!({"container": "web-1", "tail": 10}),
+        None,
+    );
+    assert!(r.get("error").is_some(), "{r}");
+    assert!(out.is_empty());
+    assert!(!fx.runs().iter().any(|r| r.argv[0] == "logs"));
+}
+
+#[test]
+fn container_detail_scrubs_health_output_labels_and_env() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    std::fs::write(
+        fx.path("fx/detail.out"),
+        format!(
+            concat!(
+                r#"{{"id":"{}","name":"/web-1","config_image":"nginx","restart_count":0,"#,
+                r#""state":{{"Status":"running","ExitCode":0,"StartedAt":"t","FinishedAt":"f","OOMKilled":false,"#,
+                r#""Health":{{"Status":"unhealthy","FailingStreak":1,"Log":[{{"Start":"s","End":"e","ExitCode":1,"Output":"auth tok-abcdef-123456 refused"}}]}}}},"#,
+                r#""env":["URL=db://u:s3cret pass@db","A=1"],"mounts":[],"networks":{{}},"#,
+                r#""labels":{{"com.docker.compose.project":"web","com.docker.compose.x":"plain-value-1"}},"#,
+                r#""restart_policy":{{"Name":"always"}}}}"#
+            ),
+            id('a')
+        ) + "\n",
+    )
+    .unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    let d = ok(&r);
+    assert!(!r.to_string().contains("s3cret pass"), "{r}");
+    assert!(!r.to_string().contains("abcdef"), "{r}");
+    assert!(!r.to_string().contains("plain-value-1"), "{r}");
+    assert_eq!(d["env"][0]["value"], "db://u:<redacted>@db");
+    assert_eq!(d["health"]["log"][0]["output"], "auth <redacted> refused");
+    assert_eq!(d["labels"]["com.docker.compose.x"], "<redacted>");
+    assert_eq!(d["labels"]["com.docker.compose.project"], "web");
+    assert_eq!(d["redactions"], 3, "{d}");
+}
+
+#[test]
+fn compose_run_and_build_streams_are_scrubbed() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    std::fs::write(fx.path("fx/run.out"), "using s3cret pass\n").unwrap();
+    for (method, params) in [
+        ("compose.run", json!({"project": "web", "verb": "stop"})),
+        ("compose.build", json!({"project": "web"})),
+    ] {
+        let (out, err, r) = fx.call_in(method, params, None);
+        let (out, err) = (
+            String::from_utf8(out).unwrap(),
+            String::from_utf8(err).unwrap(),
+        );
+        assert!(out.contains("using <redacted>\n"), "{method}: {out}");
+        assert!(err.contains("using <redacted>\n"), "{method}: {err}");
+        assert!(!out.contains("s3cret") && !err.contains("s3cret"));
+        assert_eq!(ok(&r)["redactions"], 2, "{method}: {r}");
+    }
+}
+
+#[test]
+fn compose_config_errors_and_host_paths_are_scrubbed() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    std::fs::write(fx.path("fx/config.fail"), "").unwrap();
+    std::fs::write(
+        fx.path("fx/config_err.out"),
+        "bad value tok-abcdef-123456\n",
+    )
+    .unwrap();
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    let res = ok(&r);
+    assert_eq!(res["ok"], false, "{r}");
+    assert!(!r.to_string().contains("abcdef"), "{r}");
+    assert!(
+        res["error"]
+            .as_str()
+            .unwrap()
+            .contains("bad value <redacted>"),
+        "{r}"
+    );
+    assert!(res["redactions"].as_u64().unwrap() >= 1, "{r}");
+
+    std::fs::remove_file(fx.path("fx/config.fail")).unwrap();
+    fx.set_config(
+        json!({"name": "web", "services": {"web": {"image": "nginx", "volumes": [
+            {"type": "bind", "source": "/srv/tok-abcdef-123456", "target": "/m"}
+        ]}}})
+        .to_string(),
+    );
+    let r = fx.call("compose.config", json!({"project": "web"}));
+    assert!(!r.to_string().contains("abcdef"), "{r}");
+    let res = ok(&r);
+    assert!(
+        res["host_paths"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|p| p["path"] == "/srv/<redacted>"),
+        "{r}"
+    );
+}
+
+#[test]
+fn exec_into_a_container_of_no_project_scrubs_the_node_wide_set() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    std::fs::write(fx.path("fx/leak.out"), "tok-abcdef-123456\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "docker.exec",
+        json!({"container": "priv-1", "argv": ["leak"]}),
+        None,
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "<redacted>\n", "{r}");
+    assert_eq!(ok(&r)["redactions"], 1, "{r}");
+}
+
+#[test]
+fn file_read_scrubs_the_file_read_view_only() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    // `plain-value-1` is 13 bytes and plain: kept by the file-read view.
+    std::fs::write(
+        fx.path("apps/web/notes.txt"),
+        "token tok-abcdef-123456\nuser plain-value-1\n",
+    )
+    .unwrap();
+    let read = |rel: &str| {
+        fx.call_in(
+            "file.read",
+            json!({"path": {"root": "apps", "rel": rel}, "max_bytes": 4096}),
+            None,
+        )
+    };
+    let (out, _, r) = read("web/notes.txt");
+    let sent = "token <redacted>\nuser plain-value-1\n";
+    assert_eq!(String::from_utf8(out).unwrap(), sent);
+    let res = ok(&r);
+    assert_eq!(res["redactions"], 1, "{r}");
+    assert_eq!(res["size"], sent.len());
+    let sha = crate::proto::stream::Sha256Hex::of(sent.as_bytes());
+    assert_eq!(res["sha256"], json!(sha), "never the real file's hash");
+
+    // A file with nothing to scrub reports no redactions.
+    let (out, _, r) = read("web/app.env");
+    assert_eq!(String::from_utf8(out).unwrap(), "B=2\n");
+    assert!(ok(&r).get("redactions").is_none(), "{r}");
+
+    // Outside every project: the node-wide set.
+    std::fs::write(fx.path("data/shared/x"), "tok-abcdef-123456\n").unwrap();
+    let (out, _, r) = fx.call_in(
+        "file.read",
+        json!({"path": {"root": "data", "rel": "shared/x"}, "max_bytes": 4096}),
+        None,
+    );
+    assert_eq!(String::from_utf8(out).unwrap(), "<redacted>\n", "{r}");
+}
+
+#[test]
+fn secret_scrub_filters_lines_with_the_project_or_node_set() {
+    let Some(fx) = Fx::new() else { return };
+    put_scrub_secrets(&fx);
+    let lines = json!(["a s3cret pass b", "tok-abcdef-123456", "nothing"]);
+    let want = json!(["a <redacted> b", "<redacted>", "nothing"]);
+    let r = fx.call("secret.scrub", json!({"project": "web", "lines": lines}));
+    assert_eq!(ok(&r)["lines"], want, "{r}");
+    assert_eq!(ok(&r)["redactions"], 2, "{r}");
+    let r = fx.call("secret.scrub", json!({"lines": lines}));
+    assert_eq!(ok(&r)["lines"], want, "{r}");
+
+    // A tenant: its own project only, never the node-wide set.
+    let r = fx.call_as(
+        "secret.scrub",
+        json!({"project": "web", "lines": lines}),
+        &web_tenant(),
+    );
+    assert_eq!(ok(&r)["lines"], want, "{r}");
+    for params in [
+        json!({"lines": lines}),
+        json!({"project": "other", "lines": lines}),
+    ] {
+        let r = fx.call_as("secret.scrub", params, &web_tenant());
+        assert_eq!(err_kind(&r), "denied", "{r}");
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{r}");
+    }
+
+    // Past its bounds: refused, nothing returned.
+    let many: Vec<&str> = vec!["x"; crate::proto::fs_ops::SECRET_SCRUB_LINES_MAX + 1];
+    let r = fx.call("secret.scrub", json!({"project": "web", "lines": many}));
+    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
+}
+
+/// A set that cannot be established is an error, never unscrubbed lines.
+#[test]
+fn secret_scrub_fails_closed() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::create_dir(fx.path("apps/web/secrets")).unwrap();
+    std::os::unix::fs::symlink("/etc/hostname", fx.path("apps/web/secrets/plain")).unwrap();
+    for params in [
+        json!({"project": "web", "lines": ["x"]}),
+        json!({"lines": ["x"]}),
+    ] {
+        let r = fx.call("secret.scrub", params);
+        assert!(r.get("error").is_some(), "{r}");
+        assert!(r.get("result").is_none(), "{r}");
+    }
 }

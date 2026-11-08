@@ -231,6 +231,7 @@ impl FakeHelper {
                 labels: BTreeMap::new(),
                 restart_policy: "always".into(),
                 truncated: false,
+                redactions: 0,
             })
         })
     }

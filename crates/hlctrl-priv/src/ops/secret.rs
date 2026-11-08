@@ -320,9 +320,23 @@ pub(super) fn scan_project_secrets(
         .abs(&dir.rel)
         .map_err(|e| helper_error(e, dir.root.as_str()))?
         .to_string();
+    scan_dir_secrets(root, &dir.rel, &target).map(Some)
+}
+
+/// [`scan_project_secrets`] for the directory `dir_rel` beneath `root`
+/// (`target` names it in an error): every `secrets` directory directly in it.
+///
+/// # Errors
+///
+/// As [`scan_project_secrets`], less the resolution.
+pub(super) fn scan_dir_secrets(
+    root: &RootFd,
+    dir_rel: &RelPath,
+    target: &str,
+) -> Result<SecretScan, HelperError> {
     let mut walk = Walk {
         root,
-        target: &target,
+        target,
         scan: SecretScan::empty(),
         files: 0,
         cap_warned: false,
@@ -330,25 +344,24 @@ pub(super) fn scan_project_secrets(
         values_full: false,
         warnings: 0,
     };
-    for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
+    for secrets in read_dir_names(root, dir_rel, target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
             continue;
         }
-        let secrets_rel = dir
-            .rel
+        let secrets_rel = dir_rel
             .join(&secrets)
             .map_err(|e| HelperError::internal(e.to_string()))?;
-        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, target))?;
         if kind_of(st.st_mode) != Kind::Dir {
             // A `secrets` file is no env source; a symlink is refused.
             if kind_of(st.st_mode) == Kind::Symlink {
-                return Err(helper_error(FsOpError::Symlink, &target));
+                return Err(helper_error(FsOpError::Symlink, target));
             }
             continue;
         }
         walk.dir(&secrets_rel, "", 0)?;
     }
-    Ok(Some(walk.scan))
+    Ok(walk.scan)
 }
 
 struct Walk<'a> {
@@ -588,7 +601,8 @@ fn read_secret_file(located: &Located, file_target: &str) -> Result<Vec<u8>, Hel
 /// ([`crate::line::strip_line_ending_bytes`]), each kept as the splitter
 /// returns it and, where it differs, also without surrounding whitespace.
 /// For an env file (`is_env`) the unquoted text after each line's first `=` is
-/// a candidate too. A comment (`#`) and a PEM armor line (`-----BEGIN …-----`)
+/// a candidate too, and for any file that parses as dotenv each value as
+/// compose would interpolate it. A comment (`#`) and a PEM armor line (`-----BEGIN …-----`)
 /// hold no secret and are not candidates.
 fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
     let whole = bytes.trim_ascii();
@@ -606,7 +620,8 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
         if line != exact {
             out.push(line.to_vec());
         }
-        // Only an env file's line is `KEY=value`; elsewhere `=` is content.
+        // Only an env file's line is `KEY=value`; elsewhere `=` is content
+        // (a file that parses as dotenv gives its values below).
         if !is_env {
             continue;
         }
@@ -618,6 +633,16 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
             };
             out.push(unquoted.to_vec());
         }
+    }
+    // Whatever its name, a file that parses as dotenv can be an `env_file`
+    // or an interpolation source: each value as compose reads it (quotes,
+    // escapes and a trailing comment resolved).
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        out.extend(
+            crate::env::assignment_values(text)
+                .into_iter()
+                .map(String::into_bytes),
+        );
     }
 }
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.

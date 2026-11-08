@@ -538,8 +538,12 @@ and disagree resolve to `required`.
     for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
     floor; `snapshot_dir` refuses every write and a tenant's read, never an
     admin's read), `secret_content` (the helper's: a file holding a PEM private-key
-    block, judged on its bytes), `symlink` (a target that is a symbolic link) and `redacted` (a write to a
-    redacted file that would overwrite it whole or disturb a masked value).
+    block, judged on its bytes), `symlink` (a target that is a symbolic link), `redacted` (a write to a
+    redacted file that would overwrite it whole or disturb a masked value) and
+    `scrubbed_file` (a write, edit or secret wiring of a file whose read the node
+    scrubbed of a secret value: the content it would be computed from holds
+    `<redacted>` where the file holds the secret; its hint points at
+    `homelab_secret_wire`).
     `tenant_scope` is the helper's refusal of a grant token (tenant) outside
     its projects: the project of a compose operation or a secret op (both
     ends of a copy), or the compose project label of the container of an
@@ -625,6 +629,12 @@ and disagree resolve to `required`.
   - `loki_unavailable` — the call needs Loki and none is configured (no
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
+  - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
+    scrubbed of the node's secret values by its helper (`secret.scrub`), so
+    none are returned. `cause` is the underlying error's body (`unreachable`
+    for a node that is down, `denied` with rule `tenant_scope` for a grant's
+    host-journal read, which would need the node-wide set, `limit_exceeded`
+    for a set past 4 MiB or a line past 1 MiB).
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
     entry (rule `op`) saying to update the helper (`homelab_helper_update`,
@@ -993,7 +1003,7 @@ Loki (container history across recreation, and the nodes' host journals).
     `stderr`.
   - `source` (optional, default `auto`) — `auto`, `docker` or `loki`.
 - **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki",
-  "lines": ["..."], "timestamps"?, "truncated"? }`. `service` is present for
+  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"? }`. `service` is present for
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
@@ -1063,10 +1073,23 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Authorization.** Container logs are the op `logs.read` on the resolved
   container; host logs are `logs.host_read` on the node (§Routes and
   principals). A grant with `logs.read` therefore cannot read a host journal.
-- **Note:** logs are runtime output and *can* contain secrets if an image logs
-  them — an **accepted gap** (that's the image's sec-ops failure, not ours);
-  host journals and container history are returned the same way, unfiltered.
-  `tail` is hard-capped to bound transcript size.
+- **Secret scrub.** No line carries a known secret value, for any caller: the
+  node's helper replaces each by `<redacted>` and `redactions` counts the
+  replacements (omitted when 0). A `docker` read is scrubbed as it streams,
+  with the container's compose project's secret set (every file under its
+  `secrets/` trees, the values its dotenv files there assign as compose reads
+  them, and the container's own values of the env names they assign; a
+  container in no project gets the node-wide set). A `loki` read never passes
+  through a helper op, so the server sends the lines to the node's
+  `secret.scrub` before returning any: a container's with its project's set,
+  a host journal's with the node-wide set (every project's, at most 4 MiB),
+  which only an operator may use, so a grant's host read is
+  `scrub_unavailable`. A set the helper cannot establish (an entry directly in
+  a `secrets` directory unreadable, more than 4 MiB of values) fails the read:
+  `docker.logs` errors before the read starts, a Loki read is
+  `scrub_unavailable`. The match is exact: a value the image logs re-encoded
+  (base64, hex, split) is not recognized, so the scrub narrows what a log
+  shows and is not a boundary. `tail` is hard-capped to bound transcript size.
 - **CLI.** `hlctrl logs [SERVICE] [--node N] [--tail N] [--since S] [--unit U]
   [--until T] [--grep TEXT] [--level L] [--stream S] [--source
   auto|docker|loki] [--timestamps]`: the same core function and the same
@@ -1098,7 +1121,7 @@ Never `docker exec`.
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
   "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
   "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
-  "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked" }`.
+  "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked", "redactions"? }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
   `env` is in docker's order, each entry split at its first `=`. Each list
   holds at most 256 entries and each string at most 4096 bytes; a cut env
@@ -1125,6 +1148,13 @@ Never `docker exec`.
   returns the rest of the detail; no reason is reported for that. The number
   of entries the helper withheld is `env_withheld` (omitted when 0); they are
   also counted in `env_masked`.
+- **Secret scrub.** The helper also replaces every known secret value (its
+  set as for `homelab_logs`) in the env values it returns, the health-probe
+  output, the label values and the mount sources by `<redacted>`;
+  `redactions` counts them (omitted when 0). When the set cannot be
+  established it withholds every env value and replaces every non-empty
+  probe output, label value and mount source whole, `redactions` counting
+  those. Best-effort, as for logs.
 - **Env masking.** Every other value arrives unmasked; the server masks it
   before answering, since only it evaluates `fs.redact`. A value is replaced
   by `<redacted>` when its name names a secret (the key test a mapping key of
@@ -1340,7 +1370,7 @@ directory.
   `target: "env"` is the `.env` beside it.
 - **Returns:** `{ "node": "...", "path": "...", "content": "...",
   "sha256": "...", "size": 412, "owner": "root", "group": "docker",
-  "mode": "0644" }`. `path` is the **resolved real path**. A path that is a
+  "mode": "0644", "redactions"? }`. `path` is the **resolved real path**. A path that is a
   symlink is refused (`denied`). For every caller role, a path the secret floor
   covers is `denied`: under a project's `secrets/` (`secret_dir`), named
   `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
@@ -1365,6 +1395,20 @@ directory.
   (its line through the line before the next top-level key), masked as a whole
   read is, rather than re-serialized, so bare `{{ secret … }}` templates
   survive.
+- **Scrubbed files.** The node's helper replaces each known secret value in
+  the content by `<redacted>` before it is sent, and `redactions` counts the
+  replacements (omitted when 0): the values of the project directories the
+  path lies in (every directory from the project's top-level one down to the
+  file's), or of every project when the path is in none, as for
+  `homelab_logs`. Unlike logs, a read skips a value shorter than 16 bytes
+  unless it looks random (long enough and high in entropy), so a short plain
+  value such as `postgres` does not scrub every mention of it in a compose
+  file. `sha256` and `size` are then those of the scrubbed content. A scrubbed
+  read is no base for a write: `homelab_file_edit`, `homelab_file_write` and
+  `homelab_secret_wire` refuse the file (`denied`, rule `scrubbed_file`), since
+  an edit would write `<redacted>` over the secret; move the value into
+  `secrets/` and deliver it with `homelab_secret_wire` instead. A set the
+  helper cannot establish refuses the read.
 - Refuses a file over the 1 MiB cap as `helper` with `kind: limit_exceeded`
   (the helper stops at the cap), and one that is not valid UTF-8 or contains
   NUL bytes as `invalid_input`.
@@ -3634,6 +3678,16 @@ the tag. Any of these refuses the operation before compose runs.
   without a separate build. The call-failure shapes above (the standard
   envelope and `lock_acquire_failed`) carry `stage` and the echoed options
   as well.
+- **Secret scrub.** The helper replaces every known secret value of the
+  project (its set as for `homelab_logs`) by `<redacted>` in compose's stdout
+  and stderr as they stream (after its stderr redaction of dotenv parse
+  errors), and in the errors it returns (`validation_failed` stderr,
+  `bind_denied` paths and items); `compose.config`, behind the compose
+  validation of the file tools, scrubs its `error`, host paths, refusals and
+  items the same way and reports `redactions`. The CLI shows the scrubbed
+  output. A project whose set cannot be established (an entry directly in a
+  `secrets` directory unreadable, more than 4 MiB of values) is refused before
+  compose runs. Best-effort against re-encoded output.
 - **Limits.** Every compose child the helper runs is killed after a time
   limit and an output cap: `build` (`compose.build`), `up`, `pull` and
   `rebuild` (they may build or pull images) after 2 hours, every other
@@ -4965,8 +5019,10 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   case-insensitively) of the container's compose project directory, as the
   whole trimmed content, each line, and, for a `*.env` file only, the unquoted
   text after the first `=` of each line, leaving out comment lines (`#`) and
-  PEM armor lines (`-----`) (a compose `secrets:` file kept outside `secrets/`
-  is not read); the container's own values of every environment variable a
+  PEM armor lines (`-----`), and, for any file that parses as dotenv, each
+  assignment's value as compose reads it (a compose `secrets:` file kept outside
+  `secrets/` is not read; a container in no compose project gets every
+  project's, the node-wide set); the container's own values of every environment variable a
   dotenv file under `secrets/` assigns, whatever its name; and the values of the
   container's environment variables whose names the server sends (names only,
   never values). The server picks

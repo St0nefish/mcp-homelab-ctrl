@@ -116,6 +116,65 @@ pub enum Item {
     TopLevel { path: String, value: String },
 }
 
+impl Item {
+    /// Call `f` on every text value the item carries (paths, names, values
+    /// as rendered), never on its tag or a closed enum: what a report's
+    /// secret scrub rewrites. Exhaustive, so a new variant decides.
+    pub fn for_each_text(&mut self, mut f: impl FnMut(&mut String)) {
+        let opt = |o: &mut Option<String>, f: &mut dyn FnMut(&mut String)| {
+            if let Some(s) = o {
+                f(s);
+            }
+        };
+        match self {
+            Item::Bind { source, .. } => f(source),
+            Item::ContainerRef { name }
+            | Item::Volume { name, .. }
+            | Item::Network { name }
+            | Item::Cap { name }
+            | Item::Device { name } => f(name),
+            Item::BuildContext { path } | Item::ForeignSecret { path } | Item::Include { path } => {
+                f(path)
+            }
+            Item::GroupAdd { group } => f(group),
+            Item::HostNetwork { mode } => f(mode),
+            Item::Namespace { target, .. } => f(target),
+            Item::SecurityOpt { opt: o } => f(o),
+            Item::DeviceCgroupRule { rule } => f(rule),
+            Item::Gpu { runtime } => opt(runtime, &mut f),
+            Item::Annotation { key } => f(key),
+            Item::LogDriver { driver, options } => {
+                opt(driver, &mut f);
+                options.iter_mut().for_each(&mut f);
+            }
+            Item::Oom { key, value } => {
+                f(key);
+                opt(value, &mut f);
+            }
+            Item::SocketProxy { repo, .. } => f(repo),
+            Item::UnknownKey { path, value } | Item::TopLevel { path, value } => {
+                f(path);
+                f(value);
+            }
+            Item::NetworkDef { name, driver, opts } => {
+                f(name);
+                opt(driver, &mut f);
+                opts.values_mut().for_each(&mut f);
+            }
+            Item::VolumeDef {
+                name,
+                driver,
+                fs_type,
+            } => {
+                f(name);
+                opt(driver, &mut f);
+                opt(fs_type, &mut f);
+            }
+            Item::Privileged => {}
+        }
+    }
+}
+
 /// The docker socket, by the paths it is reached at.
 const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 

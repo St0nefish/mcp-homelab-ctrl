@@ -412,6 +412,42 @@ and referenced from the file with a `{{ … }}` reference through
 
 ---
 
+### 3.6 Scrubbed reads
+
+No tool returns a secret value, for any role, and `file.read` is no
+exception: the helper replaces every value it knows is secret by `<redacted>`
+before the content leaves the node (`hlctrl_priv::ops::scrub`, the one set
+every tool output is scrubbed with). The set of a path is that of the project
+directories it lies in (every directory from the top-level project directory
+down to the file's own, so a nested project's `secrets/` count), or every
+project's when the path is in none: each file under their `secrets/` trees,
+and each value their dotenv files there assign, as compose reads it.
+
+- **The file-read view.** A value shorter than 16 bytes
+  (`exec::scrub::FILE_READ_MIN_LEN`) stays in the view only when it looks
+  random (`hlctrl_priv::secret_shape::value_looks_random`, the controller's
+  heuristic). A short plain value (`postgres`) would otherwise scrub every
+  mention of the word and lock every compose file that names the database.
+  Logs, exec and compose output scrub the whole set.
+- **A scrubbed read is no write base.** An edit or a whole write is computed
+  from content the controller read (`files::apply::read_fresh`), and a CAS
+  write compares against it: from a scrubbed read it would put the
+  placeholder over the secret. So the helper reports `redactions` and
+  `sha256` of what it sent (never the real file's hash), the controller
+  carries `ReadResult::redactions`, and every read a write is computed from
+  goes through `files::read::read_write_base`, which refuses a scrubbed one
+  (`denied`, rule `scrubbed_file`, hinting at `homelab_secret_wire`): the
+  edit, the whole write and the secret wiring. The helper's own CAS would
+  refuse the placeholder's hash anyway; the controller's refusal says why. A
+  rename moves the file on the node and writes no content, so it is not
+  refused.
+- **Fail closed.** A set the helper cannot establish (an entry directly in a
+  `secrets` directory it cannot read, more than 4 MiB of values) refuses the
+  read.
+- **Best effort.** The match is exact and on bytes: a value stored encoded
+  (base64, URL-escaped) is not recognized. The guarantee is the floor
+  (§3.2): no tool has a read path for a file under `secrets/`.
+
 ## 4. Tools
 
 `homelab_file_remove`, `homelab_file_rename` and `homelab_file_write` with
@@ -444,8 +480,12 @@ Read one file.
     exists, falls back to Docker Compose's own file-name lookup order in the
     service directory.
   - `env` — the `.env` beside the compose file.
-- **Returns:** `{ node, path, content, sha256, size, owner, group, mode }` —
+- **Returns:** `{ node, path, content, sha256, size, owner, group, mode, redactions?  }` —
   `path` is the resolved real path.
+- **Scrubbed reads** (§3.6): `content` has every value of the secret set's
+  file-read view replaced by `<redacted>`, counted in `redactions`; `sha256`
+  and `size` are the scrubbed content's. Such a file is not writable through
+  the file tools.
 - **Redacted files** (§3.5): `content` is the masked text; `sha256` is an
   opaque per-process freshness token (not the file's hash; invalid after a
   server restart) and `size` is the masked size. A redacted file that cannot

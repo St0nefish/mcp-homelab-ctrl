@@ -36,7 +36,7 @@ use crate::config::Config;
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
 use crate::files::change::FileChange;
-use crate::files::read::read_file;
+use crate::files::read::read_write_base;
 use crate::files::secrets::{EnvKey, SECRETS_DIR, is_env_secret_name, secrets_dir};
 use crate::files::target::{
     FileSelector, ResolvedFile, check_path_in_secret_area, resolve_matched,
@@ -1003,7 +1003,7 @@ pub async fn secret_wire_matched(
         });
     }
 
-    let before = read_file(runner, &resolved).await?.content;
+    let before = read_write_base(runner, &resolved).await?.content;
     let plan = plan_wiring(&before, compose_service, wiring)?;
     let Some(after) = plan.after else {
         return Ok(Wired {

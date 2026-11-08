@@ -10,9 +10,11 @@ use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::scrub::Secrets;
 use super::{Runtime, denied};
 use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
+use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
 use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerRef, ContainerRow, DfResult,
@@ -101,17 +103,118 @@ fn container_detail(
 ) -> Result<ContainerDetail, HelperError> {
     let found = resolve_for(rt, caller, &p.container)?;
     let mut detail = docker::inspect_detail(&rt.programs, &found.id)?;
-    if !detail.env.is_empty() {
-        let secret_names = found
-            .row
-            .project
-            .as_deref()
-            .and_then(|p| ProjectName::parse(p).ok())
-            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok().flatten())
-            .and_then(|scan| scan.names);
-        detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
+    match container_scrub(rt, &found, &[], Some(&detail.env)) {
+        Ok((set, names)) => {
+            if !detail.env.is_empty() {
+                detail.env_withheld = withhold_secret_env(&mut detail.env, names.as_ref());
+            }
+            scrub_detail(&set, &mut detail);
+            detail.redactions = set.redactions();
+        }
+        Err(_) => {
+            // The values are unknown: no env value, health output, label
+            // value or mount source leaves. State and networks carry none.
+            if !detail.env.is_empty() {
+                detail.env_withheld = withhold_secret_env(&mut detail.env, None);
+            }
+            detail.redactions = withhold_detail_text(&mut detail);
+        }
     }
     Ok(detail)
+}
+
+/// Scrub the text of `detail` a value can reach: env values not withheld,
+/// health output, label values, mount sources (§8.2).
+fn scrub_detail(set: &Arc<SecretSet>, detail: &mut ContainerDetail) {
+    if set.is_empty() {
+        return;
+    }
+    for e in detail.env.iter_mut().filter(|e| !e.withheld) {
+        set.scrub_in_place(&mut e.value);
+    }
+    if let Some(h) = &mut detail.health {
+        for probe in &mut h.log {
+            set.scrub_in_place(&mut probe.output);
+        }
+    }
+    for v in detail.labels.values_mut() {
+        set.scrub_in_place(v);
+    }
+    for m in &mut detail.mounts {
+        set.scrub_in_place(&mut m.source);
+    }
+}
+
+/// Replace every non-empty health output, label value and mount source of
+/// `detail` by the redaction token; how many were.
+fn withhold_detail_text(detail: &mut ContainerDetail) -> u32 {
+    let mut n = 0;
+    let mut withhold = |s: &mut String| {
+        if !s.is_empty() {
+            *s = REDACTION_TOKEN.to_string();
+            n += 1;
+        }
+    };
+    if let Some(h) = &mut detail.health {
+        for probe in &mut h.log {
+            withhold(&mut probe.output);
+        }
+    }
+    for v in detail.labels.values_mut() {
+        withhold(v);
+    }
+    for m in &mut detail.mounts {
+        withhold(&mut m.source);
+    }
+    n
+}
+
+/// The set an op on the container `found` scrubs with (§8.2): its compose
+/// project's, or the node-wide set for a container in no project this
+/// helper manages a name for; plus the container's own values of the env
+/// names the project's `secrets/` files assign and of `extra` (from `env`
+/// when the caller already read it, else from a `docker inspect`). Also
+/// returns those names (`None` when they could not all be read).
+///
+/// # Errors
+///
+/// The set cannot be established ([`Secrets`]); the inspect's error.
+fn container_scrub(
+    rt: &Runtime,
+    found: &docker::PsEntry,
+    extra: &[String],
+    env: Option<&[EnvVar]>,
+) -> Result<(Arc<SecretSet>, Option<BTreeSet<String>>), HelperError> {
+    let project = found
+        .row
+        .project
+        .as_deref()
+        .and_then(|p| ProjectName::parse(p).ok());
+    let mut secrets = match &project {
+        Some(p) => Secrets::project(rt, p)?,
+        None => Secrets::node(rt)?,
+    };
+    // Every env var a file under `secrets/` assigns is secret in the
+    // container too, whatever its name. If the names cannot be established,
+    // the files' content is still scrubbed, and `extra`.
+    let mut names: BTreeSet<String> = secrets.names.clone().unwrap_or_default();
+    names.extend(extra.iter().cloned());
+    if !names.is_empty() {
+        let read;
+        let env = match env {
+            Some(env) => env,
+            None => {
+                read = docker::inspect_detail(&rt.programs, &found.id)?.env;
+                &read
+            }
+        };
+        secrets.extend(
+            env.iter()
+                .filter(|e| names.contains(e.name.as_str()))
+                .map(|e| e.value.clone().into_bytes()),
+        );
+    }
+    Ok((secrets.set()?, secrets.names))
 }
 
 /// Withhold, and count, every env value whose name `secret_names` holds (§8: a
@@ -230,7 +333,16 @@ fn logs(
 ) -> Result<LogsResult, HelperError> {
     let found = resolve_for(rt, caller, &p.container)?;
     let c = logs_cmd(docker::docker(&rt.programs)?, p, &found.id)?;
-    logs_result(&c, c.stream(ctx, &logs_options()))
+    // Built before the child starts: logs whose secrets cannot all be
+    // matched are not read (§8.2).
+    let (set, _) = container_scrub(rt, &found, &[], None)?;
+    let opts = RunOptions {
+        scrub: (!set.is_empty()).then(|| set.clone()),
+        ..logs_options()
+    };
+    let mut r = logs_result(&c, c.stream(ctx, &opts))?;
+    r.redactions = set.redactions();
+    Ok(r)
 }
 
 /// `docker exec [-i] [-u <user>] [-w <workdir>] -- <id> <argv…>` (§10.5).
@@ -317,23 +429,19 @@ fn exec(
     exec_result(run, secrets.redactions())
 }
 
-/// The values `docker.exec` scrubs from a container's output (§10.5): the
-/// content of the project's `secrets/` files (a compose `secrets:` file
-/// kept elsewhere is not read), and the container's own values of the env
-/// vars those files assign and of the ones `p.scrub_env` names (a name the
-/// container does not have scrubs nothing).
+/// The values `docker.exec` scrubs from a container's output (§10.5, §8.2):
+/// the container's set ([`container_scrub`]), with the container's own values
+/// of the env vars `p.scrub_env` names (a name the container does not have
+/// scrubs nothing).
 ///
 /// # Errors
 ///
-/// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; whatever
-/// [`super::secret::scan_project_secrets`] returns, or holds as its
-/// `values_error`, when an entry directly in a `secrets` directory cannot be
-/// read (nested entries are skipped, not errors); the inspect's error.
+/// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; as [`container_scrub`].
 fn exec_secrets(
     rt: &Runtime,
     found: &docker::PsEntry,
     p: &ExecParams,
-) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
+) -> Result<Arc<SecretSet>, HelperError> {
     if p.scrub_env.len() > EXEC_SCRUB_ENV_MAX {
         return Err(HelperError::new(
             ErrorKind::Schema,
@@ -341,42 +449,8 @@ fn exec_secrets(
         )
         .with("field", "scrub_env"));
     }
-    let project = found
-        .row
-        .project
-        .as_deref()
-        .and_then(|p| ProjectName::parse(p).ok());
-    // One walk of `secrets/` yields both the files' content and the env names
-    // they assign. A project outside every policy root has no `secrets/`
-    // directory this helper manages: nothing to scrub from files.
-    let scan = project
-        .as_ref()
-        .map(|project| super::secret::scan_project_secrets(rt, project))
-        .transpose()?
-        .flatten()
-        .unwrap_or_else(super::secret::SecretScan::empty);
-    if let Some(e) = scan.values_error {
-        return Err(e);
-    }
-    let mut values = scan.values;
-    // Every env var a file under `secrets/` assigns is secret in the
-    // container too, whatever its name: the same set `container_detail`
-    // withholds. If it cannot be established (a `*.env` file that cannot be
-    // read or parsed, or a walk cut short by a cap), the files' content above
-    // is still scrubbed, and the controller's names below.
-    let mut names: BTreeSet<String> = scan.names.unwrap_or_default();
-    names.extend(p.scrub_env.iter().map(|n| n.as_str().to_string()));
-    if !names.is_empty() {
-        let detail = docker::inspect_detail(&rt.programs, &found.id)?;
-        values.extend(
-            detail
-                .env
-                .iter()
-                .filter(|e| names.contains(e.name.as_str()))
-                .map(|e| e.value.clone().into_bytes()),
-        );
-    }
-    crate::exec::scrub::SecretSet::new(values)
+    let extra: Vec<String> = p.scrub_env.iter().map(|n| n.as_str().to_string()).collect();
+    container_scrub(rt, found, &extra, None).map(|(set, _)| set)
 }
 
 /// A killed run is still a result: the caller sees how the child ended and

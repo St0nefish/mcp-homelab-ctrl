@@ -76,7 +76,7 @@ pub struct RunOptions {
     pub output_max: Option<usize>,
     /// Streaming modes only: values replaced by [`REDACTION_TOKEN`] in
     /// streams 1 and 2 before they are counted against `output_max` and
-    /// sent (`docker.exec`'s secret scrub). `None` forwards the bytes as
+    /// sent (the secret scrub, §8.2). `None` forwards the bytes as
     /// they are.
     ///
     /// [`REDACTION_TOKEN`]: super::scrub::REDACTION_TOKEN

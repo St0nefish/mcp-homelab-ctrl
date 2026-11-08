@@ -342,6 +342,11 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Edit a redacted file only with `homelab_file_edit` replacements that keep it valid \
              and leave masked values, their keys and aliases unchanged.",
         ),
+        "scrubbed_file" => h(
+            "secrets",
+            "Keep the secret value out of the file: store it with `homelab_secret_set` and \
+             deliver it with `homelab_secret_wire`.",
+        ),
         "docker_system" => h(
             "principles",
             "Leave Docker's own state alone: it is never written, and only an admin reads it; \
@@ -489,6 +494,7 @@ mod tests {
         "unvalidated_compose",
         "root_itself",
         "redacted",
+        "scrubbed_file",
         "docker_system",
         "run_secrets",
         "block_paths",

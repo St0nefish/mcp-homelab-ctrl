@@ -1497,8 +1497,18 @@ nodes:
 
         let h = FakeHelper::new();
         locate(&h);
-        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 0 }));
-        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<ComposeBuild, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
+        h.on::<ComposeRun, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let r: ComposeResult =
             hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
@@ -1520,8 +1530,18 @@ nodes:
 
         let h = FakeHelper::new();
         locate(&h);
-        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
-        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<ComposeBuild, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 2,
+                redactions: 0,
+            })
+        });
+        h.on::<ComposeRun, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
         let (tx, _rx) = tokio::sync::mpsc::channel(64);
         let r = hlctrl_compose::dispatch::run_compose_streaming(&h, &target, cmd, tx)
             .await

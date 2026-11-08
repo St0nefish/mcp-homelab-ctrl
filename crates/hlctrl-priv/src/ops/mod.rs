@@ -20,6 +20,7 @@ pub mod policy;
 pub mod proc;
 pub mod project;
 pub mod sanoid;
+pub mod scrub;
 pub mod secret;
 pub mod update;
 pub mod zfs;
@@ -109,6 +110,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     path::register(d, rt);
     file::register(d, rt);
     secret::register(d, rt);
+    scrub::register(d, rt);
     btrfs::register(d, rt);
     zfs::register(d, rt);
     proc::register(d, rt);

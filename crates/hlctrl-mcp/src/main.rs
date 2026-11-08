@@ -2768,7 +2768,8 @@ impl HomelabServer {
                     let inv = self.load_inventory().await?;
                     match LogsPlan::parse(&self.cfg, &inv, &req, loki.is_some())? {
                         LogsPlan::Host(plan) => {
-                            self.read_node_logs(&auth, &plan, loki.as_deref()).await
+                            self.read_node_logs(&inv, &auth, &plan, loki.as_deref())
+                                .await
                         }
                         LogsPlan::Container(_) => Err(HlError::denied(
                             "internal: a request without a service planned a container read",
@@ -10192,12 +10193,20 @@ mod tests {
                 _ => vec![],
             })
         });
-        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+        h.on::<ComposeRun, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
+        });
         // The dry run an admin's up/start/restart/rebuild renders first:
         // nothing out of scope, so nothing asks.
         h.with_config_report(rendered_clean());
         h.on::<hlctrl_priv::proto::docker_ops::ComposeBuild, _>(|_| {
-            Ok(ExitResult { exit_code: 0 })
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
         });
         h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
             Err(hlctrl_priv::proto::HelperError::new(
@@ -10652,7 +10661,12 @@ mod tests {
         use hlctrl_priv::proto::docker_ops::{ComposeBuild, ExitResult};
         use hlctrl_priv::proto::method::Method;
         let (_d, server, h) = compose_server_fixture();
-        h.on::<ComposeBuild, _>(|_| Ok(ExitResult { exit_code: 2 }));
+        h.on::<ComposeBuild, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 2,
+                redactions: 0,
+            })
+        });
         let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &["web"], None);
         p.0.no_cache = true;
         let Json(out) = server.homelab_compose(p).await;
@@ -10693,7 +10707,12 @@ mod tests {
     async fn a_failed_up_reports_stage_up_and_a_plain_failure_has_no_stage() {
         use hlctrl_priv::proto::docker_ops::{ComposeRun, ExitResult};
         let (_d, server, h) = compose_server_fixture();
-        h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 4 }));
+        h.on::<ComposeRun, _>(|_| {
+            Ok(ExitResult {
+                exit_code: 4,
+                redactions: 0,
+            })
+        });
         let mut p = compose_params(ComposeLifecycleOperation::Rebuild, &[], None);
         p.0.pull = true;
         let Json(out) = server.homelab_compose(p).await;
@@ -19845,7 +19864,12 @@ nodes:
                 )?;
                 Ok(Default::default())
             });
-            h.on::<ComposeRun, _>(|_| Ok(ExitResult { exit_code: 0 }));
+            h.on::<ComposeRun, _>(|_| {
+                Ok(ExitResult {
+                    exit_code: 0,
+                    redactions: 0,
+                })
+            });
             let server = test_server(dir.path(), Arc::new(h.clone()));
             (dir, server, h)
         }
@@ -19934,6 +19958,21 @@ nodes:
                 ],
                 &[(ts, "loki line")],
             );
+            // The node scrubs Loki lines as the helper does: a tenant names a
+            // project, never the node-wide set.
+            h.on::<hlctrl_priv::proto::fs_ops::SecretScrub, _>(|p| {
+                if p.project.is_none() && p.role != hlctrl_priv::proto::role::Role::Admin {
+                    return Err(hlctrl_priv::proto::error::HelperError::new(
+                        hlctrl_priv::proto::error::ErrorKind::Denied,
+                        "a tenant names one of its projects",
+                    )
+                    .with("rule", "tenant_scope"));
+                }
+                Ok(hlctrl_priv::proto::fs_ops::SecretScrubResult {
+                    lines: p.lines,
+                    redactions: 0,
+                })
+            });
             server.loki = authz::LiveLoki::fixed(Some(fake.loki()));
             (d, server, h, fake)
         }
@@ -20596,7 +20635,14 @@ nodes:
                     r#"{job="journald",node="box1"}"#,
                 ]
             );
-            assert!(h.methods().is_empty(), "{:?}", h.methods());
+            // The node is asked only to scrub the journal lines (node-wide).
+            assert!(
+                h.methods()
+                    .iter()
+                    .all(|m| *m == hlctrl_priv::proto::method::Method::SecretScrub),
+                "{:?}",
+                h.methods()
+            );
             // A node the inventory lacks is the operator's `unknown_node`.
             let Json(out) = server
                 .homelab_logs(logs_args(json!({"node": "box2", "unit": "sshd"})))
@@ -20658,8 +20704,12 @@ nodes:
                 server.homelab_logs(logs_args(json!({"node": "box1", "unit": "sshd"}))),
             )
             .await;
-            assert!(out.0.get("error").is_none(), "{}", out.0);
-            assert_eq!(out.0["unit"], "sshd.service");
+            // Covered, but the journal belongs to no project: its lines are
+            // scrubbed with the node-wide set, which a tenant may not ask for,
+            // so none are returned.
+            assert_eq!(out.0["error"], "scrub_unavailable", "{}", out.0);
+            assert_eq!(out.0["cause"]["rule"], "tenant_scope", "{}", out.0);
+            assert!(out.0.get("lines").is_none(), "{}", out.0);
             let mut refusals = Vec::new();
             for args in [
                 json!({"node": "box2", "unit": "sshd"}),
@@ -20682,7 +20732,11 @@ nodes:
             );
             assert_eq!(container.0["op"], "logs.read");
             assert_eq!(fake.requests().len(), 1);
-            assert!(h.methods().is_empty(), "{:?}", h.methods());
+            // The one refused scrub of the journal lines, nothing else.
+            assert_eq!(
+                h.methods(),
+                [hlctrl_priv::proto::method::Method::SecretScrub]
+            );
         }
 
         /// Without Loki, a call that needs it is `loki_unavailable` before
@@ -20886,6 +20940,7 @@ nodes:
                     labels: Default::default(),
                     restart_policy: "unless-stopped".into(),
                     truncated: false,
+                    redactions: 0,
                 })
             });
             (d, server, h)

@@ -144,16 +144,6 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "PASSPHRASE",
 ];
 
-/// Shortest value considered for the entropy rule. Below this, high entropy is
-/// indistinguishable from a short opaque identifier.
-const MIN_ENTROPY_LEN: usize = 20;
-
-/// Shannon entropy, in bits per character, above which a value of at least
-/// [`MIN_ENTROPY_LEN`] characters is treated as secret-shaped. Base64 and hex
-/// credentials sit well above it; words, paths, URLs and version strings sit
-/// below.
-const ENTROPY_BITS_PER_CHAR: f64 = 3.5;
-
 /// One key whose value looks like a secret. The value is never carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Finding {
@@ -219,48 +209,9 @@ pub fn key_names_a_secret(key: &str) -> bool {
     SECRET_KEY_MARKERS.iter().any(|m| upper.contains(m))
 }
 
-/// Whether a value's shape says it is a credential rather than configuration.
-///
-/// Values that are plainly structural — a URL, a path, something containing
-/// whitespace, a number, a boolean — are excluded before entropy is measured,
-/// because a long URL can clear the entropy bar on its own.
-pub fn value_looks_random(value: &str) -> bool {
-    let v = value.trim();
-
-    if v.len() < MIN_ENTROPY_LEN
-        || v.contains(char::is_whitespace)
-        || v.contains("://")
-        || v.starts_with('/')
-        || v.starts_with('.')
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("false")
-        || v.chars().all(|c| c.is_ascii_digit() || c == '.')
-    {
-        return false;
-    }
-
-    shannon_bits_per_char(v) >= ENTROPY_BITS_PER_CHAR
-}
-
-fn shannon_bits_per_char(value: &str) -> f64 {
-    let mut counts = std::collections::HashMap::new();
-    let mut total = 0usize;
-    for c in value.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
-        total += 1;
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let total = total as f64;
-    -counts
-        .values()
-        .map(|&n| {
-            let p = n as f64 / total;
-            p * p.log2()
-        })
-        .sum::<f64>()
-}
+/// Whether a value's shape says it is a credential: one definition, shared
+/// with the helper's secret scrub.
+pub use hlctrl_priv::secret_shape::value_looks_random;
 
 /// `KEY=VALUE` lines, tolerating `export `, comments, blank lines, and
 /// surrounding quotes on the value.

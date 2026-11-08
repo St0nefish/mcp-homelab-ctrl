@@ -849,7 +849,10 @@ mod tests {
             }
 
             let exit_code = i32::from(self.fail_keys.lock().unwrap().contains(key));
-            Ok(ExitResult { exit_code })
+            Ok(ExitResult {
+                exit_code,
+                redactions: 0,
+            })
         }
     }
 

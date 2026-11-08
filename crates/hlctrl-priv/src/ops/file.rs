@@ -2,6 +2,7 @@
 //! (§11.4).
 
 use super::caller::Caller;
+use super::scrub::Secrets;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 
@@ -141,11 +142,17 @@ fn read(
             "file.read is refused, its content never leaves the helper",
         )?;
     }
-    ctx.write_output(STREAM_OUT, &bytes)?;
+    // No value of the secret set's file-read view leaves (§8.2, F14). Built
+    // before a byte is sent: a set that cannot be established refuses the
+    // read.
+    let set = Secrets::path(rt, &c)?.file_read_set()?;
+    let sent = set.scrub_bytes(&bytes);
+    ctx.write_output(STREAM_OUT, &sent)?;
     Ok(FileReadResult {
         stat: rt.stat(&io_st),
-        sha256: Sha256Hex::of(&bytes),
-        size: bytes.len() as u64,
+        sha256: Sha256Hex::of(&sent),
+        size: sent.len() as u64,
+        redactions: set.redactions(),
     })
 }
 

@@ -131,6 +131,7 @@ fn fs_results_with_stats_round_trip() {
             stat: stat(m),
             sha256: Sha256Hex::of(b"content"),
             size: 7,
+            redactions: 2,
         });
         round_trip::<DirCreate>(&DirCreateResult {
             created: vec![RelPath::parse("a/b").unwrap()],

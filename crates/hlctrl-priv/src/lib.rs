@@ -29,6 +29,7 @@ pub mod path;
 pub mod policy;
 pub mod privilege;
 pub mod proto;
+pub mod secret_shape;
 pub mod yaml_guard;
 
 pub mod baseline;

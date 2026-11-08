@@ -327,16 +327,35 @@ name, judged here.
 - `.env` and every other env file beside the compose hold configuration only: hostnames,
   ports, UIDs, feature flags. Never put a secret in `.env` and never interpolate one
   with `${X}` in the compose file. An env file in `secrets/` cannot be used for
-  interpolation (`secrets_interpolation`, refused for every caller, admin included:
-  nothing scrubs a value compose interpolated from the output).
+  interpolation (`secrets_interpolation`, refused for every caller, admin included).
 - A `*.env` secret file needs a `key` on `homelab_secret_set`; it is stored as
   `KEY='value'` and the value may not contain `'`, `\`, CR, LF or NUL.
+- No tool returns a secret value, for any caller, admin and tenant alike. The node
+  replaces every value it knows is secret by `<redacted>` in everything it returns:
+  `homelab_logs` (Loki history included), `homelab_inspect` (env values, health output,
+  labels, mount sources), compose output and errors, `homelab_docker_exec` and
+  `homelab_compose_run` output, and `homelab_file_read` content. Results report the count as
+  `redactions`. The values are every file under the project's `secrets/`, the values its
+  dotenv files there assign (as compose reads them), and a container's own values of the
+  env names they assign. The match is exact: re-encoded output (base64, hex, split) is not
+  caught, so never print a secret on purpose.
+- `homelab_file_read` skips a secret value shorter than 16 bytes unless it looks random,
+  so a short plain value (`postgres`) does not scrub every mention of it. A file whose
+  read was scrubbed cannot be edited, overwritten or wired (`denied`, rule
+  `scrubbed_file`): an edit would write `<redacted>` over the secret. Move the value into
+  `secrets/` with `homelab_secret_set` and deliver it with `homelab_secret_wire`.
+- A host journal (`homelab_logs` with a `node` and no `service`) is scrubbed with every
+  project's secrets, which only an operator (admin) may use: for a grant (tenant) the read
+  is `scrub_unavailable`. A Loki read whose lines the node cannot scrub returns none
+  (`scrub_unavailable`).
 - Put only regular files in `secrets/` itself, each at most 1 MiB, with no symlinks, fifos
-  or other special files: the node reads every entry there to scrub secret values from
-  `homelab_docker_exec` and `homelab_compose_run` output, and one it cannot read makes
-  both fail for every container and service of the project. Subdirectories are read too (to depth 16, 4096 files and directories in
-  all), but an unreadable entry in one (a symlink, a special file, a file over 1 MiB) is
-  skipped for scrubbing instead. The values the node scrubs may total 4 MiB; a project whose `secrets/` holds more cannot run `homelab_docker_exec` or `homelab_compose_run` (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
+  or other special files: the node reads every entry there to scrub secret values, and one
+  it cannot read makes every scrubbed tool fail for the project (logs, compose operations,
+  exec, file reads in the project; `homelab_inspect` then withholds every env value, probe
+  output, label value and mount source). Subdirectories are read too (to depth 16, 4096
+  files and directories in all), but an unreadable entry in one (a symlink, a special file,
+  a file over 1 MiB) is skipped for scrubbing instead. The values the node scrubs may total
+  4 MiB; a project whose `secrets/` holds more fails the same way (`limit_exceeded`). An unreadable, non-UTF-8 or unparseable `*.env` file
   anywhere under `secrets/` (or a tree past those limits) makes `homelab_inspect` withhold
   every env value of the project's containers, not only the secret ones.
 - Never set both `X` and `X_FILE`; images differ on which one wins.
@@ -352,7 +371,7 @@ name, judged here.
 - A snapshot's copy of a file (under `.zfs` or `.snapshots`, above a root or inside one)
   is refused or masked exactly as the live file is.
 - A compose `secrets:` file kept outside `secrets/` works but is neither protected nor
-  scrubbed from `homelab_docker_exec` or `homelab_compose_run` output. Keep every secret
+  scrubbed from any output. Keep every secret
   in `secrets/`.
 - A config file that mixes settings and credentials may be marked redacted by node
   policy: it reads with values replaced by `<redacted>`, cannot be written whole, and
@@ -654,6 +673,8 @@ document that explains it.
 | `denied` | The path guard or a floor refused the path. `rule` says which. | The host-safety floors (`run_secrets`, `symlink`, the secret rules, any write under `snapshot_dir` or `docker_system`, ...), `block_paths` and, for a write, `allow_paths` bind an admin too: use the tool the rule names (`homelab_secret_set` for `secrets/`, the snapshot tools for a snapshot). An admin's read is not refused `snapshot_dir`, `docker_system` or `allow_paths`; outside the roots (an absolute path) no `allow_paths` entry is needed, and `pseudo_fs` (`/proc`, `/sys`, `/dev`) is refused for every op, and `helper_integrity` (the helper's own binary, policy, state and units) for every change. | Every listed rule binds a tenant, reads included (`snapshot_dir`, `docker_system`, `allow_paths`, `root_itself`, `abs_path`); do not try another route to the same path. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
+| `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
+| `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A host journal always ends here (it needs every project's secrets); read your containers' logs instead. |
 | `conflict`, reason `baseline_unreadable` | The project's baseline record on the node cannot be read (another version, damaged). | Run the project (`up`): an admin run rewrites it. | Ask the owner to run the project once; nothing of yours runs until then. |
 | `validation_failed` | Syntax or `docker compose config` failure; file unchanged. | Fix the content named in the message. | Same. |
 | `stale_read` | The file changed since your read. | Read again, redo the edit. | Same. |

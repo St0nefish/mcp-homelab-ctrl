@@ -714,6 +714,7 @@ mod tests {
             lines: vec![s("a line")],
             timestamps: vec![],
             truncated: false,
+            redactions: 1,
         };
         assert_paths_resolve("homelab_logs", &serde_json::to_value(r).unwrap());
     }
@@ -730,6 +731,7 @@ mod tests {
             owner: s("root"),
             group: s("root"),
             mode: s("0644"),
+            redactions: 1,
         };
         let list = ListResult {
             node: s("n1"),
@@ -827,6 +829,7 @@ mod tests {
             }],
             labels: [(s("com.docker.compose.project"), s("p"))].into(),
             restart_policy: s("no"),
+            redactions: 0,
             truncated: false,
         };
         let r = InspectResult {

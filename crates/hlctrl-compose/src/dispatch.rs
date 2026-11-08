@@ -533,7 +533,10 @@ mod tests {
             if !err.is_empty() {
                 ctx.write_output(STREAM_ERR, err.as_bytes())?;
             }
-            Ok(ExitResult { exit_code: code })
+            Ok(ExitResult {
+                exit_code: code,
+                redactions: 0,
+            })
         });
         h
     }
@@ -702,12 +705,14 @@ mod tests {
             ctx.write_output(STREAM_ERR, b"build output\n")?;
             Ok(ExitResult {
                 exit_code: build_code,
+                redactions: 0,
             })
         });
         h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
             ctx.write_output(STREAM_ERR, b"up output\n")?;
             Ok(ExitResult {
                 exit_code: run_code,
+                redactions: 0,
             })
         });
         h
@@ -864,7 +869,10 @@ mod tests {
             let out: String = (0..total).map(|i| format!("o{i}\n")).collect();
             ctx.write_output(STREAM_OUT, out.as_bytes())?;
             ctx.write_output(STREAM_ERR, b"e0\ne1\n")?;
-            Ok(ExitResult { exit_code: 1 })
+            Ok(ExitResult {
+                exit_code: 1,
+                redactions: 0,
+            })
         });
         let (tx, rx) = mpsc::channel(total + 16);
         let r = run_compose_streaming(&h, &make_target(), ComposeCmd::Up, tx)
@@ -1431,6 +1439,7 @@ mod tests {
             labels: Default::default(),
             restart_policy: "no".into(),
             truncated: false,
+            redactions: 0,
         }
     }
 
@@ -1805,7 +1814,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(LIVENESS_INTER_LINE_MS));
             }
             std::thread::sleep(std::time::Duration::from_millis(LIVENESS_TAIL_DELAY_MS));
-            Ok(ExitResult { exit_code: 0 })
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
         });
         h
     }

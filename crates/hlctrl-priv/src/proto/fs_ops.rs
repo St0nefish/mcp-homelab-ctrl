@@ -301,9 +301,16 @@ pub struct FileReadParams {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileReadResult {
     pub stat: Stat,
-    /// Of the whole file.
+    /// Of the content sent: the whole file, or its scrubbed form when
+    /// `redactions` is not 0 (never the real file's hash then).
     pub sha256: Sha256Hex,
+    /// Bytes sent.
     pub size: u64,
+    /// How many secret values (§8.2, the file-read view) were replaced by
+    /// `<redacted>`. A read that replaced any is no base for a write.
+    /// Omitted when 0.
+    #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
+    pub redactions: u32,
 }
 
 impl Op for FileRead {
@@ -746,6 +753,52 @@ impl Op for SecretDelete {
     /// `after` is `None` when the whole file was removed, and the env file's
     /// stat when one key was.
     type Result = Mutated;
+}
+
+/// `secret.scrub`: lines the controller read elsewhere (Loki history, which
+/// never passes through a helper op) scrubbed of the secret values this node
+/// holds, so the values never leave it. With `project`, that project's set;
+/// without, the node-wide set (every probed project's), which only an admin
+/// may ask for. A failure is the caller's to treat as "no lines": the op
+/// never answers with lines it could not scrub.
+pub struct SecretScrub;
+
+/// The most lines one `secret.scrub` takes.
+pub const SECRET_SCRUB_LINES_MAX: usize = 50_000;
+
+/// The most bytes of line text one `secret.scrub` takes, all lines together.
+/// The request line's own cap is above it; the controller splits a longer
+/// read into several calls.
+pub const SECRET_SCRUB_BYTES_MAX: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretScrubParams {
+    /// The project whose secrets apply; absent for the node-wide set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectName>,
+    /// At most [`SECRET_SCRUB_LINES_MAX`] lines and
+    /// [`SECRET_SCRUB_BYTES_MAX`] bytes.
+    pub lines: Vec<String>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretScrubResult {
+    /// The lines in the same order, each value replaced by `<redacted>`.
+    pub lines: Vec<String>,
+    /// How many values were replaced. Omitted when 0.
+    #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
+    pub redactions: u32,
+}
+
+impl Op for SecretScrub {
+    const METHOD: Method = Method::SecretScrub;
+    type Params = SecretScrubParams;
+    type Result = SecretScrubResult;
 }
 
 #[cfg(test)]

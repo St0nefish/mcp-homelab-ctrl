@@ -312,6 +312,7 @@ nodes:
     fn detail(name: &str, env: &[(&str, &str)]) -> ContainerDetail {
         ContainerDetail {
             env_withheld: 0,
+            redactions: 0,
             id: "0".repeat(64),
             name: name.into(),
             image_ref: "img:latest".into(),

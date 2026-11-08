@@ -436,7 +436,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
   `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 4 MiB in all refuse the exec (`limit_exceeded`).
-  It reads no other file for this.
+  It reads no other file for this. The same walk, of the op's project (or of every
+  project a filesystem probe of each `projects = true` root finds, for the node-wide set),
+  feeds the scrub of every other op's output: `docker.logs`, `docker.container_detail`,
+  the compose ops, `file.read` and `secret.scrub` (`ops::scrub::Secrets`,
+  `docs/decisions/node-privileged-helper.md` §8.2). No privilege beyond the reads the
+  secret ops already make.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge
   the service, and for a tenant without `exec_privileged` the rendered service is judged as

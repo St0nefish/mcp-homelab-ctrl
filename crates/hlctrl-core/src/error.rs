@@ -222,6 +222,17 @@ pub enum HlError {
     /// (no `loki.url` in `server.yaml`). Nothing was asked of any node or of Loki.
     #[error("loki_unavailable: {message}")]
     LokiUnavailable { message: String },
+    /// Lines read from Loki could not be scrubbed of the node's secret values
+    /// (the helper's `secret.scrub` failed), so none are returned. `source`
+    /// is why, kept whole: an unreachable node, a set the helper could not
+    /// establish, a tenant refused the node-wide set.
+    #[error("scrub_unavailable: {node}: {message}: {source}")]
+    ScrubUnavailable {
+        node: String,
+        message: String,
+        #[source]
+        source: Box<HlError>,
+    },
     #[error("git: {0}")]
     Git(String),
     #[error("config: {0}")]
@@ -825,6 +836,16 @@ fn body(e: &HlError) -> Value {
         HlError::LokiUnavailable { message } => json!({
             "error": "loki_unavailable",
             "message": message,
+        }),
+        HlError::ScrubUnavailable {
+            node,
+            message,
+            source,
+        } => json!({
+            "error": "scrub_unavailable",
+            "message": format!("{node}: {message}: {source}"),
+            "node": node,
+            "cause": body(source),
         }),
         HlError::ApprovalRequired {
             approval_id,

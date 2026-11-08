@@ -46,12 +46,14 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::Arc;
 
 use super::Runtime;
+use super::scrub::{Secrets, scrub_error};
 use crate::compose::{self, CandidateDir, Files, bind, validation_failed};
 use crate::docker::args::OneshotName;
 use crate::docker::parse::{
     MountFact, MountJudgement, PrivilegeFacts, SocketReach, is_privileged_cap, judge_mounts,
 };
 use crate::docker::{self, args::ProfileName, argv_err, bad_output, parse};
+use crate::exec::scrub::SecretSet;
 use crate::lock::KeySet;
 use crate::proto::docker_ops::{
     BuildParams, ComposeBuild, ComposeConfig, ComposeDiscover, ComposeLocate, ComposeOneshot,
@@ -61,6 +63,7 @@ use crate::proto::docker_ops::{
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
+use crate::proto::types::ProjectName;
 use crate::server::{CallContext, Dispatcher};
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
@@ -73,23 +76,38 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     // before anything is opened or run.
     d.register::<ComposeConfig, _>(move |ctx, p| {
         Caller::of(&p.role).require_project(&p.project)?;
+        let set = project_set(&r, &p.project)?;
         config(&r, ctx, p)
+            .map(|report| scrub_report(&set, report))
+            .map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeRun, _>(move |ctx, p| {
         Caller::of(&p.role).require_project(&p.project)?;
-        run(&r, ctx, &p)
+        let set = project_set(&r, &p.project)?;
+        run(&r, ctx, &p, &set).map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeBuild, _>(move |ctx, p| {
         Caller::of(&p.role).require_project(&p.project)?;
-        build(&r, ctx, &p)
+        let set = project_set(&r, &p.project)?;
+        build(&r, ctx, &p, &set).map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
     d.register::<ComposeOneshot, _>(move |ctx, p| {
         let caller = Caller::of(&p.role);
         caller.require_project(&p.project)?;
-        oneshot(&r, ctx, &caller, &p)
+        // The set is built for an error that can carry output only: a
+        // request refused on its params reads nothing.
+        oneshot(&r, ctx, &caller, &p).map_err(|e| {
+            if e.kind == ErrorKind::Schema {
+                return e;
+            }
+            match project_set(&r, &p.project) {
+                Ok(set) => scrub_error(&set, e),
+                Err(unscrubbable) => unscrubbable,
+            }
+        })
     });
     let r = rt.clone();
     d.register::<ComposePs, _>(move |_ctx, p| {
@@ -107,6 +125,44 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
 
 /// The rule id of an op a tenant may never call.
 pub const ADMIN_ONLY: &str = "admin_only";
+
+/// The project's whole secret set (§8.2), built before anything runs: an op
+/// whose output cannot be scrubbed does not run.
+fn project_set(rt: &Runtime, project: &ProjectName) -> Result<Arc<SecretSet>, HelperError> {
+    Secrets::project(rt, project)?.set()
+}
+
+/// `opts` with `set` scrubbing streams 1 and 2 (after compose's stderr
+/// redaction).
+fn scrubbed(mut opts: crate::exec::RunOptions, set: &Arc<SecretSet>) -> crate::exec::RunOptions {
+    opts.scrub = (!set.is_empty()).then(|| set.clone());
+    opts
+}
+
+/// `report` with `set` scrubbed out of every text it carries: the error,
+/// each host path and refusal path, and the items' values.
+fn scrub_report(set: &Arc<SecretSet>, mut report: ConfigReport) -> ConfigReport {
+    if set.is_empty() {
+        return report;
+    }
+    if let Some(e) = &mut report.error {
+        set.scrub_in_place(e);
+    }
+    for h in &mut report.host_paths {
+        set.scrub_in_place(&mut h.path);
+    }
+    for r in &mut report.refusals {
+        set.scrub_in_place(&mut r.path);
+        if let Some(item) = &mut r.item {
+            item.for_each_text(|s| set.scrub_in_place(s));
+        }
+    }
+    for i in &mut report.items {
+        i.item.for_each_text(|s| set.scrub_in_place(s));
+    }
+    report.redactions = set.redactions();
+    report
+}
 
 fn discover(rt: &Runtime, p: &DiscoverParams) -> Result<DiscoverResult, HelperError> {
     if let Some(root) = &p.root
@@ -259,6 +315,7 @@ fn config(
         host_paths: pre.reports,
         refusals: pre.refusals,
         baseline: unjudged,
+        redactions: 0,
     };
     if pre.refused() {
         let error = pre.yaml_error.clone().unwrap_or_else(|| {
@@ -354,6 +411,7 @@ fn config(
         items: items(&[&pre_findings, &findings], &baseline),
         refusals,
         baseline: source,
+        redactions: 0,
     })
 }
 
@@ -379,7 +437,12 @@ fn compose_file_bytes(
         .map_err(|e| super::helper_error(e, &target))
 }
 
-fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitResult, HelperError> {
+fn run(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &RunParams,
+    set: &Arc<SecretSet>,
+) -> Result<ExitResult, HelperError> {
     if p.services.is_none() && p.verb.requires_services() {
         return Err(HelperError::schema(
             "services",
@@ -449,9 +512,13 @@ fn run(rt: &Runtime, ctx: &mut CallContext<'_>, p: &RunParams) -> Result<ExitRes
         }
         c = c.end_of_options().args(s.iter()).map_err(argv_err)?;
     }
-    let status = c.stream(ctx, &compose::stream_options(compose::verb_timeout(p.verb)))?;
+    let status = c.stream(
+        ctx,
+        &scrubbed(compose::stream_options(compose::verb_timeout(p.verb)), set),
+    )?;
     Ok(ExitResult {
         exit_code: status.exit_code(),
+        redactions: set.redactions(),
     })
 }
 
@@ -502,6 +569,7 @@ fn build(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
     p: &BuildParams,
+    set: &Arc<SecretSet>,
 ) -> Result<ExitResult, HelperError> {
     if let Some(s) = &p.services
         && (s.is_empty() || s.len() > RUN_SERVICES_MAX)
@@ -547,9 +615,13 @@ fn build(
             .args(s.iter())
             .map_err(argv_err)?;
     }
-    let status = c.stream(ctx, &compose::stream_options(compose::BUILD_TIMEOUT))?;
+    let status = c.stream(
+        ctx,
+        &scrubbed(compose::stream_options(compose::BUILD_TIMEOUT), set),
+    )?;
     Ok(ExitResult {
         exit_code: status.exit_code(),
+        redactions: set.redactions(),
     })
 }
 
@@ -797,28 +869,22 @@ fn service_privilege(
 ///
 /// # Errors
 ///
-/// Whatever [`super::secret::scan_project_secrets`] returns, or holds as its
-/// `values_error`.
+/// As [`super::scrub::Secrets::project`] and [`super::scrub::Secrets::set`].
 fn oneshot_secrets(
     rt: &Runtime,
     project: &crate::proto::types::ProjectName,
     facts: &compose::extract::ServiceFacts,
 ) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
-    let scan = super::secret::scan_project_secrets(rt, project)?
-        .unwrap_or_else(super::secret::SecretScan::empty);
-    if let Some(e) = scan.values_error {
-        return Err(e);
-    }
-    let mut values = scan.values;
-    let names = scan.names.unwrap_or_default();
-    values.extend(
+    let mut secrets = super::scrub::Secrets::project(rt, project)?;
+    let names = secrets.names.clone().unwrap_or_default();
+    secrets.extend(
         facts
             .environment
             .iter()
             .filter(|(k, _)| names.contains(k.as_str()))
             .filter_map(|(_, v)| v.clone().map(String::into_bytes)),
     );
-    crate::exec::scrub::SecretSet::new(values)
+    secrets.set()
 }
 
 /// `docker rm -f -- <name>`: whether the one-off container is gone (removed

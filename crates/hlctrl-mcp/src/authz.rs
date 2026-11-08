@@ -2367,16 +2367,27 @@ impl HomelabServer {
 
     /// Read the host journal (or one unit's) of the node `auth` authorizes
     /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]): the call's snapshot
-    /// `loki` of [`LiveLoki::current`].
+    /// `loki` of [`LiveLoki::current`]. The node's helper scrubs the lines with
+    /// its node-wide secret set, which only an admin may ask for: a grant's
+    /// read ends in `scrub_unavailable`.
     pub(crate) async fn read_node_logs(
         &self,
+        inv: &Inventory,
         auth: &Authorized<Node>,
         plan: &HostLogs,
         loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(HOST_LOGS_OP)?;
         let loki = loki.map(|l| l.host(auth, plan)).transpose()?;
-        read_host_logs(loki, plan).await
+        read_host_logs(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            loki,
+            plan,
+        )
+        .await
     }
 
     // ---- inspect -----------------------------------------------------------

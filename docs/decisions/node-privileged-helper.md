@@ -1479,6 +1479,50 @@ the compose enumeration of §10.1 (`ops::project::ProjectResolver`, implemented 
   refusing a file the env grammar does not parse, a repeated key or a multi-line value
   (`invalid_input`), and a key the file does not set (`not_found`). The `pre-` snapshot is
   the controller's, in the same lock session. Result: `{before, after}`.
+- **`secret.scrub`** takes lines the controller read elsewhere (Loki history, which no
+  helper op returns) and gives them back with every value of the node's secret set
+  replaced by `<redacted>` (§8.2), so the values never leave the node. With `project`
+  (a tenant's must be one of its projects, `tenant_scope`) the set is that project's;
+  without, the node-wide set (every project the filesystem probe finds in each
+  `projects = true` root, at most 4 MiB of values), which a tenant is refused
+  (`tenant_scope`). At most 50000 lines (`SECRET_SCRUB_LINES_MAX`) and 1 MiB of line
+  text (`SECRET_SCRUB_BYTES_MAX`) per call, the controller batching a longer read. A set
+  that cannot be established is the error: the op never answers with lines it did not
+  scrub, and the controller then returns none (`scrub_unavailable`). Result: `{lines,
+  redactions?}`.
+
+### 8.2 The output scrub
+
+No op returns a secret value, for any role. One set per op, built in
+`hlctrl_priv::ops::scrub::Secrets`, is applied to everything the op returns:
+
+- **Values:** every regular file under the project's `secrets/` trees (whole trimmed
+  content, each line, for a `*.env` file the text after each `=`), each assignment's
+  value of a file there that parses as dotenv as compose reads it
+  (`env::assignment_values`: quotes, escapes and a trailing comment resolved), and for a
+  container op the container's own values of the env names those files assign (plus
+  `docker.exec`'s `scrub_env`).
+- **Set:** a project op, its project's; a container op, its compose project's, or the
+  node-wide set for a container in none; `file.read`, the `secrets/` trees of every
+  directory from the path's top-level project directory down to its own, or the
+  node-wide set outside every project.
+- **Applied to:** the `docker.logs`, `docker.exec`, `compose.run`, `compose.build` and
+  `compose.oneshot` streams (`exec::RunOptions::scrub`, after compose's stderr
+  redaction); `compose.config`'s `error`, host paths, refusals and items; the message
+  and data of every error the compose ops return, identifier keys (`rule`, `reason`,
+  `kind`, `field`, `op`, `method`) excepted; `docker.container_detail`'s env values,
+  health output, label values and mount sources; `file.read`'s content, with the
+  file-read view (a value under 16 bytes only when it looks random,
+  `secret_shape::value_looks_random`), its `sha256` and `size` then the sent content's.
+  Results carry `redactions` (omitted when 0). `docker.container_inspect` returns only
+  the compose identity labels the controller acts on and is not scrubbed.
+- **Fail closed:** a set that cannot be established (an entry directly in a `secrets`
+  directory unreadable, more than `SCRUB_VALUES_MAX` = 4 MiB) refuses the op before a
+  child starts or a byte is sent; `docker.container_detail` still answers, every env
+  value withheld and every non-empty probe output, label value and mount source
+  replaced whole (counted in `redactions`).
+- **Best effort:** exact byte match, values under 6 bytes never scrubbed, and output a
+  program re-encodes is not recognized.
 
 **Env parsing.** The helper uses the parser that exists today
 (`parse_env_assignments`, `env_keys`, `locate_env_key`, `check_env_value`,
@@ -2804,7 +2848,7 @@ startup reconcile) or 10 minutes (`homelab_helper_update`) as `timeout`.
 | `dir.list` | `path: FsPathRef`; `depth: 1..=8` (default 1); `only: any\|files` (default `any`) | `{entries: [{rel, kind, size, mtime_ns, uid?, gid?, owner?, group?, mode?, nlink?, symlink_target?}], hidden: u32, truncated: bool}`. Entries are in byte order within each directory, a directory's children right after it. `uid`, `gid`, `owner`, `group`, `mode`, `nlink` and `symlink_target` are omitted on a read-floored entry. A name that is not UTF-8, or that the path grammar refuses (a control character; a joined path over 4096 bytes or 64 components), is hidden and counted, and nothing under it is visited | - | - | `list_dir` (`crates/hlctrl-core/src/files/list.rs`), via `homelab_file_read` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::FileList` (`crates/hlctrl-cli/src/main.rs`); `list_secrets` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_list` (`crates/hlctrl-mcp/src/main.rs`) | native `getdents64` on fds | Never descends a symlink or crosses into `.zfs` or `.snapshots`. Blocked entries are counted, not shown. Floored entries show metadata only. At most 10 000 entries, and at most 40 000 entries visited in all (shown, hidden, filtered out or descended into), after which `truncated` is set. Each directory is read up to the remaining budget only, so memory is bounded by the cap, not by the directory. The passwd and group files are read once per call |
 | `dir.create` | `path: FsPathRef`; `owner?`, `group?`: `Account`; `mode?: u32`; `parents: bool` (default false) | `{created: [rel], before, after}` | EX P if in a project | - | none (served by `create` in `crates/hlctrl-priv/src/ops/path.rs`) | native (§7.5) | Ownership per §7.2/§7.3; an existing directory is untouched (`created: []`, `before == after`). With `parents`, every prefix is checked against policy and floor before it is created; a file or symlink in the way is `conflict`/`denied` |
 | `dir.remove` | `path: FsPathRef` | `{before, after: null}` | EX P if in a project | - | `remove_dir` (`crates/hlctrl-core/src/files/remove.rs`), via `homelab_file_remove` with `kind: dir` (`crates/hlctrl-mcp/src/main.rs`) | native `unlinkat(AT_REMOVEDIR)` | Empty directories only (`ENOTEMPTY` → `conflict`). Refuses a root, a project directory that holds a compose file, and a mountpoint (`st_dev` differs from the parent's) |
-| `file.read` | `path: FsPathRef`; `max_bytes: 1..=1048576` | stream 1 = content; final `{stat, sha256, size}` | - | out (1) | `read_file` (`crates/hlctrl-core/src/files/read.rs`), via `homelab_file_read`, `homelab_file_edit` and `homelab_file_write` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::FileRead` (`crates/hlctrl-cli/src/main.rs`); `compose_read` (`crates/hlctrl-core/src/compose_read.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`), the latter via `fetch_yaml_for_targets` (`crates/hlctrl-cli/src/compose_ops.rs`) | native `read` | Regular files only. Refuses `secret_dir` and `secret_name`. A file that grows past `max_bytes` during the read is `limit_exceeded`, never truncated. The sha256 covers the whole file. Redaction happens on the controller |
+| `file.read` | `path: FsPathRef`; `max_bytes: 1..=1048576` | stream 1 = content; final `{stat, sha256, size, redactions?}` | - | out (1) | `read_file` (`crates/hlctrl-core/src/files/read.rs`), via `homelab_file_read`, `homelab_file_edit` and `homelab_file_write` (`crates/hlctrl-mcp/src/main.rs`) and `Cmd::FileRead` (`crates/hlctrl-cli/src/main.rs`); `compose_read` (`crates/hlctrl-core/src/compose_read.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`), the latter via `fetch_yaml_for_targets` (`crates/hlctrl-cli/src/compose_ops.rs`) | native `read` | Regular files only. Refuses `secret_dir` and `secret_name`. A file that grows past `max_bytes` during the read is `limit_exceeded`, never truncated. The content is scrubbed with the file-read view of the path's secret set (§8.2); the sha256 covers the content sent. `fs.redact` masking happens on the controller |
 | `file.write` | `path: FsPathRef`; `expect: {absent: true} \| {sha256: Hex64}`; `owner?`, `group?`: `Account`; `mode?: u32` (create only); `content: {stream, length ≤ 1 MiB, sha256}` | `{created: bool, sha256, before, after}` | EX P (session or own) | in (0) | `write_file` and `commit` (`crates/hlctrl-core/src/files/apply.rs`) | native (§7.4, §7.6) | CAS on the node under the lock. An edit never changes ownership or mode, and attributes on an edit are refused (`schema`). Refuses `secret_dir`, `nlink > 1` and setuid/setgid targets. On a `secret_name` path, `expect.absent` is the only form and `stale_read.actual` is `present` (§8) |
 | `file.attrs` | `path: FsPathRef`; at least one of `owner?`, `group?`, `mode?` (none is `schema`) | `{before, after}` | EX P | - | `set_attrs` (`crates/hlctrl-core/src/files/apply.rs`), via `homelab_file_attrs` (`crates/hlctrl-mcp/src/main.rs`) | native (§7.7) | The only op that changes ownership. No setuid; setgid and sticky on directories only; refuses `nlink > 1` |
 | `file.remove` | `path: FsPathRef`; `expect: {sha256: Hex64} \| {any: true}` | `{before, after: null}` | EX P | - | `remove_file` (`crates/hlctrl-core/src/files/remove.rs`), via `homelab_file_remove` (`crates/hlctrl-mcp/src/main.rs`) | native `unlinkat(parent, name, 0)` | Regular files only, with `nlink == 1`. Under the lock, the helper checks that `fstatat(parent, name, AT_SYMLINK_NOFOLLOW)`'s (dev, ino) equals the verified fd, and checks the CAS (`any` is the only form allowed on floored files) before unlinking |
@@ -2823,6 +2867,7 @@ The target is always `<project dir>/secrets/<name>` (§8.1).
 | `secret.copy` | `from`, `to`: `{project, name, key?}` of the same shape; `replace?` (false) | `{created, replaced, before, after}` | EX P (both) | - | `secret_copy_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_copy` and `hlctrl secret-copy` | native (§8.1) | Read and written in the helper; no value or digest leaves |
 | `secret.list` | `project` | `{entries: [{name, kind: env \| file \| private_key \| other, size, mtime_ns, uid, gid, owner?, group?, mode, value_len?, keys?: [{key, value_len?}], keys_error?}]}`, sorted by name; empty without `secrets/` | - | - | `list_secrets` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_list` and `hlctrl secret-list` | native | Each regular file is read (whole-file cap) only to judge its kind and lengths; no content or digest leaves. A non-UTF-8 name is left out |
 | `secret.delete` | `project`; `name: SecretName`; `key?: EnvKey` (needs a name ending `.env`; otherwise `schema`) | `{before, after}` (`after` null for a whole file) | EX P | - | `secret_delete_matched` (`crates/hlctrl-core/src/files/secrets.rs`), via `homelab_secret_delete` and `hlctrl secret-delete` | native (§7.6 for one key) | A regular file with one link only (a symlink, a directory or a hardlinked file is refused); one key's line removed in place with `env::remove_env_key`; nothing read out |
+| `secret.scrub` | `project?: ProjectName`; `lines: [String]` (at most 50000 lines, 1 MiB in all) | `{lines, redactions?}` | - | - | `scrub_lines` (`crates/hlctrl-core/src/logs.rs`), via `homelab_logs` and `hlctrl logs` reading Loki | native | Read-only; the values never leave the node (§8.2). Without `project` the node-wide set, refused to a tenant (`tenant_scope`); a set that cannot be established is the error |
 
 ### 11.6 `zfs.*`
 

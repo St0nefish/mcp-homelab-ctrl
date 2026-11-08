@@ -34,7 +34,7 @@ use crate::error::{HlError, Result};
 use crate::files::attrs::{AttrName, AttrRequest, AttrWarning, Attrs, ProtoAttrs};
 use crate::files::edit::{Edit, apply_edits_counted, apply_edits_redacted};
 use crate::files::model::{self, MAX_FILE_BYTES};
-use crate::files::read::{ensure_fresh_served, read_file, served_digest};
+use crate::files::read::{ensure_fresh_served, read_write_base, served_digest};
 use crate::files::snapshot::capture_pre_write;
 use crate::files::target::ResolvedFile;
 use crate::files::validate::{validate_compose_in, validate_compose_shared};
@@ -115,14 +115,15 @@ fn overwrite_redacted(resolved: &ResolvedFile) -> HlError {
 /// # Errors
 ///
 /// [`HlError::NotFound`] for a file that does not exist; as
-/// [`crate::files::read::read_file`]; [`HlError::StaleRead`] for a token that
+/// [`crate::files::read::read_write_base`] (a scrubbed read is refused);
+/// [`HlError::StaleRead`] for a token that
 /// does not match.
 pub async fn read_fresh(
     runner: &dyn SshRunner,
     resolved: &ResolvedFile,
     read_sha256: &str,
 ) -> Result<String> {
-    let before = read_file(runner, resolved).await?.content;
+    let before = read_write_base(runner, resolved).await?.content;
     ensure_fresh_served(resolved, read_sha256, &before)?;
     Ok(before)
 }
@@ -558,6 +559,7 @@ pub async fn write_file_gated(
 mod tests {
     use super::*;
     use crate::files::model::content_hash;
+    use crate::files::read::read_file;
     use crate::files::target::FileSelector;
     use crate::files::testing::{self, APPS, fixture};
     use crate::fs::guard::Operation;
@@ -812,6 +814,52 @@ mod tests {
         assert_eq!(error.data_str("limit"), Some("max_bytes"));
         assert_eq!(error.data["value"], MAX_FILE_BYTES + 1);
         assert!(h.sessions().is_empty());
+    }
+
+    /// A read the node scrubbed of a secret value is no base for a write: an
+    /// edit or an overwrite would put `<redacted>` over the secret (F14).
+    #[tokio::test]
+    async fn a_scrubbed_file_cannot_be_written_through_the_file_tools() {
+        const SECRET: &str = "a-long-secret-value-1";
+        let Some(fx) = fixture(|t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::create_dir(app.join("secrets")).unwrap();
+            std::fs::write(app.join("secrets/db.env"), format!("PW={SECRET}\n")).unwrap();
+            std::fs::write(app.join("conf/a.yml"), format!("pw: {SECRET}\nb: 2\n")).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = at(&h, &fx, "conf/a.yml").await;
+        let read = read_file(&h, &r).await.unwrap();
+        assert_eq!(read.content, "pw: <redacted>\nb: 2\n");
+        assert_eq!(read.redactions, 1);
+        for edit in [
+            replace("b: 2", "b: 3"),
+            FileEdit::Overwrite("pw: <redacted>\nb: 3\n".into()),
+        ] {
+            let err = prepare_edit(&h, &r, &read.sha256, &edit).await.unwrap_err();
+            let HlError::Denied { data, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(
+                data.get("rule").and_then(|v| v.as_str()),
+                Some(crate::files::read::SCRUBBED_FILE_RULE),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("homelab_secret_wire"), "{err}");
+        }
+        assert!(h.sessions().is_empty(), "nothing was written");
+        assert_eq!(
+            on_disk(&fx, "conf/a.yml").unwrap(),
+            format!("pw: {SECRET}\nb: 2\n")
+        );
+        let hints = crate::hints::hints_for(
+            &prepare_edit(&h, &r, &read.sha256, &replace("b", "c"))
+                .await
+                .unwrap_err(),
+        );
+        assert!(hints.iter().any(|h| h.rule == "scrubbed_file"), "{hints:?}");
     }
 
     #[tokio::test]

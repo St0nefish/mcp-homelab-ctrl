@@ -4162,6 +4162,7 @@ mod tests {
                 vec![]
             },
             truncated,
+            redactions: 0,
         }
     }
 

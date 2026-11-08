@@ -131,6 +131,10 @@ pub enum LogsSource {
     Loki,
 }
 
+pub(crate) fn is_zero(n: &u32) -> bool {
+    *n == 0
+}
+
 /// One log read. A container read carries `service`; a host read carries
 /// `unit` when it named one and neither when it read the whole journal.
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -153,6 +157,11 @@ pub struct LogsResult {
     /// Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many secret values the node replaced by `<redacted>` in `lines`
+    /// (`docker.logs`' scrub, or `secret.scrub` for Loki lines). Omitted
+    /// when 0.
+    #[serde(default, skip_serializing_if = "crate::types::is_zero")]
+    pub redactions: u32,
 }
 
 // ---------------------------------------------------------------------------

@@ -267,6 +267,74 @@ pub fn env_keys(content: &str) -> Result<Vec<String>, EnvParseError> {
         .collect())
 }
 
+/// Each assignment's value as a dotenv reader (compose's among them) takes
+/// it, in file order: what compose interpolates when the file is its
+/// `--env-file`, an `include` `env_file`, or a service's `env_file`. For the
+/// helper's secret scrub only; the values never leave it.
+///
+/// - single quotes: the text between them, literally;
+/// - double quotes: the text between them, with `\n`, `\r`, `\t`, `\\` and
+///   `\"` unescaped (any other `\x` kept as written);
+/// - unquoted: the text up to a ` #` comment, without surrounding whitespace
+///   (the value's whitespace is not its own in a dotenv line).
+///
+/// `${VAR}` references inside a value are not expanded: an expanded value is
+/// built from other values the scrub holds anyway. Empty values are left
+/// out. A file that does not parse yields none.
+pub fn assignment_values(content: &str) -> Vec<String> {
+    let Ok(assignments) = parse_env_assignments(content) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in assignments {
+        let raw = content[a.value_start..]
+            .trim_start_matches([' ', '\t'])
+            .to_string();
+        let value = match raw.chars().next() {
+            Some('\'') => raw[1..].split('\'').next().unwrap_or("").to_string(),
+            Some('"') => unescape_double(&raw[1..]),
+            _ => {
+                let line = &content[a.value_start..a.line_end];
+                let body = match line.find(" #").or_else(|| line.find("\t#")) {
+                    Some(i) => &line[..i],
+                    None => line,
+                };
+                body.trim_matches(|c: char| c.is_ascii_whitespace())
+                    .to_string()
+            }
+        };
+        if !value.is_empty() {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The body of a double-quoted value, up to its unescaped closing quote.
+fn unescape_double(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Editing
 // ---------------------------------------------------------------------------
@@ -955,5 +1023,22 @@ AFTER=1
                 }
             }
         }
+    }
+
+    #[test]
+    fn assignment_values_are_read_as_compose_reads_them() {
+        let text = concat!(
+            "# comment\n",
+            "A=plain # trailing\n",
+            "export B='single # kept'\n",
+            "C=\"dq \\\"x\\\"\\nnext\"\n",
+            "D=\n",
+            "E=\"multi\nline\"\n",
+        );
+        assert_eq!(
+            assignment_values(text),
+            vec!["plain", "single # kept", "dq \"x\"\nnext", "multi\nline"]
+        );
+        assert!(assignment_values("not an env file\n").is_empty());
     }
 }

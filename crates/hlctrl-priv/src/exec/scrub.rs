@@ -1,8 +1,8 @@
-//! Streaming scrub of known secret values out of a child's output
-//! (`docker.exec`, §10.5).
+//! Scrub of known secret values out of every op's output (§8.2): a child's
+//! streams, and whole texts (reports, errors, file content).
 //!
 //! A [`SecretSet`] holds the literal values the helper knows are secret for
-//! the container being run in; a [`Scrubber`] (one per output stream) replaces
+//! the op (built by `ops::scrub::Secrets`); a [`Scrubber`] (one per output stream) replaces
 //! every occurrence in the bytes passing through with [`REDACTION_TOKEN`].
 //! Matching is on bytes, before any decoding, and holds back only a trailing
 //! run that is a proper prefix of some value, so a value split across two pipe
@@ -10,8 +10,8 @@
 //!
 //! This is a literal match. A value the command transforms before printing
 //! (base64, hex, reversed, one character at a time) is not recognized; the
-//! scrub narrows what a careless `env` or `cat` returns, it does not make
-//! exec safe against a caller that is trying to exfiltrate.
+//! scrub narrows what a careless `env`, `cat` or log line returns, it does
+//! not make an op safe against a caller that is trying to exfiltrate.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU32, Ordering};
@@ -30,6 +30,19 @@ pub const SCRUB_MIN_LEN: usize = 6;
 /// than [`SCRUB_MIN_LEN`] do not count). A set past it is refused rather than
 /// scrubbed partly: an exec whose secrets cannot all be matched does not run.
 pub const SCRUB_VALUES_MAX: usize = 4 * 1024 * 1024;
+
+/// `file.read`'s view of a set (F14): a value shorter than this is kept only
+/// when it looks random ([`crate::secret_shape::value_looks_random`]). A
+/// short, plain value (`postgres`) would otherwise scrub every mention of it
+/// in a compose file and leave the file unwritable through the file tools.
+/// Logs, exec and compose output scrub the whole set.
+pub const FILE_READ_MIN_LEN: usize = 16;
+
+/// Whether `value` stays in `file.read`'s view ([`FILE_READ_MIN_LEN`]).
+pub fn kept_for_file_read(value: &[u8]) -> bool {
+    value.len() >= FILE_READ_MIN_LEN
+        || std::str::from_utf8(value).is_ok_and(crate::secret_shape::value_looks_random)
+}
 
 /// A node of the value trie. Index 0 of the arena is the "none" link.
 #[derive(Debug, Clone, Copy)]
@@ -147,6 +160,36 @@ impl SecretSet {
     /// How many occurrences were replaced so far.
     pub fn redactions(&self) -> u32 {
         self.redactions.load(Ordering::Relaxed)
+    }
+
+    /// `data` scrubbed whole: a value at its very end is replaced too.
+    pub fn scrub_bytes(self: &Arc<Self>, data: &[u8]) -> Vec<u8> {
+        if self.is_empty() {
+            return data.to_vec();
+        }
+        let mut s = Scrubber::new(self.clone());
+        let mut out = s.push(data);
+        out.extend(s.finish());
+        out
+    }
+
+    /// `text` scrubbed whole. A replacement keeps valid UTF-8 valid unless a
+    /// value is not itself UTF-8 and matched inside a character; such bytes
+    /// are then shown as U+FFFD.
+    pub fn scrub_str(self: &Arc<Self>, text: &str) -> String {
+        if self.is_empty() {
+            return text.to_string();
+        }
+        let out = self.scrub_bytes(text.as_bytes());
+        String::from_utf8(out)
+            .unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    }
+
+    /// Scrub `text` in place.
+    pub fn scrub_in_place(self: &Arc<Self>, text: &mut String) {
+        if !self.is_empty() {
+            *text = self.scrub_str(text);
+        }
     }
 
     /// The longest value in `data` starting at `data[0]`, if any.
@@ -365,5 +408,25 @@ mod tests {
         let (out, n) = scrub_chunks(&[], &["anything ", "at all"]);
         assert_eq!(out, "anything at all");
         assert_eq!(n, 0);
+    }
+
+    /// F14: `file.read`'s view keeps a value of 16 bytes or more, and a
+    /// shorter one only when it looks random.
+    #[test]
+    fn the_file_read_view_drops_short_plain_values() {
+        assert!(!kept_for_file_read(b"postgres"));
+        assert!(!kept_for_file_read(b"fifteen-bytes-x"));
+        assert!(kept_for_file_read(b"sixteen-bytes-xx"));
+        assert!(!kept_for_file_read(b"\xff\xfe\xfd\xfc\xfb\xfa"));
+    }
+
+    #[test]
+    fn scrubbing_a_whole_text_catches_a_value_at_its_end() {
+        let set = SecretSet::new(["hunter22"]).unwrap();
+        assert_eq!(set.scrub_str("pw hunter22"), "pw <redacted>");
+        assert_eq!(set.redactions(), 1);
+        let mut s = String::from("no match");
+        set.scrub_in_place(&mut s);
+        assert_eq!(s, "no match");
     }
 }

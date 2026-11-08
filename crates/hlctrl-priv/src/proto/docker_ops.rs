@@ -792,6 +792,12 @@ pub struct ContainerDetail {
     /// string passed [`DETAIL_VALUE_MAX`]. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// health output, label values and mount sources; or, when the set
+    /// could not be established, how many of those were withheld whole.
+    /// Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
 }
 
 /// `.State`, and `.RestartCount`.
@@ -924,6 +930,10 @@ pub struct LogsResult {
     /// bytes were streamed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// streamed output. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1036,7 +1046,7 @@ pub struct ExecResult {
     pub redactions: u32,
 }
 
-fn is_zero(n: &u32) -> bool {
+pub(crate) fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
@@ -1045,6 +1055,10 @@ fn is_zero(n: &u32) -> bool {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ExitResult {
     pub exit_code: i32,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// streamed output. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1671,6 +1685,10 @@ pub struct ConfigReport {
     /// Where the baseline the report judged with came from.
     #[serde(default)]
     pub baseline: BaselineSource,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in
+    /// `error`, the paths and the items. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
 }
 
 /// One out-of-scope item of a `compose.config` render.

@@ -66,6 +66,7 @@ methods! {
     SecretCopy => "secret.copy",
     SecretList => "secret.list",
     SecretDelete => "secret.delete",
+    SecretScrub => "secret.scrub",
     // §11.6
     ZfsPools => "zfs.pools",
     ZfsList => "zfs.list",
@@ -152,6 +153,7 @@ impl Method {
             | Method::FileRead
             | Method::SecretEnvKeys
             | Method::SecretList
+            | Method::SecretScrub
             | Method::ZfsPools
             | Method::ZfsList
             | Method::ZfsSnapshots
@@ -251,6 +253,7 @@ impl Method {
             | Method::SecretCopy
             | Method::SecretList
             | Method::SecretDelete
+            | Method::SecretScrub
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate

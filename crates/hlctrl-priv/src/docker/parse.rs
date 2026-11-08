@@ -808,6 +808,7 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
     });
 
     Ok(ContainerDetail {
+        redactions: 0,
         id: l.id,
         name: l.name.strip_prefix('/').unwrap_or(&l.name).to_string(),
         image_ref: l.config_image,

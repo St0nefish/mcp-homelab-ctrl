@@ -67,8 +67,51 @@ pub async fn read_file(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Resul
         owner: model::stat_owner(&read.stat),
         group: model::stat_group(&read.stat),
         mode: model::mode_string(read.stat.mode),
+        redactions: read.redactions,
         content,
     })
+}
+
+/// The rule id of a write refused because the file's read was scrubbed of
+/// a secret value: the content a write would be computed from holds
+/// `<redacted>` where the file holds the secret.
+pub const SCRUBBED_FILE_RULE: &str = "scrubbed_file";
+
+/// [`read_file`] for a read a write is computed from: the content must be
+/// the file's own. A read the helper scrubbed of any secret value
+/// (`redactions > 0`) is refused, so an edit, a whole write, a rename's copy
+/// or a secret wiring can never write the placeholder over the secret.
+///
+/// # Errors
+///
+/// As [`read_file`]; [`HlError::Denied`] with rule [`SCRUBBED_FILE_RULE`].
+pub async fn read_write_base(
+    runner: &dyn SshRunner,
+    resolved: &ResolvedFile,
+) -> Result<ReadResult> {
+    let read = read_file(runner, resolved).await?;
+    refuse_scrubbed(resolved, &read)?;
+    Ok(read)
+}
+
+/// `denied` ([`SCRUBBED_FILE_RULE`]) for a read that was scrubbed.
+///
+/// # Errors
+///
+/// As above, when `read.redactions > 0`.
+pub fn refuse_scrubbed(resolved: &ResolvedFile, read: &ReadResult) -> Result<()> {
+    if read.redactions == 0 {
+        return Ok(());
+    }
+    Err(HlError::denied_by(
+        SCRUBBED_FILE_RULE,
+        format!(
+            "{} holds a secret value ({} occurrence(s) scrubbed from its read), so the file tools \
+             cannot write it: move the value into the project's secrets/ and deliver it with \
+             homelab_secret_wire",
+            resolved.path, read.redactions
+        ),
+    ))
 }
 
 /// `result` as it may be shown to a caller of `resolved`.
@@ -183,6 +226,7 @@ mod tests {
             owner: "o".into(),
             group: "g".into(),
             mode: "0644".into(),
+            redactions: 0,
         }
     }
 
