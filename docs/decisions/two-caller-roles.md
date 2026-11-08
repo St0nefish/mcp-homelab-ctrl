@@ -356,38 +356,39 @@ shared:                        # one "typically allowed" set: the admin isn't as
 ## Secrets
 
 The rule for every role: **no tool returns a secret value.** The admin does full secret
-administration without seeing one. Public material is readable. Today:
+administration without seeing one. Public material is readable. Commits C9 to C12 and
+S13 of the server plan (`two-caller-roles-server-plan.md`) built this; today:
 
-- **Nothing scrubs values compose interpolated.** The `secrets_interpolation` refusal stands
-  in for that.
-- **The only value scrub covers exec and oneshot output** (`exec/scrub.rs` `SecretSet`).
-- **`homelab_logs` and the `compose.run` stdout are unscrubbed.**
-- **The filename floor blocks public material:** `*.pem` certs, `id_*.pub`.
-- **The controller's copy of the floor list matches case-sensitively,** while the helper's
-  does not.
-
-Planned:
-
-1. **One exact-match scrub over all tool output:** logs, compose run output, the
-   `compose.config` errors and `host_paths`, inspect (env, health, labels) and file reads.
-   Its values come from:
-   - `secrets/**`;
-   - the values of env vars assigned in `secrets/*.env`;
-   - the values compose interpolates from `secrets/.env`.
-
-   Once it exists, `secrets_interpolation` stops being a refusal for both roles (Q11).
-   The scrub stays best effort against re-encoded output; the real guarantee is that no
-   tool has a read path for a value.
-2. **Content sniffing replaces filename rules:** a file holding a `PRIVATE KEY` block is
-   secret, and certs and `.pub` files are readable. `acme.json` stays secret. This also
-   fixes the case drift between the helper and the controller.
-3. **Secret admin without values:**
-   - `homelab_secret_list` gains value length, mode/owner and kind. Whether to add a hash
-     prefix or fingerprint is still to decide.
-   - A new `secret.delete`, for a whole file or one env key, taken with a snapshot.
-   - `homelab_secret_set` from `op://` gains a dry run that returns only the length.
-   - An env-wiring op writes `X_FILE` or an `env_file` entry, so a value is never
-     interpolated into a compose file.
+- **One exact-match scrub over every tool output (C9):** the helper's `ops/scrub.rs`
+  `Secrets` builds the set in one place and applies it to logs (Loki lines through the
+  `secret.scrub` op), exec and one-shot output, compose run output, the `compose.config`
+  errors and `host_paths`, inspect and file reads. Its values are the content of every
+  file under a project's `secrets/`, the value of every assignment in a `secrets/` file
+  that parses as dotenv, and a container's own values of the env names those files
+  assign. An op on a project uses that project's set; an op outside every project, the
+  node-wide set. A set that cannot be built refuses the op rather than answer
+  unscrubbed. The scrub is best effort against re-encoded output; the guarantee is that
+  no tool has a read path for a value. A scrubbed read cannot be the base of a write
+  (`scrubbed_file`).
+- **Interpolation from the project's own `secrets/` is allowed (C10):** an `include`
+  `env_file` or `--env-file` there is rule `secrets_source`, for both roles, since the
+  scrub covers the values it supplies. Interpolating from another directory's `secrets/`
+  stays refused for every caller (`secrets_interpolation`): those values are outside the
+  project's scrub set.
+- **Private keys are found by content (C11):** a file holding a `PRIVATE KEY` block is
+  refused `secret_content`; certificates (`*.pem` without a key) and `id_*.pub` are
+  readable. The name floor keeps `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`,
+  `*.keystore`, `*.p12`, `*.pfx` and `id_*` other than `.pub`. The helper's
+  `hlctrl_priv::floor` is the one list, case-insensitive, and the controller calls it.
+- **Secret admin without values (C12, S13):**
+  - `homelab_secret_list` returns kind, size, mode, owner, group and value lengths
+    (per key for an env file), never content.
+  - `homelab_secret_delete` deletes a whole file or one env key, after a `pre-`
+    snapshot (trigger `secret_delete` for an admin).
+  - `homelab_secret_check` resolves an `op://` reference and reports what it is, without
+    writing: the dry run before `homelab_secret_set`.
+  - `homelab_secret_wire` writes an `X_FILE` or `env_file` entry into a service, so a
+    value is never interpolated into a compose file.
 
 ## Tenant exec into a privileged container
 
