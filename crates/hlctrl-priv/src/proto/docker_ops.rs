@@ -1292,6 +1292,45 @@ pub struct NetworkMember {
     pub ipv4: Option<String>,
 }
 
+/// `docker.network_remove`: remove one network docker lists, by the id the
+/// helper resolved, once nothing is attached to it.
+pub struct DockerNetworkRemove;
+
+impl Op for DockerNetworkRemove {
+    const METHOD: Method = Method::DockerNetworkRemove;
+    type Params = NetworkRemoveParams;
+    type Result = NetworkRemoveResult;
+}
+
+/// The networks docker itself maintains, which `docker.network_remove`
+/// never removes.
+pub const BUILTIN_NETWORKS: &[&str] = &["bridge", "host", "none", "ingress", "docker_gwbridge"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRemoveParams {
+    /// A lookup key into `docker network ls`.
+    pub name: super::role::NetworkName,
+    /// When given, the network's `com.docker.compose.project` label must
+    /// name this project (`conflict`, reason `project_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_project: Option<ProjectName>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkRemoveResult {
+    pub name: String,
+    /// The full id removed.
+    pub id: String,
+    /// The network's compose project label, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// `docker.volumes`: the volumes compose created for a project (labelled
 /// `com.docker.compose.project=<project>`), by name. A read: nothing is
 /// deleted. A tenant only for its own projects (`tenant_scope`).

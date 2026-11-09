@@ -254,6 +254,66 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `docker.network_remove` against `networks`, as the helper
+    /// judges: a built-in is `denied` (`builtin_network`), an unknown name
+    /// `not_found`, a label other than `expect_project` `conflict`
+    /// (`project_mismatch`), a tenant outside the label's project `denied`
+    /// (`tenant_scope`), a network with members `conflict` (`in_use`, with
+    /// `containers`). The calls are recorded; nothing is removed from the
+    /// list.
+    pub fn with_network_remove(
+        &self,
+        networks: Vec<hlctrl_priv::proto::docker_ops::NetworkRow>,
+    ) -> &Self {
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::docker_ops::{
+            BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveResult,
+        };
+        use hlctrl_priv::proto::types::ProjectName;
+        self.on::<DockerNetworkRemove, _>(move |p| {
+            let name = p.name.as_str();
+            if BUILTIN_NETWORKS.contains(&name) {
+                return Err(HelperError::new(ErrorKind::Denied, "built-in network")
+                    .with("rule", hlctrl_priv::ops::docker::BUILTIN_NETWORK)
+                    .with("target", name));
+            }
+            let row = networks.iter().find(|n| n.name == name).ok_or_else(|| {
+                HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("network {name:?} does not exist"),
+                )
+                .with("target", name)
+            })?;
+            let project = row.compose_project();
+            if let Some(expect) = &p.expect_project
+                && project != Some(expect.as_str())
+            {
+                return Err(HelperError::new(ErrorKind::Conflict, "project mismatch")
+                    .with("reason", "project_mismatch")
+                    .with("target", name));
+            }
+            let held = project
+                .and_then(|l| ProjectName::parse(l).ok())
+                .is_some_and(|l| role_holds(&p.role, &l));
+            if !held && !matches!(p.role, hlctrl_priv::proto::role::Role::Admin) {
+                return Err(tenant_scope(name));
+            }
+            if !row.members.is_empty() {
+                let containers: Vec<&str> =
+                    row.members.iter().map(|m| m.container.as_str()).collect();
+                return Err(HelperError::new(ErrorKind::Conflict, "in use")
+                    .with("reason", "in_use")
+                    .with("target", name)
+                    .with("containers", containers));
+            }
+            Ok(NetworkRemoveResult {
+                name: row.name.clone(),
+                id: row.id.clone(),
+                project: project.map(str::to_string),
+            })
+        })
+    }
+
     /// Answer `docker.volumes` from `volumes` (project, volume name): the
     /// asked project's, for the admin or a tenant holding it.
     pub fn with_volumes(&self, volumes: &[(&str, &str)]) -> &Self {
@@ -1390,6 +1450,69 @@ mod tests {
         let calls = h.calls_of(Method::DockerContainerLabels);
         assert_eq!(calls[1].params["include_stopped"], true);
         assert_eq!(calls[1].params["project"], "web");
+    }
+
+    /// `docker_network_remove` sends the name, the expected project and the
+    /// role; the fake refuses as the helper does.
+    #[tokio::test]
+    async fn network_remove_is_judged_as_the_helper_judges() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{NetworkMember, NetworkRow};
+        use hlctrl_priv::proto::role::NetworkName;
+        use hlctrl_priv::proto::types::ProjectName;
+        let label = |p: &str| BTreeMap::from([("com.docker.compose.project".into(), p.into())]);
+        let h = FakeHelper::new();
+        h.with_network_remove(vec![
+            NetworkRow {
+                name: "net-web".into(),
+                id: "1".repeat(64),
+                labels: label("web"),
+                ..NetworkRow::default()
+            },
+            NetworkRow {
+                name: "net-busy".into(),
+                labels: label("web"),
+                members: vec![NetworkMember {
+                    container: "web-1".into(),
+                    ipv4: None,
+                }],
+                ..NetworkRow::default()
+            },
+        ]);
+        let c = h.priv_client("box4", "hlctrl");
+        let n = |s: &str| NetworkName::parse(s).unwrap();
+        let web = ProjectName::parse("web").unwrap();
+        let other = ProjectName::parse("other").unwrap();
+        let done = c
+            .docker_network_remove(&n("net-web"), Some(&web), &tenant_of("web"))
+            .await
+            .unwrap();
+        assert_eq!(done.project.as_deref(), Some("web"));
+        let calls = h.calls_of(Method::DockerNetworkRemove);
+        assert_eq!(calls[0].params["expect_project"], "web");
+        for (name, expect, role, what) in [
+            ("bridge", None, Role::Admin, "denied"),
+            ("net-gone", None, Role::Admin, "not_found"),
+            ("net-web", Some(&other), Role::Admin, "conflict"),
+            ("net-web", None, tenant_of("other"), "denied"),
+            ("net-busy", None, Role::Admin, "conflict"),
+        ] {
+            let err = c
+                .docker_network_remove(&n(name), expect, &role)
+                .await
+                .unwrap_err();
+            let code = match err {
+                crate::HlError::Denied { .. } => "denied",
+                crate::HlError::NotFound { .. } => "not_found",
+                crate::HlError::Helper { error, .. }
+                    if error.kind == hlctrl_priv::proto::ErrorKind::Conflict =>
+                {
+                    "conflict"
+                }
+                e => panic!("{name}: {e:?}"),
+            };
+            assert_eq!(code, what, "{name}");
+        }
     }
 
     #[tokio::test]

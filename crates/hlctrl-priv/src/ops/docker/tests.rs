@@ -6812,3 +6812,133 @@ fn docker_container_labels_refuses_other_labels_and_scopes_a_tenant() {
     );
     assert_eq!(ok(&r)["containers"][0]["container"], "web-1");
 }
+
+// ---------------------------------------------------------------------------
+// docker.network_remove
+// ---------------------------------------------------------------------------
+
+/// `net-old` (project `web`, `members` attached) and `net-free` (no
+/// label, nothing attached), both with 64-hex ids.
+fn removable_fixture(fx: &Fx, members: &str) {
+    std::fs::write(fx.path("fx/network_ls.out"), "\"net-old\"\n\"net-free\"\n").unwrap();
+    std::fs::write(
+        fx.path("fx/networks.out"),
+        format!(
+            concat!(
+                r#"{{"name":"net-old","id":"{a}","driver":"bridge","internal":true,"ipam":[],"labels":{{"com.docker.compose.project":"web"}},"containers":{{{members}}}}}"#,
+                "\n",
+                r#"{{"name":"net-free","id":"{b}","driver":"bridge","internal":false,"ipam":[],"labels":null,"containers":{{}}}}"#,
+                "\n"
+            ),
+            a = id('c'),
+            b = id('d'),
+            members = members,
+        ),
+    )
+    .unwrap();
+}
+
+fn rm_runs(fx: &Fx) -> Vec<Run> {
+    fx.runs()
+        .into_iter()
+        .filter(|r| r.argv.get(1).map(String::as_str) == Some("rm"))
+        .collect()
+}
+
+#[test]
+fn network_remove_removes_a_resolved_network_by_its_id() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    removable_fixture(&fx, "");
+    let r = fx.call(
+        "docker.network_remove",
+        json!({"name": "net-old", "expect_project": "web"}),
+    );
+    assert_eq!(
+        ok(&r),
+        &json!({"name": "net-old", "id": id('c'), "project": "web"})
+    );
+    let rm = rm_runs(&fx);
+    assert_eq!(rm.len(), 1);
+    assert_eq!(rm[0].argv, ["network", "rm", "--", &id('c')]);
+}
+
+#[test]
+fn network_remove_refuses_builtins_unknown_names_and_attached_networks() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    removable_fixture(&fx, r#""c1":{"Name":"web-1","IPv4Address":""}"#);
+    for builtin in ["bridge", "host", "none", "ingress", "docker_gwbridge"] {
+        let r = fx.call("docker.network_remove", json!({"name": builtin}));
+        assert_eq!(r["error"]["data"]["rule"], "builtin_network", "{builtin}");
+    }
+    assert!(
+        fx.runs().is_empty(),
+        "a built-in is refused before docker runs"
+    );
+
+    let r = fx.call("docker.network_remove", json!({"name": "net-gone"}));
+    assert_eq!(err_kind(&r), "not_found");
+    for bad in ["net-*", "-x", ""] {
+        let r = fx.call("docker.network_remove", json!({"name": bad}));
+        assert_eq!(err_kind(&r), "schema", "{bad}");
+    }
+
+    let r = fx.call("docker.network_remove", json!({"name": "net-old"}));
+    assert_eq!(err_kind(&r), "conflict");
+    assert_eq!(r["error"]["data"]["reason"], "in_use");
+    assert_eq!(r["error"]["data"]["containers"], json!(["web-1"]));
+
+    let r = fx.call(
+        "docker.network_remove",
+        json!({"name": "net-old", "expect_project": "other"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "project_mismatch");
+    let r = fx.call(
+        "docker.network_remove",
+        json!({"name": "net-free", "expect_project": "web"}),
+    );
+    assert_eq!(r["error"]["data"]["reason"], "project_mismatch");
+    assert!(rm_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn network_remove_scopes_a_tenant_to_its_projects_networks() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    removable_fixture(&fx, "");
+    for name in ["net-old", "net-free"] {
+        let r = fx.call_as(
+            "docker.network_remove",
+            json!({"name": name}),
+            &tenant(&["other"], false),
+        );
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{name}");
+    }
+    assert!(rm_runs(&fx).is_empty());
+    let r = fx.call_as(
+        "docker.network_remove",
+        json!({"name": "net-old"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(ok(&r)["id"], id('c'));
+}
+
+#[test]
+fn network_remove_reports_endpoints_docker_found() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    removable_fixture(&fx, "");
+    std::fs::write(fx.path("fx/network_rm.fail"), "").unwrap();
+    let r = fx.call("docker.network_remove", json!({"name": "net-free"}));
+    assert_eq!(err_kind(&r), "conflict");
+    assert_eq!(r["error"]["data"]["reason"], "in_use");
+}

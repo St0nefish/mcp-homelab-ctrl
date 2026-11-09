@@ -491,6 +491,21 @@ pub fn container_labels(
     parse::container_labels(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
+/// `docker network rm -- <id>`, of an id `docker network inspect` printed.
+/// The captured run is returned whatever its exit, for the op to classify.
+///
+/// # Errors
+///
+/// `unavailable`, or a spawn or limit failure.
+pub fn network_rm(programs: &Programs, id: &args::NetworkId) -> Result<Captured, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["network", "rm"])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    capture(&c)
+}
+
 /// `docker image inspect` of one image: `None` when the node has no image
 /// of that name.
 ///

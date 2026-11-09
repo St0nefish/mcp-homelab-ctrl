@@ -465,6 +465,10 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   like every other docker call; they need no privilege beyond it. `docker.networks` is the
   admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
   container's other labels or env.
+- `docker.network_remove` is `docker network rm -- <id>` of a network the helper resolved
+  from `docker network ls`, run as root like the other docker calls, under the labelled
+  project's lock; nothing beyond that privilege. Docker's own networks and any network with
+  a container attached are refused.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from

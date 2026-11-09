@@ -1426,6 +1426,32 @@ impl PrivClient {
         )
         .await
     }
+
+    /// `docker.network_remove`: remove network `name` once nothing is
+    /// attached; with `expect_project`, only when its compose project label
+    /// names that project. A tenant only a network one of its projects
+    /// labels.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found`; `denied` (`builtin_network`,
+    /// `tenant_scope`); `conflict` (reason `in_use` with `containers`,
+    /// `project_mismatch`, `changed`); `locked`.
+    pub async fn docker_network_remove(
+        &self,
+        name: &proto::role::NetworkName,
+        expect_project: Option<&ProjectName>,
+        role: &Role,
+    ) -> Result<proto::docker_ops::NetworkRemoveResult, HlError> {
+        self.call::<proto::docker_ops::DockerNetworkRemove>(
+            &proto::docker_ops::NetworkRemoveParams {
+                name: name.clone(),
+                expect_project: expect_project.cloned(),
+                role: role.clone(),
+            },
+        )
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------
