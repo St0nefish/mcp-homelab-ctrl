@@ -42,9 +42,9 @@ use crate::files::target::{
     FileSelector, ResolvedFile, check_path_in_secret_area, resolve_matched,
 };
 use crate::files::validate::validate_compose_shared;
+use crate::files::yaml_edit::{self, Change, Doc, Form, Mismatch, check_layout, render, spaces};
 use crate::fs::guard::Operation;
 use crate::inventory::Inventory;
-use crate::line::strip_line_ending;
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
@@ -195,173 +195,6 @@ fn by_hand(why: impl std::fmt::Display) -> HlError {
     ))
 }
 
-/// How a mapping key's value is written on its own line.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Form {
-    /// Nothing after the `:` (a comment aside): a block below, or null.
-    Block,
-    /// `{` or `[`.
-    Flow,
-    /// A plain or quoted scalar on the line, before any ` #` comment: its
-    /// byte range in the line.
-    Scalar(usize, usize),
-    /// `|` or `>`.
-    BlockScalar,
-}
-
-/// One `key: ...` line: the key as written (quotes removed) and its form.
-struct KeyLine<'a> {
-    key: &'a str,
-    form: Form,
-}
-
-/// The `key:` that starts `body` after `indent` spaces, if any.
-fn key_line(body: &str, indent: usize) -> Option<KeyLine<'_>> {
-    let rest = body.get(indent..)?;
-    if rest.starts_with('-') && (rest.len() == 1 || rest[1..].starts_with(' ')) {
-        return None;
-    }
-    let (key, after) = match rest.chars().next()? {
-        q @ ('"' | '\'') => {
-            let close = rest[1..].find(q)? + 1;
-            let key = &rest[1..close];
-            (key, rest.get(close + 1..)?.strip_prefix(':')?)
-        }
-        _ => {
-            let colon = rest
-                .char_indices()
-                .find(|&(i, c)| c == ':' && rest[i + 1..].chars().next().is_none_or(|n| n == ' '))?
-                .0;
-            (&rest[..colon], &rest[colon + 1..])
-        }
-    };
-    if key.is_empty() || key.contains(" #") {
-        return None;
-    }
-    let value_start = body.len() - after.len();
-    let lead = after.len() - after.trim_start_matches(' ').len();
-    let v = &after[lead..];
-    let form = if v.is_empty() || v.starts_with('#') {
-        Form::Block
-    } else if v.starts_with(['{', '[']) {
-        Form::Flow
-    } else if v.starts_with(['|', '>']) {
-        Form::BlockScalar
-    } else {
-        let end = v.find(" #").unwrap_or(v.len());
-        let end = v[..end].trim_end_matches(' ').len();
-        Form::Scalar(value_start + lead, value_start + lead + end)
-    };
-    Some(KeyLine { key, form })
-}
-
-/// The file as lines, each with its line ending, and the analysis helpers.
-struct Doc<'a> {
-    raw: Vec<&'a str>,
-    eol: &'static str,
-}
-
-impl<'a> Doc<'a> {
-    fn new(text: &'a str) -> Self {
-        Doc {
-            raw: text.split_inclusive('\n').collect(),
-            eol: if text.contains("\r\n") { "\r\n" } else { "\n" },
-        }
-    }
-
-    fn body(&self, i: usize) -> &'a str {
-        strip_line_ending(self.raw[i])
-    }
-
-    fn indent(&self, i: usize) -> usize {
-        let b = self.body(i);
-        b.len() - b.trim_start_matches(' ').len()
-    }
-
-    /// Blank or a comment: no content.
-    fn noise(&self, i: usize) -> bool {
-        let b = self.body(i).trim_start_matches(' ');
-        b.is_empty() || b.starts_with('#')
-    }
-
-    /// The end (exclusive, just past its last content line) of the block of
-    /// the key on line `start` at `indent`: the lines below it that are
-    /// indented further, or at the same indent and a sequence item.
-    fn block_end(&self, start: usize, indent: usize) -> usize {
-        let mut end = start + 1;
-        for i in start + 1..self.raw.len() {
-            if self.noise(i) {
-                continue;
-            }
-            let ind = self.indent(i);
-            let item = self.body(i)[ind..].starts_with("- ") || &self.body(i)[ind..] == "-";
-            if ind > indent || (ind == indent && item) {
-                end = i + 1;
-            } else {
-                break;
-            }
-        }
-        end
-    }
-
-    /// The first content line in `start + 1 .. end`.
-    fn first_content(&self, start: usize, end: usize) -> Option<usize> {
-        (start + 1..end).find(|&i| !self.noise(i))
-    }
-
-    /// The child keys of the block `start .. end`: their indent and lines.
-    fn children(&self, start: usize, end: usize) -> Option<(usize, Vec<usize>)> {
-        let first = self.first_content(start, end)?;
-        let ind = self.indent(first);
-        let lines = (first..end)
-            .filter(|&i| !self.noise(i) && self.indent(i) == ind)
-            .filter(|&i| key_line(self.body(i), ind).is_some())
-            .collect();
-        Some((ind, lines))
-    }
-
-    fn find_key(&self, lines: &[usize], indent: usize, key: &str) -> Option<(usize, Form)> {
-        lines.iter().find_map(|&i| {
-            let k = key_line(self.body(i), indent)?;
-            (k.key == key).then_some((i, k.form))
-        })
-    }
-}
-
-/// One change to the line list: `lines` inserted before line `at`, or line
-/// `at` replaced by them.
-struct Change {
-    at: usize,
-    replace: bool,
-    lines: Vec<String>,
-    /// Among changes at one position, the order the inserted lines end up
-    /// in (lower first).
-    order: u8,
-}
-
-fn spaces(n: usize) -> String {
-    " ".repeat(n)
-}
-
-/// The lines of `doc` with `changes` applied, every line ending kept and a
-/// line followed by inserted lines given one if it had none.
-fn render(doc: &Doc<'_>, mut changes: Vec<Change>) -> String {
-    let mut lines: Vec<String> = doc.raw.iter().map(|l| (*l).to_string()).collect();
-    changes.sort_by(|a, b| b.at.cmp(&a.at).then(b.order.cmp(&a.order)));
-    for c in changes {
-        let new: Vec<String> = c.lines.into_iter().map(|l| l + doc.eol).collect();
-        if c.replace {
-            lines.splice(c.at..=c.at, new);
-        } else {
-            if c.at > 0 && !lines[c.at - 1].ends_with('\n') {
-                lines[c.at - 1].push_str(doc.eol);
-            }
-            lines.splice(c.at..c.at, new);
-        }
-    }
-    lines.concat()
-}
-
 /// A path value naming `./secrets/<name>` (with or without `./`).
 fn names_secret_path(v: &str, name: &str) -> bool {
     let v = v.strip_prefix("./").unwrap_or(v);
@@ -423,18 +256,22 @@ pub fn plan_wiring(
     }
 
     let doc = Doc::new(before);
-    check_layout(&doc)?;
+    check_layout(&doc).map_err(by_hand)?;
     let changes = text_changes(&doc, &service, wiring, &need)?;
     let after = render(&doc, changes);
 
     // The result must be the original plus exactly the intended additions.
     let expected = with_additions(parsed, &service, wiring, &need)?;
-    let got: Value = serde_yaml_ng::from_str(&after)
-        .map_err(|e| by_hand(format!("the edited file would not parse ({e})")))?;
-    if got != expected || hlctrl_priv::yaml_guard::find_anchor_or_alias(&after).is_some() {
-        return Err(by_hand(
-            "the edit would change more than the wiring (an unusual layout)",
-        ));
+    match yaml_edit::verify(&after, &expected) {
+        Ok(()) => {}
+        Err(Mismatch::Unparsable(e)) => {
+            return Err(by_hand(format!("the edited file would not parse ({e})")));
+        }
+        Err(Mismatch::Differs) => {
+            return Err(by_hand(
+                "the edit would change more than the wiring (an unusual layout)",
+            ));
+        }
     }
     Ok(WirePlan {
         service,
@@ -562,27 +399,6 @@ fn env_entries(svc: &Value, var: &str, file_var: &str) -> Result<(bool, Option<S
     }
 }
 
-/// Refuse what the text edit does not handle anywhere in the file: several
-/// documents and tab indentation.
-fn check_layout(doc: &Doc<'_>) -> Result<()> {
-    let mut content = false;
-    for i in 0..doc.raw.len() {
-        let b = doc.body(i);
-        let lead = &b[..b.len() - b.trim_start_matches([' ', '\t']).len()];
-        if lead.contains('\t') {
-            return Err(by_hand(format!("line {} is indented with a tab", i + 1)));
-        }
-        let marker = b == "---" || b.starts_with("--- ") || b == "...";
-        if marker && (content || b == "...") {
-            return Err(by_hand("it holds several YAML documents"));
-        }
-        if !doc.noise(i) && !marker {
-            content = true;
-        }
-    }
-    Ok(())
-}
-
 /// The lines to insert for `need`.
 fn text_changes(
     doc: &Doc<'_>,
@@ -590,9 +406,7 @@ fn text_changes(
     wiring: &Wiring,
     need: &Needs,
 ) -> Result<Vec<Change>> {
-    let top: Vec<usize> = (0..doc.raw.len())
-        .filter(|&i| !doc.noise(i) && doc.indent(i) == 0)
-        .collect();
+    let top = doc.top_level();
     let (svcs_line, form) = doc
         .find_key(&top, 0, "services")
         .ok_or_else(|| by_hand("`services` is not a top-level key line"))?;
@@ -625,28 +439,23 @@ fn text_changes(
         |changes: &mut Vec<Change>, key: &str, item: String, order: &mut u8| -> Result<()> {
             match doc.find_key(&keys, body_indent, key) {
                 None => {
-                    changes.push(Change {
-                        at: body_end,
-                        replace: false,
-                        lines: vec![
+                    changes.push(Change::insert(
+                        body_end,
+                        vec![
                             format!("{}{key}:", spaces(body_indent)),
                             format!("{}- {item}", spaces(item_indent)),
                         ],
-                        order: NEW_KEY + *order,
-                    });
+                        NEW_KEY + *order,
+                    ));
                     *order += 1;
                 }
                 Some((line, Form::Block)) => {
-                    let end = doc.block_end(line, body_indent);
-                    let ind = doc
-                        .first_content(line, end)
-                        .map_or(item_indent, |first| doc.indent(first));
-                    changes.push(Change {
-                        at: end,
-                        replace: false,
-                        lines: vec![format!("{}- {item}", spaces(ind))],
-                        order: *order,
-                    });
+                    let ind = doc.child_indent(line, item_indent);
+                    changes.push(doc.append_to_block(
+                        line,
+                        vec![format!("{}- {item}", spaces(ind))],
+                        *order,
+                    ));
                     *order += 1;
                 }
                 Some((line, Form::Scalar(s, e))) if key == "env_file" => {
@@ -657,16 +466,15 @@ fn text_changes(
                     } else {
                         format!("{}{key}: {comment}", spaces(body_indent))
                     };
-                    changes.push(Change {
-                        at: line,
-                        replace: true,
-                        lines: vec![
+                    changes.push(Change::replace(
+                        line,
+                        vec![
                             head,
                             format!("{}- {}", spaces(item_indent), &body[s..e]),
                             format!("{}- {item}", spaces(item_indent)),
                         ],
-                        order: *order,
-                    });
+                        *order,
+                    ));
                     *order += 1;
                 }
                 Some(_) => {
@@ -696,32 +504,26 @@ fn text_changes(
                 let target = format!("/run/secrets/{name}");
                 match doc.find_key(&keys, body_indent, "environment") {
                     None => {
-                        changes.push(Change {
-                            at: body_end,
-                            replace: false,
-                            lines: vec![
+                        changes.push(Change::insert(
+                            body_end,
+                            vec![
                                 format!("{}environment:", spaces(body_indent)),
                                 format!("{}{var}_FILE: {target}", spaces(item_indent)),
                             ],
-                            order: NEW_KEY + order,
-                        });
+                            NEW_KEY + order,
+                        ));
                     }
                     Some((line, Form::Block)) => {
                         let end = doc.block_end(line, body_indent);
                         let first = doc.first_content(line, end);
-                        let ind = first.map_or(item_indent, |f| doc.indent(f));
+                        let ind = doc.child_indent(line, item_indent);
                         let list = first.is_some_and(|f| doc.body(f)[ind..].starts_with('-'));
                         let entry = if list {
                             format!("{}- {var}_FILE={target}", spaces(ind))
                         } else {
                             format!("{}{var}_FILE: {target}", spaces(ind))
                         };
-                        changes.push(Change {
-                            at: end,
-                            replace: false,
-                            lines: vec![entry],
-                            order,
-                        });
+                        changes.push(doc.append_to_block(line, vec![entry], order));
                     }
                     Some(_) => {
                         return Err(by_hand("the service's environment is not in block style"));
@@ -737,25 +539,18 @@ fn text_changes(
                     None => {
                         let mut lines = vec!["secrets:".to_string()];
                         lines.extend(def);
-                        changes.push(Change {
-                            at: doc.raw.len(),
-                            replace: false,
-                            lines,
-                            order: u8::MAX,
-                        });
+                        changes.push(Change::insert(doc.len(), lines, u8::MAX));
                     }
                     Some((line, Form::Block)) => {
-                        let end = doc.block_end(line, 0);
-                        let ind = doc.first_content(line, end).map_or(unit, |f| doc.indent(f));
-                        changes.push(Change {
-                            at: end,
-                            replace: false,
-                            lines: vec![
+                        let ind = doc.child_indent(line, unit);
+                        changes.push(doc.append_to_block(
+                            line,
+                            vec![
                                 format!("{}{}:", spaces(ind), scalar(name)),
                                 format!("{}file: ./{SECRETS_DIR}/{name}", spaces(ind + unit)),
                             ],
-                            order: u8::MAX,
-                        });
+                            u8::MAX,
+                        ));
                     }
                     Some(_) => {
                         return Err(by_hand("the top-level secrets is not in block style"));

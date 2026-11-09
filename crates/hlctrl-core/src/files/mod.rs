@@ -43,6 +43,9 @@
 //! - `wire` — deliver a secret to a compose service by a textual edit of the
 //!   compose file (`env_file`, or `secrets:` with a `*_FILE` variable), so no
 //!   value is written into it or interpolated.
+//! - `yaml_edit` — the textual block-YAML editor the compose edits share:
+//!   line analysis, insert/replace/remove changes, and the check that the
+//!   result parses to exactly the intended change.
 
 pub mod apply;
 pub mod attrs;
@@ -61,3 +64,4 @@ pub mod target;
 pub(crate) mod testing;
 pub mod validate;
 pub mod wire;
+pub mod yaml_edit;
