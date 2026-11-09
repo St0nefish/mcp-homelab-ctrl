@@ -608,6 +608,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -622,6 +623,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -636,6 +638,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
