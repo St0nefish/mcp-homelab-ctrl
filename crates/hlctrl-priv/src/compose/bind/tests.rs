@@ -2964,16 +2964,47 @@ fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
     run_table(&env, &fs, &held(Mode::Rw, "other"), &elsewhere);
 }
 
-/// An allowance's fields apply as a union of `all` and the service's own
-/// entry: `secret_mounts` on a service's entry widens the mounts `all.binds`
-/// admit for that service too.
+/// `secret_mounts` widens only the mounts its own entry's `binds` admit:
+/// on a service's entry it does not widen what `all.binds` admits for that
+/// service, and on the entry that also grants the bind it does.
 #[test]
-fn secret_mounts_applies_to_the_binds_of_every_field_that_applies() {
-    let a = allowance(
+fn secret_mounts_widens_only_the_binds_of_its_own_entry() {
+    let split = allowance(
         binds(vec![rw("/pool1")]),
         vec![(
             "kopia",
             AllowanceFields {
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+        )],
+    );
+    let rows = vec![
+        case(
+            "kopia binds /pool1 ro, split",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "app binds /pool1 rw, split",
+            APP,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+    ];
+    run_table(&Env::web(), &fs(), &split, &rows);
+
+    let own = allowance(
+        AllowanceFields::default(),
+        vec![(
+            "kopia",
+            AllowanceFields {
+                binds: vec![rw("/pool1")],
                 secret_mounts: true,
                 ..AllowanceFields::default()
             },
@@ -3015,7 +3046,7 @@ fn secret_mounts_applies_to_the_binds_of_every_field_that_applies() {
             tenants_refused("floor:secret_dir"),
         ),
     ];
-    run_table(&Env::web(), &fs(), &a, &rows);
+    run_table(&Env::web(), &fs(), &own, &rows);
 }
 
 // ---------------------------------------------------------------------------

@@ -381,6 +381,129 @@ fn each_allowance_entry_is_bound_to_its_own_image_pin() {
     );
 }
 
+/// `secret_mounts` widens only a bind its own entry grants: one entry's
+/// `secret_mounts` with another entry's `binds` lifts no secret check, and
+/// an entry granting both is held to its own `image` pin.
+#[test]
+fn secret_mounts_widen_only_their_own_entrys_binds() {
+    use crate::compose::extract::HostPath;
+    use crate::path::NormPath;
+    use crate::proto::role::{AbsPath, BindGrant};
+
+    let pool = "/srv/pool";
+    let bind = || Item::Bind {
+        source: pool.into(),
+        rw: false,
+    };
+    let mount = || {
+        let hp = HostPath {
+            service: Some("web".into()),
+            kind: HostPathKind::VolumeBind,
+            path: pool.into(),
+            base: None,
+            read_only: true,
+            raw: false,
+            optional: false,
+            interp: None,
+        };
+        let p = NormPath::parse(pool).unwrap();
+        Judged::with_trail(
+            Some("web".into()),
+            HostPathKind::VolumeBind,
+            pool.into(),
+            true,
+            vec![Class::out_of_scope(bind(), Fixed::SecretDir)],
+            Some(vec![Class::out_of_scope(bind(), Fixed::NotAllowed)]),
+            Origin::Bind {
+                hp,
+                resolved: Some((p.clone(), p)),
+            },
+        )
+    };
+    let binds = || {
+        vec![BindGrant {
+            source: AbsPath::parse(pool).unwrap(),
+            mode: Mode::Ro,
+        }]
+    };
+    let web = |f: AllowanceFields| BTreeMap::from([(ServiceName::parse("web").unwrap(), f)]);
+    let images = BTreeMap::from([(
+        "web".to_string(),
+        ImageFacts {
+            named: Some("backup:1".into()),
+            build: false,
+            qualifies: true,
+        },
+    )]);
+    let one = |allowance: Allowance| {
+        let f = Findings::new(vec![mount()]).with_images(images.clone());
+        verdicts(&f, &tenant_with(allowance)).remove(0).1
+    };
+    // Split across entries, either way round: refused.
+    assert_eq!(
+        one(Allowance {
+            all: AllowanceFields {
+                binds: binds(),
+                ..AllowanceFields::default()
+            },
+            services: web(AllowanceFields {
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            }),
+            ..Allowance::default()
+        }),
+        "floor:secret_dir"
+    );
+    assert_eq!(
+        one(Allowance {
+            all: AllowanceFields {
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+            services: web(AllowanceFields {
+                binds: binds(),
+                ..AllowanceFields::default()
+            }),
+            ..Allowance::default()
+        }),
+        "floor:secret_dir"
+    );
+    // One entry granting both: admitted, while its pin holds.
+    let both = |image: Option<&str>| AllowanceFields {
+        binds: binds(),
+        secret_mounts: true,
+        image: image.map(|i| ImageRef::parse(i).unwrap()),
+        ..AllowanceFields::default()
+    };
+    assert_eq!(
+        one(Allowance {
+            services: web(both(None)),
+            ..Allowance::default()
+        }),
+        "ok:allowance:binds"
+    );
+    assert_eq!(
+        one(Allowance {
+            services: web(both(Some("backup:1"))),
+            ..Allowance::default()
+        }),
+        "ok:allowance:binds"
+    );
+    // Pinned to another image: its `secret_mounts` does not lift the check,
+    // even beside an unpinned entry granting the bind.
+    assert_eq!(
+        one(Allowance {
+            all: AllowanceFields {
+                binds: binds(),
+                ..AllowanceFields::default()
+            },
+            services: web(both(Some("other:2"))),
+            ..Allowance::default()
+        }),
+        "capability:image_mismatch"
+    );
+}
+
 /// A trail is walked whole: an out-of-scope finding the allowance admits
 /// does not hide a strict one behind it.
 #[test]

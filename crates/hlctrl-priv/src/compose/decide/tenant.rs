@@ -13,9 +13,10 @@
 //!   `devices`, `socket_proxy`);
 //! - a host path's secret checks (`floor:secret_dir`, `floor:scan_limit`,
 //!   `floor:project_dir`, `writable_contains_*`) are never lifted by the
-//!   item alone: a mount the allowance admits by `binds`, with
-//!   `secret_mounts` set, is judged by its wide trail, which skips them as
-//!   the bind check describes;
+//!   item alone: a mount one allowance entry admits by its own `binds`,
+//!   that same entry setting `secret_mounts` (and its `image` pin holding),
+//!   is judged by its wide trail, which skips them as the bind check
+//!   describes;
 //! - a writable mount of the project's own compose file or `.env`
 //!   (`floor:project_file`), or one that covers a file compose reads for
 //!   the project (`writable_contains_compose_file`: a `-f` file, `.env`, an
@@ -152,8 +153,8 @@ fn never_by_item(rule: &BindRule) -> bool {
 ///   (`writable_contains_mount`): the container could replace that source
 ///   before docker mounts it again at the next start.
 ///
-/// A mount the allowance admits by `binds` with `secret_mounts` is walked by
-/// its wide trail, which carries none of the secret checks it skips and no
+/// A mount one allowance entry admits by its own `binds`, that entry setting
+/// `secret_mounts`, is walked by its wide trail, which carries none of the secret checks it skips and no
 /// `writable_contains_mount`: that is the one way past them.
 pub(super) fn strict_for_tenant(rule: &BindRule) -> bool {
     matches!(
@@ -264,8 +265,8 @@ impl Tenant<'_> {
     }
 
     /// The trail `j` is walked by and what lifts each out-of-scope finding
-    /// on it: for a host path, the wide trail for a mount the allowance
-    /// admits by `binds` with `secret_mounts` set, and what admits the path;
+    /// on it: for a host path, the wide trail for a mount one entry admits
+    /// by its own `binds` with `secret_mounts` set, and what admits the path;
     /// for anything else, its trail and the field that admits the item.
     fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> (&'s [Class], Admit<'s>) {
         match j.origin() {
@@ -276,8 +277,8 @@ impl Tenant<'_> {
         }
     }
 
-    /// A host path: its trail (the wide one for a mount the allowance admits
-    /// by `binds` with `secret_mounts` set), each out-of-scope finding lifted
+    /// A host path: its trail (the wide one for a mount one entry admits by
+    /// its own `binds` with `secret_mounts` set), each out-of-scope finding lifted
     /// by the baseline or by what admits the path.
     fn bind<'s>(
         &'s self,
@@ -292,7 +293,9 @@ impl Tenant<'_> {
         };
         let path = fields.admits_path(hp, lex, real, self.fs);
         let mount = hp.kind.is_mount() && hp.kind != HostPathKind::Device && hp.service.is_some();
-        let whole = mount && fields.secret_mounts() && path == Some("binds");
+        // Only an entry that grants `secret_mounts` lifts the secret checks,
+        // and only for a bind that same entry grants.
+        let whole = mount && fields.secret_bind(hp, lex, real, self.fs);
         let trail = match (whole, j.wide()) {
             (true, Some(wide)) => wide,
             _ => j.trail(),
@@ -401,8 +404,11 @@ impl Fields<'_> {
         self.0.iter().any(|a| f(a))
     }
 
-    fn secret_mounts(&self) -> bool {
-        self.any(|a| a.secret_mounts)
+    /// Whether one entry both sets `secret_mounts` and admits the host
+    /// path by its own `binds` ([`binds_cover`]): `secret_mounts` from one
+    /// entry never widens another entry's bind.
+    fn secret_bind(&self, hp: &HostPath, lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
+        self.any(|a| a.secret_mounts && binds_cover(a, hp, lex, real, fs))
     }
 
     fn has_class(&self, class: BindClassName) -> bool {
@@ -450,15 +456,7 @@ impl Fields<'_> {
                 .any(|c| c.is_device() && class_matches(c, lex, real, fs))
                 .then_some("bind_classes");
         }
-        let wanted = if writable(hp) { Mode::Rw } else { Mode::Ro };
-        let bound = |a: &AllowanceFields| {
-            a.binds.iter().any(|b| {
-                b.mode.admits(wanted)
-                    && NormPath::parse(b.source.as_str())
-                        .is_ok_and(|src| entry_matches(&HostPathEntry::Subtree(src), lex, real, fs))
-            })
-        };
-        if self.any(bound) {
+        if self.any(|a| binds_cover(a, hp, lex, real, fs)) {
             return Some("binds");
         }
         let read_only_mount = hp.kind.is_mount() && !writable(hp);
@@ -541,6 +539,23 @@ impl Fields<'_> {
             | Item::TopLevel { .. } => None,
         }
     }
+}
+
+/// Whether a `binds` entry of `a` covers the host path in a mode that
+/// admits the mount's.
+fn binds_cover(
+    a: &AllowanceFields,
+    hp: &HostPath,
+    lex: &NormPath,
+    real: &NormPath,
+    fs: &dyn HostFs,
+) -> bool {
+    let wanted = if writable(hp) { Mode::Rw } else { Mode::Ro };
+    a.binds.iter().any(|b| {
+        b.mode.admits(wanted)
+            && NormPath::parse(b.source.as_str())
+                .is_ok_and(|src| entry_matches(&HostPathEntry::Subtree(src), lex, real, fs))
+    })
 }
 
 /// The mount kinds a container can write through.

@@ -3286,7 +3286,11 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
   `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
   `secret_mounts`, `image`), each optional, plus `services`, the compose
-  services the fields apply to (omitted: every service). Every value is
+  services the fields apply to (omitted: every service). `secret_mounts`
+  widens only a bind granted by `binds` in the same part of the resolved
+  allowance (the `all` part, or the service's own) and only while that
+  part's `image` pin holds; `secret_mounts` in one part and the `binds`
+  entry in the other lift no secret check. Every value is
   validated by the helper's own types: no wildcard, at most 256 entries per
   list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
   absolute path in normal form; anything else is `malformed_spec`. A

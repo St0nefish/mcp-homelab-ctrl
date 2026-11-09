@@ -1640,9 +1640,11 @@ tailing the per-container log files under `containers/`, and for a
 container-metrics collector reading image and container metadata there on
 the ZFS graph driver; both only read.
 
-**Secret mounts (tenant).** A mount (not a device) a tenant's allowance
-admits by `binds`, with `secret_mounts` set in the same allowance, is judged
-by its wide trail, which skips four checks: the ancestor half of rule 2 (it
+**Secret mounts (tenant).** A mount (not a device) one entry of a tenant's
+allowance (`all`, or the service's own) admits by its own `binds`, with
+`secret_mounts` set in that same entry and the entry's `image` pin holding,
+is judged by its wide trail (one entry's `secret_mounts` never widens
+another entry's bind), which skips four checks: the ancestor half of rule 2 (it
 may contain the project directory, though not be it or one of its files),
 the scan of rule 3, the check against other projects' `secrets/` directories
 beneath a directory of this project, and the mount half of rule 8 (it may
