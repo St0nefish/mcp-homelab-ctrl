@@ -868,3 +868,91 @@ standards:
   owner confirms it before the labels are set. `homelab_compose_standards` with `node: charlie`
   (`hlctrl compose standards --node charlie`) lists them, each with the exact line to add.
 
+The owner reports every `net-internet` now carries `com.example.egress: "true"` and
+`com.example.gw-priority: "-1"`; the checks read only the second (the first is this
+deployment's own marker).
+
+### A.8 The second compose standards
+
+New rules (`homelab_usage` section `standards` teaches each): `port_bind` and
+`port_bind_address` (published ports name an interface), `no_new_privileges` (explicit in
+`security_opt`), `cap_add_reason` and `cap_add_dangerous`, `privileged` (a warning: the
+compose check already refuses a tenant), `healthcheck` (present, or disabled with a
+comment), and `image_pin` (any tag but `latest` carries a comment), which replaces
+`image_version_pin`. `include:` paths count as `paths_relative` like every other path.
+
+**Inventory.** `nodes.yaml` gains an optional `lan_ip` per node (validated as an address, no
+default): what `port_bind_address` compares a published port's address with. Add it for
+charlie, alpha and delta (each node's LAN address; not in the audit, for the owner to fill
+in). Without it, only ports on every interface are found.
+
+**Exceptions** (`server.yaml` `standards.exceptions`), from the owner's list of
+2026-11-09. Project names are the owner's; `<...>` is for the owner to fill in:
+
+```yaml
+standards:
+  exceptions:
+    - node: charlie
+      project: devbox
+      rules: [standards:no_new_privileges]
+      reason: an interactive box; it sets no-new-privileges:false
+    - project: traefik
+      service: traefik
+      rules: [standards:port_bind]
+      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed yet
+    - node: delta
+      project: teamspeak
+      rules: [standards:port_bind]
+      reason: 9987/udp and 30033 are public by design
+    - project: devbox-manager
+      rules: [standards:paths_relative, standards:network_name, standards:network_unnamed,
+              standards:network_internal, standards:port_bind]
+      reason: generated box compose (relative paths, a non-net-* network, agent ports on every interface; agent-sandbox 157)
+    - node: charlie
+      project: tdarr-test
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: a /scratch/tdarr/test stack, not converted
+    - node: charlie
+      project: media-curator-test
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: a /scratch/tdarr/test stack, not converted
+    - node: charlie
+      project: <each other /scratch/tdarr/test project>
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: a /scratch/tdarr/test stack, not converted
+    - node: charlie
+      project: <the Gitea CI runners' project>
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount (homelab-admin 284)
+    - node: charlie
+      project: <the GitHub CI runners' project>
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount (homelab-admin 286)
+    - node: charlie
+      project: mcp-devbox
+      rules: [standards:socket_mount]
+      reason: docker socket mount (homelab-admin 284 and 286)
+```
+
+The traefik and teamspeak entries say *why* in the exception; the lines themselves are
+already commented, which is enough for `port_bind` without an exception. Keep the
+exception only where a line is not commented. The node of `devbox-manager` and of
+`mcp-devbox`, and the runners' project names, are not in the owner's list.
+
+**The server's own deploy (alpha `mcp-hl-ctrl`).** At its next deploy add
+`security_opt: [no-new-privileges:true]` and, when the compose file has none, the service's
+own `healthcheck` (the image's HEALTHCHECK does not count; `setup.md` Stage 3.3 shows it,
+`curl -fsS http://127.0.0.1:8080/healthz`). `setup.md`'s server example now passes every
+standard.
+
+### A.9 Stale charlie node policy: kopia (owner's step)
+
+Backups now run on the host as `kbackup`, with `/etc/kbackup/config.toml` root-only. In
+homelab-ctrl-config `nodes/charlie/policy.yaml` (the tools never write that repo):
+
+- remove the `fs` deny entry `/fast/docker/data/kopia/config`; optionally point a deny
+  entry at `/etc/kbackup/config.toml` instead (the owner's choice);
+- the bind profiles `kopia-sources` and `kopia-repo` (`/bulk/backup/kopia`, `/tmp/kopia`)
+  and the image grant `kopia/kopia` go with the A.1 rewrite, which deletes the whole
+  `bind:` and `compose.grants` sections on charlie: nothing extra to do for them.
+

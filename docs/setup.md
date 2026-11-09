@@ -131,6 +131,7 @@ nodes:
     ssh_host: 192.168.1.20      # required: address the controller connects to
     ssh_user: hlctrl            # required, but not used to connect: the login is HL_SSH_USER
     filesystem: directory       # directory (default) | zfs | btrfs
+    lan_ip: 192.168.1.20        # optional: the LAN address published ports should bind
     # context, ssh_aliases, docker_root, roles: optional
     # enabled: false            # skip the node
     # helper: false             # node without the helper (e.g. a firewall)
@@ -142,6 +143,11 @@ non-empty, must not start with `-`, and must not contain whitespace, control cha
 `/` (so no `://`). A host is a name, an IP address (`:` and `%` allowed, so IPv6 works) or an
 `~/.ssh/config` alias; the user and port are never part of it, since ssh would let them
 override the configured ones. A login additionally may not contain `:`.
+
+`lan_ip` (optional, no default) is the node's LAN address. The compose standards
+(`standards:port_bind_address`) expect a published port to bind it, and their fix names it.
+It must parse as an IPv4 or IPv6 address, or the inventory does not load. Absent, a port's
+address is not compared with anything; a port on every interface is still a finding.
 
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in
@@ -413,30 +419,39 @@ standards:
       egress: {net-internet: traefik}
   exceptions:                                # {node?, project, service?, rules, reason}
     - node: charlie
+      project: devbox
+      rules: [standards:no_new_privileges]
+      reason: an interactive box; it sets no-new-privileges:false
+    - project: traefik
+      service: traefik
+      rules: [standards:port_bind]
+      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed yet
+    - node: delta
+      project: teamspeak
+      rules: [standards:port_bind]
+      reason: 9987/udp and 30033 are public by design
+    - project: devbox-manager
+      rules: [standards:paths_relative, standards:network_name, standards:network_unnamed,
+              standards:network_internal, standards:port_bind]
+      reason: the boxes' compose is generated (relative paths, a non-net-* network, agent ports on every interface; agent-sandbox 157)
+    - node: charlie
       project: tdarr-test
       rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: the /scratch/tdarr/test stacks stay on net-traefik until they are retired
+      reason: a /scratch/tdarr/test stack, not converted
     - node: charlie
-      project: common
-      rules: [standards:reserved_network, standards:egress_owner, standards:network_internal]
-      reason: net-internet and net-traefik are still declared by the deleted common project
-    - project: devbox-manager
-      rules: [standards:network_name, standards:network_internal, standards:network_unnamed]
-      reason: devbox box networks are created per box by the manager
+      project: media-curator-test
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: a /scratch/tdarr/test stack, not converted
     - node: charlie
-      project: gitea
-      service: runner-1
+      project: mcp-devbox
       rules: [standards:socket_mount]
-      reason: CI runner socket mount, homelab-admin issue 284
-    - node: charlie
-      project: github-runner
-      rules: [standards:socket_mount]
-      reason: CI runner socket mount, homelab-admin issue 286
+      reason: docker socket mount (homelab-admin 284 and 286)
 ```
 
-The exceptions above are the owner's current ones, as an example: the project names of the
-`/scratch/tdarr/test` stacks, the devbox manager and the runners are yours to fill in (list
-each test-stack project separately). An exception names its `project`, optionally its `node`
+The exceptions above are part of this deployment's list, as an example; the full list,
+with the projects still to be named, is in the upgrade record
+(`docs/decisions/two-caller-roles-upgrade.md`, appendix A.8). Each project of the
+`/scratch/tdarr/test` root needs its own entry. An exception names its `project`, optionally its `node`
 (absent: every node) and `service` (absent: the project's every service and its project-wide
 findings), the rule ids it covers, and why. A covered finding is reported `excepted` with the
 reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
@@ -453,6 +468,7 @@ networks:
   net-internet:
     name: net-internet
     labels:
+      com.example.egress: "true"        # this deployment's marker; the checks do not read it
       com.example.gw-priority: "-1"
 ```
 
@@ -732,15 +748,28 @@ decide a rotation cadence and record each token you issue.
 ### 3.3 Run it (AGENT)
 
 A minimal `compose.yaml` (**Untested** as a whole; the variables are from the header of
-`docker/mcp/Dockerfile` and [`TOOLS.md`](TOOLS.md), Configuration):
+`docker/mcp/Dockerfile` and [`TOOLS.md`](TOOLS.md), Configuration). It passes every compose
+standard (`homelab_usage` section `standards`), with the project's `.env` setting
+`PROJECT_BASE_PATH=/srv/docker/hlctrl-mcp` (the project directory):
 
 ```yaml
 services:
   hlctrl-mcp:
-    image: hlctrl-mcp:local
+    image: hlctrl-mcp:local         # built here (Stage 3.1); a registry deploy uses :latest
     restart: unless-stopped
+    security_opt: [no-new-privileges:true]
+    healthcheck:                    # the image's own HEALTHCHECK, as the service's
+      test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz >/dev/null || exit 1"]
+      interval: 30s
+      timeout: 5s
+      start_period: 10s
+      retries: 3
     ports:
       - "127.0.0.1:8080:8080"       # put a TLS reverse proxy in front; the server has no TLS
+    networks:
+      net-hlctrl-mcp:
+      net-internet:                 # ssh to the nodes, https to the forge
+        gw_priority: -1
     environment:
       PUID: "1000"                  # the host uid that owns ./secrets and the volumes (Stage 3.1)
       PGID: "1000"
@@ -757,14 +786,20 @@ services:
     volumes:
       - ssh:/home/hlctrl-mcp/.ssh
       - state:/var/lib/hlctrl-mcp
+networks:
+  net-hlctrl-mcp:
+    name: net-hlctrl-mcp
+    internal: true
+  net-internet:                     # the egress network, owned by the traefik project
+    external: true
 volumes:
   ssh:
   state:
 secrets:
-  mcp_token:    {file: ./secrets/mcp_token}
-  config_token: {file: ./secrets/config_token}
-  state_token:  {file: ./secrets/state_token}
-  hlctrl_key:   {file: ./secrets/hlctrl_key}
+  mcp_token:    {file: "${PROJECT_BASE_PATH}/secrets/mcp_token"}
+  config_token: {file: "${PROJECT_BASE_PATH}/secrets/config_token"}
+  state_token:  {file: "${PROJECT_BASE_PATH}/secrets/state_token"}
+  hlctrl_key:   {file: "${PROJECT_BASE_PATH}/secrets/hlctrl_key"}
 ```
 
 Notes:
