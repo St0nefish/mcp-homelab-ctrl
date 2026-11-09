@@ -8467,6 +8467,39 @@
                 },
                 "type": "array"
               },
+              "image_healthchecks": {
+                "additionalProperties": {
+                  "properties": {
+                    "interval": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "retries": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "start_period": {
+                      "format": "int64",
+                      "type": "integer"
+                    },
+                    "test": {
+                      "items": {
+                        "type": "string"
+                      },
+                      "type": "array"
+                    },
+                    "timeout": {
+                      "format": "int64",
+                      "type": "integer"
+                    }
+                  },
+                  "required": [
+                    "test"
+                  ],
+                  "type": "object"
+                },
+                "type": "object"
+              },
               "networks": {
                 "items": {
                   "properties": {
@@ -14618,6 +14651,39 @@
         "properties": {
           "arch": {
             "type": "string"
+          },
+          "healthcheck": {
+            "properties": {
+              "interval": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "retries": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "start_period": {
+                "format": "int64",
+                "type": "integer"
+              },
+              "test": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "timeout": {
+                "format": "int64",
+                "type": "integer"
+              }
+            },
+            "required": [
+              "test"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           },
           "id": {
             "type": "string"

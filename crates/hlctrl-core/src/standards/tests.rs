@@ -75,13 +75,37 @@ fn sources(files: Vec<StandardsFile>, render: Value) -> StandardsSources {
             live("net-internet", false, Some("-1")),
             live("net-rp-web", true, None),
         ],
+        image_healthchecks: Default::default(),
     }
 }
 
 const TARGET: Target<'static> = Target {
     node: "charlie",
     project: "web",
+    lan_ip: None,
 };
+
+/// The second-round rules (ports, privileges, capabilities, healthcheck,
+/// pins). The first-round tests write minimal compose files that would
+/// break them all; each sees only the rules it is about ([`first`]), and
+/// the second-round tests use [`run_all`].
+const SECOND: &[Rule] = &[
+    Rule::ImagePin,
+    Rule::PortBind,
+    Rule::PortBindAddress,
+    Rule::NoNewPrivileges,
+    Rule::CapAddReason,
+    Rule::CapAddDangerous,
+    Rule::Privileged,
+    Rule::Healthcheck,
+];
+
+/// `f` without the [`SECOND`] rules.
+fn first(f: Vec<Finding>) -> Vec<Finding> {
+    f.into_iter()
+        .filter(|f| !SECOND.contains(&f.rule))
+        .collect()
+}
 
 fn run_with(
     cfg: &StandardsConfig,
@@ -90,11 +114,21 @@ fn run_with(
     render: Value,
     items: &[RenderItem],
 ) -> Vec<Finding> {
-    check(cfg, target, &sources(files, render), items)
+    first(check(cfg, target, &sources(files, render), items))
 }
 
 fn run(text: &str, render: Value) -> Vec<Finding> {
     run_with(&cfg(), TARGET, vec![file(COMPOSE, text)], render, &[])
+}
+
+/// Every finding, the second round's included.
+fn run_all(text: &str, render: Value) -> Vec<Finding> {
+    check(
+        &cfg(),
+        TARGET,
+        &sources(vec![file(COMPOSE, text)], render),
+        &[],
+    )
 }
 
 /// `(rule, line, quote)` of each finding.
@@ -122,7 +156,7 @@ services:
       - traefik.enable=true
       - traefik.docker.network=net-rp-web
   db:
-    image: postgres:16
+    image: postgres:16 # major pin: a major update changes the data format
     networks: [net-web]
 networks:
   net-web:
@@ -146,8 +180,12 @@ fn good_render() -> Value {
                 ],
                 "networks": {"net-web": null, "net-internet": {"gw_priority": -1}, "net-rp-web": null},
                 "labels": {"traefik.enable": "true", "traefik.docker.network": "net-rp-web"},
+                "security_opt": ["no-new-privileges:true"],
+                "healthcheck": {"test": ["CMD", "/app", "health"]},
             },
-            "db": {"image": "postgres:16", "networks": {"net-web": null}},
+            "db": {"image": "postgres:16", "networks": {"net-web": null},
+                   "security_opt": ["no-new-privileges:true"],
+                   "healthcheck": {"test": ["CMD-SHELL", "pg_isready"]}},
         },
         "networks": {
             "net-web": {"name": "net-web", "internal": true},
@@ -159,7 +197,7 @@ fn good_render() -> Value {
 
 #[test]
 fn a_compliant_project_has_no_findings() {
-    assert_eq!(run(GOOD, good_render()), []);
+    assert_eq!(run_all(GOOD, good_render()), []);
 }
 
 // ---- rule 1: paths ------------------------------------------------------------
@@ -232,8 +270,8 @@ fn a_literal_project_path_should_use_the_variable() {
     assert_eq!(f[0].fix, "write it as ${PROJECT_BASE_PATH}/data");
     // A literal env_file is fine; a literal path outside the project too.
     let ok = GOOD.replace(
-        "    image: postgres:16\n",
-        "    image: postgres:16\n    env_file: /p/web/secrets/db.env\n",
+        "    image: postgres:16 # major pin: a major update changes the data format\n",
+        "    image: postgres:16 # major pin: a major update changes the data format\n    env_file: /p/web/secrets/db.env\n",
     );
     assert_eq!(run(&ok, good_render()), []);
 }
@@ -386,6 +424,7 @@ fn an_own_bridge_network_is_internal_unless_it_is_an_owned_egress() {
     let owner = Target {
         node: "charlie",
         project: "media-tools",
+        lan_ip: None,
     };
     let text = "services: {}\nnetworks:\n  net-vpn:\n    name: net-vpn # policy routing\n";
     let render = json!({"networks": {"net-vpn": {"name": "net-vpn"}}});
@@ -481,7 +520,7 @@ fn a_wrong_gw_priority_is_set_on_its_own_line() {
         r
     });
     s.networks[0] = live("net-internet", false, Some("0"));
-    assert_eq!(check(&cfg(), TARGET, &s, &[]), []);
+    assert_eq!(first(check(&cfg(), TARGET, &s, &[])), []);
 }
 
 /// The list form cannot carry it: the fix is the map form, every listed
@@ -527,7 +566,7 @@ fn which_networks_expect_a_gw_priority() {
         let mut r = good_render();
         r["services"]["app"]["networks"]["net-internet"] = Value::Null;
         s.render = r;
-        check(&cfg(), TARGET, &s, &[])
+        first(check(&cfg(), TARGET, &s, &[]))
     };
     let derived = mk(live("net-internet", false, None));
     assert_eq!(derived.len(), 1, "{derived:#?}");
@@ -589,7 +628,7 @@ fn a_network_not_live_is_read_from_its_declaration() {
     let mut declared = live("net-vpn", false, None);
     declared.live = false;
     s.networks.push(declared);
-    let f = check(&cfg(), TARGET, &s, &[]);
+    let f = first(check(&cfg(), TARGET, &s, &[]));
     assert_eq!(
         gw_of(&f[0]),
         ("net-vpn".into(), Some(-1), Some(GwSource::Derived), None)
@@ -665,6 +704,7 @@ fn an_unrouted_service_joins_no_rp_network_and_slugs_are_short() {
     let traefik = Target {
         node: "charlie",
         project: "traefik",
+        lan_ip: None,
     };
     let t = "services:\n  traefik:\n    image: traefik:3\n    networks: [net-rp-a]\nnetworks:\n  net-rp-a: {name: net-rp-a, internal: true}\n";
     let r = json!({"services": {"traefik": {"image": "traefik:3", "networks": {"net-rp-a": null}}},
@@ -754,6 +794,7 @@ fn reserved_networks_are_declared_only_by_their_owner() {
     let traefik = Target {
         node: "charlie",
         project: "traefik",
+        lan_ip: None,
     };
     assert_eq!(
         run_with(&cfg(), traefik, vec![file(COMPOSE, text)], render, &[])
@@ -888,36 +929,370 @@ fn only_a_hardened_vetted_proxy_mounts_the_socket() {
 // ---- rule 9: images -------------------------------------------------------------
 
 #[test]
-fn digests_are_errors_and_full_versions_warnings() {
-    let mut render = good_render();
-    render["services"]["db"]["image"] = json!("postgres:16.4");
-    let text = GOOD.replace("postgres:16", "postgres:16.4");
-    let f = run(&text, render);
-    assert_eq!(
-        placed(&f),
-        [(
-            "standards:image_version_pin",
-            Some(16),
-            Some("image: postgres:16.4")
-        )]
-    );
-    assert_eq!(f[0].severity, Severity::Warning);
-    assert_eq!(
-        f[0].fix,
-        "use postgres:latest, or the major pin postgres:16 where a major update can break it"
-    );
+fn digests_are_errors_and_pins_need_a_reason() {
+    // A digest is refused, commented or not.
     let mut render = good_render();
     render["services"]["db"]["image"] = json!("postgres@sha256:abc");
     let text = GOOD.replace("postgres:16", "postgres@sha256:abc");
-    let f = run(&text, render);
+    let f = run_all(&text, render);
     assert_eq!(
         placed(&f),
         [(
             "standards:image_digest",
             Some(16),
-            Some("image: postgres@sha256:abc")
+            Some("image: postgres@sha256:abc # major pin: a major update changes the data format")
         )]
     );
+    // Any tag but latest needs its reason on the image line: a major, a
+    // version, a build.
+    for tag in ["16", "16.4", "16.4-bookworm-20260101"] {
+        let mut render = good_render();
+        render["services"]["db"]["image"] = json!(format!("postgres:{tag}"));
+        let text = GOOD.replace(
+            "    image: postgres:16 # major pin: a major update changes the data format\n",
+            &format!("    image: postgres:{tag}\n"),
+        );
+        let f = run_all(&text, render);
+        assert_eq!(
+            placed(&f),
+            [(
+                "standards:image_pin",
+                Some(16),
+                Some(&*format!("image: postgres:{tag}"))
+            )],
+            "{tag}"
+        );
+        assert_eq!(f[0].severity, Severity::Error);
+    }
+    // latest, and no tag, need none.
+    for image in ["postgres:latest", "postgres"] {
+        let mut render = good_render();
+        render["services"]["db"]["image"] = json!(image);
+        let text = GOOD.replace(
+            "    image: postgres:16 # major pin: a major update changes the data format\n",
+            &format!("    image: {image}\n"),
+        );
+        assert_eq!(run_all(&text, render), [], "{image}");
+    }
+}
+
+// ---- second round: ports, privileges, capabilities, healthcheck --------------------
+
+/// A one-service project: `extra` raw lines under the service (indented
+/// four spaces), and `svc` the rendered service, merged over a compliant
+/// one.
+fn one(extra: &str, svc: Value) -> (String, Value) {
+    let text = format!(
+        "services:\n  app:\n    image: app:latest\n    networks: [net-web]\n{extra}networks:\n  net-web: {{name: net-web, internal: true}}\n"
+    );
+    let mut s = json!({"image": "app:latest", "networks": {"net-web": null},
+        "security_opt": ["no-new-privileges:true"],
+        "healthcheck": {"test": ["CMD", "true"]}});
+    for (k, v) in svc.as_object().unwrap() {
+        if v.is_null() {
+            s.as_object_mut().unwrap().remove(k);
+        } else {
+            s[k] = v.clone();
+        }
+    }
+    let render = json!({"services": {"app": s},
+        "networks": {"net-web": {"name": "net-web", "internal": true}}});
+    (text, render)
+}
+
+fn lan() -> Target<'static> {
+    Target {
+        lan_ip: Some("198.18.1.20".parse().unwrap()),
+        ..TARGET
+    }
+}
+
+fn on_lan(text: &str, render: Value) -> Vec<Finding> {
+    check(
+        &cfg(),
+        lan(),
+        &sources(vec![file(COMPOSE, text)], render),
+        &[],
+    )
+}
+
+#[test]
+fn published_ports_name_an_interface() {
+    let ports =
+        |raw: &str, rendered: Value| one(&format!("    ports:\n{raw}"), json!({"ports": rendered}));
+    // On the LAN address, literal or from .env, or loopback: fine.
+    for (raw, host_ip) in [
+        ("      - 198.18.1.20:8080:80\n", "198.18.1.20"),
+        ("      - ${LAN_IP}:8080:80\n", "198.18.1.20"),
+        ("      - 127.0.0.1:8080:80\n", "127.0.0.1"),
+        (
+            "      - target: 80\n        published: 8080\n        host_ip: 198.18.1.20\n",
+            "198.18.1.20",
+        ),
+    ] {
+        let (t, r) = ports(
+            raw,
+            json!([{"target": 80, "published": "8080", "host_ip": host_ip}]),
+        );
+        assert_eq!(on_lan(&t, r), [], "{raw}");
+    }
+    // Every interface, short and long syntax.
+    let (t, r) = ports(
+        "      - 8080:80\n",
+        json!([{"target": 80, "published": "8080"}]),
+    );
+    let f = on_lan(&t, r);
+    assert_eq!(
+        placed(&f),
+        [("standards:port_bind", Some(6), Some("- 8080:80"))]
+    );
+    assert_eq!(
+        f[0].fix,
+        "bind it to the node's LAN address (`- \"198.18.1.20:8080:80\"`, or `${LAN_IP}` from \
+         .env), or say on the line why it listens everywhere"
+    );
+    let (t, r) = ports(
+        "      - target: 80\n        published: 8080\n",
+        json!([{"target": 80, "published": "8080"}]),
+    );
+    assert_eq!(placed(&on_lan(&t, r))[0].0, "standards:port_bind");
+    let (t, r) = ports(
+        "      - 0.0.0.0:8080:80\n",
+        json!([{"target": 80, "published": "8080", "host_ip": "0.0.0.0"}]),
+    );
+    assert_eq!(placed(&on_lan(&t, r))[0].0, "standards:port_bind");
+    // Commented: the owner says why.
+    let (t, r) = ports(
+        "      - 443:443 # the public edge: every interface\n",
+        json!([{"target": 443, "published": "443"}]),
+    );
+    assert_eq!(on_lan(&t, r), []);
+    // Another address without a comment is a warning.
+    let (t, r) = ports(
+        "      - 10.0.0.5:8080:80\n",
+        json!([{"target": 80, "published": "8080", "host_ip": "10.0.0.5"}]),
+    );
+    let f = on_lan(&t, r);
+    assert_eq!(
+        placed(&f),
+        [(
+            "standards:port_bind_address",
+            Some(6),
+            Some("- 10.0.0.5:8080:80")
+        )]
+    );
+    assert_eq!(f[0].severity, Severity::Warning);
+    // Without a lan_ip in the inventory the address is not compared.
+    let (t, r) = ports(
+        "      - 10.0.0.5:8080:80\n",
+        json!([{"target": 80, "published": "8080", "host_ip": "10.0.0.5"}]),
+    );
+    assert_eq!(run_all(&t, r), []);
+}
+
+#[test]
+fn no_new_privileges_is_explicit() {
+    let (t, r) = one("", json!({"security_opt": null}));
+    let f = run_all(&t, r);
+    assert_eq!(
+        placed(&f),
+        [("standards:no_new_privileges", Some(2), Some("app:"))]
+    );
+    assert_eq!(
+        f[0].fix,
+        "add `security_opt: [no-new-privileges:true]` (or `:false` with a comment saying why)"
+    );
+    let (t, r) = one(
+        "    security_opt:\n      - no-new-privileges:false\n",
+        json!({"security_opt": ["no-new-privileges:false"]}),
+    );
+    assert_eq!(
+        placed(&run_all(&t, r)),
+        [(
+            "standards:no_new_privileges",
+            Some(6),
+            Some("- no-new-privileges:false")
+        )]
+    );
+    let (t, r) = one(
+        "    security_opt:\n      - no-new-privileges:false # an interactive box: sudo\n",
+        json!({"security_opt": ["no-new-privileges:false"]}),
+    );
+    assert_eq!(run_all(&t, r), []);
+    let (t, r) = one("", json!({"security_opt": ["no-new-privileges"]}));
+    assert_eq!(run_all(&t, r), []);
+}
+
+#[test]
+fn cap_add_needs_a_reason_and_names_the_dangerous_ones() {
+    let (t, r) = one(
+        "    cap_add:\n      - NET_RAW\n      - NET_ADMIN # wireguard\n",
+        json!({"cap_add": ["NET_RAW", "NET_ADMIN"]}),
+    );
+    let f = run_all(&t, r);
+    assert_eq!(
+        placed(&f),
+        [
+            ("standards:cap_add_reason", Some(6), Some("- NET_RAW")),
+            (
+                "standards:cap_add_dangerous",
+                Some(7),
+                Some("- NET_ADMIN # wireguard")
+            ),
+        ]
+    );
+    assert_eq!(f[1].severity, Severity::Warning);
+    let (t, r) = one("    privileged: true\n", json!({"privileged": true}));
+    let f = run_all(&t, r);
+    assert_eq!(
+        placed(&f),
+        [("standards:privileged", Some(5), Some("privileged: true"))]
+    );
+    assert!(
+        !f[0].refuses_tenant(),
+        "the compose check refuses it, not this"
+    );
+}
+
+#[test]
+fn a_healthcheck_is_present_or_disabled_with_a_reason() {
+    let (t, r) = one("", json!({"healthcheck": null}));
+    let f = run_all(&t, r);
+    assert_eq!(
+        placed(&f),
+        [("standards:healthcheck", Some(2), Some("app:"))]
+    );
+    assert_eq!(f[0].severity, Severity::Error);
+    assert_eq!(f[0].suggestion, None);
+    // The image's own HEALTHCHECK is the suggestion, never a pass.
+    let (t, r) = one("", json!({"healthcheck": null}));
+    let mut s = sources(vec![file(COMPOSE, &t)], r);
+    s.image_healthchecks.insert(
+        "app:latest".into(),
+        hlctrl_priv::proto::docker_ops::ImageHealthcheck {
+            test: vec!["CMD-SHELL".into(), "curl -f http://localhost/".into()],
+            interval: 30_000_000_000,
+            retries: 3,
+            ..Default::default()
+        },
+    );
+    let f = check(&cfg(), TARGET, &s, &[]);
+    assert_eq!(
+        f[0].suggestion.as_deref(),
+        Some(
+            "    healthcheck:\n      test: [\"CMD-SHELL\",\"curl -f http://localhost/\"]\n      interval: 30s\n      retries: 3\n"
+        )
+    );
+    // Disabled: with a comment on the line, fine; without, refused.
+    let (t, r) = one(
+        "    healthcheck:\n      disable: true\n",
+        json!({"healthcheck": {"disable": true}}),
+    );
+    assert_eq!(
+        placed(&run_all(&t, r)),
+        [("standards:healthcheck", Some(6), Some("disable: true"))]
+    );
+    let (t, r) = one(
+        "    healthcheck:\n      disable: true # a one-shot job: nothing to probe\n",
+        json!({"healthcheck": {"disable": true}}),
+    );
+    assert_eq!(run_all(&t, r), []);
+}
+
+/// What an anchor or a merge key brings in is placed, and its comment read,
+/// where the anchor is written.
+#[test]
+fn anchors_and_merges_carry_their_comments() {
+    let text = "\
+x-hardened: &hardened
+  security_opt:
+    - no-new-privileges:false # an interactive box
+  cap_add:
+    - NET_RAW # ping
+x-hc: &hc
+  test: [CMD, \"true\"]
+services:
+  app:
+    <<: *hardened
+    image: app:latest
+    healthcheck: *hc
+    networks: [net-web]
+networks:
+  net-web: {name: net-web, internal: true}
+";
+    let render = json!({"services": {"app": {"image": "app:latest", "networks": {"net-web": null},
+        "security_opt": ["no-new-privileges:false"], "cap_add": ["NET_RAW"],
+        "healthcheck": {"test": ["CMD", "true"]}}},
+        "networks": {"net-web": {"name": "net-web", "internal": true}}});
+    assert_eq!(run_all(text, render.clone()), []);
+    let bare = text
+        .replace(" # an interactive box", "")
+        .replace(" # ping", "");
+    let f = run_all(&bare, render);
+    assert_eq!(
+        placed(&f),
+        [
+            (
+                "standards:no_new_privileges",
+                Some(3),
+                Some("- no-new-privileges:false")
+            ),
+            ("standards:cap_add_reason", Some(5), Some("- NET_RAW")),
+        ]
+    );
+}
+
+/// The second round's errors refuse a tenant and warn the admin; its
+/// warnings refuse no one.
+#[test]
+fn second_round_verdicts_per_role() {
+    let c = cfg();
+    let verdict = |svc: Value, kind| {
+        let (t, r) = one("", svc);
+        let check_ = RenderCheck {
+            standards: Some(sources(vec![file(COMPOSE, &t)], r)),
+            ..RenderCheck::default()
+        };
+        judge(Some(&c), kind, TARGET, &check_)
+    };
+    for (svc, rule) in [
+        (json!({"healthcheck": null}), "standards:healthcheck"),
+        (json!({"security_opt": null}), "standards:no_new_privileges"),
+        (
+            json!({"ports": [{"target": 80, "published": "80"}]}),
+            "standards:port_bind",
+        ),
+    ] {
+        let err = verdict(svc.clone(), CallerKind::Tenant).unwrap_err();
+        let HlError::Denied { data, .. } = &err else {
+            panic!("{err:?}")
+        };
+        assert_eq!(data["findings"][0]["rule"], rule);
+        assert_eq!(crate::hints::hints_for(&err)[0].rule, rule);
+        let admin = verdict(svc, CallerKind::Admin).unwrap().unwrap();
+        assert_eq!(admin.findings[0].rule.id(), rule);
+    }
+    let r = verdict(json!({"cap_add": ["SYS_PTRACE"]}), CallerKind::Admin)
+        .unwrap()
+        .unwrap();
+    // Uncommented (its reason) and dangerous (a warning): only the reason refuses.
+    assert_eq!(r.findings.iter().filter(|f| f.refuses_tenant()).count(), 1);
+}
+
+/// A bare relative `include:` path is the same violation as `./`.
+#[test]
+fn a_bare_relative_include_is_relative() {
+    let text = "include:\n  - llama-cpp/docker-compose.yml\nservices: {}\n";
+    let f = run_all(text, json!({"services": {}}));
+    assert_eq!(
+        placed(&f),
+        [(
+            "standards:paths_relative",
+            Some(2),
+            Some("- llama-cpp/docker-compose.yml")
+        )]
+    );
+    assert_eq!(f[0].fix, "write it as /p/web/llama-cpp/docker-compose.yml");
 }
 
 // ---- exceptions and the verdict per role -----------------------------------------
@@ -942,6 +1317,7 @@ fn an_exception_reports_the_finding_as_excepted() {
     let other = Target {
         node: "alpha",
         project: "web",
+        lan_ip: None,
     };
     let f = run_with(&c, other, vec![file(COMPOSE, GOOD)], render, &[]);
     assert_eq!(f[0].excepted, None);
@@ -984,10 +1360,11 @@ fn a_tenant_is_refused_and_the_admin_warned() {
     assert_eq!(hints[0].usage_section, "standards");
     // A warning alone does not refuse a tenant.
     let mut render = good_render();
-    render["services"]["db"]["image"] = json!("postgres:16.4");
+    render["services"]["db"]["privileged"] = json!(true);
     let tenant = judge(Some(&c), CallerKind::Tenant, TARGET, &render_check(render))
         .unwrap()
         .unwrap();
+    assert_eq!(tenant.findings[0].rule, Rule::Privileged);
     assert_eq!(tenant.findings[0].severity, Severity::Warning);
 }
 

@@ -114,6 +114,14 @@ impl ContentJudge for WriteJudge<'_> {
             let mut target = write_target(resolved, change);
             if let Some(project) = resolved.project.as_ref() {
                 let policy = self.server.policy.current();
+                // The prompt's findings compare ports with the node's LAN
+                // address as the write's own check does.
+                let lan_ip = self
+                    .server
+                    .load_inventory()
+                    .await
+                    .ok()
+                    .and_then(|inv| inv.get(&resolved.node).and_then(|e| e.lan_ip));
                 with_standards(
                     &mut target,
                     hlctrl_core::standards::report(
@@ -121,6 +129,7 @@ impl ContentJudge for WriteJudge<'_> {
                         hlctrl_core::standards::Target {
                             node: &resolved.node,
                             project: project.as_str(),
+                            lan_ip,
                         },
                         check,
                     )
@@ -444,6 +453,7 @@ impl crate::HomelabServer {
             hlctrl_core::standards::Target {
                 node: &m.node,
                 project: &m.project,
+                lan_ip: entry.lan_ip,
             },
             &check,
         )?;

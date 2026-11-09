@@ -235,6 +235,11 @@ fn scrub_report(set: &Arc<SecretSet>, mut report: ConfigReport) -> ConfigReport 
             }
         }
         scrub_value(set, &mut st.render);
+        for h in st.image_healthchecks.values_mut() {
+            for t in &mut h.test {
+                set.scrub_in_place(t);
+            }
+        }
         for n in &mut st.networks {
             let old = std::mem::take(&mut n.spec.labels);
             for (mut k, mut v) in old {

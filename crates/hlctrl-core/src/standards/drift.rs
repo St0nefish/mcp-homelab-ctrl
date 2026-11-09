@@ -196,6 +196,7 @@ pub async fn gw_priority_drift(
                     container: Some(row.name.clone()),
                     yaml: None,
                 }),
+                suggestion: None,
             });
         }
     }

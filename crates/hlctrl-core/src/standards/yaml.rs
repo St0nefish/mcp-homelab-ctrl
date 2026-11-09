@@ -4,9 +4,13 @@
 //! Built from `saphyr-parser` events (the span-reporting parser this crate
 //! already uses for redaction). Only the start line of a node is used, which
 //! the parser reports exactly; the text a finding quotes is that whole source
-//! line, so no span end is ever trusted. An alias is kept as an alias (what
-//! it refers to is the render's business): a fact that comes only through an
-//! anchor is located at the nearest key the raw file does show.
+//! line, so no span end is ever trusted.
+//!
+//! An alias (`*name`) is resolved to a copy of the node its anchor (`&name`)
+//! is on, lines included, and a merge key (`<<: *a`, `<<: [*a, *b]`) adds
+//! the merged mappings' entries to a lookup ([`Node::entry`]) after the
+//! mapping's own, as YAML merges them: a fact that comes through an anchor
+//! is placed, and its comment read, where the anchor's node is written.
 
 use saphyr_parser::{Event, Parser};
 
@@ -25,7 +29,7 @@ pub enum Node {
         items: Vec<Node>,
         line: usize,
     },
-    /// `*name`: its target is not resolved here.
+    /// `*name` whose anchor is not defined before it: not resolved.
     Alias {
         line: usize,
     },
@@ -56,10 +60,19 @@ impl Node {
         self.entry(key).map(|e| &e.value)
     }
 
-    /// The entry of `key`, when this is a mapping that has it.
+    /// The entry of `key`, when this is a mapping that has it: its own,
+    /// else one a merge key (`<<`) brings in, the first merged mapping first.
     pub fn entry(&self, key: &str) -> Option<&Entry> {
-        match self {
-            Node::Map { entries, .. } => entries.iter().find(|e| e.key == key),
+        let Node::Map { entries, .. } = self else {
+            return None;
+        };
+        if let Some(e) = entries.iter().find(|e| e.key == key && e.key != MERGE_KEY) {
+            return Some(e);
+        }
+        let merged = entries.iter().find(|e| e.key == MERGE_KEY)?;
+        match &merged.value {
+            m @ Node::Map { .. } => m.entry(key),
+            Node::Seq { items, .. } => items.iter().find_map(|m| m.entry(key)),
             _ => None,
         }
     }
@@ -89,6 +102,12 @@ impl Node {
     }
 }
 
+/// The YAML merge key.
+pub const MERGE_KEY: &str = "<<";
+
+/// The nodes anchors were set on, by the parser's anchor id.
+type Anchors = std::collections::HashMap<usize, Node>;
+
 /// `text` parsed: its first document's root, or `None` for an empty
 /// document or one the parser refuses (the render already decided the file
 /// is valid; a raw file that cannot be placed only loses its line numbers).
@@ -103,41 +122,48 @@ pub fn parse(text: &str) -> Option<Node> {
         }
     }
     let (first, span) = events.next()?;
-    node(first, span.start.line(), &mut events)
+    node(first, span.start.line(), &mut events, &mut Anchors::new())
 }
 
 fn node<'a>(
     ev: Event<'a>,
     line: usize,
     events: &mut impl Iterator<Item = (Event<'a>, saphyr_parser::Span)>,
+    anchors: &mut Anchors,
 ) -> Option<Node> {
-    match ev {
-        Event::Scalar(v, ..) => Some(Node::Scalar {
-            value: v.into_owned(),
-            line,
-        }),
-        Event::Alias(_) => Some(Node::Alias { line }),
-        Event::SequenceStart(..) => {
+    let (n, anchor) = match ev {
+        Event::Scalar(v, _, anchor, _) => (
+            Node::Scalar {
+                value: v.into_owned(),
+                line,
+            },
+            anchor,
+        ),
+        Event::Alias(id) => {
+            return Some(anchors.get(&id).cloned().unwrap_or(Node::Alias { line }));
+        }
+        Event::SequenceStart(anchor, _) => {
             let mut items = Vec::new();
             loop {
                 let (ev, span) = events.next()?;
                 if matches!(ev, Event::SequenceEnd) {
-                    return Some(Node::Seq { items, line });
+                    break;
                 }
-                items.push(node(ev, span.start.line(), events)?);
+                items.push(node(ev, span.start.line(), events, anchors)?);
             }
+            (Node::Seq { items, line }, anchor)
         }
-        Event::MappingStart(..) => {
+        Event::MappingStart(anchor, _) => {
             let mut entries = Vec::new();
             loop {
                 let (ev, span) = events.next()?;
                 if matches!(ev, Event::MappingEnd) {
-                    return Some(Node::Map { entries, line });
+                    break;
                 }
                 let key_line = span.start.line();
-                let key = node(ev, key_line, events)?;
+                let key = node(ev, key_line, events, anchors)?;
                 let (ev, span) = events.next()?;
-                let value = node(ev, span.start.line(), events)?;
+                let value = node(ev, span.start.line(), events, anchors)?;
                 if let Node::Scalar { value: key, .. } = key {
                     entries.push(Entry {
                         key,
@@ -146,9 +172,14 @@ fn node<'a>(
                     });
                 }
             }
+            (Node::Map { entries, line }, anchor)
         }
-        _ => None,
+        _ => return None,
+    };
+    if anchor != 0 {
+        anchors.insert(anchor, n.clone());
     }
+    Some(n)
 }
 
 /// Line `line` (1-based) of `text`, without its line ending
@@ -213,9 +244,30 @@ mod tests {
             s.get("web").unwrap().get("cap_drop").unwrap().items()[0].as_str(),
             Some("ALL")
         );
-        assert_eq!(s.get("b"), Some(&Node::Alias { line: 2 }));
+        // The alias is the anchored node, with the anchor's line.
+        assert_eq!(s.get("b").unwrap().get("k").unwrap().as_str(), Some("v"));
+        assert_eq!(s.get("b").unwrap().line(), 1);
         assert_eq!(parse(""), None);
         assert_eq!(parse("a: [1, 2\n"), None);
+    }
+
+    /// A merge key brings the anchored mapping's entries in, after the
+    /// mapping's own, each with the line it is written on.
+    #[test]
+    fn merge_keys_bring_in_the_anchored_entries() {
+        let text = "x-base: &base\n  cap_add:\n    - NET_ADMIN # vpn\n  read_only: true\nx-more: &more\n  user: \"1000\"\nservices:\n  web:\n    <<: [*base, *more]\n    read_only: false\n";
+        let root = parse(text).unwrap();
+        let web = root.get("services").unwrap().get("web").unwrap();
+        let cap = &web.get("cap_add").unwrap().items()[0];
+        assert_eq!((cap.as_str(), cap.line()), (Some("NET_ADMIN"), 3));
+        assert!(has_comment(text, cap.line()));
+        assert_eq!(web.get("read_only").unwrap().as_str(), Some("false"));
+        assert_eq!(web.entry("user").unwrap().line, 6);
+        let single = parse("x: &x {a: 1}\ny:\n  <<: *x\n").unwrap();
+        assert_eq!(
+            single.get("y").unwrap().get("a").unwrap().as_str(),
+            Some("1")
+        );
     }
 
     #[test]

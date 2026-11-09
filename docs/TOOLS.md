@@ -300,7 +300,15 @@ and disagree resolve to `required`.
     project's render, read by the server as the admin); else `-1` derived
     for a non-internal bridge; internal and non-bridge networks are not
     checked. `drift` findings come only from `homelab_compose_standards` and
-    never refuse. Per
+    never refuse. A `standards:healthcheck` finding may carry `suggestion`:
+    the image's own HEALTHCHECK (`docker.image_inspect`'s `healthcheck`,
+    reported per image in `ConfigReport.standards.image_healthchecks`) as the
+    service's `healthcheck:` block to add; it is absent when the node lacks
+    the image or the image has none. `standards:port_bind_address` compares
+    a published port's address with the node's inventory `lan_ip`; without
+    one it is not checked. Line comments (several rules' "with a comment")
+    are read from the raw file: the item's own line or a comment-only line
+    directly above, an anchored item's where the anchor is written. Per
     caller: a **grant** is refused when a finding of severity `error` is not
     excepted: `denied` with `data.rule: "standards"`, `data.node`,
     `data.project` and `data.findings`, a hint per rule, and nothing written
