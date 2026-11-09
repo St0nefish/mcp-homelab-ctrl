@@ -71,7 +71,7 @@ for a in "$@"; do case "$a" in */hlctrl-image-pins.yml) pinned=1; { printf '%s '
 case "$1" in
 pull) if [ -e "$T/fx/pull.sleep" ]; then sleep "$(cat "$T/fx/pull.sleep")"; fi
   if [ -e "$T/fx/pull.fail" ]; then echo 'Error response from daemon: manifest unknown' >&2; exit 1; fi; cat "$T/fx/pull.out" ;;
-ps) case "$*" in *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
+ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -101,7 +101,11 @@ image)
 system) cat "$T/fx/df.out" ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
-network) case "$2" in ls) cat "$T/fx/network_ls.out" ;; inspect) cat "$T/fx/network_inspect.out" ;; esac ;;
+network) case "$2" in
+  ls) cat "$T/fx/network_ls.out" ;;
+  inspect) case "$*" in *'"internal":'*) cat "$T/fx/networks.out" ;; *) cat "$T/fx/network_inspect.out" ;; esac ;;
+  rm) if [ -e "$T/fx/network_rm.fail" ]; then echo 'Error response from daemon: error while removing network: network has active endpoints' >&2; exit 1; fi ;;
+  esac ;;
 compose)
   secret() {
     [ -e "$T/fx/secret.fail" ] || return 1
@@ -6572,4 +6576,239 @@ fn the_node_set_skips_a_project_past_the_cap() {
     let res = ok(&r);
     assert_eq!(res["lines"], json!(["a <redacted> b"]), "{r}");
     assert_eq!(res["scrub_incomplete"], true, "{r}");
+}
+
+// ---------------------------------------------------------------------------
+// docker.networks / docker.volumes / docker.container_labels
+// ---------------------------------------------------------------------------
+
+/// `networks.out`: `net-web` (project web, two members) and the default
+/// bridge (no labels, no members).
+fn networks_fixture(fx: &Fx) {
+    std::fs::write(fx.path("fx/network_ls.out"), "\"net-web\"\n\"bridge\"\n").unwrap();
+    std::fs::write(
+        fx.path("fx/networks.out"),
+        concat!(
+            r#"{"name":"net-web","id":"n1","driver":"bridge","internal":true,"ipam":[{"Subnet":"172.20.0.0/16","Gateway":"172.20.0.1"}],"labels":{"com.docker.compose.project":"web"},"containers":{"c2":{"Name":"web-2","IPv4Address":""},"c1":{"Name":"web-1","IPv4Address":"172.20.0.2/16"}}}"#,
+            "\n",
+            r#"{"name":"bridge","id":"n0","driver":"bridge","internal":false,"ipam":null,"labels":{},"containers":{}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn docker_networks_lists_every_network_with_its_members() {
+    let Some(fx) = Fx::new() else { return };
+    networks_fixture(&fx);
+    let r = fx.call("docker.networks", json!({}));
+    let res = ok(&r);
+    assert_eq!(res["truncated"], false);
+    let web = &res["networks"][0];
+    assert_eq!(web["name"], "net-web");
+    assert_eq!(web["internal"], true);
+    assert_eq!(web["subnets"], json!(["172.20.0.0/16"]));
+    assert_eq!(web["labels"]["com.docker.compose.project"], "web");
+    assert_eq!(
+        web["members"],
+        json!([{"container": "web-1", "ipv4": "172.20.0.2/16"}, {"container": "web-2"}])
+    );
+    assert_eq!(res["networks"][1]["members"], json!([]));
+    assert_eq!(
+        fx.last().argv,
+        [
+            "network",
+            "inspect",
+            "--format",
+            parse::NETWORKS_FORMAT,
+            "--",
+            "net-web",
+            "bridge"
+        ]
+    );
+}
+
+#[test]
+fn docker_networks_is_the_admins() {
+    let Some(fx) = Fx::new() else { return };
+    networks_fixture(&fx);
+    let r = fx.call_as("docker.networks", json!({}), &tenant(&["web"], false));
+    assert_eq!(err_kind(&r), "denied");
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    assert!(fx.runs().is_empty(), "nothing ran");
+}
+
+#[test]
+fn docker_networks_caps_the_list_and_the_members() {
+    let rows = (0..3)
+        .map(|i| {
+            format!(
+                r#"{{"name":"n{i}","id":"{i}","driver":"bridge","internal":false,"ipam":[],"labels":null,"containers":{{"a":{{"Name":"x","IPv4Address":""}},"b":{{"Name":"y","IPv4Address":""}}}}}}"#
+            )
+        })
+        .collect::<Vec<_>>()
+        .join("\n");
+    let parsed = parse::networks(rows.as_bytes(), 1).unwrap();
+    assert_eq!(parsed.len(), 3);
+    assert!(
+        parsed
+            .iter()
+            .all(|n| n.members.len() == 1 && n.members_truncated)
+    );
+    assert_eq!(parsed[0].members[0].container, "x");
+}
+
+#[test]
+fn docker_volumes_lists_a_projects_volumes_by_label() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("fx/volume_ls.out"), "\"web_data\"\n\"other\"\n").unwrap();
+    std::fs::write(
+        fx.path("fx/volume_inspect.out"),
+        concat!(
+            r#"{"name":"web_data","driver":"local","options":null,"labels":{"com.docker.compose.project":"web"}}"#,
+            "\n",
+            r#"{"name":"other","driver":"local","options":null,"labels":{"com.docker.compose.project":"other"}}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+    let r = fx.call("docker.volumes", json!({"project": "web"}));
+    assert_eq!(
+        ok(&r)["volumes"],
+        json!([{"name": "web_data", "driver": "local"}]),
+        "a row labelled for another project is never reported"
+    );
+    let runs = fx.runs();
+    assert_eq!(
+        runs[0].argv,
+        [
+            "volume",
+            "ls",
+            "--filter",
+            "label=com.docker.compose.project=web",
+            "--format",
+            parse::VOLUME_LS_FORMAT
+        ]
+    );
+    assert_eq!(
+        runs[1].argv[..4],
+        [
+            "volume",
+            "inspect",
+            "--format",
+            parse::VOLUME_INSPECT_FORMAT
+        ]
+    );
+    assert_eq!(runs[1].argv[4..], ["--", "web_data", "other"]);
+
+    let r = fx.call_as(
+        "docker.volumes",
+        json!({"project": "web"}),
+        &tenant(&["other"], false),
+    );
+    assert_eq!(err_kind(&r), "denied");
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    let r = fx.call_as(
+        "docker.volumes",
+        json!({"project": "web"}),
+        &tenant(&["web"], false),
+    );
+    assert!(r.get("error").is_none(), "{r}");
+    let r = fx.call("docker.volumes", json!({"project": "-x"}));
+    assert_eq!(err_kind(&r), "schema");
+}
+
+fn labels_fixture(fx: &Fx) {
+    std::fs::write(
+        fx.path("fx/labels_ps.out"),
+        format!(
+            concat!(
+                r#"{{"id":"{a}","names":"web-1","traefik_enable":"true","traefik_docker_network":"net-rp-web","compose_project":"web","compose_service":"web","compose_config_hash":"h1"}}"#,
+                "\n",
+                r#"{{"id":"{b}","names":"priv-1","traefik_enable":"","traefik_docker_network":"","compose_project":"","compose_service":"","compose_config_hash":""}}"#,
+                "\n"
+            ),
+            a = id('a'),
+            b = id('b')
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn docker_container_labels_reads_only_the_labels_asked_for() {
+    let Some(fx) = Fx::new() else { return };
+    labels_fixture(&fx);
+    let r = fx.call(
+        "docker.container_labels",
+        json!({"keys": ["traefik.enable", "traefik.docker.network"]}),
+    );
+    let res = ok(&r);
+    assert_eq!(
+        res["containers"][0]["values"],
+        json!({"traefik.enable": "true", "traefik.docker.network": "net-rp-web"})
+    );
+    assert_eq!(res["containers"][0]["container"], "web-1");
+    assert_eq!(res["containers"][1]["values"], json!({}));
+    assert_eq!(
+        fx.last().argv,
+        ["ps", "--no-trunc", "--format", parse::LABELS_FORMAT]
+    );
+
+    // A project's containers: docker filters, and the label is checked again.
+    let r = fx.call(
+        "docker.container_labels",
+        json!({"keys": ["com.docker.compose.config-hash"], "project": "web", "include_stopped": true}),
+    );
+    assert_eq!(
+        ok(&r)["containers"],
+        json!([{"container": "web-1", "id": id('a'), "values": {"com.docker.compose.config-hash": "h1"}}])
+    );
+    assert_eq!(
+        fx.last().argv,
+        [
+            "ps",
+            "-a",
+            "--filter",
+            "label=com.docker.compose.project=web",
+            "--no-trunc",
+            "--format",
+            parse::LABELS_FORMAT
+        ]
+    );
+}
+
+#[test]
+fn docker_container_labels_refuses_other_labels_and_scopes_a_tenant() {
+    let Some(fx) = Fx::new() else { return };
+    labels_fixture(&fx);
+    for keys in [
+        json!([]),
+        json!(["com.example.secret"]),
+        json!(["traefik.enable", "traefik.enable"]),
+    ] {
+        let r = fx.call("docker.container_labels", json!({"keys": keys}));
+        assert_eq!(err_kind(&r), "schema", "{keys}");
+    }
+    let keys = json!(["traefik.enable"]);
+    let r = fx.call_as(
+        "docker.container_labels",
+        json!({"keys": keys}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    let r = fx.call_as(
+        "docker.container_labels",
+        json!({"keys": keys, "project": "other"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    fx.clear_log();
+    let r = fx.call_as(
+        "docker.container_labels",
+        json!({"keys": keys, "project": "web"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(ok(&r)["containers"][0]["container"], "web-1");
 }

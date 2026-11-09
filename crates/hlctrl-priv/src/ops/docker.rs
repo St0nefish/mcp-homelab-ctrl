@@ -23,6 +23,11 @@ use crate::proto::docker_ops::{
     EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
     ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, LogsResult, PruneMode, PsFilter,
 };
+use crate::proto::docker_ops::{
+    ContainerLabelsParams, ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels,
+    DockerNetworks, DockerVolumes, LABEL_ROWS_MAX, NETWORK_MEMBERS_MAX, NETWORKS_MAX,
+    NetworksResult, VOLUMES_MAX, VolumeRow, VolumesParams, VolumesResult, WellKnownLabel,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
 use crate::proto::ops::NoParams;
@@ -55,6 +60,14 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     d.register::<DockerImageLs, _>(move |_ctx, NoParams {}| image_ls(&r));
     let r = rt.clone();
     d.register::<DockerDf, _>(move |_ctx, NoParams {}| df(&r));
+    let r = rt.clone();
+    d.register::<DockerNetworks, _>(move |_ctx, p| networks(&r, &Caller::of(&p.role)));
+    let r = rt.clone();
+    d.register::<DockerVolumes, _>(move |_ctx, p| volumes(&r, &Caller::of(&p.role), &p));
+    let r = rt.clone();
+    d.register::<DockerContainerLabels, _>(move |_ctx, p| {
+        container_labels(&r, &Caller::of(&p.role), &p)
+    });
 }
 
 fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError> {
@@ -563,4 +576,113 @@ fn df(rt: &Runtime) -> Result<DfResult, HelperError> {
     ]);
     let out = capture_ok(&c)?;
     parse::df(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+// ---------------------------------------------------------------------------
+// docker.networks / docker.volumes / docker.container_labels
+// ---------------------------------------------------------------------------
+
+/// `denied` (`tenant_scope`) for a tenant: the op reads the whole node.
+fn require_admin(caller: &Caller, what: &str) -> Result<(), HelperError> {
+    match caller {
+        Caller::Admin => Ok(()),
+        Caller::Tenant(_) => Err(denied(
+            super::caller::TENANT_SCOPE,
+            what,
+            format!("{what} reads every project's objects on the node; it is the admin's"),
+        )),
+    }
+}
+
+/// `docker.networks`: the first [`NETWORKS_MAX`] networks of `docker
+/// network ls`, inspected.
+fn networks(rt: &Runtime, caller: &Caller) -> Result<NetworksResult, HelperError> {
+    require_admin(caller, "docker.networks")?;
+    let names = docker::network_names(&rt.programs)?;
+    let truncated = names.len() > NETWORKS_MAX;
+    let names: Vec<&docker::args::NetworkName> = names.iter().take(NETWORKS_MAX).collect();
+    let networks = docker::networks(&rt.programs, &names, NETWORK_MEMBERS_MAX)?;
+    Ok(NetworksResult {
+        networks,
+        truncated,
+    })
+}
+
+/// `docker.volumes`: the volumes labelled with `p.project`, by name.
+fn volumes(rt: &Runtime, caller: &Caller, p: &VolumesParams) -> Result<VolumesResult, HelperError> {
+    caller.require_project(&p.project)?;
+    let names = docker::project_volume_names(&rt.programs, &p.project)?;
+    let truncated = names.len() > VOLUMES_MAX;
+    let names: Vec<&docker::args::VolumeName> = names.iter().take(VOLUMES_MAX).collect();
+    let infos = docker::volume_inspect(&rt.programs, &names)?;
+    Ok(VolumesResult {
+        volumes: infos
+            .into_iter()
+            // docker's filter is the authority; the label is checked again
+            // so a row can only ever be the project's own.
+            .filter(|v| v.compose_project() == Some(p.project.as_str()))
+            .map(|v| VolumeRow {
+                name: v.name,
+                driver: v.driver,
+            })
+            .collect(),
+        truncated,
+    })
+}
+
+/// `docker.container_labels`.
+fn container_labels(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerLabelsParams,
+) -> Result<ContainerLabelsResult, HelperError> {
+    let filter = match (&p.project, caller) {
+        (Some(project), _) => {
+            caller.require_project(project)?;
+            Some(LabelFilter::Project(project.clone()))
+        }
+        (None, Caller::Admin) => None,
+        (None, Caller::Tenant(_)) => {
+            return Err(denied(
+                super::caller::TENANT_SCOPE,
+                "docker.container_labels",
+                "name one of this caller's projects: every container of the node is the admin's \
+                 to list",
+            ));
+        }
+    };
+    let rows = docker::container_labels(&rt.programs, filter.as_ref(), p.include_stopped)?;
+    let truncated = rows.len() > LABEL_ROWS_MAX;
+    let containers = rows
+        .into_iter()
+        // docker's filter is the authority; the label is checked again for
+        // a project-scoped listing.
+        .filter(|r| match &p.project {
+            Some(project) => {
+                r.labels
+                    .get(&WellKnownLabel::ComposeProject)
+                    .map(String::as_str)
+                    == Some(project.as_str())
+            }
+            None => true,
+        })
+        .take(LABEL_ROWS_MAX)
+        .map(|r| ContainerLabelsRow {
+            container: r.name,
+            id: r.id.as_str().to_string(),
+            values: p
+                .keys
+                .iter()
+                .filter_map(|k| {
+                    r.labels
+                        .get(&k)
+                        .map(|v| (k.as_str().to_string(), v.clone()))
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(ContainerLabelsResult {
+        containers,
+        truncated,
+    })
 }

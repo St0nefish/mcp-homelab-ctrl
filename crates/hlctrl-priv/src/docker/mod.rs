@@ -453,6 +453,71 @@ pub fn network_detail(
     parse::network_detail(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
+/// `docker network inspect --format NETWORKS_FORMAT` of networks docker
+/// itself listed, each with at most `members_max` members.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn networks(
+    programs: &Programs,
+    names: &[&NetworkName],
+    members_max: usize,
+) -> Result<Vec<crate::proto::docker_ops::NetworkRow>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&["network", "inspect", "--format", parse::NETWORKS_FORMAT])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::networks(out.stdout_bytes(), members_max).map_err(|e| bad_output(&e))
+}
+
+/// The names of the volumes labelled with compose project `project`
+/// (`docker volume ls --filter label=com.docker.compose.project=<p>`).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn project_volume_names(
+    programs: &Programs,
+    project: &crate::proto::types::ProjectName,
+) -> Result<Vec<VolumeName>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["volume", "ls"])
+        .opt("--filter", &LabelFilter::Project(project.clone()))
+        .map_err(argv_err)?
+        .lits(&["--format", parse::VOLUME_LS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::volume_names(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker ps [-a] [--filter label=…] --no-trunc --format LABELS_FORMAT`:
+/// each container with the well-known labels it carries.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn container_labels(
+    programs: &Programs,
+    filter: Option<&LabelFilter>,
+    include_stopped: bool,
+) -> Result<Vec<parse::LabelsEntry>, HelperError> {
+    let mut c = cmd(docker(programs)?).lit("ps");
+    if include_stopped {
+        c = c.lit("-a");
+    }
+    if let Some(f) = filter {
+        c = c.opt("--filter", f).map_err(argv_err)?;
+    }
+    let c = c.lits(&["--no-trunc", "--format", parse::LABELS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::container_labels(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
 /// `docker image inspect` of one image: `None` when the node has no image
 /// of that name.
 ///

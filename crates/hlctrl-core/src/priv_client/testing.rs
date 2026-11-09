@@ -237,6 +237,103 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `docker.networks` with `networks` for the admin; a tenant
+    /// `role` is `denied` (`tenant_scope`), as the helper answers.
+    pub fn with_networks(
+        &self,
+        networks: Vec<hlctrl_priv::proto::docker_ops::NetworkRow>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{DockerNetworks, NetworksResult};
+        use hlctrl_priv::proto::role::Role;
+        self.on::<DockerNetworks, _>(move |p| match p.role {
+            Role::Admin => Ok(NetworksResult {
+                networks: networks.clone(),
+                truncated: false,
+            }),
+            Role::Tenant(_) => Err(tenant_scope("docker.networks")),
+        })
+    }
+
+    /// Answer `docker.volumes` from `volumes` (project, volume name): the
+    /// asked project's, for the admin or a tenant holding it.
+    pub fn with_volumes(&self, volumes: &[(&str, &str)]) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{DockerVolumes, VolumeRow, VolumesResult};
+        let volumes: Vec<(String, String)> = volumes
+            .iter()
+            .map(|(p, v)| ((*p).to_string(), (*v).to_string()))
+            .collect();
+        self.on::<DockerVolumes, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            Ok(VolumesResult {
+                volumes: volumes
+                    .iter()
+                    .filter(|(project, _)| project == p.project.as_str())
+                    .map(|(_, name)| VolumeRow {
+                        name: name.clone(),
+                        driver: "local".into(),
+                    })
+                    .collect(),
+                truncated: false,
+            })
+        })
+    }
+
+    /// Answer `docker.container_labels` from `containers` (name and every
+    /// label it carries), as the helper does: only the keys asked for, a
+    /// project's containers by their `com.docker.compose.project` label,
+    /// and a tenant refused (`tenant_scope`) without a project of its own.
+    /// Every container counts as running.
+    pub fn with_container_labels(
+        &self,
+        containers: Vec<(
+            String,
+            BTreeMap<hlctrl_priv::proto::docker_ops::WellKnownLabel, String>,
+        )>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{
+            ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels, WellKnownLabel,
+        };
+        self.on::<DockerContainerLabels, _>(move |p| {
+            match &p.project {
+                Some(project) if !role_holds(&p.role, project) => {
+                    return Err(tenant_scope(project.as_str()));
+                }
+                None if !matches!(p.role, hlctrl_priv::proto::role::Role::Admin) => {
+                    return Err(tenant_scope("docker.container_labels"));
+                }
+                _ => {}
+            }
+            Ok(ContainerLabelsResult {
+                containers: containers
+                    .iter()
+                    .filter(|(_, labels)| {
+                        p.project.as_ref().is_none_or(|project| {
+                            labels
+                                .get(&WellKnownLabel::ComposeProject)
+                                .map(String::as_str)
+                                == Some(project.as_str())
+                        })
+                    })
+                    .enumerate()
+                    .map(|(i, (name, labels))| ContainerLabelsRow {
+                        container: name.clone(),
+                        id: format!("{i:064x}"),
+                        values: p
+                            .keys
+                            .iter()
+                            .filter_map(|k| {
+                                labels.get(&k).map(|v| (k.as_str().to_string(), v.clone()))
+                            })
+                            .collect(),
+                    })
+                    .collect(),
+                truncated: false,
+            })
+        })
+    }
+
     /// Answer `O` with `f`, recording each call.
     pub fn on<O, F>(&self, f: F) -> &Self
     where
@@ -535,6 +632,27 @@ impl PrivTransport for Lossy {
 
     async fn policy_cache(&self) -> Result<Arc<super::PolicyCell>, crate::error::HlError> {
         self.inner.policy_cache().await
+    }
+}
+
+/// The helper's `tenant_scope` refusal of `target`.
+fn tenant_scope(target: &str) -> HelperError {
+    HelperError::new(
+        hlctrl_priv::proto::ErrorKind::Denied,
+        format!("{target} is outside this caller's projects"),
+    )
+    .with("rule", hlctrl_priv::ops::caller::TENANT_SCOPE)
+    .with("target", target)
+}
+
+/// Whether `role` may touch `project`: the admin always, a tenant holding it.
+fn role_holds(
+    role: &hlctrl_priv::proto::role::Role,
+    project: &hlctrl_priv::proto::types::ProjectName,
+) -> bool {
+    match role {
+        hlctrl_priv::proto::role::Role::Admin => true,
+        hlctrl_priv::proto::role::Role::Tenant(t) => t.projects().contains(project),
     }
 }
 
@@ -1204,6 +1322,74 @@ mod tests {
         // Production validation is unchanged: 0 is still refused.
         let yaml = "version: 1\npeer_uid: 0\n";
         assert!(hlctrl_priv::policy::load::parse_policy(yaml).is_err());
+    }
+
+    fn tenant_of(project: &str) -> crate::priv_client::proto::Role {
+        use hlctrl_priv::proto::role::{ProjectSet, Role};
+        use hlctrl_priv::proto::types::ProjectName;
+        Role::tenant(ProjectSet::one(ProjectName::parse(project).unwrap()))
+    }
+
+    /// The lifecycle reads: networks for the admin only, a project's
+    /// volumes, and the labels asked for, scoped as the helper scopes them.
+    #[tokio::test]
+    async fn network_volume_and_label_reads() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{LabelKeys, NetworkRow, WellKnownLabel};
+        use hlctrl_priv::proto::types::ProjectName;
+        let h = FakeHelper::new();
+        h.with_networks(vec![NetworkRow {
+            name: "net-web".into(),
+            ..NetworkRow::default()
+        }]);
+        h.with_volumes(&[("web", "web_data"), ("db", "db_data")]);
+        h.with_container_labels(vec![
+            (
+                "web-1".into(),
+                BTreeMap::from([
+                    (WellKnownLabel::ComposeProject, "web".into()),
+                    (WellKnownLabel::TraefikEnable, "true".into()),
+                ]),
+            ),
+            (
+                "db-1".into(),
+                BTreeMap::from([(WellKnownLabel::ComposeProject, "db".into())]),
+            ),
+        ]);
+        let c = h.priv_client("box4", "hlctrl");
+        let web = ProjectName::parse("web").unwrap();
+
+        let n = c.docker_networks(&Role::Admin).await.unwrap();
+        assert_eq!(n.networks[0].name, "net-web");
+        let err = c.docker_networks(&tenant_of("web")).await.unwrap_err();
+        assert!(matches!(err, crate::HlError::Denied { .. }), "{err:?}");
+
+        let v = c.docker_volumes(&web, &tenant_of("web")).await.unwrap();
+        assert_eq!(v.volumes.len(), 1);
+        assert_eq!(v.volumes[0].name, "web_data");
+        assert!(c.docker_volumes(&web, &tenant_of("db")).await.is_err());
+
+        let keys = LabelKeys::new(vec![WellKnownLabel::TraefikEnable]).unwrap();
+        let all = c
+            .docker_container_labels(keys.clone(), None, false, &Role::Admin)
+            .await
+            .unwrap();
+        assert_eq!(all.containers.len(), 2);
+        assert_eq!(all.containers[0].values["traefik.enable"], "true");
+        assert!(all.containers[1].values.is_empty());
+        let own = c
+            .docker_container_labels(keys.clone(), Some(&web), true, &tenant_of("web"))
+            .await
+            .unwrap();
+        assert_eq!(own.containers.len(), 1);
+        assert!(
+            c.docker_container_labels(keys, None, false, &tenant_of("web"))
+                .await
+                .is_err()
+        );
+        let calls = h.calls_of(Method::DockerContainerLabels);
+        assert_eq!(calls[1].params["include_stopped"], true);
+        assert_eq!(calls[1].params["project"], "web");
     }
 
     #[tokio::test]

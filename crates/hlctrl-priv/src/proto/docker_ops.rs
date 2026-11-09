@@ -1209,6 +1209,259 @@ pub struct DfResult {
 }
 
 // ---------------------------------------------------------------------------
+// docker.networks / docker.volumes / docker.container_labels
+// ---------------------------------------------------------------------------
+
+/// The most networks `docker.networks` reports.
+pub const NETWORKS_MAX: usize = 1000;
+/// The most members `docker.networks` reports per network.
+pub const NETWORK_MEMBERS_MAX: usize = 1000;
+/// The most volumes `docker.volumes` reports.
+pub const VOLUMES_MAX: usize = 1000;
+/// The most containers `docker.container_labels` reports.
+pub const LABEL_ROWS_MAX: usize = 1000;
+
+/// `docker.networks`: every network of the node (`docker network ls`, the
+/// helper's own list), with what it is and who is attached. The admin's;
+/// a tenant is `denied` (`tenant_scope`): other projects' networks are
+/// outside its scope.
+pub struct DockerNetworks;
+
+impl Op for DockerNetworks {
+    const METHOD: Method = Method::DockerNetworks;
+    type Params = RoleParams;
+    type Result = NetworksResult;
+}
+
+/// The params of an op that takes nothing but the caller's role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RoleParams {
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworksResult {
+    /// At most [`NETWORKS_MAX`], in `docker network ls` order.
+    pub networks: Vec<NetworkRow>,
+    /// More networks exist than were reported.
+    pub truncated: bool,
+}
+
+/// One network, as `docker network inspect` describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkRow {
+    pub name: String,
+    /// The full id.
+    pub id: String,
+    pub driver: String,
+    pub internal: bool,
+    /// `.IPAM.Config[].Subnet`, in docker's order.
+    pub subnets: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// The containers attached (`.Containers`), at most
+    /// [`NETWORK_MEMBERS_MAX`], by container name.
+    pub members: Vec<NetworkMember>,
+    /// More members exist than were reported.
+    pub members_truncated: bool,
+}
+
+impl NetworkRow {
+    /// The compose project that created the network, by its
+    /// `com.docker.compose.project` label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .get(WellKnownLabel::ComposeProject.as_str())
+            .map(String::as_str)
+    }
+}
+
+/// A container attached to a network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkMember {
+    /// The container's name, without docker's leading `/`.
+    pub container: String,
+    /// The endpoint's IPv4 address with its prefix length
+    /// (`172.18.0.2/16`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
+}
+
+/// `docker.volumes`: the volumes compose created for a project (labelled
+/// `com.docker.compose.project=<project>`), by name. A read: nothing is
+/// deleted. A tenant only for its own projects (`tenant_scope`).
+pub struct DockerVolumes;
+
+impl Op for DockerVolumes {
+    const METHOD: Method = Method::DockerVolumes;
+    type Params = VolumesParams;
+    type Result = VolumesResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumesParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumesResult {
+    /// At most [`VOLUMES_MAX`].
+    pub volumes: Vec<VolumeRow>,
+    /// More volumes exist than were reported.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeRow {
+    pub name: String,
+    pub driver: String,
+}
+
+/// A container label `docker.container_labels` may read: a closed set, so
+/// no other label (and no value a label might carry for an app) is
+/// representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub enum WellKnownLabel {
+    #[serde(rename = "traefik.enable")]
+    TraefikEnable,
+    #[serde(rename = "traefik.docker.network")]
+    TraefikDockerNetwork,
+    #[serde(rename = "com.docker.compose.project")]
+    ComposeProject,
+    #[serde(rename = "com.docker.compose.service")]
+    ComposeService,
+    #[serde(rename = "com.docker.compose.config-hash")]
+    ComposeConfigHash,
+}
+
+impl WellKnownLabel {
+    pub const ALL: &'static [WellKnownLabel] = &[
+        WellKnownLabel::TraefikEnable,
+        WellKnownLabel::TraefikDockerNetwork,
+        WellKnownLabel::ComposeProject,
+        WellKnownLabel::ComposeService,
+        WellKnownLabel::ComposeConfigHash,
+    ];
+
+    /// The label key.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WellKnownLabel::TraefikEnable => "traefik.enable",
+            WellKnownLabel::TraefikDockerNetwork => "traefik.docker.network",
+            WellKnownLabel::ComposeProject => "com.docker.compose.project",
+            WellKnownLabel::ComposeService => "com.docker.compose.service",
+            WellKnownLabel::ComposeConfigHash => "com.docker.compose.config-hash",
+        }
+    }
+}
+
+impl fmt::Display for WellKnownLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `docker.container_labels`: the values of some [`WellKnownLabel`]s on
+/// each container. Running containers only unless `include_stopped`. The
+/// admin may list every container, or one project's; a tenant must name a
+/// project of its own (`tenant_scope`).
+pub struct DockerContainerLabels;
+
+impl Op for DockerContainerLabels {
+    const METHOD: Method = Method::DockerContainerLabels;
+    type Params = ContainerLabelsParams;
+    type Result = ContainerLabelsResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ContainerLabelsParams {
+    /// The labels to read: at least one, no duplicate.
+    pub keys: LabelKeys,
+    /// Only this project's containers (`com.docker.compose.project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectName>,
+    #[serde(default)]
+    pub include_stopped: bool,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// A non-empty, duplicate-free list of [`WellKnownLabel`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "Vec<WellKnownLabel>", into = "Vec<WellKnownLabel>")]
+pub struct LabelKeys(Vec<WellKnownLabel>);
+
+impl LabelKeys {
+    /// # Errors
+    ///
+    /// [`NameError`] for an empty list or a duplicate.
+    pub fn new(keys: Vec<WellKnownLabel>) -> Result<Self, NameError> {
+        if keys.is_empty() {
+            return Err(name_error("keys", "", "must name at least one label"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = keys.iter().find(|k| !seen.insert(**k)) {
+            return Err(name_error("keys", dup.as_str(), "is named twice"));
+        }
+        Ok(Self(keys))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = WellKnownLabel> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+impl TryFrom<Vec<WellKnownLabel>> for LabelKeys {
+    type Error = NameError;
+    fn try_from(v: Vec<WellKnownLabel>) -> Result<Self, NameError> {
+        Self::new(v)
+    }
+}
+
+impl From<LabelKeys> for Vec<WellKnownLabel> {
+    fn from(k: LabelKeys) -> Self {
+        k.0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerLabelsResult {
+    /// At most [`LABEL_ROWS_MAX`].
+    pub containers: Vec<ContainerLabelsRow>,
+    /// More containers exist than were reported.
+    pub truncated: bool,
+}
+
+/// One container's values of the labels asked for. A label the container
+/// does not carry (or carries empty) is absent from `values`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerLabelsRow {
+    /// The container's name.
+    pub container: String,
+    /// The full 64-hex id.
+    pub id: String,
+    /// Keyed by the label ([`WellKnownLabel::as_str`]).
+    pub values: std::collections::BTreeMap<String, String>,
+}
+
+// ---------------------------------------------------------------------------
 // compose.*
 // ---------------------------------------------------------------------------
 
