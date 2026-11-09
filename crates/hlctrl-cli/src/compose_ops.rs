@@ -1771,6 +1771,7 @@ nodes:
                     omitted: Vec::new(),
                     networks: Vec::new(),
                     image_healthchecks: Default::default(),
+                    image_tools: Default::default(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1849,6 +1850,7 @@ nodes:
                     omitted: Vec::new(),
                     networks: Vec::new(),
                     image_healthchecks: Default::default(),
+                    image_tools: Default::default(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1925,6 +1927,7 @@ nodes:
                         live: true,
                     }],
                     image_healthchecks: Default::default(),
+                    image_tools: Default::default(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1956,7 +1959,11 @@ nodes:
                     finished_at: String::new(),
                     oom_killed: false,
                 },
-                health: None,
+                health: Some(hlctrl_priv::proto::docker_ops::DetailHealth {
+                    status: "healthy".into(),
+                    failing_streak: 0,
+                    log: vec![],
+                }),
                 env: vec![],
                 env_withheld: 0,
                 mounts: vec![],

@@ -66,6 +66,8 @@ struct Ctx<'a> {
     /// Each network's definition the sources carry (live, or declared by
     /// its owner project), by docker name.
     networks: &'a [NamedNetwork],
+    /// Each image's probing tools, as the helper read them.
+    image_tools: &'a std::collections::BTreeMap<String, hlctrl_priv::proto::docker_ops::ImageTools>,
     /// Each image's own HEALTHCHECK, as the helper read it.
     image_healthchecks:
         &'a std::collections::BTreeMap<String, hlctrl_priv::proto::docker_ops::ImageHealthcheck>,
@@ -96,6 +98,7 @@ pub fn all(
         render: &sources.render,
         networks: &sources.networks,
         image_healthchecks: &sources.image_healthchecks,
+        image_tools: &sources.image_tools,
         items,
         out: Vec::new(),
     };
@@ -1215,17 +1218,44 @@ fn socket(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
 
 /// Rule 9.
 fn image(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
-    let Some(image) = def.get("image").and_then(Value::as_str) else {
-        return;
-    };
-    let loc = ctx.locate(&[Key("services"), Key(svc), Key("image")]);
+    if let Some(image) = def.get("image").and_then(Value::as_str) {
+        let loc = ctx.locate(&[Key("services"), Key(svc), Key("image")]);
+        image_pin(ctx, svc, image, loc, "image");
+    }
+    // An image mount's source is an image like the service's own.
+    let mounts = def
+        .get("volumes")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    for (i, v) in mounts.iter().enumerate() {
+        if v.get("type").and_then(Value::as_str) != Some("image") {
+            continue;
+        }
+        let Some(source) = v.get("source").and_then(Value::as_str) else {
+            continue;
+        };
+        let loc = ctx.locate(&[
+            Key("services"),
+            Key(svc),
+            Key("volumes"),
+            Idx(i),
+            Key("source"),
+        ]);
+        image_pin(ctx, svc, source, loc, "image mount source");
+    }
+}
+
+/// Rules `image_digest` and `image_pin` for `image`, written at `loc` (the
+/// line a pin's comment goes on); `what` names where it is used.
+fn image_pin(ctx: &mut Ctx<'_>, svc: &str, image: &str, loc: Option<Loc>, what: &str) {
     let repo = image_repo(image);
     if image.contains('@') {
         ctx.push(
             Rule::ImageDigest,
             Some(svc),
             loc,
-            format!("image {image} is pinned by digest"),
+            format!("{what} {image} is pinned by digest"),
             format!("use {repo}:latest, or a major tag where a major update can break it"),
         );
         return;
@@ -1241,10 +1271,10 @@ fn image(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
         Rule::ImagePin,
         Some(svc),
         loc,
-        format!("image {image} is pinned to {tag:?} with no comment saying why"),
+        format!("{what} {image} is pinned to {tag:?} with no comment saying why"),
         format!(
-            "use {repo}:latest, or keep the pin and say why on the image line: \
-             `image: {image}  # <why this tag>`"
+            "use {repo}:latest, or keep the pin and say why on its line: \
+             `{image}  # <why this tag>`"
         ),
     );
 }
@@ -1585,6 +1615,23 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
                 .and_then(Value::as_str)
                 == Some("NONE")
     });
+    let has_test = !disabled && hc.and_then(|h| h.get("test")).is_some();
+    if has_test {
+        return;
+    }
+    let svc_loc = ctx.locate(&[Key("services"), Key(svc)]);
+    let indent = svc_loc
+        .map(|l| format!("{}  ", indent_of(ctx, l.file, l.line)))
+        .unwrap_or_else(|| "    ".into());
+    let image = def.get("image").and_then(Value::as_str);
+    // What to add instead: the image's own HEALTHCHECK, else a check the
+    // image's files can run, else (a scratch-like image) the probe mount.
+    let suggestion = image.and_then(|i| {
+        ctx.image_healthchecks
+            .get(i)
+            .map(|h| healthcheck_yaml(&indent, h))
+            .or_else(|| ctx.image_tools.get(i).map(|t| probe_yaml(&indent, *t)))
+    });
     if disabled {
         let loc = ctx
             .locate_full(&[
@@ -1594,50 +1641,82 @@ fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
                 Key("disable"),
             ])
             .or_else(|| ctx.locate(&[Key("services"), Key(svc), Key("healthcheck")]));
-        if !ctx.commented(loc) {
+        if ctx.commented(loc) {
+            ctx.push(
+                Rule::HealthcheckDisabled,
+                Some(svc),
+                loc,
+                format!(
+                    "service {svc} opts out of a healthcheck; only a throwaway test endpoint \
+                     may (\"the image has no shell\" is no reason)"
+                ),
+                "give it a real check: its health endpoint or subcommand, else a listen check, \
+                 else process liveness (see `suggestion` where the image's files allow one)"
+                    .into(),
+            );
+        } else {
             ctx.push(
                 Rule::Healthcheck,
                 Some(svc),
                 loc,
                 format!("service {svc} disables its healthcheck with no comment saying why"),
-                "say on the line why it has none: `disable: true  # <why>`, or give it a \
-                 `test`"
+                "give it a `test` (see `suggestion` where the image's files allow one); only a \
+                 throwaway test endpoint opts out, `disable: true  # <why>`"
                     .into(),
             );
         }
-        return;
-    }
-    if hc.and_then(|h| h.get("test")).is_some() {
-        return;
-    }
-    let loc = ctx.locate(&[Key("services"), Key(svc)]);
-    let indent = loc
-        .map(|l| format!("{}  ", indent_of(ctx, l.file, l.line)))
-        .unwrap_or_else(|| "    ".into());
-    let suggestion = def
-        .get("image")
-        .and_then(Value::as_str)
-        .and_then(|i| ctx.image_healthchecks.get(i))
-        .map(|h| healthcheck_yaml(&indent, h));
-    let fix = if suggestion.is_some() {
-        "add the service's own healthcheck: the image's HEALTHCHECK is in `suggestion`, or \
-         `healthcheck: {disable: true}` with a comment saying why"
-            .to_string()
     } else {
-        "add a `healthcheck:` with a `test`, or `healthcheck: {disable: true}` with a comment \
-         saying why"
-            .to_string()
-    };
-    ctx.push(
-        Rule::Healthcheck,
-        Some(svc),
-        loc,
-        format!("service {svc} has no healthcheck of its own"),
-        fix,
-    );
+        let fix = if suggestion.is_some() {
+            "add the service's own healthcheck: `suggestion` holds one the image supports"
+                .to_string()
+        } else {
+            "add a `healthcheck:` with a `test`: the app's health endpoint or subcommand, else \
+             a listen check, else process liveness"
+                .to_string()
+        };
+        ctx.push(
+            Rule::Healthcheck,
+            Some(svc),
+            svc_loc,
+            format!("service {svc} has no healthcheck of its own"),
+            fix,
+        );
+    }
     if let Some(f) = ctx.out.last_mut() {
         f.suggestion = suggestion;
     }
+}
+
+/// A `healthcheck:` block an image with `tools` can run, at `indent`: an
+/// HTTP probe with curl or wget (`<port>` and `<path>` to fill in), a
+/// listen check through a shell, or, for a scratch-like image, the static
+/// probe mounted from `busybox:musl`.
+fn probe_yaml(indent: &str, t: hlctrl_priv::proto::docker_ops::ImageTools) -> String {
+    let url = "http://127.0.0.1:<port>/<path>";
+    let test = if t.curl {
+        format!(r#"["CMD", "curl", "-fsS", "{url}"]"#)
+    } else if t.wget {
+        format!(r#"["CMD", "wget", "-q", "-O", "/dev/null", "{url}"]"#)
+    } else if t.busybox {
+        format!(r#"["CMD", "busybox", "wget", "-q", "-O", "/dev/null", "{url}"]"#)
+    } else if t.shell {
+        // A listening socket, port in hex (`:1F90` for 8080), state 0A.
+        r#"["CMD-SHELL", "grep -qE ':<PORT_HEX> [0-9A-F:]+ 0A' /proc/net/tcp /proc/net/tcp6"]"#
+            .to_string()
+    } else {
+        return format!(
+            "{indent}volumes:\n\
+             {indent}  - type: image\n\
+             {indent}    source: busybox:musl   # single static binary; runs in a scratch image\n\
+             {indent}    target: /probe\n\
+             {indent}    read_only: true\n\
+             {indent}    image:\n\
+             {indent}      subpath: bin\n\
+             {indent}healthcheck:\n\
+             {indent}  test: [\"CMD\", \"/probe/busybox\", \"wget\", \"-q\", \"-O\", \"/dev/null\", \"{url}\"]\n"
+        );
+    };
+    format!("{indent}healthcheck:\n{indent}  test: {test}\n")
 }
 
 #[cfg(test)]
