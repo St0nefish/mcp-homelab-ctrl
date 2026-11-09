@@ -759,7 +759,7 @@ to the one grant that needs it (`networks`), and for the admin each is recorded 
 `up` that uses it.
 
 The `standards:` section of `server.yaml` (a compose standards checker) is documented in
-`setup.md`, with its exceptions; this record does not draft it.
+`setup.md`, with its exceptions; this record drafts only its `gw_priority` part (A.7).
 
 `dbm-manager` is verified (1.9, 2026-11-09): dbm's client-credentials token is a JWT whose
 `client_id` is `dbm-manager`, which the server reads before `azp` (it has none).
@@ -838,3 +838,33 @@ Fix these in the config repo with the A.1 rewrite (owner's edit; the tools never
 - **`shared` networks.** Per the owner's standard, `shared` is `net-internet` only on all
   three nodes (A.2); routed tenant projects get `net-rp-<slug>` through a grant `networks`
   allowance.
+
+### A.7 `gw_priority` (standards rule `standards:gw_priority`)
+
+Every attachment to a non-internal bridge network now carries the `gw_priority` the network
+expects, checked on compose writes and `up`/`rebuild` (a tenant is refused, the admin
+warned) and as `drift` in `homelab_compose_standards`. The expected value comes from a label
+on the network, or `-1` derived for an unlabelled non-internal bridge. `server.yaml` gains
+one key (validated as a docker label key; no other form):
+
+```yaml
+standards:
+  gw_priority_label: com.example.gw-priority
+  nodes:
+    charlie:
+      egress:
+        net-internet: traefik     # unchanged: network -> owner project
+        net-vpn: media-tools
+```
+
+- **charlie `net-internet`** gets the label when it is re-owned by the traefik project, which
+  recreates the network anyway: `labels: {com.example.gw-priority: "-1"}` in its
+  declaration.
+- **alpha and delta `net-internet`** need a recreate to add the label (a `down`/`up` of
+  their traefik projects, done over ssh on alpha: the server's own address is pinned
+  there, A.6). Until then the derived `-1` covers them, reported `source: derived`.
+- **charlie services.** 19 services on `net-internet` lack `gw_priority` and need
+  `gw_priority: -1` on that attachment. `-1` is the value from the handoff example; the
+  owner confirms it before the labels are set. `homelab_compose_standards` with `node: charlie`
+  (`hlctrl compose standards --node charlie`) lists them, each with the exact line to add.
+

@@ -379,13 +379,15 @@ finding as a warning and is never refused, so the section needs no entry for the
 past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same
 section from its config clone. The section is validated whole at load: an unknown key, a rule
 id that is not a standards rule, a range that is not an IPv4 CIDR with no host bits, an
-egress network not named `net-*`, a ZFS property name that is not one, or an exception
-without its project, rules or reason refuses the whole file.
+egress network not named `net-*`, a `gw_priority_label` that is not a docker label key
+(lower-case letters, digits, `.` and `-`), a ZFS property name that is not one, or an
+exception without its project, rules or reason refuses the whole file.
 
 ```yaml
 standards:
   enabled: true
   traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
+  gw_priority_label: com.example.gw-priority    # the network label that says its gw_priority
   socket_proxy_images: [wollomatic/socket-proxy]   # repositories, no tag: may mount the socket
   nodes:
     charlie:
@@ -437,6 +439,26 @@ findings), the rule ids it covers, and why. A covered finding is reported `excep
 reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
 addressing unchecked there (comments on pins are still checked), and a network named in no
 `egress` map is an ordinary network that must be `internal: true`.
+
+`gw_priority_label` names the docker label a network carries to say the `gw_priority`
+every attachment to it must set (rule `standards:gw_priority`). The key is yours; this
+deployment uses `com.example.gw-priority`. Set it where the network is declared, in its
+owner project, and recreate the network for a live one to carry it:
+
+```yaml
+networks:
+  net-internet:
+    name: net-internet
+    labels:
+      com.example.gw-priority: "-1"
+```
+
+The value must be an integer: anything else is a `standards:gw_priority_label` warning on
+the network. An unlabelled non-internal bridge network expects `-1` (`source: derived`);
+internal networks and other drivers are not checked. Without `gw_priority_label` no label
+is read and every non-internal bridge network expects the derived `-1`.
+`homelab_usage` section `standards` (`hlctrl usage --section standards`) lists, per node,
+every live network with its expected value and source.
 
 Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
 the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
