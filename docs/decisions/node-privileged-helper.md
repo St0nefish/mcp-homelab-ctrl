@@ -3454,7 +3454,7 @@ platform (NixOS: `unavailable`, `data.reason = "nixos"`).
 | op | params | result | locks | stream | ctrl caller | argv | safety |
 |---|---|---|---|---|---|---|---|
 | `sanoid.get` | `dataset?: Dataset` | `{sha256, sections: [{name, keys: [{key, value}]}], templates: [{name, keys}], effective?: {dataset, source?: {section, inherited, recursive?}, contributors, template_chain, autosnap?, autoprune?, notes}}` | - | - | `ZfsManager::sanoid_get` (`crates/hlctrl-core/src/fs/sanoid.rs`), via `homelab_sanoid_get` (`crates/hlctrl-mcp/src/main.rs`) and `sanoid get` (`crates/hlctrl-cli/src/node_cmds.rs`) | none | Read. The dataset, when given, is checked as `Read`; the file's parsed content is returned whole whatever the dataset rules say, because the `sanoid` section is the operator's opt-in to exposing it |
-| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys, warnings?}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --take-snapshots --readonly`, over a private scratch directory | See below |
+| `sanoid.set` | `dataset: Dataset`; `expected_sha256`; `use_template?: [TemplateName]` (1..=8); `autosnap?`, `autoprune?`, `process_children_only?`: bool; `recursive?: yes\|zfs\|no` | `{changed, sha256_before, sha256_after, before, after, kept_keys, warnings?}` | EX `.sanoid` | - | `ZfsManager::sanoid_set` (`SetRequest`), via `homelab_sanoid_set` and `sanoid set` | `$SANOID --configdir /proc/self/fd/N --cache-dir /proc/self/fd/N/cache --run-dir /proc/self/fd/N/run --readonly`, over a private scratch directory | See below |
 | `sanoid.remove` | `dataset: Dataset`; `expected_sha256` | as `sanoid.set` | EX `.sanoid` | - | `ZfsManager::sanoid_remove`, via `homelab_sanoid_remove` and `sanoid remove` | as `sanoid.set` | See below |
 
 - **Closed key set.** A section is edited through five keys only: `use_template`, `autosnap`,
@@ -3485,19 +3485,22 @@ and still prunes by it) and for
   original's, CRLF files stay CRLF, and the section's text in the result (`before`, `after`)
   is the file's own. A section runs from its header to the next header, less the trailing
   blank and comment lines of that range, which are the next section's preamble.
-- **Validation by sanoid.** sanoid has no check-only option: it reads and validates its whole
-  configuration (`init`) on every run and dies on a key it does not know or a file it cannot
-  parse. The check runs it in the one mode that changes nothing: `--take-snapshots --readonly`
-  prints what it would do and takes no snapshot and runs no `pre_snapshot_script` or
-  `post_snapshot_script`; an action flag is required, because with only the directory options
-  sanoid defaults to `--cron --verbose`, which takes and prunes snapshots. The candidate and a
+- **Validation by sanoid.** sanoid has no check-only option (no `--configcheck`, through 2.3.0):
+  it reads and validates its whole configuration (`init`) on every run and dies on a key it does
+  not know or a file it cannot parse. The check runs it with `--readonly` and no action flag, so
+  `init` is all it does: no snapshot is listed (the `zfs get` over every snapshot that
+  `--take-snapshots` needs, which on a node with many snapshots outlasts the child timeout), none
+  is taken and no `pre_snapshot_script` or `post_snapshot_script` runs. `--readonly` is the
+  fourth option, which keeps sanoid out of its `--cron --verbose` default (taken when fewer than
+  four options are set, counting the three directory defaults); `init` still lists the child
+  datasets of a `recursive` section (`zfs list -t filesystem,volume -r`), which reads no snapshot. The candidate and a
   copy of the real `sanoid.defaults.conf` are written to a fresh mode-0700 directory under
   `/run/hlctrl-priv`, which is also sanoid's `--cache-dir` and `--run-dir`, so the node's
   `/var/cache/sanoid` and `/var/run/sanoid` are untouched; the directory and everything sanoid
   put in it are removed afterwards. Before it, `sanoid --version` is run and a sanoid older
   than 2.1.0 (which has no `--cache-dir`/`--run-dir`) or one whose version cannot be read is
   `unavailable` (`reason = "sanoid_too_old"` or `"sanoid_version_unknown"`, `minimum = "2.1.0"`);
-  scratch directories an earlier, killed helper left behind are swept first (still under the lock). sanoid still reads the pools' snapshot lists. A non-zero
+  scratch directories an earlier, killed helper left behind are swept first (still under the lock).. A non-zero
   exit is `command_failed` with `data.reason = "sanoid_check"`, the argv, `exit_code` and
   sanoid's stderr excerpt in `data.stderr`, and the file is not touched. Without `sanoid`
   (§6.5) the op is `unavailable`, so a mutation fails closed.

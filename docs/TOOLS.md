@@ -4699,8 +4699,10 @@ the file.
   or the program is not found); see `docs/filesystem-privileges.md`.
 - **Write.** The candidate file is checked by sanoid itself in a private
   scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
-  --take-snapshots --readonly`, which takes no snapshot and runs no script;
-  sanoid has no check-only flag). A rejection is `helper` with `kind:
+  --readonly`, with no action flag: sanoid only parses and checks the
+  configuration, lists no snapshot, takes none and runs no script, so the
+  check is quick however many snapshots the node has; sanoid has no
+  check-only flag). A rejection is `helper` with `kind:
   command_failed`, `data.reason: sanoid_check`, sanoid's exit code and its
   stderr in `data.stderr`, and the file is untouched; without sanoid installed
   the op is `unavailable`. Then the candidate is written beside the file,

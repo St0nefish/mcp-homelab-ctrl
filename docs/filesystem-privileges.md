@@ -309,8 +309,8 @@ NixOS.
   write access beside `sanoid.conf` for a temporary file that is fsynced and renamed over it
   (owner, group and mode kept); a root-owned, non-group/other-writable `sanoid.defaults.conf`
   in that directory (else `sanoid_defaults_untrusted`); and a private `0700` scratch directory
-  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --take-snapshots --readonly` on the
-  candidate, with sanoid's cache and run directories inside it. The ops serialise on the
+  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --readonly` (no action flag: configuration
+  parse and check only, no snapshot listing) on the candidate, with sanoid's cache and run directories inside it. The ops serialise on the
   helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
   `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
   The mutations need sanoid 2.1.0 or newer (`--cache-dir` and `--run-dir` exist from that
