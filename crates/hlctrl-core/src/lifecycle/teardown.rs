@@ -11,7 +11,10 @@
 //!
 //! Steps: `compose_down`; `own_networks` (each network labelled with the
 //! project still present, removed); `route_remove` (the project's
-//! `net-rp-*` network on traefik, when no other project joins it);
+//! `net-rp-*` network on traefik, when no other project joins it; found in
+//! its compose files, read as written when compose does not render the
+//! project ([`ComposeText`]), with a warning, or a `left_for_you` item when
+//! they cannot be read);
 //! `destroy` (the dataset, which re-runs its preflight in its own lock
 //! session and releases NFS itself); `sanoid` (every section at or under
 //! the dataset, removed after the destroy so a failed destroy leaves the
@@ -19,6 +22,7 @@
 //! the replica node, unless kept).
 
 use std::collections::BTreeSet;
+use std::sync::Arc;
 
 use hlctrl_priv::proto::docker_ops::{
     ComposeLocate, ComposeVerb, LabelKeys, ProjectParams, WellKnownLabel,
@@ -56,10 +60,163 @@ pub struct Located {
     pub dataset: Option<DatasetName>,
     /// The project's own networks now (labelled with it).
     pub networks: Vec<String>,
-    /// The `net-rp-*` networks its compose files join.
+    /// The `net-rp-*` networks its compose files join, and, when compose
+    /// does not render the project, those one of its containers is
+    /// attached to now.
     pub rp_networks: Vec<String>,
     /// Its containers' names.
     pub containers: BTreeSet<String>,
+    /// Its compose files as written.
+    pub compose: ComposeText,
+}
+
+/// A project's compose files as written: the render's sources when compose
+/// renders the project, else each file `compose.locate` lists, read raw.
+#[derive(Debug, Clone, Default)]
+pub struct ComposeText {
+    /// In `-f` order, each followed by what it includes when rendered.
+    pub files: Vec<ComposeFile>,
+    /// Why compose did not render the project; `None` when it did.
+    pub render_error: Option<Arc<HlError>>,
+    /// Why the files could not be read raw either (a read that failed, a
+    /// file that is not YAML): `files` is then empty and says nothing.
+    pub read_error: Option<Arc<HlError>>,
+}
+
+/// One compose file of a [`ComposeText`].
+#[derive(Debug, Clone)]
+pub struct ComposeFile {
+    /// Absolute.
+    pub path: String,
+    pub text: String,
+    /// Reached through an `include` (only a render reports these).
+    pub included: bool,
+}
+
+impl ComposeText {
+    /// Whether a compose file the project names with `-f` sets a top-level
+    /// `name:`; `None` when the files could not be read.
+    pub fn sets_name(&self) -> Option<bool> {
+        if self.read_error.is_some() {
+            return None;
+        }
+        Some(self.files.iter().filter(|f| !f.included).any(|f| {
+            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&f.text)
+                .ok()
+                .and_then(|v| v.get("name").and_then(|n| n.as_str().map(str::to_string)))
+                .is_some()
+        }))
+    }
+
+    /// The warning a lifecycle call gives when compose did not render the
+    /// project, saying what `what` was then read from; `None` when it
+    /// rendered.
+    pub fn warning(&self, project: &ProjectName, what: &str) -> Option<String> {
+        let render = self.render_error.as_ref()?;
+        Some(match &self.read_error {
+            None => format!(
+                "compose could not render {project} ({render}): {what} was read from its compose \
+                 files as written, without their includes or interpolation"
+            ),
+            Some(read) => format!(
+                "compose could not render {project} ({render}) and its compose files could not \
+                 be read ({read}): {what} could not be checked"
+            ),
+        })
+    }
+}
+
+/// `project`'s compose files on `node` as written ([`ComposeText`]).
+async fn compose_text(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &ProjectName,
+    dir: &str,
+    files: &[hlctrl_priv::proto::types::RelPath],
+    policy: &crate::node_policy::NodePolicy,
+) -> Result<ComposeText> {
+    let entry = ctx.entry(node)?;
+    let render = crate::files::validate::dry_run(
+        ctx.runner.as_ref(),
+        &entry.ssh_host,
+        &ctx.cfg.deploy_user,
+        project,
+        Role::Admin,
+        None,
+    )
+    .await;
+    let render_error = match render {
+        Ok(c) => {
+            return Ok(ComposeText {
+                files: c
+                    .standards
+                    .iter()
+                    .flat_map(|s| s.files.iter())
+                    .map(|f| ComposeFile {
+                        path: f.path.clone(),
+                        text: f.text.clone(),
+                        included: f.included,
+                    })
+                    .collect(),
+                render_error: None,
+                read_error: None,
+            });
+        }
+        // A project compose does not render: its files are read raw.
+        Err(e @ HlError::ValidationFailed { .. }) => Arc::new(e),
+        Err(e) => return Err(e),
+    };
+    let mut out = Vec::new();
+    for f in files {
+        match read_raw(ctx, node, policy, &format!("{dir}/{f}")).await {
+            Ok(file) => out.push(file),
+            Err(e) => {
+                return Ok(ComposeText {
+                    files: Vec::new(),
+                    render_error: Some(render_error),
+                    read_error: Some(Arc::new(e)),
+                });
+            }
+        }
+    }
+    Ok(ComposeText {
+        files: out,
+        render_error: Some(render_error),
+        read_error: None,
+    })
+}
+
+/// The compose file at `path` (absolute) read as the caller, refused when
+/// it is not YAML.
+async fn read_raw(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    policy: &crate::node_policy::NodePolicy,
+    path: &str,
+) -> Result<ComposeFile> {
+    let pref = policy.path_ref_str(path)?;
+    let resolved = crate::files::target::resolve_root_file(
+        ctx.runner.as_ref(),
+        ctx.inv,
+        ctx.cfg,
+        ctx.caller.clone(),
+        node,
+        &pref.root,
+        &crate::files::target::FileSelector::Relative(pref.rel.to_string()),
+        crate::fs::guard::Operation::Read,
+    )
+    .await?;
+    let read = crate::files::read::read_file(ctx.runner.as_ref(), &resolved).await?;
+    if let Err(e) = serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&read.content) {
+        return Err(HlError::ValidationFailed {
+            message: format!("{path} is not YAML: {e}"),
+        });
+    }
+    Ok(ComposeFile {
+        path: read.path,
+        text: read.content,
+        included: false,
+    })
 }
 
 fn invalid(m: impl Into<String>) -> HlError {
@@ -109,32 +266,27 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
         .into_iter()
         .map(|c| c.container)
         .collect();
-    let entry = ctx.entry(node)?;
-    let rp_networks = match crate::files::validate::dry_run(
-        ctx.runner.as_ref(),
-        &entry.ssh_host,
-        &ctx.cfg.deploy_user,
-        &project,
-        Role::Admin,
-        None,
-    )
-    .await
-    {
-        Ok(c) => {
-            let mut rp: Vec<String> = c
-                .standards
-                .iter()
-                .flat_map(|s| s.files.iter())
-                .flat_map(|f| scan::external_joins(&f.text))
-                .map(|(_, n)| n)
-                .filter(|n| n.starts_with(RP_PREFIX))
-                .collect();
-            rp.sort();
-            rp.dedup();
-            rp
-        }
-        Err(_) => Vec::new(),
-    };
+    let compose = compose_text(ctx, node, &project, &dir, &loc.files, &policy).await?;
+    let mut rp_networks: Vec<String> = compose
+        .files
+        .iter()
+        .flat_map(|f| scan::external_joins(&f.text))
+        .map(|(_, n)| n)
+        .filter(|n| n.starts_with(RP_PREFIX))
+        .collect();
+    if compose.render_error.is_some() {
+        // The files as written can miss a network (an include, an
+        // interpolated name): a reverse-proxy network one of the project's
+        // containers is attached to now is its too.
+        rp_networks.extend(
+            nets.iter()
+                .filter(|n| n.name.starts_with(RP_PREFIX))
+                .filter(|n| n.members.iter().any(|m| containers.contains(&m.container)))
+                .map(|n| n.name.clone()),
+        );
+    }
+    rp_networks.sort();
+    rp_networks.dedup();
     Ok(Located {
         project,
         dir,
@@ -142,6 +294,7 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
         networks,
         rp_networks,
         containers,
+        compose,
     })
 }
 
@@ -155,6 +308,7 @@ pub struct TeardownPlan {
     pub opts: DestroyOptions,
     pub steps: Vec<PlannedStep>,
     pub left: Vec<LeftItem>,
+    pub warnings: Vec<String>,
     pub ask: ApprovalAsk,
 }
 
@@ -230,6 +384,24 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
                 data,
             });
         }
+    }
+    let mut warnings = Vec::new();
+    if let Some(w) = at.compose.warning(&at.project, "its reverse-proxy network") {
+        warnings.push(w);
+    }
+    if at.compose.read_error.is_some() {
+        left.push(LeftItem::new(
+            "rp_network",
+            &node,
+            format!(
+                "a {RP_PREFIX}* network (and its traefik route) the compose files of {} join \
+                 that none of its containers is attached to: remove it with \
+                 homelab_project_route, action remove",
+                at.project
+            ),
+            "compose could not render the project and its files could not be read, so its \
+             reverse-proxy network is not known",
+        ));
     }
     // The project's own net-rp-* network, when nobody else joins it.
     let mut route = None;
@@ -335,6 +507,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         opts,
         steps,
         left,
+        warnings,
         ask,
     })
 }
@@ -354,6 +527,7 @@ pub async fn preflight(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journ
     );
     j.dependents = p.dependents;
     j.left_for_you = p.left;
+    j.warnings.extend(p.warnings);
     j.warnings.push(scan::NOT_CHECKED.to_string());
     Ok(j)
 }
@@ -479,6 +653,9 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
             what,
             "not changed by the teardown",
         ));
+    }
+    for w in &p.warnings {
+        run.warn(w.clone());
     }
     run.warn(scan::NOT_CHECKED);
     run.finish()

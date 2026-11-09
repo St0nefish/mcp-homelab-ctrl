@@ -282,6 +282,74 @@ async fn the_teardown_preflight_reports_and_changes_nothing() {
     assert!(t.compose_runs().is_empty());
 }
 
+/// A project compose does not render still has its reverse-proxy route
+/// removed: its network is read from the compose files as written, and the
+/// journal says the render failed.
+#[tokio::test]
+async fn an_unrenderable_teardown_reads_its_route_from_the_files_as_written() {
+    let Some(t) = T::new() else { return };
+    t.lab.unrenderable("media");
+    // Not attached now: only the file names the network.
+    for n in &mut t.lab.st().networks {
+        n.members.retain(|m| m.container != "media-web");
+    }
+    let j = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    let route: Vec<(String, StepStatus)> = statuses(&j)
+        .into_iter()
+        .filter(|(id, _)| matches!(id.as_str(), "edit" | "up" | "network_remove"))
+        .collect();
+    assert_eq!(
+        route,
+        ids(&[("edit", Done), ("up", Done), ("network_remove", Done)]),
+        "{}",
+        j.render()
+    );
+    let traefik = std::fs::read_to_string(t.lab.apps().join("traefik/compose.yaml")).unwrap();
+    assert!(!traefik.contains("net-rp-media"), "{traefik}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("compose could not render media") && w.contains("MEDIA_TAG")),
+        "{:?}",
+        j.warnings
+    );
+    assert!(!j.left_for_you.iter().any(|l| l.kind == "rp_network"));
+}
+
+/// When the files cannot be read either, the network its containers are
+/// attached to is still found; one they are not is left for the owner,
+/// with a warning naming what was not checked.
+#[tokio::test]
+async fn an_unreadable_teardown_finds_the_attached_route_and_leaves_the_rest() {
+    let Some(t) = T::new() else { return };
+    t.lab.unrenderable("media");
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), "services: [\n").unwrap();
+    let j = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    let ids_: Vec<&str> = j.steps.iter().map(|s| s.id.as_str()).collect();
+    assert!(ids_.contains(&"network_remove"), "{ids_:?}");
+    assert!(
+        j.warnings
+            .iter()
+            .any(|w| w.contains("could not be read") && w.contains("could not be checked")),
+        "{:?}",
+        j.warnings
+    );
+    assert!(j.left_for_you.iter().any(|l| l.kind == "rp_network"));
+    // Attached to nothing: no route is planned, and the owner is told.
+    for n in &mut t.lab.st().networks {
+        n.members.retain(|m| m.container != "media-web");
+    }
+    let j = super::teardown::preflight(&t.ctx(), teardown_req())
+        .await
+        .unwrap();
+    assert!(!j.steps.iter().any(|s| s.id == "network_remove"));
+    assert!(j.left_for_you.iter().any(|l| l.kind == "rp_network"));
+}
+
 #[tokio::test]
 async fn the_traefik_project_is_not_torn_down() {
     let Some(t) = T::new() else { return };
@@ -363,6 +431,36 @@ async fn a_rename_moves_dataset_replica_env_and_sanoid_and_lists_what_it_left() 
     let asked = t.judge.asked();
     assert_eq!(asked.len(), 1);
     assert!(asked[0].destructive);
+}
+
+/// A project compose does not render keeps the `name:` its file sets: the
+/// rename reads it from the file as written, starts the services under it,
+/// and says the render failed.
+#[tokio::test]
+async fn an_unrenderable_rename_keeps_the_compose_name_its_file_sets() {
+    let Some(t) = T::new() else { return };
+    t.lab.unrenderable("media");
+    let p = super::rename::plan(&t.ctx(), rename_req()).await.unwrap();
+    assert_eq!(p.named, Some(true));
+    assert_eq!(p.new_project.as_str(), "media");
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("compose could not render media")),
+        "{:?}",
+        p.warnings
+    );
+    // Unreadable too: not known, and the owner is told.
+    std::fs::write(t.lab.apps().join("media/compose.yaml"), "services: [\n").unwrap();
+    let p = super::rename::plan(&t.ctx(), rename_req()).await.unwrap();
+    assert_eq!(p.named, None);
+    assert!(
+        p.warnings
+            .iter()
+            .any(|w| w.contains("could not be checked")),
+        "{:?}",
+        p.warnings
+    );
 }
 
 #[tokio::test]

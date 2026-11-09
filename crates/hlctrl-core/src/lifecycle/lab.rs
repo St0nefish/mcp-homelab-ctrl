@@ -130,6 +130,9 @@ pub struct LabState {
     pub fail_compose: Vec<ComposeVerb>,
     /// Containers `compose.drift` reports stale.
     pub stale: BTreeSet<String>,
+    /// Projects compose cannot render (`compose.config` reports `ok:
+    /// false` for the project as it stands).
+    pub unrenderable: BTreeSet<String>,
     next_guid: u64,
 }
 
@@ -391,6 +394,11 @@ impl Lab {
         };
         lab.register();
         Some(lab)
+    }
+
+    /// Make compose fail to render `project` as it stands.
+    pub fn unrenderable(&self, project: &str) {
+        self.st().unrenderable.insert(project.to_string());
     }
 
     /// `<tmp>/apps`.
@@ -1079,8 +1087,21 @@ impl Lab {
             });
         }
         {
-            let root = root.clone();
+            let (state, root) = (state.clone(), root.clone());
             h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+                if p.candidate.is_none()
+                    && state
+                        .lock()
+                        .unwrap()
+                        .unrenderable
+                        .contains(p.project.as_str())
+                {
+                    return Ok(ConfigReport {
+                        ok: false,
+                        error: Some("required variable MEDIA_TAG is missing a value (test)".into()),
+                        ..unrendered()
+                    });
+                }
                 let dir = project_dir(&root, p.project.as_str())
                     .unwrap_or_else(|| root.join(p.project.as_str()));
                 let text = match &p.candidate {
@@ -1261,6 +1282,22 @@ fn compose_files(dir: &Path) -> Vec<RelPath> {
         .filter(|f| dir.join(f).is_file())
         .map(|f| RelPath::parse(f).unwrap())
         .collect()
+}
+
+/// A report of a render that failed, before its error is set.
+fn unrendered() -> ConfigReport {
+    ConfigReport {
+        ok: false,
+        error: None,
+        services: vec![],
+        host_paths: vec![],
+        items: vec![],
+        refusals: vec![],
+        baseline: Default::default(),
+        depends_on: Default::default(),
+        redactions: 0,
+        standards: None,
+    }
 }
 
 /// The dry run of `text` in `dir`, as the helper reports it for an admin.

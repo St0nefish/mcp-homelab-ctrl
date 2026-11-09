@@ -108,6 +108,10 @@ pub struct RenamePlan {
     pub dependents: Vec<super::Dependent>,
     pub steps: Vec<PlannedStep>,
     pub ask: ApprovalAsk,
+    /// Whether the compose files set `name:`; `None` when they could not
+    /// be read.
+    pub named: Option<bool>,
+    pub warnings: Vec<String>,
 }
 
 /// Plan (and preflight) a rename.
@@ -190,12 +194,18 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         .collect();
     running.sort();
     running.dedup();
-    let named = compose_named(ctx, &node, &at.project).await;
-    let new_project = if named {
+    // Unknown (the files could not be read): compose's own default, the
+    // directory's name, and the owner is told.
+    let named = at.compose.sets_name();
+    let new_project = if named == Some(true) {
         at.project.clone()
     } else {
         to_leaf.clone()
     };
+    let mut warnings = Vec::new();
+    if let Some(w) = at.compose.warning(&at.project, "whether it sets `name:`") {
+        warnings.push(w);
+    }
     let dependents = scan::dependents(
         ctx,
         &scan::Subject {
@@ -275,37 +285,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         dependents,
         steps,
         ask,
+        named,
+        warnings,
     })
-}
-
-/// Whether the project's compose file sets a top-level `name:`.
-async fn compose_named(ctx: &LifecycleCtx<'_>, node: &str, project: &ProjectName) -> bool {
-    let Ok(entry) = ctx.entry(node) else {
-        return false;
-    };
-    let Ok(check) = crate::files::validate::dry_run(
-        ctx.runner.as_ref(),
-        &entry.ssh_host,
-        &ctx.cfg.deploy_user,
-        project,
-        Role::Admin,
-        None,
-    )
-    .await
-    else {
-        return false;
-    };
-    check
-        .standards
-        .iter()
-        .flat_map(|s| s.files.iter())
-        .take(1)
-        .any(|f| {
-            serde_yaml_ng::from_str::<serde_yaml_ng::Value>(&f.text)
-                .ok()
-                .and_then(|v| v.get("name").and_then(|n| n.as_str().map(str::to_string)))
-                .is_some()
-        })
 }
 
 /// The preflight alone.
@@ -322,6 +304,7 @@ pub async fn preflight(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal
         &p.steps,
     );
     j.dependents = p.dependents;
+    j.warnings.extend(p.warnings);
     j.warnings.push(scan::NOT_CHECKED.to_string());
     Ok(j)
 }
@@ -527,8 +510,15 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
                  its net-{} networks change; set `name: {}` to keep the old name",
                 p.new_project, p.at.project, p.at.project
             ),
-            "the compose file sets no name",
+            if p.named.is_none() {
+                "the compose files could not be read, so whether they set a name is not known"
+            } else {
+                "the compose file sets no name"
+            },
         ));
+    }
+    for w in &p.warnings {
+        run.warn(w.clone());
     }
     for (kind, what) in [
         (

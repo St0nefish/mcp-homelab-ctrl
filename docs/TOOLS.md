@@ -6010,7 +6010,13 @@ use the CLI).
 **Steps:** `compose_down`; `own_networks` (each network labelled with the
 project still present, `docker.network_remove`); the
 `homelab_project_route` remove steps for its `net-rp-*` network when no
-other project joins it; `destroy` (`zfs destroy -r` of the dataset, with
+other project joins it (the network its compose files join as `external`;
+when compose cannot render the project, read from the files as written,
+without includes or interpolation, plus any `net-rp-*` one of its
+containers is attached to now, and `warnings` names the render error;
+when the files cannot be read either, only the attached one, and
+`left_for_you` has an `rp_network` item for one it could not see);
+`destroy` (`zfs destroy -r` of the dataset, with
 its own preflight, lock session and NFS release); `sanoid` (every section
 at or under the dataset, removed after the destroy: a failed destroy
 leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
@@ -6062,7 +6068,11 @@ line still naming it is left for you).
 
 The compose `name:` and the project's own network names are not
 rewritten: with `name:` set nothing changes; without it the project name
-follows the directory, and `left_for_you` says so. **Left for you** also:
+follows the directory, and `left_for_you` says so. Whether `name:` is set
+is read from the render's compose files, else (compose cannot render the
+project) from the `-f` files as written, with a warning naming the render
+error; when neither can be read, the plan takes the directory's name, warns,
+and the `compose_name` item says it is not known. **Left for you** also:
 every dependent the rename does not change itself (all but the sanoid
 sections it moves and the host references the rescan reports), and policy
 entries, grants and kopia policies naming the old path.
