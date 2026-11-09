@@ -191,6 +191,7 @@
 //! `homelab_changelog_add`'s `reason` is a mandatory schema field of its
 //! own, not gated through this mechanism.
 
+use hlctrl_core::standards::StandardsConfig;
 use std::{
     collections::HashMap,
     fmt, fs,
@@ -259,6 +260,7 @@ struct RawPolicyConfig {
     loki: Option<LokiSection>,
     shared: SharedSection,
     approval: ApprovalSection,
+    standards: Option<StandardsConfig>,
 }
 
 /// The `shared` section ([The `shared` section](#the-shared-section)):
@@ -298,6 +300,9 @@ pub struct PolicyConfig {
     shared: SharedSection,
     /// The `approval` section, its `tools` keys current tool names.
     approval: ApprovalSection,
+    /// The `standards` section (`hlctrl_core::standards`): `None` when the
+    /// file has none (the checks are off).
+    standards: Option<StandardsConfig>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -760,6 +765,7 @@ impl PolicyConfig {
             loki: None,
             shared: SharedSection::default(),
             approval: ApprovalSection::default(),
+            standards: None,
         }
     }
 
@@ -815,7 +821,13 @@ impl PolicyConfig {
             loki: raw.loki,
             shared: raw.shared,
             approval: raw.approval,
+            standards: raw.standards,
         }
+    }
+
+    /// The `standards` section, when the file has one.
+    pub fn standards(&self) -> Option<&StandardsConfig> {
+        self.standards.as_ref()
     }
 
     /// The `approval` section ([`crate::approval`]).

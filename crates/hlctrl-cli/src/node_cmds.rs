@@ -1562,6 +1562,7 @@ pub async fn execute(
             let resolved = file_selected(env, &file_address(&addr, &node)?, &selector).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.edit", reason.as_deref());
+            let standards = crate::load_standards(env.cfg)?;
             let changed = change::edit_file(
                 env.runner.as_ref(),
                 entry,
@@ -1570,10 +1571,12 @@ pub async fn execute(
                 &edit,
                 &attrs,
                 holder,
-                // The CLI is the admin at a terminal: nothing to ask.
-                hlctrl_core::approval_gate::ADMIN,
+                // The CLI is the admin at a terminal: nothing to ask, and the
+                // compose standards are warnings.
+                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
             )
             .await?;
+            warn_standards(&resolved.path, changed.standards.as_ref());
             let changelog = log_file_change(
                 env,
                 "file.edit",
@@ -1604,6 +1607,7 @@ pub async fn execute(
             let resolved = file_target(env, &file_address(&addr, &node)?, &path).await?;
             let entry = node_entry(env, &resolved)?;
             let holder = write_holder(HolderTool::Cli, "file.write", reason.as_deref());
+            let standards = crate::load_standards(env.cfg)?;
             let changed = change::write_whole(
                 env.runner.as_ref(),
                 entry,
@@ -1612,9 +1616,10 @@ pub async fn execute(
                 &content,
                 &attrs,
                 holder,
-                hlctrl_core::approval_gate::ADMIN,
+                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
             )
             .await?;
+            warn_standards(&resolved.path, changed.standards.as_ref());
             let changelog = log_file_change(
                 env,
                 "file.write",
@@ -2039,6 +2044,7 @@ pub async fn execute(
                 file: file.as_deref(),
                 holder: write_holder(HolderTool::Cli, "secret.wire", reason.as_deref()),
             };
+            let standards = crate::load_standards(env.cfg)?;
             let wired = secret_wire_matched(
                 env.runner.as_ref(),
                 env.inv,
@@ -2046,9 +2052,13 @@ pub async fn execute(
                 crate::CLI_CALLER,
                 matched,
                 req,
-                hlctrl_core::approval_gate::ADMIN,
+                hlctrl_core::approval_gate::ADMIN.with_standards(standards.as_ref()),
             )
             .await?;
+            warn_standards(
+                &wired.resolved.path,
+                wired.change.as_ref().and_then(|c| c.standards.as_ref()),
+            );
             let changelog = match wired.change {
                 Some(_) => {
                     env.log_as(
@@ -8048,5 +8058,16 @@ mod btrfs_tests {
         .unwrap();
         assert_eq!(out["destroyed"], true);
         assert_eq!(out["subvolume_id"], 320);
+    }
+}
+
+/// Print a compose-file write's standards findings as warnings on stderr
+/// (the body, which `-o json` prints whole, carries them as `standards`).
+/// The CLI is the admin: they never refuse.
+fn warn_standards(path: &str, report: Option<&hlctrl_core::standards::StandardsReport>) {
+    if let Some(r) = report.filter(|r| !r.findings.is_empty() || !r.checked) {
+        for l in crate::compose_ops::standards_lines(path, r) {
+            eprintln!("{l}");
+        }
     }
 }

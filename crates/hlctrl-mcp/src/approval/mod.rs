@@ -129,6 +129,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_compose", Dynamic),
         ("homelab_compose_remove", Always),
         ("homelab_compose_baseline", Never),
+        ("homelab_compose_standards", Never),
         ("homelab_file_read", Never),
         ("homelab_file_edit", Dynamic),
         ("homelab_file_write", Dynamic),
@@ -1127,6 +1128,7 @@ impl crate::HomelabServer {
             Some(service),
             &[],
             reasons,
+            None,
         )
         .await
     }

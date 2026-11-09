@@ -354,6 +354,13 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     ),
+    // A read: the project's compose standards findings.
+    entry(
+        "homelab_compose_standards",
+        &["compose.standards"],
+        Project,
+        true,
+    ),
     // Files. A read of a directory lists it; a write or a removal names
     // the kind of entry it acts on.
     entry("homelab_file_read", &["file.read", "file.list"], Path, true),

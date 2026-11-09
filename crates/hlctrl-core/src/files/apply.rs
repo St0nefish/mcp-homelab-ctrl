@@ -446,6 +446,10 @@ pub struct WriteOutcome {
     /// snapshot ([`capture_pre_write`]).
     pub snapshot: Option<Vec<String>>,
     pub commit: CommitOutcome,
+    /// The compose standards verdict on the written compose file's render
+    /// ([`crate::approval_gate::WriteGate::standards`]): `None` when the
+    /// standards are off or nothing was rendered.
+    pub standards: Option<crate::standards::StandardsReport>,
 }
 
 /// Who holds a write's lock, for `lock.status`: the surface, the operation,
@@ -539,13 +543,22 @@ pub async fn write_file_gated(
         after,
         attrs: request,
     };
-    let content_gate = match validate_compose_shared(runner, resolved, after, shared).await? {
-        Some(check) => Some(gate.decide(resolved, change, &check).await?),
-        None => {
-            gate.decide_unrendered(resolved, change).await?;
-            None
-        }
-    };
+    let (content_gate, standards) =
+        match validate_compose_shared(runner, resolved, after, shared).await? {
+            Some(check) => {
+                // A tenant is refused a standards error before anything is
+                // asked or locked; an admin's findings travel with the write.
+                let standards = gate.standards(resolved, &check)?;
+                (
+                    Some(gate.decide(resolved, change, &check).await?),
+                    standards,
+                )
+            }
+            None => {
+                gate.decide_unrendered(resolved, change).await?;
+                (None, None)
+            }
+        };
 
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
@@ -556,11 +569,17 @@ pub async fn write_file_gated(
             .as_ref()
             .unwrap_or(&crate::approval_gate::ContentGate::Admin)
             .check(&resolved.node, &check)?;
+        // The in-lock render is judged again, so what is written passed.
+        gate.standards(resolved, &check)?;
     }
     let commit = commit(&mut session, resolved, expect, after, request).await?;
     drop(session);
 
-    Ok(WriteOutcome { snapshot, commit })
+    Ok(WriteOutcome {
+        snapshot,
+        commit,
+        standards,
+    })
 }
 
 #[cfg(test)]

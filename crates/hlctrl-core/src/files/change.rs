@@ -118,6 +118,9 @@ pub struct FileChange {
     pub change_warnings: Vec<ChangeWarning>,
     /// Replacements an edit made; `None` for a whole-file write.
     pub replacements: Option<usize>,
+    /// The compose standards verdict on a compose file's write (an admin's
+    /// warnings; a tenant's write with an error finding was refused).
+    pub standards: Option<crate::standards::StandardsReport>,
 }
 
 impl FileChange {
@@ -138,6 +141,9 @@ impl FileChange {
         });
         if !self.change_warnings.is_empty() {
             body["warnings"] = json!(self.change_warnings);
+        }
+        if let Some(s) = &self.standards {
+            body["standards"] = s.to_value();
         }
         body
     }
@@ -227,10 +233,13 @@ pub(crate) async fn write_validated(
     } else {
         Precondition::Absent
     };
-    let WriteOutcome { snapshot, commit } =
-        write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
-            .await
-            .map_err(withhold)?;
+    let WriteOutcome {
+        snapshot,
+        commit,
+        standards,
+    } = write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
+        .await
+        .map_err(withhold)?;
 
     let diff = shown_diff(resolved, before, after);
 
@@ -246,6 +255,7 @@ pub(crate) async fn write_validated(
         snapshot,
         change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
+        standards,
     })
 }
 
@@ -648,6 +658,7 @@ mod tests {
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(2),
+            standards: None,
         };
         let log = json!({"logged": false});
         assert!(change.to_value(log.clone()).get("replacements").is_none());
@@ -676,6 +687,7 @@ mod tests {
                 filesystem: crate::fs::capability::Filesystem::Directory,
             }],
             replacements: None,
+            standards: None,
         };
         let body = change.to_value(json!({"logged": false}));
         assert_eq!(body["snapshot"], Value::Null);

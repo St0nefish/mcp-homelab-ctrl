@@ -111,7 +111,22 @@ impl ContentJudge for WriteJudge<'_> {
         check: &'b RenderCheck,
     ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<ContentGate>> + Send + 'b>> {
         Box::pin(async move {
-            let target = write_target(resolved, change);
+            let mut target = write_target(resolved, change);
+            if let Some(project) = resolved.project.as_ref() {
+                let policy = self.server.policy.current();
+                with_standards(
+                    &mut target,
+                    hlctrl_core::standards::report(
+                        policy.standards(),
+                        hlctrl_core::standards::Target {
+                            node: &resolved.node,
+                            project: project.as_str(),
+                        },
+                        check,
+                    )
+                    .as_ref(),
+                );
+            }
             let asked = self
                 .server
                 .approve_render(
@@ -196,6 +211,23 @@ fn write_target(resolved: &ResolvedFile, change: WriteChange<'_>) -> Value {
     target
 }
 
+/// `target` with `report`'s findings for the prompt
+/// ([`super::summary::STANDARDS`]), when it has any: shown if the call asks
+/// anyway, never a reason to ask.
+pub(crate) fn with_standards(
+    target: &mut Value,
+    report: Option<&hlctrl_core::standards::StandardsReport>,
+) {
+    if let Some(r) = report.filter(|r| !r.findings.is_empty())
+        && let Value::Object(m) = target
+    {
+        m.insert(
+            super::summary::STANDARDS.to_string(),
+            json!(hlctrl_core::standards::prompt_lines(r)),
+        );
+    }
+}
+
 impl crate::HomelabServer {
     /// The server's `shared` set on `node`, as a dry run reports against it.
     pub(crate) fn report_shared(&self, node: &str) -> AllowanceFields {
@@ -208,14 +240,13 @@ impl crate::HomelabServer {
         principal: &Principal,
         judge: &'a WriteJudge<'a>,
         shared: &'a AllowanceFields,
+        standards: Option<&'a hlctrl_core::standards::StandardsConfig>,
     ) -> WriteGate<'a> {
         match principal {
             Principal::Grant(_) => hlctrl_core::approval_gate::TENANT,
-            Principal::Operator { .. } => WriteGate::Judged {
-                report_shared: Some(shared),
-                judge,
-            },
+            Principal::Operator { .. } => WriteGate::judged(Some(shared), judge),
         }
+        .with_standards(standards)
     }
 
     /// Ask an admin about `check`'s items the triggers fire for, beside
@@ -292,6 +323,7 @@ impl crate::HomelabServer {
         oneshot: Option<&str>,
         services: &[String],
         mut reasons: Vec<Reason>,
+        pre: Option<RenderCheck>,
     ) -> Result<Option<Approved>, HlError> {
         if matches!(principal, Principal::Grant(_)) {
             return Ok(None);
@@ -307,15 +339,20 @@ impl crate::HomelabServer {
         })?;
         let user = self.cfg.deploy_user.clone();
         let shared = policy.shared_for(&m.node);
-        let mut check = dry_run(
-            self.runner.as_ref(),
-            &entry.ssh_host,
-            &user,
-            &project,
-            Role::Admin,
-            Some(&shared),
-        )
-        .await?;
+        let mut check = match pre {
+            Some(c) => c,
+            None => {
+                dry_run(
+                    self.runner.as_ref(),
+                    &entry.ssh_host,
+                    &user,
+                    &project,
+                    Role::Admin,
+                    Some(&shared),
+                )
+                .await?
+            }
+        };
         keep_deployed(&mut check, oneshot, services);
         if let Some(service) = oneshot {
             // The one privileged judgement (`hlctrl_priv::privilege`), as an
@@ -350,6 +387,55 @@ impl crate::HomelabServer {
             project,
             items,
         }))
+    }
+
+    /// The compose standards verdict on an `up` or `rebuild` of project `m`
+    /// by `principal`, from a dry run of the project as it stands judged
+    /// for the caller (`caller`, with the server's `shared` set reported
+    /// for an admin): the report and that dry run (an admin's approval
+    /// reuses it). `None` when the standards are off; nothing is rendered
+    /// then.
+    ///
+    /// # Errors
+    ///
+    /// A tenant's refusal (`denied`, rule `standards`); the dry run's.
+    pub(crate) async fn run_standards(
+        &self,
+        principal: &Principal,
+        inv: &hlctrl_core::inventory::Inventory,
+        m: &ServiceMatch,
+        caller: &hlctrl_core::caller::CallerRole,
+    ) -> Result<Option<(hlctrl_core::standards::StandardsReport, RenderCheck)>, HlError> {
+        let policy = self.policy.current();
+        if !policy.standards().is_some_and(|c| c.enabled) {
+            return Ok(None);
+        }
+        let entry = crate::authz::node_entry(inv, &m.node)?;
+        let project = ProjectName::parse(&m.project).map_err(|e| HlError::InvalidInput {
+            message: format!("project {:?}: {e}", m.project),
+        })?;
+        let user = self.cfg.deploy_user.clone();
+        let shared = policy.shared_for(&m.node);
+        let admin = matches!(principal, Principal::Operator { .. });
+        let check = dry_run(
+            self.runner.as_ref(),
+            &entry.ssh_host,
+            &user,
+            &project,
+            caller.role_for([&project]),
+            admin.then_some(&shared),
+        )
+        .await?;
+        let report = hlctrl_core::standards::judge(
+            policy.standards(),
+            caller.kind(),
+            hlctrl_core::standards::Target {
+                node: &m.node,
+                project: &m.project,
+            },
+            &check,
+        )?;
+        Ok(report.map(|r| (r, check)))
     }
 
     /// Record `approved` in its project's baseline (`compose.baseline_add`):

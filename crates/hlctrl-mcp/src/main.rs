@@ -1168,6 +1168,18 @@ struct ComposeBaselineParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeStandardsParams {
+    /// One compose project: a project, service or container name. Omit to
+    /// check every project (on `node`, or on every node).
+    #[serde(default)]
+    service: Option<String>,
+    /// The node: with `service`, needed only when it exists on more than
+    /// one node; without, the node whose projects are checked.
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretSetParams {
     /// Service name.
     service: String,
@@ -1485,8 +1497,8 @@ struct ChangelogListParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
-    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations, discovery,
-    /// refusals, limits. Omit for the whole document.
+    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations,
+    /// standards, discovery, refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
 }
@@ -3027,7 +3039,8 @@ impl HomelabServer {
         let judge =
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_EDIT, "file.edit");
         let shared = self.report_shared(&resolved.node);
-        let gate = Self::write_gate(&principal, &judge, &shared);
+        let policy = self.policy.current();
+        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
         let change = match self
             .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder, gate)
             .await
@@ -3139,7 +3152,8 @@ impl HomelabServer {
         let judge =
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_WRITE, "file.write");
         let shared = self.report_shared(&resolved.node);
-        let gate = Self::write_gate(&principal, &judge, &shared);
+        let policy = self.policy.current();
+        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
         let change = match self
             .write_whole_of(
                 &inv,
@@ -3586,7 +3600,8 @@ impl HomelabServer {
             .await?;
             let judge = approval::content::WriteJudge::new(self, &principal, TOOL, OP);
             let shared = self.report_shared(&project.0.node);
-            let gate = Self::write_gate(&principal, &judge, &shared);
+            let policy = self.policy.current();
+            let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
             let req = WireRequest {
                 wiring: &wiring,
                 compose_service: p.compose_service.as_deref(),
@@ -5040,6 +5055,47 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_compose_standards",
+        description = "Check compose projects against the homelab compose standards (absolute \
+                       ${PROJECT_BASE_PATH} paths, net-* networks, internal inner networks, \
+                       egress and reverse-proxy networks, pinned addressing, the docker socket \
+                       behind a hardened proxy, image pins): one project (`service`), or every \
+                       project on `node` or on every node. Each finding has `rule`, \
+                       `severity`, `file`, `line`, `quote`, `fix`, and `excepted` (the reason) \
+                       when the owner accepted it. The same checks run on compose writes and \
+                       on `up`/`rebuild`, where an error finding refuses a grant and is a \
+                       warning for an operator; this read refuses no one. Rules and examples: \
+                       homelab_usage section `standards`. Read-only."
+    )]
+    async fn homelab_compose_standards(
+        &self,
+        Parameters(p): Parameters<ComposeStandardsParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.standards";
+        let result = async {
+            let principal = Self::caller()?;
+            let enabled = self.policy.current().standards().is_some_and(|c| c.enabled);
+            if let Some(service) = p.service.as_deref() {
+                let (inv, project) = self
+                    .project_target(&principal, OP, service, p.node.as_deref())
+                    .await?;
+                self.enforce_policy(OP, Some(&project.0.project), None)?;
+                let one = self.compose_standards_of(&inv, project).await?;
+                return Ok::<_, HlError>(json!({"enabled": enabled, "projects": [one],
+                                               "errors": []}));
+            }
+            let gate = self.list_gate(&principal, OP, json!({"node": p.node}))?;
+            if !enabled {
+                return Ok(json!({"enabled": false, "projects": [], "errors": []}));
+            }
+            let (projects, errors) = self.standards_listed(&gate, p.node.as_deref()).await?;
+            Ok(json!({"enabled": true, "projects": projects, "errors": errors}))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_compose_baseline",
         description = "Read a compose project's baseline: the out-of-scope items (binds, \
                        networks, volumes, capabilities, devices, project-level network and \
@@ -5157,12 +5213,32 @@ impl HomelabServer {
         // judged by the helper's own run. `start` and `restart` run the
         // containers that exist and deploy nothing new: they ask nothing and
         // record nothing.
-        let approved = if matches!(
+        //
+        // Both verbs face the compose standards first (`hlctrl_core::standards`):
+        // a tenant is refused an error finding before anything runs; an
+        // admin's findings are warnings in the response (and shown in the
+        // prompt when the call asks anyway).
+        let deploys = matches!(
             p.operation,
             ComposeOperation::Up | ComposeOperation::Rebuild
-        ) {
-            let target = json!({"node": auth.project.node, "project": auth.project.project,
+        );
+        let (standards, pre) = if deploys {
+            match self
+                .run_standards(&principal, &inv, &auth.project, &auth.caller())
+                .await
+            {
+                Ok(Some((r, check))) => (Some(r), Some(check)),
+                Ok(None) => (None, None),
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        } else {
+            (None, None)
+        };
+        let approved = if deploys {
+            let mut target = json!({"node": auth.project.node, "project": auth.project.project,
                                 "operation": op_str(&p.operation), "services": p.services});
+            approval::content::with_standards(&mut target, standards.as_ref());
+            let pre = pre.filter(|_| matches!(principal, Principal::Operator { .. }));
             match self
                 .approve_compose_render(
                     &principal,
@@ -5174,6 +5250,7 @@ impl HomelabServer {
                     None,
                     &auth.services,
                     Vec::new(),
+                    pre,
                 )
                 .await
             {
@@ -5300,6 +5377,9 @@ impl HomelabServer {
             );
             // `stage` says whether the separate build or the `up` failed.
             echo_request(&mut body, &p, result.stage);
+            if let Some(r) = &standards {
+                body["standards"] = r.to_value();
+            }
             return Json(ToolOutput::ok(body));
         }
 
@@ -5329,6 +5409,9 @@ impl HomelabServer {
         // run did not enable (a profile) is not asked about again either.
         if let Some(b) = self.record_approved(approved).await {
             body["baseline"] = b;
+        }
+        if let Some(r) = &standards {
+            body["standards"] = r.to_value();
         }
         Json(ToolOutput::ok(body))
     }
@@ -19351,6 +19434,438 @@ nodes:
         }
     }
 
+    /// The compose standards (`hlctrl_core::standards`) on every wired path:
+    /// a tenant is refused an error finding and nothing is written or run;
+    /// the admin gets the findings in the response, and in a prompt the
+    /// call raises anyway; `homelab_compose_standards` reads them.
+    mod compose_standards {
+        use super::*;
+        use approval::elicit::Answer;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeConfig, ConfigReport, ItemStatus, RenderItem, StandardsFile, StandardsSources,
+        };
+
+        const POLICY: &str = "standards: {enabled: true, traefik_project: traefik}\n";
+
+        /// A project whose one service pins its image by digest: one
+        /// `standards:image_digest` error, on line 3.
+        const DIGEST: &str = "services:\n  web:\n    image: nginx@sha256:abc\n    networks: [net-myapp]\nnetworks:\n  net-myapp: {name: net-myapp, internal: true}\n";
+
+        fn report(items: Vec<RenderItem>) -> ConfigReport {
+            ConfigReport {
+                ok: true,
+                items,
+                standards: Some(StandardsSources {
+                    project_dir: "/p/myapp".into(),
+                    files: vec![StandardsFile {
+                        path: "/p/myapp/compose.yaml".into(),
+                        text: DIGEST.into(),
+                        included: false,
+                        base_path: Some("/p/myapp".into()),
+                        base_path_unresolved: None,
+                    }],
+                    render: json!({
+                        "services": {"web": {"image": "nginx@sha256:abc",
+                                             "networks": {"net-myapp": null}}},
+                        "networks": {"net-myapp": {"name": "net-myapp", "internal": true}},
+                    }),
+                    omitted: Vec::new(),
+                }),
+                ..ConfigReport::default()
+            }
+        }
+
+        fn serve(h: &FakeHelper, items: Vec<RenderItem>) {
+            h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+                if let Some(c) = &p.candidate {
+                    ctx.read_input(&c.content)?;
+                }
+                Ok(report(items.clone()))
+            });
+        }
+
+        fn on(server: &mut HomelabServer) {
+            server.policy =
+                policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(POLICY).unwrap());
+        }
+
+        fn assert_refused(out: &Value) {
+            assert_eq!(out["error"], "denied", "{out}");
+            assert_eq!(out["data"]["rule"], "standards", "{out}");
+            assert_eq!(
+                out["data"]["findings"][0]["rule"], "standards:image_digest",
+                "{out}"
+            );
+            assert_eq!(out["data"]["findings"][0]["line"], 3, "{out}");
+            assert_eq!(
+                out["data"]["findings"][0]["quote"], "image: nginx@sha256:abc",
+                "{out}"
+            );
+            assert_eq!(out["hints"][0]["rule"], "standards:image_digest", "{out}");
+            assert_eq!(out["hints"][0]["usage_section"], "standards", "{out}");
+        }
+
+        fn assert_warned(out: &Value) {
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["standards"]["checked"], true, "{out}");
+            assert_eq!(
+                out["standards"]["findings"][0]["rule"], "standards:image_digest",
+                "{out}"
+            );
+            assert_eq!(
+                out["standards"]["findings"][0]["severity"], "error",
+                "{out}"
+            );
+            assert!(
+                out["standards"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("1 error(s) a tenant would be refused for"),
+                "{out}"
+            );
+        }
+
+        fn write_params() -> Parameters<FileWriteParams> {
+            Parameters(FileWriteParams {
+                changelog: false,
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: "compose.yaml".to_string(),
+                kind: EntryKind::File,
+                content: Some(DIGEST.to_string()),
+                read_sha256: Some(hlctrl_core::files::model::content_hash("services: {}\n")),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: Some("pin".into()),
+            })
+        }
+
+        fn edit_params() -> Parameters<FileEditParams> {
+            Parameters(FileEditParams {
+                changelog: false,
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: Some("compose.yaml".to_string()),
+                target: None,
+                edits: None,
+                content: Some(DIGEST.to_string()),
+                read_sha256: hlctrl_core::files::model::content_hash("services: {}\n"),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: Some("pin".into()),
+            })
+        }
+
+        fn file_grant(op: &str) -> Principal {
+            grant_with(json!({"allow": [{"ops": [op],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+        }
+
+        #[tokio::test]
+        async fn a_compose_write_refuses_a_tenant_and_warns_the_admin() {
+            let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.write"),
+                n.server.homelab_file_write(write_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            let Json(out) = n.server.homelab_file_write(write_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                DIGEST
+            );
+        }
+
+        #[tokio::test]
+        async fn a_compose_edit_refuses_a_tenant_and_warns_the_admin() {
+            let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.edit"),
+                n.server.homelab_file_edit(edit_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            let Json(out) = n.server.homelab_file_edit(edit_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                DIGEST
+            );
+        }
+
+        /// The checks off (no section): a write carries no `standards`.
+        #[tokio::test]
+        async fn without_the_section_nothing_is_checked() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.write"),
+                n.server.homelab_file_write(write_params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(out.0.get("standards").is_none(), "{}", out.0);
+        }
+
+        fn wire_params() -> Parameters<SecretWireParams> {
+            Parameters(SecretWireParams {
+                service: "myapp".into(),
+                node: None,
+                compose_service: None,
+                file: None,
+                env_file: None,
+                file_var: Some("POSTGRES_PASSWORD".into()),
+                name: Some("db_password".into()),
+                reason: Some("deliver the password".into()),
+                changelog: false,
+            })
+        }
+
+        #[tokio::test]
+        async fn a_secret_wire_refuses_a_tenant_and_warns_the_admin() {
+            const BEFORE: &str = "services:\n  myapp:\n    image: postgres\n";
+            let Some(mut n) = FileNode::writable(
+                |app| {
+                    std::fs::write(app.join("compose.yaml"), BEFORE).unwrap();
+                    std::fs::create_dir_all(app.join("secrets")).unwrap();
+                    std::fs::write(app.join("secrets/db_password"), "pw").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("secret.wire"),
+                n.server.homelab_secret_wire(wire_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                BEFORE
+            );
+            let Json(out) = n.server.homelab_secret_wire(wire_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(out.0["changed"], true, "{}", out.0);
+        }
+
+        fn up_grant(op: &str) -> Principal {
+            grant_with(json!({"allow": [{"ops": [op],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}))
+        }
+
+        #[tokio::test]
+        async fn an_up_or_rebuild_refuses_a_tenant_and_warns_the_admin() {
+            for op in [
+                ComposeLifecycleOperation::Up,
+                ComposeLifecycleOperation::Rebuild,
+            ] {
+                let (_d, mut server, h) = compose_server_fixture();
+                on(&mut server);
+                serve(&h, Vec::new());
+                let key = if matches!(op, ComposeLifecycleOperation::Up) {
+                    "compose.up"
+                } else {
+                    "compose.rebuild"
+                };
+                let Json(out) = principal::scope(
+                    up_grant(key),
+                    server.homelab_compose(compose_params(op, &[], None)),
+                )
+                .await;
+                assert_refused(&out.0);
+                assert!(h.calls_of(Method::ComposeRun).is_empty());
+                let dry = &h.calls_of(Method::ComposeConfig)[0].params;
+                assert_ne!(dry["role"], "admin", "{dry}");
+                assert!(dry.to_string().contains("myapp"), "{dry}");
+
+                let Json(out) = server.homelab_compose(compose_params(op, &[], None)).await;
+                assert_eq!(out.0["ok"], true, "{}", out.0);
+                assert_warned(&out.0);
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+                // The admin's approval reused the standards' dry run.
+                assert_eq!(h.calls_of(Method::ComposeConfig).len(), 2);
+            }
+        }
+
+        /// The findings show in a prompt the call raises anyway, and never
+        /// raise one themselves.
+        #[tokio::test]
+        async fn an_admin_prompt_shows_the_findings() {
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(
+                &h,
+                vec![RenderItem {
+                    service: Some("web".into()),
+                    item: Item::Network {
+                        name: "net-ext".into(),
+                    },
+                    elevated: false,
+                    rule: "network:external".into(),
+                    status: ItemStatus::New,
+                }],
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("Compose standards"), "{}", asked[0]);
+            assert!(asked[0].contains("standards:image_digest"), "{}", asked[0]);
+
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+
+        fn standards_params() -> Parameters<ComposeStandardsParams> {
+            Parameters(ComposeStandardsParams {
+                service: Some("web".into()),
+                node: None,
+            })
+        }
+
+        /// The fleet tool reads the findings for both roles and refuses no
+        /// one inside its scope; a grant outside it is refused.
+        #[tokio::test]
+        async fn the_standards_tool_reports_for_both_roles() {
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            let Json(out) = server.homelab_compose_standards(standards_params()).await;
+            assert_eq!(out.0["enabled"], true, "{}", out.0);
+            assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+            assert_eq!(
+                out.0["projects"][0]["findings"][0]["rule"], "standards:image_digest",
+                "{}",
+                out.0
+            );
+            assert_eq!(h.calls_of(Method::ComposeConfig)[0].params["role"], "admin");
+
+            let Json(out) = principal::scope(
+                up_grant("compose.standards"),
+                server.homelab_compose_standards(standards_params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                out.0["projects"][0]["findings"][0]["rule"], "standards:image_digest",
+                "{}",
+                out.0
+            );
+
+            let Json(out) = principal::scope(
+                grant_with(json!({"allow": [{"ops": ["compose.standards"],
+                    "target": {"type": "project", "node": "nodeA", "project": "other"}}]})),
+                server.homelab_compose_standards(standards_params()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// Without `service`, every project of the node the caller may read:
+        /// an operator all of them, a grant only its own.
+        #[tokio::test]
+        async fn the_standards_tool_lists_a_nodes_projects() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            h.on::<ComposeDiscover, _>(|_| {
+                let p = |name: &str| DiscoveredProject {
+                    project: ProjectName::parse(name).unwrap(),
+                    root: RootName::parse("apps").unwrap(),
+                    dir: PathRef {
+                        root: RootName::parse("apps").unwrap(),
+                        rel: RelPath::parse(name).unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                };
+                Ok(DiscoverResult {
+                    projects: vec![p("myapp"), p("other")],
+                    skipped: vec![],
+                })
+            });
+            let params = || {
+                Parameters(ComposeStandardsParams {
+                    service: None,
+                    node: Some("nodeA".into()),
+                })
+            };
+            let Json(out) = server.homelab_compose_standards(params()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let names: Vec<&str> = out.0["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["project"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["myapp", "other"], "{}", out.0);
+            let Json(out) = principal::scope(
+                up_grant("compose.standards"),
+                server.homelab_compose_standards(params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["projects"].as_array().unwrap().len(), 1, "{}", out.0);
+            assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+        }
+
+        /// Off: the tool says so and renders nothing.
+        #[tokio::test]
+        async fn the_standards_tool_off_renders_nothing() {
+            let (_d, server, h) = compose_server_fixture();
+            serve(&h, Vec::new());
+            let Json(out) = server.homelab_compose_standards(standards_params()).await;
+            assert_eq!(out.0["enabled"], false, "{}", out.0);
+            assert!(out.0["projects"][0].get("findings").is_none(), "{}", out.0);
+            assert!(h.calls_of(Method::ComposeConfig).is_empty());
+        }
+    }
+
     /// `homelab_compose_baseline`: a read of `compose.baseline` for the
     /// caller's role, grantable on the project.
     mod compose_baseline_tool {
@@ -23404,6 +23919,7 @@ nodes:
                 "homelab_file_read",
                 "homelab_secret_list",
                 "homelab_compose_baseline",
+                "homelab_compose_standards",
                 "homelab_dataset_list",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
@@ -24446,7 +24962,8 @@ nodes:
                 "homelab_which"
                 | "homelab_check"
                 | "homelab_secret_list"
-                | "homelab_compose_baseline" => {
+                | "homelab_compose_baseline"
+                | "homelab_compose_standards" => {
                     json!({"service": "jellyfin", "node": "nodeA"})
                 }
                 "homelab_logs" | "homelab_inspect" => {
@@ -24529,6 +25046,7 @@ nodes:
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,
                 "homelab_compose_baseline" => server.homelab_compose_baseline(p(args)).await,
+                "homelab_compose_standards" => server.homelab_compose_standards(p(args)).await,
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
                 "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,

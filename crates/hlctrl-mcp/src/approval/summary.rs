@@ -82,7 +82,19 @@ pub const RULE_CHANGES: &str = "rule_changes";
 pub const ATTRS: &str = "attrs";
 
 /// Target keys a section of their own shows.
-const SECTION_KEYS: &[&str] = &[DIFF, RULE_CHANGES, ATTRS, "argv", "props", "reason"];
+/// The target key of the compose standards lines an admin's prompt shows
+/// (`hlctrl_core::standards::prompt_lines`): shown, never a reason to ask.
+pub const STANDARDS: &str = "standards";
+
+const SECTION_KEYS: &[&str] = &[
+    DIFF,
+    RULE_CHANGES,
+    ATTRS,
+    STANDARDS,
+    "argv",
+    "props",
+    "reason",
+];
 
 const CUT: &str = " …(cut)";
 
@@ -776,6 +788,15 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
     for r in &req.reasons {
         if let Reason::NewItems { items, omitted } = r {
             out.extend(items_lines(items, *omitted));
+        }
+    }
+    if let Some(Value::Array(lines)) = t.get(STANDARDS)
+        && !lines.is_empty()
+    {
+        out.push("Compose standards (warnings; not why it asks):".to_string());
+        for l in lines {
+            let text = l.as_str().map_or_else(|| shown(l), |s| shown_str(s, false));
+            out.push(capped(&format!("  - {text}"), ITEM_MAX));
         }
     }
     if let Some(d) = t.get(DIFF) {

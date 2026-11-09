@@ -2719,6 +2719,111 @@ impl HomelabServer {
         .await
     }
 
+    /// The authorized project's compose standards report
+    /// (`compose.standards`): a dry run judged for the caller, then the
+    /// findings. A read: it refuses no one ([`hlctrl_core::standards::report`]).
+    pub(crate) async fn compose_standards_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<Value, HlError> {
+        auth.require("compose.standards")?;
+        let m = &auth.subject.0;
+        let entry = node_entry(inv, &m.node)?;
+        let project = node_ops::oneshot_project(m)?;
+        let policy = self.policy.current();
+        let report = hlctrl_core::standards::project_report(
+            self.runner.as_ref(),
+            policy.standards(),
+            &m.node,
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &project,
+            auth.caller().role_for([&project]),
+        )
+        .await?;
+        Ok(standards_value(&m.node, &m.project, report.as_ref()))
+    }
+
+    /// `homelab_compose_standards` without a service: every compose project
+    /// on `node` (every helper node when `None`) the gate keeps, each with
+    /// its report, and the nodes or projects that could not be read. A
+    /// grant that keeps none is refused like any call outside its scope.
+    pub(crate) async fn standards_listed(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<Value>), HlError> {
+        let principal = gate.principal();
+        let named = json!({"type": "node", "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        if let Some(n) = node
+            && inv.get(n).is_none()
+        {
+            return Err(HlError::UnknownNode {
+                node: n.to_string(),
+            });
+        }
+        let policy = self.policy.current();
+        let caller = principal.caller_role();
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let mut projects = Vec::new();
+        let mut errors = Vec::new();
+        for (name, entry) in inv.helper_nodes() {
+            if node.is_some_and(|n| n != name) || scope.as_ref().is_some_and(|s| !s.contains(name))
+            {
+                continue;
+            }
+            let roots = match discovery::project_roots(runner, &inv, &self.cfg, name).await {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(json!({"node": name, "error": hlctrl_core::error::envelope(&e)}));
+                    continue;
+                }
+            };
+            for (project, root) in roots {
+                let target = OpTarget::Project {
+                    node: name.to_string(),
+                    project: project.clone(),
+                    root: Some(root),
+                };
+                if !gate.keep(&target) {
+                    continue;
+                }
+                let Ok(pn) = hlctrl_core::priv_client::proto::types::ProjectName::parse(&project)
+                else {
+                    continue;
+                };
+                match hlctrl_core::standards::project_report(
+                    runner,
+                    policy.standards(),
+                    name,
+                    &entry.ssh_host,
+                    &self.cfg.deploy_user,
+                    &pn,
+                    caller.role_for([&pn]),
+                )
+                .await
+                {
+                    Ok(r) => projects.push(standards_value(name, &project, r.as_ref())),
+                    // A directory with no compose file yet has nothing to check.
+                    Err(HlError::Helper { error, .. })
+                        if error.data.get("reason").and_then(Value::as_str)
+                            == Some("no_compose_file") => {}
+                    Err(e) => errors.push(json!({
+                        "node": name, "project": project,
+                        "error": hlctrl_core::error::envelope(&e),
+                    })),
+                }
+            }
+        }
+        if projects.is_empty() && errors.is_empty() && matches!(principal, Principal::Grant(_)) {
+            return Err(self.refuse(gate.op, named, "no project in scope"));
+        }
+        Ok((projects, errors))
+    }
+
     pub(crate) async fn secret_set_of(
         &self,
         inv: &Inventory,
@@ -3966,4 +4071,19 @@ pub(crate) fn node_entry<'a>(
     inv.get(node).ok_or_else(|| HlError::UnknownNode {
         node: node.to_string(),
     })
+}
+
+/// One project's entry of a `homelab_compose_standards` response.
+pub(crate) fn standards_value(
+    node: &str,
+    project: &str,
+    report: Option<&hlctrl_core::standards::StandardsReport>,
+) -> Value {
+    let mut v = json!({"node": node, "project": project});
+    if let Some(r) = report {
+        v["checked"] = json!(r.checked);
+        v["findings"] = json!(r.findings);
+        v["summary"] = json!(r.summary);
+    }
+    v
 }
