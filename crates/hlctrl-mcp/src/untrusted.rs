@@ -225,6 +225,16 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     // A lifecycle journal: step details and errors carry compose output,
     // file diffs and helper messages; dependents quote host files.
     (
+        "homelab_project_create",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
         "homelab_project_route",
         &[
             "/steps/*/detail",

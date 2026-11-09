@@ -114,6 +114,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_secret_wire",
     "homelab_dataset_create",
     "homelab_project_route",
+    "homelab_project_create",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -182,6 +183,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_grant_validate", Never),
         ("homelab_audit_list", Never),
         ("homelab_project_route", Dynamic),
+        ("homelab_project_create", Dynamic),
         (APPROVE_TOOL, Never),
     ]
 };

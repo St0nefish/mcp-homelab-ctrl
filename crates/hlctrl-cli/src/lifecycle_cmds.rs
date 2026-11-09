@@ -32,6 +32,42 @@ pub enum RouteActionArg {
 /// The lifecycle commands.
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
+    /// Create a compose project on a ZFS node: its dataset (with the node's
+    /// standards `datasets.props`), a sanoid section (`sanoid_template`),
+    /// `.env` with PROJECT_BASE_PATH, `secrets/`, optionally its own
+    /// reverse-proxy network (`--route`) and a first compose file
+    /// (`--scaffold`).
+    ProjectCreate {
+        /// `[a-z0-9][a-z0-9_-]*`.
+        project: String,
+        #[arg(long)]
+        node: String,
+        #[arg(long)]
+        owner: Option<String>,
+        #[arg(long)]
+        group: Option<String>,
+        #[arg(long)]
+        mode: Option<String>,
+        /// A property beyond the node's configured ones, `name=value`
+        /// (repeatable).
+        #[arg(long = "prop", value_name = "NAME=VALUE")]
+        props: Vec<String>,
+        /// Route through `net-rp-<slug>` (`--route` alone: the project's
+        /// name).
+        #[arg(long, num_args = 0..=1, default_missing_value = "")]
+        route: Option<String>,
+        /// A scaffold service `name=image[,routed][,egress][,port=N]`
+        /// (repeatable).
+        #[arg(long = "service", value_name = "SPEC")]
+        services: Vec<String>,
+        /// Print the plan; change nothing.
+        #[arg(long)]
+        preflight: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
     /// Give a project its own reverse-proxy network (`net-rp-<slug>`) on a
     /// node's traefik, or take one away: the traefik compose file is
     /// edited (declaration and attachment), traefik's service brought up
@@ -155,6 +191,55 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         judge: &AdminCli,
     };
     match cmd {
+        LifecycleCmd::ProjectCreate {
+            project,
+            node,
+            owner,
+            group,
+            mode,
+            props,
+            route,
+            services,
+            preflight,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::create::{self as lc, CreateReq};
+            let props = props
+                .iter()
+                .map(|p| {
+                    p.split_once('=')
+                        .map(|(k, v)| (k.to_string(), v.to_string()))
+                        .ok_or_else(|| invalid(format!("--prop {p:?} is not name=value")))
+                })
+                .collect::<std::result::Result<_, _>>()?;
+            let scaffold = if services.is_empty() {
+                None
+            } else {
+                Some(
+                    services
+                        .iter()
+                        .map(|s| parse_service(s))
+                        .collect::<std::result::Result<Vec<_>, _>>()?,
+                )
+            };
+            let req = CreateReq {
+                node,
+                project,
+                owner,
+                group,
+                mode,
+                props,
+                route,
+                scaffold,
+            };
+            let r = if preflight {
+                lc::preflight(&ctx(&reason), req).await
+            } else {
+                lc::create(&ctx(&reason), req).await
+            };
+            finish(env, r, reason.as_deref(), !no_changelog).await
+        }
         LifecycleCmd::ProjectRoute {
             action,
             node,
@@ -184,5 +269,56 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             .await;
             finish(env, r, reason.as_deref(), !no_changelog).await
         }
+    }
+}
+
+/// `name=image[,routed][,egress][,port=N]`.
+fn parse_service(
+    spec: &str,
+) -> std::result::Result<hlctrl_core::lifecycle::scaffold::ScaffoldService, HlError> {
+    let mut parts = spec.split(',');
+    let head = parts.next().unwrap_or_default();
+    let (name, image) = head
+        .split_once('=')
+        .ok_or_else(|| invalid(format!("--service {spec:?}: give name=image")))?;
+    let mut s = hlctrl_core::lifecycle::scaffold::ScaffoldService {
+        name: name.to_string(),
+        image: image.to_string(),
+        routed: false,
+        egress: false,
+        port: None,
+    };
+    for p in parts {
+        match p.split_once('=') {
+            None if p == "routed" => s.routed = true,
+            None if p == "egress" => s.egress = true,
+            Some(("port", n)) => {
+                s.port = Some(n.parse().map_err(|_| invalid(format!("port {n:?}")))?);
+            }
+            _ => return Err(invalid(format!("--service {spec:?}: unknown part {p:?}"))),
+        }
+    }
+    Ok(s)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_service_spec_parses() {
+        let s = parse_service("web=nginx:1,routed,port=8080").unwrap();
+        assert_eq!(
+            (
+                s.name.as_str(),
+                s.image.as_str(),
+                s.routed,
+                s.egress,
+                s.port
+            ),
+            ("web", "nginx:1", true, false, Some(8080))
+        );
+        assert!(parse_service("web").is_err());
+        assert!(parse_service("web=x,bogus").is_err());
     }
 }

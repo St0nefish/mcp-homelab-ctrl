@@ -24,10 +24,12 @@
 //! project), [`rp`] (the traefik network edit), and one per lifecycle.
 
 pub mod compose_step;
+pub mod create;
 pub mod ctx;
 pub mod judge;
 pub mod route;
 pub mod rp;
+pub mod scaffold;
 pub mod scan;
 #[cfg(test)]
 pub(crate) mod testing;

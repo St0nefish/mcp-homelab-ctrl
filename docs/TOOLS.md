@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-60 tools: 21 base, 30 write, 9 admin. `*` marks an `always` tool
+61 tools: 21 base, 31 write, 9 admin. `*` marks an `always` tool
 (§Conventions, *Approval*): the sixteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -5873,6 +5873,60 @@ attached: `lifecycle_incomplete` with the cause `conflict`, reason
 
 **CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
 [--reason R] [--no-changelog]`; `-o json` prints the journal.
+
+### `homelab_project_create`
+
+A new compose project on a ZFS node, in the homelab's layout. Ops
+`project.create` and (with `preflight: true`) `project.create_preflight`;
+mode `dynamic`. Grantable on a root rule, or a project rule naming the new
+project; never on a node rule.
+
+**Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
+derives from the directory); `owner?`, `group?`, `mode?` (of the project
+directory, as `homelab_dataset_create`); `props?` (properties beyond the
+node's configured ones); `route?: {slug?}` (slug default the project's
+name, at most 16 characters); `scaffold?: {services: [{name, image,
+routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`.
+
+The node needs exactly one projects root, mounted from a ZFS dataset
+(else `invalid_input`; a node without ZFS is `unsupported`). The node's
+`standards.nodes.<node>.datasets` give the properties (`props`) and the
+sanoid template (`sanoid_template`) of every create; they never ask.
+
+**Steps:** `dataset` (`<the root's dataset>/<project>`, its mountpoint
+inherited; skipped when it exists holding only what a create writes);
+`sanoid` (a section `use_template = <sanoid_template>`; skipped without a
+template, a sanoid section in the node policy, or when a recursive
+ancestor covers it; on NixOS left for you as a nix-config edit); `env`
+(`.env` holding `PROJECT_BASE_PATH=<project dir>`, through the file write
+path; another content is `denied`, rule `lifecycle:file_differs`);
+`secrets_dir` (`secret.dir_ensure`); with `route` the
+`homelab_project_route` add steps; with `scaffold` `scaffold`
+(`compose.yaml`: `name: <project>`, each service on `net-<project>`
+(`internal: true`), a routed one also on `net-rp-<slug>` with
+`traefik.enable`, `traefik.docker.network` and the loadbalancer port, an
+egress one on `net-internet` in mapping form with `gw_priority: -1`; no
+relative path, no published port; it passes `homelab_compose_standards`
+with no error finding). The scaffold is rendered for the caller once
+written; a grant's render with a refusal fails the step.
+
+**Refused before anything runs:** a bad name, slug or scaffold
+(`invalid_input`); a directory that exists and is not the project's
+dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
+files (`lifecycle:dataset_not_empty`); a grant's `route`
+(`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
+run `homelab_project_route`) or a property it may not set.
+
+**Approval:** the owner is asked once, every step listed, when the dataset
+is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
+beyond a grant's is given (`dataset_props`), or a route is added
+(`rp_change`); an unrouted create with the configured properties runs
+unasked. **Left for you:** router rules and host labels, the services'
+contents and the first `up`, DNS and authentication rules.
+
+**CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
+[--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
+[,egress][,port=N]]... [--preflight] [--reason R] [--no-changelog]`.
 
 ## Configuration
 

@@ -1197,6 +1197,56 @@ struct ProjectRouteParams {
     changelog: bool,
 }
 
+/// A create's route.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateRouteArg {
+    /// The network is `net-rp-<slug>`; default the project's name.
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+/// A create's compose file.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateScaffoldArg {
+    /// At least one service.
+    services: Vec<hlctrl_core::lifecycle::scaffold::ScaffoldService>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectCreateParams {
+    /// The node (a ZFS node with one projects root).
+    node: String,
+    /// `[a-z0-9][a-z0-9_-]*`: the name compose derives from the directory.
+    project: String,
+    /// Owner of the project directory (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group of the project directory (optional).
+    #[serde(default)]
+    group: Option<String>,
+    /// Mode of the project directory, octal (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// Properties beyond the node's configured ones (`recordsize: 16K`).
+    #[serde(default)]
+    props: std::collections::BTreeMap<String, String>,
+    /// Route the project through its own reverse-proxy network.
+    #[serde(default)]
+    route: Option<CreateRouteArg>,
+    /// Write a first compose file.
+    #[serde(default)]
+    scaffold: Option<CreateScaffoldArg>,
+    /// Plan only: return the steps, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeStandardsParams {
     /// One compose project: a project, service or container name. Omit to
@@ -5170,6 +5220,103 @@ impl HomelabServer {
                 },
             )
             .await
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_create",
+        description = "Create a compose project on a ZFS node in the homelab's layout: the \
+                       dataset `<docker-data dataset>/<project>` (mounted at `<projects \
+                       root>/<project>`, with the node's standards `datasets.props` and your \
+                       `props`), a sanoid section with the node's `sanoid_template`, `.env` \
+                       with `PROJECT_BASE_PATH`, `secrets/` (0700), optionally the project's \
+                       own reverse-proxy network on traefik (`route`, as \
+                       homelab_project_route) and a first compose file (`scaffold`: each \
+                       service on `net-<project>`, a routed one on `net-rp-<slug>` with the \
+                       traefik labels, an egress one on `net-internet` with `gw_priority: \
+                       -1`), which passes homelab_compose_standards clean. `preflight: true` \
+                       returns the plan and changes nothing. Refused before anything runs: a \
+                       bad name, a directory that exists with content (`denied`, rule \
+                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`), a node \
+                       without ZFS (`unsupported`). Asks the owner once, listing every step, \
+                       when the dataset is outside `allow_datasets`, a property beyond a \
+                       grant's is given, or a route is added. A grant creates in a root it \
+                       is granted, without a route, with the properties it may set. Returns \
+                       the journal; a failed step is `lifecycle_incomplete`, and re-running \
+                       finishes it."
+    )]
+    async fn homelab_project_create(
+        &self,
+        Parameters(p): Parameters<ProjectCreateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::create::{self as lc_create, CreateReq};
+        const TOOL: &str = "homelab_project_create";
+        let op: &'static str = if p.preflight {
+            "project.create_preflight"
+        } else {
+            "project.create"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            // A grant: a root rule, or a project rule naming the new project.
+            if matches!(principal, Principal::Grant(_)) {
+                // A node that cannot say is no root a rule can name: refused
+                // as any call outside the grant's scope.
+                let root = lc_create::projects_root(&ctx, &p.node).await.ok();
+                self.authorize(
+                    &principal,
+                    op,
+                    authz::Project(hlctrl_core::types::ServiceMatch {
+                        project: p.project.clone(),
+                        service: String::new(),
+                        node: p.node.clone(),
+                        container: String::new(),
+                        state: String::new(),
+                        status: String::new(),
+                        image: String::new(),
+                        compose_path: String::new(),
+                        ports: vec![],
+                        root,
+                    }),
+                )?;
+            }
+            let req = CreateReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                owner: p.owner.clone(),
+                group: p.group.clone(),
+                mode: p.mode.clone(),
+                props: p.props.clone(),
+                route: p.route.as_ref().map(|r| r.slug.clone().unwrap_or_default()),
+                scaffold: p.scaffold.as_ref().map(|s| s.services.clone()),
+            };
+            if p.preflight {
+                lc_create::preflight(&ctx, req).await
+            } else {
+                lc_create::create(&ctx, req).await
+            }
         }
         .await;
         self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
@@ -25562,6 +25709,9 @@ nodes:
                 "homelab_snapshot_create" => ds_with(json!({"slug": "x"})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
+                "homelab_project_create" => {
+                    json!({"node": "nodeA", "project": "newapp", "reason": "r"})
+                }
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
                 "homelab_sanoid_get" => ds.clone(),
                 "homelab_sanoid_set" => {
@@ -25618,6 +25768,7 @@ nodes:
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
+                "homelab_project_create" => server.homelab_project_create(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await

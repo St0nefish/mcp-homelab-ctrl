@@ -57,6 +57,16 @@ pub trait LifecycleJudge: Send + Sync {
     async fn self_network(&self, _node: &str, _target: &str, _op: &str) -> Result<()> {
         Ok(())
     }
+
+    /// Refuse a teardown or rename of the MCP server's own project
+    /// (`self_target`: use the CLI). The CLI has no own project.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::HlError::SelfTarget`].
+    fn refuse_self(&self, _node: &str, _project: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The CLI: the owner at a terminal, asked nothing (teardown's typed
