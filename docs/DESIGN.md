@@ -1091,26 +1091,17 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   allowance (the helper's `AllowanceFields`, optionally narrowed to some
   `services`) and, when it lists `docker.exec` or `compose.oneshot`,
   `exec_privileged`. `authorize` builds the witness's role from the
-  decision alone (`role::caller_for`): the union of the allowances of every
-  rule covering the subject's project, whatever ops those rules list, a
-  container rule's narrowed to its container's service, plus `server.yaml`
-  `shared` for the node (TOOLS.md, Configuration); a rule on another project
-  adds nothing. A
-  grant's `compose` bind at or above a projects root is refused when the
-  grant is written unless it sets `secret_mounts` (`secret_mounts_required`).
-  A spec being created, replaced or patched is also refused when two of its
-  allow rules that can apply to the same service of one project name different
-  compose `image`s (`allowance_image_conflict`, naming the later rule and the
-  earlier; the envelope carries `code` and `index`, the earlier rule is named
-  in the message): both rules on one node, targets that can cover one project,
-  and allowances that can reach one service (both without `services`,
-  `services` lists that intersect, a container rule against a rule that has
-  `services`, or two container rules naming one container); any two container
-  rules on one node with different images conflict. A stored grant with such a
-  pair still loads and fails closed at run time: the earlier rule's allowance
-  and image pin hold, and the later rule adds nothing to that entry (a union
-  without the pin would admit the allowance's items for any image). A patch
-  adding a second image to an existing rule's allowance is
+  decision alone (`role::caller_for`): one allowance entry per rule covering
+  the subject's project, whatever ops those rules list, for the rule's own
+  `services` (a container rule's narrowed to its container's service), plus
+  `server.yaml` `shared` for the node as an entry for every service (TOOLS.md,
+  Configuration); a rule on another project adds nothing. Entries are never
+  merged: the helper judges each alone, so one rule's `image` pin or
+  `secret_mounts` never reaches another rule's items, and two rules may pin
+  different images. A grant's `compose` bind at or above a projects root is
+  refused when the grant is written unless that rule sets `secret_mounts`
+  (`secret_mounts_required`). A patch adding a second image to an existing
+  rule's allowance (`add_rules` merging into a rule with the same target) is
   `patch_allowance_image_conflict`.
   Nothing else in `hlctrl-mcp` puts an allowance into a role.
 - Every refusal of a grant, and every failure before authorization that

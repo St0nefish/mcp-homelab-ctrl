@@ -59,21 +59,17 @@ fn tenant(allowance: Allowance) -> Caller {
 
 /// An allowance for the services named: each service's own entry.
 fn services(entries: Vec<(&str, AllowanceFields)>) -> Allowance {
-    Allowance {
-        services: entries
+    Allowance::from_parts(
+        AllowanceFields::default(),
+        entries
             .into_iter()
-            .map(|(s, f)| (ServiceName::parse(s).unwrap(), f))
-            .collect(),
-        ..Allowance::default()
-    }
+            .map(|(s, f)| (ServiceName::parse(s).unwrap(), f)),
+    )
 }
 
 /// An allowance whose `all` entry is `fields`.
 fn all(fields: AllowanceFields) -> Allowance {
-    Allowance {
-        all: fields,
-        ..Allowance::default()
-    }
+    Allowance::from_parts(fields, [])
 }
 
 fn none() -> Allowance {
@@ -454,16 +450,16 @@ fn a_service_entry_covers_only_its_service_and_all_covers_every_one() {
     );
     // `all` applies to every service of the project, and adds to a service's
     // own entry.
-    let a = Allowance {
-        all: gpu(),
-        ..services(vec![(
-            "whisper",
+    let a = Allowance::from_parts(
+        gpu(),
+        [(
+            ServiceName::parse("whisper").unwrap(),
             AllowanceFields {
                 group_add: groups(&["video"]),
                 ..AllowanceFields::default()
             },
-        )])
-    };
+        )],
+    );
     let got = verdicts(both, &a);
     assert_eq!(got[0], row("api", RES, by("capability:gpu", "gpu")));
     assert_eq!(
@@ -1345,13 +1341,13 @@ fn a_foreign_network_needs_an_allowance_naming_it() {
     for j in findings.ordered() {
         assert_eq!(j.kind, HostPathKind::Capability);
     }
-    let a = Allowance {
-        all: AllowanceFields {
+    let a = Allowance::from_parts(
+        AllowanceFields {
             networks: vec![NetworkName::parse("lan").unwrap()],
             ..AllowanceFields::default()
         },
-        ..Allowance::default()
-    };
+        [],
+    );
     assert_eq!(
         rows_of(&findings, &a),
         [

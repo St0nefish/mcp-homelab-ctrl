@@ -3286,11 +3286,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
   `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
   `secret_mounts`, `image`), each optional, plus `services`, the compose
-  services the fields apply to (omitted: every service). `secret_mounts`
-  widens only a bind granted by `binds` in the same part of the resolved
-  allowance (the `all` part, or the service's own) and only while that
-  part's `image` pin holds; `secret_mounts` in one part and the `binds`
-  entry in the other lift no secret check. Every value is
+  services the fields apply to (omitted: every service). Every value is
   validated by the helper's own types: no wildcard, at most 256 entries per
   list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
   absolute path in normal form; anything else is `malformed_spec`. A
@@ -3299,36 +3295,25 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   is its container's) is `allowance_services_on_container`; one that allows
   nothing is `allowance_empty`. The allowance applies to the compose content
   of every project the rule covers, whatever ops the rule lists: the grant's
-  call on a project carries the union of the allowances of every rule
-  covering it (a node rule on its node, a root rule on the project's root,
-  the project's rule, a container rule for the container the call resolved,
-  narrowed to that container's service), plus the server's `shared` set for
-  the node (§Configuration, *Per-operation policy*); a rule on another
-  project adds nothing. An allowance holds one `image`, so a spec in which
-  two rules that can apply to one service of one project name different
-  `image`s is refused (`allowance_image_conflict`: `index` is the later
-  rule, 0-based in `allow`, and the message names the earlier one too).
-  Two rules can apply to one service when both are on one node, their targets can cover one project (a
-  node rule covers every project on its node; root rules with the same
-  `root`; a root rule and a project rule in that root or with no `root`;
-  project rules with the same `project` and compatible roots; a container
-  rule meets any rule on its node), and they add to the same part of the
-  allowance (neither names `services`; both name `services` and the lists
-  share one; a container rule and a rule naming `services`; any two
-  container rules, whose containers may run one service). A rule naming
-  `services` and one without do not meet. The check is made on a spec being
-  created, replaced or patched; a stored grant is not checked again and
-  still loads. Its run time fails closed: of two such rules, the earlier
-  one's allowance and pin hold and the later one's adds nothing to the
-  service (a union without a pin would admit the allowance's items for any
-  image). The `all` part and a service's own part each hold their own pin,
-  and each part's items are bound to it: an item is admitted by a pinned
-  part only while the service runs that part's image as written, builds
-  nothing and the image qualifies (else `capability:image_mismatch` or
-  `capability:image_unverified`), and an unpinned part's items hold for any
-  image. So `all` pinned to one image and `services: [web]` pinned to
-  another never combine: `web` running the second image gets the service
-  part's items only.
+  call on a project carries one allowance entry per rule covering it (a
+  node rule on its node, a root rule on the project's root, the project's
+  rule, a container rule for the container the call resolved, narrowed to
+  that container's service), each for the rule's own `services`, plus the
+  server's `shared` set for the node as an entry for every service
+  (§Configuration, *Per-operation policy*); a rule on another project adds
+  nothing. Rules never merge and never widen each other: the helper judges
+  each entry on its own, an item is admitted by one entry that applies to
+  its service and admits it, and an entry's `image` pin and
+  `secret_mounts` bind only that entry's own items. A pinned entry admits
+  its items only while the service runs that entry's image as written,
+  builds nothing and the image qualifies (else `capability:image_mismatch`
+  or `capability:image_unverified`); an unpinned entry's items hold for any
+  image. So two rules may name different `image`s for one service: the
+  service running one of them gets that rule's items, and the other rule's
+  pinned items are refused. `secret_mounts` widens only a bind its own
+  rule's `binds` grants; on another rule, even one for the same services,
+  it lifts no secret check. Identical entries are sent once; a call whose
+  resolved entries exceed 256 is refused by the helper (`schema`).
   `exec_privileged: true` on a rule listing `docker.exec` or
   `compose.oneshot` lets those ops reach a privileged container (default
   `false`); on any other rule it is `exec_privileged_unused`. Each of these
@@ -3382,7 +3367,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
   `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
   `allowance_target_mismatch`, `allowance_services_on_container`,
-  `allowance_empty`, `allowance_image_conflict`, `exec_privileged_unused`
+  `allowance_empty`, `exec_privileged_unused`
   for one the spec checks refuse; `secret_mounts_required` for the bind
   check; `malformed` for a label or id), and `index` when it names a rule
   (0-based, in `allow`).

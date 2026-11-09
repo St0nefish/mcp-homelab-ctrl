@@ -393,15 +393,9 @@ fn config(
         Caller::Admin => stored.for_admin(),
     };
     // Reported only: a tenant holding just these fields, never the caller.
-    let shared = p.report_shared.map(|all| {
-        TenantRole::new(
-            ProjectSet::one(p.project.clone()),
-            Allowance {
-                all,
-                ..Allowance::default()
-            },
-        )
-    });
+    let shared = p
+        .report_shared
+        .map(|all| TenantRole::new(ProjectSet::one(p.project.clone()), Allowance::all(all)));
     let items = |findings: &[&compose::judge::Findings], baseline: &Baseline| {
         compose::decide::report_items(
             findings,

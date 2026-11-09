@@ -1149,9 +1149,9 @@ ops list. Outside them it gets only:
 ]}
 ```
 
-Two allow rules that can apply to the same service of one project may not name different
-compose `image`s: the spec is refused `allowance_image_conflict`, naming the later rule and
-the earlier one. A patch that adds a second image to an existing rule's allowance is refused
+Each allow rule's `compose` allowance stands alone: a rule's `image` pin and `secret_mounts`
+apply to that rule's own fields only, so give a backup service's bind and its `secret_mounts`
+on the same rule. A patch that adds a second image to an existing rule's allowance is refused
 `patch_allowance_image_conflict`.
 
 Give the token to the sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox

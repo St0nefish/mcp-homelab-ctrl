@@ -189,12 +189,6 @@ pub enum InvalidGrant {
     #[error("allow rule {index} has a compose allowance that allows nothing")]
     AllowanceEmpty { index: usize },
     #[error(
-        "allow rules {other} and {index} name different images in compose allowances that \
-         can apply to one service; an allowance holds one image, so name it once, or narrow \
-         the rules with `services` to different services"
-    )]
-    AllowanceImageConflict { index: usize, other: usize },
-    #[error(
         "allow rule {index} sets exec_privileged but lists neither docker.exec nor \
          compose.oneshot"
     )]
@@ -232,7 +226,6 @@ impl InvalidGrant {
             InvalidGrant::AllowanceTargetMismatch { .. } => "allowance_target_mismatch",
             InvalidGrant::AllowanceServicesOnContainer { .. } => "allowance_services_on_container",
             InvalidGrant::AllowanceEmpty { .. } => "allowance_empty",
-            InvalidGrant::AllowanceImageConflict { .. } => "allowance_image_conflict",
             InvalidGrant::ExecPrivilegedUnused { .. } => "exec_privileged_unused",
             InvalidGrant::SecretMountsRequired { .. } => "secret_mounts_required",
         }
@@ -268,7 +261,6 @@ impl InvalidGrant {
             | InvalidGrant::AllowanceTargetMismatch { index, .. }
             | InvalidGrant::AllowanceServicesOnContainer { index }
             | InvalidGrant::AllowanceEmpty { index }
-            | InvalidGrant::AllowanceImageConflict { index, .. }
             | InvalidGrant::ExecPrivilegedUnused { index }
             | InvalidGrant::SecretMountsRequired { index, .. } => Some(*index),
             _ => None,
@@ -305,7 +297,6 @@ pub const REFUSAL_CODES: &[&str] = &[
     "allowance_target_mismatch",
     "allowance_services_on_container",
     "allowance_empty",
-    "allowance_image_conflict",
     "exec_privileged_unused",
     "secret_mounts_required",
 ];
@@ -1135,12 +1126,6 @@ impl GrantSpec {
                 check_rule_approval(index, rule)?;
             }
             check_rule_allowance(index, rule)?;
-        }
-        // A stored spec keeps a pair it could no longer be written with, so
-        // a grant stored with one still loads; at run time the later rule's
-        // allowance adds nothing to the entry they share (`role::add`).
-        if check == Check::New {
-            check_image_conflicts(&allow)?;
         }
         Ok(Self {
             allow,
@@ -2724,89 +2709,6 @@ fn check_rule_allowance(index: usize, rule: &AllowRule) -> Result<(), InvalidGra
         return Err(InvalidGrant::ExecPrivilegedUnused { index });
     }
     Ok(())
-}
-
-/// The check [`GrantSpec::new`] applies across the rules' compose
-/// allowances: two rules naming different `image`s that can apply to one
-/// service of one project are refused
-/// ([`InvalidGrant::AllowanceImageConflict`]), since an allowance holds one
-/// image and their union ([`union_fields`]) holds no pin. Two rules can apply to one service when their targets can cover
-/// one project ([`may_share_project`]) and they add to the same entry of the
-/// resolved allowance ([`may_share_service`]). A stored spec with such a
-/// pair loads; at run time the later rule's allowance adds nothing to the
-/// entry they share (`role::add`), since a union without a pin would admit
-/// the allowance's items for any image.
-fn check_image_conflicts(allow: &[AllowRule]) -> Result<(), InvalidGrant> {
-    let image = |r: &AllowRule| r.compose.as_ref().and_then(|c| c.fields.image.clone());
-    for (index, rule) in allow.iter().enumerate() {
-        let Some(mine) = image(rule) else { continue };
-        for (other, earlier) in allow[..index].iter().enumerate() {
-            let Some(theirs) = image(earlier) else {
-                continue;
-            };
-            if mine != theirs
-                && may_share_project(&earlier.target, &rule.target)
-                && may_share_service(earlier, rule)
-            {
-                return Err(InvalidGrant::AllowanceImageConflict { index, other });
-            }
-        }
-    }
-    Ok(())
-}
-
-/// Whether two allowance-carrying targets can cover one project: both on
-/// one node, and a node rule, a container rule (whose project is not known
-/// until a call resolves it), the same root, a root and a project in it (or
-/// a project without a root), or the same project in compatible roots.
-fn may_share_project(a: &Target, b: &Target) -> bool {
-    if a.node() != b.node() {
-        return false;
-    }
-    let same_root = |x: &Option<GrantRoot>, y: &GrantRoot| x.as_ref().is_none_or(|x| x == y);
-    match (a, b) {
-        (Target::Node { .. } | Target::Container { .. }, _)
-        | (_, Target::Node { .. } | Target::Container { .. }) => true,
-        (Target::Root { root: x, .. }, Target::Root { root: y, .. }) => x == y,
-        (Target::Root { root: r, .. }, Target::Project { root, .. })
-        | (Target::Project { root, .. }, Target::Root { root: r, .. }) => same_root(root, r),
-        (
-            Target::Project {
-                project: p,
-                root: x,
-                ..
-            },
-            Target::Project {
-                project: q,
-                root: y,
-                ..
-            },
-        ) => p == q && (x.is_none() || y.is_none() || x == y),
-        _ => false,
-    }
-}
-
-/// Whether two rules add their fields to the same entry of the resolved
-/// allowance (`role::resolve_allowance`): both to `all` (neither names
-/// `services`), or to one service's entry (`services` lists that meet; a
-/// container rule, which adds to its container's service, with a rule
-/// naming `services`; two container rules, whose containers may run one
-/// service).
-fn may_share_service(a: &AllowRule, b: &AllowRule) -> bool {
-    let services = |r: &AllowRule| -> Vec<ServiceName> {
-        r.compose
-            .as_ref()
-            .map(|c| c.services.clone())
-            .unwrap_or_default()
-    };
-    let (sa, sb) = (services(a), services(b));
-    match (&a.target, &b.target) {
-        (Target::Container { .. }, Target::Container { .. }) => true,
-        (Target::Container { .. }, _) => !sb.is_empty(),
-        (_, Target::Container { .. }) => !sa.is_empty(),
-        _ if sa.is_empty() || sb.is_empty() => sa.is_empty() && sb.is_empty(),
-        _ => sa.iter().any(|s| sb.contains(s)),
-    }
 }
 
 /// The check [`GrantSpec::new`] applies to each op of rule `index`: some

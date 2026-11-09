@@ -267,14 +267,12 @@ fn binds(grants: Vec<BindGrant>) -> AllowanceFields {
 }
 
 fn allowance(all: AllowanceFields, services: Vec<(&str, AllowanceFields)>) -> Allowance {
-    Allowance {
+    Allowance::from_parts(
         all,
-        services: services
+        services
             .into_iter()
-            .map(|(s, f)| (ServiceName::parse(s).unwrap(), f))
-            .collect(),
-        ..Allowance::default()
-    }
+            .map(|(s, f)| (ServiceName::parse(s).unwrap(), f)),
+    )
 }
 
 /// The allowance the main table's `granted` column holds: the old node

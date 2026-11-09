@@ -517,10 +517,25 @@ fn tenant(projects: &[&str], exec_privileged: bool) -> Value {
     json!({"tenant": t})
 }
 
-/// The wire role of a tenant confined to `projects`, holding `allowance`
-/// (the wire `Allowance`: `all`, `services`, `exec_privileged`).
+/// The wire role of a tenant confined to `projects`, holding `allowance`,
+/// written as `all` (fields for every service), `services` (each service's
+/// own fields) and `exec_privileged`: one wire entry for `all` and one per
+/// service ([`Allowance::from_parts`](crate::proto::role::Allowance::from_parts)).
 fn tenant_allowance(projects: &[&str], allowance: Value) -> Value {
-    json!({"tenant": {"projects": projects, "allowance": allowance}})
+    let mut entries = Vec::new();
+    if let Some(all) = allowance.get("all") {
+        entries.push(json!({ "fields": all }));
+    }
+    if let Some(services) = allowance.get("services").and_then(Value::as_object) {
+        for (svc, fields) in services {
+            entries.push(json!({ "services": [svc], "fields": fields }));
+        }
+    }
+    let mut wire = json!({ "entries": entries });
+    if let Some(x) = allowance.get("exec_privileged") {
+        wire["exec_privileged"] = x.clone();
+    }
+    json!({"tenant": {"projects": projects, "allowance": wire}})
 }
 
 /// As [`tenant_allowance`], for an allowance of only `all` fields.

@@ -760,8 +760,10 @@ shape see an op schema mismatch.
 
   ```json
   "role": "admin"
-  "role": {"tenant": {"projects": ["app"], "allowance": {"all": {"networks": ["net-traefik"]},
-           "services": {"web": {"cap_add": ["NET_ADMIN"]}}, "exec_privileged": false}}}
+  "role": {"tenant": {"projects": ["app"], "allowance": {"entries": [
+           {"fields": {"networks": ["net-traefik"]}},
+           {"services": ["web"], "fields": {"cap_add": ["NET_ADMIN"]}}],
+           "exec_privileged": false}}}
   ```
 
   - `admin`: the owner (operator sessions and the `hlctrl` CLI).
@@ -769,9 +771,12 @@ shape see an op schema mismatch.
     authorized for (its project, both ends of a `secret.copy`), 0 to 256 names, no
     duplicate. It is empty for a call that concerns no project (`zfs.*`, `btrfs.*`, a
     root-addressed path outside any project); such a tenant is confined to no project.
-    `allowance` is what the tenant may use outside its projects: `all` applies to every
-    service, `services` adds to one service. It is omitted when empty, and every field of
-    it is optional and omitted when empty: `networks`, `volumes` (`{name, mode}`), `binds`
+    `allowance` is what the tenant may use outside its projects: `entries`, each one grant
+    rule's (or the server's `shared` set) `fields` for its `services` (omitted: every
+    service), judged independently, and `exec_privileged`. Two entries may name the same
+    services; nothing is merged, and an entry's `image` and `secret_mounts` bind only its
+    own fields. It is omitted when empty, and every field of an entry is optional and
+    omitted when empty: `networks`, `volumes` (`{name, mode}`), `binds`
     (`{source, mode}`, `source` an absolute path in its one normalised spelling), `bind_classes`
     (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices` (a path under `/dev` or
     a CDI name), `gpu`, `cap_add` (bare names from the capability list; `ALL` is refused),
@@ -782,23 +787,21 @@ shape see an op schema mismatch.
     `secret_mounts` and `image`. `mode` is `ro` or `rw`; `rw` admits `ro`.
   - **Validation.** Every member is refused when unknown, at every level. Every value is a
     validated newtype: no wildcard (`*`, `?`, `[`), no NUL or control character, bounded
-    length; every list and the `services` map hold at most 256 entries. Nothing is
+    length; every list (`entries` and each entry's `services` included) holds at most 256 entries. Nothing is
     sanitized.
 - **Who sets it.** The controller asserts the role and the helper trusts it: whoever holds
   the controller's SSH key is already root-equivalent on the node. The `hlctrl` CLI is always
   `admin`. `hlctrl-mcp` maps an operator principal to `admin` (an OAuth operator session, and
   trusted automation too: an operator client whose approval gate is `none` asks nothing but
   is still an operator) and a grant principal to a tenant confined to the call's projects,
-  never to `admin`. The tenant's allowance is the `compose` allowance of every grant rule
-  covering the project, narrowed by the rule's `services` (a container rule: its container's
-  compose service), with the node's `server.yaml` `shared` set added to every service, and
-  `exec_privileged` from an exec or one-shot rule that sets it (`hlctrl-mcp`
-  `role::resolve_allowance`). A call that concerns no project (a dataset, a node) carries a
-  tenant with no allowance. The wire `image` is a single reference: a grant spec in which two
-  allow rules that can apply to one service of one project name different images is refused
-  when it is created, replaced or patched (`allowance_image_conflict`); the one case left at
-  run time, two container rules for different containers of one service, admits neither image
-  for that service. `hlctrl_core::caller::CallerRole` carries that choice from each edge to
+  never to `admin`. The tenant's allowance is one entry per grant rule covering the project,
+  each the rule's `compose` allowance for its `services` (a container rule: its container's
+  compose service), plus an entry of the node's `server.yaml` `shared` set for every
+  service, and `exec_privileged` from an exec or one-shot rule that sets it (`hlctrl-mcp`
+  `role::resolve_allowance`). Entries are never merged; the helper judges each on its own,
+  so an entry's `image` pin and `secret_mounts` bind only its own items. A call that
+  concerns no project (a dataset, a node) carries a tenant with no allowance.
+  `hlctrl_core::caller::CallerRole` carries that choice from each edge to
   every request; there is no default.
 - **What the helper does with it.** Each handler converts the role once
   (`ops::caller::Caller`). What differs per role, all compiled in (node policy has no
@@ -2232,8 +2235,8 @@ choosing its class. The decider then gives every path its verdict for the reques
   about.
 - **Tenant** (`decide::tenant`). A Strict finding is refused. An OutOfScope finding names
   its item (`baseline::item::Item`, tagged by `kind`: a bind's real source and `rw`, a
-  capability, a volume, a network, ...) and is refused unless the allowance's `all` entry
-  or the service's own entry admits that item, through the field `Fields::admits_path`
+  capability, a volume, a network, ...) and is refused unless one allowance entry that applies
+  to the service admits that item, through the field `Fields::admits_path`
   (host paths) or `Fields::admits` (capabilities, volumes, networks, drivers) names, or
   the project's baseline holds it (§10.11), reported `baseline`. What the baseline admits
   is not held to an allowance `image` pin. A writable `floor:project_file` and
@@ -2654,8 +2657,8 @@ OutOfScope, naming its item, except the broken `service:` chain, which is Keep:
 - **Admin:** every capability is admitted (rule `admin`); only the Keep chain is refused.
   The elevated items (`baseline::item::elevated`, §10.11) are what the server may ask the
   owner about; the helper does not ask.
-- **Tenant:** each is refused unless the allowance field in the table names it, from the
-  allowance's `all` entry or the service's own; an admitted one reports
+- **Tenant:** each is refused unless the allowance field in the table names it, from one
+  allowance entry that applies to the service; an admitted one reports
   `allowance:<field>`.
 
 | Service sets | `path` | Tenant allowance field | Refused as |

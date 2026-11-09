@@ -1641,7 +1641,8 @@ container-metrics collector reading image and container metadata there on
 the ZFS graph driver; both only read.
 
 **Secret mounts (tenant).** A mount (not a device) one entry of a tenant's
-allowance (`all`, or the service's own) admits by its own `binds`, with
+allowance (one grant rule's, for the services it names or every service) admits
+by its own `binds`, with
 `secret_mounts` set in that same entry and the entry's `image` pin holding,
 is judged by its wide trail (one entry's `secret_mounts` never widens
 another entry's bind), which skips four checks: the ancestor half of rule 2 (it
@@ -1781,7 +1782,8 @@ and `compose.config` give one verdict). Each capability is a report of kind
 `bind_denied`. Every capability is OutOfScope (§8.5) but one: an **admin** is
 refused only the broken `service:` chain, and every other row is admitted
 (rule `admin`); a **tenant** is refused each row unless its allowance names it
-in the field given, from the allowance's `all` entry or the service's own:
+in the field given, from one allowance entry that applies to the service (a
+grant rule for every service or naming it, or the `shared` set):
 
 | Service sets | Refused as | Tenant allowance field |
 |---|---|---|

@@ -216,26 +216,16 @@ set costs usability:
 The server's `shared` section refuses an elevated key by this same definition
 (`baseline::item::elevated_allowance`, in the helper's library).
 
-A grant allowance may pin a compose `image` for a service. A grant spec that is created,
-replaced or patched is refused when two of its allow rules that can apply to the same
-service of one project name different `image`s: `allowance_image_conflict`, with `index`
-the later rule (the message also names the earlier). Two rules can apply to one service
-when they are on one node, their targets can cover one project (a node rule covers every
-project on its node; root rules with the same root; a root rule and a project rule in that
-root or with no root; project rules with the same project name and compatible roots; a
-container rule overlaps any rule on its node) and their allowances can reach one service
-(both without `services`, or `services` lists that intersect, or a container rule with a
-rule that has `services`, or two container rules on one node, since their containers may run
-one service). A stored grant that already has such a pair still loads and fails closed at run
-time: the earlier rule's allowance and image pin hold, and the later rule adds nothing to
-that entry, because a union without a pin would admit the allowance's items for any image
-(the image is a pin on allowance-admitted items, `compose/decide/tenant.rs` `image_gate`). A
-patch that adds a second image to an existing rule's allowance is
-`patch_allowance_image_conflict`. The resolved allowance's `all` entry and a service's own
-entry each keep their own pin, and each entry's items are bound to it: a pinned entry
-admits its items only while the service runs that entry's image (the check above), and an
-unpinned entry's items hold for any image. A rule without `services` pinned to one image
-and a rule naming `services` pinned to another therefore never combine for that service.
+A grant allowance may pin a compose `image` for a service. The server sends a tenant's
+allowance as one entry per grant rule (and one for the server's `shared` set), each with the
+rule's own `services`, never merged (`hlctrl-mcp` `role::resolve_allowance`). The helper
+judges each entry on its own: an item is admitted by one entry that applies to its service
+and admits it, and an entry's `image` pin and `secret_mounts` bind only that entry's own
+items (`compose/decide/tenant.rs` `Tenant::usable`, `Fields::secret_bind`). A pinned entry
+admits its items only while the service runs that entry's image; an unpinned entry's items
+hold for any image. Two rules may therefore pin different images for one service, and one
+rule's `secret_mounts` never widens another rule's bind. A patch that adds a second image to
+an existing rule's allowance is `patch_allowance_image_conflict`.
 
 Per role:
 

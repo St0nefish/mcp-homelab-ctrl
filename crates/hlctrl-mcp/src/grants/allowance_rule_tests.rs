@@ -117,7 +117,6 @@ fn allowances_only_where_they_mean_something() {
         "allowance_target_mismatch",
         "allowance_services_on_container",
         "allowance_empty",
-        "allowance_image_conflict",
         "exec_privileged_unused",
         "secret_mounts_required",
         "patch_allowance_image_conflict",
@@ -354,11 +353,12 @@ async fn a_stored_grant_from_before_loads_unchanged() {
     assert_eq!(grants.warn_exec_privileged().await.unwrap(), 1);
 }
 
-/// Two rules naming different images that can apply to one service are
-/// refused when the spec is written; rules that cannot meet keep their
-/// own images; a stored spec with such a pair still loads.
+/// Rules naming different images, whether or not they can apply to one
+/// service, are accepted: each rule is its own allowance entry, bound to its
+/// own pin (`role::resolve_allowance`), so nothing conflicts. A patch that
+/// appends one is accepted too.
 #[test]
-fn conflicting_image_pins_are_refused() {
+fn different_image_pins_on_different_rules_are_accepted() {
     let r = |target: serde_json::Value, compose: serde_json::Value| json!({"ops": ["compose.up"], "target": target, "compose": compose});
     let node = json!({"type": "node", "node": "box4"});
     let other_node = json!({"type": "project", "node": "box5", "project": "app"});
@@ -404,61 +404,18 @@ fn conflicting_image_pins_are_refused() {
             r(ctr("app-web-1"), nginx.clone()),
             r(ctr("app-web-2"), httpd.clone()),
         ),
-    ] {
-        let e = refusal(json!({"allow": [a.clone(), b.clone()]}));
-        assert_eq!(e.code(), "allowance_image_conflict", "{a} {b}: {e}");
-        assert_eq!(e.index(), Some(1), "{a} {b}");
-    }
-    for (a, b) in [
-        (
-            r(project("app"), nginx.clone()),
-            r(project("api"), httpd.clone()),
-        ),
         (
             r(project("app"), nginx.clone()),
             r(other_node.clone(), httpd.clone()),
         ),
         (
-            r(root("docker"), nginx.clone()),
-            r(root("media"), httpd.clone()),
-        ),
-        (
-            r(root("docker"), nginx.clone()),
-            r(in_root("app", "media"), httpd.clone()),
-        ),
-        (
-            r(in_root("app", "docker"), nginx.clone()),
-            r(in_root("app", "media"), httpd.clone()),
-        ),
-        (
             r(project("app"), web("nginx")),
             r(project("app"), db("httpd")),
-        ),
-        (
-            r(project("app"), nginx.clone()),
-            r(project("app"), web("httpd")),
-        ),
-        (
-            r(ctr("app-web-1"), nginx.clone()),
-            r(project("app"), httpd.clone()),
-        ),
-        (
-            r(project("app"), nginx.clone()),
-            r(project("app"), nginx.clone()),
         ),
     ] {
         spec(json!({"allow": [a, b]}));
     }
-
-    // A patch that appends a conflicting rule is refused by the same check.
     let base = spec(json!({"allow": [r(project("app"), web("nginx"))]}));
-    let e = base
-        .patched(GrantPatch::parse(json!({"add_rules": [r(node.clone(), web("httpd"))]})).unwrap())
-        .unwrap_err();
-    assert_eq!(e.code(), "allowance_image_conflict");
-    assert!(!e.is_patch_refusal());
-
-    // Stored before the check: it still loads.
-    let stored = json!({"allow": [r(project("app"), nginx), r(project("app"), httpd)]});
-    GrantSpec::from_stored(&stored.to_string()).unwrap();
+    base.patched(GrantPatch::parse(json!({"add_rules": [r(node.clone(), web("httpd"))]})).unwrap())
+        .unwrap();
 }

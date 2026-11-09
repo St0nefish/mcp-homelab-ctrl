@@ -29,7 +29,7 @@
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 5.** The new controller speaks helper protocol 5 (0.3.32 speaks 4).
+- **Helper protocol 6.** The new controller speaks helper protocol 6 (0.3.32 speaks 4).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
@@ -511,15 +511,15 @@ network is refused it; operator sessions are unaffected.
 - [ ] The `compose` allowances from 3.4, by `homelab_grant_update` (preview with
       `homelab_grant_validate`). A compose bind at or above a `projects: true` root needs
       `secret_mounts` (`secret_mounts_required`).
-- [ ] Two allow rules of one grant that can apply to the same service of one project (same
-      node, overlapping targets, overlapping `services`; any two container rules on one
-      node) and name different compose `image`s are refused when the spec is created,
-      replaced or patched (`allowance_image_conflict`, `index` the later rule; the message
-      names the earlier). A stored grant that already has such a pair still loads and fails
-      closed at run time: the earlier rule's allowance and pin hold, and the later rule adds
-      nothing to that entry. A patch that adds a second image to an existing rule's
-      allowance is `patch_allowance_image_conflict`. Check the grants listed in 1.7 for such
-      pairs before updating them.
+- [ ] Each allow rule's `compose` allowance is judged on its own: rules no longer merge.
+      A rule's `image` pin binds only that rule's fields, and its `secret_mounts` widens
+      only that rule's own `binds`. Check the grants listed in 1.7 for a backup-style bind
+      whose `secret_mounts` sits on a different rule from the `binds` entry: put both on one
+      rule, or the mount is refused (`floor:secret_dir`, `floor:scan_limit` or
+      `floor:project_dir`). Two rules may now pin different images for one service. A patch
+      that adds a second image to an existing rule's allowance is still
+      `patch_allowance_image_conflict`. The helper protocol is 6: every node's helper is
+      updated with the release (`hlctrl privileges --update`).
 - [ ] Re-read `homelab_usage` in each grant's agent: the refusal rules and hints are now
       written per role, and a tenant refusal names the allowance field that would admit the
       item.
@@ -662,7 +662,7 @@ Both:
 
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 5
+- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 6
   helper refuse each other's ops, as the new server and an old helper do.
 - **The state database** is at schema 3 once the new server opened it; 0.3.32 aborts on
   it. Restore the 1.2 backup (grants and audit rows made since are lost).

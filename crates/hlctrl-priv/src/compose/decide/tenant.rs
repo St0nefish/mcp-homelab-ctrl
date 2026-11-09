@@ -33,7 +33,8 @@
 //! - the docker-state class (`bind_classes: [docker_state]`) is the one way
 //!   past `floor:docker_system`: a read-only mount whose lexical and real
 //!   paths both lie in docker's image or container state;
-//! - an allowance entry (`all`, or the service's own) that pins an `image`
+//! - an allowance entry (one grant rule's, for its services) that pins an
+//!   `image`
 //!   admits its items only while the service runs that image as written,
 //!   builds nothing and the image qualifies; an item only such an entry
 //!   would admit is refused by its pin (`capability:image_mismatch`,
@@ -170,13 +171,15 @@ pub(super) fn strict_for_tenant(rule: &BindRule) -> bool {
     )
 }
 
-/// The allowance fields of `role` that apply to `service`.
+/// The allowance entries of `role` that apply to `service` (for a
+/// project-level finding, or a service name that does not parse, those
+/// for every service).
 fn fields_of<'a>(role: &'a TenantRole, service: Option<&str>) -> Fields<'a> {
-    let all = &role.allowance().all;
-    let own = service
-        .and_then(|s| ServiceName::parse(s).ok())
-        .and_then(|s| role.allowance().services.get(&s));
-    Fields(std::iter::once(all).chain(own).collect())
+    let a = role.allowance();
+    match service.and_then(|s| ServiceName::parse(s).ok()) {
+        Some(s) => Fields(a.fields_for(&s)),
+        None => Fields(a.fields_for_all().collect()),
+    }
 }
 
 /// Whether `role`'s allowance names `item` itself for `service`: the field
@@ -393,10 +396,10 @@ impl Tenant<'_> {
     }
 }
 
-/// The allowance fields that apply to one service: `all`, then the
-/// service's own entry. A field admits when any of them does; the tenant
-/// decider holds only the entries whose `image` pin holds
-/// ([`Tenant::usable`]).
+/// The allowance entries that apply to one service (each one grant rule's,
+/// or the server's `shared` set), each judged alone: an item is admitted
+/// when one of them admits it; the tenant decider holds only the entries
+/// whose `image` pin holds ([`Tenant::usable`]).
 pub(super) struct Fields<'a>(Vec<&'a AllowanceFields>);
 
 impl Fields<'_> {

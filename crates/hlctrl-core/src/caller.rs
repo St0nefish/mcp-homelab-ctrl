@@ -152,14 +152,17 @@ mod tests {
 
     #[test]
     fn a_tenant_carries_its_allowance() {
-        let mut a = Allowance::default();
-        a.all.networks = vec![hlctrl_priv::proto::role::NetworkName::parse("net-traefik").unwrap()];
+        let mut a = Allowance::all(hlctrl_priv::proto::role::AllowanceFields {
+            networks: vec![hlctrl_priv::proto::role::NetworkName::parse("net-traefik").unwrap()],
+            ..Default::default()
+        });
         a.exec_privileged = true;
         let r = CallerRole::Tenant(TenantAllowance::new(a)).role_for([&p("app")]);
         assert_eq!(
             serde_json::to_value(&r).unwrap(),
             json!({"tenant": {"projects": ["app"], "allowance": {
-                "all": {"networks": ["net-traefik"]}, "exec_privileged": true}}})
+                "entries": [{"fields": {"networks": ["net-traefik"]}}],
+                "exec_privileged": true}}})
         );
     }
 }

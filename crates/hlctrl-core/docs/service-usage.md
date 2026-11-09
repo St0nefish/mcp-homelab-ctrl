@@ -156,7 +156,7 @@ Everything else is **out of the project's scope**:
 | `- .:/app`, `- ../:/x`, any mount of the project directory or an ancestor of it | `floor:project_dir` | admitted | Refused: a writable mount lets the container rewrite `compose.yaml`/`.env`, which root reads, and read `secrets/`. Mount a subdirectory. An ancestor (never the directory itself) is admitted by a `binds` entry with `secret_mounts`, read-only only: a writable one covers the project's compose files (`writable_contains_compose_file`). |
 | `- ./compose.yaml:/x`, `- ./.env:/x` writable (no `:ro`) | `floor:project_file` | admitted | Refused: add `:ro`, which every caller may mount. Nothing admits the writable mount, neither an allowance field nor the baseline. |
 | `- ./secrets:/run/secrets`, any bind of a `secrets/` directory or a file inside it | `floor:secret_dir` | admitted | Refused, and neither an allowance nor the baseline lifts it: deliver secrets with `secrets:`, `configs:` or `env_file:`. |
-| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` in the same allowance part (`all`, or the service's own) admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
+| A host pool or parent directory that contains any project's `secrets/` | `floor:secret_dir` or `floor:scan_limit` | admitted | Refused: mount a narrower path. Only a `binds` entry for the source together with `secret_mounts` on the same grant rule admits it (read-only, or read-write when the entry is `rw` and the source covers no file this project's compose reads). The baseline never does, even for a mount an admin set up. |
 | Another project's directory | `floor:other_project` | admitted | Refused: projects are isolated from each other. A `binds` entry admits it. |
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
@@ -196,8 +196,8 @@ is also checked for what it sets that widens the container itself.
   are refused for an admin too.
 - **Tenant:** each is refused unless the grant's allowance names it, in the field the
   table gives, or the project's baseline holds it (reported `baseline`, see
-  **compose-operations**); the allowance applies from its `all` entry and from the
-  service's own entry. An admitted one reports `allowance:<field>`.
+  **compose-operations**); the allowance applies from each grant rule that covers
+  the project, for every service or the services the rule names. An admitted one reports `allowance:<field>`.
 
 | You wrote | Rule | Tenant allowance field |
 |---|---|---|
@@ -232,13 +232,13 @@ host's.
 For a tenant:
 
 - The allowance admits exactly what it lists. `NET_ADMIN` does not admit `SYS_ADMIN`, and
-  a service entry for `whisper` does not cover `api` in the same project (an `all` entry
-  covers every service).
+  a rule naming `services: [whisper]` does not cover `api` in the same project (a rule
+  without `services` covers every service).
 - An allowance may pin `image`. Then the service's `image` must be exactly that string
   and the service may not have `build:`, or every item the allowance would admit is
-  refused as `capability:image_mismatch`. The pin binds only the items of the part that
-  sets it: the `all` part and a service's own part each hold their own pin, an item of a
-  pinned part needs that part's image, and an unpinned part's items hold for any image. No service of the project may build an image of
+  refused as `capability:image_mismatch`. The pin binds only the items of the grant rule that
+  sets it: an item of a pinned rule needs that rule's image, and an unpinned rule's items
+  hold for any image. No service of the project may build an image of
   that repository, or every such item is `capability:image_unverified`. Each operation
   that starts the service pulls the pinned tag itself and runs the digest the registry
   served for it (a pull that fails refuses the operation, reason `image_pull_failed`), so
@@ -248,11 +248,9 @@ For a tenant:
   large for it, run `pull` first, or ask the owner to raise the budget. The pin is a
   helper-owned `-f` override; a container's `config_files` label (`compose_path`) still
   shows the project's real files only. Do not change the image of a pinned service; ask
-  the owner. A grant holds one image per service: it is refused when it is created, replaced
-  or patched if two of its rules that can apply to the same service of a project name
-  different images (`allowance_image_conflict`); a stored grant still loads. Two container
-  rules for different containers of one service that name different images admit neither
-  image for that service.
+  the owner. Each grant rule's allowance stands alone: its `image` pin and `secret_mounts`
+  apply to that rule's own fields only, so two rules may pin different images for one
+  service, and a service running one of them gets only that rule's pinned items.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no allowance field
   admits it.

@@ -31,10 +31,7 @@ fn admin() -> Caller {
 }
 
 fn tenant(all: AllowanceFields) -> Caller {
-    tenant_with(Allowance {
-        all,
-        ..Allowance::default()
-    })
+    tenant_with(Allowance::from_parts(all, []))
 }
 
 fn tenant_with(allowance: Allowance) -> Caller {
@@ -192,16 +189,16 @@ fn rw_subsumes_ro() {
 /// A service's own allowance entry adds to `all`, for that service only.
 #[test]
 fn a_service_entry_applies_to_its_service_only() {
-    let allowance = Allowance {
-        services: BTreeMap::from([(
+    let allowance = Allowance::from_parts(
+        AllowanceFields::default(),
+        BTreeMap::from([(
             ServiceName::parse("web").unwrap(),
             AllowanceFields {
                 privileged: true,
                 ..AllowanceFields::default()
             },
         )]),
-        ..Allowance::default()
-    };
+    );
     let mut other = entry(
         "privileged",
         vec![Class::out_of_scope(Item::Privileged, Fixed::CapPrivileged)],
@@ -294,13 +291,13 @@ fn each_allowance_entry_is_bound_to_its_own_image_pin() {
     let lan = || entry("network:lan", vec![net("lan")]);
     let both = || entry("both", vec![net("lan"), cap().trail()[0].clone()]);
     let caller = |all_image: Option<&str>| {
-        tenant_with(Allowance {
-            all: AllowanceFields {
+        tenant_with(Allowance::from_parts(
+            AllowanceFields {
                 cap_add: vec![CapName::parse("NET_ADMIN").unwrap()],
                 image: all_image.map(|i| ImageRef::parse(i).unwrap()),
                 ..AllowanceFields::default()
             },
-            services: BTreeMap::from([(
+            BTreeMap::from([(
                 ServiceName::parse("web").unwrap(),
                 AllowanceFields {
                     networks: vec![NetworkName::parse("lan").unwrap()],
@@ -308,8 +305,7 @@ fn each_allowance_entry_is_bound_to_its_own_image_pin() {
                     ..AllowanceFields::default()
                 },
             )]),
-            ..Allowance::default()
-        })
+        ))
     };
     let running = |named: &str| {
         BTreeMap::from([(
@@ -441,31 +437,29 @@ fn secret_mounts_widen_only_their_own_entrys_binds() {
     };
     // Split across entries, either way round: refused.
     assert_eq!(
-        one(Allowance {
-            all: AllowanceFields {
+        one(Allowance::from_parts(
+            AllowanceFields {
                 binds: binds(),
                 ..AllowanceFields::default()
             },
-            services: web(AllowanceFields {
+            web(AllowanceFields {
                 secret_mounts: true,
                 ..AllowanceFields::default()
-            }),
-            ..Allowance::default()
-        }),
+            })
+        )),
         "floor:secret_dir"
     );
     assert_eq!(
-        one(Allowance {
-            all: AllowanceFields {
+        one(Allowance::from_parts(
+            AllowanceFields {
                 secret_mounts: true,
                 ..AllowanceFields::default()
             },
-            services: web(AllowanceFields {
+            web(AllowanceFields {
                 binds: binds(),
                 ..AllowanceFields::default()
-            }),
-            ..Allowance::default()
-        }),
+            })
+        )),
         "floor:secret_dir"
     );
     // One entry granting both: admitted, while its pin holds.
@@ -476,30 +470,29 @@ fn secret_mounts_widen_only_their_own_entrys_binds() {
         ..AllowanceFields::default()
     };
     assert_eq!(
-        one(Allowance {
-            services: web(both(None)),
-            ..Allowance::default()
-        }),
+        one(Allowance::from_parts(
+            AllowanceFields::default(),
+            web(both(None))
+        )),
         "ok:allowance:binds"
     );
     assert_eq!(
-        one(Allowance {
-            services: web(both(Some("backup:1"))),
-            ..Allowance::default()
-        }),
+        one(Allowance::from_parts(
+            AllowanceFields::default(),
+            web(both(Some("backup:1")))
+        )),
         "ok:allowance:binds"
     );
     // Pinned to another image: its `secret_mounts` does not lift the check,
     // even beside an unpinned entry granting the bind.
     assert_eq!(
-        one(Allowance {
-            all: AllowanceFields {
+        one(Allowance::from_parts(
+            AllowanceFields {
                 binds: binds(),
                 ..AllowanceFields::default()
             },
-            services: web(both(Some("other:2"))),
-            ..Allowance::default()
-        }),
+            web(both(Some("other:2")))
+        )),
         "capability:image_mismatch"
     );
 }
@@ -680,10 +673,7 @@ fn the_allowance_names_an_item_by_its_field() {
     let role = |all: AllowanceFields| {
         TenantRole::new(
             ProjectSet::one(ProjectName::parse("app").unwrap()),
-            Allowance {
-                all,
-                ..Allowance::default()
-            },
+            Allowance::from_parts(all, []),
         )
     };
     let t = role(AllowanceFields {

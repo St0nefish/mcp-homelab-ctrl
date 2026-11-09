@@ -17,14 +17,15 @@
 //! lengths, and every list at most [`ROLE_LIST_MAX`] entries. Nothing is
 //! sanitized.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeSet;
 use std::fmt;
 
 use serde::{Deserialize, Deserializer, Serialize};
 
 use super::types::{NameError, ProjectName, ServiceName};
 
-/// The most entries any list (and the `services` map) of a role may hold.
+/// The most entries any list of a role (the allowance's entries included)
+/// may hold.
 pub const ROLE_LIST_MAX: usize = 256;
 
 /// Who a request is made for.
@@ -159,37 +160,119 @@ impl From<ProjectSet> for Vec<ProjectName> {
     }
 }
 
-/// What a tenant may use outside its projects: `all` applies to every
-/// service, `services` adds to one service (effective = `all` ∪
-/// `services[svc]`). The controller resolves it; the helper only validates
-/// and matches it.
+/// What a tenant may use outside its projects: a list of entries, each one
+/// grant rule's allowance (or the server's `shared` set) with the services it
+/// applies to. The controller resolves it; the helper only validates and
+/// matches it.
+///
+/// Entries are judged independently: an item is admitted by one entry that
+/// applies to the service and admits it, and an entry's flags (`image`,
+/// `secret_mounts`) bind only that entry's own items. Two entries may name
+/// the same services; nothing is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct Allowance {
-    #[serde(default, skip_serializing_if = "AllowanceFields::is_empty")]
-    pub all: AllowanceFields,
+    /// At most [`ROLE_LIST_MAX`].
     #[serde(
         default,
-        skip_serializing_if = "BTreeMap::is_empty",
-        deserialize_with = "bounded_map"
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
     )]
-    pub services: BTreeMap<ServiceName, AllowanceFields>,
+    pub entries: Vec<AllowanceEntry>,
     /// Exec into (and a one-shot of) a privileged container.
     #[serde(default, skip_serializing_if = "is_false")]
     pub exec_privileged: bool,
 }
 
 impl Allowance {
-    /// Nothing allowed.
-    pub fn is_empty(&self) -> bool {
-        self.all.is_empty() && self.services.is_empty() && !self.exec_privileged
+    /// One entry for every service.
+    pub fn all(fields: AllowanceFields) -> Self {
+        Self {
+            entries: vec![AllowanceEntry::all(fields)],
+            exec_privileged: false,
+        }
     }
 
-    /// The fields that apply to `service`: `all`, and the service's own
-    /// entry when it has one. The caller unions them.
-    pub fn fields_for(&self, service: &ServiceName) -> [Option<&AllowanceFields>; 2] {
-        [Some(&self.all), self.services.get(service)]
+    /// An entry `all` for every service (when it allows anything), then one
+    /// entry per service of `services`, each for that service alone.
+    pub fn from_parts(
+        all: AllowanceFields,
+        services: impl IntoIterator<Item = (ServiceName, AllowanceFields)>,
+    ) -> Self {
+        let mut entries = Vec::new();
+        if !all.is_empty() {
+            entries.push(AllowanceEntry::all(all));
+        }
+        entries.extend(
+            services
+                .into_iter()
+                .map(|(s, f)| AllowanceEntry::services(vec![s], f)),
+        );
+        Self {
+            entries,
+            exec_privileged: false,
+        }
+    }
+
+    /// Nothing allowed.
+    pub fn is_empty(&self) -> bool {
+        self.entries.iter().all(|e| e.fields.is_empty()) && !self.exec_privileged
+    }
+
+    /// The fields of every entry that applies to `service`, in order. Each
+    /// is judged on its own.
+    pub fn fields_for(&self, service: &ServiceName) -> Vec<&AllowanceFields> {
+        self.entries
+            .iter()
+            .filter(|e| e.applies_to(service))
+            .map(|e| &e.fields)
+            .collect()
+    }
+
+    /// The fields of every entry that applies to every service.
+    pub fn fields_for_all(&self) -> impl Iterator<Item = &AllowanceFields> {
+        self.entries
+            .iter()
+            .filter(|e| e.services.is_empty())
+            .map(|e| &e.fields)
+    }
+}
+
+/// One entry of an [`Allowance`]: its fields, for `services` (empty: every
+/// service of the project).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct AllowanceEntry {
+    /// At most [`ROLE_LIST_MAX`]; empty applies to every service.
+    #[serde(
+        default,
+        skip_serializing_if = "Vec::is_empty",
+        deserialize_with = "bounded"
+    )]
+    pub services: Vec<ServiceName>,
+    #[serde(default, skip_serializing_if = "AllowanceFields::is_empty")]
+    pub fields: AllowanceFields,
+}
+
+impl AllowanceEntry {
+    /// `fields` for every service.
+    pub fn all(fields: AllowanceFields) -> Self {
+        Self {
+            services: Vec::new(),
+            fields,
+        }
+    }
+
+    /// `fields` for `services` only.
+    pub fn services(services: Vec<ServiceName>, fields: AllowanceFields) -> Self {
+        Self { services, fields }
+    }
+
+    /// Whether the entry applies to `service`.
+    pub fn applies_to(&self, service: &ServiceName) -> bool {
+        self.services.is_empty() || self.services.contains(service)
     }
 }
 
@@ -323,22 +406,6 @@ where
         )));
     }
     Ok(v)
-}
-
-/// A map of at most [`ROLE_LIST_MAX`] entries.
-fn bounded_map<'de, D, K, V>(d: D) -> Result<BTreeMap<K, V>, D::Error>
-where
-    D: Deserializer<'de>,
-    K: Deserialize<'de> + Ord,
-    V: Deserialize<'de>,
-{
-    let m = BTreeMap::<K, V>::deserialize(d)?;
-    if m.len() > ROLE_LIST_MAX {
-        return Err(serde::de::Error::custom(format!(
-            "at most {ROLE_LIST_MAX} entries"
-        )));
-    }
-    Ok(m)
 }
 
 // ---------------------------------------------------------------------------
@@ -739,23 +806,36 @@ mod tests {
 
     #[test]
     fn tenant_is_externally_tagged_and_round_trips() {
-        let mut allowance = Allowance::default();
-        allowance.all.networks = vec![NetworkName::parse("net-traefik").unwrap()];
-        allowance.all.cap_add = vec![CapName::parse("NET_ADMIN").unwrap()];
-        allowance.all.secret_mounts = true;
-        allowance.all.group_add = vec![GroupName::parse("video").unwrap()];
-        allowance.all.binds = vec![BindGrant {
-            source: AbsPath::parse("/srv/media").unwrap(),
-            mode: Mode::Ro,
-        }];
-        allowance.services.insert(
-            ServiceName::parse("web").unwrap(),
+        let web = || ServiceName::parse("web").unwrap();
+        let mut allowance = Allowance::from_parts(
             AllowanceFields {
-                host_network: true,
-                socket_proxy: ProxyTier::Read,
+                networks: vec![NetworkName::parse("net-traefik").unwrap()],
+                cap_add: vec![CapName::parse("NET_ADMIN").unwrap()],
+                secret_mounts: true,
+                group_add: vec![GroupName::parse("video").unwrap()],
+                binds: vec![BindGrant {
+                    source: AbsPath::parse("/srv/media").unwrap(),
+                    mode: Mode::Ro,
+                }],
                 ..AllowanceFields::default()
             },
+            [(
+                web(),
+                AllowanceFields {
+                    host_network: true,
+                    socket_proxy: ProxyTier::Read,
+                    ..AllowanceFields::default()
+                },
+            )],
         );
+        // Two entries for one service stay two.
+        allowance.entries.push(AllowanceEntry::services(
+            vec![web()],
+            AllowanceFields {
+                oom: true,
+                ..AllowanceFields::default()
+            },
+        ));
         allowance.exec_privileged = true;
         let r = Role::Tenant(Box::new(TenantRole::new(
             ProjectSet::try_from(vec![p("app"), p("db")]).unwrap(),
@@ -767,14 +847,18 @@ mod tests {
             json!({"tenant": {
                 "projects": ["app", "db"],
                 "allowance": {
-                    "all": {
-                        "networks": ["net-traefik"],
-                        "binds": [{"source": "/srv/media", "mode": "ro"}],
-                        "cap_add": ["NET_ADMIN"],
-                        "group_add": ["video"],
-                        "secret_mounts": true,
-                    },
-                    "services": {"web": {"host_network": true, "socket_proxy": "read"}},
+                    "entries": [
+                        {"fields": {
+                            "networks": ["net-traefik"],
+                            "binds": [{"source": "/srv/media", "mode": "ro"}],
+                            "cap_add": ["NET_ADMIN"],
+                            "group_add": ["video"],
+                            "secret_mounts": true,
+                        }},
+                        {"services": ["web"],
+                         "fields": {"host_network": true, "socket_proxy": "read"}},
+                        {"services": ["web"], "fields": {"oom": true}},
+                    ],
                     "exec_privileged": true,
                 },
             }})
@@ -795,9 +879,10 @@ mod tests {
         for v in [
             json!({"tenant": {"projects": ["app"], "extra": 1}}),
             json!({"tenant": {"projects": ["app"], "allowance": {"extra": 1}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"extra": 1}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"services": {"web": {"extra": 1}}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"binds": [{"source": "/srv", "mode": "ro", "x": 1}]}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"extra": 1}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"services": ["web"], "fields": {"extra": 1}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {}, "extra": 1}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"binds": [{"source": "/srv", "mode": "ro", "x": 1}]}}]}}}),
             json!("root"),
             json!({"owner": {}}),
         ] {
@@ -814,14 +899,14 @@ mod tests {
     fn wildcards_are_refused() {
         for v in [
             json!({"tenant": {"projects": ["app*"]}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"networks": ["net-*"]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"volumes": [{"name": "v?", "mode": "rw"}]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"binds": [{"source": "/srv/[ab]", "mode": "ro"}]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"devices": ["/dev/video*"]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"device_cgroup_rules": ["c *:* rwm"]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"security_opt": ["label=*"]}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"image": "ghcr.io/*"}}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"services": {"we*": {}}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"networks": ["net-*"]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"volumes": [{"name": "v?", "mode": "rw"}]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"binds": [{"source": "/srv/[ab]", "mode": "ro"}]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"devices": ["/dev/video*"]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"device_cgroup_rules": ["c *:* rwm"]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"security_opt": ["label=*"]}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"image": "ghcr.io/*"}}]}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"services": ["we*"]}]}}}),
         ] {
             assert!(role(v.clone()).is_err(), "{v}");
         }
@@ -831,7 +916,7 @@ mod tests {
     fn cap_add_all_is_refused() {
         for cap in ["ALL", "all", "CAP_ALL"] {
             let e = role(
-                json!({"tenant": {"projects": ["app"], "allowance": {"all": {"cap_add": [cap]}}}}),
+                json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"cap_add": [cap]}}]}}}),
             )
             .unwrap_err();
             assert!(e.contains("not grantable"), "{cap}: {e}");
@@ -877,9 +962,15 @@ mod tests {
     fn lists_are_bounded() {
         let many: Vec<String> = (0..=ROLE_LIST_MAX).map(|i| format!("n{i}")).collect();
         let e = role(
-            json!({"tenant": {"projects": ["app"], "allowance": {"all": {"networks": many}}}}),
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"networks": many}}]}}}),
         )
         .unwrap_err();
+        assert!(e.contains("at most"), "{e}");
+        let entries: Vec<Value> = (0..=ROLE_LIST_MAX)
+            .map(|_| json!({"services": ["web"], "fields": {"oom": true}}))
+            .collect();
+        let e = role(json!({"tenant": {"projects": ["app"], "allowance": {"entries": entries}}}))
+            .unwrap_err();
         assert!(e.contains("at most"), "{e}");
     }
 

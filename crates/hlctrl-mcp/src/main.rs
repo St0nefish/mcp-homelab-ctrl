@@ -23556,7 +23556,10 @@ nodes:
             assert_eq!(
                 roles,
                 [json!({"tenant": {"projects": ["authelia"], "allowance": {
-                    "all": {"networks": ["net-auth", "net-traefik"]},
+                    "entries": [
+                        {"fields": {"networks": ["net-auth"]}},
+                        {"fields": {"networks": ["net-traefik"]}},
+                    ],
                     "exec_privileged": true}}})]
             );
         }

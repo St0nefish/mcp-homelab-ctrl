@@ -106,18 +106,12 @@ impl Caller {
         }
     }
 
-    /// The allowance fields that apply to `service` for a tenant (`all`,
-    /// then the service's own entry); `None` for an admin, who needs none.
+    /// The allowance entries' fields that apply to `service` for a tenant,
+    /// each judged on its own; `None` for an admin, who needs none.
     pub fn allowance_for(&self, service: &ServiceName) -> Option<Vec<&AllowanceFields>> {
         match self {
             Caller::Admin => None,
-            Caller::Tenant(t) => Some(
-                t.allowance()
-                    .fields_for(service)
-                    .into_iter()
-                    .flatten()
-                    .collect(),
-            ),
+            Caller::Tenant(t) => Some(t.allowance().fields_for(service)),
         }
     }
 }
