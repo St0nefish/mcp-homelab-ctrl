@@ -460,6 +460,11 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
   removes the one-off container by the name it gave it (`docker rm -f`).
+- `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
+  ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
+  like every other docker call; they need no privilege beyond it. `docker.networks` is the
+  admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
+  container's other labels or env.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from

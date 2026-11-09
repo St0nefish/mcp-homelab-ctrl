@@ -115,6 +115,9 @@ methods! {
     DockerImagePrune => "docker.image_prune",
     DockerImageLs => "docker.image_ls",
     DockerDf => "docker.df",
+    DockerNetworks => "docker.networks",
+    DockerVolumes => "docker.volumes",
+    DockerContainerLabels => "docker.container_labels",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -178,6 +181,9 @@ impl Method {
             | Method::DockerLogs
             | Method::DockerImageLs
             | Method::DockerDf
+            | Method::DockerNetworks
+            | Method::DockerVolumes
+            | Method::DockerContainerLabels
             | Method::ComposeDiscover
             | Method::ComposeLocate
             | Method::ComposeConfig
@@ -280,6 +286,9 @@ impl Method {
             | Method::DockerContainerDetail
             | Method::DockerLogs
             | Method::DockerExec
+            | Method::DockerNetworks
+            | Method::DockerVolumes
+            | Method::DockerContainerLabels
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
