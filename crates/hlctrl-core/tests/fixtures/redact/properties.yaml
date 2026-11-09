@@ -1,0 +1,30 @@
+# Anchors and tags in front of a value: the parser's span starts at the property.
+plain:
+  password: &a CANARY-50-plain-anchor
+  token: !!str CANARY-51-plain-tag
+  secret: &b !custom CANARY-52-both
+  note: &n visible-anchored
+quoted:
+  password: &c "CANARY-53-double-anchor"
+  token: !!str 'CANARY-54-single-tag'
+  secret: &d !!str "CANARY-55-quoted-both" # trailing
+block:
+  password: &e |
+    CANARY-56-literal-anchor
+    second line
+  token: !!str >-
+    CANARY-57-folded-tag
+  secret: &f !!str |
+    CANARY-58-block-both
+  note: &g |
+    visible block
+newline:
+  password: &h
+    CANARY-59-anchor-on-previous-line
+  token: !!str # comment
+    "CANARY-60-tag-then-comment"
+flow:
+  list: [&i visible-in-list, !!str CANARY-62-tag-in-list]
+  api_key: &j [CANARY-63-a, CANARY-64-b]
+refs:
+  again: *a

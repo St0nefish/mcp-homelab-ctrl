@@ -28,7 +28,7 @@ hlctrl-test-harness = { workspace = true }
 hlctrl-core = { workspace = true, features = ["test-support"] }
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
-serial_test = "3"
+serial_test = "4"
 # A local registry stub for the manifest client's tests.
 axum       = { workspace = true }
 

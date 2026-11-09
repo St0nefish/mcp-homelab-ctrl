@@ -31,9 +31,9 @@ hlctrl-core = { workspace = true, features = ["test-support"] }
 hlctrl-priv  = { workspace = true, features = ["server"] }
 tokio        = { workspace = true, features = ["rt-multi-thread", "macros"] }
 async-trait  = { workspace = true }
-serial_test  = "3"
+serial_test  = "4"
 futures      = { workspace = true }
-base64       = "0.22"
+base64       = "0.23"
 tempfile     = { workspace = true }
 
 [[test]]

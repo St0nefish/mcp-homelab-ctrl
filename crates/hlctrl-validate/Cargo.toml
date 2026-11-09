@@ -12,4 +12,4 @@ serde_yaml_ng = { workspace = true }
 thiserror     = { workspace = true }
 # Syntax check of `.toml` files written through the file tools. Declared here and
 # nowhere else: no other crate in the workspace may parse TOML.
-toml          = "0.8"
+toml          = "1"

@@ -1,0 +1,26 @@
+# Anchors and tags in front of a value: the parser's span starts at the property.
+plain:
+  password: &a <redacted>
+  token: !!str <redacted>
+  secret: &b !custom <redacted>
+  note: &n visible-anchored
+quoted:
+  password: &c <redacted>
+  token: !!str <redacted>
+  secret: &d !!str <redacted> # trailing
+block:
+  password: &e <redacted>
+  token: !!str <redacted>
+  secret: &f !!str <redacted>
+  note: &g |
+    visible block
+newline:
+  password: &h
+    <redacted>
+  token: !!str # comment
+    <redacted>
+flow:
+  list: [&i visible-in-list, !!str <redacted>]
+  api_key: &j [<redacted>, <redacted>]
+refs:
+  again: *a

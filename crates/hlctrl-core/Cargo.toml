@@ -43,7 +43,7 @@ base64        = { workspace = true }
 rumdl         = { workspace = true }
 tempfile      = { workspace = true }
 saphyr-parser = { workspace = true }
-colored       = "2"
+colored       = "3"
 # `env::secret_from_env`: the `VAR` / `VAR_FILE` rules `OpResolver::from_env`
 # reads the service-account token by.
 oauth-resource-server = { version = "0.4", features = ["env"] }
@@ -63,7 +63,7 @@ hlctrl-priv = { workspace = true, features = ["server"] }
 insta      = { workspace = true }
 proptest   = "1"
 tokio      = { workspace = true, features = ["rt-multi-thread", "macros"] }
-serial_test = "3"
+serial_test = "4"
 
 [[test]]
 name = "integration"
