@@ -274,7 +274,7 @@ pub fn content_hash(content: &str) -> String {
 
     let mut hasher = Sha256::new();
     hasher.update(content.as_bytes());
-    format!("{:x}", hasher.finalize())
+    hex::encode(hasher.finalize())
 }
 
 /// What a helper `Stat` reports as a file's owner: the name, or the decimal

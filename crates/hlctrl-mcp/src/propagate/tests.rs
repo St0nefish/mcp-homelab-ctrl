@@ -1326,7 +1326,7 @@ fn hooks() -> Vec<crate::webhook::RepoHook> {
 
 /// A signed push delivery of `repo`'s `master`.
 fn delivery(secret: &[u8], repo: &str, id: &str) -> (axum::http::HeaderMap, axum::body::Bytes) {
-    use hmac::{Hmac, Mac};
+    use hmac::{Hmac, KeyInit, Mac};
     let body = format!(r#"{{"ref":"refs/heads/master","repository":{{"full_name":"{repo}"}}}}"#)
         .into_bytes();
     let mut mac = Hmac::<sha2::Sha256>::new_from_slice(secret).unwrap();

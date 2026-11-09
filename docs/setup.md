@@ -101,7 +101,10 @@ You need:
 - An SSH keypair for the controller (one key serves every node). **HUMAN** creates it:
   `ssh-keygen -t ed25519 -f hlctrl_key -N ''`; the private half stays on the controller.
 
-You do **not** need any of the owner's CI and release machinery: Gitea Actions, Watchtower,
+You do **not** need any of the owner's CI and release machinery: Gitea Actions (including the
+RustSec check in `ci-fast` and the weekly `deps-weekly.yml` dependency check; a fork that runs
+them only adds `write:issue` to the CI bot's `GIT_PUSH_TOKEN` if it wants the check to file its
+issue, and otherwise needs no setting), Watchtower,
 the KVM integration host, a signing key, the cargo registry, the `nixbump` job. Optional
 features that are off until configured: 1Password (`homelab_secret_set` and
 `homelab_secret_check` only), the infra-issue

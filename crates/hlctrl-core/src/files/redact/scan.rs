@@ -192,9 +192,12 @@ pub trait SpanScanner {
 
 /// `saphyr-parser` event walker.
 ///
-/// Parser facts this relies on (saphyr-parser 0.1):
+/// Parser facts this relies on (saphyr-parser 0.3):
 /// - `Marker::index()` is a *character* offset, not a byte offset.
-/// - Plain scalar spans are exact.
+/// - A node's span starts at its first property (`&anchor`, `!tag`) when it has
+///   any, not at the value; [`skip_properties`] finds the value, and for a
+///   block scalar [`block_content_start`] finds its first content character.
+/// - Plain scalar spans are exact once the properties are skipped.
 /// - Quoted scalar spans start exactly at the opening quote but may run past
 ///   the closing one (over trailing spaces, a comment, a flow comma), so the
 ///   end is re-found by scanning for the closing quote.
@@ -319,14 +322,17 @@ impl SpanScanner for YamlScanner {
                         ));
                     }
                 }
-                Event::MappingStart(anchor, _) | Event::SequenceStart(anchor, _) => {
+                Event::MappingStart(anchor, ref tag) | Event::SequenceStart(anchor, ref tag) => {
                     if in_key_position(&stack) {
                         return Err(refuse(format!(
                             "redacted file has a non-scalar mapping key under {}",
                             format_path(&path_of(&stack))
                         )));
                     }
-                    let start = idx.byte(span.start.index())?;
+                    let mut start = idx.byte(span.start.index())?;
+                    if anchor != 0 || tag.is_some() {
+                        start = skip_properties(src, start);
+                    }
                     if src[start..].starts_with("{{") {
                         let end = skip_collection(&mut parser, &idx)?;
                         let path = path_of(&stack);
@@ -404,7 +410,23 @@ impl SpanScanner for YamlScanner {
                         continue;
                     }
                     let path = path_of(&stack);
-                    let raw = idx.span(&span)?;
+                    let mut raw = idx.span(&span)?;
+                    if anchor != 0 || tag.is_some() {
+                        raw.start = skip_properties(src, raw.start);
+                        if matches!(style, SaphyrStyle::Literal | SaphyrStyle::Folded)
+                            && !value.trim().is_empty()
+                        {
+                            raw.start = block_content_start(src, raw.start).ok_or_else(|| {
+                                refuse(format!(
+                                    "redacted file: cannot place block value at {}",
+                                    format_path(&path)
+                                ))
+                            })?;
+                        }
+                        if raw.start > raw.end {
+                            return Err(refuse("redacted file: parser reported an inverted span"));
+                        }
+                    }
                     let mut node = scalar_node(src, path, raw, value.to_string(), style)?;
                     if anchor != 0 {
                         anchors.push(AnchorDef {
@@ -571,6 +593,59 @@ fn scalar_node(
         anchor: 0,
         tag: None,
     })
+}
+
+/// Where a node's value starts, given the offset where the parser's span for
+/// it starts: past its properties (`&anchor`, `!tag`, `!!tag`, `!<uri>`, in
+/// any order, with blanks, line breaks and comments between them). `start`
+/// itself when the span does not begin with a property. No value begins with
+/// `&` or `!`, so this cannot swallow one.
+fn skip_properties(src: &str, start: usize) -> usize {
+    let b = src.as_bytes();
+    let mut i = start;
+    let mut seen = false;
+    while let Some(&c) = b.get(i) {
+        match c {
+            b'&' | b'!' => {
+                seen = true;
+                while i < b.len()
+                    && !matches!(b[i], b' ' | b'\t' | b'\r' | b'\n' | b',' | b']' | b'}')
+                {
+                    i += 1;
+                }
+            }
+            b' ' | b'\t' | b'\r' | b'\n' if seen => i += 1,
+            b'#' if seen && matches!(b[i - 1], b' ' | b'\t' | b'\r' | b'\n') => {
+                while i < b.len() && b[i] != b'\n' {
+                    i += 1;
+                }
+            }
+            _ => break,
+        }
+    }
+    if seen { i } else { start }
+}
+
+/// For a block scalar whose header indicator (`|` or `>`) is at `header`: the
+/// offset of the first content character, which is where the parser starts the
+/// span of a block scalar without properties. `None` when no content follows.
+fn block_content_start(src: &str, header: usize) -> Option<usize> {
+    if !matches!(src.as_bytes().get(header), Some(b'|' | b'>')) {
+        return None;
+    }
+    let mut ls = header + src[header..].find('\n')? + 1;
+    loop {
+        let line = &src[ls..];
+        let indent = line.len() - line.trim_start_matches(' ').len();
+        let rest = &line[indent..];
+        if rest.is_empty() {
+            return None;
+        }
+        if !rest.starts_with(['\n', '\r']) {
+            return Some(ls + indent);
+        }
+        ls += indent + line[indent..].find('\n')? + 1;
+    }
 }
 
 /// Given the offset of an opening quote, the offset just past its closing

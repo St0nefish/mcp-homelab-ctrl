@@ -312,6 +312,31 @@ armed PR that touches a code path, on the PR merged onto master
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
+### Dependencies stay current
+
+- **The policy.** The workspace tracks the latest release of every dependency, major
+  versions included. Falling behind is a defect: we went from rmcp 1.8 to 3.x without
+  noticing, and a security advisory (RUSTSEC-2026-0462) only surfaced through another
+  project.
+- **When to update.** Any PR that touches dependencies, and any session that finds an
+  outdated crate, updates it. A major bump is done in its own commit, with the breaking
+  changes handled, not deferred.
+- **How to check.** `cargo deny check advisories` (RustSec; `deny.toml`) and
+  `.gitea/scripts/check-outdated.sh` (every direct dependency against its newest stable
+  crates.io release, majors included; it reads `cargo metadata --locked`, because
+  `cargo outdated` skips `workspace = true` dependencies). CI enforces both: `ci-fast`'s
+  `lint` job runs the advisory check on every PR
+  (`.gitea/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
+  `.gitea/workflows/deps-weekly.yml` runs both every Monday and on dispatch. That run fails
+  on any finding and keeps one open issue, "deps: outdated or advised dependencies", in step
+  with the result. The advisory check is a PR gate; the outdated check is not (a release
+  elsewhere must not fail an unrelated PR), so a PR that touches dependencies runs
+  `check-outdated.sh` itself.
+- **Exceptions.** An exception (staying behind deliberately) is recorded in the PR, with
+  the reason and an issue to clear it. A deliberately outdated direct dependency is listed in
+  `.gitea/outdated-exceptions.txt` (crate, reason, issue); an advisory ignore in `deny.toml`
+  carries a `reason` that names its issue the same way.
+
 ## CLI And MCP Share The Capability, Not The Output
 
 `hlctrl` and `hlctrl-mcp` are two ingress paths onto the same code in
@@ -630,7 +655,10 @@ labeled; concurrency `pr-<n>`), three jobs:
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
   no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`), the script tests
   (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check
-  the workspace version rules (`check-workspace-version.sh`) and the flake's
+  the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
+  (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
+  tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the
+  pinned Rust like `rust` does, and no secret) and the flake's
   eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
   `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
@@ -683,6 +711,13 @@ Required checks: exactly `CI / ci-fast (pull_request)` and
 `master` (`block_on_outdated_branch: false`) — do not rebase a branch because
 master moved, and never add a bot that force-pushes PRs. Gitea reads `ci.yml`
 from the PR head, so a PR defines its own gate.
+
+**`.gitea/workflows/deps-weekly.yml`** (`schedule`, Mondays 05:17 UTC, and
+`workflow_dispatch`; runs on the default branch): `deps-weekly.sh` runs the advisory check and
+`check-outdated.sh`, fails on any finding, and with `GIT_PUSH_TOKEN` (as `GITEA_TOKEN`) opens
+or updates the one issue "deps: outdated or advised dependencies" with the list, closing it
+when both are clean. Filing needs the bot token to carry `write:issue`; if the API refuses,
+the run only warns and still fails on the finding.
 
 **`.gitea/workflows/master.yml`** (every push to master; `master-plan.sh`):
 `tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
@@ -767,7 +802,7 @@ protection `master` with `enable_push=false`, the two required checks,
 | `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms a PR at the head it had when they added it: the owner |
 | `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
 | `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
-| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
+| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`; add `write:issue` for the weekly dependency issue): merges PRs, posts `verified`, fills release notes, opens the roll PR, files the "deps: outdated or advised dependencies" issue |
 | `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |
