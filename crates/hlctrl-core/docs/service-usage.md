@@ -236,7 +236,9 @@ For a tenant:
   covers every service).
 - An allowance may pin `image`. Then the service's `image` must be exactly that string
   and the service may not have `build:`, or every item the allowance would admit is
-  refused as `capability:image_mismatch`. No service of the project may build an image of
+  refused as `capability:image_mismatch`. The pin binds only the items of the part that
+  sets it: the `all` part and a service's own part each hold their own pin, an item of a
+  pinned part needs that part's image, and an unpinned part's items hold for any image. No service of the project may build an image of
   that repository, or every such item is `capability:image_unverified`. Each operation
   that starts the service pulls the pinned tag itself and runs the digest the registry
   served for it (a pull that fails refuses the operation, reason `image_pull_failed`), so

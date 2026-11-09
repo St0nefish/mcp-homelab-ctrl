@@ -9,7 +9,7 @@ use crate::compose::hostfs::RealHostFs;
 use crate::compose::judge::ImageFacts;
 use crate::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind};
 use crate::proto::role::{
-    Allowance, AllowanceFields, ImageRef, Mode, NetworkName, ProjectSet, Role, TenantRole,
+    Allowance, AllowanceFields, CapName, ImageRef, Mode, NetworkName, ProjectSet, Role, TenantRole,
     VolumeGrant, VolumeName,
 };
 use crate::proto::types::{ProjectName, ServiceName};
@@ -272,6 +272,113 @@ fn an_image_pin_gates_what_the_allowance_admits() {
     )])
     .with_images(facts("ghcr.io/x/other:1", true, false));
     assert_eq!(verdicts(&f, &admin()).remove(0).1, "ok:admin");
+}
+
+/// Each allowance entry's items are bound to its own `image` pin: `all`
+/// pinned to one image and the service's entry to another admit, for a
+/// service running either, only the items of the entry whose pin it runs.
+/// An unpinned `all` entry holds for any image.
+#[test]
+fn each_allowance_entry_is_bound_to_its_own_image_pin() {
+    let cap = || {
+        entry(
+            "cap_add:NET_ADMIN",
+            vec![Class::out_of_scope(
+                Item::Cap {
+                    name: "NET_ADMIN".into(),
+                },
+                Fixed::CapAdd,
+            )],
+        )
+    };
+    let lan = || entry("network:lan", vec![net("lan")]);
+    let both = || entry("both", vec![net("lan"), cap().trail()[0].clone()]);
+    let caller = |all_image: Option<&str>| {
+        tenant_with(Allowance {
+            all: AllowanceFields {
+                cap_add: vec![CapName::parse("NET_ADMIN").unwrap()],
+                image: all_image.map(|i| ImageRef::parse(i).unwrap()),
+                ..AllowanceFields::default()
+            },
+            services: BTreeMap::from([(
+                ServiceName::parse("web").unwrap(),
+                AllowanceFields {
+                    networks: vec![NetworkName::parse("lan").unwrap()],
+                    image: Some(ImageRef::parse("other:2").unwrap()),
+                    ..AllowanceFields::default()
+                },
+            )]),
+            ..Allowance::default()
+        })
+    };
+    let running = |named: &str| {
+        BTreeMap::from([(
+            "web".to_string(),
+            ImageFacts {
+                named: Some(named.into()),
+                build: false,
+                qualifies: true,
+            },
+        )])
+    };
+    let run = |c: &Caller, named: &str| -> Vec<String> {
+        let f = Findings::new(vec![cap(), lan(), both()]).with_images(running(named));
+        verdicts(&f, c).into_iter().map(|(_, v)| v).collect()
+    };
+    let pinned = caller(Some("trusted:1"));
+    // Running the service entry's image: the `all` entry's NET_ADMIN,
+    // pinned to `trusted:1`, is not admitted.
+    assert_eq!(
+        run(&pinned, "other:2"),
+        [
+            "capability:image_mismatch",
+            "ok:allowance:networks",
+            "capability:image_mismatch"
+        ]
+    );
+    // Running the `all` entry's image: its NET_ADMIN, but not the service
+    // entry's network.
+    assert_eq!(
+        run(&pinned, "trusted:1"),
+        [
+            "ok:allowance:cap_add",
+            "capability:image_mismatch",
+            "capability:image_mismatch"
+        ]
+    );
+    // An unpinned `all` entry applies whatever the service runs; the
+    // service entry's network still needs its pin.
+    let open = caller(None);
+    assert_eq!(
+        run(&open, "other:2"),
+        [
+            "ok:allowance:cap_add",
+            "ok:allowance:networks",
+            "ok:allowance:networks"
+        ]
+    );
+    assert_eq!(
+        run(&open, "third:3"),
+        [
+            "ok:allowance:cap_add",
+            "capability:image_mismatch",
+            "capability:image_mismatch"
+        ]
+    );
+    // The report's item status reads the same binding.
+    let t = match &pinned {
+        Caller::Tenant(t) => t,
+        Caller::Admin => unreachable!(),
+    };
+    let images = running("other:2");
+    let j = cap();
+    let Class::OutOfScope { item, rule } = &j.trail()[0] else {
+        unreachable!()
+    };
+    assert_eq!(
+        tenant::field_for(t, &images, &j, rule, item, &RealHostFs),
+        None
+    );
 }
 
 /// A trail is walked whole: an out-of-scope finding the allowance admits

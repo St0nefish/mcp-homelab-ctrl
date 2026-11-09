@@ -231,7 +231,11 @@ time: the earlier rule's allowance and image pin hold, and the later rule adds n
 that entry, because a union without a pin would admit the allowance's items for any image
 (the image is a pin on allowance-admitted items, `compose/decide/tenant.rs` `image_gate`). A
 patch that adds a second image to an existing rule's allowance is
-`patch_allowance_image_conflict`.
+`patch_allowance_image_conflict`. The resolved allowance's `all` entry and a service's own
+entry each keep their own pin, and each entry's items are bound to it: a pinned entry
+admits its items only while the service runs that entry's image (the check above), and an
+unpinned entry's items hold for any image. A rule without `services` pinned to one image
+and a rule naming `services` pinned to another therefore never combine for that service.
 
 Per role:
 

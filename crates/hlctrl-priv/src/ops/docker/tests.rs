@@ -4153,12 +4153,13 @@ fn an_allowance_networks_list_admits_a_network() {
     );
     let r = fx.call_as("compose.config", json!({"project": "web"}), &holder);
     let mut want = Vec::new();
-    // `free` is admitted what `all` lists. `pinned` is admitted the same
-    // and its own `extra`, but its entry pins another image than it runs:
-    // everything the allowance admits for it is `image_mismatch`.
+    // `free` is admitted what `all` lists, and so is `pinned`: `all` pins
+    // no image. `pinned`'s own entry pins another image than it runs, so
+    // its own `extra` is `image_mismatch`: each entry's items are bound to
+    // its own pin.
     for (svc_listed, svc_extra) in [
         ("allowance:networks", "unowned_network"),
-        ("capability:image_mismatch", "capability:image_mismatch"),
+        ("allowance:networks", "capability:image_mismatch"),
     ] {
         want.extend([
             format!("network:extra {svc_extra}"),

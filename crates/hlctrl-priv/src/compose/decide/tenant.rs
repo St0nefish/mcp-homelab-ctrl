@@ -32,10 +32,13 @@
 //! - the docker-state class (`bind_classes: [docker_state]`) is the one way
 //!   past `floor:docker_system`: a read-only mount whose lexical and real
 //!   paths both lie in docker's image or container state;
-//! - a service whose allowance pins an `image` is admitted anything by the
-//!   allowance only while it runs that image as written, builds nothing and
-//!   the image qualifies (`capability:image_mismatch`,
-//!   `capability:image_unverified`).
+//! - an allowance entry (`all`, or the service's own) that pins an `image`
+//!   admits its items only while the service runs that image as written,
+//!   builds nothing and the image qualifies; an item only such an entry
+//!   would admit is refused by its pin (`capability:image_mismatch`,
+//!   `capability:image_unverified`). Each entry's items are bound to its own
+//!   pin: an unpinned entry's items hold for any image, and one entry's pin
+//!   never admits another entry's items.
 //!
 //! What the allowance admits reports `allowance:<field>`; what the baseline
 //! admits, `baseline`.
@@ -203,15 +206,32 @@ impl Tenant<'_> {
         fields_of(self.role, service)
     }
 
+    /// Walked with the allowance entries whose `image` pin holds for the
+    /// service ([`Self::usable`]): each entry's items are bound to its own
+    /// pin, so an entry pinned to another image admits nothing, and an
+    /// item it alone would admit is refused by its pin's rule.
     fn verdict(&self, j: &Judged) -> Verdict {
         let fields = self.fields(j.service.as_deref());
-        let (trail, admit) = self.admitter(j, &fields);
-        let admitted = self.walk(j, trail, admit)?;
-        // Only what the allowance itself admits is held to its image pin.
-        if admitted.starts_with("allowance:") {
-            self.image_gate(j, &fields)?;
+        let usable = self.usable(j, &fields);
+        let refused = {
+            let (trail, admit) = self.admitter(j, &usable);
+            match self.walk(j, trail, admit) {
+                Ok(admitted) => return Ok(admitted),
+                Err(e) => e,
+            }
+        };
+        if usable.0.len() == fields.0.len() {
+            return Err(refused);
         }
-        Ok(admitted)
+        // Would an entry whose pin fails have admitted it? Then that pin
+        // is what refuses it.
+        let (trail, admit) = self.admitter(j, &fields);
+        match self.walk(j, trail, admit) {
+            Ok(admitted) if admitted.starts_with("allowance:") => {
+                Err(self.pin_refusal(j, &fields).unwrap_or(refused))
+            }
+            _ => Err(refused),
+        }
     }
 
     /// The allowance field that admits `item` (named by `rule`) on entry
@@ -220,12 +240,27 @@ impl Tenant<'_> {
     /// not consulted.
     fn field_for(&self, j: &Judged, rule: &BindRule, item: &Item) -> Option<&'static str> {
         let fields = self.fields(j.service.as_deref());
-        let field = {
-            let (_, admit) = self.admitter(j, &fields);
-            admit(rule, item)?
-        };
-        self.image_gate(j, &fields).ok()?;
-        Some(field)
+        let usable = self.usable(j, &fields);
+        let (_, admit) = self.admitter(j, &usable);
+        admit(rule, item)
+    }
+
+    /// The entries of `fields` whose `image` pin holds for `j`'s service
+    /// ([`Self::image_gate`]), an unpinned entry included.
+    fn usable<'s>(&self, j: &Judged, fields: &Fields<'s>) -> Fields<'s> {
+        Fields(
+            fields
+                .0
+                .iter()
+                .copied()
+                .filter(|a| self.image_gate(j, a).is_ok())
+                .collect(),
+        )
+    }
+
+    /// The refusal of the first entry of `fields` whose pin fails for `j`.
+    fn pin_refusal(&self, j: &Judged, fields: &Fields<'_>) -> Option<Refused> {
+        fields.0.iter().find_map(|a| self.image_gate(j, a).err())
     }
 
     /// The trail `j` is walked by and what lifts each out-of-scope finding
@@ -329,13 +364,13 @@ impl Tenant<'_> {
         Ok(in_scope.unwrap_or_else(|| Fixed::NotAllowed.id().to_string()))
     }
 
-    /// The allowance's `image` pin, when it has one for this service: the
-    /// image the project names equals the pin (the name the helper pinned
-    /// from, when it pinned the service), the service builds nothing, and
-    /// the image qualifies ([`super::super::image::qualifies`]), since a tag
-    /// is a name any local build or tag can take.
-    fn image_gate(&self, j: &Judged, fields: &Fields<'_>) -> Result<(), Refused> {
-        let Some(pin) = fields.image() else {
+    /// One allowance entry's `image` pin, when it has one: the image the
+    /// project names for `j`'s service equals the pin (the name the helper
+    /// pinned from, when it pinned the service), the service builds
+    /// nothing, and the image qualifies ([`super::super::image::qualifies`]),
+    /// since a tag is a name any local build or tag can take.
+    fn image_gate(&self, j: &Judged, entry: &AllowanceFields) -> Result<(), Refused> {
+        let Some(pin) = entry.image.as_ref().map(|i| i.as_str()) else {
             return Ok(());
         };
         let none = ImageFacts::default();
@@ -356,7 +391,9 @@ impl Tenant<'_> {
 }
 
 /// The allowance fields that apply to one service: `all`, then the
-/// service's own entry. A field admits when any of them does.
+/// service's own entry. A field admits when any of them does; the tenant
+/// decider holds only the entries whose `image` pin holds
+/// ([`Tenant::usable`]).
 pub(super) struct Fields<'a>(Vec<&'a AllowanceFields>);
 
 impl Fields<'_> {
@@ -370,14 +407,6 @@ impl Fields<'_> {
 
     fn has_class(&self, class: BindClassName) -> bool {
         self.any(|a| a.bind_classes.contains(&class))
-    }
-
-    /// The pin: the service's own entry's, else `all`'s.
-    fn image(&self) -> Option<&str> {
-        self.0
-            .iter()
-            .rev()
-            .find_map(|a| a.image.as_ref().map(|i| i.as_str()))
     }
 
     fn admits_proxy(&self, tier: ProxyTier) -> Option<&'static str> {

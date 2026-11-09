@@ -1359,8 +1359,9 @@ fn unverified_proxies(facts: &BTreeMap<String, extract::ServiceFacts>) -> Vec<Ju
 
 /// The services of a render whose image the helper pins for a run
 /// ([`image`]), each with the image the project names. Only a tenant's run
-/// pins: a recognized socket proxy's image, and one the tenant's allowance
-/// pins (its `image`) and the service runs as written. An admin's run pins
+/// pins: a recognized socket proxy's image, and one an entry of the tenant's
+/// allowance for the service (`all` or its own) pins (its `image`) and the
+/// service runs as written. An admin's run pins
 /// and pulls nothing: an admin is not held to a vetted proxy or a pin. A
 /// service that runs an image of a repository the project builds is not
 /// pinned (it never qualifies), nor is one whose image is no
@@ -1383,9 +1384,7 @@ pub fn pin_candidates(
             .is_some_and(|fields| {
                 fields
                     .iter()
-                    .rev()
-                    .find_map(|a| a.image.as_ref())
-                    .is_some_and(|i| i.as_str() == name)
+                    .any(|a| a.image.as_ref().is_some_and(|i| i.as_str() == name))
             });
         if f.image_built || !(pinned || proxy::image_kind(name).is_some()) {
             continue;

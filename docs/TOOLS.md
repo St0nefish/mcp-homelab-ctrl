@@ -3317,7 +3317,14 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   still loads. Its run time fails closed: of two such rules, the earlier
   one's allowance and pin hold and the later one's adds nothing to the
   service (a union without a pin would admit the allowance's items for any
-  image).
+  image). The `all` part and a service's own part each hold their own pin,
+  and each part's items are bound to it: an item is admitted by a pinned
+  part only while the service runs that part's image as written, builds
+  nothing and the image qualifies (else `capability:image_mismatch` or
+  `capability:image_unverified`), and an unpinned part's items hold for any
+  image. So `all` pinned to one image and `services: [web]` pinned to
+  another never combine: `web` running the second image gets the service
+  part's items only.
   `exec_privileged: true` on a rule listing `docker.exec` or
   `compose.oneshot` lets those ops reach a privileged container (default
   `false`); on any other rule it is `exec_privileged_unused`. Each of these
