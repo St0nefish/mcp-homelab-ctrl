@@ -118,7 +118,7 @@ compose)
     if [ -n "$pinned" ] && [ -e "$T/fx/config_pinned.json" ]; then cat "$T/fx/config_pinned.json"; exit 0; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
-  *" config --hash "*) cat "$T/fx/hashes.out" ;;
+  *" config --hash "*) if [ -n "$pinned" ] && [ -e "$T/fx/hashes_pinned.out" ]; then cat "$T/fx/hashes_pinned.out"; else cat "$T/fx/hashes.out"; fi ;;
   *" config --profiles"*)
     if [ -e "$T/fx/profiles.sleep" ]; then sleep "$(cat "$T/fx/profiles.sleep")"; fi
     if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
@@ -6941,4 +6941,94 @@ fn network_remove_reports_endpoints_docker_found() {
     let r = fx.call("docker.network_remove", json!({"name": "net-free"}));
     assert_eq!(err_kind(&r), "conflict");
     assert_eq!(r["error"]["data"]["reason"], "in_use");
+}
+
+// ---------------------------------------------------------------------------
+// compose.drift
+// ---------------------------------------------------------------------------
+
+/// Each container against the current render: current by the unpinned
+/// hash, current by the hash of the render pinned to its own digest,
+/// stale, or of a service the render no longer has; a rendered service
+/// without a container is listed. Nothing runs but reads.
+#[test]
+fn compose_drift_classifies_each_container() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/hashes.out"), "web 1111\napi 2222\ndb 3333\n").unwrap();
+    std::fs::write(
+        fx.path("fx/hashes_pinned.out"),
+        "web 1111\napi 9999\ndb 3333\n",
+    )
+    .unwrap();
+    let digest = format!("nginx@sha256:{}", "e".repeat(64));
+    let row = |names: &str, svc: &str, image: &str, hash: &str, oneoff: &str| {
+        format!(
+            r#"{{"names":"{names}","image":"{image}","service":"{svc}","oneoff":"{oneoff}","config_hash":"{hash}"}}"#
+        ) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/hash_ps.out"),
+        row("web-web-1", "web", "nginx", "1111", "False")
+            + &row("web-api-1", "api", &digest, "9999", "False")
+            + &row("web-old-1", "old", "nginx", "4444", "False")
+            + &row("web-web-2", "web", "nginx", "0000", "False")
+            + &row("web-web-run-1", "web", "nginx", "zzzz", "True"),
+    )
+    .unwrap();
+    let r = fx.call("compose.drift", json!({"project": "web"}));
+    assert_eq!(
+        ok(&r),
+        &json!({
+            "containers": [
+                {"service": "web", "container": "web-web-1", "status": "current"},
+                {"service": "api", "container": "web-api-1", "status": "current"},
+                {"service": "old", "container": "web-old-1", "status": "orphan_service"},
+                {"service": "web", "container": "web-web-2", "status": "stale"},
+            ],
+            "not_created": ["db"],
+        }),
+        "{r}"
+    );
+    // The pinned render names the container's own digest reference.
+    let pins = std::fs::read_to_string(fx.path("pins.seen")).unwrap();
+    assert!(pins.contains(&digest), "{pins}");
+    // Only reads ran: config, ps.
+    for run in fx.runs() {
+        let verb = run
+            .argv
+            .iter()
+            .find(|a| !a.starts_with('-'))
+            .cloned()
+            .unwrap_or_default();
+        assert!(matches!(verb.as_str(), "compose" | "ps"), "{:?}", run.argv);
+        assert!(
+            !run.argv.iter().any(|a| a == "up" || a == "pull"),
+            "{:?}",
+            run.argv
+        );
+    }
+}
+
+#[test]
+fn compose_drift_is_scoped_to_a_tenants_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.call_as(
+        "compose.drift",
+        json!({"project": "web"}),
+        &tenant(&["other"], false),
+    );
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    assert!(fx.runs().is_empty());
+    let r = fx.call_as(
+        "compose.drift",
+        json!({"project": "web"}),
+        &tenant(&["web"], false),
+    );
+    assert!(r.get("error").is_none(), "{r}");
 }

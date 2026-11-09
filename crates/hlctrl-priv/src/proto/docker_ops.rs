@@ -2474,6 +2474,57 @@ pub struct BaselineServiceView {
     pub items: Vec<BaselineItemView>,
 }
 
+/// `compose.drift`: whether each container of a project was created from
+/// the config its current files render. A read. A tenant only for its own
+/// projects (`tenant_scope`).
+pub struct ComposeDrift;
+
+impl Op for ComposeDrift {
+    const METHOD: Method = Method::ComposeDrift;
+    type Params = DriftParams;
+    type Result = DriftResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DriftParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftResult {
+    /// Every container of the project (`compose run` one-offs aside).
+    pub containers: Vec<DriftContainer>,
+    /// The rendered services (every profile enabled) with no container: a
+    /// fact, not a fault (a profile not run, a service never started).
+    pub not_created: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftContainer {
+    pub service: String,
+    pub container: String,
+    pub status: DriftStatus,
+}
+
+/// How a container stands against the current files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DriftStatus {
+    /// Its config hash is one of its service's in the current render.
+    Current,
+    /// It was created from another config: an `up` would recreate it.
+    Stale,
+    /// The current render has no such service.
+    OrphanService,
+}
+
 /// `compose.baseline_add`: add items to a project's baseline record, for
 /// the admin only, under the project's EX lock. What the server sends after
 /// the owner approved a change, so the next run does not ask again.

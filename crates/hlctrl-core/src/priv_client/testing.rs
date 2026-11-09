@@ -362,6 +362,64 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `host.ref_scan` with `result` for the admin; a tenant `role`
+    /// is `denied` (`admin_only`). The calls (needles and scopes) are
+    /// recorded.
+    pub fn with_ref_scan(&self, result: hlctrl_priv::proto::host_ops::RefScanResult) -> &Self {
+        use hlctrl_priv::proto::host_ops::HostRefScan;
+        use hlctrl_priv::proto::role::Role;
+        self.on::<HostRefScan, _>(move |p| match p.role {
+            Role::Admin => Ok(result.clone()),
+            Role::Tenant(_) => Err(HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Denied,
+                "host.ref_scan is the admin's",
+            )
+            .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+            .with("target", "host.ref_scan")),
+        })
+    }
+
+    /// Answer `compose.drift` from `drift` (project name to its result), for
+    /// the admin or a tenant holding the project; an unknown project is
+    /// `not_found`.
+    pub fn with_compose_drift(
+        &self,
+        drift: Vec<(&str, hlctrl_priv::proto::docker_ops::DriftResult)>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::ComposeDrift;
+        let drift: BTreeMap<String, hlctrl_priv::proto::docker_ops::DriftResult> =
+            drift.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
+        self.on::<ComposeDrift, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            drift.get(p.project.as_str()).cloned().ok_or_else(|| {
+                HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::NotFound,
+                    format!("no project {}", p.project),
+                )
+                .with("target", p.project.as_str())
+            })
+        })
+    }
+
+    /// Answer `secret.dir_ensure` for the admin or a tenant holding the
+    /// project: `created` the first time a project is asked for, then not.
+    pub fn with_secret_dir_ensure(&self) -> &Self {
+        use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
+        let made = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+        self.on::<SecretDirEnsure, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            let created = made.lock().unwrap().insert(p.project.to_string());
+            Ok(SecretDirEnsureResult {
+                path: format!("/srv/{}/secrets", p.project),
+                created,
+            })
+        })
+    }
+
     /// Answer `docker.volumes` from `volumes` (project, volume name): the
     /// asked project's, for the admin or a tenant holding it.
     pub fn with_volumes(&self, volumes: &[(&str, &str)]) -> &Self {
@@ -1592,6 +1650,105 @@ mod tests {
         assert_eq!(done.to, "tank/apps/new");
         let calls = h.calls_of(Method::ZfsRename);
         assert!(calls[0].in_session);
+    }
+
+    /// The ref scan, the drift read and the secrets directory, through the
+    /// typed client methods and the fake's answers.
+    #[tokio::test]
+    async fn ref_scan_drift_and_secret_dir() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{DriftContainer, DriftResult, DriftStatus};
+        use hlctrl_priv::proto::host_ops::{
+            Needle, NeedlePath, Needles, RefMatch, RefScanResult, RefScope, Scopes,
+        };
+        use hlctrl_priv::proto::types::ProjectName;
+        let h = FakeHelper::new();
+        h.with_ref_scan(RefScanResult {
+            matches: vec![RefMatch {
+                scope: RefScope::Cron,
+                path: "/etc/cron.d/job".into(),
+                line: 1,
+                text: "x /srv/media".into(),
+                needles: vec![0],
+                managed: None,
+            }],
+            ..RefScanResult::default()
+        });
+        h.with_compose_drift(vec![(
+            "web",
+            DriftResult {
+                containers: vec![DriftContainer {
+                    service: "web".into(),
+                    container: "web-web-1".into(),
+                    status: DriftStatus::Stale,
+                }],
+                not_created: vec!["db".into()],
+            },
+        )]);
+        h.with_secret_dir_ensure();
+        let c = h.priv_client("box4", "hlctrl");
+        let needles =
+            Needles::new(vec![Needle::Path(NeedlePath::parse("/srv/media").unwrap())]).unwrap();
+        let scopes = Scopes::new(vec![RefScope::Cron]).unwrap();
+        let r = c
+            .host_ref_scan(needles.clone(), scopes.clone(), &Role::Admin)
+            .await
+            .unwrap();
+        assert_eq!(r.matches[0].path, "/etc/cron.d/job");
+        let calls = h.calls_of(Method::HostRefScan);
+        assert_eq!(calls[0].params["needles"][0]["path"], "/srv/media");
+        assert!(
+            c.host_ref_scan(needles, scopes, &tenant_of("web"))
+                .await
+                .is_err()
+        );
+
+        let web = ProjectName::parse("web").unwrap();
+        let d = c.compose_drift(&web, &tenant_of("web")).await.unwrap();
+        assert_eq!(d.containers[0].status, DriftStatus::Stale);
+        assert!(c.compose_drift(&web, &tenant_of("db")).await.is_err());
+
+        let first = c.secret_dir_ensure(&web, &Role::Admin).await.unwrap();
+        assert!(first.created);
+        let again = c.secret_dir_ensure(&web, &Role::Admin).await.unwrap();
+        assert!(!again.created);
+    }
+
+    /// `secret.dir_ensure` against the real helper op over a tempdir:
+    /// created at 0700 once, then left alone; a tenant only for its own
+    /// project.
+    #[tokio::test]
+    async fn secret_dir_ensure_creates_the_directory_once() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::types::ProjectName;
+        use std::os::unix::fs::PermissionsExt;
+        let Some(fx) = crate::files::testing::fixture(|_| {}) else {
+            return;
+        };
+        let h = fx.helper();
+        let c = h.priv_client("box4", "hlctrl");
+        let app = ProjectName::parse("myapp").unwrap();
+        let dir = fx
+            .path()
+            .join(crate::files::testing::APPS)
+            .join("myapp/secrets");
+        let r = c
+            .secret_dir_ensure(&app, &tenant_of("myapp"))
+            .await
+            .unwrap();
+        assert!(r.created);
+        assert_eq!(r.path, dir.display().to_string());
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let again = c.secret_dir_ensure(&app, &Role::Admin).await.unwrap();
+        assert!(!again.created);
+        let err = c
+            .secret_dir_ensure(&app, &tenant_of("other"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::HlError::Denied { .. }), "{err:?}");
     }
 
     #[tokio::test]

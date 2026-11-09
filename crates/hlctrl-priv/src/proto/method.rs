@@ -67,6 +67,7 @@ methods! {
     SecretList => "secret.list",
     SecretDelete => "secret.delete",
     SecretScrub => "secret.scrub",
+    SecretDirEnsure => "secret.dir_ensure",
     // §11.6
     ZfsPools => "zfs.pools",
     ZfsList => "zfs.list",
@@ -131,10 +132,13 @@ methods! {
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
+    ComposeDrift => "compose.drift",
     // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
     SanoidRemove => "sanoid.remove",
+    // §11.13
+    HostRefScan => "host.ref_scan",
 }
 
 impl Method {
@@ -193,7 +197,9 @@ impl Method {
             | Method::ComposeConfig
             | Method::SanoidGet
             | Method::ComposePs
-            | Method::ComposeBaseline => false,
+            | Method::ComposeBaseline
+            | Method::ComposeDrift
+            | Method::HostRefScan => false,
             Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
@@ -207,6 +213,7 @@ impl Method {
             | Method::SecretGenerate
             | Method::SecretCopy
             | Method::SecretDelete
+            | Method::SecretDirEnsure
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -304,7 +311,10 @@ impl Method {
             | Method::ComposeOneshot
             | Method::ComposePs
             | Method::ComposeBaseline
-            | Method::ComposeBaselineAdd => true,
+            | Method::ComposeBaselineAdd
+            | Method::ComposeDrift
+            | Method::SecretDirEnsure
+            | Method::HostRefScan => true,
             Method::MetaHello
             | Method::MetaPolicyGet
             | Method::PolicySync

@@ -32,10 +32,11 @@ pub const PS_FORMAT: &str = concat!(
 );
 
 /// `docker ps --format` for the config-hash comparison of `start` and
-/// `restart`: each container's names and its compose service, one-off and
+/// `restart` (and `compose.drift`): each container's names, the image
+/// reference it was created from, and its compose service, one-off and
 /// config-hash labels.
 pub const CONFIG_HASH_FORMAT: &str = concat!(
-    r#"{"names":{{json .Names}},"#,
+    r#"{"names":{{json .Names}},"image":{{json .Image}},"#,
     r#""service":{{json (.Label "com.docker.compose.service")}},"#,
     r#""oneoff":{{json (.Label "com.docker.compose.oneoff")}},"#,
     r#""config_hash":{{json (.Label "com.docker.compose.config-hash")}}}"#
@@ -1077,6 +1078,10 @@ pub struct ContainerHash {
     /// `True` for a `compose run` one-off container.
     pub oneoff: String,
     pub config_hash: String,
+    /// `.Image`: the reference the container was created from (an image id
+    /// when that image is gone).
+    #[serde(default)]
+    pub image: String,
 }
 
 /// Parse `docker ps --format CONFIG_HASH_FORMAT` output.

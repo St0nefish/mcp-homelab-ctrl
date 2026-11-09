@@ -26,7 +26,7 @@ use super::ops::Op;
 use super::stream::{STREAM_DATA, STREAM_END, STREAM_ERR, STREAM_IN, STREAM_OUT};
 use super::version::PROTOCOL;
 use super::wire::JSONRPC_VERSION;
-use super::{btrfs_ops, docker_ops, fs_ops, ops, sanoid_ops, zfs_ops};
+use super::{btrfs_ops, docker_ops, fs_ops, host_ops, ops, sanoid_ops, zfs_ops};
 
 /// The snapshot, relative to the crate root.
 pub(crate) const SNAPSHOT_FILE: &str = "proto-schema.json";
@@ -84,7 +84,7 @@ fn op_schema(m: Method) -> Value {
         fs_ops::DirRemove, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,
         fs_ops::SecretEnvSet, fs_ops::SecretGenerate, fs_ops::SecretCopy, fs_ops::SecretList,
-        fs_ops::SecretDelete, fs_ops::SecretScrub,
+        fs_ops::SecretDelete, fs_ops::SecretScrub, fs_ops::SecretDirEnsure,
         zfs_ops::ZfsPools, zfs_ops::ZfsList, zfs_ops::ZfsSnapshots, zfs_ops::ZfsHolds,
         zfs_ops::ZfsDiff, zfs_ops::ZfsGet, zfs_ops::ZfsResolvePath, zfs_ops::ZfsSnapshot, zfs_ops::ZfsHold,
         zfs_ops::ZfsCreate, zfs_ops::ZfsSet, zfs_ops::ZfsInherit, zfs_ops::ZfsShare,
@@ -107,7 +107,9 @@ fn op_schema(m: Method) -> Value {
         docker_ops::ComposeDiscover, docker_ops::ComposeLocate, docker_ops::ComposeConfig,
         docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposeOneshot,
         docker_ops::ComposePs, docker_ops::ComposeBaseline, docker_ops::ComposeBaselineAdd,
+        docker_ops::ComposeDrift,
         sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
+        host_ops::HostRefScan,
     }
 }
 

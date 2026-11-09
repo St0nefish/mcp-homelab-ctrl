@@ -1455,6 +1455,67 @@ impl PrivClient {
             .keys)
     }
 
+    /// `host.ref_scan`: the lines of the node's own configuration (the
+    /// compiled-in places `scopes` name) that name one of `needles`. The
+    /// admin's; the helper refuses a tenant `role` (`admin_only`).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub async fn host_ref_scan(
+        &self,
+        needles: proto::host_ops::Needles,
+        scopes: proto::host_ops::Scopes,
+        role: &Role,
+    ) -> Result<proto::host_ops::RefScanResult, HlError> {
+        self.call::<proto::host_ops::HostRefScan>(&proto::host_ops::RefScanParams {
+            needles,
+            scopes,
+            role: role.clone(),
+        })
+        .await
+    }
+
+    /// `compose.drift`: whether each container of `project` was created
+    /// from the config its current files render.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (`tenant_scope`) for a tenant
+    /// outside `project`; `validation_failed` when compose refuses the
+    /// project.
+    pub async fn compose_drift(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+    ) -> Result<proto::docker_ops::DriftResult, HlError> {
+        self.call::<proto::docker_ops::ComposeDrift>(&proto::docker_ops::DriftParams {
+            project: project.clone(),
+            role: role.clone(),
+        })
+        .await
+    }
+
+    /// `secret.dir_ensure`: create `project`'s `secrets/` directory (0700,
+    /// the project directory's owner and group) when it is missing.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (`tenant_scope`, a floor or path
+    /// rule), `not_found` for an unknown project, `conflict` (`kind`) when
+    /// `secrets` is not a directory, `locked`.
+    pub async fn secret_dir_ensure(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+    ) -> Result<proto::fs_ops::SecretDirEnsureResult, HlError> {
+        self.call::<proto::fs_ops::SecretDirEnsure>(&proto::fs_ops::SecretDirEnsureParams {
+            project: project.clone(),
+            role: role.clone(),
+        })
+        .await
+    }
+
     /// `docker.network_remove`: remove network `name` once nothing is
     /// attached; with `expect_project`, only when its compose project label
     /// names that project. A tenant only a network one of its projects

@@ -468,6 +468,17 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
 - `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
   dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
   as `proc.mount_holders` does) to refuse a tree another namespace holds.
+- `host.ref_scan` reads, as root and for the admin only, files in a fixed set of places
+  outside every policy root: `/etc/systemd/system`, `/usr/local/lib/systemd/system`, the
+  files their units name in `Exec*=` and `EnvironmentFile=`, `/etc/systemd/network`,
+  `/etc/crontab`, `/etc/cron.d`, `/var/spool/cron/crontabs`, `/usr/local/{bin,sbin}`, the
+  policy's `sanoid.conf` and `/etc/ssh/authorized_keys.d`, and `/nix/store` where a symlink
+  there leads. It returns only the lines that name a requested path or address, scrubbed;
+  the floor's and the path policy's read refusals (the helper's own credentials among them)
+  keep a file unread. No privilege beyond root's read.
+- `compose.drift` runs `docker compose config --hash` and `docker ps` as the other compose
+  reads do; `secret.dir_ensure` creates a project's `secrets/` as `secret.set` does before
+  its first write.
 - `docker.network_remove` is `docker network rm -- <id>` of a network the helper resolved
   from `docker network ls`, run as root like the other docker calls, under the labelled
   project's lock; nothing beyond that privilege. Docker's own networks and any network with

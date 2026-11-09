@@ -61,6 +61,9 @@ use crate::proto::docker_ops::{
     DiscoverResult, EXEC_ARGV_MAX, ExitResult, LocateResult, OneshotParams, OneshotResult,
     ProjectParams, PsParams, RUN_SERVICES_MAX, RunParams, SkippedDir,
 };
+use crate::proto::docker_ops::{
+    ComposeDrift, DriftContainer, DriftParams, DriftResult, DriftStatus,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::ops::LockMode;
 use crate::proto::types::ProjectName;
@@ -128,6 +131,13 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     });
     let r = rt.clone();
     d.register::<ComposeBaselineAdd, _>(move |ctx, p| baseline_add(&r, ctx, &p));
+    let r = rt.clone();
+    d.register::<ComposeDrift, _>(move |ctx, p| {
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.project)?;
+        let set = project_set(&r, &caller, &p.project)?;
+        drift(&r, ctx, &p).map_err(|e| scrub_error(&set, e))
+    });
 }
 
 /// The rule id of an op a tenant may never call.
@@ -1738,6 +1748,99 @@ fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
         .lits(&["ps", "-a", "--format", "json"]);
     let out = compose::capture_ok(&c)?;
     parse::compose_ps(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `compose.drift`: each container of the project against the config the
+/// current files render, as `start` compares them (`refuse_stale`): the
+/// render without pins, and the render with each service pinned to the
+/// digest reference its own container was created from (what a tenant's run
+/// creates containers from). Reads only; under the project's SH lock.
+fn drift(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &DriftParams,
+) -> Result<DriftResult, HelperError> {
+    let o = compose::open(rt, &p.project)?;
+    let caller = Caller::of(&p.role);
+    // A tenant's render reads only what the compose check lets it read, as
+    // `compose.ps`.
+    if caller.kind() == CallerKind::Tenant {
+        let baseline = rt
+            .baseline
+            .read_snapshot(&BaselineKey::of(&o.project))?
+            .for_tenant(&o.project.name)?
+            .as_ref()
+            .map_or_else(Baseline::empty, |r| {
+                Baseline::provisional(r, &host_roots(rt))
+            });
+        compose::precheck(&o, None)?
+            .decide(&caller, &baseline)
+            .into_result()?;
+    }
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Sh);
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    let refused =
+        |stderr: String| validation_failed("docker compose config refused the project", &stderr);
+    // Every profile: a profiled service's container is the project's.
+    let profiles = compose::profiles(rt, &o, &Files::Real)?.map_err(refused)?;
+    let unpinned = compose::config_hashes(rt, &o, &Files::Real, &profiles)?.map_err(refused)?;
+    let containers: Vec<docker::parse::ContainerHash> = docker::container_hashes(
+        &rt.programs,
+        &docker::args::LabelFilter::Project(o.project.name.clone()),
+    )?
+    .into_iter()
+    .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
+    .collect();
+    let mut pins = compose::image::Pins::new();
+    for c in &containers {
+        if unpinned.contains_key(&c.service) && compose::image::named_digest(&c.image).is_some() {
+            pins.entry(c.service.clone())
+                .or_insert_with(|| compose::image::Pin {
+                    from: c.image.clone(),
+                    image: c.image.clone(),
+                });
+        }
+    }
+    let dir = compose::pin_dir(rt, &pins)?;
+    let pinned = match &dir {
+        Some(d) => {
+            Some(compose::config_hashes(rt, &o, &Files::Pinned(d), &profiles)?.map_err(refused)?)
+        }
+        None => None,
+    };
+    let mut created = BTreeSet::new();
+    let containers = containers
+        .iter()
+        .map(|c| {
+            created.insert(c.service.clone());
+            let status = match unpinned.get(&c.service) {
+                None => DriftStatus::OrphanService,
+                Some(h) if *h == c.config_hash => DriftStatus::Current,
+                Some(_)
+                    if pinned
+                        .as_ref()
+                        .and_then(|m| m.get(&c.service))
+                        .is_some_and(|h| *h == c.config_hash) =>
+                {
+                    DriftStatus::Current
+                }
+                Some(_) => DriftStatus::Stale,
+            };
+            DriftContainer {
+                service: c.service.clone(),
+                container: c.names.split(',').next().unwrap_or_default().to_string(),
+                status,
+            }
+        })
+        .collect();
+    Ok(DriftResult {
+        containers,
+        not_created: unpinned
+            .keys()
+            .filter(|s| !created.contains(*s))
+            .cloned()
+            .collect(),
+    })
 }
 
 /// `compose.baseline`: the project's record under its SH lock, or, with
