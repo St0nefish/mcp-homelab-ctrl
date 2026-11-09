@@ -551,6 +551,7 @@ mod scan_tests {
                 render: serde_json::Value::Null,
                 omitted: vec![],
                 networks: Default::default(),
+                image_healthchecks: Default::default(),
             }),
             ..ConfigReport::default()
         });

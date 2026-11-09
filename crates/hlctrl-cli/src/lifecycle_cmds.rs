@@ -146,10 +146,20 @@ pub enum LifecycleCmd {
         /// name).
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         route: Option<String>,
-        /// A scaffold service `name=image[,routed][,egress][,port=N]`
-        /// (repeatable).
+        /// A scaffold service
+        /// `name=image[,routed][,egress][,port=N][,publish=HOST:CONTAINER]...`
+        /// (repeatable). A published port goes on the node's `lan_ip`.
         #[arg(long = "service", value_name = "SPEC")]
         services: Vec<String>,
+        /// Why a scaffold service's image tag is not `latest`, `service=reason`
+        /// (repeatable; required for every such tag).
+        #[arg(long = "pin", value_name = "SERVICE=REASON")]
+        pins: Vec<String>,
+        /// A scaffold service's healthcheck command (`CMD-SHELL`),
+        /// `service=command` (repeatable; without one the healthcheck is
+        /// disabled with a comment).
+        #[arg(long = "health", value_name = "SERVICE=COMMAND")]
+        health: Vec<String>,
         /// Print the plan; change nothing.
         #[arg(long)]
         preflight: bool,
@@ -402,6 +412,8 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             props,
             route,
             services,
+            pins,
+            health,
             preflight,
             reason,
             no_changelog,
@@ -418,13 +430,31 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             let scaffold = if services.is_empty() {
                 None
             } else {
-                Some(
-                    services
-                        .iter()
-                        .map(|s| parse_service(s))
-                        .collect::<std::result::Result<Vec<_>, _>>()?,
-                )
+                let mut svcs = services
+                    .iter()
+                    .map(|s| parse_service(s))
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                for (flag, list) in [("--pin", &pins), ("--health", &health)] {
+                    for spec in list {
+                        let (name, text) = spec.split_once('=').ok_or_else(|| {
+                            invalid(format!("{flag} {spec:?} is not service=text"))
+                        })?;
+                        let svc = svcs.iter_mut().find(|s| s.name == name).ok_or_else(|| {
+                            invalid(format!("{flag} {spec:?}: no --service named {name}"))
+                        })?;
+                        let slot = if flag == "--pin" {
+                            &mut svc.pin_reason
+                        } else {
+                            &mut svc.healthcheck
+                        };
+                        *slot = Some(text.to_string());
+                    }
+                }
+                Some(svcs)
             };
+            if scaffold.is_none() && !(pins.is_empty() && health.is_empty()) {
+                return Err(invalid("--pin and --health need a --service").into());
+            }
             let req = CreateReq {
                 node,
                 project,
@@ -486,6 +516,9 @@ fn parse_service(
     let mut s = hlctrl_core::lifecycle::scaffold::ScaffoldService {
         name: name.to_string(),
         image: image.to_string(),
+        pin_reason: None,
+        healthcheck: None,
+        publish: Vec::new(),
         routed: false,
         egress: false,
         port: None,
@@ -496,6 +529,15 @@ fn parse_service(
             None if p == "egress" => s.egress = true,
             Some(("port", n)) => {
                 s.port = Some(n.parse().map_err(|_| invalid(format!("port {n:?}")))?);
+            }
+            Some(("publish", hc)) => {
+                let bad = || invalid(format!("publish {hc:?} is not HOST:CONTAINER"));
+                let (h, c) = hc.split_once(':').ok_or_else(bad)?;
+                s.publish
+                    .push(hlctrl_core::lifecycle::scaffold::PublishPort {
+                        host: h.parse().map_err(|_| bad())?,
+                        container: c.parse().map_err(|_| bad())?,
+                    });
             }
             _ => return Err(invalid(format!("--service {spec:?}: unknown part {p:?}"))),
         }
@@ -520,6 +562,15 @@ mod tests {
             ),
             ("web", "nginx:1", true, false, Some(8080))
         );
+        let s = parse_service("web=nginx,publish=8080:80,publish=8443:443").unwrap();
+        assert_eq!(
+            s.publish
+                .iter()
+                .map(|p| (p.host, p.container))
+                .collect::<Vec<_>>(),
+            vec![(8080, 80), (8443, 443)]
+        );
+        assert!(parse_service("web=x,publish=80").is_err());
         assert!(parse_service("web").is_err());
         assert!(parse_service("web=x,bogus").is_err());
     }

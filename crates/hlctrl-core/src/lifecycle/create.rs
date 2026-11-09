@@ -236,6 +236,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         Some(svcs) => Some(super::scaffold::compose(
             project.as_str(),
             slug.as_deref(),
+            ctx.inv.get(&req.node).and_then(|e| e.lan_ip),
             svcs,
         )?),
         None => None,

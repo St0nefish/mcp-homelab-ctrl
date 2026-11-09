@@ -364,6 +364,7 @@ async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName])
         let target = Target {
             node,
             project: p.as_str(),
+            lan_ip: entry.lan_ip,
         };
         let mut findings = Vec::new();
         for src in STANDARDS_SOURCES {

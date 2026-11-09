@@ -2,7 +2,10 @@
 //! homelab's network model, nothing else. Each service joins the project's
 //! own internal network; a routed one also its `net-rp-<slug>` with the
 //! traefik labels; an egress one `net-internet` in mapping form with
-//! `gw_priority: -1`. No relative path, no published port. It passes the
+//! `gw_priority: -1`. Every service has `no-new-privileges`, a healthcheck
+//! (the caller's, or a disable with a comment saying none was given), its
+//! published ports on the node's `lan_ip`, and a tag other than `latest`
+//! commented with the caller's reason. No relative path. It passes the
 //! compose standards with no error finding (the test holds it to that).
 
 use std::fmt::Write as _;
@@ -22,8 +25,22 @@ pub const NET_INTERNET: &str = "net-internet";
 pub struct ScaffoldService {
     /// The compose service name (`[a-z0-9][a-z0-9_-]*`).
     pub name: String,
-    /// The image, a tag a major version pins (`nginx:1`).
+    /// The image: `:latest` (or no tag), or another tag with `pin_reason`.
+    /// A digest is refused.
     pub image: String,
+    /// Why the image's tag is not `latest`, written as a comment on the
+    /// `image:` line (one line, at most 200 characters). Required for any
+    /// other tag.
+    #[serde(default)]
+    pub pin_reason: Option<String>,
+    /// The healthcheck's command, run by the container's shell
+    /// (`CMD-SHELL`; one line, at most 512 characters). Without it the
+    /// healthcheck is disabled with a comment saying none was given.
+    #[serde(default)]
+    pub healthcheck: Option<String>,
+    /// Ports published on the node's `lan_ip` (the node needs one).
+    #[serde(default)]
+    pub publish: Vec<PublishPort>,
     /// Behind traefik, on the project's `net-rp-<slug>` (needs `route`).
     #[serde(default)]
     pub routed: bool,
@@ -33,6 +50,35 @@ pub struct ScaffoldService {
     /// The port traefik forwards to (routed services).
     #[serde(default)]
     pub port: Option<u16>,
+}
+
+/// One published port: `<lan_ip>:<host>:<container>`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub struct PublishPort {
+    /// The port on the node.
+    pub host: u16,
+    /// The port in the container.
+    pub container: u16,
+}
+
+/// The text the comment-borne fields may hold: one line, no control
+/// character, not blank, at most `max` bytes.
+fn one_line(what: &str, s: &str, max: usize) -> Result<()> {
+    let ok = !s.trim().is_empty() && s.len() <= max && !s.chars().any(char::is_control);
+    if ok {
+        Ok(())
+    } else {
+        Err(HlError::InvalidInput {
+            message: format!("{what} must be one non-blank line, at most {max} bytes"),
+        })
+    }
+}
+
+/// The tag of image reference `s` (`None`: no tag, so `latest`).
+fn tag_of(s: &str) -> Option<&str> {
+    let last = s.rsplit('/').next().unwrap_or(s);
+    last.split_once(':').map(|(_, t)| t)
 }
 
 fn plain(what: &str, s: &str) -> Result<()> {
@@ -65,13 +111,20 @@ fn image_ok(s: &str) -> Result<()> {
 }
 
 /// The compose file of project `project` with `services`, routed through
-/// `slug` when given.
+/// `slug` when given; ports are published on `lan_ip`.
 ///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`]: no service, a duplicate or bad name, a bad
-/// image, a routed service without a slug, a port on an unrouted one.
-pub fn compose(project: &str, slug: Option<&str>, services: &[ScaffoldService]) -> Result<String> {
+/// image, a digest, a tag other than `latest` without a reason, a bad
+/// reason or healthcheck, a routed service without a slug, a port on an
+/// unrouted one, a published port without a `lan_ip`.
+pub fn compose(
+    project: &str,
+    slug: Option<&str>,
+    lan_ip: Option<std::net::IpAddr>,
+    services: &[ScaffoldService],
+) -> Result<String> {
     if services.is_empty() {
         return Err(HlError::InvalidInput {
             message: "a scaffold needs at least one service".into(),
@@ -99,9 +152,68 @@ pub fn compose(project: &str, slug: Option<&str>, services: &[ScaffoldService]) 
                 message: format!("service {}: a port is for a routed service", s.name),
             });
         }
+        if s.image.contains('@') {
+            return Err(HlError::InvalidInput {
+                message: format!("service {}: a digest is refused; use :latest", s.name),
+            });
+        }
+        let pinned = tag_of(&s.image).is_some_and(|t| t != "latest");
+        let image_line = match (&s.pin_reason, pinned) {
+            (Some(r), _) => {
+                one_line("pin_reason", r, 200)?;
+                format!("    image: {}  # {r}", s.image)
+            }
+            (None, false) => format!("    image: {}", s.image),
+            (None, true) => {
+                return Err(HlError::InvalidInput {
+                    message: format!(
+                        "service {}: image {} is pinned; give pin_reason, or use :latest",
+                        s.name, s.image
+                    ),
+                });
+            }
+        };
+        let ip = match (s.publish.is_empty(), lan_ip) {
+            (true, _) => None,
+            (false, Some(ip)) => Some(ip),
+            (false, None) => {
+                return Err(HlError::InvalidInput {
+                    message: format!(
+                        "service {}: the node has no lan_ip in the inventory to publish on",
+                        s.name
+                    ),
+                });
+            }
+        };
         let _ = writeln!(out, "  {}:", s.name);
-        let _ = writeln!(out, "    image: {}", s.image);
+        let _ = writeln!(out, "{image_line}");
         let _ = writeln!(out, "    restart: unless-stopped");
+        let _ = writeln!(out, "    security_opt: [no-new-privileges:true]");
+        match &s.healthcheck {
+            Some(cmd) => {
+                one_line("healthcheck", cmd, 512)?;
+                let quoted = serde_json::to_string(cmd).unwrap_or_default();
+                let _ = writeln!(out, "    healthcheck:");
+                let _ = writeln!(out, "      test: [\"CMD-SHELL\", {quoted}]");
+                let _ = writeln!(out, "      interval: 30s");
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "    healthcheck: {{disable: true}}  # none given at create: add a check"
+                );
+            }
+        }
+        if let Some(ip) = ip {
+            let _ = writeln!(out, "    ports:");
+            for p in &s.publish {
+                let host = match ip {
+                    std::net::IpAddr::V6(v6) => format!("[{v6}]"),
+                    std::net::IpAddr::V4(v4) => v4.to_string(),
+                };
+                let _ = writeln!(out, "      - \"{host}:{}:{}\"", p.host, p.container);
+            }
+        }
         let _ = writeln!(out, "    networks:");
         let _ = writeln!(out, "      {own}: {{}}");
         if s.routed
@@ -157,6 +269,9 @@ mod tests {
         ScaffoldService {
             name: name.into(),
             image: "nginx:1".into(),
+            pin_reason: Some("major pin".into()),
+            healthcheck: None,
+            publish: vec![],
             routed,
             egress,
             port: routed.then_some(80),
@@ -179,56 +294,77 @@ mod tests {
             render: serde_json::to_value(yaml).unwrap(),
             omitted: vec![],
             networks: Default::default(),
+            image_healthchecks: Default::default(),
         }
     }
 
     #[test]
     fn the_scaffold_passes_the_compose_standards() {
         let cfg = crate::lifecycle::testing::standards();
-        let text = compose(
-            "app",
-            Some("app"),
-            &[svc("web", true, false), svc("worker", false, true)],
-        )
-        .unwrap();
+        let mut web = svc("web", true, false);
+        web.healthcheck = Some("wget -qO- http://127.0.0.1/ \"x\" || exit 1".into());
+        web.publish = vec![PublishPort {
+            host: 8080,
+            container: 80,
+        }];
+        let mut worker = svc("worker", false, true);
+        worker.image = "busybox".into();
+        worker.pin_reason = None;
+        let lan: std::net::IpAddr = "192.168.1.10".parse().unwrap();
+        let text = compose("app", Some("app"), Some(lan), &[web, worker]).unwrap();
         let findings = crate::standards::check(
             &cfg,
             Target {
                 node: "box4",
                 project: "app",
+                lan_ip: Some(lan),
             },
             &sources(&text),
             &[],
         );
         let errors: Vec<String> = findings
             .iter()
-            .filter(|f| f.severity == Severity::Error)
+            .filter(|f| {
+                f.severity == Severity::Error || f.rule == crate::standards::Rule::PortBindAddress
+            })
             .map(crate::standards::Finding::line_text)
             .collect();
         assert!(errors.is_empty(), "{text}\n{errors:#?}");
         assert!(text.contains("traefik.docker.network: net-rp-app"));
         assert!(text.contains("      net-internet:\n        gw_priority: -1\n"));
         assert!(!text.contains("./"));
+        assert!(text.contains("    image: nginx:1  # major pin\n"));
+        assert!(text.contains("      - \"192.168.1.10:8080:80\"\n"));
+        assert!(text.contains("healthcheck: {disable: true}  # "));
     }
 
     #[test]
     fn bad_scaffolds_are_refused() {
-        assert!(compose("app", None, &[]).is_err());
-        assert!(compose("app", None, &[svc("web", true, false)]).is_err());
-        assert!(
-            compose(
-                "app",
-                None,
-                &[svc("web", false, false), svc("web", false, false)]
-            )
-            .is_err()
-        );
+        let c = |svcs: &[ScaffoldService]| compose("app", None, None, svcs);
+        assert!(c(&[]).is_err());
+        assert!(c(&[svc("web", true, false)]).is_err());
+        assert!(c(&[svc("web", false, false), svc("web", false, false)]).is_err());
         let mut s = svc("web", false, false);
         s.port = Some(80);
-        assert!(compose("app", None, &[s]).is_err());
+        assert!(c(&[s]).is_err());
         let mut s = svc("web", false, false);
         s.image = "x y".into();
-        assert!(compose("app", None, &[s]).is_err());
-        assert!(compose("app", None, &[svc("Web", false, false)]).is_err());
+        assert!(c(&[s]).is_err());
+        assert!(c(&[svc("Web", false, false)]).is_err());
+        let mut s = svc("web", false, false);
+        s.pin_reason = None;
+        assert!(c(&[s]).is_err(), "a pinned tag needs a reason");
+        let mut s = svc("web", false, false);
+        s.image = "nginx@sha256:abc".into();
+        assert!(c(&[s]).is_err(), "a digest");
+        let mut s = svc("web", false, false);
+        s.pin_reason = Some("two\nlines".into());
+        assert!(c(&[s]).is_err());
+        let mut s = svc("web", false, false);
+        s.publish = vec![PublishPort {
+            host: 80,
+            container: 80,
+        }];
+        assert!(c(&[s]).is_err(), "no lan_ip to publish on");
     }
 }

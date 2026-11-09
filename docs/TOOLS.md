@@ -5894,7 +5894,8 @@ derives from the directory); `owner?`, `group?`, `mode?` (of the project
 directory, as `homelab_dataset_create`); `props?` (properties beyond the
 node's configured ones); `route?: {slug?}` (slug default the project's
 name, at most 16 characters); `scaffold?: {services: [{name, image,
-routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`.
+pin_reason?, healthcheck?, publish?: [{host, container}], routed?,
+egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`.
 
 The node needs exactly one projects root, mounted from a ZFS dataset
 (else `invalid_input`; a node without ZFS is `unsupported`). The node's
@@ -5913,9 +5914,14 @@ path; another content is `denied`, rule `lifecycle:file_differs`);
 (`compose.yaml`: `name: <project>`, each service on `net-<project>`
 (`internal: true`), a routed one also on `net-rp-<slug>` with
 `traefik.enable`, `traefik.docker.network` and the loadbalancer port, an
-egress one on `net-internet` in mapping form with `gw_priority: -1`; no
-relative path, no published port; it passes `homelab_compose_standards`
-with no error finding). The scaffold is rendered for the caller once
+egress one on `net-internet` in mapping form with `gw_priority: -1`;
+every service with `security_opt: [no-new-privileges:true]`; a
+`healthcheck` running `healthcheck` (`CMD-SHELL`), else `healthcheck:
+{disable: true}` with a comment saying none was given; `publish` ports as
+`"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
+image tag other than `latest` with `pin_reason` as the comment on its
+line (required for such a tag; a digest is refused); no relative path; it
+passes `homelab_compose_standards` with no error finding). The scaffold is rendered for the caller once
 written; a grant's render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
@@ -5934,7 +5940,8 @@ contents and the first `up`, DNS and authentication rules.
 
 **CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
 [--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
-[,egress][,port=N]]... [--preflight] [--reason R] [--no-changelog]`.
+[,egress][,port=N][,publish=H:C]...]... [--pin service=reason]...
+[--health service=command]... [--preflight] [--reason R] [--no-changelog]`.
 
 ### `homelab_project_teardown`
 

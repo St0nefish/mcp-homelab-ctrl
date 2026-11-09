@@ -136,6 +136,7 @@ async fn added_findings(
     let target = Target {
         node,
         project: resolved.project.as_ref().map_or("", ProjectName::as_str),
+        lan_ip: ctx.inv.get(node).and_then(|e| e.lan_ip),
     };
     let report = |text: String| async move {
         let check = crate::files::validate::validate_compose_shared(
