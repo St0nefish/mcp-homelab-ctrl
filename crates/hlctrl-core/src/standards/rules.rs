@@ -66,6 +66,9 @@ struct Ctx<'a> {
     /// Each network's definition the sources carry (live, or declared by
     /// its owner project), by docker name.
     networks: &'a [NamedNetwork],
+    /// Each image's own HEALTHCHECK, as the helper read it.
+    image_healthchecks:
+        &'a std::collections::BTreeMap<String, hlctrl_priv::proto::docker_ops::ImageHealthcheck>,
     items: &'a [RenderItem],
     out: Vec<Finding>,
 }
@@ -92,6 +95,7 @@ pub fn all(
             .collect(),
         render: &sources.render,
         networks: &sources.networks,
+        image_healthchecks: &sources.image_healthchecks,
         items,
         out: Vec::new(),
     };
@@ -185,6 +189,7 @@ impl Ctx<'_> {
             excepted: None,
             kind: super::FindingKind::File,
             gw: None,
+            suggestion: None,
         });
     }
 
@@ -241,6 +246,7 @@ fn base_path_env(ctx: &mut Ctx<'_>) {
         excepted: None,
         kind: super::FindingKind::File,
         gw: None,
+        suggestion: None,
     });
 }
 
@@ -756,17 +762,6 @@ fn root_user(user: &str) -> bool {
     u.is_empty() || u == "0" || u == "root"
 }
 
-/// A tag pinned past the major (`1.2`, `v1.2.3`, `1.2-alpine`).
-fn full_version(tag: &str) -> bool {
-    let t = tag.strip_prefix('v').unwrap_or(tag);
-    let mut parts = t.splitn(3, |c: char| !c.is_ascii_digit());
-    let major = parts.next().unwrap_or("");
-    !major.is_empty() && t[major.len()..].starts_with('.') && {
-        let rest = &t[major.len() + 1..];
-        rest.starts_with(|c: char| c.is_ascii_digit())
-    }
-}
-
 fn services(ctx: &mut Ctx<'_>) {
     let Some(services) = ctx
         .render
@@ -849,6 +844,10 @@ fn services(ctx: &mut Ctx<'_>) {
         reverse_proxy(ctx, svc, def, &names, &nets);
         socket(ctx, svc, def);
         image(ctx, svc, def);
+        ports(ctx, svc, def);
+        no_new_privileges(ctx, svc, def);
+        capabilities(ctx, svc, def);
+        healthcheck(ctx, svc, def);
     }
 }
 
@@ -1232,22 +1231,412 @@ fn image(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
         return;
     }
     let slash = image.rfind('/').map_or(0, |i| i + 1);
-    if let Some((_, tag)) = image[slash..].split_once(':')
-        && full_version(tag)
+    let Some((_, tag)) = image[slash..].split_once(':') else {
+        return;
+    };
+    if tag == "latest" || ctx.commented(loc) {
+        return;
+    }
+    ctx.push(
+        Rule::ImagePin,
+        Some(svc),
+        loc,
+        format!("image {image} is pinned to {tag:?} with no comment saying why"),
+        format!(
+            "use {repo}:latest, or keep the pin and say why on the image line: \
+             `image: {image}  # <why this tag>`"
+        ),
+    );
+}
+
+// ---- ports, privileges, capabilities, healthcheck -------------------------------
+
+/// Whether `ip` (as written or rendered) listens on every interface.
+fn every_interface(ip: &str) -> bool {
+    matches!(ip, "" | "0.0.0.0" | "::" | "[::]")
+}
+
+/// The host address of a short-form port (`[ip:]host:container[/proto]`,
+/// `${VAR}` and `[v6]` kept whole), `None` when it names none.
+fn short_port_ip(v: &str) -> Option<String> {
+    let v = v.split('/').next().unwrap_or(v);
+    if let Some(rest) = v.strip_prefix('[') {
+        return rest.split_once(']').map(|(ip, _)| ip.to_string());
+    }
+    let mut parts = Vec::new();
+    let mut depth = 0usize;
+    let mut start = 0;
+    let b = v.as_bytes();
+    for (i, c) in v.char_indices() {
+        match c {
+            '{' if i > 0 && b[i - 1] == b'$' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => {
+                parts.push(&v[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    parts.push(&v[start..]);
+    (parts.len() >= 3).then(|| parts[..parts.len() - 2].join(":"))
+}
+
+/// The container port of a short-form port, as written.
+fn short_port_target(v: &str) -> String {
+    let v = v.split('/').next().unwrap_or(v);
+    v.rsplit(':').next().unwrap_or(v).to_string()
+}
+
+/// Rule 2: each published port names the interface it listens on.
+fn ports(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    // Host networking publishes nothing, and a shared namespace's ports are
+    // the other container's.
+    if def
+        .get("network_mode")
+        .and_then(Value::as_str)
+        .is_some_and(|m| m == "host" || m == "none" || m.contains(':'))
     {
-        let major = tag
-            .strip_prefix('v')
-            .unwrap_or(tag)
-            .split('.')
-            .next()
-            .unwrap_or("");
+        return;
+    }
+    let rendered: Vec<Value> = def
+        .get("ports")
+        .and_then(Value::as_array)
+        .cloned()
+        .unwrap_or_default();
+    let raw: Vec<(usize, Node)> = raw_service(ctx, svc)
+        .and_then(|(file, s)| s.get("ports").map(|p| (file, p.items().to_vec())))
+        .map(|(file, items)| items.into_iter().map(|n| (file, n)).collect())
+        .unwrap_or_default();
+    // (where, as written, the rendered host address, its target)
+    let mut entries: Vec<(Option<Loc>, String, Option<String>, String)> = Vec::new();
+    if raw.is_empty() {
+        for r in &rendered {
+            let target = r.get("target").map(ToString::to_string).unwrap_or_default();
+            let ip = r
+                .get("host_ip")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            entries.push((
+                ctx.locate(&[Key("services"), Key(svc), Key("ports")]),
+                format!(
+                    "{}:{target}",
+                    r.get("published")
+                        .map(ToString::to_string)
+                        .unwrap_or_default()
+                ),
+                Some(ip),
+                target,
+            ));
+        }
+    }
+    for (i, (file, n)) in raw.iter().enumerate() {
+        let loc = Some(Loc {
+            file: *file,
+            line: n.line(),
+        });
+        let (written, ip, target) = match n {
+            Node::Map { .. } => (
+                format!(
+                    "target {}",
+                    n.get("target").and_then(Node::as_str).unwrap_or("?")
+                ),
+                n.get("host_ip").and_then(Node::as_str).map(str::to_string),
+                n.get("target")
+                    .and_then(Node::as_str)
+                    .unwrap_or("")
+                    .to_string(),
+            ),
+            n => {
+                let v = n.as_str().unwrap_or("").to_string();
+                (v.clone(), short_port_ip(&v), short_port_target(&v))
+            }
+        };
+        // A variable is what compose rendered it to: the same entry when
+        // the counts agree, else the rendered entry with that target.
+        let resolved = match &ip {
+            Some(ip) if ip.contains('$') => {
+                let same = if rendered.len() == raw.len() {
+                    rendered.get(i)
+                } else {
+                    rendered.iter().find(|r| {
+                        r.get("target")
+                            .map(|t| t.to_string().trim_matches('"').to_string())
+                            == Some(target.clone())
+                    })
+                };
+                same.map(|r| {
+                    r.get("host_ip")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string()
+                })
+            }
+            Some(ip) => Some(ip.clone()),
+            None => Some(String::new()),
+        };
+        entries.push((loc, written, resolved, target));
+    }
+    let lan = ctx.target.lan_ip;
+    let lan_text = lan.map_or_else(|| "<the node's LAN address>".to_string(), |a| a.to_string());
+    for (loc, written, ip, target) in entries {
+        let Some(ip) = ip else { continue };
+        if ctx.commented(loc) {
+            continue;
+        }
+        if every_interface(&ip) {
+            let host = written
+                .rsplit_once(':')
+                .map_or(written.as_str(), |(h, _)| h)
+                .rsplit(':')
+                .next()
+                .unwrap_or("")
+                .to_string();
+            ctx.push(
+                Rule::PortBind,
+                Some(svc),
+                loc,
+                format!("service {svc} publishes {written:?} on every interface"),
+                format!(
+                    "bind it to the node's LAN address (`- \"{lan_text}:{host}:{target}\"`, or \
+                     `${{LAN_IP}}` from .env), or say on the line why it listens everywhere"
+                ),
+            );
+            continue;
+        }
+        let Ok(addr) = ip.trim_matches(['[', ']']).parse::<std::net::IpAddr>() else {
+            continue;
+        };
+        if addr.is_loopback() || Some(addr) == lan {
+            continue;
+        }
+        if lan.is_some() {
+            ctx.push(
+                Rule::PortBindAddress,
+                Some(svc),
+                loc,
+                format!(
+                    "service {svc} publishes {written:?} on {addr}, not the node's LAN \
+                     address {lan_text}"
+                ),
+                format!("bind it to {lan_text}, or say on the line why it listens on {addr}"),
+            );
+        }
+    }
+}
+
+/// The value of a `no-new-privileges` entry of `security_opt` (`:true`,
+/// `=true`, bare: true), `None` for another option.
+fn no_new_privileges_value(opt: &str) -> Option<bool> {
+    let rest = opt.strip_prefix("no-new-privileges")?;
+    match rest {
+        "" => Some(true),
+        _ => {
+            let v = rest.strip_prefix([':', '='])?;
+            Some(!v.eq_ignore_ascii_case("false"))
+        }
+    }
+}
+
+/// Rule 3: `no-new-privileges` is explicit.
+fn no_new_privileges(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    let opts = args(def.get("security_opt"));
+    let found = opts.iter().find_map(|o| no_new_privileges_value(o));
+    match found {
+        Some(true) => {}
+        Some(false) => {
+            let loc = ctx.locate(&[
+                Key("services"),
+                Key(svc),
+                Key("security_opt"),
+                Key("no-new-privileges"),
+            ]);
+            if !ctx.commented(loc) {
+                ctx.push(
+                    Rule::NoNewPrivileges,
+                    Some(svc),
+                    loc,
+                    format!("service {svc} sets no-new-privileges:false with no comment"),
+                    "say on the line why it may gain privileges, or set \
+                     `no-new-privileges:true`"
+                        .into(),
+                );
+            }
+        }
+        None => {
+            let loc = ctx
+                .locate_full(&[Key("services"), Key(svc), Key("security_opt")])
+                .or_else(|| ctx.locate(&[Key("services"), Key(svc)]));
+            ctx.push(
+                Rule::NoNewPrivileges,
+                Some(svc),
+                loc,
+                format!("service {svc} does not set no-new-privileges"),
+                "add `security_opt: [no-new-privileges:true]` (or `:false` with a comment \
+                 saying why)"
+                    .into(),
+            );
+        }
+    }
+}
+
+/// The capabilities a `cap_add` reason does not excuse.
+const DANGEROUS_CAPS: &[&str] = &["SYS_ADMIN", "NET_ADMIN", "SYS_PTRACE"];
+
+/// Rule 4: every `cap_add` entry says why; the dangerous ones are named
+/// anyway; `privileged` is named (a tenant is refused it by the compose
+/// check, not here).
+fn capabilities(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    for cap in args(def.get("cap_add")) {
+        let name = cap
+            .strip_prefix("CAP_")
+            .unwrap_or(&cap)
+            .to_ascii_uppercase();
+        let path = [Key("services"), Key(svc), Key("cap_add")];
+        let loc = ctx
+            .locate_full(&[path[0], path[1], path[2], Key(&cap)])
+            .or_else(|| ctx.locate_full(&[path[0], path[1], path[2], Key(&name)]))
+            .or_else(|| {
+                let alt = format!("CAP_{name}");
+                ctx.locate_full(&[path[0], path[1], path[2], Key(&alt)])
+            })
+            .or_else(|| ctx.locate(&path));
+        if !ctx.commented(loc) {
+            ctx.push(
+                Rule::CapAddReason,
+                Some(svc),
+                loc,
+                format!("service {svc} adds capability {cap} with no comment saying why"),
+                format!("say on the line why it needs it: `- {cap}  # <why>`, or drop it"),
+            );
+        }
+        if DANGEROUS_CAPS.contains(&name.as_str()) {
+            ctx.push(
+                Rule::CapAddDangerous,
+                Some(svc),
+                loc,
+                format!("service {svc} adds {name}, which comes close to root on the host"),
+                format!("drop {name} if a narrower capability (or a device) will do"),
+            );
+        }
+    }
+    if bool_at(def, "privileged") {
+        let loc = ctx.locate(&[Key("services"), Key(svc), Key("privileged")]);
         ctx.push(
-            Rule::ImageVersionPin,
+            Rule::Privileged,
             Some(svc),
             loc,
-            format!("image {image} is pinned to a full version"),
-            format!("use {repo}:latest, or the major pin {repo}:{major} where a major update can break it"),
+            format!(
+                "service {svc} is privileged: root on the host (a tenant is refused it by the \
+                 compose check unless its baseline or grant holds it)"
+            ),
+            "drop `privileged: true` for the capabilities and devices it needs".into(),
         );
+    }
+}
+
+/// A duration in nanoseconds as compose writes one (`30s`, `1m30s`).
+fn duration(ns: i64) -> String {
+    let secs = ns / 1_000_000_000;
+    let ms = (ns / 1_000_000) % 1000;
+    let (m, s) = (secs / 60, secs % 60);
+    let mut out = String::new();
+    if m > 0 {
+        out.push_str(&format!("{m}m"));
+    }
+    if s > 0 || (m == 0 && ms == 0) {
+        out.push_str(&format!("{s}s"));
+    }
+    if ms > 0 {
+        out.push_str(&format!("{ms}ms"));
+    }
+    out
+}
+
+/// `h` as the service's `healthcheck:` block, at `indent`.
+fn healthcheck_yaml(indent: &str, h: &hlctrl_priv::proto::docker_ops::ImageHealthcheck) -> String {
+    let test = serde_json::to_string(&h.test).unwrap_or_default();
+    let mut out = format!("{indent}healthcheck:\n{indent}  test: {test}\n");
+    for (k, v) in [
+        ("interval", h.interval),
+        ("timeout", h.timeout),
+        ("start_period", h.start_period),
+    ] {
+        if v > 0 {
+            out.push_str(&format!("{indent}  {k}: {}\n", duration(v)));
+        }
+    }
+    if h.retries > 0 {
+        out.push_str(&format!("{indent}  retries: {}\n", h.retries));
+    }
+    out
+}
+
+/// Rule 5: a healthcheck of the service's own, or one disabled with a
+/// comment. An image's HEALTHCHECK does not count; it is the suggestion.
+fn healthcheck(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    let hc = def.get("healthcheck");
+    let disabled = hc.is_some_and(|h| {
+        bool_at(h, "disable")
+            || h.get("test")
+                .and_then(Value::as_array)
+                .and_then(|t| t.first())
+                .and_then(Value::as_str)
+                == Some("NONE")
+    });
+    if disabled {
+        let loc = ctx
+            .locate_full(&[
+                Key("services"),
+                Key(svc),
+                Key("healthcheck"),
+                Key("disable"),
+            ])
+            .or_else(|| ctx.locate(&[Key("services"), Key(svc), Key("healthcheck")]));
+        if !ctx.commented(loc) {
+            ctx.push(
+                Rule::Healthcheck,
+                Some(svc),
+                loc,
+                format!("service {svc} disables its healthcheck with no comment saying why"),
+                "say on the line why it has none: `disable: true  # <why>`, or give it a \
+                 `test`"
+                    .into(),
+            );
+        }
+        return;
+    }
+    if hc.and_then(|h| h.get("test")).is_some() {
+        return;
+    }
+    let loc = ctx.locate(&[Key("services"), Key(svc)]);
+    let indent = loc
+        .map(|l| format!("{}  ", indent_of(ctx, l.file, l.line)))
+        .unwrap_or_else(|| "    ".into());
+    let suggestion = def
+        .get("image")
+        .and_then(Value::as_str)
+        .and_then(|i| ctx.image_healthchecks.get(i))
+        .map(|h| healthcheck_yaml(&indent, h));
+    let fix = if suggestion.is_some() {
+        "add the service's own healthcheck: the image's HEALTHCHECK is in `suggestion`, or \
+         `healthcheck: {disable: true}` with a comment saying why"
+            .to_string()
+    } else {
+        "add a `healthcheck:` with a `test`, or `healthcheck: {disable: true}` with a comment \
+         saying why"
+            .to_string()
+    };
+    ctx.push(
+        Rule::Healthcheck,
+        Some(svc),
+        loc,
+        format!("service {svc} has no healthcheck of its own"),
+        fix,
+    );
+    if let Some(f) = ctx.out.last_mut() {
+        f.suggestion = suggestion;
     }
 }
 
@@ -1275,12 +1664,6 @@ mod unit {
 
     #[test]
     fn versions_and_users() {
-        for t in ["1.2", "v1.2.3", "1.27-alpine", "2.4.1"] {
-            assert!(full_version(t), "{t}");
-        }
-        for t in ["1", "latest", "v2", "alpine", "1-alpine", "1.x"] {
-            assert!(!full_version(t), "{t}");
-        }
         assert!(root_user("0:0"));
         assert!(root_user("root"));
         assert!(!root_user("65534:999"));

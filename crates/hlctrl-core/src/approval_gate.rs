@@ -232,6 +232,7 @@ impl<'a> WriteGate<'a> {
         &self,
         runner: &dyn crate::ssh::SshRunner,
         resolved: &ResolvedFile,
+        lan_ip: Option<std::net::IpAddr>,
         check: &RenderCheck,
     ) -> Result<Option<StandardsReport>> {
         let Some(project) = resolved.project.as_ref() else {
@@ -259,6 +260,7 @@ impl<'a> WriteGate<'a> {
             crate::standards::Target {
                 node: &resolved.node,
                 project: project.as_str(),
+                lan_ip,
             },
             &check,
         )?;
