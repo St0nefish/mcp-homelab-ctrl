@@ -8431,6 +8431,62 @@
               "type": "string"
             },
             "type": "array"
+          },
+          "standards": {
+            "properties": {
+              "files": {
+                "items": {
+                  "properties": {
+                    "base_path": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "base_path_unresolved": {
+                      "type": [
+                        "string",
+                        "null"
+                      ]
+                    },
+                    "included": {
+                      "type": "boolean"
+                    },
+                    "path": {
+                      "type": "string"
+                    },
+                    "text": {
+                      "type": "string"
+                    }
+                  },
+                  "required": [
+                    "path",
+                    "text"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
+              "omitted": {
+                "items": {
+                  "type": "string"
+                },
+                "type": "array"
+              },
+              "project_dir": {
+                "type": "string"
+              },
+              "render": {}
+            },
+            "required": [
+              "files",
+              "project_dir",
+              "render"
+            ],
+            "type": [
+              "object",
+              "null"
+            ]
           }
         },
         "required": [

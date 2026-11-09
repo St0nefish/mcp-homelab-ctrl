@@ -1757,7 +1757,78 @@ pub struct ConfigReport {
     /// `error`, the paths and the items. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// What the controller's compose standards checks read
+    /// (`hlctrl_core::standards`): the raw compose files and the render.
+    /// Omitted when the project did not render, and by a helper that
+    /// predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standards: Option<StandardsSources>,
 }
+
+/// The sources of a project's compose standards check: what a render no
+/// longer shows (relative paths as written, the list or mapping form of a
+/// network attachment, comments, line numbers) comes from the raw files, and
+/// what compose decided (merged `extends`, interpolated values, the implicit
+/// `default` network) from the render. Known secret values are scrubbed
+/// from both, as from the rest of the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsSources {
+    /// The project directory, absolute.
+    pub project_dir: String,
+    /// Every compose file compose reads for the project, the `-f` files
+    /// first (a candidate in place of its file), then each file reached
+    /// through `include` or `extends` inside the project directory.
+    pub files: Vec<StandardsFile>,
+    /// The project's render (`docker compose config --format json`, every
+    /// profile enabled), cut to the keys the standards read
+    /// ([`STANDARDS_SERVICE_KEYS`]): no environment.
+    pub render: serde_json::Value,
+    /// Files left out of `files` because the sources would exceed
+    /// [`STANDARDS_SOURCES_MAX`] bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+}
+
+/// One raw compose file of [`StandardsSources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsFile {
+    /// Absolute.
+    pub path: String,
+    pub text: String,
+    /// Reached through an `include` (directly, or through a file that was).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub included: bool,
+    /// `${PROJECT_BASE_PATH}` as compose resolves it in this file: from
+    /// the project's `.env`, and in an included file the including file's
+    /// value first. `None` when no env file sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    /// Why `${PROJECT_BASE_PATH}` could not be resolved here, when an env
+    /// file might set it but the helper could not read it as compose would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path_unresolved: Option<String>,
+}
+
+/// The service keys a [`StandardsSources::render`] keeps.
+pub const STANDARDS_SERVICE_KEYS: &[&str] = &[
+    "image",
+    "build",
+    "networks",
+    "network_mode",
+    "labels",
+    "volumes",
+    "user",
+    "read_only",
+    "cap_drop",
+    "command",
+    "entrypoint",
+    "env_file",
+];
+
+/// The most bytes of raw file text a [`StandardsSources`] carries.
+pub const STANDARDS_SOURCES_MAX: usize = 4 * 1024 * 1024;
 
 /// `services` and every service they depend on in `depends_on` (each
 /// service's dependencies, [`ConfigReport::depends_on`]), transitively: what

@@ -211,8 +211,35 @@ fn scrub_report(set: &Arc<SecretSet>, mut report: ConfigReport) -> ConfigReport 
     for i in &mut report.items {
         i.item.for_each_text(|s| set.scrub_in_place(s));
     }
+    if let Some(st) = &mut report.standards {
+        for f in &mut st.files {
+            set.scrub_in_place(&mut f.text);
+            if let Some(b) = &mut f.base_path {
+                set.scrub_in_place(b);
+            }
+        }
+        scrub_value(set, &mut st.render);
+    }
     report.redactions = set.redactions();
     report
+}
+
+/// Every string of `v` (keys included) with `set` scrubbed out.
+fn scrub_value(set: &Arc<SecretSet>, v: &mut serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::String(s) => set.scrub_in_place(s),
+        Value::Array(a) => a.iter_mut().for_each(|v| scrub_value(set, v)),
+        Value::Object(m) => {
+            let old = std::mem::take(m);
+            for (mut k, mut v) in old {
+                set.scrub_in_place(&mut k);
+                scrub_value(set, &mut v);
+                m.insert(k, v);
+            }
+        }
+        _ => {}
+    }
 }
 
 fn discover(rt: &Runtime, p: &DiscoverParams) -> Result<DiscoverResult, HelperError> {
@@ -368,6 +395,7 @@ fn config(
         baseline: unjudged,
         depends_on: BTreeMap::new(),
         redactions: 0,
+        standards: None,
     };
     if pre.refused() {
         let error = pre.yaml_error.clone().unwrap_or_else(|| {
@@ -404,6 +432,11 @@ fn config(
         Ok(r) => r,
         Err(stderr) => return Ok(unrendered(stderr, pre)),
     };
+    let standards = compose::standards::sources(
+        &o,
+        candidate.as_ref().map(|(f, b)| (f, b.as_slice())),
+        &rendered,
+    )?;
     // A report runs nothing and pulls nothing: each image a run would pin is
     // judged as pinned from its name (`compose::image`).
     let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
@@ -465,6 +498,7 @@ fn config(
         baseline: source,
         depends_on: compose::dependency_edges(&rendered)?,
         redactions: 0,
+        standards: Some(standards),
     })
 }
 
