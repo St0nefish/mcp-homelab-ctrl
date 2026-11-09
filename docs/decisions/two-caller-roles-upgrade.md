@@ -882,9 +882,10 @@ comment), and `image_pin` (any tag but `latest` carries a comment), which replac
 `image_version_pin`. `include:` paths count as `paths_relative` like every other path.
 
 **Inventory.** `nodes.yaml` gains an optional `lan_ip` per node (validated as an address, no
-default): what `port_bind_address` compares a published port's address with. Add it for
-charlie, alpha and delta (each node's LAN address; not in the audit, for the owner to fill
-in). Without it, only ports on every interface are found.
+default): what `port_bind_address` compares a published port's address with. Add it per
+node: charlie `198.18.2.20` and alpha `198.18.2.10` (from the owner's standards handoff of
+2026-11-09); delta's is for the owner to fill in. Without it, only ports on every interface
+are found.
 
 **Exceptions** (`server.yaml` `standards.exceptions`), from the owner's list of
 2026-11-09. Project names are the owner's; `<...>` is for the owner to fill in:
@@ -955,4 +956,3 @@ homelab-ctrl-config `nodes/charlie/policy.yaml` (the tools never write that repo
 - the bind profiles `kopia-sources` and `kopia-repo` (`/bulk/backup/kopia`, `/tmp/kopia`)
   and the image grant `kopia/kopia` go with the A.1 rewrite, which deletes the whole
   `bind:` and `compose.grants` sections on charlie: nothing extra to do for them.
-
