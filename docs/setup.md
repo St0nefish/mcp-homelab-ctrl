@@ -151,7 +151,7 @@ roots:
   srv: {path: /srv, projects: true}   # compose projects live in /srv/<project>/
   # media: {path: /tank/media, projects: false}   # a data location containers bind
 fs:
-  allow_paths: ["/srv/**"]            # where writes inside the roots may land
+  allow_paths: ["/srv/**"]            # where writes inside the roots land unasked
 ```
 
 **Declare every data location your containers bind as a root with `projects: false`**:
@@ -169,17 +169,22 @@ project directories that services mount. A bind whose source lies outside every 
   data root it is seeded at the tenant's first run and survives such a change; a new one
   still needs the grant's `binds` allowance.
 
-A data root gives nothing else: it is no project, it gives no tenant a path, and the file
-tools write in it only where `fs.allow_paths` says. Roots may not overlap: a data location
+A data root gives nothing else: it is no project and it gives no tenant a path. The file
+tools write in it unasked where `fs.allow_paths` covers it; an admin's write anywhere else
+in it asks for approval (trigger `write_unlisted_path`), and a tenant's is refused. Roots
+may not overlap: a data location
 that contains an existing root (or lies inside one) is refused at load
 (`PolicyError::RootsOverlap`), so merge the two into one root or declare the data
 location's other subdirectories as separate roots.
 
-`fs.allow_paths` (each entry at or beneath a root) is default-deny for writes inside the
-roots, for every caller, and for a tenant's reads too. An admin's read inside a root needs no
-entry (only `fs.block_paths` and the floor refuse it), and an admin's path outside every root
-needs none either: a write there asks for approval (trigger `write_outside_roots`), refused
-only by the floor and `fs.block_paths`. A tenant never reaches a path outside the roots.
+`fs.allow_paths` (each entry at or beneath a root) is default-deny for a tenant's writes
+and reads inside the roots. An admin needs no entry: a read inside a root is refused only
+by `fs.block_paths` and the floor, and a write of a path no entry covers, inside a root (a
+data root with no entry, say) or outside every root, asks for approval (trigger
+`write_unlisted_path`), refused only by the floor, `fs.block_paths` and the project rules.
+A write under an entry does not ask. `homelab_secret_wire` and the secret tools ask no
+such question, so they need an entry for an admin too. A tenant never reaches a path
+outside the roots.
 
 Node policy holds the node's own facts and the floor every caller shares, nothing per
 caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/schema.rs`):
@@ -189,7 +194,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `version` | must be `1` |
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind |
-| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, no write lands in a root and a tenant reads nothing there |
+| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks |
 | `compose.pull_budget_secs` | longest all image pulls of one compose operation may take together; absent, 15 minutes; 1 to 7200 |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
@@ -258,7 +263,7 @@ approval:
     elicitation_max_lines: 3   # lines the client's elicitation dialog shows
   tools: {}                    # tool -> always | dynamic | never, over the compiled-in table
   triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
-             write_outside_roots: ask, exec_privileged: ask, self_target: ask,
+             write_unlisted_path: ask, exec_privileged: ask, self_target: ask,
              root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
 ```
 
@@ -284,8 +289,9 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
 - `exec_privileged` asks before `homelab_docker_exec` into, and `homelab_compose_run` of, a
   privileged container, and `self_target` before a call on the server's own project (Stage
   3.3).
-- `write_outside_roots`: `ask` before an admin's write of an absolute path outside every
-  policy root (a host file such as `/etc/nginx/nginx.conf`).
+- `write_unlisted_path`: `ask` before an admin's file-tool write of a path no
+  `fs.allow_paths` entry covers: a host file outside every policy root (such as
+  `/etc/nginx/nginx.conf`), or a file in a root the entries leave out (a data root).
 - `root_itself`: `ask` before an admin's `homelab_file_attrs` on a policy root itself.
 - `secret_delete`: `ask` before every admin `homelab_secret_delete`.
 - `dataset_props`: `ask` (the default) before an admin's `homelab_dataset_create` that gives
@@ -294,7 +300,7 @@ baseline (what earlier admin runs and approvals recorded on the node), not admit
   ordinary properties never asks.
 
 A call asks at most once: every reason it needs (the tool's `always` mode, `self_target`,
-`exec_privileged`, `write_outside_roots`, `root_itself`, `dataset_props`, new compose items) is gathered and
+`exec_privileged`, `write_unlisted_path`, `root_itself`, `dataset_props`, new compose items) is gathered and
 listed in one prompt, and the tools whose calls can find such a reason of their own are not
 advertised with the approval flag, so Claude Code never asks on the flag beside the server.
 What is approved is added to the project's baseline, so it asks once. A write to a file

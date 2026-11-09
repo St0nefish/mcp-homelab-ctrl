@@ -187,12 +187,14 @@ and disagree resolve to `required`.
     directory). `self_target`: a call on the
     server's own compose project asks (§Configuration, *Self identity*,
     which also lists what stays refused). `root_itself`:
-    `homelab_file_attrs` on a policy root itself asks. `write_outside_roots`:
+    `homelab_file_attrs` on a policy root itself asks. `write_unlisted_path`:
     a file tool's write, edit, attrs, remove, directory create or remove, or
-    rename of an absolute path outside every policy root (§File tools,
-    *Addressing*) asks, once per call for every such path (reason kind
-    `write_outside_roots`, one per path; target `{node, paths}`); a read or
-    listing never does. `secret_delete`: every `homelab_secret_delete` asks
+    rename of a path no `fs.allow_paths` entry covers, by any address (an
+    absolute path outside every policy root, §File tools, *Addressing*, or a
+    path in a root the entries leave out, such as a `projects: false` data
+    root), asks, once per call for every such path (reason kind
+    `write_unlisted_path`, one per path; target `{node, paths}`); a read or
+    listing never does, and a write under an `allow_paths` entry never does. `secret_delete`: every `homelab_secret_delete` asks
     (reason kind `secret_delete`, naming the project and the secret, with
     `(key K)` for one key; target `{node, project, name, key?}`): the value is
     gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
@@ -206,7 +208,7 @@ and disagree resolve to `required`.
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **One call, one prompt.** A call gathers every reason it needs (the
     tool's `always` mode, `self_target`, `exec_privileged`,
-    `write_outside_roots`, `root_itself`, `secret_delete`, `dataset_props`, a
+    `write_unlisted_path`, `root_itself`, `secret_delete`, `dataset_props`, a
     render's new items) before it asks, and asks once, the summary listing all of them,
     before it changes anything: at the end of its target resolution, or, for
     a compose-file write (a `homelab_secret_wire` included) and a compose op,
@@ -728,11 +730,14 @@ and disagree resolve to `required`.
     ends of a copy), or the compose project label of the container of an
     exec, logs read or container inspect. An operator session (admin) is
     never refused it.
-    A mutation beneath a policy root that no `allow_paths` entry allows is
-    refused this way too (rule `allow_paths`), for every caller: within the
-    roots, writes are default-deny. An admin's mutation of an absolute path
-    outside every root needs no `allow_paths` entry; it asks approval
-    instead (`write_outside_roots`).
+    A grant's mutation beneath a policy root that no `allow_paths` entry
+    allows is refused this way too (rule `allow_paths`): for a tenant, writes
+    are default-deny within the roots. An operator's mutation needs no
+    `allow_paths` entry, beneath a root or outside them: a file tool's asks
+    approval instead (`write_unlisted_path`), and `block_paths` and the floors
+    still refuse it. `homelab_secret_wire` and the secret tools ask no such
+    approval, so their writes keep the `allow_paths` entry required, for an
+    operator too.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
     changed between that check and the write (the helper's compare-and-swap,
@@ -1420,6 +1425,11 @@ relative under the first two (an absolute path or a `..` component is
   `root_itself`); an operator changes its owner, group or mode with
   `homelab_file_attrs` (`path: "."`), behind approval (trigger
   `root_itself`), and the node's helper refuses every other change of a root.
+  An operator's change of a path in a root that no `fs.allow_paths` entry
+  covers (a `projects: false` data root with no entry, say) asks approval
+  first (trigger `write_unlisted_path`), as a host file's does; `block_paths`,
+  the floors and the project rules still bind it. A grant's is refused
+  (`denied`, rule `allow_paths`).
 - `node` alone (neither `service` nor `root`), **an operator's form**: `path`
   is absolute on the node, in its one spelling (a leading `/`; no empty, `.`
   or `..` component; no trailing `/`, except that a listing names a
@@ -1432,7 +1442,7 @@ relative under the first two (an absolute path or a `..` component is
   - Any other path is a host file (`/etc/nginx/nginx.conf`). An operator
     reads and lists it outright, with no `fs.allow_paths` entry needed. A
     write, edit, attrs, remove, directory create or remove, or rename asks
-    approval first (trigger `write_outside_roots`). It lies in no project,
+    approval first (trigger `write_unlisted_path`). It lies in no project,
     takes no lock, and takes no pre-write snapshot (`snapshot: null`): no
     dataset the node policy knows holds it. Its change is recorded in the
     changelog like any other. A rename's two sides must both be outside the
@@ -1838,7 +1848,7 @@ snapshot the response names (restoring from it is manual).
   (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
   Both are `always` calls, the tool's (§Conventions, *Approval*), never
   flagged: the server asks once, with any `self_target` or
-  `write_outside_roots` reason of the call in the same prompt.
+  `write_unlisted_path` reason of the call in the same prompt.
   Tier: write. A grant needs the op of the kind it asks for.
 
 **Removing a file** (kind `file`, op `file.remove`):
@@ -5765,7 +5775,7 @@ grant's changes are always recorded*).
       new_network: unshared      # unshared | any | never
       new_bind: outside_project  # outside_project | any | never
       elevated: ask              # ask | never (and so on)
-      write_outside_roots: ask
+      write_unlisted_path: ask
       exec_privileged: ask
       self_target: ask
       root_itself: ask
@@ -5783,8 +5793,9 @@ grant's changes are always recorded*).
   `always`), under its `approval` maps. `triggers` decide what a `dynamic`
   tool asks about; `exec_privileged`, `self_target` (*Self identity*),
   `root_itself` (`homelab_file_attrs` on a policy root itself),
-  `write_outside_roots` (a file tool's change of an absolute path outside
-  every root), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
+  `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
+  entry covers: outside every root, or in a root the entries leave out),
+  `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends

@@ -271,30 +271,23 @@ fn check_with<'a>(
     check_abs_with(rt, root, abs, &path.rel, op, caller, ancestors)
 }
 
-/// The path policy's decision on `abs`, beneath a policy root, for `op` by
-/// a `caller` of this kind: `fs.allow_paths` minus `fs.block_paths` with the
-/// closed fallthrough (§5.3); for an admin's read, without the fallthrough
-/// and without the compiled-in blocks the floor lifts for it
-/// ([`crate::guard::RuleSet::evaluate_read_admin`]).
+/// The path policy's decision on `abs`, beneath a policy root or (an
+/// admin's absolute form) the host root, for `op` by a `caller` of this kind.
 ///
-/// Beneath the host root (the admin's absolute form outside every policy
-/// root), an admin's op is
-/// [`evaluate_outside_roots_admin`](crate::guard::RuleSet::evaluate_outside_roots_admin);
-/// a tenant never reaches it ([`check_fs`]), and is judged closed if it did.
-pub fn path_decision(
-    rt: &Runtime,
-    root: &RootFd,
-    abs: &NormPath,
-    op: Operation,
-    caller: CallerKind,
-) -> Decision {
+/// - A tenant's op: `fs.allow_paths` minus `fs.block_paths` with the closed
+///   fallthrough (§5.3). A tenant never reaches the host root ([`check_fs`]),
+///   and is judged closed if it did.
+/// - An admin's op:
+///   [`evaluate_admin`](crate::guard::RuleSet::evaluate_admin), inside a root
+///   or outside them: every block binds, no allow entry is needed. A read
+///   is also spared the compiled-in blocks the floor lifts for it. A
+///   mutation no allow entry covers is one the controller asks approval for
+///   (`write_unlisted_path`) before it sends it.
+pub fn path_decision(rt: &Runtime, abs: &NormPath, op: Operation, caller: CallerKind) -> Decision {
     let rules = rt.policy.path_rules();
-    match (caller, root.host, op.is_mutating()) {
-        (CallerKind::Admin, true, _) => rules.evaluate_outside_roots_admin(Target::Path(abs), op),
-        (CallerKind::Admin, false, false) => rules.evaluate_read_admin(Target::Path(abs), op),
-        (CallerKind::Admin, false, true) | (CallerKind::Tenant, _, _) => {
-            rules.evaluate_closed(Target::Path(abs), op)
-        }
+    match caller {
+        CallerKind::Admin => rules.evaluate_admin(Target::Path(abs), op),
+        CallerKind::Tenant => rules.evaluate_closed(Target::Path(abs), op),
     }
 }
 
@@ -379,7 +372,7 @@ pub const ABS_PATH: &str = "abs_path";
 /// floor, project and lock key), so the form cannot be used to step around a
 /// root's rules. Any other path is resolved beneath the host's `/` with the
 /// same resolver, and judged by
-/// [`RuleSet::evaluate_outside_roots_admin`](crate::guard::RuleSet::evaluate_outside_roots_admin)
+/// [`RuleSet::evaluate_admin`](crate::guard::RuleSet::evaluate_admin)
 /// and the floor, both on the real path: the `pseudo_fs`, `snapshot_dir`,
 /// `docker_system`, `run_secrets` and secret-name rules, and every
 /// `fs.block_paths` entry, as for any path.
@@ -462,7 +455,7 @@ pub fn check_abs_with<'a>(
 ) -> Result<Checked<'a>, HelperError> {
     let rel_components: Vec<&str> = rel.components().collect();
     let rel_components = &rel_components[..];
-    match path_decision(rt, root, &abs, op, caller.kind()) {
+    match path_decision(rt, &abs, op, caller.kind()) {
         Decision::Allow => {}
         Decision::Deny(reason) => {
             return Err(denied(

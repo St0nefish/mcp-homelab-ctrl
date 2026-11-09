@@ -1627,7 +1627,8 @@ impl HomelabServer {
     /// refuses the whole call. The targets come back in the order of
     /// `selectors`.
     ///
-    /// Its approvals (a `self_target` per path, `write_outside_roots`) are
+    /// Its approvals (a `self_target` per path, `write_unlisted_path` for the
+    /// admin's mutations of paths no `fs.allow_paths` entry covers) are
     /// gathered and asked once when it ends, beside the tool's `always`
     /// reason ([`Self::gathered`]); a caller gathering itself
     /// ([`crate::approval::deferring`]) asks them where it settles.
@@ -1648,6 +1649,38 @@ impl HomelabServer {
     }
 
     async fn file_targets_gathering(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        address: &FileAddress,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let (inv, targets) = self
+            .resolve_file_targets(principal, op, address, selectors, guard_op, reason)
+            .await?;
+        // An admin's mutation of a path no `fs.allow_paths` entry covers
+        // (outside every root, or in a root the entries leave out) asks
+        // `write_unlisted_path`, once for every such path of the call.
+        let unlisted: Vec<String> = targets
+            .iter()
+            .filter(|t| t.unlisted())
+            .map(|t| t.path.clone())
+            .collect();
+        if guard_op.is_mutating()
+            && let Some(first) = targets.first()
+            && !unlisted.is_empty()
+        {
+            self.approve_write_unlisted_path(principal, op, &first.node, unlisted)
+                .await?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// The resolution and authorization of [`Self::file_targets_gathering`],
+    /// by the form of `address`.
+    async fn resolve_file_targets(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1774,9 +1807,10 @@ impl HomelabServer {
     /// form for host files. A grant is refused before anything is resolved
     /// (`forbidden_by_grant`): no grant rule covers a path by its absolute
     /// spelling. A path inside a policy root resolves as that root's path;
-    /// one outside every root, for a mutating `guard_op`, asks approval first
-    /// (trigger `write_outside_roots`, [`Self::approve_write_outside_roots`]),
-    /// once for every such path of the call. A read never asks.
+    /// one outside every root, for a mutating `guard_op`, asks approval
+    /// (trigger `write_unlisted_path`, [`Self::approve_write_unlisted_path`])
+    /// as any path no `fs.allow_paths` entry covers does
+    /// ([`Self::file_targets_gathering`]). A read never asks.
     async fn abs_file_targets(
         &self,
         principal: &Principal,
@@ -1810,15 +1844,6 @@ impl HomelabServer {
             let auth = self.authorize(principal, op, resolved?)?;
             self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
-        }
-        let outside: Vec<String> = targets
-            .iter()
-            .filter(|t| t.outside_roots().is_some())
-            .map(|t| t.path.clone())
-            .collect();
-        if guard_op.is_mutating() && !outside.is_empty() {
-            self.approve_write_outside_roots(principal, op, node, outside)
-                .await?;
         }
         if let Some(first) = targets.first() {
             self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;

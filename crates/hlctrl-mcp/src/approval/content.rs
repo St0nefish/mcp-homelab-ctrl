@@ -27,7 +27,8 @@
 //!   compose file. The next `up`'s dry run asks about what they changed.
 //!   A write by absolute path lies in no project, so it is never rendered:
 //!   a compose-named one is refused before the gate (`unvalidated_compose`),
-//!   and any other asks `write_outside_roots` instead.
+//!   and any other asks `write_unlisted_path` instead, as a write no
+//!   `fs.allow_paths` entry covers does in a root.
 //! - **Tenants** are never asked. A tenant's compose-file write is refused
 //!   by the render's `refusals` (`bind_denied`, each naming its item, so the
 //!   hint names the grant field); a tenant's op is refused by the helper's
@@ -139,7 +140,7 @@ impl ContentJudge for WriteJudge<'_> {
     ) -> Pin<Box<dyn Future<Output = hlctrl_core::error::Result<()>> + Send + 'b>> {
         Box::pin(async move {
             // The diff joins what the call asks about (a `self_target`, a
-            // `write_outside_roots`, the tool's `always`), so its one
+            // `write_unlisted_path`, the tool's `always`), so its one
             // prompt shows the change; it asks nothing on its own.
             if super::current_tool().is_some() {
                 super::deferring(self.server.require_approval(

@@ -1,9 +1,9 @@
 Write "/etc/cron.d/a\u001b[2Jb\u{202e}txt.sh" on box1
-Why it asks: writes outside every policy root
+Why it asks: writes a path no allow_paths entry covers
 change +2 -0 lines
 
 Reasons:
-  - it writes "/etc/cron.d/a\u001b[2Jb\u{202e}txt.sh", outside every policy root: a host file, not a project's
+  - it writes "/etc/cron.d/a\u001b[2Jb\u{202e}txt.sh", which no fs.allow_paths entry covers: a host file outside every policy root, or one in a root the entries leave out
 Target (as the server resolved it):
   node: box1
   paths: "/etc/cron.d/a\u001b[2Jb\u{202e}txt.sh"

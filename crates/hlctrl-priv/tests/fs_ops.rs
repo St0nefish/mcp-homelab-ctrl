@@ -438,8 +438,9 @@ fn policy_block_and_default_deny_name_their_rule() {
     assert_eq!(data(&r, "rule"), "allow_paths");
 }
 
-/// Inside the roots an admin reads without an allow entry (H4.1); a block
-/// still binds it (H4.3), and its writes still need an allow entry.
+/// Inside the roots an admin reads and writes without an allow entry (H4.1;
+/// the controller asks approval for the write, `write_unlisted_path`); a
+/// block still binds it (H4.3), and a tenant still needs an allow entry.
 #[test]
 fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
     let Some(fx) = Fx::new() else { return };
@@ -465,11 +466,23 @@ fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
         assert_eq!(data(&r, "rule"), "allow_paths", "{method}");
     }
 
-    // An admin's write there still needs an allow entry.
+    // An admin writes there too; a tenant does not.
     let r = fx.write("other", "g", b"x", json!({"absent": true}));
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(std::fs::read(fx.path("other/g")).unwrap(), b"x");
+    let r = fx.call(
+        "dir.create",
+        as_tenant(json!({"path": {"root": "other", "rel": "h"}})),
+    );
     assert_eq!(kind(&r), "denied", "{r}");
     assert_eq!(data(&r, "rule"), "allow_paths");
-    assert!(!fx.path("other/g").exists());
+    assert!(!fx.path("other/h").exists());
+
+    // `block_paths` binds an admin's write.
+    let r = fx.write("data", "blocked/z", b"x", json!({"absent": true}));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths");
+    assert!(!fx.path("data/blocked/z").exists());
 
     // `block_paths` binds an admin's read and listing.
     let r = fx.call("file.read", read("data", "blocked/y"));

@@ -491,7 +491,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   snapshot), and so is every op on `/run/secrets` and every read of secret content
   (`secret_dir`, `secret_name`, `secret_content`). A tenant never changes a policy root
   itself (`root_itself`); an admin may set its owner, group or mode, and no op creates,
-  renames or removes one.
+  renames or removes one. A tenant's write needs an `fs.allow_paths` entry; an admin's
+  does not (`hlctrl_priv::guard::RuleSet::evaluate_admin`): beneath a root the entries
+  leave out (a `projects: false` data root, say) it is refused only by `fs.block_paths`,
+  the compiled-in blocks, the floor and the project rules, and the server asks the user
+  before it (trigger `write_unlisted_path`). No privilege beyond the root the helper
+  already has is involved: the entry scopes what the server lets through unasked.
 - The path ops also take an absolute path outside the roots, from an admin only (a
   tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
   helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |
@@ -499,7 +504,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   symlink and changes no hardlinked or set-id file, and it needs no privilege beyond the
   root it already runs as. A read needs no `fs.allow_paths` entry; a write is refused by
   `fs.block_paths`, the compiled-in blocks and the floor, and the server asks the user
-  before it (trigger `write_outside_roots`). Every op under `/proc`, `/sys` and `/dev` is
+  before it (trigger `write_unlisted_path`). Every op under `/proc`, `/sys` and `/dev` is
   refused for every caller (`pseudo_fs`): a read there can have side effects or block. A
   path inside a root sent this way is judged as that root's path.
 - The helper's own files are floor for every caller, approved or not (`helper_integrity`):

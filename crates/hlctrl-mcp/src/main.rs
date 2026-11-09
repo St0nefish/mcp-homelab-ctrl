@@ -2997,7 +2997,7 @@ impl HomelabServer {
                 Err(e) => return Json(ToolOutput::err(&e)),
             };
 
-        // What resolution asks about (`self_target`, `write_outside_roots`,
+        // What resolution asks about (`self_target`, `write_unlisted_path`,
         // the `always` reason) is gathered and asked with the candidate's
         // items, once, where the write judges or settles (`approval::content`).
         let (inv, resolved) = match approval::deferring(async {
@@ -12744,6 +12744,18 @@ mod tests {
         /// `None` (with a note on stderr) where the helper runtime cannot
         /// run, as [`RuntimeFixture::new`].
         fn new(layout: impl FnOnce(&std::path::Path), extra_policy: &str) -> Option<Self> {
+            Self::with_policy(
+                layout,
+                &format!(
+                    "roots:\n  apps:\n    path: \"{{root}}/apps\"\n    projects: true\n\
+                     fs:\n  allow_paths:\n    - \"{{root}}/apps/**\"\n{extra_policy}"
+                ),
+            )
+        }
+
+        /// As [`FileNode::new`], with `policy` as the whole node policy
+        /// (`{root}` standing for the tempdir); it must keep the `apps` root.
+        fn with_policy(layout: impl FnOnce(&std::path::Path), policy: &str) -> Option<Self> {
             let fx = RuntimeFixture::new(
                 |t| {
                     let app = t.join("apps/myapp");
@@ -12751,10 +12763,7 @@ mod tests {
                     std::fs::write(app.join("compose.yaml"), "services: {}\n").unwrap();
                     layout(&app);
                 },
-                &format!(
-                    "roots:\n  apps:\n    path: \"{{root}}/apps\"\n    projects: true\n\
-                     fs:\n  allow_paths:\n    - \"{{root}}/apps/**\"\n{extra_policy}"
-                ),
+                policy,
             )?;
             let data = tempfile::tempdir().unwrap();
             let root = fx.path().join("apps");
@@ -13379,7 +13388,7 @@ mod tests {
         /// host file reads and lists outright; a write, edit, attrs, remove
         /// or rename asks first (here outside a session, so it cannot be:
         /// `approval_unavailable`, and nothing changed), runs unasked under
-        /// `write_outside_roots: never` with no snapshot, and a grant is
+        /// `write_unlisted_path: never` with no snapshot, and a grant is
         /// refused before anything is resolved.
         #[tokio::test]
         async fn an_absolute_path_outside_the_roots_reads_and_asks_before_a_write() {
@@ -13473,7 +13482,7 @@ mod tests {
 
             n.server.policy = policy::SharedPolicy::new(
                 policy::PolicyConfig::from_yaml(
-                    "approval:\n  triggers: {write_outside_roots: never}\n",
+                    "approval:\n  triggers: {write_unlisted_path: never}\n",
                 )
                 .unwrap(),
             );
@@ -13484,6 +13493,135 @@ mod tests {
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["snapshot"], Value::Null, "{:?}", out.0);
             assert_eq!(std::fs::read_to_string(&conf).unwrap(), "new\n");
+        }
+
+        /// A `projects: false` data root no `fs.allow_paths` entry covers: an
+        /// operator's write there asks `write_unlisted_path` as a write
+        /// outside the roots does (here outside a session, so it cannot be:
+        /// `approval_unavailable`, and nothing changed) and runs unasked
+        /// under `write_unlisted_path: never`, by root and by absolute path;
+        /// a `block_paths` entry in it still refuses; a grant (a tenant) is
+        /// still refused; and a write under `allow_paths` never asks.
+        #[tokio::test]
+        async fn an_operator_write_in_an_unlisted_data_root_asks_and_runs() {
+            let Some(mut n) = FileNode::with_policy(
+                |app| {
+                    let tmp = app.parent().unwrap().parent().unwrap();
+                    std::fs::create_dir_all(tmp.join("media/films")).unwrap();
+                    std::fs::create_dir_all(tmp.join("media/private")).unwrap();
+                    std::fs::create_dir_all(app.parent().unwrap().join("corpus")).unwrap();
+                },
+                "roots:\n  apps:\n    path: \"{root}/apps\"\n    projects: true\n  \
+                 media:\n    path: \"{root}/media\"\n    projects: false\n\
+                 fs:\n  allow_paths:\n    - \"{root}/apps/**\"\n  \
+                 block_paths:\n    - \"{root}/media/private\"\n",
+            ) else {
+                return;
+            };
+            let media = n.fx.path().join("media");
+            let in_media = |path: &str| FileWriteParams {
+                root: Some("media".into()),
+                ..write(path)
+            };
+            let media_grant = || {
+                let now = chrono::Utc::now();
+                Principal::Grant(Arc::new(grants::Grant {
+                    id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
+                    label: grants::GrantLabel::parse("test").unwrap(),
+                    spec: serde_json::from_value(json!({"allow": [{
+                        "ops": ["file.write"],
+                        "target": {"type": "root", "node": "box4", "root": "media"},
+                    }]}))
+                    .expect("spec"),
+                    spec_hash: String::new(),
+                    created_at: now,
+                    created_by: "operator".into(),
+                    expires_at: Some(now + chrono::Duration::hours(1)),
+                    revoked: None,
+                }))
+            };
+
+            // An operator's write asks; nothing ran.
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(in_media("films/a.txt")))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let abs = media.join("films/b.txt").to_str().unwrap().to_string();
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(FileWriteParams {
+                    root: None,
+                    ..write(&abs)
+                }))
+                .await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            assert!(!media.join("films/a.txt").exists());
+            assert!(!media.join("films/b.txt").exists());
+
+            // A block entry in the data root still refuses, asked or not.
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(in_media("private/x.txt")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(!media.join("private/x.txt").exists());
+
+            // A grant is a tenant: refused, never asked.
+            let Json(out) = principal::scope(
+                media_grant(),
+                n.server
+                    .homelab_file_write(Parameters(in_media("films/c.txt"))),
+            )
+            .await;
+            assert!(
+                matches!(
+                    out.0["error"].as_str(),
+                    Some("forbidden_by_grant" | "denied")
+                ),
+                "{:?}",
+                out.0
+            );
+            assert!(!media.join("films/c.txt").exists());
+
+            // A write under `allow_paths` does not ask.
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(write("corpus/listed.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(n.fx.path().join("apps/corpus/listed.txt").exists());
+
+            n.server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval:\n  triggers: {write_unlisted_path: never}\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(in_media("films/a.txt")))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(
+                std::fs::read_to_string(media.join("films/a.txt")).unwrap(),
+                "out\n"
+            );
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(FileWriteParams {
+                    root: None,
+                    ..write(&abs)
+                }))
+                .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert!(media.join("films/b.txt").exists());
+            let Json(out) = n
+                .server
+                .homelab_file_write(Parameters(in_media("private/x.txt")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(!media.join("private/x.txt").exists());
         }
     }
 
@@ -13797,7 +13935,7 @@ mod tests {
     /// would leave `dataset destroy` auto-approvable there, so the flag is
     /// asserted on the served list. The `always` tools whose handler can
     /// find a reason of its own (`compose_remove`, `file_remove`,
-    /// `secret_set`: `self_target`, `write_outside_roots`) are not flagged:
+    /// `secret_set`: `self_target`, `write_unlisted_path`) are not flagged:
     /// the server asks for them, once, so the client never asks beside it.
     #[tokio::test]
     async fn only_the_destructive_tools_require_user_interaction() {

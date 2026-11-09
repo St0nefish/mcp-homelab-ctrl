@@ -40,7 +40,7 @@ and, for an admin, a host file outside the roots, named one of three ways:
   helper refuses a tenant's (`abs_path`). A path at or beneath a policy root
   is resolved as that root's path, with everything the root form implies.
   Any other path is a host file: an admin reads and lists it outright; every
-  change asks approval first (trigger `write_outside_roots`, §7), takes no
+  change asks approval first (trigger `write_unlisted_path`, §7), takes no
   lock, and takes no pre-write snapshot (`snapshot: null`), since no dataset
   the policy knows holds it. Its change is recorded in the changelog like
   any other.
@@ -75,12 +75,15 @@ Out of scope:
   deny → config deny → allow-list → default deny, config narrows only.
 - **Allow-list:** the root the project lives in, as the helper reports it (a node can have
   several), or the root a root-addressed call names, narrowed by the node
-  policy's `fs` mapping (`allow_paths`). A tenant's reads and every caller's
-  writes inside the roots need an `allow_paths` entry; an admin's read anywhere inside the
-  roots does not (`block_paths` and the floor still apply to it). An admin's absolute
-  path outside every root needs no entry for a read or a write: `allow_paths` scopes the
-  roots, and the approval of a write stands in for one (§7). `block_paths` and the floor
-  bind it there as well.
+  policy's `fs` mapping (`allow_paths`). A tenant's reads and writes inside the roots
+  need an `allow_paths` entry. An admin needs none, for a read or a write, inside the
+  roots or outside them: a read anywhere `block_paths` and the floor leave open is
+  admitted outright, and a file tool's change of a path no entry covers (a host file
+  outside every root, or a file in a root the entries leave out, such as a
+  `projects: false` data root) asks approval, which stands in for the entry (§7,
+  `write_unlisted_path`). `block_paths`, the floor and the project rules bind it
+  everywhere. `homelab_secret_wire` and the secret tools ask no such approval, so their
+  writes need an `allow_paths` entry for an admin too.
 - **Config deny list:** the node policy's `block_paths` (`/etc/hlctrl/policy.yaml`, read from the node's helper): operator-configured paths and globs under the project's policy root
   that tools must not touch. Narrows only. Deny entries may glob inside a
   component (`/**/*.env`, `/**/.env.*`, `/**/*.sqlite*`), still matched one
@@ -860,11 +863,14 @@ is chosen per session and, for a client that honours the flag, per ask
 - **`root_itself`.** `homelab_file_attrs` on a policy root itself asks an
   admin (trigger `root_itself`; `never` lets it run unasked): a root's owner
   and mode decide who reaches everything under it. A tenant is refused it.
-- **`write_outside_roots`.** A change of a host file outside every root
-  (the absolute form) asks an admin: a write, edit, attrs, remove,
+- **`write_unlisted_path`.** A change of a path no `fs.allow_paths` entry
+  covers, by any address (a host file outside every root, or a file in a root
+  the entries leave out), asks an admin: a write, edit, attrs, remove,
   directory create or remove, or rename, once per call for every such path
-  (`never` lets it run unasked). A read or listing never asks. The CLI asks
-  nothing, as for every approval. A tenant has no such form (§1).
+  (`never` lets it run unasked). A read or listing never asks, and neither
+  does a change under an `allow_paths` entry. The CLI asks nothing, as for
+  every approval. A tenant's such change is refused (`allow_paths`, or
+  `abs_path` for the absolute form, §1).
 - **What the question shows.** A write's or edit's question lists the target, the reasons it asks
   and, in its detail (and the gist), the `owner`, `group` and `mode` passed with the write
   as `chown [owner][:group]` and `chmod <mode>` lines, each only when set, so the

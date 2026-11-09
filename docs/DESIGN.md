@@ -162,8 +162,9 @@ On every managed node:
   outside the policy roots, creating or destroying a pool root, and the
   setuid/setgid bits. **Reads** of snapshot directories, `docker/system` and
   the helper's own files are refused to a tenant and allowed to an admin
-  (credentials excepted). An admin's write outside the roots is not floor: it
-  asks the owner (§6.2, trigger `write_outside_roots`).
+  (credentials excepted). An admin's write of a path no `fs.allow_paths`
+  entry covers, outside the roots or in a root the entries leave out, is not
+  floor: it asks the owner (§6.2, trigger `write_unlisted_path`).
 - **Registry auth.** The helper runs `docker` as root with
   `DOCKER_CONFIG=/root/.docker`; pulls use the credentials in the node's
   `/root/.docker/config.json`, installed by the module or role. The helper does
@@ -694,9 +695,11 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   directory creation and removal under a node's policy roots. Writes are in place and keep the
   file's owner, group and mode unless explicitly changed. An admin may also
   address an absolute host path with `node` alone (a grant is refused that
-  form); a write outside every policy root asks approval (trigger
-  `write_outside_roots`, no snapshot is taken), while the floor (§2.2) and
-  `fs.block_paths` still refuse what they refuse. Changing a policy root
+  form); a write of a path no `fs.allow_paths` entry covers, outside every
+  policy root (no snapshot is taken) or in a root the entries leave out, asks
+  approval (trigger `write_unlisted_path`), while the floor (§2.2) and
+  `fs.block_paths` still refuse what they refuse; a grant's such write is
+  refused. Changing a policy root
   itself (`homelab_file_attrs` with `path: "."`) is an admin's, behind
   approval (trigger `root_itself`); a grant is refused. A change to a path
   that resolves into the server's own project, however it was addressed, is
@@ -1191,8 +1194,9 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `exec_privileged` (`homelab_docker_exec` into a container the helper judges
   privileged, `docker.container_inspect`; `homelab_compose_run` of a service
   whose rendered items hold `privileged`), `self_target`,
-  `write_outside_roots` (a file tool's change of an absolute host path outside
-  every policy root), `root_itself` (a policy root's own owner, group or mode),
+  `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
+  entry covers: a host path outside every policy root, or a path in a root
+  the entries leave out), `root_itself` (a policy root's own owner, group or mode),
   `secret_delete`, `dataset_props` (a `homelab_dataset_create` that gives a
   property a tenant could not set), and the compose-content triggers
   (`new_network`, `new_bind`, `elevated`, `other`).
@@ -1204,7 +1208,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   are added to the baseline (`compose.baseline_add`) so they do not ask again
   (operation-safety-architecture.md §6, *Content approval*). A tenant is
   never asked: it is refused those items, the host-path, root and property
-  cases (`write_outside_roots`, `root_itself`, `dataset_props`) are refusals
+  cases (`write_unlisted_path`, `root_itself`, `dataset_props`) are refusals
   for it, and its secret delete simply runs;
 - `never` never asks.
 

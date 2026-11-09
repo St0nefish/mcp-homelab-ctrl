@@ -415,7 +415,7 @@ fn reason_short(r: &Reason) -> String {
             }
         }
         Reason::RootItself { .. } => "changes a policy root itself".to_string(),
-        Reason::WriteOutsideRoots { .. } => "writes outside every policy root".to_string(),
+        Reason::WriteUnlistedPath { .. } => "writes a path no allow_paths entry covers".to_string(),
         Reason::SecretDelete { .. } => "deletes a secret".to_string(),
         Reason::DatasetProps { .. } => "admin-only dataset properties".to_string(),
     }
@@ -442,8 +442,9 @@ fn reason_long(r: &Reason) -> String {
              everything under it",
             shown_str(path, false)
         ),
-        Reason::WriteOutsideRoots { path } => format!(
-            "it writes {}, outside every policy root: a host file, not a project's",
+        Reason::WriteUnlistedPath { path } => format!(
+            "it writes {}, which no fs.allow_paths entry covers: a host file outside every \
+             policy root, or one in a root the entries leave out",
             shown_str(path, false)
         ),
         Reason::SecretDelete { project, secret } => format!(

@@ -419,7 +419,7 @@ network is refused it; operator sessions are unaffected.
       elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
     tools: {}                    # tool -> always | dynamic | never
     triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
-               write_outside_roots: ask, exec_privileged: ask, self_target: ask,
+               write_unlisted_path: ask, exec_privileged: ask, self_target: ask,
                root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
   ```
 
@@ -432,7 +432,10 @@ network is refused it; operator sessions are unaffected.
     have asked writes an audit row `approved_upstream` naming the client.
   - `link` is not served in this release: a session on it has no gate.
   - A `tools` key naming no tool or a former tool, a scalar `unavailable`,
-    `default: none`, or `link_ttl` under `pending_ttl`, refuses the file.
+    `default: none`, or `link_ttl` under `pending_ttl`, refuses the file; so does an
+    unknown `triggers` key, such as `write_outside_roots` (the trigger is
+    `write_unlisted_path`: an admin's file-tool write of a path no `fs.allow_paths` entry
+    covers, outside every root or in a data root).
 - [ ] dbm's `none` entry (1.8). Check: a devbox creation mints its grant, and
       `homelab_audit_list` shows an `approved_upstream (client_id dbm-manager)` row for it.
 - [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: none}` for
@@ -720,10 +723,10 @@ not nest: `Policy::from_file` refuses any two roots where one is at or beneath t
   A bind of `/scratch/tdarr` itself then lies outside every root and stays elevated.
 
 `fs.allow_paths`: leave as today. A data root needs no entry for binds; it only scopes the
-file tools. Without one, the file tools read inside a data root (admin) but write nothing
-there for either role (the closed fallthrough, `ops::path_decision`). Add an entry only for a
-subtree the file tools should write. (Left undeclared, the same location would be an
-admin-only absolute path whose writes ask, `write_outside_roots`.)
+file tools. Without one, an admin reads inside a data root, and its file-tool writes there
+ask for approval (`write_unlisted_path`), as they would were the location left undeclared;
+a tenant reads and writes nothing there (the closed fallthrough, `ops::path_decision`). Add
+an entry only for a subtree the file tools should write unasked (and a tenant at all).
 
 **alpha.** Delete the whole `bind:` section. No data roots: its `bind:` held classes,
 profiles and grants for specific services, not shared data locations.

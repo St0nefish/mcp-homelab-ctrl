@@ -7,8 +7,8 @@
 //! - **Which calls:** per tool, a [`ToolMode`] from `server.yaml`
 //!   `approval.tools` over [`DEFAULT_MODES`]. `always` asks on every call;
 //!   `dynamic` only when a trigger fires (`exec_privileged`, `self_target`,
-//!   `secret_delete`, `dataset_props`, `root_itself`, `write_outside_roots`, and for compose
-//!   content the items a dry run reports that nothing
+//!   `secret_delete`, `dataset_props`, `root_itself`, `write_unlisted_path`,
+//!   and for compose content the items a dry run reports that nothing
 //!   established yet: [`content`], [`triggers`]); `never` never asks.
 //! - **One call, one prompt:** a call's gate points gather their reasons
 //!   ([`CallCtx`]) and the call asks once, for all of them, before it acts:
@@ -211,9 +211,11 @@ pub enum Reason {
     },
     /// `root_itself`: the call changes policy root `path` itself.
     RootItself { path: String },
-    /// `write_outside_roots`: the call writes `path`, an absolute path
-    /// outside every policy root of the node.
-    WriteOutsideRoots { path: String },
+    /// `write_unlisted_path`: the call writes `path`, which no
+    /// `fs.allow_paths` entry of the node covers: an absolute path outside
+    /// every policy root, or a path in a root the entries leave out (a data
+    /// root).
+    WriteUnlistedPath { path: String },
     /// `secret_delete`: the call deletes `secret` (a secret file's name, or
     /// one key of an env file) of `project`; only its `pre-` snapshot
     /// brings it back.
@@ -232,7 +234,7 @@ impl Reason {
             Reason::SelfTarget { .. } => "self_target",
             Reason::NewItems { .. } => "new_items",
             Reason::RootItself { .. } => "root_itself",
-            Reason::WriteOutsideRoots { .. } => "write_outside_roots",
+            Reason::WriteUnlistedPath { .. } => "write_unlisted_path",
             Reason::SecretDelete { .. } => "secret_delete",
             Reason::DatasetProps { .. } => "dataset_props",
         }
@@ -248,7 +250,7 @@ impl Reason {
             Reason::NewItems { items, omitted } => {
                 json!({"kind": self.kind(), "items": items, "omitted": omitted})
             }
-            Reason::RootItself { path } | Reason::WriteOutsideRoots { path } => {
+            Reason::RootItself { path } | Reason::WriteUnlistedPath { path } => {
                 json!({"kind": self.kind(), "path": path})
             }
             Reason::SecretDelete { project, secret } => {
@@ -1174,14 +1176,17 @@ impl crate::HomelabServer {
         .await
     }
 
-    /// The approval of an admin's write of `paths` on `node`, absolute paths
-    /// outside every policy root (trigger `write_outside_roots`; D7): a host
-    /// file such as `/etc/nginx/nginx.conf` is the node's own configuration,
-    /// beyond the project roots the policy scopes. One request covers every
-    /// such path of the call. `write_outside_roots: never` lets it run
-    /// unasked; outside a call it is refused (`approval_unavailable`). A
-    /// grant is never asked: its absolute paths are refused before this.
-    pub(crate) async fn approve_write_outside_roots(
+    /// The approval of an admin's write of `paths` on `node`, paths no
+    /// `fs.allow_paths` entry covers (trigger `write_unlisted_path`; D7): a
+    /// host file outside every policy root, such as `/etc/nginx/nginx.conf`,
+    /// or a file in a root the entries leave out, such as a `projects: false`
+    /// data root. The helper admits an admin's write there, held to every
+    /// block, the floor and the project rules, and this approval stands in
+    /// for the allow entry. One request covers every such path of the call.
+    /// `write_unlisted_path: never` lets it run unasked; outside a call it is
+    /// refused (`approval_unavailable`). A grant is never asked: it is a
+    /// tenant, whose write of such a path is refused before this.
+    pub(crate) async fn approve_write_unlisted_path(
         &self,
         principal: &Principal,
         op: &str,
@@ -1196,7 +1201,7 @@ impl crate::HomelabServer {
             .current()
             .approval()
             .triggers
-            .write_outside_roots
+            .write_unlisted_path
             == config::Ask::Never
         {
             return Ok(());
@@ -1205,8 +1210,8 @@ impl crate::HomelabServer {
             return Err(HlError::ApprovalUnavailable {
                 reason: "no_session",
                 message: format!(
-                    "{op} outside the policy roots needs approval and was not made in an MCP \
-                     session that can be asked"
+                    "{op} of a path no fs.allow_paths entry covers needs approval and was not \
+                     made in an MCP session that can be asked"
                 ),
                 config: None,
             });
@@ -1223,7 +1228,7 @@ impl crate::HomelabServer {
                 target,
                 reasons: paths
                     .into_iter()
-                    .map(|path| Reason::WriteOutsideRoots { path })
+                    .map(|path| Reason::WriteUnlistedPath { path })
                     .collect(),
             },
         )

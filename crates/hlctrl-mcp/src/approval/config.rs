@@ -19,7 +19,7 @@
 //!     new_network: unshared      # unshared | any | never
 //!     new_bind: outside_project  # outside_project | any | never
 //!     elevated: ask              # ask | never, and so on
-//!     write_outside_roots: ask
+//!     write_unlisted_path: ask
 //!     exec_privileged: ask
 //!     self_target: ask
 //!     root_itself: ask
@@ -358,7 +358,7 @@ pub struct Triggers {
     pub new_network: NetworkTrigger,
     pub new_bind: BindTrigger,
     pub elevated: Ask,
-    pub write_outside_roots: Ask,
+    pub write_unlisted_path: Ask,
     pub exec_privileged: Ask,
     pub self_target: Ask,
     pub root_itself: Ask,
@@ -378,7 +378,7 @@ impl Default for Triggers {
             new_network: NetworkTrigger::Unshared,
             new_bind: BindTrigger::OutsideProject,
             elevated: Ask::Ask,
-            write_outside_roots: Ask::Ask,
+            write_unlisted_path: Ask::Ask,
             exec_privileged: Ask::Ask,
             self_target: Ask::Ask,
             root_itself: Ask::Ask,
@@ -470,7 +470,7 @@ mod tests {
         assert_eq!(t.new_bind, BindTrigger::OutsideProject);
         for ask in [
             t.elevated,
-            t.write_outside_roots,
+            t.write_unlisted_path,
             t.exec_privileged,
             t.self_target,
             t.root_itself,

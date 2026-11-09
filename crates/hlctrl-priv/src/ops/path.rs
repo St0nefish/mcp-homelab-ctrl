@@ -152,13 +152,9 @@ impl Lister<'_> {
             entry_rel.push(name.clone());
             // Policy: a blocked entry is counted, not shown; nothing under it
             // is visited.
-            if let Decision::Deny(_) = path_decision(
-                self.rt,
-                self.root,
-                &entry_abs,
-                Operation::Enumerate,
-                self.caller,
-            ) {
+            if let Decision::Deny(_) =
+                path_decision(self.rt, &entry_abs, Operation::Enumerate, self.caller)
+            {
                 self.hidden += 1;
                 continue;
             }

@@ -17,9 +17,11 @@
 //! 2. **Containment.** The path must sit under the policy root the project lives in (as `compose.locate` reports it),
 //!    matched component-wise — `/pool1/docker/data` must not admit
 //!    `/pool1/docker/data-old`.
-//! 3. **The guard.** [`PathGuard::evaluate`] applies the hardcoded floor, the
-//!    node policy's block entries (`/etc/hlctrl/policy.yaml`), and — for
-//!    mutations — default-deny.
+//! 3. **The guard.** [`PathGuard::evaluate_for`] applies the hardcoded floor,
+//!    the node policy's block entries (`/etc/hlctrl/policy.yaml`), and, for a
+//!    tenant's mutation, default-deny. An admin's mutation needs no allow
+//!    entry: one no `fs.allow_paths` entry covers ([`ResolvedFile::unlisted`])
+//!    asks approval at the server (`write_unlisted_path`).
 //!
 //! Secret paths are refused for reads on top of all three; see
 //! [`crate::files::secrets`].
@@ -262,12 +264,24 @@ impl ResolvedFile {
 
     /// The absolute path, when the file lies outside every policy root: an
     /// admin's absolute address. Its writes ask approval
-    /// (`write_outside_roots`) and take no pre-write snapshot.
+    /// (`write_unlisted_path`, as [`unlisted`](Self::unlisted) is true for
+    /// it) and take no pre-write snapshot.
     pub fn outside_roots(&self) -> Option<&FsAbsPath> {
         match &self.path_ref {
             FsPathRef::Abs(a) => Some(a),
             FsPathRef::Root(_) => None,
         }
+    }
+
+    /// Whether this is an admin's path no `fs.allow_paths` entry covers: one
+    /// outside every root, or one in a root (a data root, say) the entries
+    /// leave out. The guard and the helper admit an admin's mutation of it,
+    /// held to every block, the floor and the project rules; the server asks
+    /// approval for it first (`write_unlisted_path`). Always false for a
+    /// tenant, whose mutation of such a path is refused (`allow_paths`).
+    pub fn unlisted(&self) -> bool {
+        self.caller.kind() == CallerKind::Admin
+            && !NormPath::parse(&self.path).is_ok_and(|p| self.guard().lists(Target::Path(&p)))
     }
 
     /// [`dir_ref`](Self::dir_ref), for the callers that need a root.
@@ -782,7 +796,7 @@ fn root_containing(policy: &NodePolicy, path: &NormPath) -> Option<(RootName, St
 /// the helper resolves it: the pseudo-filesystems (`pseudo_fs`), the secret
 /// names (`secret_name`), a write inside a snapshot directory
 /// (`snapshot_dir`), and the guard's outside-the-roots rule
-/// ([`PathGuard::evaluate_outside_roots`]: every block, no allow entry
+/// ([`PathGuard::evaluate_for`] for an admin: every block, no allow entry
 /// needed). A path inside a snapshot directory is also judged as each live
 /// path it may be a copy of (`hlctrl_priv::floor::snapshot_live_paths`), with
 /// that live path's own root, so a copy of a project's `secrets/` above the
@@ -824,7 +838,7 @@ pub fn check_outside_roots(policy: &NodePolicy, path: &str, op: Operation) -> Re
     }
     match policy
         .guard()
-        .evaluate_outside_roots(Target::Path(&norm), op)
+        .evaluate_for(Target::Path(&norm), op, CallerKind::Admin)
     {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(HlError::denied_by(
@@ -1166,7 +1180,8 @@ pub fn dir_selector(rel: Option<&str>) -> FileSelector {
 /// holds projects, which decides the `secret_dir` rule as in the helper), for
 /// `op` by a `caller` of this kind: an admin's read is judged as the helper
 /// judges it ([`PathGuard::evaluate_for`], [`crate::files::secrets::read_denied`]),
-/// so it reads inside a snapshot directory and `docker/system`.
+/// so it reads inside a snapshot directory and `docker/system`, and an
+/// admin's mutation needs no allow entry ([`ResolvedFile::unlisted`]).
 ///
 /// Public so a caller that has already resolved one path (a listing walking
 /// its entries) can check further paths without re-resolving.
@@ -1251,17 +1266,31 @@ pub(crate) fn check_path_in_secret_area(
         ));
     }
 
-    check_contained(guard, &norm, op, caller)
+    // No approval is asked on this path: an admin's mutation here still
+    // needs an allow entry, as a tenant's does.
+    let decision = if op.is_mutating() {
+        guard.evaluate(Target::Path(&norm), op)
+    } else {
+        guard.evaluate_for(Target::Path(&norm), op, caller)
+    };
+    denied_unless(decision)
 }
 
-/// The guard evaluation shared by both entry points above.
+/// The guard evaluation of [`check_path`]: [`PathGuard::evaluate_for`], so an
+/// admin's mutation of a path no allow entry covers passes here and asks
+/// approval at the server ([`ResolvedFile::unlisted`]).
 fn check_contained(
     guard: &PathGuard,
     norm: &NormPath,
     op: Operation,
     caller: CallerKind,
 ) -> Result<()> {
-    match guard.evaluate_for(Target::Path(norm), op, caller) {
+    denied_unless(guard.evaluate_for(Target::Path(norm), op, caller))
+}
+
+/// A guard decision as a result: a denial is `denied`, with its message.
+fn denied_unless(decision: Decision) -> Result<()> {
+    match decision {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => Err(HlError::Denied {
             data: Default::default(),
@@ -2219,6 +2248,44 @@ mod tests {
         )
         .expect_err("run_secrets binds an admin");
         assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
+    }
+
+    /// A data root no allow entry covers: an admin's mutation passes the
+    /// guard (the server asks `write_unlisted_path` for it), a block entry in
+    /// it still refuses, a tenant is refused, and the secret area keeps the
+    /// allow entry required.
+    #[test]
+    fn an_admin_mutates_an_unlisted_data_root_and_a_tenant_does_not() {
+        let guard = PathGuardBuilder::new()
+            .allow_literal(Namespace::Path, "/pool1/docker")
+            .expect("allow")
+            .block_literal(Namespace::Path, "/bulk/media/private")
+            .expect("block")
+            .build();
+        let root = "/bulk/media";
+        let film = "/bulk/media/films/a.mkv";
+        assert!(!guard.lists(Target::Path(&NormPath::parse(film).unwrap())));
+        assert!(guard.lists(Target::Path(&NormPath::parse("/pool1/docker/x").unwrap())));
+        for op in [Operation::Mutate, Operation::Destroy] {
+            check_path(&guard, root, false, film, op, CallerKind::Admin)
+                .unwrap_or_else(|e| panic!("{op}: {e:?}"));
+            let err = check_path(&guard, root, false, film, op, CallerKind::Tenant)
+                .expect_err("a tenant needs an allow entry");
+            assert!(matches!(err, HlError::Denied { .. }), "{op}: {err:?}");
+            let err = check_path(
+                &guard,
+                root,
+                false,
+                "/bulk/media/private/x",
+                op,
+                CallerKind::Admin,
+            )
+            .expect_err("block_paths binds an admin");
+            assert!(matches!(err, HlError::Denied { .. }), "{op}: {err:?}");
+            let err = check_path_in_secret_area(&guard, root, film, op, CallerKind::Admin)
+                .expect_err("the secret area asks nothing, so it needs an allow entry");
+            assert!(matches!(err, HlError::Denied { .. }), "{op}: {err:?}");
+        }
     }
 
     // ---- containment -------------------------------------------------------

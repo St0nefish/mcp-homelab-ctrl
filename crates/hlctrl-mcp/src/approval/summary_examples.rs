@@ -213,7 +213,7 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
                 } else {
                     json!({"node": "box1", "paths": ["/etc/nginx/nginx.conf"]})
                 },
-                vec![Reason::WriteOutsideRoots { path: "/etc/nginx/nginx.conf".into() }],
+                vec![Reason::WriteUnlistedPath { path: "/etc/nginx/nginx.conf".into() }],
             ),
         ),
         (
@@ -302,7 +302,7 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
                 } else {
                     json!({"node": "box1", "paths": ["/etc/cron.d/a\u{1b}[2Jb\u{202e}txt.sh"]})
                 },
-                vec![Reason::WriteOutsideRoots {
+                vec![Reason::WriteUnlistedPath {
                     path: "/etc/cron.d/a\u{1b}[2Jb\u{202e}txt.sh".into(),
                 }],
             ),

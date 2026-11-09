@@ -125,25 +125,27 @@ impl PathGuard {
         self.rules.evaluate(target, op)
     }
 
-    /// [`evaluate`](Self::evaluate) for a caller of kind `caller`: an admin's
-    /// read is [`RuleSet::evaluate_read_admin`], the helper's own rule (no
+    /// [`evaluate`](Self::evaluate) for a caller of kind `caller`, as the
+    /// helper judges it: an admin's op is [`RuleSet::evaluate_admin`] (no
+    /// allow entry needed, every block binding a mutation; a read spared the
     /// `docker/system` hard block, and a snapshot copy held to the blocks on
-    /// its live path); everything else is [`evaluate`](Self::evaluate).
+    /// its live path); a tenant's is [`evaluate`](Self::evaluate).
+    ///
+    /// An admin's mutation of a path [`lists`](Self::lists) is false for is
+    /// admitted here, and asks approval at the server (`write_unlisted_path`).
     pub fn evaluate_for(&self, target: Target<'_>, op: Operation, caller: CallerKind) -> Decision {
-        match (caller, op.is_mutating()) {
-            (CallerKind::Admin, false) => self.rules.evaluate_read_admin(target, op),
-            (CallerKind::Admin, true) | (CallerKind::Tenant, _) => self.evaluate(target, op),
+        match caller {
+            CallerKind::Admin => self.rules.evaluate_admin(target, op),
+            CallerKind::Tenant => self.evaluate(target, op),
         }
     }
 
-    /// An admin's `op` on a path outside every policy root (the absolute
-    /// form): [`RuleSet::evaluate_outside_roots_admin`], the helper's own
-    /// rule. A read as an admin's read; a mutation meets every block and
-    /// needs no allow entry.
-    pub fn evaluate_outside_roots(&self, target: Target<'_>, op: Operation) -> Decision {
-        self.rules.evaluate_outside_roots_admin(target, op)
+    /// Whether an `fs.allow_paths` entry covers `target`
+    /// ([`RuleSet::lists`]). An admin's mutation of a target no entry covers,
+    /// in a root or outside them, asks approval (`write_unlisted_path`).
+    pub fn lists(&self, target: Target<'_>) -> bool {
+        self.rules.lists(target)
     }
-
     /// [`evaluate`](Self::evaluate) with [`Operation::denial_effect`] applied.
     /// This is the entry point callers should use.
     pub fn apply(&self, target: Target<'_>, op: Operation) -> Outcome {

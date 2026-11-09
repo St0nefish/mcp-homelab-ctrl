@@ -162,7 +162,9 @@
 //! needed), configured blocks still refuse, and of [`ALWAYS_BLOCKED`] only
 //! the entries whose floor rule binds an admin read
 //! ([`crate::floor::refuses`]: `/run/secrets`) apply; `docker/system` is
-//! lifted.
+//! lifted. [`RuleSet::evaluate_admin`] is its evaluation of every admin op:
+//! a read as above, and a mutation open too (no allow entry is needed) but
+//! held to every block, compiled-in or configured.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -1363,21 +1365,30 @@ impl RuleSet {
         decision
     }
 
-    /// An admin's op on a target outside every policy root (D7): the
-    /// absolute path form.
+    /// An admin's op on `target`, inside a policy root or outside every root
+    /// (D7, the absolute path form).
     ///
     /// - A read is [`evaluate_read_admin`](Self::evaluate_read_admin).
     /// - A mutation is refused by every compiled-in block (`docker/system`
     ///   and `/run/secrets` both bind it) and by any configured block covering
     ///   `target`; otherwise it is permitted. An allow entry is not required:
-    ///   `fs.allow_paths` scopes the roots, and outside them the approval the
-    ///   controller asks for stands in for one.
-    pub fn evaluate_outside_roots_admin(&self, target: Target<'_>, op: Operation) -> Decision {
+    ///   a mutation no allow entry covers ([`lists`](Self::lists) is false),
+    ///   in a root or outside them, is one the controller asks approval for
+    ///   (`write_unlisted_path`), and that approval stands in for the entry.
+    pub fn evaluate_admin(&self, target: Target<'_>, op: Operation) -> Decision {
         if op.is_mutating() {
             self.evaluate_with(target, op, false, |_| true)
         } else {
             self.evaluate_read_admin(target, op)
         }
+    }
+
+    /// Whether a configured allow entry covers `target`. Says nothing of the
+    /// blocks: a listed target may still be refused.
+    pub fn lists(&self, target: Target<'_>) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.kind == RuleKind::Allow && rule.covers(target))
     }
 
     /// Steps 1 to 4, with `applies` deciding which compiled-in blocks take
@@ -1511,9 +1522,9 @@ mod tests {
     }
 
     #[test]
-    fn an_admin_outside_the_roots_needs_no_allow_but_meets_every_block() {
-        let rules = set(&["/pool1/docker"], &["/etc/hlctrl"]);
-        let eval = |s: &str, op| rules.evaluate_outside_roots_admin(Target::Path(&path(s)), op);
+    fn an_admin_needs_no_allow_but_meets_every_block() {
+        let rules = set(&["/pool1/docker"], &["/etc/hlctrl", "/bulk/media/private"]);
+        let eval = |s: &str, op| rules.evaluate_admin(Target::Path(&path(s)), op);
         for op in [Operation::Read, Operation::Mutate, Operation::Destroy] {
             assert!(eval("/etc/nginx/nginx.conf", op).is_allowed(), "{op}");
             match eval("/etc/hlctrl/policy.yaml", op) {
@@ -1528,6 +1539,21 @@ mod tests {
         // dockerd's tree: read lifted, mutation refused.
         assert!(eval("/var/lib/docker/system/x", Operation::Read).is_allowed());
         assert!(!eval("/var/lib/docker/system/x", Operation::Mutate).is_allowed());
+        // Inside a root no allow entry covers (a data root): admitted, unlisted.
+        let media = path("/bulk/media/films/a.mkv");
+        assert!(eval("/bulk/media/films/a.mkv", Operation::Mutate).is_allowed());
+        assert!(!rules.lists(Target::Path(&media)));
+        assert!(rules.lists(Target::Path(&path("/pool1/docker/app/x"))));
+        match eval("/bulk/media/private/x", Operation::Mutate) {
+            Decision::Deny(r) => assert_eq!(r.source, DenySource::Block),
+            Decision::Allow => panic!("block_paths lifted in a data root"),
+        }
+        // A tenant's evaluation stays closed.
+        assert!(
+            !rules
+                .evaluate_closed(Target::Path(&media), Operation::Mutate)
+                .is_allowed()
+        );
     }
 
     #[test]

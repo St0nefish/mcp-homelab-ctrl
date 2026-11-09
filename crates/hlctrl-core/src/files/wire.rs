@@ -912,15 +912,16 @@ impl Wired {
 /// Wire a secret of `matched`'s project into one of its compose services
 /// ([`Wiring`]), editing a compose file of the project.
 ///
-/// In order: the compose file is resolved for a mutation; the secret must
-/// exist in the project's `secrets/` (`not_found`: set it first); the file
-/// is read and the edit planned ([`plan_wiring`]); a service already wired
-/// so writes nothing. Then the project is rendered as it is and as edited
-/// (`compose.config`): the edit may add no compose item the original did
-/// not have. Last, the file-edit write: `gate` (the out-of-lock render, an
-/// admin's approval or a tenant's refusals), then under the project lock the
-/// `pre-` snapshot, the render again, and a compare-and-swap on the content
-/// read.
+/// In order: the compose file is resolved for a mutation (refused,
+/// `allow_paths`, an admin's too, when no `fs.allow_paths` entry covers it);
+/// the secret must exist in the project's `secrets/` (`not_found`: set it
+/// first); the file is read and the edit planned ([`plan_wiring`]); a
+/// service already wired so writes nothing. Then the project is rendered as
+/// it is and as edited (`compose.config`): the edit may add no compose item
+/// the original did not have. Last, the file-edit write: `gate` (the
+/// out-of-lock render, an admin's approval or a tenant's refusals), then
+/// under the project lock the `pre-` snapshot, the render again, and a
+/// compare-and-swap on the content read.
 ///
 /// # Errors
 ///
@@ -960,6 +961,18 @@ pub async fn secret_wire_matched(
         false,
     )
     .await?;
+    // The wiring asks no approval of its own, so a compose file no
+    // `fs.allow_paths` entry covers stays refused here, for an admin too.
+    if resolved.unlisted() {
+        return Err(HlError::denied_by(
+            "allow_paths",
+            format!(
+                "{} is covered by no fs.allow_paths entry; edit it with homelab_file_edit, \
+                 which asks approval for that",
+                resolved.path
+            ),
+        ));
+    }
     if resolved.compose_file().is_none() || !resolved.exists {
         return Err(invalid(format!(
             "{} is not one of the project's compose files",
