@@ -311,6 +311,24 @@ armed PR that touches a code path, on the PR merged onto master
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
+### Dependencies stay current
+
+- **The policy.** The workspace tracks the latest release of every dependency, major
+  versions included. Falling behind is a defect: we went from rmcp 1.8 to 3.x without
+  noticing, and a security advisory (RUSTSEC-2026-0462) only surfaced through another
+  project.
+- **When to update.** Any PR that touches dependencies, and any session that finds an
+  outdated crate, updates it. A major bump is done in its own commit, with the breaking
+  changes handled, not deferred.
+- **How to check.** Run `cargo deny check advisories` (RustSec) and an outdated-versions
+  check. `cargo-deny` is installed in the devbox; neither `cargo outdated` nor cargo-edit's
+  `cargo upgrade --dry-run --incompatible` is, so install one for the check, or compare a
+  single crate with `cargo info <crate>`. No CI check exists yet: this is a manual step
+  for now, until one is added.
+- **Exceptions.** An exception (staying behind deliberately) is recorded in the PR, with
+  the reason and an issue to clear it. An advisory ignore in `deny.toml`, if one is ever
+  added, carries the same reason.
+
 ## CLI And MCP Share The Capability, Not The Output
 
 `hlctrl` and `hlctrl-mcp` are two ingress paths onto the same code in
