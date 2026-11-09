@@ -150,7 +150,7 @@ pub enum LifecycleCmd {
         #[arg(long, num_args = 0..=1, default_missing_value = "")]
         route: Option<String>,
         /// A scaffold service
-        /// `name=image[,routed][,egress][,port=N][,publish=HOST:CONTAINER]...`
+        /// `name=image[,routed][,egress][,probe][,port=N][,publish=HOST:CONTAINER]...`
         /// (repeatable). A published port goes on the node's `lan_ip`.
         #[arg(long = "service", value_name = "SPEC")]
         services: Vec<String>,
@@ -569,6 +569,7 @@ fn parse_service(
         pin_reason: None,
         healthcheck: None,
         no_healthcheck: None,
+        probe: false,
         publish: Vec::new(),
         routed: false,
         egress: false,
@@ -578,6 +579,7 @@ fn parse_service(
         match p.split_once('=') {
             None if p == "routed" => s.routed = true,
             None if p == "egress" => s.egress = true,
+            None if p == "probe" => s.probe = true,
             Some(("port", n)) => {
                 s.port = Some(n.parse().map_err(|_| invalid(format!("port {n:?}")))?);
             }
@@ -844,7 +846,7 @@ mod tests {
                     "--service",
                     "web=nginx:latest,routed,port=80,publish=8080:80",
                     "--service",
-                    "probe=scratchy:2",
+                    "probe=scratchy:2,probe",
                     "--service",
                     "job=busybox",
                     "--health",
@@ -874,6 +876,7 @@ mod tests {
                 compose.contains("healthcheck: {disable: true}  # a one-shot: nothing listens"),
                 "{compose}"
             );
+            assert!(compose.contains("source: busybox:musl  #"), "{compose}");
             assert!(compose.contains(r#"- "192.168.1.10:8080:80""#), "{compose}");
             assert!(
                 compose.contains("image: scratchy:2  # major pin: 3 breaks the config"),

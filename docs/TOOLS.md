@@ -5907,13 +5907,16 @@ derives from the directory); `owner?`, `group?`, `mode?` (of the project
 directory, as `homelab_dataset_create`); `props?` (properties beyond the
 node's configured ones); `route?: {slug?}` (slug default the project's
 name, at most 16 characters); `scaffold?: {services: [{name, image,
-pin_reason?, healthcheck?, no_healthcheck?, publish?: [{host, container}],
-routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
+pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
+container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
 scaffold service gives `healthcheck` (a string, run by the container's
 shell as `CMD-SHELL`; or an array, exec'd as `CMD` for an image without a
 shell, such as `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`)
 or `no_healthcheck` (the reason it has none); neither is `denied`, rule
-`lifecycle:healthcheck_required`, with a hint to **standards**.
+`lifecycle:healthcheck_required`, with a hint to **standards**. `probe:
+true` mounts the static busybox of `busybox:musl` at `/probe` (an image
+mount, Docker Engine 28 or newer), for an argv healthcheck of an image
+without a shell or HTTP client (**standards**).
 
 The node needs exactly one projects root, mounted from a ZFS dataset
 (else `invalid_input`; a node without ZFS is `unsupported`). The node's
@@ -5962,7 +5965,7 @@ contents and the first `up`, DNS and authentication rules.
 
 **CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
 [--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
-[,egress][,port=N][,publish=H:C]...]... [--pin service=reason]...
+[,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
 [--health service=command]... [--health-exec 'service=["argv",...]']...
 [--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
 
@@ -6080,8 +6083,11 @@ each `net-rp-*` only the traefik project's containers are on;
 `container_config`: per project, the containers `compose.drift` finds
 `stale` or `orphan_service`, and the services `not_created`; `standards`:
 per project, the compose standards findings of every drift source
-(`lifecycle::drift::STANDARDS_SOURCES`: the report of its render, and the
-live endpoint `gw_priority` drift, findings of kind `drift`). An
+(`lifecycle::drift::STANDARDS_SOURCES`: the report of its render, and
+`standards::drift::container_drift`, which reads each running container
+once for its endpoint `gw_priority` and its health, findings of kind
+`drift`, as `homelab_compose_standards` adds them; a project whose
+containers could not be read has `drift_error`). An
 unreachable node, or a check that could not be read, is in `skipped`.
 
 **Grants:** `container_config` and `standards` for the grant's own

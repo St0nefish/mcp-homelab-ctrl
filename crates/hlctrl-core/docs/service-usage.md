@@ -1029,7 +1029,8 @@ than by hand: each is one call that plans every step first and then runs them in
   root with the configured properties and sanoid template, its `.env`
   (`PROJECT_BASE_PATH`), and `secrets/`; with `scaffold` it writes a `compose.yaml` that
   meets **standards**. Each service needs its `healthcheck` (a command for the
-  container's shell, or an argv array for an image without one) or `no_healthcheck` with
+  container's shell, or an argv array for an image without one; `probe: true` adds the
+  `busybox:musl` probe mount above for it) or `no_healthcheck` with
   the reason it has none (the comment on its `disable` line); give a `pin_reason` for any
   tag other than `latest`, and `publish` ports (they go on the node's `lan_ip`). The first
   `up` is yours (**compose-operations**). A create needs a ZFS node; elsewhere, make the

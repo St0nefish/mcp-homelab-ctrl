@@ -12,8 +12,9 @@
 >   not a dataset needle in `host.ref_scan`.
 > - `homelab_project_create` serves ZFS nodes only. Its scaffold also meets the second
 >   round of compose standards: `no-new-privileges`, a healthcheck (the caller's, or a
->   commented disable), ports published on the node's `lan_ip`, and a caller-given
->   `pin_reason` for any tag other than `latest`.
+>   disable carrying the caller's `no_healthcheck` reason; one is required), an
+>   optional `busybox:musl` probe mount, ports published on the node's `lan_ip`, and a
+>   caller-given `pin_reason` for any tag other than `latest`.
 > - `homelab_project_rename` does not rewrite dependents (`fix_references` is not
 >   built); every one is listed in `left_for_you`. `server_reference` dependents and
 >   pinned addresses are not checked; the result says so in its warnings.
@@ -21,7 +22,8 @@
 > - The replica dataset is `<replica.prefix>/<full source dataset>`.
 > - `homelab_drift` reads standards drift through a list of sources
 >   (`lifecycle::drift::STANDARDS_SOURCES`: the standards report and
->   `standards::drift::gw_priority_drift`).
+>   `standards::drift::container_drift`, which reads each container once for
+>   `gw_priority` and health drift).
 > - The VM suite (`helper_lifecycle.rs`) covers the new helper ops, not a whole
 >   create, route or teardown: the guest has no traefik fixture.
 

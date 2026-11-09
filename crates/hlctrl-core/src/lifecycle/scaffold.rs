@@ -17,6 +17,9 @@ use super::rp;
 use crate::error::{HlError, Result};
 use crate::standards::NET_PREFIX;
 
+/// The image a scaffold `probe` mounts its static busybox from.
+pub const PROBE_IMAGE: &str = "busybox:musl";
+
 /// The egress network a scaffolded service joins.
 pub const NET_INTERNET: &str = "net-internet";
 
@@ -46,6 +49,11 @@ pub struct ScaffoldService {
     /// characters). Given in place of `healthcheck`.
     #[serde(default)]
     pub no_healthcheck: Option<String>,
+    /// Mount the static `busybox` of `busybox:musl` at `/probe` (an image
+    /// mount, Docker Engine 28 or newer), for a healthcheck of an image with
+    /// no shell or HTTP client: `["/probe/busybox", "wget", ...]`.
+    #[serde(default)]
+    pub probe: bool,
     /// Ports published on the node's `lan_ip` (the node needs one).
     #[serde(default)]
     pub publish: Vec<PublishPort>,
@@ -224,6 +232,18 @@ pub fn compose(
         let _ = writeln!(out, "{image_line}");
         let _ = writeln!(out, "    restart: unless-stopped");
         let _ = writeln!(out, "    security_opt: [no-new-privileges:true]");
+        if s.probe {
+            let _ = writeln!(out, "    volumes:");
+            let _ = writeln!(out, "      - type: image");
+            let _ = writeln!(
+                out,
+                "        source: {PROBE_IMAGE}  # single static binary; runs in a scratch image"
+            );
+            let _ = writeln!(out, "        target: /probe");
+            let _ = writeln!(out, "        read_only: true");
+            let _ = writeln!(out, "        image:");
+            let _ = writeln!(out, "          subpath: bin");
+        }
         match (&s.healthcheck, &s.no_healthcheck) {
             (Some(t), None) => {
                 let test: Vec<String> = match t {
@@ -335,6 +355,7 @@ mod tests {
             pin_reason: Some("major pin".into()),
             healthcheck: Some(HealthcheckTest::Shell("true".into())),
             no_healthcheck: None,
+            probe: false,
             publish: vec![],
             routed,
             egress,
@@ -380,6 +401,7 @@ mod tests {
         worker.healthcheck = None;
         worker.no_healthcheck = Some("a one-shot worker: nothing listens".into());
         let mut probe = svc("probe", false, false);
+        probe.probe = true;
         probe.healthcheck = Some(HealthcheckTest::Exec(vec![
             "/probe/busybox".into(),
             "wget".into(),

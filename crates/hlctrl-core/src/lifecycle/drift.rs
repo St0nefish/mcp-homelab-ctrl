@@ -70,21 +70,23 @@ impl DriftCheck {
 }
 
 /// Where the `standards` check reads findings from: the compose standards
-/// report of each project's render, and the live drift of running
-/// containers against their networks (`standards::drift`). A further
-/// source joins this list.
+/// report of each project's render, and the live drift of its running
+/// containers (`standards::drift::container_drift`: `gw_priority` and
+/// health, each container read once), as `homelab_compose_standards`
+/// reads them. A further source joins this list.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum StandardsSource {
     /// `standards::report` of the project's dry run.
     Report,
-    /// `standards::drift::gw_priority_drift`: endpoints whose `GwPriority`
-    /// differs from what their network expects.
-    GwPriority,
+    /// `standards::drift::container_drift`: endpoints whose `GwPriority`
+    /// differs from what their network expects, and containers unhealthy or
+    /// with no health that are no commented opt-out.
+    ContainerDrift,
 }
 
 /// The standards drift sources, in order.
 pub const STANDARDS_SOURCES: &[StandardsSource] =
-    &[StandardsSource::Report, StandardsSource::GwPriority];
+    &[StandardsSource::Report, StandardsSource::ContainerDrift];
 
 /// A drift call.
 #[derive(Debug, Clone, Default)]
@@ -345,7 +347,7 @@ async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName])
     let mut out = Vec::new();
     for p in projects {
         let role = ctx.role_for(p);
-        let check = match crate::files::validate::dry_run(
+        let mut check = match crate::files::validate::dry_run(
             ctx.runner.as_ref(),
             &entry.ssh_host,
             &ctx.cfg.deploy_user,
@@ -361,12 +363,25 @@ async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName])
                 continue;
             }
         };
+        // The live docker networks the render names, as the standards
+        // report of homelab_compose_standards completes them.
+        crate::standards::drift::complete_networks(
+            ctx.runner.as_ref(),
+            cfg,
+            node,
+            &entry.ssh_host,
+            &ctx.cfg.deploy_user,
+            p.as_str(),
+            &mut check,
+        )
+        .await;
         let target = Target {
             node,
             project: p.as_str(),
             lan_ip: entry.lan_ip,
         };
-        let mut findings = Vec::new();
+        let mut findings: Vec<crate::standards::Finding> = Vec::new();
+        let mut drift_error = None;
         for src in STANDARDS_SOURCES {
             match src {
                 StandardsSource::Report => {
@@ -374,16 +389,23 @@ async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName])
                         findings.extend(r.findings);
                     }
                 }
-                StandardsSource::GwPriority => {
+                StandardsSource::ContainerDrift => {
                     let nets = check
                         .standards
                         .as_ref()
                         .map(|s| s.networks.clone())
                         .unwrap_or_default();
-                    if let Ok(f) = crate::standards::drift::gw_priority_drift(
+                    // A commented opt-out runs with no health by design.
+                    let opted_out: BTreeSet<String> = findings
+                        .iter()
+                        .filter(|f| f.rule == crate::standards::Rule::HealthcheckDisabled)
+                        .filter_map(|f| f.service.clone())
+                        .collect();
+                    match crate::standards::drift::container_drift(
                         ctx.runner.as_ref(),
                         cfg,
                         &nets,
+                        &opted_out,
                         &entry.ssh_host,
                         &ctx.cfg.deploy_user,
                         p,
@@ -391,10 +413,14 @@ async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName])
                     )
                     .await
                     {
-                        findings.extend(f);
+                        Ok(f) => findings.extend(f),
+                        Err(e) => drift_error = Some(e.to_string()),
                     }
                 }
             }
+        }
+        if let Some(e) = drift_error {
+            out.push(json!({"project": p, "drift_error": e}));
         }
         if !findings.is_empty() {
             out.push(json!({
@@ -421,7 +447,7 @@ mod tests {
         assert_eq!(tenant, ["container_config", "standards"]);
         assert_eq!(
             STANDARDS_SOURCES,
-            [StandardsSource::Report, StandardsSource::GwPriority]
+            [StandardsSource::Report, StandardsSource::ContainerDrift]
         );
     }
 }
