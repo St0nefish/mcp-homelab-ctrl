@@ -1427,6 +1427,34 @@ impl PrivClient {
         .await
     }
 
+    /// `zfs.rename_keys`: the keys a `zfs.rename` of `from` to `to` needs its
+    /// session to hold, as the helper computes them now: every key
+    /// `zfs.destroy_keys` gives `from`, plus `to`'s names and the project its
+    /// new mountpoint lies in. Open the session ([`session`](Self::session))
+    /// on exactly these, then call [`PrivSession::zfs_rename`].
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (`admin_only` for a tenant,
+    /// `pool_root`, `allow_datasets`, `block_datasets`, a floor rule),
+    /// `not_found`, `conflict` (`exists`, `mountpoint_not_empty`),
+    /// `invalid_input` (another pool, a name above or beneath the other).
+    pub async fn zfs_rename_keys(
+        &self,
+        from: &proto::zfs_ops::Dataset,
+        to: &proto::zfs_ops::Dataset,
+        role: &Role,
+    ) -> Result<Vec<LockKey>, HlError> {
+        Ok(self
+            .call::<proto::zfs_ops::ZfsRenameKeys>(&proto::zfs_ops::ZfsRenameParams {
+                from: from.clone(),
+                to: to.clone(),
+                role: role.clone(),
+            })
+            .await?
+            .keys)
+    }
+
     /// `docker.network_remove`: remove network `name` once nothing is
     /// attached; with `expect_project`, only when its compose project label
     /// names that project. A tenant only a network one of its projects
@@ -1547,6 +1575,31 @@ impl PrivSession {
         // connection_closed`, the rule the helper applied).
         self.broken = result.is_err() && !self.reader.answered_open;
         decode_result(&self.node, O::METHOD, result?)
+    }
+}
+
+impl PrivSession {
+    /// `zfs.rename`: rename `from` (and its tree) to `to`, in this session,
+    /// which must hold the keys [`PrivClient::zfs_rename_keys`] gave.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `lock_violation` (`not_held`) for a session
+    /// without the keys, `conflict` (`held` when a process outside the
+    /// host's mount namespace holds the tree, `changed`, `exists`), and
+    /// [`PrivClient::zfs_rename_keys`]'s refusals.
+    pub async fn zfs_rename(
+        &mut self,
+        from: &proto::zfs_ops::Dataset,
+        to: &proto::zfs_ops::Dataset,
+        role: &Role,
+    ) -> Result<proto::zfs_ops::ZfsRenameResult, HlError> {
+        self.call::<proto::zfs_ops::ZfsRename>(&proto::zfs_ops::ZfsRenameParams {
+            from: from.clone(),
+            to: to.clone(),
+            role: role.clone(),
+        })
+        .await
     }
 }
 

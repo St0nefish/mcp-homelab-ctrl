@@ -212,6 +212,8 @@ pub struct SnapRow {
     pub clones: Vec<DatasetName>,
     pub creation: u64,
     pub createtxg: u64,
+    /// Listed with [`snapshots_with_guid`] only.
+    pub guid: Option<u64>,
 }
 
 /// `zfs list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg`.
@@ -226,8 +228,31 @@ pub fn snapshots(
     root: &DatasetName,
     recursive: bool,
 ) -> Result<Vec<SnapRow>, OutputError> {
+    snapshots_of(bytes, root, recursive, false)
+}
+
+/// [`snapshots`] of `zfs list -Hp -t snapshot -o
+/// name,userrefs,clones,creation,createtxg,guid`.
+///
+/// # Errors
+///
+/// [`OutputError`].
+pub fn snapshots_with_guid(
+    bytes: &[u8],
+    root: &DatasetName,
+    recursive: bool,
+) -> Result<Vec<SnapRow>, OutputError> {
+    snapshots_of(bytes, root, recursive, true)
+}
+
+fn snapshots_of(
+    bytes: &[u8],
+    root: &DatasetName,
+    recursive: bool,
+    with_guid: bool,
+) -> Result<Vec<SnapRow>, OutputError> {
     const S: &str = "zfs list -t snapshot";
-    rows(S, bytes, 5)?
+    rows(S, bytes, if with_guid { 6 } else { 5 })?
         .into_iter()
         .map(|f| {
             let name = snapshot(S, f[0])?;
@@ -255,6 +280,11 @@ pub fn snapshots(
                 clones,
                 creation: num(S, f[3], "creation")?,
                 createtxg: num(S, f[4], "createtxg")?,
+                guid: if with_guid {
+                    Some(num(S, f[5], "guid")?)
+                } else {
+                    None
+                },
             })
         })
         .collect()

@@ -1205,6 +1205,10 @@ pub struct SnapshotRow {
     pub creation: u64,
     /// The transaction group: the creation order.
     pub createtxg: u64,
+    /// The snapshot's `guid`: the same on a source and on every replica
+    /// `zfs send` made of it. Absent from a helper that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1758,6 +1762,53 @@ pub struct ZfsDestroyKeysResult {
 impl Op for ZfsDestroyKeys {
     const METHOD: Method = Method::ZfsDestroyKeys;
     type Params = DatasetParams;
+    type Result = ZfsDestroyKeysResult;
+}
+
+/// `zfs.rename`: rename a dataset and its tree within its pool, inside a
+/// `lock.session` holding [`ZfsRenameKeys`]' set. The admin's.
+pub struct ZfsRename;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsRenameParams {
+    /// A lookup key: it must exist (`zfs list`).
+    pub from: Dataset,
+    /// The new name: the same pool, absent, its parent present.
+    pub to: Dataset,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsRenameResult {
+    pub from: String,
+    pub to: String,
+    /// `from`'s `mountpoint` before the rename (`none`, `legacy` or a
+    /// path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint_before: Option<String>,
+    /// `to`'s `mountpoint` after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint_after: Option<String>,
+}
+
+impl Op for ZfsRename {
+    const METHOD: Method = Method::ZfsRename;
+    type Params = ZfsRenameParams;
+    type Result = ZfsRenameResult;
+}
+
+/// `zfs.rename_keys`: exactly the key set a real `zfs.rename` of `from` to
+/// `to` requires its session to hold, computed now (§9.3). It holds every
+/// key `zfs.destroy_keys` gives `from`.
+pub struct ZfsRenameKeys;
+
+impl Op for ZfsRenameKeys {
+    const METHOD: Method = Method::ZfsRenameKeys;
+    type Params = ZfsRenameParams;
     type Result = ZfsDestroyKeysResult;
 }
 

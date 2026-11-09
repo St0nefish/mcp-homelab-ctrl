@@ -257,8 +257,8 @@ Every operation falls in one class. The class is a property of the verb:
 
 | Class | Meaning | Operations |
 |---|---|---|
-| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.session`, `lock.status`, `sanoid.get`, `path.*`, `dir.list`, `file.read`, `secret.{env_keys,list,scrub}`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df,networks,volumes,container_labels}`, `compose.{discover,locate,config,ps,baseline}` |
-| Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete` (the file and secret tools take the snapshot) |
+| Read-only | Changes nothing | `meta.*`, `helper.update_status`, `lock.session`, `lock.status`, `sanoid.get`, `path.*`, `dir.list`, `file.read`, `secret.{env_keys,list,scrub}`, `zfs.{pools,list,snapshots,holds,diff,get,resolve_path,destroy_keys,rename_keys}`, `btrfs.{filesystems,usage,subvolumes,subvolume_show,snapshots,destroy_preflight}`, `proc.*`, `nfsd.clients`, `docker.{ps,container_inspect,container_detail,image_inspect,logs,image_ls,df,networks,volumes,container_labels}`, `compose.{discover,locate,config,ps,baseline}` |
+| Reversible | A pre-operation snapshot can undo it (§5) | `file.write`, `file.attrs`, `file.remove`, `file.rename`, `dir.create`, `dir.remove`, `secret.set`, `secret.env_set`, `secret.generate`, `secret.copy`, `secret.delete` (the file and secret tools take the snapshot); `zfs.rename` (renaming back undoes it; session-only, admin only) |
 | Recoverable by hand | Changes configuration or running state; not snapshotted | `zfs.create`, `btrfs.subvolume_create`, `zfs.set`, `zfs.inherit`, `zfs.share`, `zfs.snapshot` (with or without a hold on the new snapshot), `zfs.hold` (`zfs.release_hold` removes it), `sanoid.set`, `sanoid.remove` (the file is replaced atomically; the result and changelog entry carry the before/after section), `compose.run` (all verbs), `compose.build`, `compose.baseline_add` (admin only; it adds to the record, which an admin run or the tenant ratchet rewrites), `docker.network_remove` (only a network nothing is attached to; `compose up` of its project recreates it), `policy.sync`, `helper.update` (Debian: the previous binary is kept as `<binary>.prev` and the new one is synced to disk and renamed over the old atomically; the downloaded file is signature-verified before it runs. NixOS: starts `nixos-upgrade.service`, whose previous system generation stays bootable) |
 | Irreversible | Nothing undoes it | `zfs.destroy`, `zfs.rollback`, `zfs.destroy_snapshot`, `btrfs.subvolume_delete`, `btrfs.snapshot_delete`, `zfs.release`, `zfs.release_hold` (the tag can be placed again, but an unheld snapshot is open to `fs-dredge` and to a destroy as soon as the hold is gone), `zfs.unshare`, `zfs.unmount`, `nfsd.unlock_filesystem`, `docker.image_prune`, `docker.exec` and `compose.oneshot` (the command's effects in the container, and through its mounts, are unknown to the server); `compose.run` `down`/`rm`/`rmi` remove containers or images |
 
@@ -269,7 +269,9 @@ irreversible.
 
 `zfs.unshare`, `zfs.unmount`, `zfs.release` and `nfsd.unlock_filesystem` are
 session-only: they run only inside a `lock.session` that holds the destroy
-hierarchy (§9.4), so they are reachable only as steps of the dataset destroy.
+hierarchy (§9.4), so they are reachable only as steps of the dataset destroy,
+or of a rename: `zfs.rename` is session-only too, and its set (`zfs.rename_keys`)
+holds the source's whole destroy set.
 `zfs.release_hold` releases one hold outside a session, under EX on the
 snapshot's dataset; the dataset policy must allow a destroy there, and the
 tool that reaches it (`homelab_snapshot_destroy` with `release_hold`) carries

@@ -314,6 +314,54 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `zfs.rename_keys` and `zfs.rename` for the admin: the keys are
+    /// EX on `from` and `to` with SH on their ancestors, and the rename
+    /// (recorded) succeeds inside any session, its mountpoints `None`, and
+    /// is `lock_violation` (`not_held`) outside one. A tenant `role` is
+    /// `denied` (`admin_only`) by both.
+    pub fn with_zfs_rename(&self) -> &Self {
+        use hlctrl_priv::lock::KeySet;
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::ops::LockMode;
+        use hlctrl_priv::proto::role::Role;
+        use hlctrl_priv::proto::zfs_ops::{
+            ZfsDestroyKeysResult, ZfsRename, ZfsRenameKeys, ZfsRenameResult,
+        };
+        let admin_only = |target: String| {
+            HelperError::new(ErrorKind::Denied, "zfs.rename is the admin's")
+                .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+                .with("target", target)
+        };
+        self.on::<ZfsRenameKeys, _>(move |p| {
+            if !matches!(p.role, Role::Admin) {
+                return Err(admin_only(p.from.to_string()));
+            }
+            let mut keys = KeySet::dataset(p.from.name(), LockMode::Ex);
+            keys.extend(&KeySet::dataset(p.to.name(), LockMode::Ex));
+            Ok(ZfsDestroyKeysResult {
+                keys: keys.to_wire(),
+            })
+        });
+        self.on_ctx::<ZfsRename, _>(move |ctx, p| {
+            if !matches!(p.role, Role::Admin) {
+                return Err(admin_only(p.from.to_string()));
+            }
+            if ctx.session().is_none() {
+                return Err(HelperError::new(
+                    ErrorKind::LockViolation,
+                    "zfs.rename must run in a session",
+                )
+                .with("reason", "not_held"));
+            }
+            Ok(ZfsRenameResult {
+                from: p.from.to_string(),
+                to: p.to.to_string(),
+                mountpoint_before: None,
+                mountpoint_after: None,
+            })
+        })
+    }
+
     /// Answer `docker.volumes` from `volumes` (project, volume name): the
     /// asked project's, for the admin or a tenant holding it.
     pub fn with_volumes(&self, volumes: &[(&str, &str)]) -> &Self {
@@ -1513,6 +1561,37 @@ mod tests {
             };
             assert_eq!(code, what, "{name}");
         }
+    }
+
+    /// `zfs_rename_keys` then `PrivSession::zfs_rename` in a session on
+    /// those keys; outside one, or for a tenant, the fake refuses.
+    #[tokio::test]
+    async fn zfs_rename_runs_in_a_session_on_its_keys() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::ops::{Holder, HolderTool};
+        use hlctrl_priv::proto::zfs_ops::Dataset;
+        let h = FakeHelper::new();
+        h.with_zfs_rename();
+        let c = h.priv_client("box4", "hlctrl");
+        let from = Dataset::parse("tank/apps/old").unwrap();
+        let to = Dataset::parse("tank/apps/new").unwrap();
+        let keys = c.zfs_rename_keys(&from, &to, &Role::Admin).await.unwrap();
+        assert!(keys.iter().any(|k| k.name == "tank/apps/new"));
+        assert!(
+            c.zfs_rename_keys(&from, &to, &tenant_of("old"))
+                .await
+                .is_err()
+        );
+        let holder = Holder {
+            tool: HolderTool::Cli,
+            op: "project.rename".into(),
+            reason: None,
+        };
+        let mut s = c.session(keys, 0, holder).await.unwrap();
+        let done = s.zfs_rename(&from, &to, &Role::Admin).await.unwrap();
+        assert_eq!(done.to, "tank/apps/new");
+        let calls = h.calls_of(Method::ZfsRename);
+        assert!(calls[0].in_session);
     }
 
     #[tokio::test]

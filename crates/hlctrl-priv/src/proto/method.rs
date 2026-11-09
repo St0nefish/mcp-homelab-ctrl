@@ -89,6 +89,8 @@ methods! {
     ZfsUnmount => "zfs.unmount",
     ZfsDestroy => "zfs.destroy",
     ZfsDestroyKeys => "zfs.destroy_keys",
+    ZfsRename => "zfs.rename",
+    ZfsRenameKeys => "zfs.rename_keys",
     // §11.7
     BtrfsFilesystems => "btrfs.filesystems",
     BtrfsUsage => "btrfs.usage",
@@ -166,6 +168,7 @@ impl Method {
             | Method::ZfsGet
             | Method::ZfsResolvePath
             | Method::ZfsDestroyKeys
+            | Method::ZfsRenameKeys
             | Method::BtrfsFilesystems
             | Method::BtrfsUsage
             | Method::BtrfsSubvolumes
@@ -217,6 +220,7 @@ impl Method {
             | Method::ZfsUnshare
             | Method::ZfsUnmount
             | Method::ZfsDestroy
+            | Method::ZfsRename
             | Method::BtrfsSnapshot
             | Method::BtrfsSubvolumeCreate
             | Method::BtrfsSubvolumeDelete
@@ -276,6 +280,8 @@ impl Method {
             | Method::ZfsUnmount
             | Method::ZfsDestroy
             | Method::ZfsDestroyKeys
+            | Method::ZfsRename
+            | Method::ZfsRenameKeys
             | Method::BtrfsSnapshot
             | Method::BtrfsSnapshots
             | Method::BtrfsSubvolumeCreate

@@ -19,6 +19,8 @@
 //! | `destroy` dry run | SH `D` + SH ancestors |
 //! | `destroy` | session only: [`Locker::session_only_destroy`](crate::lock::Locker::session_only_destroy) |
 //! | `destroy_keys` | none: reports the set `destroy` requires |
+//! | `rename` | session only: [`rename_keys`](crate::lock::rename_keys) |
+//! | `rename_keys` | none: reports the set `rename` requires |
 //! | `release`, `unshare`, `unmount` | session only: EX on the target dataset (so on every dataset of a destroy session's tree) and SH on its ancestors |
 
 use super::caller::{Caller, CallerKind};
@@ -57,6 +59,7 @@ use crate::proto::zfs_ops::{
     ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams, ZfsSnapshotsResult,
     ZfsUnmount, ZfsUnshare, ZfsUnshareResult,
 };
+use crate::proto::zfs_ops::{ZfsRename, ZfsRenameKeys, ZfsRenameParams, ZfsRenameResult};
 use crate::server::{CallContext, Dispatcher};
 use crate::zfs::args::{self, MountpointAssign, PropAssign, PropList};
 use crate::zfs::holders::ContainerLookup;
@@ -165,6 +168,8 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
     reg!(ZfsUnmount, unmount);
     reg!(ZfsDestroy, destroy);
     reg!(ZfsDestroyKeys, destroy_keys);
+    reg!(role ZfsRename, rename);
+    reg!(role ZfsRenameKeys, rename_keys);
 }
 
 // ---------------------------------------------------------------------------
@@ -425,11 +430,11 @@ fn snapshots(
     let root = p.root.name();
     dataset_check(&env.rt, root, Operation::Read)?;
     let zfs = env.zfs();
-    let cmd = argv(args::snapshots(zfs.zfs()?, root, p.recursive))?;
+    let cmd = argv(args::snapshots_with_guid(zfs.zfs()?, root, p.recursive))?;
     let out = run_on(&zfs, &cmd, "dataset", &root.to_string())?;
     let mut hidden = 0;
     let mut snapshots = Vec::new();
-    for s in parse::snapshots(out.stdout_bytes(), root, p.recursive)? {
+    for s in parse::snapshots_with_guid(out.stdout_bytes(), root, p.recursive)? {
         if p.prefix == Some(SnapshotPrefix::Pre) && !s.name.is_pre() {
             continue;
         }
@@ -445,6 +450,7 @@ fn snapshots(
             clones_hidden: u32::try_from(unseen.len()).unwrap_or(u32::MAX),
             creation: s.creation,
             createtxg: s.createtxg,
+            guid: s.guid,
         });
     }
     Ok(ZfsSnapshotsResult { snapshots, hidden })
@@ -1898,4 +1904,220 @@ fn tripwire(
     ))
     .with("reason", "tripwire")
     .with("names", listed))
+}
+
+// ---------------------------------------------------------------------------
+// zfs.rename / zfs.rename_keys
+// ---------------------------------------------------------------------------
+
+/// What a rename of `from` to `to` was planned as: the tree it moves, the
+/// mountpoint before, and where `to` will be mounted when that changes.
+struct RenamePlan<'a> {
+    members: Vec<DatasetName>,
+    mountpoint_before: Option<String>,
+    /// The planned new mountpoint of `to`, when it moves (an inherited
+    /// mountpoint under a mounted parent); `None` when it stays where it is
+    /// (`local`, `none`, `legacy`) or `to` will not be mounted.
+    mount: Option<PlannedMount<'a>>,
+}
+
+impl RenamePlan<'_> {
+    fn project(&self) -> Option<LockTarget> {
+        self.mount.as_ref().and_then(|m| m.project.clone())
+    }
+}
+
+/// The checks of a rename that need no lock: the caller, the two names,
+/// the dataset policy on every dataset of the tree under both names, that
+/// `from` exists and `to` and its tree do not, that `to`'s parent exists,
+/// and where `to` will be mounted.
+fn plan_rename<'a>(
+    env: &'a ZfsEnv,
+    zfs: &Zfs<'_>,
+    from: &DatasetName,
+    to: &DatasetName,
+    caller: &Caller,
+) -> Result<RenamePlan<'a>, HelperError> {
+    let rt = &env.rt;
+    if caller.kind() == CallerKind::Tenant {
+        return Err(denied(
+            super::compose::ADMIN_ONLY,
+            &from.to_string(),
+            "zfs.rename is the admin's",
+        ));
+    }
+    for d in [from, to] {
+        if d.depth() < 2 {
+            return Err(denied(
+                "pool_root",
+                &d.to_string(),
+                "a pool root is never renamed",
+            ));
+        }
+    }
+    if from.pool() != to.pool() {
+        return Err(HelperError::invalid_input(format!(
+            "{from} and {to} are in different pools; zfs renames within a pool"
+        ))
+        .with("field", "to"));
+    }
+    if from == to || is_descendant(to, from) || is_descendant(from, to) {
+        return Err(HelperError::invalid_input(format!(
+            "{to} is {from} itself, or above or beneath it"
+        ))
+        .with("field", "to"));
+    }
+    // The dataset policy as it stands for both callers (a tenant was refused
+    // above): an allow entry and no block or floor. The admin's mutation of a
+    // dataset no `fs.allow_datasets` entry lists (the replica under
+    // `bulk/backup/syncoid`) comes with the gaps work's
+    // `DatasetId::token_for(.., CallerKind)`, which this check adopts then.
+    dataset_check(rt, from, Operation::Mutate)?;
+    dataset_check(rt, to, Operation::Mutate)?;
+    let members = tree(zfs, from)?;
+    for m in &members {
+        dataset_check(rt, m, Operation::Mutate)?;
+        dataset_check(rt, &crate::lock::renamed(m, from, to)?, Operation::Mutate)?;
+    }
+    if exists(zfs, to)? {
+        return Err(
+            conflict("exists", format!("{to} already exists")).with("target", to.to_string())
+        );
+    }
+    let Some(parent) = to.parent() else {
+        return Err(HelperError::internal("a non-root dataset has no parent"));
+    };
+    if !exists(zfs, &parent)? {
+        return Err(not_found("dataset", &parent.to_string()));
+    }
+    refuse_helper_mounts(env, zfs, &members)?;
+    let before = get_one(zfs, from, PropName::Native(ReadProp::Mountpoint))?;
+    let moves = before.value.starts_with('/') && before.source != "local";
+    let mount = if moves {
+        target_mount(rt, zfs, &parent, to, None)?
+    } else {
+        None
+    };
+    Ok(RenamePlan {
+        members,
+        mountpoint_before: Some(before.value).filter(|v| v != "-"),
+        mount,
+    })
+}
+
+/// `conflict` (`held`) when a process outside the host's mount namespace,
+/// or an overlay, holds a dataset of the tree (as the destroy checks before
+/// it unmounts): a rename remounts the tree, and a namespace's copy would
+/// keep the old path alive. A walk cut at its bound refuses too.
+fn refuse_namespace_holders(
+    env: &ZfsEnv,
+    zfs: &Zfs<'_>,
+    from: &DatasetName,
+    members: &[DatasetName],
+) -> Result<(), HelperError> {
+    let anchors: Vec<String> = crate::zfs::topology::mount_props(zfs, members)?
+        .into_values()
+        .filter(|p| p.canmount != "off" && p.mountpoint.starts_with('/'))
+        .map(|p| p.mountpoint)
+        .collect();
+    let containers = env.containers.containers()?;
+    let proc = env.proc()?;
+    let held = crate::zfs::holders::scan(&proc, from, &anchors, containers.as_deref()).map_err(
+        |e| match e {
+            crate::zfs::holders::ScanError::Fs(e) => helper_error(e, "/proc"),
+            crate::zfs::holders::ScanError::Output(e) => e.into(),
+        },
+    )?;
+    if held.truncated {
+        return Err(conflict(
+            "held",
+            format!(
+                "the /proc walk was cut at its bound; {from} may be held, so it is not renamed"
+            ),
+        ));
+    }
+    if !held.holders.is_empty() || !held.overlays.is_empty() {
+        let pids: Vec<u32> = held.holders.iter().map(|h| h.pid).collect();
+        return Err(conflict(
+            "held",
+            format!(
+                "{from} is held by {} process(es) outside the host's mount namespace and {} \
+                 overlay(s); stop them (proc.mount_holders names them) before the rename",
+                held.holders.len(),
+                held.overlays.len()
+            ),
+        )
+        .with("pids", pids));
+    }
+    Ok(())
+}
+
+/// `zfs.rename_keys`: the [`rename_keys`](crate::lock::rename_keys) set a
+/// real `zfs.rename` of `from` to `to` requires its session to hold, as
+/// planned now. A read: it takes no key.
+fn rename_keys(
+    env: &ZfsEnv,
+    _ctx: &mut CallContext<'_>,
+    p: ZfsRenameParams,
+    caller: &Caller,
+) -> Result<ZfsDestroyKeysResult, HelperError> {
+    let (from, to) = (p.from.name(), p.to.name());
+    let zfs = env.zfs();
+    let plan = plan_rename(env, &zfs, from, to, caller)?;
+    let proc = env.proc()?;
+    let topo = topology(env, &proc);
+    Ok(ZfsDestroyKeysResult {
+        keys: crate::lock::rename_keys(&topo, from, to, plan.project())?
+            .keys()
+            .to_wire(),
+    })
+}
+
+/// `zfs.rename`: `zfs rename -- <from> <to>`, in a session holding
+/// [`rename_keys`](crate::lock::rename_keys).
+fn rename(
+    env: &ZfsEnv,
+    ctx: &mut CallContext<'_>,
+    p: ZfsRenameParams,
+    caller: &Caller,
+) -> Result<ZfsRenameResult, HelperError> {
+    let (from, to) = (p.from.name(), p.to.name());
+    let zfs = env.zfs();
+    let plan = plan_rename(env, &zfs, from, to, caller)?;
+    let proc = env.proc()?;
+    let topo = topology(env, &proc);
+    let keys = crate::lock::rename_keys(&topo, from, to, plan.project())?;
+    Locker::session_only(ctx, keys.keys())?;
+    // Planned again under the session: what was judged is what is renamed.
+    let plan = plan_rename(env, &zfs, from, to, caller)?;
+    if !keys
+        .keys()
+        .covers(crate::lock::rename_keys(&topo, from, to, plan.project())?.keys())
+    {
+        return Err(conflict(
+            "changed",
+            format!("the tree of {from} or the place of {to} changed; plan the rename again"),
+        ));
+    }
+    refuse_namespace_holders(env, &zfs, from, &plan.members)?;
+    let out = zfs.capture(&argv(args::rename(zfs.zfs()?, from, to))?)?;
+    if failed_with_exactly(&out, &does_not_exist(&from.to_string())) {
+        return Err(not_found("dataset", &from.to_string()));
+    }
+    if failed_with_exactly(
+        &out,
+        &format!("cannot rename to '{to}': dataset already exists"),
+    ) {
+        return Err(
+            conflict("exists", format!("{to} already exists")).with("target", to.to_string())
+        );
+    }
+    out.success()?;
+    let after = get_one(&zfs, to, PropName::Native(ReadProp::Mountpoint))?;
+    Ok(ZfsRenameResult {
+        from: from.to_string(),
+        to: to.to_string(),
+        mountpoint_before: plan.mountpoint_before,
+        mountpoint_after: Some(after.value).filter(|v| v != "-"),
+    })
 }

@@ -465,6 +465,9 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   like every other docker call; they need no privilege beyond it. `docker.networks` is the
   admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
   container's other labels or env.
+- `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
+  dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
+  as `proc.mount_holders` does) to refuse a tree another namespace holds.
 - `docker.network_remove` is `docker network rm -- <id>` of a network the helper resolved
   from `docker network ls`, run as root like the other docker calls, under the labelled
   project's lock; nothing beyond that privilege. Docker's own networks and any network with

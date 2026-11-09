@@ -15777,6 +15777,7 @@ nodes:
                 clones_hidden: 0,
                 creation: txg,
                 createtxg: txg,
+                guid: None,
             }
         }
 
@@ -26047,6 +26048,7 @@ nodes:
                         clones_hidden: 0,
                         creation: 1,
                         createtxg: 1,
+                        guid: None,
                     }],
                     hidden: 0,
                 })
@@ -26163,6 +26165,7 @@ nodes:
                         clones_hidden: 0,
                         creation: 1,
                         createtxg: 1,
+                        guid: None,
                     }],
                     hidden: 0,
                 })
@@ -26236,6 +26239,7 @@ nodes:
                     clones_hidden: 0,
                     creation: txg,
                     createtxg: txg,
+                    guid: None,
                 };
                 Ok(ZfsSnapshotsResult {
                     snapshots: vec![row("golden", 1), row("now", 2)],

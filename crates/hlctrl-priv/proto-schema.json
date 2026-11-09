@@ -30463,6 +30463,882 @@
         "type": "object"
       }
     },
+    "zfs.rename": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allowance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "all": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "annotations": {
+                                "type": "boolean"
+                              },
+                              "bind_classes": {
+                                "items": {
+                                  "enum": [
+                                    "docker_state",
+                                    "gpu",
+                                    "host_logs",
+                                    "host_metrics"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "binds": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "source": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "source"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "cap_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "device_cgroup_rules": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "devices": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "gpu": {
+                                "type": "boolean"
+                              },
+                              "group_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_namespaces": {
+                                "items": {
+                                  "enum": [
+                                    "cgroup",
+                                    "ipc",
+                                    "pid",
+                                    "userns",
+                                    "uts"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_network": {
+                                "type": "boolean"
+                              },
+                              "image": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "log_drivers": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "network_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "ipvlan",
+                                    "macvlan"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "networks": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "oom": {
+                                "type": "boolean"
+                              },
+                              "privileged": {
+                                "type": "boolean"
+                              },
+                              "secret_mounts": {
+                                "type": "boolean"
+                              },
+                              "security_opt": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "socket_proxy": {
+                                "enum": [
+                                  "none",
+                                  "read",
+                                  "write"
+                                ],
+                                "type": "string"
+                              },
+                              "volume_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "cifs",
+                                    "nfs"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "volumes": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "name"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "services": {
+                            "additionalProperties": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "annotations": {
+                                  "type": "boolean"
+                                },
+                                "bind_classes": {
+                                  "items": {
+                                    "enum": [
+                                      "docker_state",
+                                      "gpu",
+                                      "host_logs",
+                                      "host_metrics"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "binds": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "source": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "source"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "cap_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "device_cgroup_rules": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "devices": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "gpu": {
+                                  "type": "boolean"
+                                },
+                                "group_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_namespaces": {
+                                  "items": {
+                                    "enum": [
+                                      "cgroup",
+                                      "ipc",
+                                      "pid",
+                                      "userns",
+                                      "uts"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_network": {
+                                  "type": "boolean"
+                                },
+                                "image": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "log_drivers": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "network_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "ipvlan",
+                                      "macvlan"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "networks": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "oom": {
+                                  "type": "boolean"
+                                },
+                                "privileged": {
+                                  "type": "boolean"
+                                },
+                                "secret_mounts": {
+                                  "type": "boolean"
+                                },
+                                "security_opt": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "socket_proxy": {
+                                  "enum": [
+                                    "none",
+                                    "read",
+                                    "write"
+                                  ],
+                                  "type": "string"
+                                },
+                                "volume_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "cifs",
+                                      "nfs"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "volumes": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "name": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "name"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "projects": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "projects"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "role",
+          "to"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "mountpoint_after": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "mountpoint_before": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "to"
+        ],
+        "type": "object"
+      }
+    },
+    "zfs.rename_keys": {
+      "params": {
+        "additionalProperties": false,
+        "properties": {
+          "from": {
+            "type": "string"
+          },
+          "role": {
+            "oneOf": [
+              {
+                "const": "admin",
+                "type": "string"
+              },
+              {
+                "additionalProperties": false,
+                "properties": {
+                  "tenant": {
+                    "additionalProperties": false,
+                    "properties": {
+                      "allowance": {
+                        "additionalProperties": false,
+                        "properties": {
+                          "all": {
+                            "additionalProperties": false,
+                            "properties": {
+                              "annotations": {
+                                "type": "boolean"
+                              },
+                              "bind_classes": {
+                                "items": {
+                                  "enum": [
+                                    "docker_state",
+                                    "gpu",
+                                    "host_logs",
+                                    "host_metrics"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "binds": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "source": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "source"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              },
+                              "cap_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "device_cgroup_rules": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "devices": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "gpu": {
+                                "type": "boolean"
+                              },
+                              "group_add": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_namespaces": {
+                                "items": {
+                                  "enum": [
+                                    "cgroup",
+                                    "ipc",
+                                    "pid",
+                                    "userns",
+                                    "uts"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "host_network": {
+                                "type": "boolean"
+                              },
+                              "image": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "log_drivers": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "network_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "ipvlan",
+                                    "macvlan"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "networks": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "oom": {
+                                "type": "boolean"
+                              },
+                              "privileged": {
+                                "type": "boolean"
+                              },
+                              "secret_mounts": {
+                                "type": "boolean"
+                              },
+                              "security_opt": {
+                                "items": {
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "socket_proxy": {
+                                "enum": [
+                                  "none",
+                                  "read",
+                                  "write"
+                                ],
+                                "type": "string"
+                              },
+                              "volume_drivers": {
+                                "items": {
+                                  "enum": [
+                                    "cifs",
+                                    "nfs"
+                                  ],
+                                  "type": "string"
+                                },
+                                "type": "array"
+                              },
+                              "volumes": {
+                                "items": {
+                                  "additionalProperties": false,
+                                  "properties": {
+                                    "mode": {
+                                      "enum": [
+                                        "ro",
+                                        "rw"
+                                      ],
+                                      "type": "string"
+                                    },
+                                    "name": {
+                                      "type": "string"
+                                    }
+                                  },
+                                  "required": [
+                                    "mode",
+                                    "name"
+                                  ],
+                                  "type": "object"
+                                },
+                                "type": "array"
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "exec_privileged": {
+                            "type": "boolean"
+                          },
+                          "services": {
+                            "additionalProperties": {
+                              "additionalProperties": false,
+                              "properties": {
+                                "annotations": {
+                                  "type": "boolean"
+                                },
+                                "bind_classes": {
+                                  "items": {
+                                    "enum": [
+                                      "docker_state",
+                                      "gpu",
+                                      "host_logs",
+                                      "host_metrics"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "binds": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "source": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "source"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                },
+                                "cap_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "device_cgroup_rules": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "devices": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "gpu": {
+                                  "type": "boolean"
+                                },
+                                "group_add": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_namespaces": {
+                                  "items": {
+                                    "enum": [
+                                      "cgroup",
+                                      "ipc",
+                                      "pid",
+                                      "userns",
+                                      "uts"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "host_network": {
+                                  "type": "boolean"
+                                },
+                                "image": {
+                                  "type": [
+                                    "string",
+                                    "null"
+                                  ]
+                                },
+                                "log_drivers": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "network_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "ipvlan",
+                                      "macvlan"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "networks": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "oom": {
+                                  "type": "boolean"
+                                },
+                                "privileged": {
+                                  "type": "boolean"
+                                },
+                                "secret_mounts": {
+                                  "type": "boolean"
+                                },
+                                "security_opt": {
+                                  "items": {
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "socket_proxy": {
+                                  "enum": [
+                                    "none",
+                                    "read",
+                                    "write"
+                                  ],
+                                  "type": "string"
+                                },
+                                "volume_drivers": {
+                                  "items": {
+                                    "enum": [
+                                      "cifs",
+                                      "nfs"
+                                    ],
+                                    "type": "string"
+                                  },
+                                  "type": "array"
+                                },
+                                "volumes": {
+                                  "items": {
+                                    "additionalProperties": false,
+                                    "properties": {
+                                      "mode": {
+                                        "enum": [
+                                          "ro",
+                                          "rw"
+                                        ],
+                                        "type": "string"
+                                      },
+                                      "name": {
+                                        "type": "string"
+                                      }
+                                    },
+                                    "required": [
+                                      "mode",
+                                      "name"
+                                    ],
+                                    "type": "object"
+                                  },
+                                  "type": "array"
+                                }
+                              },
+                              "type": "object"
+                            },
+                            "type": "object"
+                          }
+                        },
+                        "type": "object"
+                      },
+                      "projects": {
+                        "items": {
+                          "type": "string"
+                        },
+                        "type": "array"
+                      }
+                    },
+                    "required": [
+                      "projects"
+                    ],
+                    "type": "object"
+                  }
+                },
+                "required": [
+                  "tenant"
+                ],
+                "type": "object"
+              }
+            ]
+          },
+          "to": {
+            "type": "string"
+          }
+        },
+        "required": [
+          "from",
+          "role",
+          "to"
+        ],
+        "type": "object"
+      },
+      "result": {
+        "properties": {
+          "keys": {
+            "items": {
+              "additionalProperties": false,
+              "properties": {
+                "kind": {
+                  "enum": [
+                    "dataset",
+                    "project"
+                  ],
+                  "type": "string"
+                },
+                "mode": {
+                  "enum": [
+                    "ex",
+                    "sh"
+                  ],
+                  "type": "string"
+                },
+                "name": {
+                  "type": "string"
+                }
+              },
+              "required": [
+                "kind",
+                "mode",
+                "name"
+              ],
+              "type": "object"
+            },
+            "type": "array"
+          }
+        },
+        "required": [
+          "keys"
+        ],
+        "type": "object"
+      }
+    },
     "zfs.resolve_path": {
       "params": {
         "additionalProperties": false,
@@ -32289,6 +33165,14 @@
                   "format": "uint64",
                   "minimum": 0,
                   "type": "integer"
+                },
+                "guid": {
+                  "format": "uint64",
+                  "minimum": 0,
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "name": {
                   "type": "string"

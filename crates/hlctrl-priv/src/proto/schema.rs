@@ -91,6 +91,7 @@ fn op_schema(m: Method) -> Value {
         zfs_ops::ZfsRollback, zfs_ops::ZfsDestroySnapshot, zfs_ops::ZfsReleaseHold,
         zfs_ops::ZfsRelease, zfs_ops::ZfsUnshare,
         zfs_ops::ZfsUnmount, zfs_ops::ZfsDestroy, zfs_ops::ZfsDestroyKeys,
+        zfs_ops::ZfsRename, zfs_ops::ZfsRenameKeys,
         btrfs_ops::BtrfsFilesystems, btrfs_ops::BtrfsUsage, btrfs_ops::BtrfsSubvolumes,
         btrfs_ops::BtrfsSubvolumeShow, btrfs_ops::BtrfsSnapshot, btrfs_ops::BtrfsSnapshots,
         btrfs_ops::BtrfsSubvolumeCreate, btrfs_ops::BtrfsDestroyPreflight,

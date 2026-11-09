@@ -142,6 +142,9 @@ pub const fn view_columns(view: ListView) -> &'static str {
 /// The columns of a snapshot listing.
 pub const SNAPSHOT_COLUMNS: &str = "name,userrefs,clones,creation,createtxg";
 
+/// [`SNAPSHOT_COLUMNS`] and each snapshot's `guid`, for `zfs.snapshots`.
+pub const SNAPSHOT_GUID_COLUMNS: &str = "name,userrefs,clones,creation,createtxg,guid";
+
 /// `$ZPOOL list -Hp -o <POOL_COLUMNS>`.
 pub fn pools(zpool: Cmd<'_>) -> Cmd<'_> {
     zpool.lits(&["list", "-Hp", "-o", POOL_COLUMNS])
@@ -180,13 +183,22 @@ pub fn snapshots<'a>(
     root: &DatasetName,
     recursive: bool,
 ) -> Result<Cmd<'a>, ArgvError> {
+    snapshots_of(zfs, SNAPSHOT_COLUMNS, root, recursive)
+}
+
+fn snapshots_of<'a>(
+    zfs: Cmd<'a>,
+    columns: &'static str,
+    root: &DatasetName,
+    recursive: bool,
+) -> Result<Cmd<'a>, ArgvError> {
     let c = zfs.lits(&[
         "list",
         "-Hp",
         "-t",
         "snapshot",
         "-o",
-        SNAPSHOT_COLUMNS,
+        columns,
         "-s",
         "createtxg",
     ]);
@@ -196,6 +208,20 @@ pub fn snapshots<'a>(
         c.lits(&["-d", "1"])
     };
     c.end_of_options().arg(root)
+}
+
+/// [`snapshots`] with each snapshot's `guid` as a sixth column
+/// ([`SNAPSHOT_GUID_COLUMNS`]).
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn snapshots_with_guid<'a>(
+    zfs: Cmd<'a>,
+    root: &DatasetName,
+    recursive: bool,
+) -> Result<Cmd<'a>, ArgvError> {
+    snapshots_of(zfs, SNAPSHOT_GUID_COLUMNS, root, recursive)
 }
 
 /// One snapshot's row: `$ZFS list -Hp -t snapshot -o <SNAPSHOT_COLUMNS> --
@@ -449,6 +475,21 @@ pub fn destroy_tree<'a>(
     let c = zfs.lits(&["destroy", "-r"]);
     let c = if dry_run { c.lits(&["-n", "-v"]) } else { c };
     c.end_of_options().arg(ds)
+}
+
+/// `$ZFS rename -- <from> <to>`. Never `-r`, `-p`, `-f` or `-u`: no
+/// flag is representable. Both names are [`DatasetName`]s, so neither can
+/// name a snapshot or a bookmark.
+///
+/// # Errors
+///
+/// [`ArgvError`].
+pub fn rename<'a>(
+    zfs: Cmd<'a>,
+    from: &DatasetName,
+    to: &DatasetName,
+) -> Result<Cmd<'a>, ArgvError> {
+    zfs.lit("rename").end_of_options().arg(from)?.arg(to)
 }
 
 /// `$ZFS hold -- <tag> <snap>`. Never `-r`: one snapshot, one tag.
