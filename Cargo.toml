@@ -39,8 +39,8 @@ thiserror    = "2"
 anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
 reqwest      = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
-sha2         = "0.10"
-hmac         = "0.12"
+sha2         = "0.11"
+hmac         = "0.13"
 # Per-process key for the opaque freshness token of redacted files.
 getrandom    = "0.3"
 hex          = "0.4"
@@ -48,7 +48,7 @@ hex          = "0.4"
 base64       = "0.23"
 # hlctrl-priv's helper.update: Ed25519 (RFC 8032) verification of a signed
 # release before it is ever executed. Verification only: no std, no rand.
-ed25519-dalek = { version = "2", default-features = false }
+ed25519-dalek = { version = "3", default-features = false }
 # Syscalls: the hlctrl-priv helper (SO_PEERCRED, recv with MSG_PEEK, *at calls) and
 # hlctrl-core (geteuid, for the SSH control directory check).
 rustix       = { version = "1", features = ["event", "fs", "net", "process", "std"] }
