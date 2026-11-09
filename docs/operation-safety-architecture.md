@@ -403,6 +403,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}`; on btrfs `btrfs.destroy_preflight`, then `btrfs.subvolume_delete`, which re-checks under its lock | irreversible; approval |
 | `homelab_compose` | `compose.discover`; for an operator's `up` and `rebuild` the dry run `compose.config` (and `compose.locate` when a bind needs the project directory); `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) and, before a `rebuild` with `no_cache`/`pull`, `compose.build`; after an approval `compose.baseline_add` | recoverable by hand |
 | `homelab_compose_baseline` | `compose.discover`, `compose.baseline` | read |
+| `homelab_compose_standards` | `compose.discover`, the dry run `compose.config` per project | read |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
 | `homelab_docker_image_prune` | `docker.image_prune` | irreversible; approval |
@@ -1935,7 +1936,9 @@ is not root-owned or that is reached through a symlink, so no other user can.
 ### 8.8 The dry run (`compose.config`)
 
 `compose.config` is the judge-only dry run the approval gate reads. It takes
-the project's SH lock, writes nothing and never returns the rendered config.
+the project's SH lock and writes nothing. Of the rendered config it returns
+only the cut the compose standards read (`standards`, below), never the
+environment.
 
 - **What it renders.** The project with every profile it declares enabled
   (`config --profiles`, then one render with all of them), so a service behind
@@ -1966,6 +1969,40 @@ the project's SH lock, writes nothing and never returns the rendered config.
   fields. They are matched exactly as a tenant allowance is (bind subsumption,
   modes, classes) and mark an item `in_shared`; they admit nothing, for either
   role: the refusals and verdicts are unchanged.
+- **`standards`.** A rendered report also carries the compose standards'
+  sources (`StandardsSources`, §8.9): every raw compose file compose reads
+  (the `-f` files, the candidate in its file's place, each `include` and
+  `extends` file inside the project directory), each with
+  `${PROJECT_BASE_PATH}` resolved as compose resolves it there
+  (`compose::interp`, the bind check's resolution: an included file sees the
+  including project's value), and the render cut to the keys the standards
+  read (no `environment`). Known secret values are scrubbed from both. The
+  helper judges nothing here. At most 4 MiB of raw text; files past it are
+  named in `omitted`.
+
+### 8.9 Compose standards
+
+The homelab compose standards (absolute `${PROJECT_BASE_PATH}` paths, `net-*`
+networks declared with `name:`, no implicit `default` network, internal inner
+networks, egress and reverse-proxy networks and their owners, pinned
+addressing inside the node's range, the docker socket only behind the vetted,
+hardened proxy, no digest or full-version image pins) are a server-side
+policy, not a floor: `hlctrl_core::standards::check` judges a dry run's
+sources (§8.8) with `server.yaml` `standards` and the render items' baseline
+statuses (nothing new joins `net-traefik`). The verdict is the caller's role:
+
+- **Tenant:** an error finding no exception covers refuses the call (`denied`,
+  rule `standards`, the findings in `data.findings`): a compose-file write
+  (checked out of the lock and again under it), `homelab_secret_wire`, and
+  `up`/`rebuild` (a dry run for the tenant's role before the run).
+- **Admin:** never refused. The findings are warnings in the response, in the
+  approval summary when the call asks for another reason, and on the CLI's
+  stderr; they never make a call ask.
+
+No node policy key exists for them, and the helper's floor and bind policy
+are unchanged. An exception (`standards.exceptions`) reports a finding
+`excepted` with its reason. `homelab_compose_standards` / `hlctrl compose
+standards` read the findings of existing projects and refuse no one.
 
 ---
 
@@ -2293,6 +2330,7 @@ unless marked unverified.
 | Caller roles | Done. Every helper request that judges or touches content carries a `role` (`hlctrl_priv::proto::role::Role`: `admin`, or `tenant` with its projects and `Allowance`), asserted by the controller (`hlctrl_core::caller::CallerRole`, no default): `admin` for operator sessions and the CLI, `tenant` with the grant's resolved allowance for grant tokens. The helper trusts it. The floor is one table of rule, direction and role (`hlctrl_priv::floor::refuses`); compose findings are classed and decided per role (§8.5); the baseline is per project on the node (§8.7). Node policy holds no per-role rule. |
 | Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition and a registry image (`ops::compose::unverified_images`), judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
 | Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, with an optional pinned `image` that each tenant run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pin_candidates`). A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
+| Compose standards (§8.9) | Done in code. `hlctrl_core::standards` (`config`, `yaml` on `saphyr-parser`, `rules`) over the `compose.config` report's additive `standards` sources (PROTOCOL 5); `server.yaml` `standards` (MCP and CLI read the same section); a tenant refused on compose-file writes, `homelab_secret_wire` and `up`/`rebuild`, the admin warned; `homelab_compose_standards` and `hlctrl compose standards`. Golden unit tests per rule, the role verdicts on each edge against canned helpers; no VM test exercises it. Partly checked: `extends` from a file outside the project and anchors are judged from the render but located only at the nearest raw key; an IPv6 subnet is not range-checked; a cross-project network's single owner is checked only as "no project declares a reserved name". |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |

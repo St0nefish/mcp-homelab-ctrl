@@ -567,6 +567,26 @@ Grant field `exec_privileged`:
 - **Migration:** today's node default (`exec_into_privileged: true`) changes for tenants, so
   the upgrade record lists the grants that need the field.
 
+## Compose standards
+
+The owner's compose standards (KB `docker-best-practices.md`, *Homelab compose
+standards*; `docker-network-isolation.md`) are enforced by the server, keyed on
+the caller's role, never on node policy:
+
+- **Tenant:** an error finding refuses the compose-file write, the secret wiring
+  or the `up`/`rebuild` (`denied`, rule `standards`), unless an exception in
+  `server.yaml` `standards.exceptions` covers it.
+- **Admin:** every finding is a warning in the response; nothing is refused, so
+  a migration can pass through non-compliant states. Findings appear in an
+  approval prompt the call raises anyway and never raise one.
+
+The checks need what only the helper reads (raw compose files, the
+`${PROJECT_BASE_PATH}` an included file sees), so `compose.config` reports them
+additively; the judging is one function in `hlctrl-core` that the MCP server
+and the CLI share. Configuration is a `standards` section of `server.yaml`, with
+no node-policy keys. Contract: operation-safety §8.9, TOOLS.md *Compose
+standards*, `homelab_usage` `standards`.
+
 ## Docs that carry the contract
 
 These describe the result; each changes in the same commit as the code it describes:

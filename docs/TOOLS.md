@@ -46,7 +46,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -262,6 +262,29 @@ and disagree resolve to `required`.
     allowance field that admits it), and its compose ops are refused the
     same way by the helper's run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
+  - **Compose standards.** With `server.yaml` `standards.enabled: true`
+    (`hlctrl_core::standards`; rules and examples in `homelab_usage` section
+    `standards`), the same render is checked against the homelab compose
+    standards on `homelab_file_write`, `homelab_file_edit` and
+    `homelab_secret_wire` of a compose file and on `homelab_compose` `up` and
+    `rebuild`. The render comes from `compose.config` with the caller's role;
+    the helper reports the raw compose files (each with its
+    `${PROJECT_BASE_PATH}`) and the render (`ConfigReport.standards`). Each
+    finding is `{ "rule", "severity" ("error" | "warning"), "service"?,
+    "file"?, "line"?, "quote"?, "message", "fix", "excepted"? }`; `rule` is a
+    stable `standards:<name>` id; `excepted` is the reason of the
+    `standards.exceptions` entry that covers it (it never refuses). Per
+    caller: a **grant** is refused when a finding of severity `error` is not
+    excepted: `denied` with `data.rule: "standards"`, `data.node`,
+    `data.project` and `data.findings`, a hint per rule, and nothing written
+    or run (a write is checked again under the lock). An **operator** is
+    never refused: the response carries `standards`: `{ "checked",
+    "findings", "summary" }` (a one-line count), and when the call asks for
+    approval anyway its summary shows the findings (the first eight, under
+    *Compose standards*); they never make a call ask. `checked: false` means
+    the node's helper does not report the sources yet (nothing was checked,
+    nothing refused). The checks are off, and `standards` absent, without
+    the section.
   - **Which gate.** Chosen per session, in this order:
     `approval.gate.clients[<OAuth client_id>]` (the client of the verified
     access token) for an OAuth operator, or `approval.gate.static_token` for
@@ -999,7 +1022,11 @@ and disagree resolve to `required`.
   `homelab_sanoid_set` and `homelab_sanoid_remove` `/before`, `/after`,
   `/kept_keys/*`; `homelab_grant_list` `/grants/*/latest_report/message`,
   `/grants/*/latest_report/link`; `homelab_grant_show`
-  `/grant/reports/*/message`, `/grant/reports/*/link`. Every other tool has
+  `/grant/reports/*/message`, `/grant/reports/*/link`; `homelab_file_edit`,
+  `homelab_file_write`, `homelab_secret_wire` and `homelab_compose` also
+  `/standards/findings/*/quote`, `/message`, `/fix` and `/excepted` under the
+  same prefix; `homelab_compose_standards` the same four under
+  `/projects/*/findings/*`, and `/errors/*/error/message`. Every other tool has
   an empty list. *CLI:* unchanged; it prints the raw text for a human.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
@@ -1703,7 +1730,10 @@ its owner, group and mode.
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
   `baseline` is present after an approved compose-file edit (§Conventions,
-  *Content approval*).
+  *Content approval*). `standards` is present on an operator's edit of a
+  compose file while the standards are on (§Conventions, *Compose
+  standards*); a grant's edit with an error finding is refused `denied`
+  (rule `standards`).
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
   "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
   `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
@@ -1783,6 +1813,9 @@ Write a file in full, creating it if needed; or create a directory.
   `bind_denied` when the render refuses (§Conventions, *Content approval*;
   the same holds for `homelab_file_edit`). After an approved write the
   response carries `baseline` (`{"added", "created"}` or `{"error"}`).
+- The compose standards (§Conventions, *Compose standards*) judge the
+  candidate: an operator's response carries `standards`, a grant with an
+  error finding is refused `denied` (rule `standards`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
 - Content over the 1 MiB cap is refused before anything is sent, as a read
@@ -2315,7 +2348,9 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   (`self_target`) and an operator asked (*Self identity*).
 - **Returns:** the `homelab_file_write` body of the compose file (`node`,
   `path`, `diff`, `sha256`, `size`, `created`, `attrs`, `attr_warnings`,
-  `snapshot`, `warnings?`, `changelog`, `baseline?`) plus `service` (the
+  `snapshot`, `warnings?`, `changelog`, `baseline?`, `standards?`: the
+  edited file faces the compose standards as `homelab_file_edit`'s does)
+  plus `service` (the
   compose service wired), `wiring` (`{"env_file": NAME}` or `{"file_var":
   "VAR_FILE", "name", "target": "/run/secrets/NAME"}`) and `changed`. With
   `changed: false` only `node`, `path`, `service`, `wiring`, `changed` and
@@ -2325,7 +2360,8 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
 - **Errors:** `invalid_input`, `reason_required`, `forbidden_by_grant`,
   `self_target`, `approval_*`, `ambiguous`, `not_found` (the secret, or the
   service), `validation_failed` (the project does not render), `stale_read`,
-  `locked`, `bind_denied` (a grant), `helper`.
+  `locked`, `bind_denied` (a grant), `denied` (rule `standards`, a grant),
+  `helper`.
 - **CLI.** `hlctrl secret-wire <service> [--node N] [--compose-service S]
   [--file F] (--env-file NAME | --file-var VAR --name NAME) [--reason R]
   [--no-changelog] [--yes]`: the same function (`secret_wire_matched`),
@@ -2848,7 +2884,7 @@ behave, and what each refusal means. The text is
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
-  `discovery`, `refusals`, `limits`. Omit it for the whole document.
+  `standards`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
   ```json
@@ -3891,6 +3927,11 @@ the tag. Any of these refuses the operation before compose runs.
   asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
   by the helper alone and never grows the baseline: it narrows it to what
   the current render still holds.
+- **Compose standards.** While the standards are on, `up` and `rebuild`
+  dry-run the project for the caller's role first (§Conventions, *Compose
+  standards*; an operator's content approval reuses that render): a grant
+  with an error finding is refused `denied` (rule `standards`) and nothing
+  runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
@@ -3898,7 +3939,9 @@ the tag. Any of these refuses the operation before compose runs.
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
   glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
-  `RunEvent`s) exist only on the CLI, which also runs `check`. `--services`
+  `RunEvent`s) exist only on the CLI, which also runs `check` and
+  `standards` (`homelab_compose_standards`); `up` and `rebuild` print the
+  standards findings to stderr first and are never refused one. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
   the tool's `containers` body.
 - **Self-target** — `self_target`, same envelope, raised after discovery and
@@ -4022,6 +4065,41 @@ again (§Conventions, *Content approval*). Never writes.
   the same `hlctrl_core::compose_baseline::baseline`, for the admin. The table
   prints the record's state, then the project items and each service's items
   (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
+
+### `homelab_compose_standards`
+
+Checks compose projects against the homelab compose standards (§Conventions,
+*Compose standards*) as they stand on the node. A read: it refuses no one.
+
+- Arguments: `service?` (a project, service or container name, resolved as
+  for `homelab_compose_baseline`), `node?`. With `service`: that one project
+  (`node` only to pick among nodes). Without: every compose project on
+  `node`, or on every helper node; for a grant, only the projects its
+  `compose.standards` rules cover, on the nodes they name.
+- Each project is dry-run by its node's helper (`compose.config`, every
+  profile enabled) with the caller's role, then checked
+  (`hlctrl_core::standards::project_report`).
+- **Returns:** `{ "enabled", "projects": [{ "node", "project", "checked"?,
+  "findings"?, "summary"? }], "errors": [{ "node", "project"?, "error" }] }`.
+  `checked`, `findings` and `summary` are absent while the standards are off
+  (`enabled: false`, and then nothing is asked of any node when no `service`
+  is named). A project that does not render, or a node that could not be
+  asked, is an `errors` entry; a project directory with no compose file yet
+  is skipped.
+- **Errors:** target resolution (`not_found`, `ambiguous`) with `service`;
+  `unknown_node`; a grant outside its rules is `forbidden_by_grant`.
+- Tier: base, read. Mode `never` (no approval). Op `compose.standards`,
+  grantable on a `project`, `root` or `node` target. Policy key
+  `compose.standards`, no reason required.
+- **CLI.** `hlctrl compose standards [<SERVICE> [--node N] | --node N |
+  --all-nodes] [-o json]`, over the same `project_report`, for the admin. The
+  table prints each project's summary, then one `warning:` (or `excepted:`)
+  line per finding with its quoted line, escaped for the terminal; `-o json`
+  is the tool's body. It exits 1 when a project could not be checked, never
+  for a finding. `hlctrl compose up` and `rebuild` print the same lines to
+  stderr before they run, and `hlctrl file-write`, `file-edit` and
+  `secret-wire` print a compose file's findings to stderr (their `-o json`
+  body carries `standards`); none of them is refused a finding.
 
 ### `homelab_compose_remove`
 
@@ -6758,6 +6836,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
 | `homelab_compose_baseline` | `compose.baseline` | project | yes |
+| `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
 | `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |

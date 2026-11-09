@@ -217,8 +217,8 @@ Remove them from every `nodes/<host>/policy.yaml` before
 installing a helper that refuses them.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
-`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared` and
-`approval`; every key at every level is optional, and an unknown key or a YAML anchor is a
+`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
+`approval` and `standards`; every key at every level is optional, and an unknown key or a YAML anchor is a
 parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
 startup and, at a reload, leaves the previous policy in force.
 
@@ -369,6 +369,74 @@ agent-sandbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
 would run every unnamed session's calls unasked), a grant never has it, and the self-declared
 `clientInfo.name` never selects it. `static_token: none` exists, but the static token reaches
 no administration tool, so automation that mints grants needs an OAuth client.
+
+`standards` (both roles, judged per role) turns on the homelab compose standards checks
+(`hlctrl_core::standards`; the rules are `homelab_usage` section `standards`). They run on
+every compose-file write or edit, `homelab_secret_wire`, compose `up` and `rebuild`, and
+`homelab_compose_standards` / `hlctrl compose standards`. A **tenant** is refused an error
+finding (`denied`, rule `standards`); the **admin** (operator sessions and the CLI) gets every
+finding as a warning and is never refused, so the section needs no entry for the admin to get
+past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same
+section from its config clone. The section is validated whole at load: an unknown key, a rule
+id that is not a standards rule, a range that is not an IPv4 CIDR with no host bits, an
+egress network not named `net-*`, a ZFS property name that is not one, or an exception
+without its project, rules or reason refuses the whole file.
+
+```yaml
+standards:
+  enabled: true
+  traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
+  socket_proxy_images: [wollomatic/socket-proxy]   # repositories, no tag: may mount the socket
+  nodes:
+    charlie:
+      pinned_range: 198.51.128.0/17           # where ipam subnets and ipv4_address pins go
+      egress:                                # egress network -> the project that owns it
+        net-internet: traefik
+        net-vpn: media-tools
+      # Optional, for the project lifecycle tools (no check reads them but the two traefik keys):
+      # traefik_project: traefik             # this node's traefik project (default: the global one)
+      # traefik_service: traefik             # its traefik service (default: traefik)
+      # datasets:
+      #   props: {compression: lz4, atime: "off", xattr: sa, dnodesize: auto}
+      #   sanoid_template: docker            # use_template of a new project's sanoid section
+      # replica: {node: charlie, prefix: bulk/backup/syncoid}
+    alpha:
+      pinned_range: 198.19.128.0/17
+      egress: {net-internet: traefik}
+    delta:
+      pinned_range: 203.0.128.0/17
+      egress: {net-internet: traefik}
+  exceptions:                                # {node?, project, service?, rules, reason}
+    - node: charlie
+      project: tdarr-test
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: the /scratch/tdarr/test stacks stay on net-traefik until they are retired
+    - node: charlie
+      project: common
+      rules: [standards:reserved_network, standards:egress_owner, standards:network_internal]
+      reason: net-internet and net-traefik are still declared by the deleted common project
+    - project: devbox-manager
+      rules: [standards:network_name, standards:network_internal, standards:network_unnamed]
+      reason: devbox box networks are created per box by the manager
+    - node: charlie
+      project: gitea
+      service: runner-1
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount, homelab-admin issue 284
+    - node: charlie
+      project: github-runner
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount, homelab-admin issue 286
+```
+
+The exceptions above are the owner's current ones, as an example: the project names of the
+`/scratch/tdarr/test` stacks, the devbox manager and the runners are yours to fill in (list
+each test-stack project separately). An exception names its `project`, optionally its `node`
+(absent: every node) and `service` (absent: the project's every service and its project-wide
+findings), the rule ids it covers, and why. A covered finding is reported `excepted` with the
+reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
+addressing unchecked there (comments on pins are still checked), and a network named in no
+`egress` map is an ordinary network that must be `internal: true`.
 
 Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
 the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
@@ -1084,7 +1152,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); no YAML anchors, duplicate keys or unknown keys |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
-| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an unknown key) |
+| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
 | An admin call answers `approval_unavailable` | The session has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
 | Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |
