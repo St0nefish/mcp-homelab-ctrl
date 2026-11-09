@@ -4155,6 +4155,49 @@ impl HomelabServer {
     /// The nodes a grant's list call may ask: those its rules list the op
     /// on; a `node` outside them refuses the call before anything is asked.
     /// `None` (every node) for an operator.
+    /// The projects a grant's `homelab_drift` reads, and the nodes they are
+    /// on (`None`: the admin, every project): those the gate keeps on the nodes its rules list. A
+    /// grant whose rules keep none is refused like any call outside its
+    /// scope.
+    pub(crate) async fn drift_scope(
+        &self,
+        gate: &ListGate,
+        inv: &Inventory,
+        node: Option<&str>,
+    ) -> Result<Option<(BTreeSet<String>, Vec<String>)>, HlError> {
+        let named = json!({"type": "node", "node": node});
+        let Some(nodes) = self.list_scope(gate, node, &named)? else {
+            return Ok(None);
+        };
+        let mut seen = Vec::new();
+        let mut keep = BTreeSet::new();
+        for (name, _) in inv.helper_nodes() {
+            if !nodes.contains(name) || node.is_some_and(|n| n != name) {
+                continue;
+            }
+            let roots = discovery::project_roots(self.runner.as_ref(), inv, &self.cfg, name)
+                .await
+                .unwrap_or_default();
+            for (project, root) in roots {
+                let t = OpTarget::Project {
+                    node: name.to_string(),
+                    project: project.clone(),
+                    root: Some(root),
+                };
+                if gate.keep(&t) {
+                    keep.insert(project);
+                    if !seen.iter().any(|n| n == name) {
+                        seen.push(name.to_string());
+                    }
+                }
+            }
+        }
+        if keep.is_empty() {
+            return Err(self.refuse(gate.op, named, "no rule keeps a project there"));
+        }
+        Ok(Some((keep, seen)))
+    }
+
     fn list_scope(
         &self,
         gate: &ListGate,

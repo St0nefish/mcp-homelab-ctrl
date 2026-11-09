@@ -254,6 +254,18 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/warnings/*",
         ],
     ),
+    // Findings quote compose files; errors carry helper messages.
+    (
+        "homelab_drift",
+        &[
+            "/nodes/*/checks/standards/*/findings/*/quote",
+            "/nodes/*/checks/standards/*/findings/*/message",
+            "/nodes/*/checks/standards/*/findings/*/fix",
+            "/nodes/*/checks/standards/*/findings/*/excepted",
+            "/nodes/*/checks/*/*/error/message",
+            "/nodes/*/skipped/*/why",
+        ],
+    ),
     (
         "homelab_project_route",
         &[

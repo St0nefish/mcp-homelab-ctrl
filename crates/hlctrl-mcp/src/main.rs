@@ -1298,6 +1298,16 @@ struct ProjectRenameParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DriftParams {
+    /// One node (default: every enabled node).
+    #[serde(default)]
+    node: Option<String>,
+    /// The checks (default: all).
+    #[serde(default)]
+    checks: Vec<hlctrl_core::lifecycle::drift::DriftCheck>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeStandardsParams {
     /// One compose project: a project, service or container name. Omit to
     /// check every project (on `node`, or on every node).
@@ -5519,6 +5529,57 @@ impl HomelabServer {
         .await;
         self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
             .await
+    }
+
+    #[tool(
+        name = "homelab_drift",
+        description = "What on a node no longer matches what it should be, per node: \
+                       `policy_paths` (policy roots and path entries that do not exist), \
+                       `orphan_networks` (networks a compose project created that nothing \
+                       has any more), `rp_networks` (a net-rp-* only traefik is on), \
+                       `routed_labels` (traefik.enable=true without a valid \
+                       traefik.docker.network), `container_config` (containers created from \
+                       another config than the files render: `stale`, `orphan_service`, and \
+                       services `not_created`), `standards` (every project's compose \
+                       standards findings, live endpoint drift included). `checks` limits \
+                       them. An unreachable node is in `skipped`. A grant gets \
+                       `container_config` and `standards` for its own projects; the node-wide \
+                       checks are skipped (`tenant_scope`). Read-only."
+    )]
+    async fn homelab_drift(&self, Parameters(p): Parameters<DriftParams>) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::drift::{DriftReq, drift};
+        const OP: &str = "drift.read";
+        let result = async {
+            let principal = Self::caller()?;
+            let gate = self.list_gate(&principal, OP, json!({"node": p.node}))?;
+            let inv = self.load_inventory().await?;
+            let scope = self.drift_scope(&gate, &inv, p.node.as_deref()).await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: "homelab_drift",
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx =
+                self.lifecycle_ctx(&principal, &inv, &compose, &judge, policy.standards(), None);
+            drift(
+                &ctx,
+                DriftReq {
+                    nodes: match &scope {
+                        Some((_, nodes)) => nodes.clone(),
+                        None => p.node.clone().into_iter().collect(),
+                    },
+                    checks: p.checks.clone(),
+                    projects: scope.map(|(p, _)| p),
+                },
+            )
+            .await
+        }
+        .await;
+        reply(result)
     }
 
     #[tool(
@@ -24821,6 +24882,7 @@ nodes:
             /// `homelab_infra_issue_file`) or act on the grant itself
             /// (`homelab_report_status`).
             const WITHOUT_REASON: &[&str] = &[
+                "homelab_drift",
                 "homelab_which",
                 "homelab_status",
                 "homelab_nodes",
@@ -25910,6 +25972,7 @@ nodes:
                 "homelab_project_create" => {
                     json!({"node": "nodeA", "project": "newapp", "reason": "r"})
                 }
+                "homelab_drift" => json!({"node": "nodeA"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
                 "homelab_sanoid_get" => ds.clone(),
                 "homelab_sanoid_set" => {
@@ -25967,6 +26030,7 @@ nodes:
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
+                "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await

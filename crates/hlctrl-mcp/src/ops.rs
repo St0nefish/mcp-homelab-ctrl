@@ -357,6 +357,8 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // Project lifecycles: operator only (traefik, datasets, replicas and
     // other projects' references are beyond any project).
     entry("homelab_project_route", &["project.route"], Node, false),
+    // A read: a grant sees its own projects' container and standards drift.
+    entry("homelab_drift", &["drift.read"], Project, true),
     entry(
         "homelab_project_rename",
         &["project.rename", "project.rename_preflight"],

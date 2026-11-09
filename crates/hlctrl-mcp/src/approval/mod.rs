@@ -188,6 +188,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_project_create", Dynamic),
         ("homelab_project_teardown", Always),
         ("homelab_project_rename", Always),
+        ("homelab_drift", Never),
         (APPROVE_TOOL, Never),
     ]
 };

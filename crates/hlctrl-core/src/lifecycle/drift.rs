@@ -1,0 +1,426 @@
+//! `homelab_drift` / `hlctrl drift`: what on a node no longer matches what
+//! it should be. Read-only.
+//!
+//! Checks ([`DriftCheck`]): `policy_paths` (policy roots and path entries
+//! that do not exist), `orphan_networks` (networks a compose project
+//! created that no discovered project and no container has), `rp_networks`
+//! (a `net-rp-*` only the traefik project's containers are on),
+//! `routed_labels` (a `traefik.enable=true` container without a
+//! `traefik.docker.network`, or naming a network it is not on),
+//! `container_config` (`compose.drift`: containers created from another
+//! config than the files render) and `standards` (every project's compose
+//! standards findings, from each of [`STANDARDS_SOURCES`]). The node-wide
+//! checks are the admin's; a tenant gets `container_config` and
+//! `standards` for its own projects. An unreachable node is `skipped`, not
+//! a failure.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use hlctrl_priv::proto::docker_ops::{DriftStatus, LabelKeys, WellKnownLabel};
+use hlctrl_priv::proto::ops::{MetaPolicyGet, NoParams};
+use hlctrl_priv::proto::role::Role;
+use hlctrl_priv::proto::types::ProjectName;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+
+use super::ctx::LifecycleCtx;
+use crate::error::{HlError, Result};
+use crate::standards::{RP_PREFIX, Target};
+use hlctrl_priv::proto::role::CallerKind;
+
+/// One drift check.
+#[derive(
+    Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize, schemars::JsonSchema,
+)]
+#[serde(rename_all = "snake_case")]
+pub enum DriftCheck {
+    PolicyPaths,
+    OrphanNetworks,
+    RpNetworks,
+    RoutedLabels,
+    ContainerConfig,
+    Standards,
+}
+
+impl DriftCheck {
+    pub const ALL: &'static [DriftCheck] = &[
+        DriftCheck::PolicyPaths,
+        DriftCheck::OrphanNetworks,
+        DriftCheck::RpNetworks,
+        DriftCheck::RoutedLabels,
+        DriftCheck::ContainerConfig,
+        DriftCheck::Standards,
+    ];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            DriftCheck::PolicyPaths => "policy_paths",
+            DriftCheck::OrphanNetworks => "orphan_networks",
+            DriftCheck::RpNetworks => "rp_networks",
+            DriftCheck::RoutedLabels => "routed_labels",
+            DriftCheck::ContainerConfig => "container_config",
+            DriftCheck::Standards => "standards",
+        }
+    }
+
+    /// A check over the whole node, the admin's alone.
+    pub const fn node_wide(self) -> bool {
+        !matches!(self, DriftCheck::ContainerConfig | DriftCheck::Standards)
+    }
+}
+
+/// Where the `standards` check reads findings from: the compose standards
+/// report of each project's render, and the live drift of running
+/// containers against their networks (`standards::drift`). A further
+/// source joins this list.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StandardsSource {
+    /// `standards::report` of the project's dry run.
+    Report,
+    /// `standards::drift::gw_priority_drift`: endpoints whose `GwPriority`
+    /// differs from what their network expects.
+    GwPriority,
+}
+
+/// The standards drift sources, in order.
+pub const STANDARDS_SOURCES: &[StandardsSource] =
+    &[StandardsSource::Report, StandardsSource::GwPriority];
+
+/// A drift call.
+#[derive(Debug, Clone, Default)]
+pub struct DriftReq {
+    /// Empty: every enabled helper node.
+    pub nodes: Vec<String>,
+    /// Empty: every check.
+    pub checks: Vec<DriftCheck>,
+    /// A tenant's projects: only these are read, and the node-wide checks
+    /// are skipped. `None` for the admin.
+    pub projects: Option<BTreeSet<String>>,
+}
+
+/// `{nodes: [{node, checks: {...}, skipped: [{check, why}]}]}`.
+///
+/// # Errors
+///
+/// [`HlError::UnknownNode`] for a node the inventory does not have.
+pub async fn drift(ctx: &LifecycleCtx<'_>, req: DriftReq) -> Result<Value> {
+    let nodes: Vec<String> = if req.nodes.is_empty() {
+        ctx.inv.helper_nodes().map(|(n, _)| n.to_string()).collect()
+    } else {
+        for n in &req.nodes {
+            ctx.entry(n)?;
+        }
+        req.nodes.clone()
+    };
+    let checks: Vec<DriftCheck> = if req.checks.is_empty() {
+        DriftCheck::ALL.to_vec()
+    } else {
+        req.checks.clone()
+    };
+    let mut out = Vec::new();
+    for node in nodes {
+        out.push(node_drift(ctx, &node, &checks, req.projects.as_ref()).await);
+    }
+    Ok(json!({ "nodes": out }))
+}
+
+fn unreachable_or(e: &HlError) -> String {
+    match e {
+        HlError::Unreachable { .. } => "unreachable".to_string(),
+        e => format!("error: {e}"),
+    }
+}
+
+async fn node_drift(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    checks: &[DriftCheck],
+    scope: Option<&BTreeSet<String>>,
+) -> Value {
+    let mut found = serde_json::Map::new();
+    let mut skipped = Vec::new();
+    let tenant = ctx.caller.kind() == CallerKind::Tenant || scope.is_some();
+    let roots =
+        match crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, node).await {
+            Ok(r) => r,
+            Err(e) => {
+                for c in checks {
+                    skipped.push(json!({"check": c.as_str(), "why": unreachable_or(&e)}));
+                }
+                return json!({"node": node, "checks": found, "skipped": skipped});
+            }
+        };
+    let projects: Vec<ProjectName> = roots
+        .keys()
+        .filter(|p| scope.is_none_or(|s| s.contains(*p)))
+        .filter_map(|p| ProjectName::parse(p).ok())
+        .collect();
+    for &c in checks {
+        if tenant && c.node_wide() {
+            skipped.push(json!({"check": c.as_str(), "why": "tenant_scope"}));
+            continue;
+        }
+        let got = match c {
+            DriftCheck::PolicyPaths => policy_paths(ctx, node).await,
+            DriftCheck::OrphanNetworks | DriftCheck::RpNetworks | DriftCheck::RoutedLabels => {
+                networks_drift(ctx, node, c, &roots).await
+            }
+            DriftCheck::ContainerConfig => container_config(ctx, node, &projects).await,
+            DriftCheck::Standards => standards(ctx, node, &projects).await,
+        };
+        match got {
+            Ok(v) => {
+                found.insert(c.as_str().to_string(), v);
+            }
+            Err(e) => skipped.push(json!({"check": c.as_str(), "why": unreachable_or(&e)})),
+        }
+    }
+    json!({"node": node, "checks": found, "skipped": skipped})
+}
+
+/// The path entries of the node's policy that do not exist.
+async fn policy_paths(ctx: &LifecycleCtx<'_>, node: &str) -> Result<Value> {
+    let client = ctx.client(node)?;
+    let pol = client.call::<MetaPolicyGet>(&NoParams {}).await?;
+    let mut entries: Vec<(String, String)> = pol
+        .roots
+        .iter()
+        .map(|(n, r)| (format!("roots.{n}.path"), r.path.clone()))
+        .collect();
+    for (key, list) in [
+        ("fs.allow_paths", &pol.fs.allow_paths),
+        ("fs.block_paths", &pol.fs.block_paths),
+    ] {
+        for e in list {
+            let base = e.trim_end_matches("/**").trim_end_matches('/');
+            if !base.contains(['*', '?', '[']) {
+                entries.push((key.to_string(), base.to_string()));
+            }
+        }
+    }
+    let policy = client.policy().await?;
+    let mut missing = Vec::new();
+    for (entry, path) in entries {
+        let Ok(r) = policy.path_ref_str(&path) else {
+            continue;
+        };
+        let st = client
+            .call::<hlctrl_priv::proto::fs_ops::PathStat>(
+                &hlctrl_priv::proto::fs_ops::PathStatParams {
+                    role: Role::Admin,
+                    path: r.into(),
+                },
+            )
+            .await;
+        if matches!(st, Err(HlError::NotFound { .. })) {
+            missing.push(json!({"entry": entry, "path": path, "exists": false}));
+        }
+    }
+    Ok(Value::Array(missing))
+}
+
+/// The network checks, over one listing.
+async fn networks_drift(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    check: DriftCheck,
+    roots: &BTreeMap<String, String>,
+) -> Result<Value> {
+    let client = ctx.client(node)?;
+    let nets = client.docker_networks(&Role::Admin).await?.networks;
+    let keys = LabelKeys::new(vec![
+        WellKnownLabel::ComposeProject,
+        WellKnownLabel::TraefikEnable,
+        WellKnownLabel::TraefikDockerNetwork,
+    ])
+    .map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let labels = client
+        .docker_container_labels(keys, None, true, &Role::Admin)
+        .await?
+        .containers;
+    let project_of: BTreeMap<&str, &str> = labels
+        .iter()
+        .map(|c| {
+            (
+                c.container.as_str(),
+                c.values
+                    .get(WellKnownLabel::ComposeProject.as_str())
+                    .map_or("", String::as_str),
+            )
+        })
+        .collect();
+    let mut on: BTreeMap<&str, BTreeSet<&str>> = BTreeMap::new();
+    for n in &nets {
+        for m in &n.members {
+            on.entry(m.container.as_str())
+                .or_default()
+                .insert(n.name.as_str());
+        }
+    }
+    let out: Vec<Value> = match check {
+        DriftCheck::OrphanNetworks => nets
+            .iter()
+            .filter_map(|n| {
+                let p = n.compose_project()?;
+                let claimed = roots.contains_key(p) || project_of.values().any(|q| *q == p);
+                (!claimed && n.members.is_empty()).then(|| json!({"network": n.name, "project": p}))
+            })
+            .collect(),
+        DriftCheck::RpNetworks => {
+            let traefik = ctx.traefik(node).map(|t| t.0).unwrap_or_default();
+            nets.iter()
+                .filter(|n| n.name.starts_with(RP_PREFIX))
+                .filter(|n| {
+                    n.members
+                        .iter()
+                        .all(|m| project_of.get(m.container.as_str()) == Some(&traefik.as_str()))
+                })
+                .map(|n| json!({"network": n.name, "members": n.members.len()}))
+                .collect()
+        }
+        _ => labels
+            .iter()
+            .filter(|c| {
+                c.values
+                    .get(WellKnownLabel::TraefikEnable.as_str())
+                    .map(String::as_str)
+                    == Some("true")
+            })
+            .filter_map(|c| {
+                let net = c.values.get(WellKnownLabel::TraefikDockerNetwork.as_str());
+                let attached = on.get(c.container.as_str());
+                match net {
+                    None => Some(
+                        json!({"container": c.container, "problem": "no traefik.docker.network"}),
+                    ),
+                    Some(n) if !attached.is_some_and(|a| a.contains(n.as_str())) => Some(json!({
+                        "container": c.container,
+                        "problem": format!("traefik.docker.network {n} is not one of its networks"),
+                    })),
+                    Some(_) => None,
+                }
+            })
+            .collect(),
+    };
+    Ok(Value::Array(out))
+}
+
+/// `compose.drift` of every project: the containers that are not current.
+async fn container_config(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    projects: &[ProjectName],
+) -> Result<Value> {
+    let client = ctx.client(node)?;
+    let mut out = Vec::new();
+    for p in projects {
+        match client.compose_drift(p, &ctx.role_for(p)).await {
+            Ok(d) => {
+                let off: Vec<Value> = d
+                    .containers
+                    .iter()
+                    .filter(|c| c.status != DriftStatus::Current)
+                    .map(|c| json!({"service": c.service, "container": c.container, "status": c.status}))
+                    .collect();
+                if !off.is_empty() || !d.not_created.is_empty() {
+                    out.push(
+                        json!({"project": p, "containers": off, "not_created": d.not_created}),
+                    );
+                }
+            }
+            Err(e) => out.push(json!({"project": p, "error": crate::error::envelope(&e)})),
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+/// Each project's standards findings, from every [`STANDARDS_SOURCES`].
+async fn standards(ctx: &LifecycleCtx<'_>, node: &str, projects: &[ProjectName]) -> Result<Value> {
+    let Some(cfg) = ctx.standards.filter(|c| c.enabled) else {
+        return Ok(json!({"enabled": false}));
+    };
+    let entry = ctx.entry(node)?;
+    let mut out = Vec::new();
+    for p in projects {
+        let role = ctx.role_for(p);
+        let check = match crate::files::validate::dry_run(
+            ctx.runner.as_ref(),
+            &entry.ssh_host,
+            &ctx.cfg.deploy_user,
+            p,
+            role.clone(),
+            None,
+        )
+        .await
+        {
+            Ok(c) => c,
+            Err(e) => {
+                out.push(json!({"project": p, "error": crate::error::envelope(&e)}));
+                continue;
+            }
+        };
+        let target = Target {
+            node,
+            project: p.as_str(),
+        };
+        let mut findings = Vec::new();
+        for src in STANDARDS_SOURCES {
+            match src {
+                StandardsSource::Report => {
+                    if let Some(r) = crate::standards::report(Some(cfg), target, &check) {
+                        findings.extend(r.findings);
+                    }
+                }
+                StandardsSource::GwPriority => {
+                    let nets = check
+                        .standards
+                        .as_ref()
+                        .map(|s| s.networks.clone())
+                        .unwrap_or_default();
+                    if let Ok(f) = crate::standards::drift::gw_priority_drift(
+                        ctx.runner.as_ref(),
+                        cfg,
+                        &nets,
+                        &entry.ssh_host,
+                        &ctx.cfg.deploy_user,
+                        p,
+                        role.clone(),
+                    )
+                    .await
+                    {
+                        findings.extend(f);
+                    }
+                }
+            }
+        }
+        if !findings.is_empty() {
+            out.push(json!({
+                "project": p,
+                "summary": crate::standards::summary(&findings),
+                "findings": findings,
+            }));
+        }
+    }
+    Ok(Value::Array(out))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_tenant_gets_only_the_project_checks() {
+        let tenant: Vec<&str> = DriftCheck::ALL
+            .iter()
+            .filter(|c| !c.node_wide())
+            .map(|c| c.as_str())
+            .collect();
+        assert_eq!(tenant, ["container_config", "standards"]);
+        assert_eq!(
+            STANDARDS_SOURCES,
+            [StandardsSource::Report, StandardsSource::GwPriority]
+        );
+    }
+}

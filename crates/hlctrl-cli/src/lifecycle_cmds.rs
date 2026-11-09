@@ -22,6 +22,40 @@ use hlctrl_core::standards::StandardsConfig;
 use hlctrl_priv::proto::ops::HolderTool;
 use hlctrl_priv::proto::types::ProjectName;
 
+/// A drift check.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum DriftCheckArg {
+    PolicyPaths,
+    OrphanNetworks,
+    RpNetworks,
+    RoutedLabels,
+    ContainerConfig,
+    Standards,
+}
+
+/// The drift report on lines.
+fn render_drift(v: &serde_json::Value) -> String {
+    let mut out = String::new();
+    for n in v["nodes"].as_array().into_iter().flatten() {
+        out.push_str(&format!("{}:\n", n["node"].as_str().unwrap_or("?")));
+        for (check, found) in n["checks"].as_object().into_iter().flatten() {
+            let items = found.as_array().map_or(0, Vec::len);
+            out.push_str(&format!("  {check}: {items}\n"));
+            for i in found.as_array().into_iter().flatten() {
+                out.push_str(&format!("    - {i}\n"));
+            }
+        }
+        for s in n["skipped"].as_array().into_iter().flatten() {
+            out.push_str(&format!(
+                "  {} skipped: {}\n",
+                s["check"].as_str().unwrap_or("?"),
+                s["why"].as_str().unwrap_or("?")
+            ));
+        }
+    }
+    out
+}
+
 /// Add or remove a reverse-proxy network.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
 pub enum RouteActionArg {
@@ -32,6 +66,17 @@ pub enum RouteActionArg {
 /// The lifecycle commands.
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
+    /// What on a node no longer matches what it should be: missing policy
+    /// paths, orphan networks, idle reverse-proxy networks, bad traefik
+    /// labels, stale containers, compose standards findings. Read-only.
+    Drift {
+        /// One node (default: every enabled node).
+        #[arg(long)]
+        node: Option<String>,
+        /// Limit to these checks (repeatable).
+        #[arg(long = "check", value_enum)]
+        checks: Vec<DriftCheckArg>,
+    },
     /// Rename a dataset-backed compose project (directory, dataset and
     /// replica): stop, release NFS, zfs rename, rename the replica, rewrite
     /// PROJECT_BASE_PATH, move the sanoid sections, start again, and list
@@ -237,6 +282,38 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         judge: &AdminCli,
     };
     match cmd {
+        LifecycleCmd::Drift { node, checks } => {
+            use hlctrl_core::lifecycle::drift::{DriftCheck, DriftReq, drift};
+            let checks = checks
+                .into_iter()
+                .map(|c| match c {
+                    DriftCheckArg::PolicyPaths => DriftCheck::PolicyPaths,
+                    DriftCheckArg::OrphanNetworks => DriftCheck::OrphanNetworks,
+                    DriftCheckArg::RpNetworks => DriftCheck::RpNetworks,
+                    DriftCheckArg::RoutedLabels => DriftCheck::RoutedLabels,
+                    DriftCheckArg::ContainerConfig => DriftCheck::ContainerConfig,
+                    DriftCheckArg::Standards => DriftCheck::Standards,
+                })
+                .collect();
+            let v = drift(
+                &ctx(&None),
+                DriftReq {
+                    nodes: node.into_iter().collect(),
+                    checks,
+                    projects: None,
+                },
+            )
+            .await?;
+            if env.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!(
+                    "{}",
+                    hlctrl_core::display_escape::escape_text(&render_drift(&v))
+                );
+            }
+            Ok(true)
+        }
         LifecycleCmd::Rename {
             project,
             node,

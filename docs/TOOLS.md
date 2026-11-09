@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-63 tools: 21 base, 33 write, 9 admin. `*` marks an `always` tool
+64 tools: 22 base, 33 write, 9 admin. `*` marks an `always` tool
 (§Conventions, *Approval*): the eighteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
@@ -46,7 +46,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -6019,6 +6019,36 @@ policy entries, grants and kopia policies naming the old path.
 
 **CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
 [--reason R] [--no-changelog]`.
+
+### `homelab_drift`
+
+What on a node no longer matches what it should be. Op `drift.read`, mode
+`never`, read-only; grantable on project or root rules.
+
+**Arguments:** `node?` (default every enabled node); `checks?` (default
+all): `policy_paths`, `orphan_networks`, `rp_networks`, `routed_labels`,
+`container_config`, `standards`.
+
+**Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
+why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
+/ `fs.block_paths` entry `path.stat` does not find (`{entry, path,
+exists: false}`); `orphan_networks`: networks labelled with a compose
+project that no discovered project and no container has; `rp_networks`:
+each `net-rp-*` only the traefik project's containers are on;
+`routed_labels`: a `traefik.enable=true` container without
+`traefik.docker.network`, or naming a network it is not on;
+`container_config`: per project, the containers `compose.drift` finds
+`stale` or `orphan_service`, and the services `not_created`; `standards`:
+per project, the compose standards findings of every drift source
+(`lifecycle::drift::STANDARDS_SOURCES`: the report of its render, and the
+live endpoint `gw_priority` drift, findings of kind `drift`). An
+unreachable node, or a check that could not be read, is in `skipped`.
+
+**Grants:** `container_config` and `standards` for the grant's own
+projects; the node-wide checks are skipped (`why: tenant_scope`).
+
+**CLI:** `hlctrl drift [--node N] [--check C]...`; `-o json` prints the
+result.
 
 ## Configuration
 
