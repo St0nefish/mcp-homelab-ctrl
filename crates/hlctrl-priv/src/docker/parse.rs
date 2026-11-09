@@ -108,6 +108,47 @@ pub const IMAGE_FORMAT: &str = concat!(
     r#""healthcheck":{{json .Config.Healthcheck}}}"#
 );
 
+/// `docker image inspect --format`: the graph driver and its data (layer
+/// directories), for [`crate::fsops::layers`].
+pub const IMAGE_LAYERS_FORMAT: &str =
+    r#"{"driver":{{json .GraphDriver.Name}},"data":{{json .GraphDriver.Data}}}"#;
+
+#[derive(Deserialize)]
+struct LayersLine {
+    #[serde(default)]
+    driver: Option<String>,
+    #[serde(default)]
+    data: Option<std::collections::BTreeMap<String, String>>,
+}
+
+/// The layer directories of an overlay2 image, top-most first
+/// (`UpperDir`, then `LowerDir`'s list), from
+/// `docker image inspect --format IMAGE_LAYERS_FORMAT`. `None` for any
+/// other driver (the containerd image store reports none), and for a
+/// directory that is not an absolute `.../overlay2/<id>/diff` path.
+pub fn image_layers(bytes: &[u8]) -> Option<Vec<String>> {
+    let mut lines: Vec<LayersLine> = json_lines("docker image inspect", bytes).ok()?;
+    if lines.len() != 1 {
+        return None;
+    }
+    let l = lines.remove(0);
+    if l.driver.as_deref() != Some("overlay2") {
+        return None;
+    }
+    let data = l.data?;
+    let mut dirs = vec![data.get("UpperDir")?.clone()];
+    if let Some(lower) = data.get("LowerDir").filter(|s| !s.is_empty()) {
+        dirs.extend(lower.split(':').map(str::to_string));
+    }
+    let ok = dirs.iter().all(|d| {
+        d.starts_with('/')
+            && d.ends_with("/diff")
+            && d.contains("/overlay2/")
+            && !d.split('/').any(|c| c == "." || c == "..")
+    });
+    ok.then_some(dirs)
+}
+
 /// `docker volume ls --format`: each name as a JSON string.
 pub const VOLUME_LS_FORMAT: &str = "{{json .Name}}";
 
@@ -1959,6 +2000,37 @@ mod tests {
         assert_eq!(p.len(), 1);
         assert_eq!(p[0].0, 10);
         assert_eq!(p[0].1.name, "a");
+    }
+
+    #[test]
+    fn image_layers_rows() {
+        let up = "/var/lib/docker/overlay2/aaa/diff";
+        let got = image_layers(format!(r#"{{"driver":"overlay2","data":{{"UpperDir":"{up}","LowerDir":"/var/lib/docker/overlay2/bbb/diff:/var/lib/docker/overlay2/ccc/diff","MergedDir":"/m","WorkDir":"/w"}}}}"#).as_bytes());
+        assert_eq!(
+            got,
+            Some(vec![
+                up.to_string(),
+                "/var/lib/docker/overlay2/bbb/diff".into(),
+                "/var/lib/docker/overlay2/ccc/diff".into()
+            ])
+        );
+        // One layer: no LowerDir.
+        assert_eq!(
+            image_layers(
+                format!(r#"{{"driver":"overlay2","data":{{"UpperDir":"{up}"}}}}"#).as_bytes()
+            ),
+            Some(vec![up.to_string()])
+        );
+        // The containerd store, an odd path: not known.
+        assert_eq!(image_layers(br#"{"driver":"","data":null}"#), None);
+        assert_eq!(
+            image_layers(br#"{"driver":"overlay2","data":{"UpperDir":"/var/lib/docker/overlay2/../x/diff"}}"#),
+            None
+        );
+        assert_eq!(
+            image_layers(br#"{"driver":"overlay2","data":{"UpperDir":"rel/diff"}}"#),
+            None
+        );
     }
 
     #[test]

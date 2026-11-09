@@ -18,6 +18,7 @@ pub mod create;
 pub mod dir;
 pub mod edit;
 pub mod fixed;
+pub mod layers;
 pub mod resolve;
 pub mod stat;
 

@@ -114,6 +114,14 @@ on both supported platforms. `/run/hlctrl-priv` is also where `compose.config` m
 short-lived candidate copies, which is why it stays root-only. No policy root may lie under
 `/run`.
 
+`compose.config` also reads, for the compose standards' healthcheck suggestion, whether an
+image's overlay2 layer directories (`docker image inspect`'s `GraphDriver.Data`, under
+dockerd's storage) hold a few fixed paths (`bin/sh`, `usr/bin/curl`, `usr/bin/wget`,
+`bin/busybox` and their `/usr` twins): `openat2` beneath each layer with no symlink
+followed, `fstat` and the overlay opaque xattr, existence only. It needs root's read access
+to dockerd's storage and nothing else; no content is read and nothing is written there, and
+no caller names a path.
+
 ### 2.3.1 State directory
 
 The same file creates, root 0700, the one directory the helper keeps state in across

@@ -1303,6 +1303,7 @@ fn report(dir: &Path, text: &str) -> ConfigReport {
             omitted: vec![],
             networks: vec![],
             image_healthchecks: Default::default(),
+            image_tools: Default::default(),
         }),
     }
 }

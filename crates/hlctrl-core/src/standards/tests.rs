@@ -76,6 +76,7 @@ fn sources(files: Vec<StandardsFile>, render: Value) -> StandardsSources {
             live("net-rp-web", true, None),
         ],
         image_healthchecks: Default::default(),
+        image_tools: Default::default(),
     }
 }
 
@@ -98,6 +99,7 @@ const SECOND: &[Rule] = &[
     Rule::CapAddDangerous,
     Rule::Privileged,
     Rule::Healthcheck,
+    Rule::HealthcheckDisabled,
 ];
 
 /// `f` without the [`SECOND`] rules.
@@ -1183,7 +1185,7 @@ fn a_healthcheck_is_present_or_disabled_with_a_reason() {
             "    healthcheck:\n      test: [\"CMD-SHELL\",\"curl -f http://localhost/\"]\n      interval: 30s\n      retries: 3\n"
         )
     );
-    // Disabled: with a comment on the line, fine; without, refused.
+    // Disabled: without a comment, refused; with one, warned (below).
     let (t, r) = one(
         "    healthcheck:\n      disable: true\n",
         json!({"healthcheck": {"disable": true}}),
@@ -1193,10 +1195,133 @@ fn a_healthcheck_is_present_or_disabled_with_a_reason() {
         [("standards:healthcheck", Some(6), Some("disable: true"))]
     );
     let (t, r) = one(
-        "    healthcheck:\n      disable: true # a one-shot job: nothing to probe\n",
+        "    healthcheck:\n      disable: true # throwaway test endpoint\n",
         json!({"healthcheck": {"disable": true}}),
     );
+    let f = run_all(&t, r);
+    assert_eq!(
+        placed(&f),
+        [(
+            "standards:healthcheck_disabled",
+            Some(6),
+            Some("disable: true # throwaway test endpoint")
+        )]
+    );
+    assert_eq!(f[0].severity, Severity::Warning);
+    assert!(!f[0].refuses_tenant());
+}
+
+/// `ImageTools` of an image with the given tools.
+fn tools(
+    shell: bool,
+    curl: bool,
+    wget: bool,
+    busybox: bool,
+) -> hlctrl_priv::proto::docker_ops::ImageTools {
+    hlctrl_priv::proto::docker_ops::ImageTools {
+        shell,
+        curl,
+        wget,
+        busybox,
+    }
+}
+
+/// An opt-out (and a missing check) suggests a real check from what the
+/// image's files hold: curl, wget, a shell's listen check, or for a
+/// scratch-like image the static probe mount; nothing when not known.
+#[test]
+fn a_real_check_is_suggested_from_the_images_files() {
+    let commented = |t: Option<hlctrl_priv::proto::docker_ops::ImageTools>| {
+        let (text, r) = one(
+            "    healthcheck:\n      disable: true # the image has no shell\n",
+            json!({"healthcheck": {"disable": true}}),
+        );
+        let mut s = sources(vec![file(COMPOSE, &text)], r);
+        if let Some(t) = t {
+            s.image_tools.insert("app:latest".into(), t);
+        }
+        let f = check(&cfg(), TARGET, &s, &[]);
+        assert_eq!(f[0].rule, Rule::HealthcheckDisabled);
+        f[0].suggestion.clone()
+    };
+    assert_eq!(
+        commented(Some(tools(true, true, false, false))).as_deref(),
+        Some(
+            "    healthcheck:\n      test: [\"CMD\", \"curl\", \"-fsS\", \"http://127.0.0.1:<port>/<path>\"]\n"
+        )
+    );
+    assert!(
+        commented(Some(tools(true, false, true, false)))
+            .unwrap()
+            .contains(r#"["CMD", "wget", "-q", "-O", "/dev/null""#)
+    );
+    assert!(
+        commented(Some(tools(true, false, false, true)))
+            .unwrap()
+            .contains(r#"["CMD", "busybox", "wget""#)
+    );
+    assert!(
+        commented(Some(tools(true, false, false, false)))
+            .unwrap()
+            .contains("/proc/net/tcp")
+    );
+    let scratch = commented(Some(tools(false, false, false, false))).unwrap();
+    assert!(
+        scratch.contains("    volumes:\n      - type: image\n        source: busybox:musl"),
+        "{scratch}"
+    );
+    assert!(
+        scratch.contains(r#"test: ["CMD", "/probe/busybox", "wget""#),
+        "{scratch}"
+    );
+    assert_eq!(commented(None), None, "unknown files: no guess");
+    // A missing check gets the same suggestion when the image has no
+    // HEALTHCHECK of its own.
+    let (text, r) = one("", json!({"healthcheck": null}));
+    let mut s = sources(vec![file(COMPOSE, &text)], r);
+    s.image_tools
+        .insert("app:latest".into(), tools(false, false, false, false));
+    let f = check(&cfg(), TARGET, &s, &[]);
+    assert_eq!(f[0].rule, Rule::Healthcheck);
+    assert!(f[0].suggestion.as_deref().unwrap().contains("busybox:musl"));
+}
+
+/// The image-mount probe passes every standard; its source is pinned
+/// like an image, so the pin needs its comment.
+#[test]
+fn the_image_mount_probe_passes_and_its_source_is_a_pinned_image() {
+    let probe = concat!(
+        "    volumes:\n",
+        "      - type: image\n",
+        "        source: busybox:musl   # single static binary; runs in a scratch image\n",
+        "        target: /probe\n",
+        "        read_only: true\n",
+        "        image:\n",
+        "          subpath: bin\n",
+        "    healthcheck:\n",
+        "      test: [CMD, /probe/busybox, wget, -q, -O, /dev/null, \"http://127.0.0.1:6167/_matrix/client/versions\"]\n",
+    );
+    let svc = |source: &str| {
+        json!({
+            "volumes": [{"type": "image", "source": source, "target": "/probe",
+                         "read_only": true, "image": {"subpath": "bin"}}],
+            "healthcheck": {"test": ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null",
+                                     "http://127.0.0.1:6167/_matrix/client/versions"]},
+        })
+    };
+    let (t, r) = one(probe, svc("busybox:musl"));
     assert_eq!(run_all(&t, r), []);
+    let bare = probe.replace("   # single static binary; runs in a scratch image", "");
+    let (t, r) = one(&bare, svc("busybox:musl"));
+    assert_eq!(
+        placed(&run_all(&t, r)),
+        [("standards:image_pin", Some(7), Some("source: busybox:musl"))]
+    );
+    let (t, r) = one(
+        &probe.replace("busybox:musl", "busybox@sha256:ab"),
+        svc("busybox@sha256:ab"),
+    );
+    assert_eq!(placed(&run_all(&t, r))[0].0, "standards:image_digest");
 }
 
 /// What an anchor or a merge key brings in is placed, and its comment read,

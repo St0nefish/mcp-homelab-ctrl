@@ -8500,6 +8500,32 @@
                 },
                 "type": "object"
               },
+              "image_tools": {
+                "additionalProperties": {
+                  "properties": {
+                    "busybox": {
+                      "type": "boolean"
+                    },
+                    "curl": {
+                      "type": "boolean"
+                    },
+                    "shell": {
+                      "type": "boolean"
+                    },
+                    "wget": {
+                      "type": "boolean"
+                    }
+                  },
+                  "required": [
+                    "busybox",
+                    "curl",
+                    "shell",
+                    "wget"
+                  ],
+                  "type": "object"
+                },
+                "type": "object"
+              },
               "networks": {
                 "items": {
                   "properties": {

@@ -10,8 +10,8 @@
 //!   must carry, for the usage text.
 
 use hlctrl_priv::proto::docker_ops::{
-    ContainerParams, ContainerRef, DockerContainerDetail, NamedNetwork, NetworkRow, NetworkSpec,
-    PsFilter,
+    ContainerDetail, ContainerParams, ContainerRef, ContainerRow, DockerContainerDetail,
+    NamedNetwork, NetworkRow, NetworkSpec, PsFilter,
 };
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::ProjectName;
@@ -132,6 +132,19 @@ pub async fn gw_priority_drift(
     project: &ProjectName,
     role: Role,
 ) -> Result<Vec<Finding>, HlError> {
+    let running = running_details(runner, host, user, project, role).await?;
+    Ok(gw_findings(cfg, networks, &running))
+}
+
+/// Every running container of `project` on the node at `host` and its
+/// detail (`docker.container_detail`, read for `role`).
+async fn running_details(
+    runner: &dyn SshRunner,
+    host: &str,
+    user: &str,
+    project: &ProjectName,
+    role: Role,
+) -> Result<Vec<(ContainerRow, ContainerDetail)>, HlError> {
     let rows = crate::discovery::ps_on_node(
         runner,
         host,
@@ -143,7 +156,7 @@ pub async fn gw_priority_drift(
     let client = runner.priv_client(host, user);
     let mut out = Vec::new();
     for row in rows
-        .iter()
+        .into_iter()
         .filter(|r| r.project.as_deref() == Some(project.as_str()))
     {
         let Ok(container) = ContainerRef::parse(&row.name) else {
@@ -155,6 +168,18 @@ pub async fn gw_priority_drift(
                 role: role.clone(),
             })
             .await?;
+        out.push((row, detail));
+    }
+    Ok(out)
+}
+
+fn gw_findings(
+    cfg: &StandardsConfig,
+    networks: &[NamedNetwork],
+    running: &[(ContainerRow, ContainerDetail)],
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (row, detail) in running {
         for n in &detail.networks {
             let Some(live) = n.gw_priority else { continue };
             let Some(spec) = networks.iter().find(|x| x.name == n.name).map(|x| &x.spec) else {
@@ -200,6 +225,78 @@ pub async fn gw_priority_drift(
             });
         }
     }
+    out
+}
+
+/// Running containers whose health is `unhealthy`, and those that report
+/// no health at all unless their service is in `opted_out` (a commented
+/// `disable: true`): one `drift` finding each (rule `healthcheck`). A
+/// container still `starting` is not judged.
+pub fn health_findings(
+    running: &[(ContainerRow, ContainerDetail)],
+    opted_out: &std::collections::BTreeSet<String>,
+) -> Vec<Finding> {
+    let mut out = Vec::new();
+    for (row, detail) in running {
+        let (message, fix) = match &detail.health {
+            Some(h) if h.status == "unhealthy" => (
+                format!(
+                    "container {} is unhealthy ({} failing probe(s) in a row)",
+                    row.name, h.failing_streak
+                ),
+                "read its health log (homelab_inspect) and fix the service or its check"
+                    .to_string(),
+            ),
+            Some(_) => continue,
+            None if row.service.as_ref().is_some_and(|s| opted_out.contains(s)) => {
+                continue;
+            }
+            None => (
+                format!("container {} runs with no healthcheck", row.name),
+                "give the service a healthcheck in its compose file, then recreate it (up)"
+                    .to_string(),
+            ),
+        };
+        out.push(Finding {
+            rule: Rule::Healthcheck,
+            severity: Rule::Healthcheck.severity(),
+            service: row.service.clone(),
+            file: None,
+            line: None,
+            quote: None,
+            message,
+            fix,
+            excepted: None,
+            kind: FindingKind::Drift,
+            gw: None,
+            suggestion: None,
+        });
+    }
+    out
+}
+
+/// The drift of `project`'s running containers, read once: endpoints
+/// whose `gw_priority` differs ([`gw_priority_drift`]) and health
+/// ([`health_findings`]; `opted_out` the services with a commented
+/// `disable: true`).
+///
+/// # Errors
+///
+/// The helper's errors, or a transport failure.
+#[allow(clippy::too_many_arguments)]
+pub async fn container_drift(
+    runner: &dyn SshRunner,
+    cfg: &StandardsConfig,
+    networks: &[NamedNetwork],
+    opted_out: &std::collections::BTreeSet<String>,
+    host: &str,
+    user: &str,
+    project: &ProjectName,
+    role: Role,
+) -> Result<Vec<Finding>, HlError> {
+    let running = running_details(runner, host, user, project, role).await?;
+    let mut out = gw_findings(cfg, networks, &running);
+    out.extend(health_findings(&running, opted_out));
     Ok(out)
 }
 
@@ -414,6 +511,64 @@ mod tests {
             h.calls_of(Method::DockerContainerDetail)[0].params["role"],
             "admin"
         );
+    }
+
+    /// An unhealthy container is drift, and so is one with no health
+    /// status unless its service opted out with a comment; one still
+    /// starting is not judged.
+    #[tokio::test]
+    async fn unhealthy_and_unchecked_containers_are_drift() {
+        use hlctrl_priv::proto::docker_ops::DetailHealth;
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| {
+            Ok(vec![
+                row("web-app-1", "app"),
+                row("web-db-1", "db"),
+                row("web-whoami-1", "whoami"),
+                row("web-cache-1", "cache"),
+                row("web-job-1", "job"),
+            ])
+        });
+        h.on::<DockerContainerDetail, _>(|p| {
+            let mut d = detail(p.container.as_str(), &[]);
+            let status = match p.container.as_str() {
+                "web-app-1" => Some("unhealthy"),
+                "web-db-1" => Some("healthy"),
+                "web-cache-1" => Some("starting"),
+                _ => None,
+            };
+            d.health = status.map(|s| DetailHealth {
+                status: s.into(),
+                failing_streak: 3,
+                log: vec![],
+            });
+            Ok(d)
+        });
+        let project = ProjectName::parse("web").unwrap();
+        let opted: std::collections::BTreeSet<String> = ["whoami".to_string()].into();
+        let got = container_drift(&h, &cfg(), &[], &opted, "h", "u", &project, Role::Admin)
+            .await
+            .unwrap();
+        let what: Vec<(Option<&str>, &str)> = got
+            .iter()
+            .map(|f| (f.service.as_deref(), f.message.as_str()))
+            .collect();
+        assert_eq!(
+            what,
+            [
+                (
+                    Some("app"),
+                    "container web-app-1 is unhealthy (3 failing probe(s) in a row)"
+                ),
+                (Some("job"), "container web-job-1 runs with no healthcheck"),
+            ]
+        );
+        assert!(
+            got.iter()
+                .all(|f| f.kind == FindingKind::Drift && f.rule == Rule::Healthcheck)
+        );
+        // One read per container serves both kinds of drift.
+        assert_eq!(h.calls_of(Method::DockerContainerDetail).len(), 5);
     }
 
     #[tokio::test]

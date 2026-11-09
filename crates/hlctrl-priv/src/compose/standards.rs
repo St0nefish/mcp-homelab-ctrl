@@ -75,6 +75,7 @@ pub fn sources(
     let render = trimmed_render(rendered)?;
     let networks = live_networks(rt, &render)?;
     let image_healthchecks = image_healthchecks(rt, &render);
+    let image_tools = image_tools(rt, &render);
     Ok(StandardsSources {
         project_dir: dir.to_string(),
         files,
@@ -82,6 +83,7 @@ pub fn sources(
         omitted,
         networks,
         image_healthchecks,
+        image_tools,
     })
 }
 
@@ -89,6 +91,63 @@ pub fn sources(
 /// `healthcheck` runs, for the images the node has that carry one. A
 /// suggestion only: an image the node lacks, or a read that fails, is left
 /// out.
+/// The probing tools of each image a service of `render` with no
+/// healthcheck of its own, or a disabled one, runs: read from its overlay2
+/// layers, existence only. An image whose layers cannot be read, or any
+/// lookup that cannot be told, is left out.
+fn image_tools(
+    rt: &crate::ops::Runtime,
+    render: &Value,
+) -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageTools> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(services) = render.get("services").and_then(Value::as_object) else {
+        return out;
+    };
+    for s in services.values() {
+        let hc = s.get("healthcheck");
+        let wants = hc.is_none_or(|h| {
+            h.get("disable").and_then(Value::as_bool) == Some(true) || h.get("test").is_none()
+        });
+        let Some(image) = s.get("image").and_then(Value::as_str) else {
+            continue;
+        };
+        if !wants || out.contains_key(image) {
+            continue;
+        }
+        if let Some(t) = probe_tools(rt, image) {
+            out.insert(image.to_string(), t);
+        }
+    }
+    out
+}
+
+/// [`image_tools`] for one image.
+fn probe_tools(
+    rt: &crate::ops::Runtime,
+    image: &str,
+) -> Option<crate::proto::docker_ops::ImageTools> {
+    let r = crate::proto::docker_ops::ImageRef::parse(image).ok()?;
+    let dirs = crate::docker::image_layers(&rt.programs, &r)?;
+    let dirs: Vec<crate::path::NormPath> = dirs
+        .iter()
+        .map(|d| crate::path::NormPath::parse(d).ok())
+        .collect::<Option<_>>()?;
+    let layers = crate::fsops::layers::Layers::open(&dirs).ok()?;
+    let any = |paths: &[&str]| -> Option<bool> {
+        let mut found = false;
+        for p in paths {
+            found |= layers.contains(p)?;
+        }
+        Some(found)
+    };
+    Some(crate::proto::docker_ops::ImageTools {
+        shell: any(&["bin/sh", "usr/bin/sh"])?,
+        curl: any(&["usr/bin/curl", "bin/curl", "usr/local/bin/curl"])?,
+        wget: any(&["usr/bin/wget", "bin/wget"])?,
+        busybox: any(&["bin/busybox", "usr/bin/busybox"])?,
+    })
+}
+
 fn image_healthchecks(
     rt: &crate::ops::Runtime,
     render: &Value,

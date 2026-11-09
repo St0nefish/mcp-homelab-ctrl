@@ -967,17 +967,51 @@ Each rule, with the right form:
         - NET_RAW  # ping in the health probe
   ```
 
-- `standards:healthcheck` (error): every service has a `healthcheck:` of its own with a
-  `test`, or `healthcheck: {disable: true}` with a line comment. An image's own HEALTHCHECK
-  does not count; when the node has the image, the finding's `suggestion` is that check as
-  the block to add. For the admin this is a finding of severity `error`, the strongest
-  warning there is: it refuses a tenant.
+- `standards:healthcheck` (error), `standards:healthcheck_disabled` (warning): every
+  service has a `healthcheck:` of its own with a `test`. Opting out is rare and must be
+  justified: `disable: true` is for a throwaway test endpoint only (today the
+  `traefik/whoami` containers), with a comment on its line. A `disable: true` with no comment
+  is an error; with one, a warning that suggests a real check. "The image has no shell" is not
+  a reason: mount a probe instead (below). An image's own HEALTHCHECK does not count. For the
+  admin a finding of severity `error` is the strongest warning there is: it refuses a tenant.
+
+  Prefer, in order:
+  1. the app's health endpoint or health subcommand;
+  2. a TCP listen check (`/proc/net/tcp`, the port in hex, state `0A`);
+  3. process liveness.
 
   ```yaml
       healthcheck:
         test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
         interval: 30s
   ```
+
+  When an image has nothing usable (a scratch image: no shell, no curl or wget, no health
+  flag), mount a static probe from another image (an image mount: Docker Engine 28 or newer,
+  still marked experimental by Docker; a node below 28 cannot use it):
+
+  ```yaml
+      volumes:
+        - type: image
+          source: busybox:musl   # single static binary; runs in a scratch image
+          target: /probe
+          read_only: true
+          image:
+            subpath: bin
+      healthcheck:
+        test: ["CMD", "/probe/busybox", "wget", "-q", "-O", "/dev/null", "http://127.0.0.1:<port>/<path>"]
+  ```
+
+  An image mount names no host path: it passes the compose check for both callers and is
+  no baseline item. Its `source` is an image under `image_pin` and `image_digest` like the
+  service's own (`busybox:musl` carries its comment). The finding's `suggestion` is a check
+  the image supports, when the node has the image: its own HEALTHCHECK as the service's;
+  else, from what its files hold, curl, wget, a shell's listen check, or the probe mount
+  for a scratch-like image. When what the image holds cannot be read, there is no
+  suggestion.
+
+  In `homelab_compose_standards`, a running container that is `unhealthy`, or that reports
+  no health and is not a commented opt-out, is a finding of kind `drift`.
 
 ## lifecycle
 

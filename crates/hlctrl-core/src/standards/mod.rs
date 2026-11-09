@@ -138,8 +138,12 @@ pub enum Rule {
     /// `privileged: true`.
     Privileged,
     /// A service with no `healthcheck` of its own, or one disabled with no
-    /// line comment.
+    /// line comment; as a drift finding, a running container that is
+    /// unhealthy or reports no health.
     Healthcheck,
+    /// A healthcheck disabled with a comment: an opt-out only a throwaway
+    /// test endpoint may make.
+    HealthcheckDisabled,
 }
 
 /// How bad a finding is for a tenant. The admin is never refused.
@@ -183,6 +187,7 @@ impl Rule {
         Rule::CapAddDangerous,
         Rule::Privileged,
         Rule::Healthcheck,
+        Rule::HealthcheckDisabled,
     ];
 
     /// The stable id, `standards:<name>`.
@@ -217,6 +222,7 @@ impl Rule {
             Rule::CapAddDangerous => "standards:cap_add_dangerous",
             Rule::Privileged => "standards:privileged",
             Rule::Healthcheck => "standards:healthcheck",
+            Rule::HealthcheckDisabled => "standards:healthcheck_disabled",
         }
     }
 
@@ -232,7 +238,8 @@ impl Rule {
             | Rule::GwPriorityLabel
             | Rule::PortBindAddress
             | Rule::CapAddDangerous
-            | Rule::Privileged => Severity::Warning,
+            | Rule::Privileged
+            | Rule::HealthcheckDisabled => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -523,7 +530,16 @@ pub async fn project_report(
             .as_ref()
             .map(|s| s.networks.clone())
             .unwrap_or_default();
-        match drift::gw_priority_drift(runner, c, &networks, host, user, project, role).await {
+        // A commented opt-out runs with no health status by design.
+        let opted_out: std::collections::BTreeSet<String> = r
+            .findings
+            .iter()
+            .filter(|f| f.rule == Rule::HealthcheckDisabled)
+            .filter_map(|f| f.service.clone())
+            .collect();
+        match drift::container_drift(runner, c, &networks, &opted_out, host, user, project, role)
+            .await
+        {
             Ok(found) if !found.is_empty() => {
                 r.findings.extend(found);
                 r.summary = summary(&r.findings);

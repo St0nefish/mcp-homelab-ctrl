@@ -4284,6 +4284,52 @@ fn an_allowance_networks_list_does_not_admit_host_networking() {
     assert_eq!(ok(&up(&admin()))["exit_code"], 0);
 }
 
+/// An image mount (`type: image`, with `image.subpath`) mounts another
+/// image's files read-only and names no host path: no bind, path or key
+/// rule refuses it, for either role, in the dry run or the run.
+#[test]
+fn an_image_mount_is_admitted_for_both_roles() {
+    let Some(fx) = Fx::new() else {
+        return;
+    };
+    if !fx.locks_ok {
+        return;
+    }
+    fx.set_config(
+        json!({
+            "name": "web",
+            "services": {"web": {
+                "image": "ghcr.io/x/app:latest",
+                "volumes": [{"type": "image", "source": "busybox:musl", "target": "/probe",
+                             "read_only": true, "image": {"subpath": "bin"}}],
+                "healthcheck": {"test": ["CMD", "/probe/busybox", "wget", "-q", "-O",
+                                         "/dev/null", "http://127.0.0.1:8080/"]}
+            }}
+        })
+        .to_string(),
+    );
+    for role in [admin(), web_tenant()] {
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &role);
+        let report = ok(&r);
+        assert_eq!(report["ok"], true, "{r}");
+        assert_eq!(report["refusals"], json!([]), "{r}");
+        assert!(
+            report["items"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|i| i["item"]["kind"] != "volume"),
+            "an image mount is no volume item: {r}"
+        );
+        let up = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": "up"}),
+            &role,
+        );
+        assert_eq!(ok(&up)["exit_code"], 0, "{up}");
+    }
+}
+
 /// An ordinary service behind a shared proxy passes the whole check for a
 /// tenant whose allowance lists the shared networks and nothing else:
 /// `traefik.*` labels, two external networks created by hand (`docker

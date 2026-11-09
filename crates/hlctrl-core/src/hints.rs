@@ -626,6 +626,9 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
         R::Privileged => {
             "Drop `privileged: true` for the capabilities and devices the service needs; a tenant is refused it unless its baseline or grant holds it."
         }
+        R::HealthcheckDisabled => {
+            "Give the service a real check (health endpoint or subcommand, else a listen check, else process liveness; a scratch image gets the busybox:musl probe mount); only a throwaway test endpoint opts out."
+        }
         R::Healthcheck => {
             "Give the service its own `healthcheck:` with a `test` (an image's HEALTHCHECK does not count), or `healthcheck: {disable: true}` with a comment saying why."
         }

@@ -558,6 +558,22 @@ pub fn image_inspect(
         .map_err(|e| bad_output(&e))
 }
 
+/// The overlay2 layer directories of `image`, top-most first; `None` when
+/// docker stores it another way, has no such image, or the read fails
+/// ([`parse::image_layers`]).
+pub fn image_layers(programs: &Programs, image: &ImageRef) -> Option<Vec<String>> {
+    let c = cmd(docker(programs).ok()?)
+        .lits(&["image", "inspect", "--format", parse::IMAGE_LAYERS_FORMAT])
+        .end_of_options()
+        .arg(image)
+        .ok()?;
+    let out = capture(&c).ok()?;
+    if !out.status().success() {
+        return None;
+    }
+    parse::image_layers(out.stdout_bytes())
+}
+
 /// A value the argv builder refused, as the wire error (`schema`).
 pub fn argv_err(e: crate::exec::ArgvError) -> HelperError {
     HelperError::from(ExecError::Argv(e))
