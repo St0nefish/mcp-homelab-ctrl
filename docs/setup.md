@@ -101,7 +101,10 @@ You need:
 - An SSH keypair for the controller (one key serves every node). **HUMAN** creates it:
   `ssh-keygen -t ed25519 -f hlctrl_key -N ''`; the private half stays on the controller.
 
-You do **not** need any of the owner's CI and release machinery: Gitea Actions, Watchtower,
+You do **not** need any of the owner's CI and release machinery: Gitea Actions (including the
+RustSec check in `ci-fast` and the weekly `deps-weekly.yml` dependency check; a fork that runs
+them only adds `write:issue` to the CI bot's `GIT_PUSH_TOKEN` if it wants the check to file its
+issue, and otherwise needs no setting), Watchtower,
 the KVM integration host, a signing key, the cargo registry, the `nixbump` job. Optional
 features that are off until configured: 1Password (`homelab_secret_set` and
 `homelab_secret_check` only), the infra-issue
@@ -379,13 +382,15 @@ finding as a warning and is never refused, so the section needs no entry for the
 past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same
 section from its config clone. The section is validated whole at load: an unknown key, a rule
 id that is not a standards rule, a range that is not an IPv4 CIDR with no host bits, an
-egress network not named `net-*`, a ZFS property name that is not one, or an exception
-without its project, rules or reason refuses the whole file.
+egress network not named `net-*`, a `gw_priority_label` that is not a docker label key
+(lower-case letters, digits, `.` and `-`), a ZFS property name that is not one, or an
+exception without its project, rules or reason refuses the whole file.
 
 ```yaml
 standards:
   enabled: true
   traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
+  gw_priority_label: com.example.gw-priority    # the network label that says its gw_priority
   socket_proxy_images: [wollomatic/socket-proxy]   # repositories, no tag: may mount the socket
   nodes:
     charlie:
@@ -437,6 +442,26 @@ findings), the rule ids it covers, and why. A covered finding is reported `excep
 reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
 addressing unchecked there (comments on pins are still checked), and a network named in no
 `egress` map is an ordinary network that must be `internal: true`.
+
+`gw_priority_label` names the docker label a network carries to say the `gw_priority`
+every attachment to it must set (rule `standards:gw_priority`). The key is yours; this
+deployment uses `com.example.gw-priority`. Set it where the network is declared, in its
+owner project, and recreate the network for a live one to carry it:
+
+```yaml
+networks:
+  net-internet:
+    name: net-internet
+    labels:
+      com.example.gw-priority: "-1"
+```
+
+The value must be an integer: anything else is a `standards:gw_priority_label` warning on
+the network. An unlabelled non-internal bridge network expects `-1` (`source: derived`);
+internal networks and other drivers are not checked. Without `gw_priority_label` no label
+is read and every non-internal bridge network expects the derived `-1`.
+`homelab_usage` section `standards` (`hlctrl usage --section standards`) lists, per node,
+every live network with its expected value and source.
 
 Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
 the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
@@ -793,13 +818,13 @@ Notes:
     asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
   - **both:** reads of the project's `secrets/` are refused. And a compose operation
     that would remove or recreate a docker network the server's own container is attached
-    to is refused (`self_network`), on any project of the server's node: `down`, `rmi` or
-    `rm` of the project that declares the network non-external, or `up` or `rebuild`
-    whose rendered definition of it differs from the live network (driver, `internal`,
-    `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what compose would recreate
-    it for). The server reaches its node through that network, so the operation would cut
-    it off mid-run. Do such work over ssh on the node, or with `hlctrl compose` from a
-    workstation. If the server's address on that network moves (for example alpha's
+    to is refused (`self_network`), on any project of the server's node: `down` or `rmi`
+    of the project that declares the network non-external (`rm` removes no network),
+    or `up` or `rebuild` whose rendered definition of it differs from the live network
+    (driver, `internal`, `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what
+    compose would recreate it for). The server reaches its node through that network, so
+    the operation would cut it off mid-run. Do such work over ssh on the node, or with
+    `hlctrl compose` from a workstation. If the server's address on that network moves (for example alpha's
     `net-internet`, where the server is pinned at an address the `hlctrl` key's `from=`
     allows), add the new address to the key's `from=` pins first, move the server, then
     drop the old one. The guard reads the server's networks with

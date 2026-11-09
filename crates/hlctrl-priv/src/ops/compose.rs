@@ -245,6 +245,14 @@ fn scrub_report(set: &Arc<SecretSet>, mut report: ConfigReport) -> ConfigReport 
             }
         }
         scrub_value(set, &mut st.render);
+        for n in &mut st.networks {
+            let old = std::mem::take(&mut n.spec.labels);
+            for (mut k, mut v) in old {
+                set.scrub_in_place(&mut k);
+                set.scrub_in_place(&mut v);
+                n.spec.labels.insert(k, v);
+            }
+        }
     }
     report.redactions = set.redactions();
     report
@@ -459,6 +467,7 @@ fn config(
         Err(stderr) => return Ok(unrendered(stderr, pre)),
     };
     let standards = compose::standards::sources(
+        rt,
         &o,
         candidate.as_ref().map(|(f, b)| (f, b.as_slice())),
         &rendered,

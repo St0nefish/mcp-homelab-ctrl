@@ -437,6 +437,35 @@ Further rules:
   Authelia client-credentials token carries it under the key written in `server.yaml` is
   **unverified: not yet done** (upgrade record, 1.9).
 
+### MCP protocol version
+
+This approval design needs an MCP session:
+
+- the gate is chosen from the session's `initialize`;
+- `approve_tool` binds a held call to the session id;
+- elicitation and the keep-alive are server-initiated requests;
+- `tools/list_changed` goes to the recorded sessions.
+
+MCP 2026-07-28 removes `initialize`, sessions and server-to-client requests. rmcp 3.9
+serves it statelessly, even in its legacy session mode. When a server offers it, Claude
+Code 2.1.319 negotiates it. The server therefore serves only the revisions with a
+handshake, up to 2025-11-25 (`HomelabServer::supported_protocol_versions`). A
+2026-07-28 `server/discover` gets `-32022`, and the client falls back to `initialize`.
+This was checked live against Claude Code 2.1.319, including the elicitation dialog.
+
+That pin is the gate on adopting 2026-07-28, which is future work and is not decided.
+Adopting it would need:
+
+- approvals as multi-round-trip results (MRTR: `InputRequiredResult` with a sealed
+  `requestState`) in place of server-initiated elicitation;
+- a pending store bound to the caller rather than a session;
+- gate selection from each request's `_meta`;
+- `subscriptions/listen` in place of the session registries for `tools/list_changed`;
+- no keep-alive.
+
+Lifting the pin before that work exists would leave a 2026 client with no session, no
+declared client and no elicitation. The gate would then fall to `link`, which cannot ask.
+
 ### Approval configuration (`server.yaml`)
 
 The defaults below are the ones the code ships (`approval/config.rs`, test

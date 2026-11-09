@@ -4965,9 +4965,12 @@ impl HomelabServer {
                        refusal. Read-only."
     )]
     async fn homelab_usage(&self, Parameters(p): Parameters<UsageParams>) -> Json<ToolOutput> {
-        let result = Self::caller()
-            .and_then(|principal| self.global(&principal, "usage.read"))
-            .and_then(|auth| self.usage_of(&auth, p.section.as_deref()));
+        let result = async {
+            let principal = Self::caller()?;
+            let auth = self.global(&principal, "usage.read")?;
+            self.usage_of(&auth, p.section.as_deref()).await
+        }
+        .await;
         reply(result)
     }
 
@@ -5866,7 +5869,7 @@ fn advertise_approval(
     };
     if required {
         tool.meta
-            .get_or_insert_with(|| rmcp::model::Meta(serde_json::Map::new()))
+            .get_or_insert_with(|| rmcp::model::MetaObject(serde_json::Map::new()))
             .0
             .insert(REQUIRES_USER_INTERACTION.to_string(), Value::Bool(true));
     } else if let Some(meta) = &mut tool.meta {
@@ -6165,8 +6168,8 @@ impl HomelabServer {
 /// ones.
 #[tool_handler]
 impl rmcp::ServerHandler for HomelabServer {
-    fn get_info(&self) -> rmcp::model::ServerInfo {
-        rmcp::model::ServerInfo::new(
+    fn get_info(&self) -> rmcp::model::ServerConfig {
+        rmcp::model::ServerConfig::new(
             rmcp::model::ServerCapabilities::builder()
                 .enable_tools()
                 .enable_tool_list_changed()
@@ -6177,11 +6180,25 @@ impl rmcp::ServerHandler for HomelabServer {
         .with_instructions(self.descriptions.instructions(SERVER_INSTRUCTIONS))
     }
 
+    /// The revisions with an `initialize` handshake only. The approval gate,
+    /// the pending-call store, the session registries and the keep-alive all
+    /// rest on an MCP session and on server-to-client requests, which
+    /// 2026-07-28 removed; refusing it makes a client's `server/discover`
+    /// probe fail with "unsupported protocol version" and the client fall
+    /// back to `initialize`.
+    fn supported_protocol_versions(
+        &self,
+    ) -> std::borrow::Cow<'static, [rmcp::model::ProtocolVersion]> {
+        std::borrow::Cow::Borrowed(rmcp::model::ProtocolVersion::known_up_to(
+            &rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE,
+        ))
+    }
+
     async fn call_tool(
         &self,
         request: rmcp::model::CallToolRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
         let Some(principal) = principal::from_context(&context).cloned() else {
             error!(
                 tool = %request.name,
@@ -6195,7 +6212,7 @@ impl rmcp::ServerHandler for HomelabServer {
         self.record_session(&principal, &context);
         let audit = self.audit_log();
         let session = sessions::session_id(&context).map(str::to_owned);
-        let view = approval::gate::SessionView::of(&context.peer);
+        let view = approval::gate::SessionView::of(&context);
         let selected =
             approval::gate::select_for(&principal, &view, &self.policy.current().approval().gate);
         // `homelab_approve` answers for the call it runs: the held call
@@ -6331,17 +6348,23 @@ impl rmcp::ServerHandler for HomelabServer {
         // A handler settles before it acts; a reason gathered and never
         // asked is a handler that does not.
         let unsettled = call_ctx.unsettled();
-        if !unsettled.is_empty() && matches!(&result, Ok(r) if r.is_error != Some(true)) {
+        // Our handlers only ever complete; an MRTR or task response (none is
+        // produced) passes through untouched.
+        use rmcp::model::CallToolResponse::Complete;
+        if !unsettled.is_empty() && matches!(&result, Ok(Complete(r)) if r.is_error != Some(true)) {
             error!(tool = %tool, reasons = ?unsettled, "approval reasons gathered and never asked");
         }
-        let result = result.map(|mut r| {
-            untrusted::mark_result(&tool, &mut r);
-            approval::warn_result(&call_ctx, &mut r);
-            r
+        let result = result.map(|mut response| {
+            if let Complete(r) = &mut response {
+                untrusted::mark_result(&tool, r);
+                approval::warn_result(&call_ctx, r);
+            }
+            response
         });
         completion.finish(
             match &result {
-                Ok(r) => r.is_error != Some(true),
+                Ok(Complete(r)) => r.is_error != Some(true),
+                Ok(_) => true,
                 Err(_) => false,
             },
             cancel.is_cancelled(),
@@ -6367,12 +6390,10 @@ impl rmcp::ServerHandler for HomelabServer {
             ));
         };
         self.record_session(principal, &context);
-        let view = approval::gate::SessionView::of(&context.peer);
-        Ok(rmcp::model::ListToolsResult {
-            tools: self.tools_for_in(principal, &view),
-            meta: None,
-            next_cursor: None,
-        })
+        let view = approval::gate::SessionView::of(&context);
+        Ok(rmcp::model::ListToolsResult::with_all_items(
+            self.tools_for_in(principal, &view),
+        ))
     }
 
     async fn list_prompts(
@@ -6392,18 +6413,14 @@ impl rmcp::ServerHandler for HomelabServer {
         } else {
             Vec::new()
         };
-        Ok(rmcp::model::ListPromptsResult {
-            prompts,
-            meta: None,
-            next_cursor: None,
-        })
+        Ok(rmcp::model::ListPromptsResult::with_all_items(prompts))
     }
 
     async fn get_prompt(
         &self,
         request: rmcp::model::GetPromptRequestParams,
         context: rmcp::service::RequestContext<rmcp::RoleServer>,
-    ) -> Result<rmcp::model::GetPromptResult, rmcp::ErrorData> {
+    ) -> Result<rmcp::model::GetPromptResponse, rmcp::ErrorData> {
         let Some(principal) = principal::from_context(&context) else {
             error!(prompt = %request.name, "prompt request carries no principal; refused");
             return Err(rmcp::ErrorData::internal_error(
@@ -9571,7 +9588,7 @@ mod tests {
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default()
                     .disable_allowed_hosts()
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true),
             )
         };
@@ -9703,7 +9720,7 @@ mod tests {
                 || Ok(WhoAmI),
                 Arc::new(LocalSessionManager::default()),
                 http_config(&hosts)
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true),
             );
             assemble_router(
@@ -9761,7 +9778,7 @@ mod tests {
                 || Ok(WhoAmI),
                 Arc::new(LocalSessionManager::default()),
                 http_config(&HostPolicy::Any)
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true),
             )
         };
@@ -9848,7 +9865,7 @@ mod tests {
                 || Ok(WhoAmI),
                 Arc::new(LocalSessionManager::default()),
                 http_config(&HostPolicy::Any)
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true),
             )
         };
@@ -9911,7 +9928,7 @@ mod tests {
             || Ok(WhoAmI),
             Arc::new(LocalSessionManager::default()),
             http_config(&HostPolicy::Any)
-                .with_stateful_mode(false)
+                .with_legacy_session_mode(false)
                 .with_json_response(true),
         );
         let server = serve(limit_mcp_router(Router::new().fallback_service(mcp), 64)).await;
@@ -11143,6 +11160,7 @@ mod tests {
                     name: (*n).into(),
                     ip: (*ip).into(),
                     aliases: vec![],
+                    gw_priority: None,
                 })
                 .collect(),
             labels: Default::default(),
@@ -11284,6 +11302,25 @@ mod tests {
             assert_eq!(out.0["data"]["networks"], json!(["net-internet"]));
             assert!(asked.is_empty(), "{asked:?}");
         }
+    }
+
+    /// `rm` removes stopped containers and no network: the guard does not
+    /// read the project's networks, and the call goes on to its approval.
+    #[tokio::test]
+    async fn an_rm_of_the_project_owning_the_servers_network_is_not_guarded() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(Parameters(traefik_remove(ComposeRemoveOperation::Rm))),
+        )
+        .await;
+        assert_ne!(out.0["error"], "self_network", "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+        assert_eq!(asked.len(), 1, "{asked:?}");
     }
 
     /// An `up` that would recreate the network (a changed subnet) is
@@ -19941,6 +19978,7 @@ nodes:
                         "networks": {"net-myapp": {"name": "net-myapp", "internal": true}},
                     }),
                     omitted: Vec::new(),
+                    networks: Vec::new(),
                 }),
                 ..ConfigReport::default()
             }
@@ -20322,6 +20360,64 @@ nodes:
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["projects"].as_array().unwrap().len(), 1, "{}", out.0);
             assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+        }
+
+        /// `homelab_usage` section `standards` carries the live per-node
+        /// gw_priority table: every network for an operator, only those
+        /// that expect a value for a grant; another section has none.
+        #[tokio::test]
+        async fn usage_serves_the_live_gw_priority_table() {
+            use hlctrl_priv::proto::docker_ops::NetworkRow;
+            let (_d, mut server, h) = compose_server_fixture();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "standards: {enabled: true, traefik_project: traefik, \
+                     gw_priority_label: com.example.gw-priority}\n",
+                )
+                .unwrap(),
+            );
+            let row = |name: &str, internal: bool, label: Option<&str>| NetworkRow {
+                name: name.into(),
+                driver: "bridge".into(),
+                internal,
+                labels: label
+                    .map(|v| [("com.example.gw-priority".to_string(), v.to_string())].into())
+                    .unwrap_or_default(),
+                ..NetworkRow::default()
+            };
+            h.with_networks(vec![
+                row("net-internet", false, Some("-1")),
+                row("net-legacy", false, None),
+                row("net-myapp", true, None),
+            ]);
+            let usage = |section: &str| {
+                Parameters(UsageParams {
+                    section: Some(section.into()),
+                })
+            };
+            let Json(out) = server.homelab_usage(usage("standards")).await;
+            let content = out.0["content"].as_str().unwrap();
+            assert!(
+                content.contains("| `net-internet` | bridge | false | -1 | label |"),
+                "{content}"
+            );
+            assert!(
+                content.contains("| `net-legacy` | bridge | false | -1 | derived |"),
+                "{content}"
+            );
+            assert!(content.contains("`net-myapp`"), "{content}");
+            assert_eq!(out.0["gw_priority"]["nodeA"].as_array().unwrap().len(), 3);
+            let Json(out) = principal::scope(
+                up_grant("compose.up"),
+                server.homelab_usage(usage("standards")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let rows = out.0["gw_priority"]["nodeA"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{}", out.0);
+            assert!(!out.0["content"].as_str().unwrap().contains("net-myapp"));
+            let Json(out) = server.homelab_usage(usage("secrets")).await;
+            assert!(out.0.get("gw_priority").is_none(), "{}", out.0);
         }
 
         /// Off: the tool says so and renders nothing.
@@ -23995,7 +24091,7 @@ nodes:
                     Arc::new(LocalSessionManager::default()),
                     StreamableHttpServerConfig::default()
                         .disable_allowed_hosts()
-                        .with_stateful_mode(false)
+                        .with_legacy_session_mode(false)
                         .with_json_response(true),
                 )
             };
@@ -28515,7 +28611,7 @@ nodes:
                 Arc::new(LocalSessionManager::default()),
                 StreamableHttpServerConfig::default()
                     .disable_allowed_hosts()
-                    .with_stateful_mode(false)
+                    .with_legacy_session_mode(false)
                     .with_json_response(true),
             );
             let probe_dir = tempfile::tempdir().expect("tempdir");
@@ -28625,9 +28721,9 @@ nodes:
             use super::*;
             use crate::approval::elicit::{Answer, testing::FakeAsker};
             use rmcp::model::{
-                CallToolRequestParams, ClientCapabilities, ClientInfo,
-                CreateElicitationRequestParams, CreateElicitationResult, ElicitationAction,
-                ElicitationCapability, FormElicitationCapability, Implementation,
+                CallToolRequestParams, ClientCapabilities, ClientConfig, ElicitRequestParams,
+                ElicitResult, ElicitationAction, ElicitationCapability, FormElicitationCapability,
+                Implementation,
             };
             use rmcp::service::{NotificationContext, RequestContext, RoleClient, RunningService};
             use rmcp::{ClientHandler, ServerHandler, ServiceExt};
@@ -28658,7 +28754,7 @@ nodes:
             }
 
             impl ServerHandler for AsPrincipal {
-                fn get_info(&self) -> rmcp::model::ServerInfo {
+                fn get_info(&self) -> rmcp::model::ServerConfig {
                     self.server.get_info()
                 }
 
@@ -28666,7 +28762,7 @@ nodes:
                     &self,
                     request: CallToolRequestParams,
                     mut context: RequestContext<rmcp::RoleServer>,
-                ) -> Result<rmcp::model::CallToolResult, rmcp::ErrorData> {
+                ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
                     context.extensions.insert(self.parts());
                     self.server.call_tool(request, context).await
                 }
@@ -28688,7 +28784,7 @@ nodes:
             struct Client {
                 name: &'static str,
                 elicitation: bool,
-                answers: Arc<Mutex<Vec<CreateElicitationResult>>>,
+                answers: Arc<Mutex<Vec<ElicitResult>>>,
                 shown: Arc<Mutex<Vec<String>>>,
                 list_changed: Arc<AtomicUsize>,
             }
@@ -28704,33 +28800,30 @@ nodes:
                     }
                 }
 
-                fn answering(self, answers: Vec<CreateElicitationResult>) -> Self {
+                fn answering(self, answers: Vec<ElicitResult>) -> Self {
                     *self.answers.lock().unwrap() = answers.into_iter().rev().collect();
                     self
                 }
             }
 
             impl ClientHandler for Client {
-                fn get_info(&self) -> ClientInfo {
+                fn get_info(&self) -> ClientConfig {
                     let mut caps = ClientCapabilities::default();
                     if self.elicitation {
-                        caps.elicitation = Some(ElicitationCapability {
-                            form: Some(FormElicitationCapability::default()),
-                            url: None,
-                        });
+                        caps.elicitation = Some(
+                            ElicitationCapability::new()
+                                .with_form(FormElicitationCapability::default()),
+                        );
                     }
-                    ClientInfo::new(caps, Implementation::new(self.name, "1"))
+                    ClientConfig::new(caps, Implementation::new(self.name, "1"))
                 }
 
                 async fn create_elicitation(
                     &self,
-                    request: CreateElicitationRequestParams,
+                    request: ElicitRequestParams,
                     _context: RequestContext<RoleClient>,
-                ) -> Result<CreateElicitationResult, rmcp::ErrorData> {
-                    if let CreateElicitationRequestParams::FormElicitationParams {
-                        message, ..
-                    } = request
-                    {
+                ) -> Result<ElicitResult, rmcp::ErrorData> {
+                    if let ElicitRequestParams::FormElicitationParams { message, .. } = request {
                         self.shown.lock().unwrap().push(message);
                     }
                     Ok(self
@@ -28738,11 +28831,7 @@ nodes:
                         .lock()
                         .unwrap()
                         .pop()
-                        .unwrap_or(CreateElicitationResult {
-                            action: ElicitationAction::Cancel,
-                            content: None,
-                            meta: None,
-                        }))
+                        .unwrap_or(ElicitResult::new(ElicitationAction::Cancel)))
                 }
 
                 async fn on_tool_list_changed(&self, _context: NotificationContext<RoleClient>) {
@@ -28750,14 +28839,13 @@ nodes:
                 }
             }
 
-            fn answer(
-                action: ElicitationAction,
-                content: Option<Value>,
-            ) -> CreateElicitationResult {
-                CreateElicitationResult {
-                    action,
-                    content,
-                    meta: None,
+            fn answer(action: ElicitationAction, content: Option<Value>) -> ElicitResult {
+                {
+                    let r = ElicitResult::new(action);
+                    match content {
+                        Some(c) => r.with_content(c),
+                        None => r,
+                    }
                 }
             }
 
@@ -30362,6 +30450,154 @@ nodes:
             .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(out.0["node"], "desk");
+        }
+    }
+
+    /// The MCP protocol pin (`HomelabServer::supported_protocol_versions`):
+    /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
+    /// `server/discover` probe is refused and the client falls back to a
+    /// session, where approvals live.
+    mod protocol_pin {
+        use super::*;
+        use rmcp::ServerHandler;
+        use rmcp::model::ProtocolVersion;
+        use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+        use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+
+        const META_VERSION: &str = "io.modelcontextprotocol/protocolVersion";
+
+        fn server() -> (tempfile::TempDir, HomelabServer) {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
+            let server = test_server(dir.path(), runner);
+            (dir, server)
+        }
+
+        /// Serve `server` the way production does: sessions on.
+        async fn serve(server: HomelabServer) -> String {
+            let service = StreamableHttpService::new(
+                move || Ok(server.clone()),
+                Arc::new(LocalSessionManager::default()),
+                StreamableHttpServerConfig::default().disable_allowed_hosts(),
+            );
+            let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+                .await
+                .expect("bind");
+            let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+            let app = axum::Router::new().fallback_service(service);
+            tokio::spawn(async move { axum::serve(listener, app).await });
+            url
+        }
+
+        /// POST `body`; the session id and the JSON-RPC message answering it.
+        async fn post(url: &str, headers: &[(&str, &str)], body: Value) -> (Option<String>, Value) {
+            let mut req = reqwest::Client::new()
+                .post(url)
+                .header("Accept", "application/json, text/event-stream")
+                .header("Content-Type", "application/json")
+                .body(body.to_string());
+            for (k, v) in headers {
+                req = req.header(*k, *v);
+            }
+            let resp = req.send().await.expect("POST");
+            let session = resp
+                .headers()
+                .get("mcp-session-id")
+                .map(|v| v.to_str().expect("ASCII").to_string());
+            let text = resp.text().await.expect("body");
+            let message = if text.trim_start().starts_with('{') {
+                serde_json::from_str(&text).expect("JSON body")
+            } else {
+                text.lines()
+                    .filter_map(|l| l.strip_prefix("data:"))
+                    .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
+                    .find(|m| m.get("id").is_some())
+                    .unwrap_or_else(|| panic!("an SSE response message: {text}"))
+            };
+            (session, message)
+        }
+
+        /// The request `_meta` of a 2026-07-28 client.
+        fn meta_2026() -> Value {
+            json!({
+                META_VERSION: "2026-07-28",
+                "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"},
+                "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+            })
+        }
+
+        /// The `-32022` refusal, whose `supported` list holds no revision
+        /// without a handshake.
+        fn assert_unsupported(message: &Value) {
+            assert_eq!(message["error"]["code"], -32022, "{message}");
+            let supported = message["error"]["data"]["supported"]
+                .as_array()
+                .unwrap_or_else(|| panic!("a supported list: {message}"));
+            assert!(supported.iter().any(|v| v == "2025-11-25"), "{message}");
+            assert!(
+                supported.iter().all(|v| v.as_str() < Some("2026-07-28")),
+                "{message}"
+            );
+        }
+
+        #[test]
+        fn only_versions_with_initialize_are_supported() {
+            let (_dir, server) = server();
+            let versions = server.supported_protocol_versions();
+            assert!(versions.contains(&ProtocolVersion::V_2025_11_25));
+            assert!(
+                versions.iter().all(ProtocolVersion::has_initialize),
+                "{versions:?}"
+            );
+        }
+
+        /// A 2026-07-28 client's discover probe is refused, so it falls
+        /// back to `initialize`.
+        #[tokio::test]
+        async fn a_discover_probe_is_refused() {
+            let (_dir, server) = server();
+            let url = serve(server).await;
+            let discover = json!({"jsonrpc": "2.0", "id": "probe", "method": "server/discover",
+                                  "params": {"_meta": meta_2026()}});
+            let headers = [
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "server/discover"),
+            ];
+            let (session, message) = post(&url, &headers, discover).await;
+            assert_eq!(session, None);
+            assert_unsupported(&message);
+        }
+
+        /// A 2026-07-28 request reaches no handler.
+        #[tokio::test]
+        async fn a_2026_request_is_refused() {
+            let (_dir, server) = server();
+            let url = serve(server).await;
+            let list = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list",
+                              "params": {"_meta": meta_2026()}});
+            let headers = [
+                ("MCP-Protocol-Version", "2026-07-28"),
+                ("Mcp-Method", "tools/list"),
+            ];
+            let (session, message) = post(&url, &headers, list).await;
+            assert_eq!(session, None);
+            assert_unsupported(&message);
+        }
+
+        /// `initialize` asking for 2026-07-28 gets 2025-11-25 and a session.
+        #[tokio::test]
+        async fn initialize_negotiates_the_newest_handshake_revision() {
+            let (_dir, server) = server();
+            let url = serve(server).await;
+            let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+                "params": {"protocolVersion": "2026-07-28", "capabilities": {},
+                           "clientInfo": {"name": "claude-code", "version": "1"}}});
+            let (session, message) = post(&url, &[], init).await;
+            assert!(session.is_some(), "a session id");
+            assert_eq!(
+                message["result"]["protocolVersion"], "2025-11-25",
+                "{message}"
+            );
         }
     }
 }

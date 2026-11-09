@@ -13,7 +13,7 @@
 use serde_json::{Map, Value};
 
 use crate::proto::docker_ops::{
-    STANDARDS_SERVICE_KEYS, STANDARDS_SOURCES_MAX, StandardsFile, StandardsSources,
+    NamedNetwork, STANDARDS_SERVICE_KEYS, STANDARDS_SOURCES_MAX, StandardsFile, StandardsSources,
 };
 use crate::proto::error::HelperError;
 use crate::proto::types::RelPath;
@@ -31,6 +31,7 @@ pub const BASE_PATH_VAR: &str = "PROJECT_BASE_PATH";
 ///
 /// `internal` when `rendered` is not JSON (compose's own output).
 pub fn sources(
+    rt: &crate::ops::Runtime,
     o: &Opened<'_>,
     candidate: Option<(&RelPath, &[u8])>,
     rendered: &[u8],
@@ -71,12 +72,53 @@ pub fn sources(
             });
         },
     );
+    let render = trimmed_render(rendered)?;
+    let networks = live_networks(rt, &render)?;
     Ok(StandardsSources {
         project_dir: dir.to_string(),
         files,
-        render: trimmed_render(rendered)?,
+        render,
         omitted,
+        networks,
     })
+}
+
+/// The live docker network of each network `render` names (its `name`,
+/// else its key), for those docker lists.
+fn live_networks(
+    rt: &crate::ops::Runtime,
+    render: &Value,
+) -> Result<Vec<NamedNetwork>, HelperError> {
+    let named: Vec<String> = render
+        .get("networks")
+        .and_then(Value::as_object)
+        .map(|nets| {
+            nets.iter()
+                .map(|(k, d)| {
+                    d.get("name")
+                        .and_then(Value::as_str)
+                        .unwrap_or(k)
+                        .to_string()
+                })
+                .collect()
+        })
+        .unwrap_or_default();
+    if named.is_empty() {
+        return Ok(Vec::new());
+    }
+    let listed = crate::docker::network_names(&rt.programs)?;
+    let wanted: Vec<&crate::docker::args::NetworkName> = listed
+        .iter()
+        .filter(|n| named.iter().any(|m| m == n.as_str()))
+        .collect();
+    Ok(crate::docker::network_detail(&rt.programs, &wanted)?
+        .into_iter()
+        .map(|(name, live)| NamedNetwork {
+            name,
+            spec: live.spec,
+            live: true,
+        })
+        .collect())
 }
 
 /// `${PROJECT_BASE_PATH}` in `env`: its value, or why it is not known

@@ -548,7 +548,7 @@ pub async fn write_file_gated(
             Some(check) => {
                 // A tenant is refused a standards error before anything is
                 // asked or locked; an admin's findings travel with the write.
-                let standards = gate.standards(resolved, &check)?;
+                let standards = gate.standards(runner, resolved, &check).await?;
                 (
                     Some(gate.decide(resolved, change, &check).await?),
                     standards,
@@ -570,7 +570,7 @@ pub async fn write_file_gated(
             .unwrap_or(&crate::approval_gate::ContentGate::Admin)
             .check(&resolved.node, &check)?;
         // The in-lock render is judged again, so what is written passed.
-        gate.standards(resolved, &check)?;
+        gate.standards(runner, resolved, &check).await?;
     }
     let commit = commit(&mut session, resolved, expect, after, request).await?;
     drop(session);

@@ -103,7 +103,7 @@ rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
 volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
 network) case "$2" in
   ls) cat "$T/fx/network_ls.out" ;;
-  inspect) case "$*" in *'"internal":'*) cat "$T/fx/networks.out" ;; *) cat "$T/fx/network_inspect.out" ;; esac ;;
+  inspect) case "$*" in *'"containers":'*) cat "$T/fx/networks.out" ;; *) cat "$T/fx/network_inspect.out" ;; esac ;;
   rm) if [ -e "$T/fx/network_rm.fail" ]; then echo 'Error response from daemon: error while removing network: network has active endpoints' >&2; exit 1; fi ;;
   esac ;;
 compose)
@@ -4059,6 +4059,18 @@ fn existing_networks_are_judged_by_driver_and_owner() {
     assert_eq!(err_kind(&up(&web_tenant())), "bind_denied");
     assert_eq!(err_kind(&up(&holder)), "bind_denied");
     assert_eq!(ok(&up(&admin()))["exit_code"], 0);
+    // The standards sources carry the live networks the render names, for
+    // a tenant too.
+    let report = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
+    let live = &ok(&report)["standards"]["networks"];
+    let theirs = live
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "theirs")
+        .expect("theirs");
+    assert_eq!(theirs["live"], true);
+    assert_eq!(theirs["spec"]["driver"], "bridge");
 }
 
 /// The `network:` reports of a `compose.config` call, as `<path> <rule>`,

@@ -664,6 +664,9 @@ struct NetworkLine {
     ip: String,
     #[serde(rename = "Aliases", default)]
     aliases: Option<Vec<String>>,
+    /// Docker Engine 28 and newer.
+    #[serde(rename = "GwPriority", default)]
+    gw_priority: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -770,6 +773,7 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
             let aliases = n.aliases.unwrap_or_default();
             aliases_over |= aliases.len() > DETAIL_LIST_MAX;
             DetailNetwork {
+                gw_priority: n.gw_priority,
                 name: bound(name),
                 ip: bound(n.ip),
                 aliases: aliases
@@ -1844,7 +1848,7 @@ mod tests {
                 &state,
                 r#"["DB_PASSWORD=s3cret","URL=a=b","BARE"," SPACE =x "]"#,
                 r#"[{"Type":"bind","Source":"/srv/web","Destination":"/data","RW":false},{"Type":"volume","Name":"v","Source":"/var/lib/docker/volumes/v/_data","Destination":"/v"}]"#,
-                r#"{"front":{"IPAddress":"172.18.0.2","Aliases":["web","web-1"]},"back":{"IPAddress":"","Aliases":null}}"#,
+                r#"{"front":{"IPAddress":"172.18.0.2","Aliases":["web","web-1"],"GwPriority":-1},"back":{"IPAddress":"","Aliases":null}}"#,
             )
             .as_bytes(),
         )
@@ -1878,6 +1882,8 @@ mod tests {
             .map(|n| (n.name.as_str(), n.ip.as_str(), n.aliases.len()))
             .collect();
         assert_eq!(nets, [("back", "", 0), ("front", "172.18.0.2", 2)]);
+        let prio: Vec<Option<i64>> = d.networks.iter().map(|n| n.gw_priority).collect();
+        assert_eq!(prio, [None, Some(-1)], "an older engine reports none");
         assert!(!d.truncated);
     }
 

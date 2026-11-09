@@ -1517,8 +1517,8 @@ impl HomelabServer {
 
     /// Refuse, for every caller, a compose `op` on project `m` that would
     /// remove or recreate a docker network this server's own container is
-    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`,
-    /// `rmi` or `rm` of a project declaring one non-external, `up` or `rebuild`
+    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`
+    /// or `rmi` of a project declaring one non-external, `up` or `rebuild`
     /// whose rendered definition of one differs from the live network. Only
     /// on this server's own node, and only with the self variables set;
     /// any other op passes. When the server's networks or the project's
@@ -3446,13 +3446,35 @@ impl HomelabServer {
 
     // ---- the service-usage rules -------------------------------------------
 
-    pub(crate) fn usage_of(
+    /// The usage rules, and in section `standards` the live per-node
+    /// `gw_priority` table when the standards are on: read by the server
+    /// itself (`docker.networks` as the admin). A tenant is shown only the
+    /// networks that expect a value.
+    pub(crate) async fn usage_of(
         &self,
         auth: &Authorized<Global>,
         section: Option<&str>,
     ) -> Result<hlctrl_core::usage::UsageDoc, HlError> {
         auth.require("usage.read")?;
-        hlctrl_core::usage::usage(section)
+        let doc = hlctrl_core::usage::usage(section)?;
+        let policy = self.policy.current();
+        let Some(cfg) = policy.standards().filter(|c| c.enabled) else {
+            return Ok(doc);
+        };
+        if !hlctrl_core::usage::shows_gw_section(&doc) {
+            return Ok(doc);
+        }
+        let inv = self.load_inventory().await?;
+        let tenant = matches!(auth.caller(), CallerRole::Tenant(_));
+        let tables = hlctrl_core::standards::drift::gw_tables(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            cfg,
+            tenant,
+        )
+        .await;
+        Ok(hlctrl_core::usage::with_gw_tables(doc, tables))
     }
 
     pub(crate) async fn changelog_add_of(
@@ -4185,6 +4207,9 @@ pub(crate) fn standards_value(
         v["checked"] = json!(r.checked);
         v["findings"] = json!(r.findings);
         v["summary"] = json!(r.summary);
+        if let Some(e) = &r.drift_error {
+            v["drift_error"] = json!(e);
+        }
     }
     v
 }

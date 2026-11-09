@@ -1,0 +1,6 @@
+# Direct dependencies deliberately kept behind their newest stable release, which
+# check-outdated.sh lists but does not fail on. One crate per line:
+#
+#   <crate>  <why it stays behind>; <issue that clears it>
+#
+# An entry needs both the reason and the issue (CLAUDE.md, "Dependencies stay current").

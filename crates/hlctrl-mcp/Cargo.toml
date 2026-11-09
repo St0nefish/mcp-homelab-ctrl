@@ -12,7 +12,7 @@ path = "src/main.rs"
 
 [dependencies]
 hlctrl-core = { workspace = true }
-rmcp = { version = "1.8", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
+rmcp = { version = "3.9", features = ["server", "macros", "transport-streamable-http-server", "elicitation"] }
 axum         = { workspace = true }
 schemars     = { workspace = true }
 tokio        = { workspace = true }
@@ -40,7 +40,7 @@ oauth-resource-server = { version = "0.4", features = ["axum", "env"] }
 # Server state under HOMELAB_MCP_STATE_DIR (grants, grant reports, audit).
 # `bundled` compiles SQLite in, so the runtime image needs no libsqlite.
 # `functions`: the `sha256_hex` SQL function the grant spec update matches on.
-rusqlite     = { version = "0.40", features = ["bundled", "functions"] }
+rusqlite     = { version = "0.41", features = ["bundled", "functions"] }
 # HTTP client; rustls only, like the rest of the workspace. (The infra-issue
 # Gitea client is `hlctrl_core::infra_issue`.)
 reqwest      = { workspace = true }
@@ -76,7 +76,7 @@ reqwest    = { workspace = true, features = ["blocking"] }
 serde_json = { workspace = true }
 # An rmcp client over an in-memory transport, for the approval tests
 # (elicitation answers, `homelab_approve`).
-rmcp = { version = "1.8", features = ["client"] }
-serial_test = "3"
+rmcp = { version = "3.9", features = ["client"] }
+serial_test = "4"
 tempfile   = { workspace = true }
 tokio      = { workspace = true, features = ["test-util"] }

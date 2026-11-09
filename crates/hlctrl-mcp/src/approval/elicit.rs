@@ -11,7 +11,7 @@ use std::pin::Pin;
 use std::time::Duration;
 
 use rmcp::RoleServer;
-use rmcp::model::{CreateElicitationRequestParams, ElicitationAction, ElicitationSchema};
+use rmcp::model::{ElicitRequestParams, ElicitationAction, ElicitationSchema};
 use rmcp::service::Peer;
 
 /// The form's one field.
@@ -58,6 +58,8 @@ pub fn judge(action: ElicitationAction, content: Option<&serde_json::Value>) -> 
             Some(serde_json::Value::Bool(false)) => Answer::NotApproved,
             _ => Answer::NoContent,
         },
+        // An action this build does not know approves nothing.
+        _ => Answer::Failed,
     }
 }
 
@@ -91,7 +93,7 @@ impl Asker for PeerAsker {
         wait: Duration,
     ) -> Pin<Box<dyn Future<Output = Answer> + Send + 'a>> {
         Box::pin(async move {
-            let params = CreateElicitationRequestParams::FormElicitationParams {
+            let params = ElicitRequestParams::FormElicitationParams {
                 meta: None,
                 message: summary.to_string(),
                 requested_schema: schema(),
@@ -151,9 +153,9 @@ pub mod testing {
 mod tests {
     use super::*;
     use rmcp::model::{
-        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientInfo, Content,
-        CreateElicitationResult, ElicitationCapability, FormElicitationCapability, Implementation,
-        ServerCapabilities, ServerInfo,
+        CallToolRequestParams, CallToolResult, ClientCapabilities, ClientConfig, ContentBlock,
+        ElicitResult, ElicitationCapability, FormElicitationCapability, Implementation,
+        ServerCapabilities, ServerConfig,
     };
     use rmcp::service::{RequestContext, RoleClient};
     use rmcp::{ClientHandler, ErrorData, ServerHandler, ServiceExt};
@@ -190,27 +192,25 @@ mod tests {
     /// recording the form it was shown.
     #[derive(Clone)]
     struct ScriptedClient {
-        result: Option<CreateElicitationResult>,
+        result: Option<ElicitResult>,
         shown: std::sync::Arc<Mutex<Vec<(String, serde_json::Value)>>>,
     }
     use std::sync::Mutex;
 
     impl ClientHandler for ScriptedClient {
-        fn get_info(&self) -> ClientInfo {
+        fn get_info(&self) -> ClientConfig {
             let mut caps = ClientCapabilities::default();
-            caps.elicitation = Some(ElicitationCapability {
-                form: Some(FormElicitationCapability::default()),
-                url: None,
-            });
-            ClientInfo::new(caps, Implementation::new("scripted", "1"))
+            caps.elicitation =
+                Some(ElicitationCapability::new().with_form(FormElicitationCapability::default()));
+            ClientConfig::new(caps, Implementation::new("scripted", "1"))
         }
 
         async fn create_elicitation(
             &self,
-            request: CreateElicitationRequestParams,
+            request: ElicitRequestParams,
             _context: RequestContext<RoleClient>,
-        ) -> Result<CreateElicitationResult, ErrorData> {
-            if let CreateElicitationRequestParams::FormElicitationParams {
+        ) -> Result<ElicitResult, ErrorData> {
+            if let ElicitRequestParams::FormElicitationParams {
                 message,
                 requested_schema,
                 ..
@@ -234,21 +234,19 @@ mod tests {
     struct AskingServer;
 
     impl ServerHandler for AskingServer {
-        fn get_info(&self) -> ServerInfo {
-            ServerInfo::new(ServerCapabilities::builder().enable_tools().build())
+        fn get_info(&self) -> ServerConfig {
+            ServerConfig::new(ServerCapabilities::builder().enable_tools().build())
         }
 
         async fn call_tool(
             &self,
             _request: CallToolRequestParams,
             context: RequestContext<rmcp::RoleServer>,
-        ) -> Result<CallToolResult, ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, ErrorData> {
             let answer = PeerAsker(context.peer.clone())
                 .ask("summary text", Duration::from_millis(500))
                 .await;
-            Ok(CallToolResult::success(vec![Content::text(
-                answer.as_str(),
-            )]))
+            Ok(CallToolResult::success(vec![ContentBlock::text(answer.as_str())]).into())
         }
     }
 
@@ -257,19 +255,15 @@ mod tests {
     #[tokio::test]
     async fn the_peer_asker_against_an_rmcp_client() {
         let accept = |content: Option<serde_json::Value>| {
-            Some(CreateElicitationResult {
-                action: ElicitationAction::Accept,
-                content,
-                meta: None,
+            Some({
+                let r = ElicitResult::new(ElicitationAction::Accept);
+                match content {
+                    Some(c) => r.with_content(c),
+                    None => r,
+                }
             })
         };
-        let bare = |action| {
-            Some(CreateElicitationResult {
-                action,
-                content: None,
-                meta: None,
-            })
-        };
+        let bare = |action| Some(ElicitResult::new(action));
         for (result, expected) in [
             (accept(Some(json!({"approve": true}))), Answer::Approved),
             (accept(Some(json!({"approve": false}))), Answer::NotApproved),

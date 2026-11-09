@@ -550,6 +550,7 @@ mod scan_tests {
                 }],
                 render: serde_json::Value::Null,
                 omitted: vec![],
+                networks: Default::default(),
             }),
             ..ConfigReport::default()
         });

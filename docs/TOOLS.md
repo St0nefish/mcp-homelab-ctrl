@@ -128,6 +128,14 @@ and disagree resolve to `required`.
   session the server has ended gets `404` (the client then initializes a new one),
   including in the few seconds while the session's last responses drain; the server logs
   `request for an ended session` for it.
+- **Protocol version:** the server speaks the MCP revisions that have an
+  `initialize` handshake, 2024-11-05 through 2025-11-25
+  (`HomelabServer::supported_protocol_versions`), and no later one. Approvals are
+  bound to the MCP session and asked by server-initiated elicitation, and
+  2026-07-28 has neither. A 2026-07-28 client's `server/discover` probe, and any
+  request carrying 2026-07-28 `_meta`, is answered `-32022` (unsupported protocol
+  version, `data.supported` listing the revisions above). The client then
+  initializes a session, at 2025-11-25.
 - **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header (on
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
@@ -276,10 +284,23 @@ and disagree resolve to `required`.
     `rebuild`. The render comes from `compose.config` with the caller's role;
     the helper reports the raw compose files (each with its
     `${PROJECT_BASE_PATH}`) and the render (`ConfigReport.standards`). Each
-    finding is `{ "rule", "severity" ("error" | "warning"), "service"?,
-    "file"?, "line"?, "quote"?, "message", "fix", "excepted"? }`; `rule` is a
-    stable `standards:<name>` id; `excepted` is the reason of the
-    `standards.exceptions` entry that covers it (it never refuses). Per
+    finding is `{ "rule", "severity" ("error" | "warning"), "kind" ("file" |
+    "drift"), "service"?, "file"?, "line"?, "quote"?, "message", "fix",
+    "excepted"? }`; `rule` is a stable `standards:<name>` id; `excepted` is
+    the reason of the `standards.exceptions` entry that covers it (it never
+    refuses). A `standards:gw_priority` or `standards:gw_priority_label`
+    finding also carries `network`, `expected`?, `source` (`label` |
+    `derived`), `actual`? (what the file sets, or the live endpoint for
+    `drift`), `container`? (`drift` only) and `yaml`? (the exact line to add
+    under the attachment, indented, or the service's `networks:` block
+    converted from the list form to the map form). The expected value is the
+    network's label (`standards.gw_priority_label`), read from the live
+    network (`ConfigReport.standards.networks`) or, for a network that does
+    not exist yet, from its declaration (this project's, or its owner
+    project's render, read by the server as the admin); else `-1` derived
+    for a non-internal bridge; internal and non-bridge networks are not
+    checked. `drift` findings come only from `homelab_compose_standards` and
+    never refuse. Per
     caller: a **grant** is refused when a finding of severity `error` is not
     excepted: `denied` with `data.rule: "standards"`, `data.node`,
     `data.project` and `data.findings`, a hint per rule, and nothing written
@@ -1380,7 +1401,7 @@ Never `docker exec`.
   "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
   "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
-  "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
+  "rw" }], "networks": [{ "name", "ip", "aliases", "gw_priority"? }], "labels": {
   "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked", "redactions"? }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
   `env` is in docker's order, each entry split at its first `=`. Each list
@@ -2905,7 +2926,15 @@ behave, and what each refusal means. The text is
   verbatim. With it: `section` is the slug as the document spells it, and
   `content` that section's body without its `##` heading and surrounding
   blank lines, ending in one newline. `sections` lists every slug in document
-  order either way.
+  order either way. While the compose standards are on, the whole document
+  and section `standards` end with a live part the server reads from each
+  helper node (`docker.networks`, asked as the admin whoever calls): a
+  `### gw_priority per network (live)` table per node, and the same rows in
+  `gw_priority`: `{ "<node>": [{ "network", "driver", "internal",
+  "expected"?, "source"?, "note"? }] }`. An operator sees every network; a
+  grant only those that expect a value. A node that could not be read says
+  so in the text. The CLI (`hlctrl usage`) adds the same part for the admin
+  when its configuration, config clone and inventory can be read.
 - **Errors:** `invalid_input` for an unknown section; the message names the
   valid slugs.
 - **CLI.** `hlctrl usage [--section <slug>]`: the same core function
@@ -3965,7 +3994,7 @@ the tag. Any of these refuses the operation before compose runs.
 - **Self-network** — `self_network` (`data` `{node, project, op, reason,
   networks}`), for every caller, raised after discovery and before any
   `compose.run`: on the server's own node, an `up` or `rebuild` that would
-  recreate, or a `down`, `rmi` or `rm` that would remove, a network the
+  recreate, or a `down` or `rmi` that would remove, a network the
   server's own container is attached to, or one where that cannot be ruled
   out (`reason: unknown`). See *Self identity*.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
@@ -4095,7 +4124,14 @@ Checks compose projects against the homelab compose standards (§Conventions,
   profile enabled) with the caller's role, then checked
   (`hlctrl_core::standards::project_report`).
 - **Returns:** `{ "enabled", "projects": [{ "node", "project", "checked"?,
-  "findings"?, "summary"? }], "errors": [{ "node", "project"?, "error" }] }`.
+  "findings"?, "summary"?, "drift_error"? }], "errors": [{ "node",
+  "project"?, "error" }] }`. Besides the file findings, each running
+  container whose live endpoint `GwPriority` on a network differs from what
+  the network expects is a finding of kind `drift` (`container`, `network`,
+  `expected`, `actual`, `source`; read with `docker.container_detail` for
+  the caller's role, `hlctrl_core::standards::drift::gw_priority_drift`);
+  `drift_error` says why the containers could not be read. An engine older
+  than 28 reports no `GwPriority`, and its endpoints are not judged.
   `checked`, `findings` and `summary` are absent while the standards are off
   (`enabled: false`, and then nothing is asked of any node when no `service`
   is named). A project that does not render, or a node that could not be
@@ -6143,15 +6179,16 @@ What is guarded:
 
 **The server's own networks (`self_network`, both roles).** On the
 server's own node (`HLCTRL_MCP_SELF_NODE`), `homelab_compose` `up` and
-`rebuild` and `homelab_compose_remove` `down`, `rmi` and `rm` are refused for
+`rebuild` and `homelab_compose_remove` `down` and `rmi` are refused for
 every caller, unasked, when they would remove or recreate a docker network the
 server's own container is attached to: the server reaches its node through it,
 and would lose the connection mid-run. The server's networks are those of the
 containers of `HLCTRL_MCP_SELF_PROJECT` (of `HLCTRL_MCP_SELF_SERVICE` when
 set), read with `docker.container_detail`; the target project's are its
 rendered top-level networks beside the live ones (helper op
-`compose.networks`, asked as the admin). `down`, `rmi` and `rm` are refused
-when the project declares one of them non-external; `up` and `rebuild` when
+`compose.networks`, asked as the admin). `down` and `rmi` are refused when
+the project declares one of them non-external (`rm` removes stopped containers
+and no network, and is not checked); `up` and `rebuild` when
 the project created it (its `com.docker.compose.project` label) and its
 rendered definition differs from the live network in what the render sets:
 `driver` (default `bridge`), `internal`, `attachable`, `enable_ipv6`,
