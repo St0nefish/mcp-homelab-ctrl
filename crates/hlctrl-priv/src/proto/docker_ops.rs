@@ -1331,6 +1331,45 @@ pub struct NetworkMember {
     pub ipv4: Option<String>,
 }
 
+/// `docker.network_remove`: remove one network docker lists, by the id the
+/// helper resolved, once nothing is attached to it.
+pub struct DockerNetworkRemove;
+
+impl Op for DockerNetworkRemove {
+    const METHOD: Method = Method::DockerNetworkRemove;
+    type Params = NetworkRemoveParams;
+    type Result = NetworkRemoveResult;
+}
+
+/// The networks docker itself maintains, which `docker.network_remove`
+/// never removes.
+pub const BUILTIN_NETWORKS: &[&str] = &["bridge", "host", "none", "ingress", "docker_gwbridge"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRemoveParams {
+    /// A lookup key into `docker network ls`.
+    pub name: super::role::NetworkName,
+    /// When given, the network's `com.docker.compose.project` label must
+    /// name this project (`conflict`, reason `project_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_project: Option<ProjectName>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkRemoveResult {
+    pub name: String,
+    /// The full id removed.
+    pub id: String,
+    /// The network's compose project label, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// `docker.volumes`: the volumes compose created for a project (labelled
 /// `com.docker.compose.project=<project>`), by name. A read: nothing is
 /// deleted. A tenant only for its own projects (`tenant_scope`).
@@ -2690,6 +2729,57 @@ pub struct BaselineServiceView {
     /// The service built its image when the record was written.
     pub built: bool,
     pub items: Vec<BaselineItemView>,
+}
+
+/// `compose.drift`: whether each container of a project was created from
+/// the config its current files render. A read. A tenant only for its own
+/// projects (`tenant_scope`).
+pub struct ComposeDrift;
+
+impl Op for ComposeDrift {
+    const METHOD: Method = Method::ComposeDrift;
+    type Params = DriftParams;
+    type Result = DriftResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DriftParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftResult {
+    /// Every container of the project (`compose run` one-offs aside).
+    pub containers: Vec<DriftContainer>,
+    /// The rendered services (every profile enabled) with no container: a
+    /// fact, not a fault (a profile not run, a service never started).
+    pub not_created: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftContainer {
+    pub service: String,
+    pub container: String,
+    pub status: DriftStatus,
+}
+
+/// How a container stands against the current files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DriftStatus {
+    /// Its config hash is one of its service's in the current render.
+    Current,
+    /// It was created from another config: an `up` would recreate it.
+    Stale,
+    /// The current render has no such service.
+    OrphanService,
 }
 
 /// `compose.baseline_add`: add items to a project's baseline record, for

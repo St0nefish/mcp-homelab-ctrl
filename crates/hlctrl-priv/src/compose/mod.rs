@@ -1940,6 +1940,7 @@ mod tests {
             service: service.into(),
             oneoff: oneoff.into(),
             config_hash: hash.into(),
+            image: String::new(),
         }
     }
 

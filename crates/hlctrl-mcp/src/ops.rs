@@ -354,6 +354,31 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     ),
+    // Project lifecycles: operator only (traefik, datasets, replicas and
+    // other projects' references are beyond any project).
+    entry("homelab_project_route", &["project.route"], Node, false),
+    // A read: a grant sees its own projects' container and standards drift.
+    entry("homelab_drift", &["drift.read"], Project, true),
+    entry(
+        "homelab_project_rename",
+        &["project.rename", "project.rename_preflight"],
+        Project,
+        false,
+    ),
+    entry(
+        "homelab_project_teardown",
+        &["project.teardown", "project.teardown_preflight"],
+        Project,
+        false,
+    ),
+    // A grant creates a project in a root it is granted, or under a
+    // project rule naming it; never on a whole node.
+    no_node_rule(entry(
+        "homelab_project_create",
+        &["project.create", "project.create_preflight"],
+        Project,
+        true,
+    )),
     // A read: the project's compose standards findings.
     entry(
         "homelab_compose_standards",
@@ -998,8 +1023,8 @@ mod tests {
     }
 
     /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`,
-    /// `homelab_secret_wire` and `homelab_secret_delete` are the tools a node
-    /// rule may not carry.
+    /// `homelab_secret_wire`, `homelab_secret_delete` and
+    /// `homelab_project_create` are the tools a node rule may not carry.
     #[test]
     fn only_command_tools_and_secret_copy_and_delete_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
@@ -1010,6 +1035,7 @@ mod tests {
         assert_eq!(
             refused,
             [
+                "homelab_project_create",
                 "homelab_secret_copy",
                 "homelab_secret_wire",
                 "homelab_secret_delete",

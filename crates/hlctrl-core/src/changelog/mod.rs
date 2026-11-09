@@ -491,6 +491,85 @@ async fn record_reason(
     }
 }
 
+/// The one entry of a project lifecycle call (`homelab_project_*`,
+/// `hlctrl project-*`): written whatever the outcome and even without a
+/// `reason` (a teardown is always recorded), tags `[project, <op>]`, summary
+/// `<op> <project> on <node>: <outcome>` (with the reason when given), and
+/// a body holding the run id, the steps as a table and what is left for the
+/// owner. The sub-steps write none of their own. `EntryMode::Suppress`
+/// writes nothing. Same guarantee as [`log_change`]: never fails the call.
+pub async fn log_lifecycle(
+    cfg: &Config,
+    git: &GitRepo,
+    guard: &tokio::sync::RwLock<()>,
+    journal: &crate::lifecycle::Journal,
+    reason: Option<&str>,
+    mode: EntryMode,
+) -> serde_json::Value {
+    use serde_json::json;
+    if mode == EntryMode::Suppress {
+        return json!({"logged": false, "reason": "suppressed"});
+    }
+    let _guard = guard.write().await;
+    let inv = match Inventory::load(&cfg.inventory_path()) {
+        Ok(i) => i,
+        Err(e) => return json!({"logged": false, "error": e.to_string()}),
+    };
+    let params = lifecycle_entry(journal, reason);
+    match changelog_add(cfg, &inv, git, params).await {
+        Ok(r) => json!({"logged": true, "file": r.file}),
+        Err(e) => {
+            tracing::warn!("changelog: add failed: {e}");
+            json!({"logged": false, "error": e.to_string()})
+        }
+    }
+}
+
+/// The entry [`log_lifecycle`] writes for `journal`.
+pub fn lifecycle_entry(
+    journal: &crate::lifecycle::Journal,
+    reason: Option<&str>,
+) -> ChangelogAddParams {
+    let op = journal.lifecycle.op();
+    let outcome = serde_json::to_value(journal.outcome)
+        .ok()
+        .and_then(|v| v.as_str().map(str::to_string))
+        .unwrap_or_default();
+    let mut summary = format!("{op} {} on {}: {outcome}", journal.project, journal.node);
+    if let Some(r) = reason.filter(|r| !r.trim().is_empty()) {
+        summary = format!("{summary} ({})", r.trim());
+    }
+    let mut body = format!(
+        "Run `{}`.\n\n| # | step | status |\n|---|---|---|\n",
+        journal.run_id
+    );
+    for (i, st) in journal.steps.iter().enumerate() {
+        let status = serde_json::to_value(st.status)
+            .ok()
+            .and_then(|v| v.as_str().map(str::to_string))
+            .unwrap_or_default();
+        body.push_str(&format!(
+            "| {} | {} | {status} |\n",
+            i + 1,
+            st.action.replace('|', "\\|")
+        ));
+    }
+    if !journal.left_for_you.is_empty() {
+        body.push_str("\nLeft for you:\n\n");
+        for l in &journal.left_for_you {
+            body.push_str(&format!("- {} ({}): {}\n", l.kind, l.where_, l.what));
+        }
+    }
+    ChangelogAddParams {
+        summary,
+        nodes: vec![journal.node.clone()],
+        tags: vec!["project".to_string(), op.to_string()],
+        issues: vec![],
+        body: Some(body),
+        date: None,
+    }
+}
+
 // ---------------------------------------------------------------------------
 // changelog_list
 // ---------------------------------------------------------------------------
@@ -2343,5 +2422,36 @@ nodes:
             seen_distinct,
             "entropy_suffix must produce distinct values across calls (probabilistic)"
         );
+    }
+}
+
+#[cfg(test)]
+mod lifecycle_entry_tests {
+    use crate::lifecycle::{Journal, Lifecycle, PlannedStep};
+
+    #[test]
+    fn the_entry_holds_the_run_id_the_steps_and_what_is_left() {
+        let mut j = Journal::planned(
+            Lifecycle::Teardown,
+            "charlie",
+            "foo",
+            &[PlannedStep::new("compose_down", "compose down foo")],
+        );
+        j.left_for_you.push(crate::lifecycle::LeftItem::new(
+            "named_volume",
+            "charlie",
+            "foo_db",
+            "compose down keeps volumes",
+        ));
+        let e = super::lifecycle_entry(&j, Some("retire it"));
+        assert_eq!(
+            e.summary,
+            "project.teardown foo on charlie: planned (retire it)"
+        );
+        assert_eq!(e.tags, ["project", "project.teardown"]);
+        let body = e.body.unwrap();
+        assert!(body.contains(&j.run_id));
+        assert!(body.contains("| 1 | compose down foo | not_run |"));
+        assert!(body.contains("- named_volume (charlie): foo_db"));
     }
 }

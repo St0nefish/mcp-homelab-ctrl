@@ -3809,6 +3809,7 @@ mod tests {
             clones_hidden: 0,
             creation: txg,
             createtxg: txg,
+            guid: None,
         }
     }
 

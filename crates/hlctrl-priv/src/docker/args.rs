@@ -98,6 +98,24 @@ impl NetworkName {
 
 str_value!(NetworkName);
 
+/// A full network id: exactly 64 lowercase hex characters. Only ever built
+/// from `docker network inspect` output, never from a request.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub struct NetworkId(String);
+
+impl NetworkId {
+    /// Parse an id docker printed.
+    pub fn parse(s: &str) -> Option<Self> {
+        ContainerId::parse(s).map(|c| Self(c.0))
+    }
+
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+}
+
+str_value!(NetworkId);
+
 /// The name `compose.oneshot` gives its one-off container:
 /// `<project>-<service>-oneshot-<16 hex>`, the suffix drawn from
 /// `getrandom`. Only the helper builds one, so a killed run's container is

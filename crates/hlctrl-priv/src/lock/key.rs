@@ -323,6 +323,70 @@ pub fn destroy_keys(
     Ok(DestroyKeys(set))
 }
 
+/// The keys of a `zfs.rename` session (§9.3). Built only by
+/// [`rename_keys`], so a handler cannot hand-assemble a rename set that
+/// forgets the source's tree or the names it creates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RenameKeys(KeySet);
+
+impl RenameKeys {
+    pub fn keys(&self) -> &KeySet {
+        &self.0
+    }
+}
+
+/// `to`'s name for `member` of `from`'s tree: `from` itself is `to`, a
+/// descendant keeps its path below.
+///
+/// # Errors
+///
+/// `internal` when `member` is not in `from`'s tree, or the new name is
+/// not a valid dataset name (too long).
+pub fn renamed(
+    member: &DatasetName,
+    from: &DatasetName,
+    to: &DatasetName,
+) -> Result<DatasetName, HelperError> {
+    if member == from {
+        return Ok(to.clone());
+    }
+    if !is_descendant(member, from) {
+        return Err(HelperError::internal(format!(
+            "{member} is not in the tree of {from}"
+        )));
+    }
+    let below = member.components()[from.depth()..].join("/");
+    DatasetName::parse(&format!("{to}/{below}"))
+        .map_err(|e| HelperError::internal(format!("{member} renamed under {to}: {e}")))
+}
+
+/// `zfs.rename` of `from` to `to` (and its session): every key
+/// [`destroy_keys`] gives `from` (the source's tree and the projects on it,
+/// so `nfsd.unlock_filesystem` is served in the same session), EX on `to`
+/// and on every name the rename creates beneath it, SH on `to`'s
+/// ancestors, and EX on `to_project`, the project directory `to`'s new
+/// mountpoint lies in.
+///
+/// # Errors
+///
+/// As [`destroy_keys`], and [`renamed`]'s.
+pub fn rename_keys(
+    topo: &dyn DatasetTopology,
+    from: &DatasetName,
+    to: &DatasetName,
+    to_project: Option<LockTarget>,
+) -> Result<RenameKeys, HelperError> {
+    let mut set = destroy_keys(topo, from)?.into_keys();
+    set.extend(&KeySet::dataset(to, LockMode::Ex));
+    for c in topo.descendants(from)? {
+        set.insert(LockTarget::dataset(&renamed(&c, from, to)?), LockMode::Ex);
+    }
+    if let Some(p) = to_project {
+        set.insert(p, LockMode::Ex);
+    }
+    Ok(RenameKeys(set))
+}
+
 /// Why an op may not have a key (§9.4).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Violation {
@@ -538,6 +602,45 @@ mod tests {
                 ("tank/a/x/y", LockMode::Ex),
             ]
         );
+    }
+
+    #[test]
+    fn rename_keys_hold_the_destroy_set_and_the_new_names() {
+        let topo = Topo {
+            descendants: vec!["tank/a/x"],
+            projects: vec![("tank/a", "web")],
+        };
+        let from = ds("tank/a");
+        let rk = rename_keys(
+            &topo,
+            &from,
+            &ds("tank/b/c"),
+            Some(LockTarget::project(&ln("new"))),
+        )
+        .unwrap();
+        assert!(rk.keys().covers(destroy_keys(&topo, &from).unwrap().keys()));
+        assert_eq!(
+            rk.keys()
+                .to_wire()
+                .iter()
+                .map(|k| (k.name.as_str(), k.mode))
+                .collect::<Vec<_>>(),
+            vec![
+                ("new", LockMode::Ex),
+                ("web", LockMode::Ex),
+                ("tank", LockMode::Sh),
+                ("tank/a", LockMode::Ex),
+                ("tank/a/x", LockMode::Ex),
+                ("tank/b", LockMode::Sh),
+                ("tank/b/c", LockMode::Ex),
+                ("tank/b/c/x", LockMode::Ex),
+            ]
+        );
+        assert_eq!(
+            renamed(&ds("tank/a/x"), &from, &ds("tank/z")).unwrap(),
+            ds("tank/z/x")
+        );
+        assert!(renamed(&ds("tank/ab"), &from, &ds("tank/z")).is_err());
     }
 
     #[test]

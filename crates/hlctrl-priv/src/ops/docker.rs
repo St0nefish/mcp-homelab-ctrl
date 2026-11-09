@@ -16,6 +16,10 @@ use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
 use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
+use crate::lock::KeySet;
+use crate::proto::docker_ops::{
+    BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult, NetworkRow,
+};
 use crate::proto::docker_ops::{
     ContainerDetail, ContainerInspect, ContainerParams, ContainerRef, ContainerRow, DfResult,
     DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
@@ -30,7 +34,9 @@ use crate::proto::docker_ops::{
 };
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
+use crate::proto::ops::LockMode;
 use crate::proto::ops::NoParams;
+use crate::proto::types::LockName;
 use crate::proto::types::ProjectName;
 use crate::server::{CallContext, Dispatcher};
 
@@ -67,6 +73,10 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerContainerLabels, _>(move |_ctx, p| {
         container_labels(&r, &Caller::of(&p.role), &p)
+    });
+    let r = rt.clone();
+    d.register::<DockerNetworkRemove, _>(move |ctx, p| {
+        network_remove(&r, ctx, &Caller::of(&p.role), &p)
     });
 }
 
@@ -685,4 +695,123 @@ fn container_labels(
         containers,
         truncated,
     })
+}
+
+// ---------------------------------------------------------------------------
+// docker.network_remove
+// ---------------------------------------------------------------------------
+
+/// The rule id of a refused built-in network.
+pub const BUILTIN_NETWORK: &str = "builtin_network";
+
+/// `docker.network_remove`: `p.name` is resolved against `docker network
+/// ls`; a built-in network is refused, as is (for a tenant) one no project
+/// of its own labels. Under the labelled project's EX lock the network is
+/// inspected again and removed by its id only when nothing is attached.
+fn network_remove(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    caller: &Caller,
+    p: &NetworkRemoveParams,
+) -> Result<NetworkRemoveResult, HelperError> {
+    let wanted = p.name.as_str();
+    if BUILTIN_NETWORKS.contains(&wanted) {
+        return Err(denied(
+            BUILTIN_NETWORK,
+            wanted,
+            format!("{wanted} is one of docker's own networks"),
+        ));
+    }
+    let listed = docker::network_names(&rt.programs)?;
+    let name = listed
+        .into_iter()
+        .find(|n| n.as_str() == wanted)
+        .ok_or_else(|| {
+            HelperError::new(
+                ErrorKind::NotFound,
+                format!("network {wanted:?} does not exist"),
+            )
+            .with("target", wanted)
+        })?;
+    let inspect = || -> Result<NetworkRow, HelperError> {
+        docker::networks(&rt.programs, &[&name], NETWORK_MEMBERS_MAX)?
+            .into_iter()
+            .find(|n| n.name == wanted)
+            .ok_or_else(|| {
+                HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("network {wanted:?} does not exist"),
+                )
+                .with("target", wanted)
+            })
+    };
+    let row = inspect()?;
+    let project = row.compose_project().map(str::to_string);
+    if let Some(expect) = &p.expect_project
+        && project.as_deref() != Some(expect.as_str())
+    {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "network {wanted} belongs to compose project {}, not {expect}",
+                project.as_deref().unwrap_or("(none)")
+            ),
+        )
+        .with("reason", "project_mismatch")
+        .with("target", wanted));
+    }
+    caller.require_container_project(project.as_deref(), wanted)?;
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: the network is no
+        // project's, so only the admin reaches here (a tenant was refused
+        // above), and there is no project lock to take.
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    let row = inspect()?;
+    if row.compose_project() != project.as_deref() {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("network {wanted} changed while it was being removed"),
+        )
+        .with("reason", "changed")
+        .with("target", wanted));
+    }
+    if !row.members.is_empty() {
+        return Err(in_use(wanted, &row));
+    }
+    let id = docker::args::NetworkId::parse(&row.id).ok_or_else(|| {
+        HelperError::internal(format!(
+            "docker printed a network id that is not 64 hex: {:?}",
+            row.id
+        ))
+    })?;
+    let out = docker::network_rm(&rt.programs, &id)?;
+    if !out.status().success() {
+        if out.stderr().text.contains("active endpoints") {
+            return Err(in_use(wanted, &inspect().unwrap_or(row)));
+        }
+        out.success().map_err(HelperError::from)?;
+    }
+    Ok(NetworkRemoveResult {
+        name: row.name,
+        id: row.id,
+        project,
+    })
+}
+
+/// `conflict` (reason `in_use`) naming the containers attached to `row`.
+fn in_use(name: &str, row: &NetworkRow) -> HelperError {
+    let containers: Vec<&str> = row.members.iter().map(|m| m.container.as_str()).collect();
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!(
+            "network {name} has containers attached ({}); detach or remove them first",
+            containers.join(", ")
+        ),
+    )
+    .with("reason", "in_use")
+    .with("target", name)
+    .with("containers", containers)
 }

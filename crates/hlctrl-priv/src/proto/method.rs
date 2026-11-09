@@ -67,6 +67,7 @@ methods! {
     SecretList => "secret.list",
     SecretDelete => "secret.delete",
     SecretScrub => "secret.scrub",
+    SecretDirEnsure => "secret.dir_ensure",
     // §11.6
     ZfsPools => "zfs.pools",
     ZfsList => "zfs.list",
@@ -89,6 +90,8 @@ methods! {
     ZfsUnmount => "zfs.unmount",
     ZfsDestroy => "zfs.destroy",
     ZfsDestroyKeys => "zfs.destroy_keys",
+    ZfsRename => "zfs.rename",
+    ZfsRenameKeys => "zfs.rename_keys",
     // §11.7
     BtrfsFilesystems => "btrfs.filesystems",
     BtrfsUsage => "btrfs.usage",
@@ -118,6 +121,7 @@ methods! {
     DockerNetworks => "docker.networks",
     DockerVolumes => "docker.volumes",
     DockerContainerLabels => "docker.container_labels",
+    DockerNetworkRemove => "docker.network_remove",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -128,11 +132,14 @@ methods! {
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
+    ComposeDrift => "compose.drift",
     ComposeNetworks => "compose.networks",
     // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
     SanoidRemove => "sanoid.remove",
+    // §11.13
+    HostRefScan => "host.ref_scan",
 }
 
 impl Method {
@@ -166,6 +173,7 @@ impl Method {
             | Method::ZfsGet
             | Method::ZfsResolvePath
             | Method::ZfsDestroyKeys
+            | Method::ZfsRenameKeys
             | Method::BtrfsFilesystems
             | Method::BtrfsUsage
             | Method::BtrfsSubvolumes
@@ -191,6 +199,8 @@ impl Method {
             | Method::SanoidGet
             | Method::ComposePs
             | Method::ComposeBaseline
+            | Method::ComposeDrift
+            | Method::HostRefScan
             | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
@@ -205,6 +215,7 @@ impl Method {
             | Method::SecretGenerate
             | Method::SecretCopy
             | Method::SecretDelete
+            | Method::SecretDirEnsure
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -218,6 +229,7 @@ impl Method {
             | Method::ZfsUnshare
             | Method::ZfsUnmount
             | Method::ZfsDestroy
+            | Method::ZfsRename
             | Method::BtrfsSnapshot
             | Method::BtrfsSubvolumeCreate
             | Method::BtrfsSubvolumeDelete
@@ -225,6 +237,7 @@ impl Method {
             | Method::NfsdUnlockFilesystem
             | Method::DockerExec
             | Method::DockerImagePrune
+            | Method::DockerNetworkRemove
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
@@ -276,6 +289,8 @@ impl Method {
             | Method::ZfsUnmount
             | Method::ZfsDestroy
             | Method::ZfsDestroyKeys
+            | Method::ZfsRename
+            | Method::ZfsRenameKeys
             | Method::BtrfsSnapshot
             | Method::BtrfsSnapshots
             | Method::BtrfsSubvolumeCreate
@@ -291,6 +306,7 @@ impl Method {
             | Method::DockerNetworks
             | Method::DockerVolumes
             | Method::DockerContainerLabels
+            | Method::DockerNetworkRemove
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
@@ -298,6 +314,9 @@ impl Method {
             | Method::ComposePs
             | Method::ComposeBaseline
             | Method::ComposeBaselineAdd
+            | Method::ComposeDrift
+            | Method::SecretDirEnsure
+            | Method::HostRefScan
             | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet

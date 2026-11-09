@@ -433,6 +433,9 @@ fn reason_short(r: &Reason) -> String {
         }
         Reason::SecretDelete { .. } => "deletes a secret".to_string(),
         Reason::DatasetProps { .. } => "admin-only dataset properties".to_string(),
+        Reason::LifecycleSteps { steps, .. } => format!("{} steps, listed", steps.len()),
+        Reason::RpChange { add: true, .. } => "adds a reverse-proxy network".to_string(),
+        Reason::RpChange { add: false, .. } => "removes a reverse-proxy network".to_string(),
     }
 }
 
@@ -474,6 +477,17 @@ fn reason_long(r: &Reason) -> String {
         Reason::DatasetProps { dataset, .. } => format!(
             "it creates dataset {} with properties a tenant could not set (listed below)",
             shown_str(dataset, false)
+        ),
+        Reason::LifecycleSteps { op, .. } => format!(
+            "{} runs the steps listed above, in order; a failed step stops it, and re-running \
+             the same call finishes it",
+            escape_line(op)
+        ),
+        Reason::RpChange { node, network, add } => format!(
+            "it {} {} on {}'s traefik, which recreates traefik (about 2 s without any route)",
+            if *add { "adds" } else { "removes" },
+            shown_str(network, false),
+            shown_str(node, false)
         ),
     }
 }
@@ -517,6 +531,13 @@ fn headline(req: &ApprovalRequest) -> String {
             dataset()
         )),
         "homelab_dataset_share" => at(format!("Share dataset {}", dataset())),
+        "homelab_project_route" => at(format!(
+            "Change the reverse-proxy networks of {}",
+            gs("project")
+        )),
+        "homelab_project_create" => at(format!("Create project {}", gs("project"))),
+        "homelab_project_teardown" => at(format!("Tear down project {}", gs("project"))),
+        "homelab_project_rename" => at(format!("Rename project {}", gs("project"))),
         "homelab_sanoid_set" => at(format!("Set the sanoid policy of {}", dataset())),
         "homelab_sanoid_remove" => at(format!("Remove the sanoid policy of {}", dataset())),
         "homelab_secret_set" => at(format!("Set secret {}{}{}", gs("name"), key(), of())),
@@ -738,6 +759,17 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
         out.push(capped(&g, ITEM_MAX));
     }
     out.push(String::new());
+    for r in &req.reasons {
+        if let Reason::LifecycleSteps { steps, .. } = r {
+            out.push("Steps:".to_string());
+            for (i, s) in steps.iter().enumerate() {
+                out.push(capped(
+                    &format!("  {}. {}", i + 1, shown_str(s, false)),
+                    ITEM_MAX,
+                ));
+            }
+        }
+    }
     out.push("Reasons:".to_string());
     for r in &req.reasons {
         out.extend(wrapped("  - ", &reason_long(r)));

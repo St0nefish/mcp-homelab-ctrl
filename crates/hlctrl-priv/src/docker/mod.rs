@@ -426,33 +426,6 @@ pub fn network_inspect(
     parse::network_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
-/// `docker network inspect` of networks docker itself listed, with what
-/// decides whether compose would recreate each ([`parse::network_detail`]).
-///
-/// # Errors
-///
-/// `unavailable`, `command_failed`, `internal`.
-pub fn network_detail(
-    programs: &Programs,
-    names: &[&NetworkName],
-) -> Result<Vec<(String, crate::proto::docker_ops::LiveNetwork)>, HelperError> {
-    if names.is_empty() {
-        return Ok(Vec::new());
-    }
-    let c = cmd(docker(programs)?)
-        .lits(&[
-            "network",
-            "inspect",
-            "--format",
-            parse::NETWORK_DETAIL_FORMAT,
-        ])
-        .end_of_options()
-        .args(names.iter().copied())
-        .map_err(argv_err)?;
-    let out = capture_ok(&c)?;
-    parse::network_detail(out.stdout_bytes()).map_err(|e| bad_output(&e))
-}
-
 /// `docker network inspect --format NETWORKS_FORMAT` of networks docker
 /// itself listed, each with at most `members_max` members.
 ///
@@ -516,6 +489,48 @@ pub fn container_labels(
     let c = c.lits(&["--no-trunc", "--format", parse::LABELS_FORMAT]);
     let out = capture_ok(&c)?;
     parse::container_labels(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker network rm -- <id>`, of an id `docker network inspect` printed.
+/// The captured run is returned whatever its exit, for the op to classify.
+///
+/// # Errors
+///
+/// `unavailable`, or a spawn or limit failure.
+pub fn network_rm(programs: &Programs, id: &args::NetworkId) -> Result<Captured, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["network", "rm"])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    capture(&c)
+}
+
+/// `docker network inspect` of networks docker itself listed, with what
+/// decides whether compose would recreate each ([`parse::network_detail`]).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_detail(
+    programs: &Programs,
+    names: &[&NetworkName],
+) -> Result<Vec<(String, crate::proto::docker_ops::LiveNetwork)>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "network",
+            "inspect",
+            "--format",
+            parse::NETWORK_DETAIL_FORMAT,
+        ])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::network_detail(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
 /// `docker image inspect` of one image: `None` when the node has no image

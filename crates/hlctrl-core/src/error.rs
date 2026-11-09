@@ -360,6 +360,13 @@ pub enum HlError {
     /// step that failed. Its code is its cause's (`From<DestroyError>`).
     #[error("{0}")]
     Destroy(#[source] Box<crate::fs::destroy::DestroyError>),
+    /// A project lifecycle (`homelab_project_*`, `hlctrl project-*`) that
+    /// stopped at a failed step: the whole journal (what ran, what did not,
+    /// what is left) and the failed step's typed cause. Code
+    /// `lifecycle_incomplete`, the journal in `data`, the cause's own
+    /// envelope in `cause`.
+    #[error("lifecycle_incomplete: {0}")]
+    Lifecycle(#[source] Box<crate::lifecycle::LifecycleError>),
     /// An admin call needs the human's approval before it runs, and the
     /// session's gate is `approve_tool`: nothing ran. The call is held
     /// under `approval_id` until it expires; `homelab_approve` with this id
@@ -1096,6 +1103,12 @@ fn body(e: &HlError) -> Value {
         }),
         // The cause's own code and data, with the destroy's whole message
         // (what completed, what may be gone) in place of the cause's.
+        HlError::Lifecycle(l) => json!({
+            "error": "lifecycle_incomplete",
+            "message": e.to_string(),
+            "data": l.journal.to_value(),
+            "cause": envelope(&l.source),
+        }),
         HlError::Destroy(d) => {
             let mut body = match d.helper_cause() {
                 Some(cause) => body(cause),

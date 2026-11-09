@@ -547,9 +547,9 @@ fn output_outside_the_asked_tree_fails_closed() {
 #[test]
 fn snapshots_filter_the_pre_prefix_and_hide_blocked_clones() {
     let Some(fx) = Fx::new(vec![ok(
-        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
-        "tank/data@manual\t0\t-\t1\t5\n\
-tank/data@pre-a-20260101T000000\t1\ttank/data/c,tank/data/blocked/c\t2\t6\n",
+        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg,guid -s createtxg -d 1 -- tank/data",
+        "tank/data@manual\t0\t-\t1\t5\t11\n\
+tank/data@pre-a-20260101T000000\t1\ttank/data/c,tank/data/blocked/c\t2\t6\t12\n",
     )]) else {
         return;
     };
@@ -3612,4 +3612,200 @@ fn an_admin_rolls_back_to_and_destroys_any_snapshot() {
     let r = fx.call("zfs.destroy_snapshot", json!({"snapshot": manual}));
     assert_eq!(result(&r), &json!({}));
     assert_eq!(fx.argvs().last().unwrap(), &["destroy", "--", manual]);
+}
+
+// ---------------------------------------------------------------------------
+// zfs.rename / zfs.rename_keys
+// ---------------------------------------------------------------------------
+
+/// The fake zfs's answers for a rename of `tank/data/x` to `tank/data/y`,
+/// `x` inheriting its mountpoint from `tank/data` at `<td>/data`.
+fn rename_cases(td: &str) -> Vec<Case> {
+    vec![
+        ok(
+            "list -Hp -t filesystem,volume -r -o name -- tank/data/x",
+            "tank/data/x\n",
+        ),
+        absent("tank/data/y"),
+        ok(&exists_argv("tank/data"), "tank/data\n"),
+        ok(&exists_argv("tank/data/z"), "tank/data/z\n"),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/data/x",
+            &format!("mountpoint\t{td}/data/x\tinherited from tank/data\n"),
+        ),
+        ok(
+            "get -Hp -o property,value,source -- type,mountpoint tank/data",
+            &format!("type\tfilesystem\t-\nmountpoint\t{td}/data\tlocal\n"),
+        ),
+        ok("rename -- tank/data/x tank/data/y", ""),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/data/y",
+            &format!("mountpoint\t{td}/data/y\tinherited from tank/data\n"),
+        ),
+    ]
+}
+
+const RENAME_KEYS: &[(&str, &str, &str)] = &[
+    ("dataset", "tank", "sh"),
+    ("dataset", "tank/data", "sh"),
+    ("dataset", "tank/data/x", "ex"),
+    ("dataset", "tank/data/y", "ex"),
+];
+
+fn renaming(fx: &Fx) {
+    rewrite_script(fx, &rename_cases(&fx.td()));
+    fx.mounts(&[]);
+}
+
+#[test]
+fn rename_runs_only_in_a_session_holding_its_keys() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    let params = json!({"from": "tank/data/x", "to": "tank/data/y"});
+    let r = fx.call("zfs.rename_keys", params.clone());
+    let keys: Vec<(String, String, String)> = result(&r)["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            (
+                k["kind"].as_str().unwrap().to_string(),
+                k["name"].as_str().unwrap().to_string(),
+                k["mode"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String, String)> = RENAME_KEYS
+        .iter()
+        .map(|(a, b, c)| ((*a).to_string(), (*b).to_string(), (*c).to_string()))
+        .collect();
+    assert_eq!(keys, want);
+
+    let r = fx.call("zfs.rename", params.clone());
+    assert_eq!(kind(&r), "lock_violation");
+    assert_eq!(data(&r, "reason"), "not_held");
+    assert!(!fx.ran("rename"));
+
+    // A session missing the new name: not_held.
+    let mut c = fx.conn();
+    assert!(c.session(&RENAME_KEYS[..3]).get("result").is_some());
+    let r = c.call("zfs.rename", params.clone());
+    assert_eq!(data(&r, "reason"), "not_held");
+    drop(c);
+
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call("zfs.rename", params);
+    let td = fx.td();
+    assert_eq!(
+        result(&r),
+        &json!({
+            "from": "tank/data/x",
+            "to": "tank/data/y",
+            "mountpoint_before": format!("{td}/data/x"),
+            "mountpoint_after": format!("{td}/data/y"),
+        })
+    );
+    assert!(
+        fx.argvs()
+            .iter()
+            .any(|a| a == &["rename", "--", "tank/data/x", "tank/data/y"])
+    );
+}
+
+#[test]
+fn rename_refusals() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    let call = |from: &str, to: &str| fx.call("zfs.rename_keys", json!({"from": from, "to": to}));
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or_default().to_string();
+    // A tenant is refused before anything is read.
+    let r = fx.call(
+        "zfs.rename_keys",
+        as_tenant(json!({"from": "tank/data/x", "to": "tank/data/y"})),
+    );
+    assert_eq!(rule(&r), "admin_only");
+    let r = fx.call(
+        "zfs.rename",
+        as_tenant(json!({"from": "tank/data/x", "to": "tank/data/y"})),
+    );
+    assert_eq!(rule(&r), "admin_only");
+    assert_eq!(rule(&call("tank", "tank/data/y")), "pool_root");
+    assert_eq!(rule(&call("tank/data/x", "tank")), "pool_root");
+    assert_eq!(kind(&call("tank/data/x", "other/data/y")), "invalid_input");
+    assert_eq!(kind(&call("tank/data/x", "tank/data/x/y")), "invalid_input");
+    assert_eq!(kind(&call("tank/data/x", "tank/data/x")), "invalid_input");
+    assert_eq!(
+        rule(&call("tank/data/x", "tank/data/blocked/y")),
+        "block_datasets"
+    );
+    // The admin needs no `fs.allow_datasets` entry (the server asks first);
+    // a block still binds.
+    assert_ne!(rule(&call("tank/data/x", "tank/other/y")), "allow_datasets");
+    assert_ne!(rule(&call("tank/other/x", "tank/data/y")), "allow_datasets");
+    for bad in ["tank/data/*", "tank/data/y@s", "tank/data/y#b", "-x/y"] {
+        assert_eq!(kind(&call("tank/data/x", bad)), "schema", "{bad}");
+    }
+    let r = call("tank/data/x", "tank/data/z");
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "exists");
+    assert!(!fx.ran("rename"));
+}
+
+#[test]
+fn rename_refuses_a_mountpoint_that_is_not_empty() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    std::fs::create_dir_all(fx.path("data/y")).unwrap();
+    std::fs::write(fx.path("data/y/left"), "x").unwrap();
+    let r = fx.call(
+        "zfs.rename_keys",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "mountpoint_not_empty");
+}
+
+#[test]
+fn rename_refuses_a_tree_another_namespace_holds() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    fake_pid(&fx, 200, None, Path::new("/proc"), "postgres");
+    std::fs::write(
+        fx.path("proc/200/mountinfo"),
+        "1 0 0:77 / / rw - overlay overlay rw\n2 1 0:99 / /var/lib/pg rw - zfs tank/data/x rw\n",
+    )
+    .unwrap();
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call(
+        "zfs.rename",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "held");
+    assert!(!fx.ran("rename"));
+}
+
+#[test]
+fn snapshots_report_each_guid() {
+    let Some(fx) = Fx::new(vec![ok(
+        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg,guid -s createtxg -d 1 -- tank/data",
+        "tank/data@a\t0\t-\t1\t5\t1234567890123456789\n",
+    )]) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshots", json!({"root": "tank/data"}));
+    assert_eq!(
+        result(&r)["snapshots"][0]["guid"],
+        json!(1_234_567_890_123_456_789_u64)
+    );
 }

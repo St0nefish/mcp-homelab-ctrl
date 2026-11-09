@@ -45,8 +45,8 @@ use std::time::{Duration, Instant};
 
 pub use file::{LockDirs, MAX_WAIT_MS, POLL_INTERVAL, file_name};
 pub use key::{
-    DatasetTopology, DestroyKeys, KeySet, LockTarget, RollbackKeys, Violation, ancestors,
-    destroy_keys, is_descendant, mode_satisfies, rollback_keys,
+    DatasetTopology, DestroyKeys, KeySet, LockTarget, RenameKeys, RollbackKeys, Violation,
+    ancestors, destroy_keys, is_descendant, mode_satisfies, rename_keys, renamed, rollback_keys,
 };
 pub use record::{HolderRecord, RecordKey};
 pub use status::lock_status;

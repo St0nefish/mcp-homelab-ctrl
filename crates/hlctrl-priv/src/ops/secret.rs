@@ -37,9 +37,10 @@ use crate::lock::KeySet;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::fs_ops::{
     SecretAlphabet, SecretBytes, SecretCopy, SecretCopyParams, SecretDelete, SecretDeleteParams,
-    SecretEnvKeys, SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams,
-    SecretEnvSetResult, SecretGenerate, SecretGenerateParams, SecretInfo, SecretKeyLen, SecretKind,
-    SecretList, SecretListParams, SecretListResult, SecretPutResult, SecretSet, SecretSetParams,
+    SecretDirEnsure, SecretDirEnsureParams, SecretDirEnsureResult, SecretEnvKeys,
+    SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams, SecretEnvSetResult,
+    SecretGenerate, SecretGenerateParams, SecretInfo, SecretKeyLen, SecretKind, SecretList,
+    SecretListParams, SecretListResult, SecretPutResult, SecretSet, SecretSetParams,
     SecretSetResult, SecretSlot,
 };
 use crate::proto::types::{Expect, Kind, Mutated, PathRef, ProjectName, RelPath, SecretName};
@@ -83,6 +84,11 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
         copy(&r, ctx, p)
     });
     let r = rt.clone();
+    d.register::<SecretDirEnsure, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        dir_ensure(&r, ctx, p)
+    });
+    let r = rt.clone();
     d.register::<SecretList, _>(move |_ctx, p| {
         Caller::of(&p.role).require_project(&p.project)?;
         list(&r, p)
@@ -117,21 +123,31 @@ fn secret_path<'a>(
     Ok((checked, path))
 }
 
-/// Ensure `<project dir>/secrets` exists: created at 0700 with the project
-/// directory's ids when missing, left untouched otherwise (§8.1).
+/// Ensure `<project dir>/secrets` exists for the secret at `path`.
 fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>, path: &PathRef) -> Result<(), HelperError> {
     let secrets_rel = path
         .rel
         .parent()
         .ok_or_else(|| HelperError::internal("a secret path has no parent"))?;
+    ensure_secrets_dir_at(rt, c, &secrets_rel).map(drop)
+}
+
+/// Ensure the `secrets` directory at `secrets_rel` beneath `c`'s root
+/// exists: created at 0700 with the project directory's ids when missing
+/// (`true`), left untouched otherwise (§8.1).
+fn ensure_secrets_dir_at(
+    rt: &Runtime,
+    c: &Checked<'_>,
+    secrets_rel: &RelPath,
+) -> Result<bool, HelperError> {
     let target = c
         .root
-        .abs(&secrets_rel)
+        .abs(secrets_rel)
         .map_err(|e| helper_error(e, &c.target()))?
         .to_string();
-    let located = locate(c.root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, secrets_rel).map_err(|e| helper_error(e, &target))?;
     match located.stat().map_err(|e| helper_error(e, &target))? {
-        Some(st) if kind_of(st.st_mode) == Kind::Dir => Ok(()),
+        Some(st) if kind_of(st.st_mode) == Kind::Dir => Ok(false),
         Some(st) => Err(helper_error(
             match kind_of(st.st_mode) {
                 Kind::Symlink => FsOpError::Symlink,
@@ -156,13 +172,43 @@ fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>, path: &PathRef) -> Result<(
             )
             .map_err(|e| helper_error(e, &target))?;
             match create_dir(&located, attrs) {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(true),
                 // Raced into existence; the stat above would now find it.
-                Err(FsOpError::Exists { .. }) => Ok(()),
+                Err(FsOpError::Exists { .. }) => Ok(false),
                 Err(e) => Err(helper_error(e, &target)),
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// secret.dir_ensure
+// ---------------------------------------------------------------------------
+
+/// `secret.dir_ensure`: the project's `secrets/` directory, created when
+/// missing, under the project's EX lock.
+fn dir_ensure(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: SecretDirEnsureParams,
+) -> Result<SecretDirEnsureResult, HelperError> {
+    let caller = Caller::of(&p.role);
+    let dir = rt.projects.resolve(&rt.roots, &p.project)?;
+    let rel = dir
+        .rel
+        .join(SECRETS_DIR)
+        .map_err(|e| schema("project", e.to_string()))?;
+    let path = PathRef {
+        root: dir.root,
+        rel,
+    };
+    let c = check(rt, &path, Operation::Mutate, &caller)?;
+    let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
+    let created = ensure_secrets_dir_at(rt, &c, &path.rel)?;
+    Ok(SecretDirEnsureResult {
+        path: c.target(),
+        created,
+    })
 }
 
 // ---------------------------------------------------------------------------

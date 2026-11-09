@@ -85,7 +85,17 @@ const MAX_LABEL_LEN: usize = 128;
 /// operator. The `sandbox` category is reserved the same way, so no grant can
 /// ever carry a sandbox lifecycle op, and so is `approval`: running an approved
 /// call is the operator's own.
-const UNGRANTABLE_OPS: &[&str] = &["secret.set", "secret.check"];
+const UNGRANTABLE_OPS: &[&str] = &[
+    "secret.set",
+    "secret.check",
+    // The project lifecycles that reach beyond a project: traefik, the
+    // replica, other projects' references, node policy.
+    "project.route",
+    "project.teardown",
+    "project.teardown_preflight",
+    "project.rename",
+    "project.rename_preflight",
+];
 const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit", "approval"];
 
 // ---------------------------------------------------------------------------

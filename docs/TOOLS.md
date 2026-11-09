@@ -15,8 +15,8 @@ never on the host.
 
 ## Tool index
 
-59 tools: 21 base, 29 write, 9 admin. `*` marks an `always` tool
-(§Conventions, *Approval*): the sixteen tools a grant is advertised
+64 tools: 22 base, 33 write, 9 admin. `*` marks an `always` tool
+(§Conventions, *Approval*): the eighteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
 and that an operator's call asks approval for, by the flag or by the server's
@@ -46,8 +46,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -178,7 +178,7 @@ and disagree resolve to `required`.
   approval flags only.
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
-    (the sixteen tools marked `*`); `dynamic` asks when a trigger fires
+    (the eighteen tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
@@ -2930,7 +2930,7 @@ behave, and what each refusal means. The text is
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
-  `standards`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
+  `standards`, `lifecycle`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
   ```json
@@ -5816,6 +5816,286 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ---
 
+## Project lifecycle tools — tier: write (operators)
+
+Create, tear down, rename and route compose projects, as one call each.
+The logic is `hlctrl_core::lifecycle`, shared with the `hlctrl project-*`
+commands.
+
+**Plan, then execute.** A call first plans: every read and dry run, and
+every check that could stop it. A refusal at plan time changes nothing. The
+plan's steps are then run in order, each recorded in the result's journal:
+
+```json
+{ "lifecycle": "route", "node": "charlie", "project": "traefik",
+  "outcome": "planned|complete|partial", "run_id": "lc-20261109-153012-ab12",
+  "steps": [ { "id": "edit", "action": "declare and attach net-rp-media in ...",
+               "status": "done|skipped|failed|not_run|compensated",
+               "detail": {}, "error": {} } ],
+  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why"} ],
+  "warnings": [], "changelog": {} }
+```
+
+A step that is already in place is `skipped` with `detail.why`, so
+re-running a call that stopped part-way finishes it. A failed step stops the
+call: the later steps are `not_run`, and the error is
+`lifecycle_incomplete`, with the whole journal in `data` and the failed
+step's own error in `cause`.
+
+**Approval.** One prompt per call, listing every step (reason kind
+`lifecycle_steps`), together with whatever the plan fires: `rp_change`,
+`write_unlisted_dataset`, `dataset_props`, `self_target`. A `dynamic`
+lifecycle tool whose plan fires none runs unasked.
+
+**Changelog.** Each call that ran writes one entry, tags `[project,
+<op>]`, with the run id, a step table and what is left; even without a
+`reason`. `changelog: false` suppresses it. The sub-steps write none.
+
+**Grants.** The lifecycle ops that reach beyond one project
+(`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
+
+### `homelab_project_route`
+
+Give a project its own reverse-proxy network on a node's traefik, or take
+one away. Op `project.route`, mode `dynamic` (trigger `rp_change`).
+
+**Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
+`[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`
+(`add` | `remove`); `project?` (the project the network is for: its own
+compose joining it does not make the slug taken); `reason?`; `changelog?`.
+
+The traefik project and service are server.yaml's `standards`
+(`nodes.<node>.traefik_project` over `traefik_project`, `traefik_service`,
+default `traefik`); a node without one is `not_found`.
+
+**Plan.** Reads traefik's compose file and plans the textual edit: under
+the top-level `networks`, `net-rp-<slug>` with `name` and `internal: true`
+(the key order and `driver` of an existing `net-rp-*` declaration copied),
+and the network added to traefik's service (`- net-rp-<slug>` in list
+form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
+comment above the declaration kept with a warning. Anchors, flow style at
+the edit point, several documents and tabs are `invalid_input` ("edit by
+hand"); the result must parse to exactly the original plus or minus the
+two, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+a docker network of that name traefik does not declare, or another
+project's compose joining it. The compose standards run on the file before
+and after: an error finding the edit would add is `invalid_input`.
+
+**Steps:** `edit` (the compose write path: traefik's lock, the `pre-`
+snapshot, compare-and-swap); `self_network` (the server's self-network
+guard on traefik's `up`); `up` (`compose up` of traefik's service, which
+creates the network; traefik restarts, about 2 s for every route; on the
+server's own node the response may be lost, and the changelog entry's run
+id finds the outcome); then for `add` `confirm` (the network exists,
+internal, labelled with the traefik project), for `remove`
+`network_remove` (`docker.network_remove`, refused while a container is
+attached: `lifecycle_incomplete` with the cause `conflict`, reason
+`in_use`).
+
+**CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
+[--reason R] [--no-changelog]`; `-o json` prints the journal.
+
+### `homelab_project_create`
+
+A new compose project on a ZFS node, in the homelab's layout. Ops
+`project.create` and (with `preflight: true`) `project.create_preflight`;
+mode `dynamic`. Grantable on a root rule, or a project rule naming the new
+project; never on a node rule.
+
+**Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
+derives from the directory); `owner?`, `group?`, `mode?` (of the project
+directory, as `homelab_dataset_create`); `props?` (properties beyond the
+node's configured ones); `route?: {slug?}` (slug default the project's
+name, at most 16 characters); `scaffold?: {services: [{name, image,
+pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
+container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
+scaffold service gives `healthcheck` (a string, run by the container's
+shell as `CMD-SHELL`; or an array, exec'd as `CMD` for an image without a
+shell, such as `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`)
+or `no_healthcheck` (the reason it has none); neither is `denied`, rule
+`lifecycle:healthcheck_required`, with a hint to **standards**. `probe:
+true` mounts the static busybox of `busybox:musl` at `/probe` (an image
+mount, Docker Engine 28 or newer), for an argv healthcheck of an image
+without a shell or HTTP client (**standards**).
+
+The node needs exactly one projects root, mounted from a ZFS dataset
+(else `invalid_input`; a node without ZFS is `unsupported`). The node's
+`standards.nodes.<node>.datasets` give the properties (`props`) and the
+sanoid template (`sanoid_template`) of every create; they never ask.
+
+**Steps:** `dataset` (`<the root's dataset>/<project>`, its mountpoint
+inherited; skipped when it exists holding only what a create writes);
+`sanoid` (a section `use_template = <sanoid_template>`; skipped without a
+template, a sanoid section in the node policy, or when a recursive
+ancestor covers it; on NixOS left for you as a nix-config edit); `env`
+(`.env` holding `PROJECT_BASE_PATH=<project dir>`, through the file write
+path; another content is `denied`, rule `lifecycle:file_differs`);
+`secrets_dir` (`secret.dir_ensure`); with `route` the
+`homelab_project_route` add steps; with `scaffold` `scaffold`
+(`compose.yaml`: `name: <project>`, each service on `net-<project>`
+(`internal: true`), a routed one also on `net-rp-<slug>` with
+`traefik.enable`, `traefik.docker.network` and the loadbalancer port, an
+egress one on `net-internet` in mapping form with `gw_priority: -1`;
+every service with `security_opt: [no-new-privileges:true]`; a
+`healthcheck:` with `test: ["CMD-SHELL", ...]` or `["CMD", ...]` and
+`interval: 30s`, or `healthcheck: {disable: true}` with `no_healthcheck`
+as the comment on its line; `publish` ports as
+`"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
+image tag other than `latest` with `pin_reason` as the comment on its
+line (required for such a tag; a digest is refused); no relative path; it
+passes `homelab_compose_standards` with no error finding). The scaffold is rendered for the caller once
+written; a grant's render with a refusal fails the step.
+
+**Refused before anything runs:** a bad name, slug or scaffold
+(`invalid_input`), a scaffold service with neither `healthcheck` nor
+`no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); a node
+without ZFS (`unsupported`, with a hint); a directory that exists and is
+not the project's
+dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
+files (`lifecycle:dataset_not_empty`); a grant's `route`
+(`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
+run `homelab_project_route`) or a property it may not set.
+
+**Approval:** the owner is asked once, every step listed, when the dataset
+is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
+beyond a grant's is given (`dataset_props`), or a route is added
+(`rp_change`); an unrouted create with the configured properties runs
+unasked. **Left for you:** router rules and host labels, the services'
+contents and the first `up`, DNS and authentication rules.
+
+**CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
+[--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
+[,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
+[--health service=command]... [--health-exec 'service=["argv",...]']...
+[--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
+
+### `homelab_project_teardown`
+
+Take a compose project off a node whole. Ops `project.teardown` and (with
+`preflight: true`) `project.teardown_preflight`; mode `always`; not
+grantable.
+
+**Arguments:** `project`; `node`; `release_holds?: [{snapshot, tag}]` (as
+`homelab_dataset_destroy`); `keep_replica?` (default false); `preflight?`;
+`reason?`; `changelog?`.
+
+**Preflight** (also the plan) reports `dependents`, each with an `id`:
+`host_reference` (systemd units, the files their `Exec*=` and
+`EnvironmentFile=` name, systemd-networkd, cron, `/usr/local/{bin,sbin}`
+and `authorized_keys.d` lines naming the project directory:
+`host.ref_scan`), `sanoid_section` (sections at or under the dataset:
+`sanoid.get`), `foreign_attachment` (other projects' containers on its
+networks), `external_network_consumer` (other projects joining one of its
+networks as `external`, with file and line), `bind_into_project` (other
+projects binding a path under its directory), `named_volume`, and
+`policy_entry` (node policy entries naming the directory or dataset, in
+the config repo). Grants, `server.yaml` exceptions, kopia policies and
+application allowlists are not checked (said in `warnings`).
+
+**Refused before anything runs, for every caller:** a destroy blocker the
+call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
+`data.blockers`): a hold not in `release_holds`, a clone, a mount or a
+holder that is not one of the project's own containers (those the
+`compose_down` step resolves); the traefik project
+(`lifecycle:traefik_project`); this server's own project (`self_target`:
+use the CLI).
+
+**Steps:** `compose_down`; `own_networks` (each network labelled with the
+project still present, `docker.network_remove`); the
+`homelab_project_route` remove steps for its `net-rp-*` network when no
+other project joins it; `destroy` (`zfs destroy -r` of the dataset, with
+its own preflight, lock session and NFS release); `sanoid` (every section
+at or under the dataset, removed after the destroy: a failed destroy
+leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
+on the node's `standards.nodes.<node>.replica` node, unless
+`keep_replica`). **Left for you:** every dependent, the named volumes
+(compose `down` keeps them), `systemctl disable` of referencing units,
+policy entries, kopia policies.
+
+**CLI:** `hlctrl project-teardown <project> --node N [--release-holds]
+[--keep-replica] [--preflight] [--yes] [--reason R] [--no-changelog]`:
+prints the preflight, then asks for `<node>/<project>` typed unless
+`--yes`.
+
+### `homelab_project_rename`
+
+Move a dataset-backed project to a new directory and dataset name, with
+its replica. Ops `project.rename` and (with `preflight: true`)
+`project.rename_preflight`; mode `always`; not grantable.
+
+**Arguments:** `project`; `node`; `to` (the new directory and dataset
+leaf, `[a-z0-9][a-z0-9_-]*`); `preflight?`; `reason?`; `changelog?`.
+
+**Plan:** the project's directory must be the mountpoint of its own
+dataset (else `unsupported`: rename it by hand); the helper's
+`zfs.rename_keys` must accept the rename (same pool, target absent, its
+mountpoint absent or empty, the dataset policy; the admin needs no
+`allow_datasets` entry). With a `standards.nodes.<node>.replica`, the
+replica `<prefix>/<dataset>` and the source must share a snapshot (the
+newest replica snapshot whose `guid` the source also has), else `denied`,
+rule `lifecycle:no_common_snapshot` (syncoid would send everything again);
+a replica that does not exist is not renamed. The traefik project and the
+server's own (`self_target`) are refused. It records the running services
+and `sharenfs`, and reports the dependents of the old path as teardown
+does.
+
+**Steps:** `stop` (compose `stop`, then `rm`; networks kept);
+`rename_source` (one `lock.session` over the rename keys: `zfs.unshare`
+and `nfsd.unlock_filesystem` when the dataset is shared, then
+`zfs.rename`; when it fails, the share and the services are put back,
+`stop` reads `compensated`, and `left_for_you` names the NFS unmount to do
+on each client); `rename_replica` (on the replica node; a failure leaves
+the exact `zfs rename` and warns that the next syncoid run sends
+everything); `verify_common` (the guid check again under the new names);
+`env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
+on the content read); `sanoid` (each section at or under the old name
+removed and set again under the new one, its keys kept); `start` (`up` of
+the services that ran); `rescan` (`host.ref_scan` of the old path: each
+line still naming it is left for you).
+
+The compose `name:` and the project's own network names are not
+rewritten: with `name:` set nothing changes; without it the project name
+follows the directory, and `left_for_you` says so. **Left for you** also:
+every dependent the rename does not change itself (all but the sanoid
+sections it moves and the host references the rescan reports), and policy
+entries, grants and kopia policies naming the old path.
+
+**CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
+[--reason R] [--no-changelog]`.
+
+### `homelab_drift`
+
+What on a node no longer matches what it should be. Op `drift.read`, mode
+`never`, read-only; grantable on project or root rules.
+
+**Arguments:** `node?` (default every enabled node); `checks?` (default
+all): `policy_paths`, `orphan_networks`, `rp_networks`, `routed_labels`,
+`container_config`, `standards`.
+
+**Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
+why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
+/ `fs.block_paths` entry `path.stat` does not find (`{entry, path,
+exists: false}`); `orphan_networks`: networks labelled with a compose
+project that no discovered project and no container has; `rp_networks`:
+each `net-rp-*` only the traefik project's containers are on;
+`routed_labels`: a `traefik.enable=true` container without
+`traefik.docker.network`, or naming a network it is not on;
+`container_config`: per project, the containers `compose.drift` finds
+`stale` or `orphan_service`, and the services `not_created`; `standards`:
+per project, the compose standards findings of every drift source
+(`lifecycle::drift::STANDARDS_SOURCES`: the report of its render, and
+`standards::drift::container_drift`, which reads each running container
+once for its endpoint `gw_priority` and its health, findings of kind
+`drift`, as `homelab_compose_standards` adds them; a project whose
+containers could not be read has `drift_error`). An
+unreachable node, or a check that could not be read, is in `skipped`.
+
+**Grants:** `container_config` and `standards` for the grant's own
+projects; the node-wide checks are skipped (`why: tenant_scope`).
+
+**CLI:** `hlctrl drift [--node N] [--check C]...`; `-o json` prints the
+result.
+
 ## Configuration
 
 ### Per-operation policy
@@ -5959,10 +6239,11 @@ grant's changes are always recorded*).
       root_itself: ask
       secret_delete: ask
       dataset_props: ask
+      rp_change: ask
       other: ask
   ```
 
-  `tools` sets a tool's mode over the compiled-in table: the sixteen tools
+  `tools` sets a tool's mode over the compiled-in table: the eighteen tools
   marked `*` in the tool index are `always`, the tools a trigger can fire for
   are `dynamic`, every other tool `never`. A key that names no tool, a
   former tool name (§Tool index; the message names the current one) and
@@ -5974,7 +6255,7 @@ grant's changes are always recorded*).
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: outside every root, or in a root the entries leave out),
   `write_unlisted_dataset` (an admin's `homelab_dataset_create` of a dataset
-  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
+  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's), `rp_change` (a project lifecycle call that adds or removes a `net-rp-*` network on a node's traefik, which recreates traefik) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends

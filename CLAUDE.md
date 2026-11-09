@@ -108,7 +108,9 @@ the owner needs neither a config edit nor ssh to get past it.
   JSON, `.env`, and `.toml` files written through them). The only crate that depends on a
   TOML parser; no other crate may parse TOML. `hlctrl-core` calls it.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, the infra-issue Gitea client
+  discovery, compose-file reads, changelog, the project lifecycles
+  (`lifecycle`: create, route, rename, teardown, drift; plan then journaled
+  steps, compose verbs through the `ComposeStep` trait), the infra-issue Gitea client
   (`infra_issue`, shared by the MCP tools and the CLI), the helper client (`priv_client`),
   and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
   destroy), the service-usage rules served to agents (`usage`, from

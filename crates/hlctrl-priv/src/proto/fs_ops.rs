@@ -761,6 +761,35 @@ impl Op for SecretDelete {
     type Result = Mutated;
 }
 
+/// `secret.dir_ensure`: create a project's `secrets/` directory (0700, the
+/// project directory's owner and group) when it is missing; idempotent. A
+/// tenant only for its own projects.
+pub struct SecretDirEnsure;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretDirEnsureParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretDirEnsureResult {
+    /// The directory's absolute path.
+    pub path: String,
+    /// Whether this call created it.
+    pub created: bool,
+}
+
+impl Op for SecretDirEnsure {
+    const METHOD: Method = Method::SecretDirEnsure;
+    type Params = SecretDirEnsureParams;
+    type Result = SecretDirEnsureResult;
+}
+
 /// `secret.scrub`: lines the controller read elsewhere (Loki history, which
 /// never passes through a helper op) scrubbed of the secret values this node
 /// holds, so the values never leave it. With `project`, that project's set;

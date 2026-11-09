@@ -17,6 +17,7 @@
 //! - [`docker_ops`] — the `docker.*` and `compose.*` ops.
 //! - [`role`] — the caller's role every content op carries.
 //! - [`sanoid_ops`] — the `sanoid.*` ops.
+//! - [`host_ops`] — the `host.*` ops.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -26,6 +27,7 @@ pub mod docker_ops;
 pub mod error;
 pub mod frame;
 pub mod fs_ops;
+pub mod host_ops;
 pub mod method;
 pub mod ops;
 pub mod role;

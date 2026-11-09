@@ -85,6 +85,7 @@ mod grants;
 mod health;
 mod infra_issue;
 mod keepalive;
+mod lifecycle;
 mod liveness;
 mod mcp_trace;
 mod ops;
@@ -1167,6 +1168,145 @@ struct ComposeBaselineParams {
     node: Option<String>,
 }
 
+/// Add or remove a reverse-proxy network.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RouteActionArg {
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectRouteParams {
+    /// The node whose traefik gets (or loses) the network.
+    node: String,
+    /// The network is `net-rp-<slug>`: `[a-z0-9][a-z0-9-]*`, at most 16
+    /// characters.
+    slug: String,
+    /// `add` or `remove`.
+    action: RouteActionArg,
+    /// The project the network is for: its own compose joining the network
+    /// does not make the slug taken (optional).
+    #[serde(default)]
+    project: Option<String>,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+/// A create's route.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateRouteArg {
+    /// The network is `net-rp-<slug>`; default the project's name.
+    #[serde(default)]
+    slug: Option<String>,
+}
+
+/// A create's compose file.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct CreateScaffoldArg {
+    /// At least one service.
+    services: Vec<hlctrl_core::lifecycle::scaffold::ScaffoldService>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectCreateParams {
+    /// The node (a ZFS node with one projects root).
+    node: String,
+    /// `[a-z0-9][a-z0-9_-]*`: the name compose derives from the directory.
+    project: String,
+    /// Owner of the project directory (optional).
+    #[serde(default)]
+    owner: Option<String>,
+    /// Group of the project directory (optional).
+    #[serde(default)]
+    group: Option<String>,
+    /// Mode of the project directory, octal (optional).
+    #[serde(default)]
+    mode: Option<String>,
+    /// Properties beyond the node's configured ones (`recordsize: 16K`).
+    #[serde(default)]
+    props: std::collections::BTreeMap<String, String>,
+    /// Route the project through its own reverse-proxy network.
+    #[serde(default)]
+    route: Option<CreateRouteArg>,
+    /// Write a first compose file.
+    #[serde(default)]
+    scaffold: Option<CreateScaffoldArg>,
+    /// Plan only: return the steps, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+/// A hold the teardown releases, as the preflight listed it.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReleaseHoldArg {
+    snapshot: String,
+    tag: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectTeardownParams {
+    /// The compose project.
+    project: String,
+    /// The node it is on.
+    node: String,
+    /// Holds to release before the destroy, exactly as the preflight lists
+    /// them.
+    #[serde(default)]
+    release_holds: Vec<ReleaseHoldArg>,
+    /// Keep the project's syncoid replica (default: destroy it).
+    #[serde(default)]
+    keep_replica: bool,
+    /// Report only: dependents, blockers and the steps; change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectRenameParams {
+    /// The compose project.
+    project: String,
+    /// The node it is on.
+    node: String,
+    /// The new directory and dataset leaf (`[a-z0-9][a-z0-9_-]*`).
+    to: String,
+    /// Report only: dependents and the steps; change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DriftParams {
+    /// One node (default: every enabled node).
+    #[serde(default)]
+    node: Option<String>,
+    /// The checks (default: all).
+    #[serde(default)]
+    checks: Vec<hlctrl_core::lifecycle::drift::DriftCheck>,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeStandardsParams {
     /// One compose project: a project, service or container name. Omit to
@@ -1498,7 +1638,7 @@ struct ChangelogListParams {
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
     /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations,
-    /// standards, discovery, refusals, limits. Omit for the whole document.
+    /// standards, lifecycle, discovery, refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
 }
@@ -5067,6 +5207,380 @@ impl HomelabServer {
             changelog: p.changelog,
         })
         .await
+    }
+
+    #[tool(
+        name = "homelab_project_route",
+        description = "Give a project its own reverse-proxy network on a node's traefik, or \
+                       take one away (`action`: add|remove): `net-rp-<slug>` is declared \
+                       (`name`, `internal: true`) in the traefik project's compose file and \
+                       traefik's service is attached to it, then traefik's service is brought \
+                       `up` (which creates the network; traefik restarts, about 2 s for every \
+                       route) and the network is checked; `remove` takes both out, brings \
+                       traefik up and removes the network, which fails while a container is \
+                       still attached. The traefik project and service are the `standards` \
+                       section's (`traefik_project`, `traefik_service`). The slug is refused \
+                       when docker already has the network and traefik does not declare it, or \
+                       another project joins it (`denied`, rule `lifecycle:slug_taken`), and \
+                       the edit when it would add a compose standards error. Asks the owner \
+                       once, listing every step (trigger `rp_change`). Returns the journal: \
+                       each step `done`, `skipped`, `failed` or `not_run`, and `left_for_you`; \
+                       a failed step is `lifecycle_incomplete` with the journal in `data`, and \
+                       re-running the call finishes it. Operators only."
+    )]
+    async fn homelab_project_route(
+        &self,
+        Parameters(p): Parameters<ProjectRouteParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::route::{RouteAction, RouteRequest, route};
+        const OP: &str = "project.route";
+        const TOOL: &str = "homelab_project_route";
+        let result = async {
+            self.enforce_policy(OP, p.project.as_deref(), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: OP.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let project = p
+                .project
+                .as_deref()
+                .map(hlctrl_core::priv_client::proto::types::ProjectName::parse)
+                .transpose()
+                .map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            route(
+                &ctx,
+                RouteRequest {
+                    node: p.node.clone(),
+                    slug: p.slug.clone(),
+                    action: match p.action {
+                        RouteActionArg::Add => RouteAction::Add,
+                        RouteActionArg::Remove => RouteAction::Remove,
+                    },
+                    project,
+                },
+            )
+            .await
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_create",
+        description = "Create a compose project on a ZFS node in the homelab's layout: the \
+                       dataset `<docker-data dataset>/<project>` (mounted at `<projects \
+                       root>/<project>`, with the node's standards `datasets.props` and your \
+                       `props`), a sanoid section with the node's `sanoid_template`, `.env` \
+                       with `PROJECT_BASE_PATH`, `secrets/` (0700), optionally the project's \
+                       own reverse-proxy network on traefik (`route`, as \
+                       homelab_project_route) and a first compose file (`scaffold`: each \
+                       service on `net-<project>`, a routed one on `net-rp-<slug>` with the \
+                       traefik labels, an egress one on `net-internet` with `gw_priority: \
+                       -1`, each with its `healthcheck` or `no_healthcheck` reason), which \
+                       passes homelab_compose_standards clean. `preflight: true` \
+                       returns the plan and changes nothing. Refused before anything runs: a \
+                       bad name, a directory that exists with content (`denied`, rule \
+                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`), a node \
+                       without ZFS (`unsupported`). Asks the owner once, listing every step, \
+                       when the dataset is outside `allow_datasets`, a property beyond a \
+                       grant's is given, or a route is added. A grant creates in a root it \
+                       is granted, without a route, with the properties it may set. Returns \
+                       the journal; a failed step is `lifecycle_incomplete`, and re-running \
+                       finishes it."
+    )]
+    async fn homelab_project_create(
+        &self,
+        Parameters(p): Parameters<ProjectCreateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::create::{self as lc_create, CreateReq};
+        const TOOL: &str = "homelab_project_create";
+        let op: &'static str = if p.preflight {
+            "project.create_preflight"
+        } else {
+            "project.create"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            // A grant: a root rule, or a project rule naming the new project.
+            if matches!(principal, Principal::Grant(_)) {
+                // A node that cannot say is no root a rule can name: refused
+                // as any call outside the grant's scope.
+                let root = lc_create::projects_root(&ctx, &p.node).await.ok();
+                self.authorize(
+                    &principal,
+                    op,
+                    authz::Project(hlctrl_core::types::ServiceMatch {
+                        project: p.project.clone(),
+                        service: String::new(),
+                        node: p.node.clone(),
+                        container: String::new(),
+                        state: String::new(),
+                        status: String::new(),
+                        image: String::new(),
+                        compose_path: String::new(),
+                        ports: vec![],
+                        root,
+                    }),
+                )?;
+            }
+            let req = CreateReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                owner: p.owner.clone(),
+                group: p.group.clone(),
+                mode: p.mode.clone(),
+                props: p.props.clone(),
+                route: p.route.as_ref().map(|r| r.slug.clone().unwrap_or_default()),
+                scaffold: p.scaffold.as_ref().map(|s| s.services.clone()),
+            };
+            if p.preflight {
+                lc_create::preflight(&ctx, req).await
+            } else {
+                lc_create::create(&ctx, req).await
+            }
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_teardown",
+        description = "Take a compose project off a node whole: compose down, its own \
+                       networks removed, its reverse-proxy network taken off traefik (when no \
+                       other project joins it), its dataset destroyed (zfs destroy -r, \
+                       IRREVERSIBLE), its sanoid sections removed (after the destroy, so a \
+                       failed destroy leaves the data snapshotted) and its syncoid replica \
+                       destroyed (unless `keep_replica`). `preflight: true` reports, changing \
+                       nothing: what depends on the project (host units, cron and scripts \
+                       naming its path, other projects joining its networks or binding into \
+                       it, attached containers, named volumes, policy entries, sanoid \
+                       sections) and what blocks the destroy. Refused for every caller \
+                       before anything runs: a destroy blocker outside the project (holds \
+                       not in `release_holds`, clones, mounts, other holders; `denied`, rule \
+                       `lifecycle:destroy_blocked`), the traefik project, this server's own \
+                       project (`self_target`). Always asks the owner, listing every step. \
+                       Returns the journal with `left_for_you`; a failed step is \
+                       `lifecycle_incomplete`, and re-running finishes it. Operators only."
+    )]
+    async fn homelab_project_teardown(
+        &self,
+        Parameters(p): Parameters<ProjectTeardownParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::teardown::{self as lc, TeardownReq};
+        const TOOL: &str = "homelab_project_teardown";
+        let op: &'static str = if p.preflight {
+            "project.teardown_preflight"
+        } else {
+            "project.teardown"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: op.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            let req = TeardownReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                release_holds: p
+                    .release_holds
+                    .iter()
+                    .map(|h| hlctrl_core::fs::destroy::HoldRef {
+                        snapshot: h.snapshot.clone(),
+                        tag: h.tag.clone(),
+                    })
+                    .collect(),
+                keep_replica: p.keep_replica,
+            };
+            if p.preflight {
+                lc::preflight(&ctx, req).await
+            } else {
+                lc::teardown(&ctx, req).await
+            }
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_rename",
+        description = "Rename a dataset-backed compose project: its directory and dataset \
+                       leaf become `to`, its syncoid replica is renamed too. Steps: compose \
+                       stop and rm; in one lock session unshare, release NFS state and `zfs \
+                       rename` the source (on failure the share and the services are put \
+                       back); rename the replica; check source and replica still share a \
+                       snapshot; rewrite PROJECT_BASE_PATH in the new `.env`; move the sanoid \
+                       sections; `up` the services that ran; look again for references to \
+                       the old path. `preflight: true` reports the dependents (host units, \
+                       cron, scripts, other projects' joins and binds, policy entries) and \
+                       the steps, changing nothing. Refused before anything runs: a project \
+                       whose directory is not its dataset's mountpoint, the traefik project, \
+                       this server's own (`self_target`), a source and replica without a \
+                       common snapshot (`denied`, rule `lifecycle:no_common_snapshot`). The \
+                       compose `name:` and network names are not rewritten; `left_for_you` \
+                       says what still names the old path. Always asks the owner, listing \
+                       every step. Operators only."
+    )]
+    async fn homelab_project_rename(
+        &self,
+        Parameters(p): Parameters<ProjectRenameParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::rename::{self as lc, RenameReq};
+        const TOOL: &str = "homelab_project_rename";
+        let op: &'static str = if p.preflight {
+            "project.rename_preflight"
+        } else {
+            "project.rename"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: op.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            let req = RenameReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                to: p.to.clone(),
+            };
+            if p.preflight {
+                lc::preflight(&ctx, req).await
+            } else {
+                lc::rename(&ctx, req).await
+            }
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_drift",
+        description = "What on a node no longer matches what it should be, per node: \
+                       `policy_paths` (policy roots and path entries that do not exist), \
+                       `orphan_networks` (networks a compose project created that nothing \
+                       has any more), `rp_networks` (a net-rp-* only traefik is on), \
+                       `routed_labels` (traefik.enable=true without a valid \
+                       traefik.docker.network), `container_config` (containers created from \
+                       another config than the files render: `stale`, `orphan_service`, and \
+                       services `not_created`), `standards` (every project's compose \
+                       standards findings, live endpoint drift included). `checks` limits \
+                       them. An unreachable node is in `skipped`. A grant gets \
+                       `container_config` and `standards` for its own projects; the node-wide \
+                       checks are skipped (`tenant_scope`). Read-only."
+    )]
+    async fn homelab_drift(&self, Parameters(p): Parameters<DriftParams>) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::drift::{DriftReq, drift};
+        const OP: &str = "drift.read";
+        let result = async {
+            let principal = Self::caller()?;
+            let gate = self.list_gate(&principal, OP, json!({"node": p.node}))?;
+            let inv = self.load_inventory().await?;
+            let scope = self.drift_scope(&gate, &inv, p.node.as_deref()).await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: "homelab_drift",
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx =
+                self.lifecycle_ctx(&principal, &inv, &compose, &judge, policy.standards(), None);
+            drift(
+                &ctx,
+                DriftReq {
+                    nodes: match &scope {
+                        Some((_, nodes)) => nodes.clone(),
+                        None => p.node.clone().into_iter().collect(),
+                    },
+                    checks: p.checks.clone(),
+                    projects: scope.map(|(p, _)| p),
+                },
+            )
+            .await
+        }
+        .await;
+        reply(result)
     }
 
     #[tool(
@@ -16259,6 +16773,7 @@ nodes:
                 clones_hidden: 0,
                 creation: txg,
                 createtxg: txg,
+                guid: None,
             }
         }
 
@@ -24372,6 +24887,7 @@ nodes:
             /// `homelab_infra_issue_file`) or act on the grant itself
             /// (`homelab_report_status`).
             const WITHOUT_REASON: &[&str] = &[
+                "homelab_drift",
                 "homelab_which",
                 "homelab_status",
                 "homelab_nodes",
@@ -25458,6 +25974,10 @@ nodes:
                 "homelab_snapshot_create" => ds_with(json!({"slug": "x"})),
                 "homelab_dataset_destroy" | "homelab_dataset_share" => ds.clone(),
                 "homelab_dataset_create" => ds.clone(),
+                "homelab_project_create" => {
+                    json!({"node": "nodeA", "project": "newapp", "reason": "r"})
+                }
+                "homelab_drift" => json!({"node": "nodeA"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
                 "homelab_sanoid_get" => ds.clone(),
                 "homelab_sanoid_set" => {
@@ -25514,6 +26034,8 @@ nodes:
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
+                "homelab_project_create" => server.homelab_project_create(p(args)).await,
+                "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
                     server.homelab_dataset_destroy_preflight(p(args)).await
@@ -27027,6 +27549,7 @@ nodes:
                         clones_hidden: 0,
                         creation: 1,
                         createtxg: 1,
+                        guid: None,
                     }],
                     hidden: 0,
                 })
@@ -27143,6 +27666,7 @@ nodes:
                         clones_hidden: 0,
                         creation: 1,
                         createtxg: 1,
+                        guid: None,
                     }],
                     hidden: 0,
                 })
@@ -27216,6 +27740,7 @@ nodes:
                     clones_hidden: 0,
                     creation: txg,
                     createtxg: txg,
+                    guid: None,
                 };
                 Ok(ZfsSnapshotsResult {
                     snapshots: vec![row("golden", 1), row("now", 2)],
@@ -30350,6 +30875,8 @@ nodes:
     /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
+    mod lifecycle_edge;
+
     mod protocol_pin {
         use super::*;
         use rmcp::ServerHandler;

@@ -217,6 +217,7 @@ mod tests {
             clones_hidden: 0,
             creation: 1_700_000_000 + txg,
             createtxg: txg,
+            guid: None,
         }
     }
 

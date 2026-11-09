@@ -385,6 +385,40 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Work only in the projects your grant names; another project needs a grant that \
              covers it, which only the owner issues.",
         ),
+        "lifecycle:healthcheck_required" => h(
+            "standards",
+            "Give each scaffold service a `healthcheck` (a command or an argv array), or \
+             `no_healthcheck` with the reason it has none.",
+        ),
+        "lifecycle:slug_taken" => h(
+            "lifecycle",
+            "Pick another slug: traefik does not declare that network, or another project \
+             joins it.",
+        ),
+        "lifecycle:project_exists" | "lifecycle:dataset_not_empty" => h(
+            "lifecycle",
+            "Pick another project name: a create never adopts a directory or dataset it did not \
+             make.",
+        ),
+        "lifecycle:file_differs" => h(
+            "lifecycle",
+            "Edit the existing file with the file tools; a create writes only a missing file.",
+        ),
+        "lifecycle:traefik_project" => h(
+            "lifecycle",
+            "Change the traefik project by hand; its routes are added or removed with \
+             `homelab_project_route`.",
+        ),
+        "lifecycle:destroy_blocked" => h(
+            "lifecycle",
+            "Clear each blocker in `data.blockers` (`release_holds` covers a hold), then run the \
+             teardown again.",
+        ),
+        "lifecycle:no_common_snapshot" => h(
+            "lifecycle",
+            "Let replication give source and replica a common snapshot, then run the rename \
+             again.",
+        ),
         "block_paths" | "allow_paths" => h(
             "refusals",
             "Choose a path inside the project; the node policy that refused this one is changed \
@@ -441,6 +475,17 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             out
         }
         HlError::Destroy(d) => d.helper_cause().map(hints_for).unwrap_or_default(),
+        // A node whose declared filesystem has no datasets (a project
+        // create on a node without ZFS, a dataset tool on a `directory`
+        // node).
+        HlError::Unsupported {
+            capability: crate::fs::capability::Capability::Datasets,
+            ..
+        } => vec![RuleHint {
+            rule: "unsupported:datasets".to_string(),
+            usage_section: "lifecycle",
+            text: NO_DATASETS_TEXT,
+        }],
         HlError::UnsupportedOperation { op, .. } if op == COMPOSE_BUILD_OP => vec![RuleHint {
             rule: COMPOSE_BUILD_OP.to_string(),
             usage_section: "compose-operations",
@@ -462,6 +507,9 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
         _ => Vec::new(),
     }
 }
+
+const NO_DATASETS_TEXT: &str = "Use a node whose inventory `filesystem` has datasets (a \
+     project create needs `zfs`), or make the directory with `homelab_file_write` (`kind: dir`).";
 
 /// The op a helper that predates build options does not serve.
 const COMPOSE_BUILD_OP: &str = "compose.build";
@@ -621,6 +669,14 @@ mod tests {
         "block_paths",
         "allow_paths",
         "tenant_scope",
+        "lifecycle:slug_taken",
+        "lifecycle:project_exists",
+        "lifecycle:dataset_not_empty",
+        "lifecycle:file_differs",
+        "lifecycle:traefik_project",
+        "lifecycle:destroy_blocked",
+        "lifecycle:no_common_snapshot",
+        "lifecycle:healthcheck_required",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each

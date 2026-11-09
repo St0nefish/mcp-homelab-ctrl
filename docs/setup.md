@@ -147,7 +147,8 @@ override the configured ones. A login additionally may not contain `:`.
 `lan_ip` (optional, no default) is the node's LAN address. The compose standards
 (`standards:port_bind_address`) expect a published port to bind it, and their fix names it.
 It must parse as an IPv4 or IPv6 address, or the inventory does not load. Absent, a port's
-address is not compared with anything; a port on every interface is still a finding.
+address is not compared with anything; a port on every interface is still a finding. A
+`homelab_project_create` scaffold publishes its ports on it, and refuses `publish` without it.
 
 `nodes/<node>/policy.yaml`: the node's helper policy, keyed by the same node name. Minimal
 working policy (it must be valid against the schema in
@@ -404,7 +405,7 @@ standards:
       egress:                                # egress network -> the project that owns it
         net-internet: traefik
         net-vpn: media-tools
-      # Optional, for the project lifecycle tools (no check reads them but the two traefik keys):
+      # Optional, read by the homelab_project_* tools (the checks read only the traefik keys):
       # traefik_project: traefik             # this node's traefik project (default: the global one)
       # traefik_service: traefik             # its traefik service (default: traefik)
       # datasets:

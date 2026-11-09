@@ -13,6 +13,7 @@ pub mod caller;
 pub mod compose;
 pub mod docker;
 pub mod file;
+pub mod host;
 pub mod integrity;
 pub mod meta;
 pub mod path;
@@ -118,6 +119,7 @@ pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     compose::register(d, rt);
     update::register(d, rt);
     sanoid::register(d, rt);
+    host::register(d, rt);
 }
 
 // ---------------------------------------------------------------------------

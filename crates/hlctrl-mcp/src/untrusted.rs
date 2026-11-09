@@ -222,6 +222,60 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_compose_remove",
         &["/stdout", "/containers/*/reported"],
     ),
+    // A lifecycle journal: step details and errors carry compose output,
+    // file diffs and helper messages; dependents quote host files.
+    (
+        "homelab_project_create",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
+        "homelab_project_teardown",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
+        "homelab_project_rename",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    // Findings quote compose files; errors carry helper messages.
+    (
+        "homelab_drift",
+        &[
+            "/nodes/*/checks/standards/*/findings/*/quote",
+            "/nodes/*/checks/standards/*/findings/*/message",
+            "/nodes/*/checks/standards/*/findings/*/fix",
+            "/nodes/*/checks/standards/*/findings/*/excepted",
+            "/nodes/*/checks/*/*/error/message",
+            "/nodes/*/skipped/*/why",
+        ],
+    ),
+    (
+        "homelab_project_route",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
     ("homelab_changelog_add", &[]),
     (
         "homelab_infra_issue_file",
