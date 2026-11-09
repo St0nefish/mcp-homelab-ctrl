@@ -25,6 +25,7 @@ use crate::compose::decide::{Decision, decide};
 use crate::compose::hostfs::Canonical;
 use crate::compose::judge::{Findings, ImageFacts};
 use crate::ops::caller::Caller;
+use crate::proto::docker_ops::HostPathReport;
 use crate::proto::role::{
     AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, ImageRef, Mode, ProjectSet,
     ProxyTier, Role, TenantRole,
@@ -443,6 +444,7 @@ fn host_path(c: &Case) -> HostPath {
         read_only: c.read_only,
         raw: c.raw,
         optional: c.optional,
+        interp: None,
     }
 }
 
@@ -1400,6 +1402,7 @@ fn a_dockerfile_resolves_against_its_context() {
         read_only: true,
         raw: false,
         optional: false,
+        interp: None,
     };
     let f = env.findings(&fs, &[hp], &BTreeMap::new());
     for (caller, want) in [
@@ -3347,4 +3350,313 @@ fn interpolation_from_a_nested_secrets_file_is_refused_for_every_caller() {
         ),
     ];
     run_table(&env, &fs, &granted(), &cases);
+}
+
+// ---------------------------------------------------------------------------
+// Variables in the paths compose reads
+// ---------------------------------------------------------------------------
+
+/// A raw path as the pre-check reads it, its variables resolved from a
+/// project `.env` holding `dotenv` (`None`: no `.env`).
+fn interpolated(kind: HostPathKind, written: &str, dotenv: Option<&str>) -> HostPath {
+    let mut hp = HostPath::new(Some("app"), kind, written, true);
+    if matches!(kind, K::Include | K::IncludeEnvFile) {
+        hp.service = None;
+    }
+    hp.raw = true;
+    let env = crate::compose::interp::Env::project(Ok(dotenv.map(str::to_string)));
+    crate::compose::interp::resolve(&mut hp, &env);
+    hp
+}
+
+/// The verdicts `[admin, bare, granted]` of one path, and its report.
+fn verdicts(env: &Env, fs: &FakeFs, hp: HostPath) -> (Vec<String>, HostPathReport) {
+    let f = env.findings(fs, &[hp], &BTreeMap::new());
+    let m = matrix(&f, fs, &granted());
+    let report = decided(&f, &tenant(Allowance::default()), fs).reports[0].clone();
+    (
+        [m.admin, m.bare, m.granted].into_iter().flatten().collect(),
+        report,
+    )
+}
+
+/// A path written with `${PROJECT_BASE_PATH}` (or another supported form) is
+/// judged exactly as the resolved path written literally: the same verdict
+/// for every caller, the same reported path, and the path as written beside
+/// it. Interpolation never widens what is admitted.
+#[test]
+fn a_resolved_path_is_judged_as_if_written_literally() {
+    let fs = fs();
+    let env = Env::web();
+    let web = "PROJECT_BASE_PATH=/pool1/docker/web\n";
+    let db = "PROJECT_BASE_PATH=/pool1/docker/db\n";
+    let etc = "PROJECT_BASE_PATH=/etc\n";
+    for (kind, written, dotenv, literal, want) in [
+        // The project's own `secrets/`, by the existing delivery rules.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/secrets/db.env",
+            web,
+            "/pool1/docker/web/secrets/db.env",
+            everyone("ok:secrets_delivery"),
+        ),
+        // The project's own `.env`, as `./.env` is.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/.env",
+            web,
+            "./.env",
+            everyone(LOCAL),
+        ),
+        // Another project's `.env` and secrets, `/etc`: out of scope.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/.env",
+            db,
+            "/pool1/docker/db/.env",
+            binds_lift("floor:other_project"),
+        ),
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/secrets/creds.env",
+            db,
+            "/pool1/docker/db/secrets/creds.env",
+            tenants_refused("floor:foreign_secret"),
+        ),
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/x.env",
+            etc,
+            "/etc/x.env",
+            [ADMIN, "not_allowed", "not_allowed"],
+        ),
+        // An include inside the project, and one outside it.
+        (
+            K::Include,
+            "${PROJECT_BASE_PATH}/child/compose.yaml",
+            web,
+            "/pool1/docker/web/child/compose.yaml",
+            everyone(LOCAL),
+        ),
+        (
+            K::Include,
+            "${PROJECT_BASE_PATH}/compose.yml",
+            db,
+            "/pool1/docker/db/compose.yml",
+            [ADMIN, "floor:other_project", "floor:other_project"],
+        ),
+        // The other supported forms.
+        (
+            K::Extends,
+            "$PROJECT_BASE_PATH/ext/base.yml",
+            web,
+            "/pool1/docker/web/ext/base.yml",
+            everyone(LOCAL),
+        ),
+        (
+            K::EnvFile,
+            "${UNSET:-/pool1/docker/web}/app.env",
+            web,
+            "/pool1/docker/web/app.env",
+            everyone(LOCAL),
+        ),
+        (
+            K::EnvFile,
+            "${UNSET-/pool1/docker/web}/app.env",
+            web,
+            "/pool1/docker/web/app.env",
+            everyone(LOCAL),
+        ),
+        (
+            K::LabelFile,
+            "${PROJECT_BASE_PATH:-/etc}/app.labels",
+            web,
+            "/pool1/docker/web/app.labels",
+            everyone(LOCAL),
+        ),
+        // `$$` is a literal `$` in the resolved path.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/$$x.env",
+            web,
+            "/pool1/docker/web/$x.env",
+            everyone(LOCAL),
+        ),
+        // An include's env file in the project's own `secrets/`.
+        (
+            K::IncludeEnvFile,
+            "${PROJECT_BASE_PATH}/secrets/.env",
+            web,
+            "/pool1/docker/web/secrets/.env",
+            everyone("ok:secrets_source"),
+        ),
+    ] {
+        let hp = interpolated(kind, written, Some(dotenv));
+        assert_eq!(hp.written(), Some(written), "{written}");
+        let mut lit = HostPath::new(hp.service.as_deref(), kind, literal, true);
+        lit.raw = false;
+        let (got, report) = verdicts(&env, &fs, hp);
+        let (want_lit, lit_report) = verdicts(&env, &fs, lit);
+        assert_eq!(got, want_lit, "{written} vs {literal}");
+        assert_eq!(got, strings(&want), "{written}");
+        assert_eq!(report.path, lit_report.path, "{written}");
+        assert_eq!(report.written.as_deref(), Some(written));
+        assert_eq!(report.detail, None);
+    }
+}
+
+/// A refusal of a resolved path names the path as written and as resolved,
+/// keeping its rule id.
+#[test]
+fn a_refused_resolved_path_names_both_forms() {
+    let fs = fs();
+    let env = Env::web();
+    let hp = interpolated(
+        K::EnvFile,
+        "${PROJECT_BASE_PATH}/.env",
+        Some("PROJECT_BASE_PATH=/pool1/docker/db\n"),
+    );
+    let f = env.findings(&fs, &[hp], &BTreeMap::new());
+    let d = decided(&f, &tenant(Allowance::default()), &fs);
+    let e = denied(d.refusals);
+    assert!(
+        e.message.contains(
+            "service app: env_file ${PROJECT_BASE_PATH}/.env -> /pool1/docker/db/.env \
+             (floor:other_project)"
+        ),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.data["violations"][0]["rule"], "floor:other_project");
+    assert_eq!(e.data["violations"][0]["path"], "/pool1/docker/db/.env");
+    assert_eq!(
+        e.data["violations"][0]["written"],
+        "${PROJECT_BASE_PATH}/.env"
+    );
+    // The admin is admitted it (out of scope), and asked per its triggers.
+    assert!(!decided(&f, &admin(), &fs).refused());
+}
+
+/// A variable no env file sets, a form the helper does not reproduce, and a
+/// variable compose takes from its own environment stay `interpolated`
+/// (`Strict`: refused to a tenant, admitted to an admin), reported as
+/// written with why.
+#[test]
+fn an_unresolved_variable_stays_interpolated_naming_why() {
+    let fs = fs();
+    let env = Env::web();
+    for (written, dotenv, why) in [
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            None,
+            "PROJECT_BASE_PATH unset",
+        ),
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            Some("OTHER=/pool1/docker/web\n"),
+            "PROJECT_BASE_PATH unset",
+        ),
+        (
+            "${PROJECT_BASE_PATH:?set it}/x.env",
+            Some("PROJECT_BASE_PATH=/pool1/docker/web\n"),
+            "${PROJECT_BASE_PATH:?set it} is not resolved",
+        ),
+        (
+            "${UNSET:-${PROJECT_BASE_PATH}}/x.env",
+            Some("PROJECT_BASE_PATH=/pool1/docker/web\n"),
+            "${UNSET:-${PROJECT_BASE_PATH} is not resolved",
+        ),
+        (
+            "${HOME}/x.env",
+            Some("HOME=/pool1/docker/web\n"),
+            "HOME is compose's own environment, not the project's",
+        ),
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            Some("PROJECT_BASE_PATH=\"${OTHER}\"\n"),
+            "PROJECT_BASE_PATH unknown: ",
+        ),
+    ] {
+        let hp = interpolated(K::EnvFile, written, dotenv);
+        assert!(hp.uninterpolated(), "{written}");
+        let (got, report) = verdicts(&env, &fs, hp.clone());
+        assert_eq!(got, strings(&tenants_refused("interpolated")), "{written}");
+        assert_eq!(report.path, written);
+        assert_eq!(report.written, None);
+        assert!(
+            report.detail.as_deref().is_some_and(|d| d.starts_with(why)),
+            "{written}: {:?}",
+            report.detail
+        );
+        let f = env.findings(&fs, &[hp], &BTreeMap::new());
+        let e = denied(decided(&f, &tenant(Allowance::default()), &fs).refusals);
+        assert!(
+            e.message
+                .contains(&format!("env_file {written} (interpolated: {why}")),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.data["violations"][0]["rule"], "interpolated");
+    }
+}
+
+/// The pre-check end to end: `include: ${PROJECT_BASE_PATH}/child/...` and
+/// the included file's `${PROJECT_BASE_PATH}/child/x.env` resolve to the
+/// including project's directory (its `.env` wins over the child's), and
+/// both are the project's own for every caller.
+#[test]
+fn an_included_file_s_paths_resolve_to_the_including_project() {
+    let fs = fs();
+    let env = Env::web();
+    let files: BTreeMap<&str, &str> = [
+        (
+            "/pool1/docker/web/.env",
+            "PROJECT_BASE_PATH=/pool1/docker/web\n",
+        ),
+        (
+            "/pool1/docker/web/compose.yml",
+            "include:\n  - ${PROJECT_BASE_PATH}/child/compose.yaml\n",
+        ),
+        (
+            "/pool1/docker/web/child/.env",
+            "PROJECT_BASE_PATH=/pool1/docker/db\n",
+        ),
+        (
+            "/pool1/docker/web/child/compose.yaml",
+            "services:\n  app:\n    env_file: ${PROJECT_BASE_PATH}/child/x.env\n",
+        ),
+    ]
+    .into();
+    let (paths, err) = crate::compose::collect_refs(
+        &np("/pool1/docker/web"),
+        vec![(np("/pool1/docker/web/compose.yml"), None)],
+        &mut |abs| {
+            Ok(files
+                .get(abs.to_string().as_str())
+                .map(|t| t.as_bytes().to_vec()))
+        },
+    );
+    assert_eq!(err, None);
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    let m = matrix(&f, &fs, &granted());
+    expect(&m, &[LOCAL, LOCAL], &[LOCAL, LOCAL], &[LOCAL, LOCAL]);
+    let d = decided(&f, &tenant(Allowance::default()), &fs);
+    let shown: Vec<(&str, Option<&str>)> = d
+        .reports
+        .iter()
+        .map(|r| (r.path.as_str(), r.written.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "/pool1/docker/web/child/compose.yaml",
+                Some("${PROJECT_BASE_PATH}/child/compose.yaml")
+            ),
+            (
+                "/pool1/docker/web/child/x.env",
+                Some("${PROJECT_BASE_PATH}/child/x.env")
+            ),
+        ]
+    );
 }

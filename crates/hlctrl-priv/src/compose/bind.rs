@@ -88,7 +88,9 @@
 //!    URL of any scheme, an scp-like `user@host:path`, any `:` or `@` in
 //!    its first component, [`super::extract::is_local_file_ref`]) is refused
 //!    before anything else (`remote_include`): compose would fetch it, and
-//!    the helper cannot. A raw-YAML value with `$` is
+//!    the helper cannot. A raw-YAML value with `$` is resolved from the
+//!    project's env files first ([`super::interp`]) and judged as if the
+//!    resolved path had been written; one that does not resolve is
 //!    `interpolated`. The pre-check kinds (`compose_file`, `dotenv`) must be
 //!    regular files reached with no symlink (`symlink`, `not_regular_file`);
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
@@ -326,7 +328,7 @@ fn is_docker_socket(lex: &NormPath, real: &NormPath, fs: &dyn HostFs) -> bool {
 /// A path's lexical and real form, or `None` when it cannot be resolved
 /// (the judge refuses it then).
 fn resolve(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Option<(NormPath, NormPath)> {
-    if hp.raw && hp.path.contains('$') {
+    if hp.uninterpolated() {
         return None;
     }
     let base = match &hp.base {
@@ -450,7 +452,9 @@ fn phase_a(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Result<Resolved
     if kind == K::Device && !hp.path.starts_with('/') {
         return Err(refuse(Fixed::InvalidPath));
     }
-    if hp.raw && hp.path.contains('$') {
+    // A path whose variables were resolved ([`super::interp`]) is judged
+    // as if written so; one that was not cannot be judged.
+    if hp.uninterpolated() {
         return Err(refuse(Fixed::Interpolated));
     }
     let base = match &hp.base {
@@ -864,7 +868,7 @@ pub fn check_with(
                 .and_then(|b| lexical(b, scope.dir))
                 .or_else(|| Some(scope.dir.clone()))
                 .and_then(|b| lexical(&hp.path, &b))
-                .filter(|_| !(hp.raw && hp.path.contains('$')))
+                .filter(|_| !hp.uninterpolated())
                 .filter(|_| hp.kind != HostPathKind::VolumesFrom)
                 .filter(|_| !is_remote_ref(hp))
                 .map_or_else(|| hp.path.clone(), |p| p.to_string());
@@ -887,23 +891,10 @@ pub fn check_with(
 }
 
 /// The `bind_denied` error (§4.5): every violation, each named in the
-/// message with its service, kind, path and rule.
+/// message with its service, kind, path and rule ([`BindViolation`]'s
+/// `Display`).
 pub fn denied(violations: Vec<BindViolation>) -> crate::proto::error::HelperError {
-    let lines: Vec<String> = violations
-        .iter()
-        .map(|v| {
-            format!(
-                "{}{} {} ({})",
-                v.service
-                    .as_deref()
-                    .map(|s| format!("service {s}: "))
-                    .unwrap_or_default(),
-                v.kind,
-                v.path,
-                v.rule
-            )
-        })
-        .collect();
+    let lines: Vec<String> = violations.iter().map(ToString::to_string).collect();
     let value = serde_json::to_value(&violations).unwrap_or_default();
     crate::proto::error::HelperError::new(
         crate::proto::error::ErrorKind::BindDenied,

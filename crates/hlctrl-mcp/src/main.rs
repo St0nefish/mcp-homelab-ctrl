@@ -18880,6 +18880,8 @@ nodes:
                     item: Some(Item::Network {
                         name: "net-ext".into(),
                     }),
+                    written: None,
+                    detail: None,
                 }],
                 ..ConfigReport::default()
             });

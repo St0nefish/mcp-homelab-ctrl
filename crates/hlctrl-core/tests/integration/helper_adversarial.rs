@@ -831,6 +831,82 @@ async fn helper_refuses_what_cannot_be_judged_for_every_role() {
     }
 }
 
+/// A path compose reads written with `${PROJECT_BASE_PATH}` is resolved from
+/// the project's own `.env` and judged as if written literally (§10.3 rule 6):
+/// `envinterp`'s `env_file` in its own `secrets/` and its included file's
+/// `${PROJECT_BASE_PATH}/child/x.env` (the including project's value, not the
+/// child `.env`'s) are its own for a tenant with no allowance. `envinterpout`
+/// resolves into another project's `secrets/` (`floor:foreign_secret`, reported
+/// resolved with the path as written) and names a variable no `.env` sets
+/// (`interpolated`), and `up` is `bind_denied` creating nothing.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_resolves_env_variables_in_compose_read_paths() {
+    let client = helper::client();
+    let base = "/testpool/hl/apps/envinterp";
+    let report = config_as(&client, "envinterp", helper::tenant(&["envinterp"])).await;
+    assert!(report.ok, "{:?} {:#?}", report.error, report.host_paths);
+    assert_eq!(
+        verdict(&report, "app", &format!("{base}/secrets/app.env")),
+        "ok:secrets_delivery"
+    );
+    assert_eq!(
+        verdict(&report, "child", &format!("{base}/child/x.env")),
+        "ok:project_local"
+    );
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.path == format!("{base}/child/inc.yaml")
+                && h.written.as_deref() == Some("${PROJECT_BASE_PATH}/child/inc.yaml")
+                && h.allowed),
+        "{:#?}",
+        report.host_paths
+    );
+
+    let tenant = || helper::tenant(&["envinterpout"]);
+    let report = config_as(&client, "envinterpout", tenant()).await;
+    let foreign = "/testpool/hl/apps/db/secrets/x";
+    assert_eq!(verdict(&report, "app", foreign), "floor:foreign_secret");
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.path == foreign
+                && h.written.as_deref() == Some("${PROJECT_BASE_PATH}/secrets/x")),
+        "{:#?}",
+        report.host_paths
+    );
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.rule == "interpolated" && h.detail.as_deref() == Some("INTERP_UNSET unset")),
+        "{:#?}",
+        report.host_paths
+    );
+    let e = compose_run(
+        &client,
+        json!({"project": "envinterpout", "verb": "up", "role": tenant()}),
+    )
+    .await
+    .expect_err("a path resolved into another project's secrets/");
+    let violations = bind_denied(&e);
+    assert!(
+        violations
+            .iter()
+            .any(|(_, _, p, r)| p == foreign && r == "floor:foreign_secret"),
+        "{violations:?}"
+    );
+    assert_eq!(
+        project_containers("envinterpout"),
+        "",
+        "no container created"
+    );
+}
+
 /// `compose.oneshot` judges the service definition as `up` does: for a tenant
 /// with no allowance a bind (`/etc`, the project's own `secrets/`) and a
 /// capability are `bind_denied`, and no container is created; with a `binds`

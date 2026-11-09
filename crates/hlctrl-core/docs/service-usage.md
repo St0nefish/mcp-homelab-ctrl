@@ -111,7 +111,9 @@ Bind mounts, `volumes` with bind `driver_opts`, existing bind-backed volumes, bu
 contexts, `device`, `env_file`, `secrets:` and `configs:` sources, `include`, `extends`
 and `label_file` are all checked as host paths. The check runs on `up`, `rebuild`, `start` and `restart`
 and a lighter pre-check runs on every compose verb. Relative paths resolve against the
-project directory.
+project directory. A path written with variables (`${PROJECT_BASE_PATH}/x.env`) is
+judged as the path it resolves to, by the same rules as that path written out (see
+**env-and-interpolation**).
 
 In scope for every caller (the report's `rule` names it):
 
@@ -175,7 +177,7 @@ Everything else is **out of the project's scope**:
 | A writable mount that is, or contains, a file compose reads: a compose file, `.env`, an `include:`d or `extends:` file, an `env_file:` or `label_file:` (`./config` writable with `env_file: ./config/app.env`) | `writable_contains_compose_file` | admitted | Refused, whatever the tenant holds: compose reads those files again for the operation after the check, so a container must not be able to change them. Neither the baseline nor an allowance (`secret_mounts` included) admits it. Keep them in a directory no service writes, or make the mount `:ro`. |
 | A writable mount whose source contains another mount's source, `secrets:` or `configs:` file (`./data` writable beside `./data/conf:/etc/app:ro`, in any service) | `writable_contains_mount` | admitted | Refused: docker mounts each source by path again at every start, so a container writing above another source could swap it. Mount sibling directories, or make the outer mount `:ro`. Two services mounting the same directory is fine. A `binds` entry with `secret_mounts` lifts it; the baseline never does. |
 | A symlink anywhere in a mount source, `env_file`, `include`, compose file or `.env` | `symlink` | admitted | Refused whatever the grant holds: name the real path. |
-| `$` in an `env_file`, `include` or `extends` path | `interpolated` | admitted | Refused whatever the grant holds: paths that feed the check cannot depend on variables. |
+| A variable in an `env_file`, `label_file`, `include` or `extends` path that the check cannot resolve from the project's `.env` (unset, a form other than `${VAR}`, `$VAR`, `${VAR:-default}` or `${VAR-default}`, a variable compose takes from its own environment, or a value that is not plain); the report's `detail` names why (`PROJECT_BASE_PATH unset`) | `interpolated` | admitted | Refused whatever the grant holds: a path that feeds the check must be known before compose runs. Set the variable in the project's own `.env` as a plain value, or write the path literally (see **env-and-interpolation**). |
 | A compose file or `.env` that exists but is a directory or special file; an `env_file`, `secrets:` or `configs:` file in `secrets/` that is not a regular file | `not_regular_file` | admitted | Refused whatever the grant holds: point it at a regular file. An optional `env_file` (`required: false`) that does not exist is skipped, not refused. |
 | A mount source, `env_file`, `include` or similar path that is empty, contains NUL, or is `~user` (a `~` not followed by `/` or the end) | `invalid_path` | **refused (every caller)** | Refused. Write an absolute or `./` path. A bare `~` or `~/x` resolves to `/root` and is then judged like any other path. |
 
@@ -448,6 +450,34 @@ name, judged here.
   (`${VAR:-default}`).
 - `env_file` content is container environment only; it is not available for `${...}`
   substitution.
+- **Absolute paths through `.env`.** Writing every path as `${PROJECT_BASE_PATH}/...`,
+  with `PROJECT_BASE_PATH=/abs/project/dir` in the project's own `.env`, works for
+  every caller. Bind mounts, `secrets:` and `configs:` sources are judged as compose
+  renders them. The paths compose reads before it renders (`env_file`, `label_file`,
+  `include` with its `project_directory` and `env_file`, `extends.file`) are resolved
+  by the check itself, the way compose resolves them:
+  - Values come only from the project's `.env` in the project directory. An `include`d
+    file takes the including file's values first, then its own `env_file` (or the
+    `.env` of its project directory) for variables the including file does not set.
+    `${PROJECT_BASE_PATH}` in an included file is therefore the including project's
+    directory.
+  - Supported forms: `${VAR}`, `$VAR`, `${VAR:-default}`, `${VAR-default}`, and `$$`
+    for a literal `$`. Anything else (`${VAR:?msg}`, `${VAR:+x}`, a `$` inside a
+    default, an unset variable with no default) is `interpolated`.
+  - The value must be plain: `NAME=/path`, `NAME='/path'` or `NAME="/path"`, with no
+    `$`, `\`, inner quote or trailing comment, and set once. `PATH`, `HOME`, `LANG`
+    and any `COMPOSE_*` or `DOCKER_*` name come from compose's own environment and are
+    never resolved from `.env`.
+  - The resolved path is judged exactly as if written literally: the same rules give
+    the same verdict for each role. A variable pointing into another project, its
+    `secrets/` or `/etc` is refused to a tenant by that path's own rule
+    (`floor:other_project`, `floor:foreign_secret`, `not_allowed`), and admitted to an
+    admin as out of scope. A refusal shows both forms:
+    `env_file ${PROJECT_BASE_PATH}/x.env -> /pool/apps/other/x.env (floor:other_project)`;
+    the report's `path` is the resolved path and `written` the path as written.
+  - The resolved path appears in reports and refusals. Keep secret values out of
+    variables used in paths: the output scrub covers values from `secrets/`, not from
+    `.env`.
 - To give a container a secret value, deliver the file (`homelab_secret_wire`: `env_file`
   for an env secret, `secrets:` with a `*_FILE` variable for a whole one). Interpolating
   it from the project's own `secrets/` works and is scrubbed from every output, but puts

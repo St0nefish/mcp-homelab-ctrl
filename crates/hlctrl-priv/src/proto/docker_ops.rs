@@ -1435,6 +1435,16 @@ pub struct HostPathReport {
     /// allowance admits (`allowance:binds`, `allowance:networks`, ...).
     /// Refused: a [`BindRule`] id.
     pub rule: String,
+    /// A path compose reads written with variables (`${VAR}`) that the
+    /// helper resolved from the project's env files: the path as written.
+    /// `path` is then the resolved path, judged as if written so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
+    /// A path whose variables the helper could not resolve: why, naming the
+    /// variable or form (`PROJECT_BASE_PATH unset`). `path` is then as
+    /// written, and the rule `interpolated` for a tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One refusal in a `bind_denied` error's `data.violations` (§4.5).
@@ -1451,6 +1461,33 @@ pub struct BindViolation {
     /// Absent for a refusal no allowance lifts.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub item: Option<crate::baseline::item::Item>,
+    /// As [`HostPathReport::written`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
+    /// As [`HostPathReport::detail`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One line of a `bind_denied` message: `[service <s>: ]<kind> <path>
+/// (<rule>)`, the path as written first when it was resolved
+/// (`env_file ${BASE}/x.env -> /p/x.env (floor:other_project)`), and why it
+/// was not beside the rule (`(interpolated: BASE unset)`).
+impl fmt::Display for BindViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(s) = &self.service {
+            write!(f, "service {s}: ")?;
+        }
+        write!(f, "{} ", self.kind)?;
+        if let Some(w) = &self.written {
+            write!(f, "{w} -> ")?;
+        }
+        write!(f, "{} ({}", self.path, self.rule)?;
+        if let Some(d) = &self.detail {
+            write!(f, ": {d}")?;
+        }
+        f.write_str(")")
+    }
 }
 
 /// A bind-policy refusal (§10.3): the one definition of every rule id a
@@ -1495,7 +1532,8 @@ crate::floor::id_enum! {
         Symlink => "symlink",
         /// A file compose reads that is not a regular file.
         NotRegularFile => "not_regular_file",
-        /// A raw path that still holds `$`.
+        /// A raw path whose variables the helper could not resolve from
+        /// the project's env files.
         Interpolated => "interpolated",
         /// A file compose interpolates from in a `secrets/` directory other
         /// than the project's own: its values are outside the project's

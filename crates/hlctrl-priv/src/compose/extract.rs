@@ -36,6 +36,20 @@ pub struct HostPath {
     /// An `env_file` with `required: false`: compose skips it when it is
     /// missing, so a missing file is not refused.
     pub optional: bool,
+    /// For a raw path written with variables: whether the pre-check resolved
+    /// them ([`super::interp::resolve`]). `None` for a path written without.
+    pub interp: Option<Interp>,
+}
+
+/// A raw path's variables, resolved or not ([`super::interp`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Interp {
+    /// Resolved from the project's env files: the path as written.
+    /// [`HostPath::path`] is the resolved path, judged as if written so.
+    Resolved { written: String },
+    /// Not resolved: why, naming the variable or form. [`HostPath::path`]
+    /// stays as written, and the check refuses it (`interpolated`).
+    Unresolved { why: String },
 }
 
 impl HostPath {
@@ -48,6 +62,33 @@ impl HostPath {
             read_only,
             raw: false,
             optional: false,
+            interp: None,
+        }
+    }
+
+    /// A raw path compose would interpolate that the helper did not resolve:
+    /// it cannot be judged before compose runs (`interpolated`).
+    pub fn uninterpolated(&self) -> bool {
+        match &self.interp {
+            Some(Interp::Resolved { .. }) => false,
+            Some(Interp::Unresolved { .. }) => true,
+            None => self.raw && self.path.contains('$'),
+        }
+    }
+
+    /// The path as written, when it held variables the helper resolved.
+    pub fn written(&self) -> Option<&str> {
+        match &self.interp {
+            Some(Interp::Resolved { written }) => Some(written),
+            _ => None,
+        }
+    }
+
+    /// Why the path's variables were not resolved.
+    pub fn unresolved(&self) -> Option<&str> {
+        match &self.interp {
+            Some(Interp::Unresolved { why }) => Some(why),
+            _ => None,
         }
     }
 }
@@ -1361,6 +1402,21 @@ pub struct RawRef {
     /// relative paths resolve against. `None`: the followed file's own
     /// directory.
     pub follow_base: Option<String>,
+    /// For a followed `include`: the files the included file's variables
+    /// come from beneath the including file's ([`super::interp`]), each as
+    /// written with whether it is optional, and the include's project
+    /// directory as written (`project_directory`, or the directory of its
+    /// first `path`). `None` for anything else.
+    pub include_env: Option<IncludeEnv>,
+}
+
+/// The env files of one `include` entry, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeEnv {
+    /// Its `env_file` list; empty: compose reads `<project_dir>/.env`.
+    pub env_files: Vec<(String, bool)>,
+    /// Its `project_directory`, or the directory of its first `path`.
+    pub project_dir: String,
 }
 
 /// Unwrap compose's YAML tags (`!override`, `!reset`) so the value beneath
@@ -1414,9 +1470,10 @@ fn yaml_paths(v: Option<&Yaml>) -> Vec<(String, bool)> {
 /// `--project-directory .`), the included file's directory or its
 /// `project_directory` for an included one.
 ///
-/// A value holding `$` is interpolated by compose and cannot be judged
-/// before compose runs; it is returned as written with `raw` set, and the
-/// check refuses it. YAML tags are unwrapped ([`untag`]).
+/// Every value is returned as written with `raw` set; one holding `$` is
+/// interpolated by compose, and the caller resolves it
+/// ([`super::interp::resolve`]) or the check refuses it. YAML tags are
+/// unwrapped ([`untag`]).
 ///
 /// # Errors
 ///
@@ -1440,7 +1497,15 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
             path: hp,
             follow,
             follow_base: follow_base.map(str::to_string),
+            include_env: None,
         });
+    };
+    // The directory of an include's first path, as written: compose's
+    // default project directory for it.
+    let dir_of = |p: &str| match p.trim_end_matches('/').rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => ".".to_string(),
     };
 
     for inc in doc
@@ -1450,18 +1515,37 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
         .flatten()
     {
         match inc {
-            Yaml::String(p) => push(
-                &mut out,
-                None,
-                HostPathKind::Include,
-                (p, false),
-                true,
-                None,
-            ),
+            Yaml::String(p) => {
+                push(
+                    &mut out,
+                    None,
+                    HostPathKind::Include,
+                    (p, false),
+                    true,
+                    None,
+                );
+                if let Some(r) = out.last_mut() {
+                    r.include_env = Some(IncludeEnv {
+                        env_files: Vec::new(),
+                        project_dir: dir_of(p),
+                    });
+                }
+            }
             Yaml::Mapping(m) => {
                 let pd = m.get("project_directory").and_then(Yaml::as_str);
-                for (p, _) in yaml_paths(m.get("path")) {
-                    push(&mut out, None, HostPathKind::Include, (&p, false), true, pd);
+                let paths = yaml_paths(m.get("path"));
+                let env = IncludeEnv {
+                    env_files: yaml_paths(m.get("env_file")),
+                    project_dir: pd.map_or_else(
+                        || paths.first().map_or_else(String::new, |(p, _)| dir_of(p)),
+                        str::to_string,
+                    ),
+                };
+                for (p, _) in &paths {
+                    push(&mut out, None, HostPathKind::Include, (p, false), true, pd);
+                    if let Some(r) = out.last_mut() {
+                        r.include_env = Some(env.clone());
+                    }
                 }
                 // Not delivered: compose interpolates the included file
                 // from it.

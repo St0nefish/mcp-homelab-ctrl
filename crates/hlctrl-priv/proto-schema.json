@@ -7207,6 +7207,12 @@
                 "allowed": {
                   "type": "boolean"
                 },
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "kind": {
                   "oneOf": [
                     {
@@ -7297,6 +7303,12 @@
                   "type": "string"
                 },
                 "service": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "written": {
                   "type": [
                     "string",
                     "null"
@@ -7833,6 +7845,12 @@
             "default": [],
             "items": {
               "properties": {
+                "detail": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
                 "item": {
                   "anyOf": [
                     {
@@ -8387,6 +8405,12 @@
                   "type": "string"
                 },
                 "service": {
+                  "type": [
+                    "string",
+                    "null"
+                  ]
+                },
+                "written": {
                   "type": [
                     "string",
                     "null"

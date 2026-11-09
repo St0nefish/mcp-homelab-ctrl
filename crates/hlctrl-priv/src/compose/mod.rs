@@ -3,6 +3,8 @@
 //!
 //! - [`project`] — the enumeration project names resolve against (§10.1).
 //! - [`extract`] — host paths from the rendered config and the raw YAML.
+//! - [`interp`] — the variables in raw paths, resolved from the project's
+//!   env files as compose resolves them.
 //! - [`hostfs`] — walking a host path from `/` without following an
 //!   untrusted symlink.
 //! - [`bind`] — the bind check (§10.3), one function for `compose.run` and
@@ -32,6 +34,7 @@ pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
 pub mod image;
+pub mod interp;
 pub mod judge;
 pub mod keys;
 pub mod project;
@@ -314,7 +317,8 @@ pub fn raw_env_sources(o: &Opened<'_>) -> (Vec<(NormPath, HostPathKind)>, bool) 
         ) {
             continue;
         }
-        if hp.path.contains('$') {
+        // Resolved or not, the rendered config says where compose read it.
+        if hp.interp.is_some() || hp.uninterpolated() {
             interpolated = true;
             continue;
         }
@@ -389,6 +393,13 @@ pub type ReadFile<'a> = dyn FnMut(&NormPath) -> Result<Option<Vec<u8>>, String> 
 /// the project directory (`--project-directory .`), in an included file
 /// against that file's directory or the include's `project_directory`, in
 /// an extended file against its own directory.
+///
+/// A path written with variables is resolved ([`interp::resolve`]) from
+/// the project's `.env` (`<dir>/.env`, read with `read`), and in an included
+/// file from the including file's variables over the include's own env
+/// files, as compose merges them. A followed `include` or `extends` is the
+/// resolved path; one that did not resolve is not followed (the check
+/// refuses it).
 pub fn collect_refs(
     dir: &NormPath,
     start: Vec<(NormPath, Option<Vec<u8>>)>,
@@ -396,15 +407,27 @@ pub fn collect_refs(
 ) -> (Vec<HostPath>, Option<String>) {
     let mut paths = Vec::new();
     let mut yaml_error = None;
-    // (file, content if already known, depth, the base its paths resolve against)
-    let mut queue: Vec<(NormPath, Option<Vec<u8>>, usize, NormPath)> = start
+    let project_env = interp::Env::project(match join(dir, ".env") {
+        Ok(f) => match read(&f) {
+            Ok(Some(b)) => String::from_utf8(b)
+                .map(Some)
+                .map_err(|_| format!("{f} is not UTF-8")),
+            Ok(None) => Ok(None),
+            Err(_) => Err(format!("{f} cannot be read")),
+        },
+        Err(_) => Err("the project's .env has no path".to_string()),
+    });
+    // (file, content if already known, depth, the base its paths resolve
+    // against, the variables it is interpolated with)
+    type Entry = (NormPath, Option<Vec<u8>>, usize, NormPath, interp::Env);
+    let mut queue: Vec<Entry> = start
         .into_iter()
         .rev()
-        .map(|(f, c)| (f, c, 0, dir.clone()))
+        .map(|(f, c)| (f, c, 0, dir.clone(), project_env.clone()))
         .collect();
-    let mut seen: BTreeSet<(NormPath, NormPath)> = BTreeSet::new();
-    while let Some((abs, content, depth, base)) = queue.pop() {
-        if !seen.insert((abs.clone(), base.clone())) {
+    let mut seen: BTreeSet<(NormPath, NormPath, interp::Env)> = BTreeSet::new();
+    while let Some((abs, content, depth, base, env)) = queue.pop() {
+        if !seen.insert((abs.clone(), base.clone(), env.clone())) {
             continue;
         }
         let bytes = match content {
@@ -435,25 +458,88 @@ pub fn collect_refs(
             }
         };
         for r in refs {
+            let mut hp = r.path;
+            interp::resolve(&mut hp, &env);
             if r.follow
                 && depth < FOLLOW_DEPTH
-                && !r.path.path.contains('$')
-                && let Some(target) = bind::lexical(&r.path.path, &base)
+                && !hp.uninterpolated()
+                && let Some(target) = bind::lexical(&hp.path, &base)
                 && target.depth() > dir.depth()
                 && crate::policy::is_at_or_beneath(&target, dir)
             {
                 let next_base = match &r.follow_base {
-                    Some(pd) => bind::lexical(pd, &base),
+                    Some(pd) => interp::substitute(pd, &env)
+                        .ok()
+                        .and_then(|pd| bind::lexical(&pd, &base)),
                     None => target.parent(),
                 };
+                let next_env = match &r.include_env {
+                    Some(inc) => include_env(dir, &base, &env, inc, read),
+                    None => env.clone(),
+                };
                 if let Some(next_base) = next_base {
-                    queue.push((target, None, depth + 1, next_base));
+                    queue.push((target, None, depth + 1, next_base, next_env));
                 }
             }
-            paths.push(r.path);
+            paths.push(hp);
         }
     }
     (paths, yaml_error)
+}
+
+/// The variables of a file `include`d from a file at `base` interpolated
+/// with `parent`: `parent`'s, then the include's env files for what
+/// `parent` does not set (compose's `include`: the including file's
+/// environment merged over the include's `env_file`s, later files winning
+/// among those, or by default its project directory's `.env` when that
+/// exists; `/dev/null` is skipped). An env file outside `dir`, or one the
+/// helper cannot read, leaves what it might set unknown.
+fn include_env(
+    dir: &NormPath,
+    base: &NormPath,
+    parent: &interp::Env,
+    inc: &extract::IncludeEnv,
+    read: &mut ReadFile<'_>,
+) -> interp::Env {
+    use interp::Layer;
+    let mut read_layer = |written: &str, optional: bool| -> Option<Layer> {
+        let unreadable = |why: String| Some(Layer::Unreadable(why));
+        let resolved = match interp::substitute(written, parent) {
+            Ok(p) => p,
+            Err(e) => return unreadable(format!("include env file {written}: {e}")),
+        };
+        if resolved == "/dev/null" {
+            return None;
+        }
+        let Some(abs) = bind::lexical(&resolved, base) else {
+            return unreadable(format!("include env file {resolved} is not a path"));
+        };
+        if !(abs.depth() > dir.depth() && crate::policy::is_at_or_beneath(&abs, dir)) {
+            return unreadable(format!(
+                "include env file {abs} is outside the project directory"
+            ));
+        }
+        match read(&abs) {
+            Ok(Some(b)) => match String::from_utf8(b) {
+                Ok(t) => Some(Layer::Text(t)),
+                Err(_) => unreadable(format!("include env file {abs} is not UTF-8")),
+            },
+            Ok(None) if optional => None,
+            Ok(None) => unreadable(format!("include env file {abs} is missing")),
+            Err(_) => unreadable(format!("include env file {abs} cannot be read")),
+        }
+    };
+    let lower: Vec<Layer> = if inc.env_files.is_empty() {
+        let dotenv = format!("{}/.env", inc.project_dir.trim_end_matches('/'));
+        read_layer(&dotenv, true).into_iter().collect()
+    } else {
+        inc.env_files
+            .iter()
+            .rev()
+            .filter_map(|(f, optional)| read_layer(f, *optional))
+            .collect()
+    };
+    parent.beneath(lower)
 }
 
 /// A private copy of the project's compose files, one replaced by a
@@ -875,6 +961,8 @@ pub fn stale_containers(
                 read_only: false,
                 allowed: false,
                 rule: Fixed::StaleContainer.id().to_string(),
+                written: None,
+                detail: None,
             })
         })
         .collect()
@@ -1578,6 +1666,159 @@ mod tests {
                 "missing {want:?} in {got:#?}"
             );
         }
+    }
+
+    /// Each path's kind, as resolved, and as written when it held variables.
+    fn interpolated(paths: &[HostPath]) -> Vec<(HostPathKind, String, Option<String>)> {
+        paths
+            .iter()
+            .map(|h| (h.kind, h.path.clone(), h.written().map(str::to_string)))
+            .collect()
+    }
+
+    /// The project's `.env` resolves `${PROJECT_BASE_PATH}` in a `-f` file,
+    /// and in an included file the including file's values win over the
+    /// included one's `.env`, which supplies only what the including file
+    /// does not set; an empty value takes the `:-` default. The same project
+    /// rendered by `docker compose config` (v2.39) read exactly these files.
+    #[test]
+    fn an_included_file_takes_the_including_file_s_variables_first() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "PROJECT_BASE_PATH=/p/web\nONLYP=/p/p\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - ${PROJECT_BASE_PATH}/child/compose.yaml\nservices:\n  app:\n    env_file: ${PROJECT_BASE_PATH}/secrets/app.env\n",
+                ),
+                (
+                    "/p/web/child/.env",
+                    "PROJECT_BASE_PATH=/elsewhere\nONLYC=/c\nONLYP=/wrongp\nE=\n",
+                ),
+                (
+                    "/p/web/child/compose.yaml",
+                    "services:\n  child:\n    env_file:\n      - ${PROJECT_BASE_PATH}/child/x.env\n      - ${ONLYC}/c.env\n      - ${ONLYP}/p.env\n      - ${E:-/empty}/e.env\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let s = |x: &str| x.to_string();
+        let w = |x: &str| Some(x.to_string());
+        assert_eq!(
+            interpolated(&paths),
+            [
+                (
+                    HostPathKind::Include,
+                    s("/p/web/child/compose.yaml"),
+                    w("${PROJECT_BASE_PATH}/child/compose.yaml")
+                ),
+                (
+                    HostPathKind::EnvFile,
+                    s("/p/web/secrets/app.env"),
+                    w("${PROJECT_BASE_PATH}/secrets/app.env")
+                ),
+                (
+                    HostPathKind::EnvFile,
+                    s("/p/web/child/x.env"),
+                    w("${PROJECT_BASE_PATH}/child/x.env")
+                ),
+                (HostPathKind::EnvFile, s("/c/c.env"), w("${ONLYC}/c.env")),
+                (HostPathKind::EnvFile, s("/p/p/p.env"), w("${ONLYP}/p.env")),
+                (
+                    HostPathKind::EnvFile,
+                    s("/empty/e.env"),
+                    w("${E:-/empty}/e.env")
+                ),
+            ]
+        );
+    }
+
+    /// An include's own `env_file` list replaces its `.env`: later files
+    /// win among them, and the including file's values over all of them.
+    /// One outside the project directory is not read: what it might set
+    /// stays unresolved, what the including file sets still resolves.
+    #[test]
+    fn an_include_s_env_files_supply_what_the_including_file_does_not_set() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "BASE=/p/web\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - path: inc/a.yml\n    env_file: [inc/one.env, inc/two.env]\n  - path: inc/b.yml\n    env_file: ../outside.env\n",
+                ),
+                ("/p/web/inc/.env", "X=/dotenv\n"),
+                ("/p/web/inc/one.env", "X=/one\nY=/y\nBASE=/wrong\n"),
+                ("/p/web/inc/two.env", "X=/two\n"),
+                (
+                    "/p/web/inc/a.yml",
+                    "services:\n  a:\n    env_file: [\"${X}/x.env\", \"${Y}/y.env\", \"${BASE}/b.env\"]\n",
+                ),
+                (
+                    "/p/web/inc/b.yml",
+                    "services:\n  b:\n    env_file: [\"${BASE}/b.env\", \"${X}/x.env\"]\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let got: Vec<(String, Option<String>)> = paths
+            .iter()
+            .filter(|h| h.kind == HostPathKind::EnvFile)
+            .map(|h| (h.path.clone(), h.unresolved().map(str::to_string)))
+            .collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            [
+                (s("/p/web/b.env"), None),
+                (
+                    s("${X}/x.env"),
+                    Some(s(
+                        "X unknown: include env file /p/outside.env is outside the project directory"
+                    ))
+                ),
+                (s("/two/x.env"), None),
+                (s("/y/y.env"), None),
+                (s("/p/web/b.env"), None),
+            ]
+        );
+    }
+
+    /// A followed `include` or `extends` that does not resolve is not
+    /// followed: the check refuses it (`interpolated`), naming the variable.
+    /// An `extends` file is interpolated with the extending file's values.
+    #[test]
+    fn an_unresolved_include_is_not_followed() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "BASE=/p/web\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - ${MISSING}/inc.yml\nservices:\n  web:\n    extends:\n      file: ${BASE}/ext/base.yml\n      service: base\n",
+                ),
+                (
+                    "/p/web/inc.yml",
+                    "services:\n  i:\n    env_file: never.env\n",
+                ),
+                (
+                    "/p/web/ext/base.yml",
+                    "services:\n  base:\n    env_file: ${BASE}/ext/base.env\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let inc = &paths[0];
+        assert_eq!(inc.kind, HostPathKind::Include);
+        assert!(inc.uninterpolated());
+        assert_eq!(inc.unresolved(), Some("MISSING unset"));
+        assert!(!paths.iter().any(|h| h.path == "never.env"));
+        assert!(
+            paths
+                .iter()
+                .any(|h| h.kind == HostPathKind::EnvFile && h.path == "/p/web/ext/base.env"),
+            "{paths:#?}"
+        );
     }
 
     /// `required: false` edges are kept, apart from the required ones (an
