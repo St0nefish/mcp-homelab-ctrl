@@ -5,6 +5,7 @@
 //! standards:
 //!   enabled: true
 //!   traefik_project: traefik
+//!   gw_priority_label: com.example.gw-priority
 //!   socket_proxy_images: [wollomatic/socket-proxy]
 //!   nodes:
 //!     charlie:
@@ -161,6 +162,11 @@ pub struct StandardsConfig {
     /// The project that owns the reverse-proxy networks (`net-rp-*`),
     /// `net-socket-proxy` and the legacy `net-traefik`.
     pub traefik_project: String,
+    /// The docker label on a network that says the `gw_priority` every
+    /// attachment to it carries (`com.example.gw-priority: "-1"`): a
+    /// deployment's own key. `None`: no network is read for one, and only
+    /// the derived value applies ([`super::gw`]).
+    pub gw_priority_label: Option<String>,
     /// The images (repository, without a tag) that may mount the docker
     /// socket, as the hardened socket proxy.
     pub socket_proxy_images: Vec<String>,
@@ -217,6 +223,8 @@ impl StandardsConfig {
 struct RawSection {
     enabled: bool,
     traefik_project: String,
+    #[serde(default)]
+    gw_priority_label: Option<String>,
     #[serde(default)]
     socket_proxy_images: Vec<String>,
     #[serde(default)]
@@ -301,6 +309,28 @@ struct RawException {
     reason: String,
 }
 
+/// `k` as a docker label key: lower-case letters, digits, `.` and `-`,
+/// starting and ending with a letter or digit, no two separators in a row
+/// (docker's recommended form, which every deployment key follows).
+fn label_key(k: &str) -> Result<String, String> {
+    let ok = k.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && k.ends_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+        && k.chars()
+            .all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || matches!(c, '.' | '-'))
+        && !k.contains("..")
+        && !k.contains("--")
+        && !k.contains(".-")
+        && !k.contains("-.");
+    if ok {
+        Ok(k.to_string())
+    } else {
+        Err(format!(
+            "{SECTION_KEY}: gw_priority_label {k:?} is not a docker label key (lower-case \
+             letters, digits, `.` and `-`, e.g. com.example.gw-priority)"
+        ))
+    }
+}
+
 /// A project name as the section names one: non-empty, no whitespace.
 fn name(what: &str, s: &str) -> Result<String, String> {
     if s.is_empty() || s.chars().any(char::is_whitespace) {
@@ -314,6 +344,11 @@ impl TryFrom<RawSection> for StandardsConfig {
 
     fn try_from(raw: RawSection) -> Result<Self, String> {
         let traefik_project = name("traefik_project", &raw.traefik_project)?;
+        let gw_priority_label = raw
+            .gw_priority_label
+            .as_deref()
+            .map(label_key)
+            .transpose()?;
         let mut socket_proxy_images = Vec::new();
         for i in raw.socket_proxy_images {
             if i.is_empty() || i.contains(['@', ' ']) || super::image_repo(&i) != i {
@@ -423,6 +458,7 @@ impl TryFrom<RawSection> for StandardsConfig {
         Ok(Self {
             enabled: raw.enabled,
             traefik_project,
+            gw_priority_label,
             socket_proxy_images,
             nodes,
             exceptions,
@@ -653,6 +689,28 @@ standards:
                 .unwrap_err()
                 .to_string();
             assert!(e.contains(want), "{text}: {e}");
+        }
+    }
+
+    #[test]
+    fn the_gw_priority_label_is_a_docker_label_key() {
+        let c = StandardsConfig::from_server_yaml(
+            "standards: {enabled: true, traefik_project: t, gw_priority_label: com.example.gw-priority}\n",
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(
+            c.gw_priority_label.as_deref(),
+            Some("com.example.gw-priority")
+        );
+        for bad in ["Tech.x", "a..b", ".a", "a-", "a b", "a_b", "\"\""] {
+            let y = format!(
+                "standards: {{enabled: true, traefik_project: t, gw_priority_label: {bad}}}\n"
+            );
+            let e = StandardsConfig::from_server_yaml(&y)
+                .unwrap_err()
+                .to_string();
+            assert!(e.contains("not a docker label key"), "{bad}: {e}");
         }
     }
 

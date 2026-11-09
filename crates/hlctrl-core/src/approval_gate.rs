@@ -228,22 +228,39 @@ impl<'a> WriteGate<'a> {
     /// # Errors
     ///
     /// A tenant's refusal ([`crate::standards::refusal`]).
-    pub fn standards(
+    pub async fn standards(
         &self,
+        runner: &dyn crate::ssh::SshRunner,
         resolved: &ResolvedFile,
         check: &RenderCheck,
     ) -> Result<Option<StandardsReport>> {
         let Some(project) = resolved.project.as_ref() else {
             return Ok(None);
         };
+        let Some(cfg) = self.standards.filter(|c| c.enabled) else {
+            return Ok(None);
+        };
+        // A network joined as external that does not exist yet is read from
+        // its owner project's declaration.
+        let mut check = check.clone();
+        crate::standards::drift::complete_networks(
+            runner,
+            cfg,
+            &resolved.node,
+            &resolved.host,
+            &resolved.user,
+            project.as_str(),
+            &mut check,
+        )
+        .await;
         let mut report = crate::standards::judge(
-            self.standards,
+            Some(cfg),
             resolved.caller.kind(),
             crate::standards::Target {
                 node: &resolved.node,
                 project: project.as_str(),
             },
-            check,
+            &check,
         )?;
         // A redacted file's lines may hold masked values: no quotes.
         if resolved.redaction.is_some()

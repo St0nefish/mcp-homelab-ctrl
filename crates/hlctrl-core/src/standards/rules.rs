@@ -20,9 +20,13 @@
 use std::net::Ipv4Addr;
 
 use hlctrl_priv::baseline::item::Item;
-use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem, StandardsFile, StandardsSources};
+use hlctrl_priv::proto::docker_ops::{
+    ItemStatus, NamedNetwork, NetworkSpec, RenderItem, StandardsFile, StandardsSources,
+};
 use serde_json::{Map, Value};
 
+use super::GwDetail;
+use super::gw::{self, GwPolicy, GwSource};
 use super::yaml::{self, Node};
 use super::{
     BASE_PATH_VAR, Cidr, Finding, NET_PREFIX, NET_SOCKET_PROXY, NET_TRAEFIK, NodeStandards,
@@ -59,6 +63,9 @@ struct Ctx<'a> {
     project_dir: String,
     raws: Vec<Raw<'a>>,
     render: &'a Value,
+    /// Each network's definition the sources carry (live, or declared by
+    /// its owner project), by docker name.
+    networks: &'a [NamedNetwork],
     items: &'a [RenderItem],
     out: Vec<Finding>,
 }
@@ -84,6 +91,7 @@ pub fn all(
             })
             .collect(),
         render: &sources.render,
+        networks: &sources.networks,
         items,
         out: Vec::new(),
     };
@@ -175,6 +183,8 @@ impl Ctx<'_> {
             message,
             fix,
             excepted: None,
+            kind: super::FindingKind::File,
+            gw: None,
         });
     }
 
@@ -229,6 +239,8 @@ fn base_path_env(ctx: &mut Ctx<'_>) {
         message,
         fix,
         excepted: None,
+        kind: super::FindingKind::File,
+        gw: None,
     });
 }
 
@@ -805,18 +817,9 @@ fn services(ctx: &mut Ctx<'_>) {
             for (key, name) in &names {
                 let att = &joined[key];
                 let loc = at(ctx, &[Key("networks"), Key(key)]);
-                if ctx.node.egress.contains_key(name)
-                    && att.get("gw_priority").and_then(Value::as_i64) != Some(-1)
-                {
-                    ctx.push(
-                        Rule::EgressAttach,
-                        s,
-                        loc,
-                        format!(
-                            "service {svc} joins egress network {name} without gw_priority: -1"
-                        ),
-                        format!("attach in mapping form: `{key}: {{gw_priority: -1}}`"),
-                    );
+                // The implicit default network is the finding above.
+                if !(key == "default" && !default_named) {
+                    gw_attachment(ctx, svc, key, name, att, &joined);
                 }
                 if let Some(ip) = att.get("ipv4_address").and_then(Value::as_str) {
                     let driver = nets
@@ -846,6 +849,200 @@ fn services(ctx: &mut Ctx<'_>) {
         reverse_proxy(ctx, svc, def, &names, &nets);
         socket(ctx, svc, def);
         image(ctx, svc, def);
+    }
+}
+
+// ---- gw_priority -------------------------------------------------------------
+
+/// The definition of the render's network `key` (docker name `name`): the
+/// live network when the sources carry it (the helper's read, or the owner
+/// project's declaration the server added), else this project's own
+/// declaration when it is not external. `None`: nothing says.
+fn network_spec(ctx: &Ctx<'_>, key: &str, name: &str) -> Option<NetworkSpec> {
+    if let Some(n) = ctx.networks.iter().find(|n| n.name == name) {
+        return Some(n.spec.clone());
+    }
+    let def = ctx.render_networks()?.get(key)?;
+    (!bool_at(def, "external")).then(|| gw::spec_from_render(def))
+}
+
+/// What attachments to the render's network `key` must carry.
+fn gw_policy(ctx: &Ctx<'_>, key: &str, name: &str) -> Option<GwPolicy> {
+    network_spec(ctx, key, name)
+        .map(|spec| gw::expected_gw_priority(ctx.cfg.gw_priority_label.as_deref(), &spec))
+}
+
+/// The leading whitespace of line `line` of raw file `file`.
+fn indent_of(ctx: &Ctx<'_>, file: usize, line: usize) -> String {
+    yaml::source_line(&ctx.raws[file].file.text, line)
+        .map(|l| l.chars().take_while(|c| *c == ' ').collect())
+        .unwrap_or_default()
+}
+
+/// The raw `services.<svc>` mapping and its file, the first file that has it.
+fn raw_service<'a>(ctx: &'a Ctx<'_>, svc: &str) -> Option<(usize, &'a Node)> {
+    ctx.raws.iter().enumerate().find_map(|(i, r)| {
+        r.root
+            .as_ref()
+            .and_then(|n| n.get("services"))
+            .and_then(|n| n.get(svc))
+            .map(|n| (i, n))
+    })
+}
+
+/// `networks:` of a service rewritten in the map form, at indentation
+/// `base`: every network it lists, each one that expects a `gw_priority`
+/// with it.
+fn map_form(ctx: &Ctx<'_>, base: &str, joined: &Map<String, Value>) -> String {
+    let mut out = format!("{base}networks:\n");
+    for key in joined.keys() {
+        out.push_str(&format!("{base}  {key}:\n"));
+        let name = ctx.net_name(key);
+        if let Some(GwPolicy::Expect { value, .. }) = gw_policy(ctx, key, &name) {
+            out.push_str(&format!("{base}    gw_priority: {value}\n"));
+        }
+    }
+    out
+}
+
+/// Rule `gw_priority` for `svc`'s attachment to the render's network `key`
+/// (docker name `name`, rendered attachment `att`; `joined` every network
+/// the service joins), and rule `gw_priority_label` once per network.
+fn gw_attachment(
+    ctx: &mut Ctx<'_>,
+    svc: &str,
+    key: &str,
+    name: &str,
+    att: &Value,
+    joined: &Map<String, Value>,
+) {
+    let (value, source) = match gw_policy(ctx, key, name) {
+        Some(GwPolicy::Expect { value, source }) => (value, source),
+        Some(GwPolicy::BadLabel { key: label, value }) => {
+            let already = ctx.out.iter().any(|f| {
+                f.rule == Rule::GwPriorityLabel && f.gw.as_ref().is_some_and(|g| g.network == name)
+            });
+            if !already {
+                let loc = ctx.locate(&[Key("networks"), Key(key)]);
+                ctx.push(
+                    Rule::GwPriorityLabel,
+                    None,
+                    loc,
+                    format!(
+                        "network {name}'s label {label}={value:?} is not an integer, so the \
+                         gw_priority its attachments need is unknown"
+                    ),
+                    format!(
+                        "set {label} to an integer (e.g. \"-1\") where {name} is declared \
+                         (its owner project), and recreate the network"
+                    ),
+                );
+                if let Some(f) = ctx.out.last_mut() {
+                    f.gw = Some(GwDetail {
+                        network: name.to_string(),
+                        expected: None,
+                        source: Some(GwSource::Label),
+                        actual: None,
+                        container: None,
+                        yaml: None,
+                    });
+                }
+            }
+            return;
+        }
+        Some(GwPolicy::Unchecked) | None => return,
+    };
+    let actual = att.get("gw_priority").and_then(Value::as_i64);
+    if actual == Some(value) {
+        return;
+    }
+    let why = match source {
+        GwSource::Label => format!(
+            "from {name}'s label {}",
+            ctx.cfg.gw_priority_label.as_deref().unwrap_or_default()
+        ),
+        GwSource::Derived => format!(
+            "derived: {name} is a non-internal bridge network with no {} label; labelling it \
+             makes the value explicit",
+            ctx.cfg
+                .gw_priority_label
+                .as_deref()
+                .unwrap_or("gw_priority")
+        ),
+    };
+    let message = match actual {
+        None => format!("service {svc} joins {name} without gw_priority (expected {value}, {why})"),
+        Some(a) => {
+            format!("service {svc} joins {name} with gw_priority {a} (expected {value}, {why})")
+        }
+    };
+    // Where the line goes: the raw attachment, in the form it is written.
+    let raw = raw_service(ctx, svc).and_then(|(file, s)| {
+        let entry = s.entry("networks")?;
+        Some((file, entry.line, entry.value.clone()))
+    });
+    let (loc, fix, yaml) = match raw {
+        Some((file, nets_line, Node::Map { entries, line }))
+            if line != nets_line && entries.iter().any(|e| e.key == key) =>
+        {
+            let e = entries.iter().find(|e| e.key == key).unwrap_or(&entries[0]);
+            let child = e
+                .value
+                .entries()
+                .first()
+                .map(|c| indent_of(ctx, file, c.line))
+                .filter(|c| !c.is_empty())
+                .unwrap_or_else(|| format!("{}  ", indent_of(ctx, file, e.line)));
+            let text = format!("{child}gw_priority: {value}");
+            match e.value.entry("gw_priority") {
+                Some(g) => (
+                    Some(Loc { file, line: g.line }),
+                    format!("set it under `{key}:`: `{}`", text.trim_start()),
+                    text,
+                ),
+                None => (
+                    Some(Loc { file, line: e.line }),
+                    format!(
+                        "add `{}` under `{key}:` (line {}), indented as `{text}`",
+                        text.trim_start(),
+                        e.line
+                    ),
+                    text,
+                ),
+            }
+        }
+        Some((file, nets_line, _)) => {
+            // The list form (`networks: [a, b]` or `- a`) and the flow
+            // mapping cannot carry it: the map form can.
+            let base = indent_of(ctx, file, nets_line);
+            (
+                Some(Loc {
+                    file,
+                    line: nets_line,
+                }),
+                format!(
+                    "convert the service's networks to the map form and give `{key}:` \
+                     `gw_priority: {value}` (see yaml)"
+                ),
+                map_form(ctx, &base, joined),
+            )
+        }
+        None => (
+            ctx.locate(&[Key("services"), Key(svc)]),
+            format!("attach to {key} in the map form with `gw_priority: {value}`"),
+            format!("{key}:\n  gw_priority: {value}"),
+        ),
+    };
+    ctx.push(Rule::GwPriority, Some(svc), loc, message, fix);
+    if let Some(f) = ctx.out.last_mut() {
+        f.gw = Some(GwDetail {
+            network: name.to_string(),
+            expected: Some(value),
+            source: Some(source),
+            actual,
+            container: None,
+            yaml: Some(yaml),
+        });
     }
 }
 
