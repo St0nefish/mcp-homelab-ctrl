@@ -1,0 +1,547 @@
+//! What depends on a project: the preflight of a teardown or a rename.
+//!
+//! Every source is read through the node's helper, admin reads only:
+//!
+//! - `host_reference`: lines of the node's own configuration naming the
+//!   project directory (`host.ref_scan`: systemd units and the scripts they
+//!   run, cron, `/usr/local/{bin,sbin}`, `authorized_keys.d`);
+//! - `sanoid_section`: the `sanoid.conf` sections at or under the
+//!   project's dataset (`sanoid.get`; the ref scan's needles are paths, and
+//!   a section names a dataset);
+//! - `foreign_attachment`: containers of other projects attached to the
+//!   project's networks now (`docker.networks`, `docker.container_labels`);
+//! - `external_network_consumer`: other projects whose raw compose files
+//!   join one of its networks as `external` (`compose.config`'s standards
+//!   sources, at most four projects at a time);
+//! - `bind_into_project`: other projects whose render binds a path under
+//!   its directory (`compose.config` render items);
+//! - `named_volume`: volumes labelled with the project (`docker.volumes`):
+//!   compose `down` keeps them;
+//! - `policy_entry`: `fs.allow_paths`, `fs.block_paths`, `allow_datasets`,
+//!   `block_datasets` entries naming the directory or the dataset
+//!   (`meta.policy_get`): the policy is the config repo's, so these are
+//!   always left for the owner.
+//!
+//! What no helper can see (grants naming the project, `server.yaml`
+//! exceptions, kopia policies, app-level allowlists of a pinned address)
+//! is reported as not checked.
+
+use std::collections::{BTreeMap, BTreeSet};
+
+use futures::stream::{self, StreamExt};
+use hlctrl_priv::baseline::item::Item;
+use hlctrl_priv::proto::docker_ops::{LabelKeys, WellKnownLabel};
+use hlctrl_priv::proto::host_ops::{Needle, NeedlePath, Needles, RefScope, Scopes};
+use hlctrl_priv::proto::ops::{MetaPolicyGet, NoParams};
+use hlctrl_priv::proto::role::Role;
+use hlctrl_priv::proto::types::ProjectName;
+use hlctrl_priv::proto::zfs_ops::Dataset;
+use serde_yaml_ng::Value as Yaml;
+
+use super::Dependent;
+use super::ctx::LifecycleCtx;
+use crate::error::{HlError, Result};
+
+/// The project a scan is about.
+#[derive(Debug, Clone)]
+pub struct Subject<'a> {
+    pub node: &'a str,
+    pub project: &'a ProjectName,
+    /// The project directory, absolute.
+    pub dir: &'a str,
+    /// The project's dataset, when it has one.
+    pub dataset: Option<&'a str>,
+    /// The docker names of the project's own networks.
+    pub networks: &'a [String],
+}
+
+/// At most this many projects are rendered at once.
+const RENDER_PARALLEL: usize = 4;
+
+/// What the scan could not check, said in the journal's warnings.
+pub const NOT_CHECKED: &str = "not checked (no node holds them): grants naming the project, \
+     server.yaml standards exceptions, kopia policies on its path, application allowlists of \
+     a pinned address";
+
+/// Every dependent of `s`, each with a stable id (`ref-1`, ...).
+///
+/// # Errors
+///
+/// A helper read that failed (the ref scan, the network listing, the
+/// policy); a project that does not render is skipped, not an error.
+pub async fn dependents(ctx: &LifecycleCtx<'_>, s: &Subject<'_>) -> Result<Vec<Dependent>> {
+    let client = ctx.client(s.node)?;
+    let mut out: Vec<Dependent> = Vec::new();
+    let mut push = |kind: &str, where_: String, line: Option<u32>, text: String, fixable: bool| {
+        let id = format!("ref-{}", out.len() + 1);
+        out.push(Dependent {
+            kind: kind.to_string(),
+            where_,
+            line,
+            text,
+            id,
+            fixable,
+        });
+    };
+
+    // Host configuration.
+    let needles = Needles::new(vec![Needle::Path(NeedlePath::parse(s.dir).map_err(
+        |e| HlError::InvalidInput {
+            message: e.to_string(),
+        },
+    )?)])
+    .map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let scopes = Scopes::new(vec![
+        RefScope::SystemdUnits,
+        RefScope::UnitExecTargets,
+        RefScope::SystemdNetwork,
+        RefScope::Cron,
+        RefScope::LocalBin,
+        RefScope::SshAuthorizedKeys,
+    ])
+    .map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let refs = client.host_ref_scan(needles, scopes, &Role::Admin).await?;
+    for m in refs.matches {
+        let fixable = m.managed.is_none();
+        push("host_reference", m.path, Some(m.line), m.text, fixable);
+    }
+
+    // sanoid.
+    if let Some(ds) = s.dataset {
+        for name in sanoid_sections(ctx, s.node, ds).await? {
+            push("sanoid_section", "sanoid.conf".into(), None, name, false);
+        }
+    }
+
+    // Networks: who is attached now.
+    if !s.networks.is_empty() {
+        let nets = client.docker_networks(&Role::Admin).await?;
+        let keys = LabelKeys::new(vec![WellKnownLabel::ComposeProject]).map_err(|e| {
+            HlError::InvalidInput {
+                message: e.to_string(),
+            }
+        })?;
+        let labels = client
+            .docker_container_labels(keys, None, true, &Role::Admin)
+            .await?;
+        let owner: BTreeMap<String, String> = labels
+            .containers
+            .into_iter()
+            .map(|c| {
+                let p = c
+                    .values
+                    .get(WellKnownLabel::ComposeProject.as_str())
+                    .cloned()
+                    .unwrap_or_default();
+                (c.container, p)
+            })
+            .collect();
+        for n in nets
+            .networks
+            .iter()
+            .filter(|n| s.networks.contains(&n.name))
+        {
+            for m in &n.members {
+                let p = owner.get(&m.container).map_or("", String::as_str);
+                if p != s.project.as_str() {
+                    push(
+                        "foreign_attachment",
+                        n.name.clone(),
+                        None,
+                        format!("container {} (project {})", m.container, nonempty(p)),
+                        false,
+                    );
+                }
+            }
+        }
+    }
+
+    // Volumes compose down keeps.
+    for v in client
+        .docker_volumes(s.project, &Role::Admin)
+        .await?
+        .volumes
+    {
+        push(
+            "named_volume",
+            v.name,
+            None,
+            format!("driver {}", v.driver),
+            false,
+        );
+    }
+
+    // Other projects' compose files.
+    for (kind, where_, line, text) in other_projects(ctx, s).await? {
+        push(&kind, where_, line, text, kind == "bind_into_project");
+    }
+
+    // The node's policy.
+    let pol = client.call::<MetaPolicyGet>(&NoParams {}).await?;
+    let under = |entry: &str, base: &str| {
+        let e = entry.trim_end_matches("/**").trim_end_matches('/');
+        e == base || e.starts_with(&format!("{base}/"))
+    };
+    for (key, entries, base) in [
+        ("fs.allow_paths", &pol.fs.allow_paths, Some(s.dir)),
+        ("fs.block_paths", &pol.fs.block_paths, Some(s.dir)),
+        ("fs.allow_datasets", &pol.fs.allow_datasets, s.dataset),
+        ("fs.block_datasets", &pol.fs.block_datasets, s.dataset),
+    ] {
+        let Some(base) = base else { continue };
+        for e in entries.iter().filter(|e| under(e, base)) {
+            push(
+                "policy_entry",
+                format!("nodes/{}/policy.yaml", s.node),
+                None,
+                format!("{key}: {e}"),
+                false,
+            );
+        }
+    }
+    Ok(out)
+}
+
+fn nonempty(s: &str) -> &str {
+    if s.is_empty() { "none" } else { s }
+}
+
+/// The `sanoid.conf` sections at or under `dataset` on `node`; none when
+/// the node has no sanoid section in its policy or generates the file
+/// (NixOS).
+///
+/// # Errors
+///
+/// A read that failed for any other reason.
+pub async fn sanoid_sections(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    dataset: &str,
+) -> Result<Vec<String>> {
+    let ds = Dataset::parse(dataset).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let zfs = ctx.zfs(node, "project.scan").await?;
+    let got = match zfs.sanoid_get(&ds).await {
+        Ok(g) => g,
+        Err(HlError::Denied { .. }) => return Ok(Vec::new()),
+        Err(HlError::Helper { error, .. })
+            if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable =>
+        {
+            return Ok(Vec::new());
+        }
+        Err(e) => return Err(e),
+    };
+    let prefix = format!("{dataset}/");
+    Ok(got
+        .sections
+        .into_iter()
+        .map(|s| s.name)
+        .filter(|n| n == dataset || n.starts_with(&prefix))
+        .collect())
+}
+
+/// `(kind, file, line, text)` of every other project on the node that
+/// joins one of `s`'s networks as external, or binds a path under its
+/// directory.
+async fn other_projects(
+    ctx: &LifecycleCtx<'_>,
+    s: &Subject<'_>,
+) -> Result<Vec<(String, String, Option<u32>, String)>> {
+    let roots =
+        crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, s.node).await?;
+    let entry = ctx.entry(s.node)?;
+    let host = entry.ssh_host.clone();
+    let user = ctx.cfg.deploy_user.clone();
+    let others: Vec<ProjectName> = roots
+        .keys()
+        .filter(|p| p.as_str() != s.project.as_str())
+        .filter_map(|p| ProjectName::parse(p).ok())
+        .collect();
+    let nets: BTreeSet<&str> = s.networks.iter().map(String::as_str).collect();
+    let dir_prefix = format!("{}/", s.dir);
+    let found = stream::iter(others)
+        .map(|p| {
+            let host = host.clone();
+            let user = user.clone();
+            async move {
+                let check = crate::files::validate::dry_run(
+                    ctx.runner.as_ref(),
+                    &host,
+                    &user,
+                    &p,
+                    Role::Admin,
+                    None,
+                )
+                .await;
+                (p, check)
+            }
+        })
+        .buffer_unordered(RENDER_PARALLEL)
+        .collect::<Vec<_>>()
+        .await;
+    let mut out = Vec::new();
+    for (p, check) in found {
+        // A project that does not render is not this scan's to judge.
+        let Ok(check) = check else { continue };
+        for item in &check.items {
+            if let Item::Bind { source, .. } = &item.item
+                && (source == s.dir || source.starts_with(&dir_prefix))
+            {
+                out.push((
+                    "bind_into_project".to_string(),
+                    format!("project {p}"),
+                    None,
+                    format!(
+                        "service {} binds {source}",
+                        item.service.as_deref().unwrap_or("-")
+                    ),
+                ));
+            }
+        }
+        let Some(src) = &check.standards else {
+            continue;
+        };
+        for f in &src.files {
+            for (line, name) in external_joins(&f.text) {
+                if nets.contains(name.as_str()) {
+                    out.push((
+                        "external_network_consumer".to_string(),
+                        f.path.clone(),
+                        line,
+                        format!("project {p} joins {name} as external"),
+                    ));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
+/// The networks a compose file declares `external` (by `name:`, else by
+/// key), each with the line of its key when it can be placed.
+pub fn external_joins(text: &str) -> Vec<(Option<u32>, String)> {
+    let Ok(doc) = serde_yaml_ng::from_str::<Yaml>(text) else {
+        return Vec::new();
+    };
+    let Some(nets) = doc.get("networks").and_then(Yaml::as_mapping) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for (k, v) in nets {
+        let Some(key) = k.as_str() else { continue };
+        if v.get("external").and_then(Yaml::as_bool) != Some(true) {
+            continue;
+        }
+        let name = v
+            .get("name")
+            .and_then(Yaml::as_str)
+            .unwrap_or(key)
+            .to_string();
+        let line = text
+            .lines()
+            .position(|l| l.trim_start().starts_with(&format!("{key}:")))
+            .and_then(|i| u32::try_from(i + 1).ok());
+        out.push((line, name));
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn external_joins_name_the_docker_network_and_its_line() {
+        let text = "services: {}\nnetworks:\n  rp:\n    name: net-rp-foo\n    external: true\n  net-foo:\n    external: true\n  own:\n    name: net-own\n";
+        assert_eq!(
+            external_joins(text),
+            vec![
+                (Some(3), "net-rp-foo".to_string()),
+                (Some(6), "net-foo".to_string())
+            ]
+        );
+        assert!(external_joins("[").is_empty());
+    }
+}
+
+#[cfg(test)]
+mod scan_tests {
+    #![allow(clippy::unwrap_used)]
+
+    use std::collections::BTreeMap;
+
+    use hlctrl_priv::baseline::item::Item;
+    use hlctrl_priv::policy::schema::FsSection;
+    use hlctrl_priv::proto::docker_ops::{
+        ComposeDiscover, ConfigReport, DiscoverResult, DiscoveredProject, ItemStatus,
+        NetworkMember, NetworkRow, ProjectSource, RenderItem, StandardsFile, StandardsSources,
+    };
+    use hlctrl_priv::proto::host_ops::{Managed, RefMatch, RefScanResult};
+    use hlctrl_priv::proto::sanoid_ops::{SanoidGet, SanoidGetResult};
+    use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+
+    use super::*;
+    use crate::lifecycle::testing::Parts;
+    use crate::priv_client::testing::{FakeHelper, policy};
+
+    fn helper() -> FakeHelper {
+        let h = FakeHelper::new();
+        h.with_policy(policy(
+            &[("apps", "/srv", true)],
+            FsSection {
+                allow_paths: vec!["/srv/**".into(), "/srv/foo/data/**".into()],
+                allow_datasets: vec!["tank/apps/foo".into()],
+                ..Default::default()
+            },
+        ));
+        h.with_ref_scan(RefScanResult {
+            matches: vec![
+                RefMatch {
+                    scope: RefScope::SystemdUnits,
+                    path: "/etc/systemd/system/drip.service".into(),
+                    line: 3,
+                    text: "ExecStart=/srv/foo/run".into(),
+                    needles: vec![0],
+                    managed: None,
+                },
+                RefMatch {
+                    scope: RefScope::SystemdUnits,
+                    path: "/etc/systemd/system/nix.service".into(),
+                    line: 1,
+                    text: "/srv/foo".into(),
+                    needles: vec![0],
+                    managed: Some(Managed::Nix),
+                },
+            ],
+            ..RefScanResult::default()
+        });
+        h.on::<SanoidGet, _>(|_| {
+            Ok(
+                serde_json::from_value::<SanoidGetResult>(serde_json::json!({
+                    "sha256": "0".repeat(64),
+                    "sections": [
+                        {"name": "tank/apps/foo", "keys": []},
+                        {"name": "tank/apps/foobar", "keys": []},
+                    ],
+                    "templates": [],
+                }))
+                .unwrap(),
+            )
+        });
+        h.with_networks(vec![NetworkRow {
+            name: "net-foo".into(),
+            members: vec![
+                NetworkMember {
+                    container: "foo-app-1".into(),
+                    ipv4: None,
+                },
+                NetworkMember {
+                    container: "bar-app-1".into(),
+                    ipv4: None,
+                },
+            ],
+            ..NetworkRow::default()
+        }]);
+        let label = |p: &str| BTreeMap::from([(WellKnownLabel::ComposeProject, p.to_string())]);
+        h.with_container_labels(vec![
+            ("foo-app-1".into(), label("foo")),
+            ("bar-app-1".into(), label("bar")),
+        ]);
+        h.with_volumes(&[("foo", "foo_db")]);
+        h.on::<ComposeDiscover, _>(|_| {
+            let proj = |n: &str| DiscoveredProject {
+                project: ProjectName::parse(n).unwrap(),
+                root: RootName::parse("apps").unwrap(),
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse(n).unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: ProjectSource::Probe,
+            };
+            Ok(DiscoverResult {
+                projects: vec![proj("foo"), proj("bar")],
+                skipped: vec![],
+            })
+        });
+        h.with_config_report(ConfigReport {
+            ok: true,
+            items: vec![RenderItem {
+                service: Some("app".into()),
+                item: Item::Bind {
+                    source: "/srv/foo/data".into(),
+                    rw: false,
+                },
+                elevated: false,
+                rule: "bind:outside_project".into(),
+                status: ItemStatus::New,
+            }],
+            standards: Some(StandardsSources {
+                project_dir: "/srv/bar".into(),
+                files: vec![StandardsFile {
+                    path: "/srv/bar/compose.yaml".into(),
+                    text: "services: {}\nnetworks:\n  net-foo:\n    external: true\n".into(),
+                    ..StandardsFile::default()
+                }],
+                render: serde_json::Value::Null,
+                omitted: vec![],
+            }),
+            ..ConfigReport::default()
+        });
+        h
+    }
+
+    #[tokio::test]
+    async fn dependents_come_from_every_source() {
+        let parts = Parts::new(helper());
+        let ctx = parts.ctx();
+        let foo = ProjectName::parse("foo").unwrap();
+        let nets = vec!["net-foo".to_string()];
+        let deps = dependents(
+            &ctx,
+            &Subject {
+                node: "box4",
+                project: &foo,
+                dir: "/srv/foo",
+                dataset: Some("tank/apps/foo"),
+                networks: &nets,
+            },
+        )
+        .await
+        .unwrap();
+        let kinds: Vec<(&str, &str, bool)> = deps
+            .iter()
+            .map(|d| (d.kind.as_str(), d.text.as_str(), d.fixable))
+            .collect();
+        assert_eq!(
+            kinds,
+            vec![
+                ("host_reference", "ExecStart=/srv/foo/run", true),
+                ("host_reference", "/srv/foo", false),
+                ("sanoid_section", "tank/apps/foo", false),
+                (
+                    "foreign_attachment",
+                    "container bar-app-1 (project bar)",
+                    false
+                ),
+                ("named_volume", "driver local", false),
+                ("bind_into_project", "service app binds /srv/foo/data", true),
+                (
+                    "external_network_consumer",
+                    "project bar joins net-foo as external",
+                    false
+                ),
+                ("policy_entry", "fs.allow_paths: /srv/foo/data/**", false),
+                ("policy_entry", "fs.allow_datasets: tank/apps/foo", false),
+            ]
+        );
+        assert_eq!(deps[0].id, "ref-1");
+        assert_eq!(deps[6].line, Some(3));
+    }
+}

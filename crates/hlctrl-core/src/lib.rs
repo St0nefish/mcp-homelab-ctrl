@@ -31,6 +31,7 @@ pub mod helper_update;
 pub mod hints;
 pub mod infra_issue;
 pub mod inspect;
+pub mod lifecycle;
 pub mod logs;
 pub mod loki;
 pub mod node_ops;

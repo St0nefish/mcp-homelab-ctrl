@@ -1,0 +1,474 @@
+//! Project lifecycles: create, teardown, rename and route a compose project,
+//! and read a node's drift. Shared by the MCP tools (`homelab_project_*`,
+//! `homelab_drift`) and their `hlctrl` twins.
+//!
+//! Every lifecycle is plan-then-execute:
+//!
+//! - **plan** (`plan_*`) does every read and dry run, including every check
+//!   that could stop the run. A refusal at plan time changes nothing. The
+//!   plan lists its steps ([`PlannedStep`]) for the one approval prompt
+//!   ([`judge::LifecycleJudge`]).
+//! - **execute** runs the steps in order through a [`Run`], which keeps the
+//!   step journal: each step ends `done`, `skipped` (already in place, with
+//!   why), `failed` or `not_run`. The run stops at the first failure; a
+//!   reversible step undone after it is `compensated`. Every step checks its
+//!   own end state first, so re-running the same call finishes a partial
+//!   run.
+//!
+//! A partial run is [`HlError::Lifecycle`]: the whole [`Journal`] with the
+//! typed cause of the step that failed, never just a sentence. Its code is
+//! `lifecycle_incomplete`.
+//!
+//! Modules: [`compose_step`] (the compose verbs, which live in
+//! `hlctrl-compose`), [`judge`] (the approval), [`scan`] (what depends on a
+//! project), [`rp`] (the traefik network edit), and one per lifecycle.
+
+pub mod compose_step;
+pub mod ctx;
+pub mod judge;
+pub mod scan;
+#[cfg(test)]
+pub(crate) mod testing;
+
+use std::future::Future;
+
+use serde::Serialize;
+use serde_json::{Value, json};
+
+use crate::error::{HlError, Result};
+
+/// Which lifecycle a journal is of.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Lifecycle {
+    Create,
+    Teardown,
+    Rename,
+    Route,
+}
+
+impl Lifecycle {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Lifecycle::Create => "create",
+            Lifecycle::Teardown => "teardown",
+            Lifecycle::Rename => "rename",
+            Lifecycle::Route => "route",
+        }
+    }
+
+    /// The changelog and lock-holder op (`project.create`, ...).
+    pub const fn op(self) -> &'static str {
+        match self {
+            Lifecycle::Create => "project.create",
+            Lifecycle::Teardown => "project.teardown",
+            Lifecycle::Rename => "project.rename",
+            Lifecycle::Route => "project.route",
+        }
+    }
+}
+
+/// How a step ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StepStatus {
+    Done,
+    /// Already in place, or not needed: `detail.why` says which.
+    Skipped,
+    Failed,
+    /// A step after the one that failed, or of a plan that was not run.
+    NotRun,
+    /// Done, then undone after a later step failed.
+    Compensated,
+}
+
+/// How a lifecycle call ended.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Outcome {
+    /// A preflight: nothing ran.
+    Planned,
+    Complete,
+    /// A step failed: the journal says what ran.
+    Partial,
+}
+
+/// One step of a plan: its stable id and what it does, in words the
+/// approval prompt shows. The words hold only stable names (datasets,
+/// networks, paths, services), never counts or sizes, so a replayed
+/// approval digests the same.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct PlannedStep {
+    pub id: String,
+    pub action: String,
+}
+
+impl PlannedStep {
+    pub fn new(id: &str, action: impl Into<String>) -> Self {
+        Self {
+            id: id.to_string(),
+            action: action.into(),
+        }
+    }
+}
+
+/// One step of a journal.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Step {
+    pub id: String,
+    pub action: String,
+    pub status: StepStatus,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub detail: Value,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<Value>,
+}
+
+/// Something the call could not or would not do, for the owner.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LeftItem {
+    pub kind: String,
+    #[serde(rename = "where")]
+    pub where_: String,
+    pub what: String,
+    pub why: String,
+}
+
+impl LeftItem {
+    pub fn new(kind: &str, where_: impl Into<String>, what: impl Into<String>, why: &str) -> Self {
+        Self {
+            kind: kind.to_string(),
+            where_: where_.into(),
+            what: what.into(),
+            why: why.to_string(),
+        }
+    }
+}
+
+/// Something that depends on the project, found by a preflight
+/// ([`scan::dependents`]).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Dependent {
+    /// `host_reference`, `foreign_attachment`, `external_network_consumer`,
+    /// `bind_into_project`, `named_volume`, `policy_entry`,
+    /// `sanoid_section`, `replica`.
+    pub kind: String,
+    #[serde(rename = "where")]
+    pub where_: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub line: Option<u32>,
+    pub text: String,
+    /// A stable id (`ref-1`, ...): what `fix_references` names.
+    pub id: String,
+    /// Whether a rename can rewrite it (a literal path in a file the tools
+    /// may edit).
+    pub fixable: bool,
+}
+
+/// What a lifecycle call did, step by step: the result of every lifecycle
+/// tool and command.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct Journal {
+    pub lifecycle: Lifecycle,
+    pub node: String,
+    pub project: String,
+    pub outcome: Outcome,
+    pub run_id: String,
+    pub steps: Vec<Step>,
+    pub dependents: Vec<Dependent>,
+    pub left_for_you: Vec<LeftItem>,
+    pub warnings: Vec<String>,
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub changelog: Value,
+}
+
+impl Journal {
+    /// The journal of a plan that has not run: every step `not_run`.
+    pub fn planned(lifecycle: Lifecycle, node: &str, project: &str, steps: &[PlannedStep]) -> Self {
+        Self {
+            lifecycle,
+            node: node.to_string(),
+            project: project.to_string(),
+            outcome: Outcome::Planned,
+            run_id: run_id(),
+            steps: steps
+                .iter()
+                .map(|s| Step {
+                    id: s.id.clone(),
+                    action: s.action.clone(),
+                    status: StepStatus::NotRun,
+                    detail: Value::Null,
+                    error: None,
+                })
+                .collect(),
+            dependents: Vec::new(),
+            left_for_you: Vec::new(),
+            warnings: Vec::new(),
+            changelog: Value::Null,
+        }
+    }
+
+    /// The journal as the tool's result.
+    pub fn to_value(&self) -> Value {
+        serde_json::to_value(self).unwrap_or(Value::Null)
+    }
+
+    /// The step `id`.
+    pub fn step(&self, id: &str) -> Option<&Step> {
+        self.steps.iter().find(|s| s.id == id)
+    }
+
+    fn step_mut(&mut self, id: &str) -> Option<&mut Step> {
+        self.steps.iter_mut().find(|s| s.id == id)
+    }
+
+    /// The journal on lines, for a terminal: one per step, then what is
+    /// left.
+    pub fn render(&self) -> String {
+        let mut out = format!(
+            "{} {} on {}: {:?} (run {})\n",
+            self.lifecycle.as_str(),
+            self.project,
+            self.node,
+            self.outcome,
+            self.run_id
+        )
+        .to_lowercase();
+        for (i, s) in self.steps.iter().enumerate() {
+            let status = serde_json::to_value(s.status)
+                .ok()
+                .and_then(|v| v.as_str().map(str::to_string))
+                .unwrap_or_default();
+            out.push_str(&format!("{:>3}. [{status}] {}", i + 1, s.action));
+            if let Some(why) = s.detail.get("why").and_then(Value::as_str) {
+                out.push_str(&format!(" ({why})"));
+            }
+            if let Some(e) = &s.error {
+                out.push_str(&format!(
+                    "\n       error: {}",
+                    e.get("message").and_then(Value::as_str).unwrap_or("")
+                ));
+            }
+            out.push('\n');
+        }
+        if !self.dependents.is_empty() {
+            out.push_str("dependents:\n");
+            for d in &self.dependents {
+                let line = d.line.map(|l| format!(":{l}")).unwrap_or_default();
+                out.push_str(&format!(
+                    "  [{}] {} {}{line}: {}\n",
+                    d.id, d.kind, d.where_, d.text
+                ));
+            }
+        }
+        if !self.left_for_you.is_empty() {
+            out.push_str("left for you:\n");
+            for l in &self.left_for_you {
+                out.push_str(&format!(
+                    "  - {} ({}): {} — {}\n",
+                    l.kind, l.where_, l.what, l.why
+                ));
+            }
+        }
+        for w in &self.warnings {
+            out.push_str(&format!("warning: {w}\n"));
+        }
+        out
+    }
+}
+
+/// `lc-YYYYMMDD-HHMMSS-xxxx`: findable in the changelog when a client lost
+/// the response (a traefik restart on the server's own node cuts it).
+pub fn run_id() -> String {
+    let mut b = [0u8; 2];
+    let _ = getrandom::fill(&mut b);
+    format!(
+        "lc-{}-{:02x}{:02x}",
+        chrono::Utc::now().format("%Y%m%d-%H%M%S"),
+        b[0],
+        b[1]
+    )
+}
+
+/// How a step ended, as the step's future returns it.
+#[derive(Debug, Clone, PartialEq)]
+pub enum StepEnd {
+    Done(Value),
+    /// Already in place, or not needed.
+    Skipped(String),
+}
+
+impl StepEnd {
+    pub fn done() -> Self {
+        StepEnd::Done(Value::Null)
+    }
+}
+
+/// A run of a plan's steps into its journal: [`step`](Self::step) runs one
+/// unless an earlier one failed, [`finish`](Self::finish) ends the call.
+pub struct Run {
+    journal: Journal,
+    cause: Option<HlError>,
+}
+
+impl Run {
+    pub fn new(mut journal: Journal) -> Self {
+        journal.outcome = Outcome::Complete;
+        Self {
+            journal,
+            cause: None,
+        }
+    }
+
+    /// Whether a step failed.
+    pub fn failed(&self) -> bool {
+        self.cause.is_some()
+    }
+
+    pub fn journal_mut(&mut self) -> &mut Journal {
+        &mut self.journal
+    }
+
+    pub fn journal(&self) -> &Journal {
+        &self.journal
+    }
+
+    /// Run step `id` (one of the plan's), unless a step failed before: the
+    /// future is then never polled, so it changes nothing.
+    pub async fn step(&mut self, id: &str, fut: impl Future<Output = Result<StepEnd>>) {
+        if self.cause.is_some() {
+            return;
+        }
+        let ended = fut.await;
+        let Some(step) = self.journal.step_mut(id) else {
+            return;
+        };
+        match ended {
+            Ok(StepEnd::Done(detail)) => {
+                step.status = StepStatus::Done;
+                step.detail = detail;
+            }
+            Ok(StepEnd::Skipped(why)) => {
+                step.status = StepStatus::Skipped;
+                step.detail = json!({ "why": why });
+            }
+            Err(e) => {
+                step.status = StepStatus::Failed;
+                step.error = Some(crate::error::envelope(&e));
+                self.journal.outcome = Outcome::Partial;
+                self.cause = Some(e);
+            }
+        }
+    }
+
+    /// Mark step `id`, done earlier, as undone.
+    pub fn compensated(&mut self, id: &str, detail: Value) {
+        if let Some(s) = self.journal.step_mut(id) {
+            s.status = StepStatus::Compensated;
+            if !detail.is_null() {
+                s.detail = detail;
+            }
+        }
+    }
+
+    pub fn left(&mut self, item: LeftItem) {
+        self.journal.left_for_you.push(item);
+    }
+
+    pub fn warn(&mut self, w: impl Into<String>) {
+        self.journal.warnings.push(w.into());
+    }
+
+    /// The journal, or [`HlError::Lifecycle`] when a step failed.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::Lifecycle`], holding the journal and the failed step's
+    /// cause.
+    pub fn finish(self) -> Result<Journal> {
+        match self.cause {
+            None => Ok(self.journal),
+            Some(source) => Err(HlError::Lifecycle(Box::new(LifecycleError {
+                journal: self.journal,
+                source,
+            }))),
+        }
+    }
+}
+
+/// A lifecycle that stopped at a failed step: the journal (what ran, what
+/// did not, what is left), and the step's typed cause.
+#[derive(Debug, thiserror::Error)]
+#[error(
+    "{} of {} on {} stopped at a failed step ({source}); the journal says what ran and what is left. Re-run the same call to finish it",
+    journal.lifecycle.as_str(), journal.project, journal.node
+)]
+pub struct LifecycleError {
+    pub journal: Journal,
+    #[source]
+    pub source: HlError,
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn plan() -> Vec<PlannedStep> {
+        vec![
+            PlannedStep::new("a", "first"),
+            PlannedStep::new("b", "second"),
+            PlannedStep::new("c", "third"),
+        ]
+    }
+
+    #[tokio::test]
+    async fn a_failed_step_stops_the_run_and_keeps_the_journal() {
+        let mut run = Run::new(Journal::planned(Lifecycle::Teardown, "n", "p", &plan()));
+        let mut polled = false;
+        run.step("a", async { Ok(StepEnd::Skipped("there".into())) })
+            .await;
+        run.step("b", async {
+            Err(HlError::InvalidInput {
+                message: "boom".into(),
+            })
+        })
+        .await;
+        run.step("c", async {
+            polled = true;
+            Ok(StepEnd::done())
+        })
+        .await;
+        assert!(!polled, "a step after a failure is never polled");
+        let err = run.finish().unwrap_err();
+        let HlError::Lifecycle(l) = &err else {
+            panic!("{err:?}")
+        };
+        let st: Vec<StepStatus> = l.journal.steps.iter().map(|s| s.status).collect();
+        assert_eq!(
+            st,
+            [StepStatus::Skipped, StepStatus::Failed, StepStatus::NotRun]
+        );
+        assert_eq!(l.journal.outcome, Outcome::Partial);
+        let body = crate::error::envelope(&err);
+        assert_eq!(body["error"], "lifecycle_incomplete");
+        assert_eq!(body["data"]["steps"][1]["error"]["error"], "invalid_input");
+        assert_eq!(body["cause"]["error"], "invalid_input");
+    }
+
+    #[tokio::test]
+    async fn a_complete_run_is_its_journal() {
+        let mut run = Run::new(Journal::planned(Lifecycle::Create, "n", "p", &plan()));
+        for id in ["a", "b", "c"] {
+            run.step(id, async { Ok(StepEnd::Done(json!({"x": 1}))) })
+                .await;
+        }
+        run.compensated("a", Value::Null);
+        let j = run.finish().unwrap();
+        assert_eq!(j.outcome, Outcome::Complete);
+        assert_eq!(j.steps[0].status, StepStatus::Compensated);
+        let v = j.to_value();
+        assert_eq!(v["lifecycle"], "create");
+        assert!(v["run_id"].as_str().unwrap().starts_with("lc-"));
+        assert!(j.render().contains("[done] second"));
+    }
+}

@@ -477,6 +477,7 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::NodePolicy { .. }
         | HlError::InputStream { .. }
         | HlError::Destroy(_)
+        | HlError::Lifecycle(_)
         | HlError::Loki { .. }
         | HlError::LokiUnavailable { .. }
         | HlError::ScrubUnavailable { .. }
