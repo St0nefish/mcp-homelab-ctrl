@@ -774,6 +774,120 @@ a tenant's runs with it.
     you change a project. Checking a compose file (`compose.config`) never changes the
     baseline.
 
+## standards
+
+The homelab compose standards: house rules every compose project follows, checked by the
+server on every compose-file write or edit (`homelab_file_write`, `homelab_file_edit`,
+`homelab_secret_wire`), on `homelab_compose` `up` and `rebuild`, and on demand with
+`homelab_compose_standards` (`hlctrl compose standards`). They are on when the server's
+`server.yaml` has a `standards` section with `enabled: true`.
+
+- **Tenant:** a finding of severity `error` refuses the call (`denied`, rule `standards`);
+  `data.findings` lists each one with its `rule`, `file`, `line`, `quote` and `fix`, and
+  nothing was written or run. A `warning` is reported only. Fix the file and retry.
+- **Admin:** never refused. Every finding comes back as a warning in the response's
+  `standards` (`findings` and a one-line `summary`), so a migration may pass through a
+  non-compliant state. When the call asks for approval anyway, the prompt shows them; they
+  never make a call ask.
+- A finding the owner accepted is reported with `excepted` (the reason) and refuses no one.
+
+Each rule, with the right form:
+
+- `standards:paths_relative`, `standards:paths_base_var`, `standards:base_path_env`
+  (errors): every path is absolute. The project `.env` sets `PROJECT_BASE_PATH` to the
+  project directory; bind sources, `secrets:`/`configs:` `file:` and build contexts inside
+  the project are written `${PROJECT_BASE_PATH}/...`; `env_file`, `include` and `extends`
+  are absolute (a literal path, or `${PROJECT_BASE_PATH}/...`). In an `include:`d file the
+  parent's `.env` wins, so the variable is the parent's root:
+
+  ```yaml
+  # .env: PROJECT_BASE_PATH=/fast/docker/data/web
+  services:
+    app:
+      volumes:
+        - ${PROJECT_BASE_PATH}/data:/data
+      env_file: /fast/docker/data/web/secrets/app.env
+  # in child/compose.yml, included by the project:
+  #   - ${PROJECT_BASE_PATH}/child/data:/data
+  ```
+
+- `standards:network_name`, `standards:network_unnamed`, `standards:network_default`
+  (errors): every network is `net-*`, the project's own declared with `name:`, and every
+  service lists its networks (no implicit `default`).
+- `standards:network_internal` (error): the project's own bridge networks are
+  `internal: true`. `standards:egress_owner` (error): an egress network (`net-internet`, on
+  some nodes `net-vpn`) is declared only by its configured owner; everyone else declares
+  it `external: true`.
+
+  ```yaml
+  networks:
+    net-web:
+      name: net-web
+      internal: true
+    net-internet:
+      external: true
+  ```
+
+- `standards:egress_attach` (error): a service on an egress network attaches in mapping
+  form with `gw_priority: -1`, so its peers resolve on the internal network first:
+
+  ```yaml
+      networks:
+        net-web:
+        net-internet:
+          gw_priority: -1
+  ```
+
+- `standards:rp_label`, `standards:rp_join`, `standards:rp_unrouted`, `standards:rp_slug`,
+  `standards:net_traefik` (errors): a `traefik.enable=true` service has the label
+  `traefik.docker.network=net-rp-<slug>` (slug at most 16 characters), joins that network
+  and the project declares it `external: true`; a service without `traefik.enable=true`
+  joins no `net-rp-*`; nothing new joins the legacy `net-traefik` (what the project's
+  baseline already holds there stays).
+
+  ```yaml
+      labels:
+        - traefik.enable=true
+        - traefik.docker.network=net-rp-web
+      networks: {net-web: null, net-rp-web: null}
+  networks:
+    net-rp-web:
+      external: true
+  ```
+
+- `standards:reserved_network` (error): `net-rp-*`, `net-socket-proxy` and `net-traefik`
+  are declared (not `external`) only by the configured traefik project.
+- `standards:address_range` (error), `standards:address_comment` (warning): an `ipam`
+  subnet or an `ipv4_address` pin lies inside the node's pinned range (the upper /17 of
+  its docker /16, never 172.x) and carries a comment, on its line or the line above,
+  naming what depends on it. Macvlan and ipvlan networks are exempt.
+
+  ```yaml
+      ipam:
+        config:
+          - subnet: 198.51.130.0/24  # host policy routing for the VPN
+  ```
+
+- `standards:socket_mount`, `standards:socket_proxy` (errors): only the configured
+  socket-proxy image mounts `/var/run/docker.sock`, and it runs hardened: the socket
+  `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom`
+  argument.
+
+  ```yaml
+    socket-proxy:
+      image: wollomatic/socket-proxy:1
+      user: 65534:999
+      read_only: true
+      cap_drop: [ALL]
+      command: [-allowfrom=traefik, -allowGET=/version]
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock:ro
+  ```
+
+- `standards:image_digest` (error), `standards:image_version_pin` (warning): use `:latest`,
+  or a major tag where a major update can break what is built on it; never a digest, and
+  not a full version.
+
 ## discovery
 
 - `homelab_which` resolves a service to its node, project directory and containers.
@@ -799,6 +913,7 @@ document that explains it.
 | `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
+| `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
 | `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A host journal always ends here (it needs every project's secrets); read your containers' logs instead. |

@@ -399,6 +399,23 @@ fn denied_hint(rule: &str) -> Option<Hint> {
 /// any other error and for rules without a hint.
 pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
     match e {
+        // A tenant refused by the compose standards: one hint per rule of
+        // its findings.
+        HlError::Denied { data, .. }
+            if data.get("rule").and_then(Value::as_str) == Some(crate::standards::REFUSAL_RULE) =>
+        {
+            crate::standards::refusal_rules(data)
+                .into_iter()
+                .map(|r| {
+                    let h = standards_hint(r);
+                    RuleHint {
+                        rule: r.id().to_string(),
+                        usage_section: h.usage_section,
+                        text: h.text,
+                    }
+                })
+                .collect()
+        }
         HlError::Denied { data, .. } => data
             .get("rule")
             .and_then(Value::as_str)
@@ -472,6 +489,73 @@ pub fn note_for(e: &HlError) -> &'static str {
     match e {
         HlError::UnsupportedOperation { .. } => OLD_HELPER_NOTE,
         _ => POLICY_NOTE,
+    }
+}
+
+/// The hint of a compose standards rule ([`crate::standards::Rule`]).
+/// Exhaustive: a new rule fails the build here until it has one. Only a
+/// tenant is refused a standards finding; the admin gets it as a warning,
+/// with the same fix.
+pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
+    use crate::standards::Rule as R;
+    let text = match rule {
+        R::PathsRelative => {
+            "Write every path absolute: `${PROJECT_BASE_PATH}/...` for binds, secrets and build              contexts, a literal absolute path for env_file, include and extends."
+        }
+        R::PathsBaseVar => {
+            "Write a bind, secret or build-context source inside the project as              `${PROJECT_BASE_PATH}/...`."
+        }
+        R::BasePathEnv => "Set `PROJECT_BASE_PATH=<project directory>` in the project's `.env`.",
+        R::NetworkName => "Name every network `net-*`: `net-<project>` or `net-<purpose>`.",
+        R::NetworkUnnamed => {
+            "Declare the project's own network with `name: net-<project>`, so compose does not              prefix it."
+        }
+        R::NetworkDefault => {
+            "List each service's networks; no service relies on the implicit `default` network."
+        }
+        R::NetworkInternal => {
+            "Declare the project's own networks `internal: true`; egress comes only from the              egress networks."
+        }
+        R::EgressOwner => {
+            "Declare an egress network `external: true`; only its configured owner project              declares it."
+        }
+        R::EgressAttach => "Attach to an egress network in mapping form with `gw_priority: -1`.",
+        R::RpLabel => {
+            "Give every `traefik.enable=true` service the label              `traefik.docker.network=net-rp-<slug>`."
+        }
+        R::RpJoin => {
+            "Join the routed service to its `net-rp-<slug>` and declare that network              `external: true`."
+        }
+        R::RpUnrouted => "Join `net-rp-*` only from services with `traefik.enable=true`.",
+        R::RpSlug => "Keep a `net-rp-<slug>` slug to at most 16 characters.",
+        R::NetTraefik => {
+            "Do not add services to the legacy `net-traefik`; route through `net-rp-<slug>`."
+        }
+        R::ReservedNetwork => {
+            "Declare `net-rp-*`, `net-socket-proxy` and `net-traefik` `external: true`; the              traefik project owns them."
+        }
+        R::AddressRange => {
+            "Pin subnets and addresses only inside the node's pinned range (never 172.x), or              drop the pin."
+        }
+        R::AddressComment => {
+            "Put a comment on each pinned subnet or address naming what depends on it."
+        }
+        R::SocketMount => {
+            "Reach the docker API through the vetted socket proxy; no other image mounts              `/var/run/docker.sock`."
+        }
+        R::SocketProxy => {
+            "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a              non-root `user` and an `-allowfrom` argument."
+        }
+        R::ImageDigest => {
+            "Use `:latest`, or a major tag where a major update can break it; never a digest."
+        }
+        R::ImageVersionPin => {
+            "Pin only the major (`image:16`) where a major update can break it; otherwise use              `:latest`."
+        }
+    };
+    Hint {
+        usage_section: "standards",
+        text,
     }
 }
 
