@@ -35,6 +35,7 @@ use hlctrl_priv::proto::role::AllowanceFields;
 use crate::error::{HlError, Result};
 use crate::files::target::ResolvedFile;
 use crate::files::validate::RenderCheck;
+use crate::standards::{StandardsConfig, StandardsReport};
 
 /// One item of a render, as the gate and the baseline key it: its service
 /// (`None` for a project item) and the item.
@@ -153,12 +154,12 @@ pub trait ContentJudge: Send + Sync {
     ) -> Pin<Box<dyn Future<Output = Result<()>> + Send + 'a>>;
 }
 
-/// How a compose-file write is gated: a fixed gate, or one a
+/// How a compose-file write's render is judged: a fixed gate, or one a
 /// [`ContentJudge`] decides from the render. `report_shared` is passed to
 /// both renders, so an item the shared set would admit is reported
 /// `in_shared` (it admits nothing).
 #[derive(Clone, Copy)]
-pub enum WriteGate<'a> {
+pub enum GateKind<'a> {
     Fixed(&'a ContentGate),
     Judged {
         report_shared: Option<&'a AllowanceFields>,
@@ -166,20 +167,93 @@ pub enum WriteGate<'a> {
     },
 }
 
+/// How a compose-file write is gated: its [`GateKind`], and the compose
+/// standards it is checked against (`server.yaml` `standards`;
+/// [`crate::standards::judge`]): a tenant's write is refused an error
+/// finding, an admin's carries every finding in its outcome.
+#[derive(Clone, Copy)]
+pub struct WriteGate<'a> {
+    pub kind: GateKind<'a>,
+    pub standards: Option<&'a StandardsConfig>,
+}
+
 /// The CLI's gate: nothing asked, nothing refused beyond what compose and
 /// the helper refuse.
-pub const ADMIN: WriteGate<'static> = WriteGate::Fixed(&ContentGate::Admin);
+pub const ADMIN: WriteGate<'static> = WriteGate::fixed(&ContentGate::Admin);
 
 /// A tenant's gate.
-pub const TENANT: WriteGate<'static> = WriteGate::Fixed(&ContentGate::Tenant);
+pub const TENANT: WriteGate<'static> = WriteGate::fixed(&ContentGate::Tenant);
 
 impl<'a> WriteGate<'a> {
+    /// A fixed gate, with no standards.
+    pub const fn fixed(gate: &'a ContentGate) -> Self {
+        Self {
+            kind: GateKind::Fixed(gate),
+            standards: None,
+        }
+    }
+
+    /// A judged gate, with no standards.
+    pub const fn judged(
+        report_shared: Option<&'a AllowanceFields>,
+        judge: &'a dyn ContentJudge,
+    ) -> Self {
+        Self {
+            kind: GateKind::Judged {
+                report_shared,
+                judge,
+            },
+            standards: None,
+        }
+    }
+
+    /// This gate, checking the compose standards `standards` (`None`: off).
+    #[must_use]
+    pub const fn with_standards(mut self, standards: Option<&'a StandardsConfig>) -> Self {
+        self.standards = standards;
+        self
+    }
+
     /// The `report_shared` both renders carry.
     pub fn report_shared(&self) -> Option<&'a AllowanceFields> {
-        match self {
-            WriteGate::Fixed(_) => None,
-            WriteGate::Judged { report_shared, .. } => *report_shared,
+        match self.kind {
+            GateKind::Fixed(_) => None,
+            GateKind::Judged { report_shared, .. } => report_shared,
         }
+    }
+
+    /// The compose standards verdict on `check`, a render of `resolved`:
+    /// `None` when the standards are off or the file lies in no project.
+    ///
+    /// # Errors
+    ///
+    /// A tenant's refusal ([`crate::standards::refusal`]).
+    pub fn standards(
+        &self,
+        resolved: &ResolvedFile,
+        check: &RenderCheck,
+    ) -> Result<Option<StandardsReport>> {
+        let Some(project) = resolved.project.as_ref() else {
+            return Ok(None);
+        };
+        let mut report = crate::standards::judge(
+            self.standards,
+            resolved.caller.kind(),
+            crate::standards::Target {
+                node: &resolved.node,
+                project: project.as_str(),
+            },
+            check,
+        )?;
+        // A redacted file's lines may hold masked values: no quotes.
+        if resolved.redaction.is_some()
+            && let Some(r) = &mut report
+        {
+            for f in &mut r.findings {
+                f.quote = None;
+            }
+        }
+        Ok(report)
     }
 
     /// The gate for `check`, the out-of-lock render of `resolved` making
@@ -194,9 +268,9 @@ impl<'a> WriteGate<'a> {
         change: WriteChange<'_>,
         check: &RenderCheck,
     ) -> Result<ContentGate> {
-        let gate = match self {
-            WriteGate::Fixed(g) => (*g).clone(),
-            WriteGate::Judged { judge, .. } => judge.judge(resolved, change, check).await?,
+        let gate = match self.kind {
+            GateKind::Fixed(g) => g.clone(),
+            GateKind::Judged { judge, .. } => judge.judge(resolved, change, check).await?,
         };
         gate.check(&resolved.node, check)?;
         Ok(gate)
@@ -213,9 +287,9 @@ impl<'a> WriteGate<'a> {
         resolved: &ResolvedFile,
         change: WriteChange<'_>,
     ) -> Result<()> {
-        match self {
-            WriteGate::Fixed(_) => Ok(()),
-            WriteGate::Judged { judge, .. } => judge.unrendered(resolved, change).await,
+        match self.kind {
+            GateKind::Fixed(_) => Ok(()),
+            GateKind::Judged { judge, .. } => judge.unrendered(resolved, change).await,
         }
     }
 }

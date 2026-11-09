@@ -194,7 +194,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `version` | must be `1` |
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind |
-| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks |
+| `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's dataset change there asks (`block_datasets` binds both) |
 | `compose.pull_budget_secs` | longest all image pulls of one compose operation may take together; absent, 15 minutes; 1 to 7200 |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
@@ -217,8 +217,8 @@ Remove them from every `nodes/<host>/policy.yaml` before
 installing a helper that refuses them.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
-`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared` and
-`approval`; every key at every level is optional, and an unknown key or a YAML anchor is a
+`ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
+`approval` and `standards`; every key at every level is optional, and an unknown key or a YAML anchor is a
 parse error ([`TOOLS.md`](TOOLS.md), Configuration). An invalid file stops the server at
 startup and, at a reload, leaves the previous policy in force.
 
@@ -369,6 +369,74 @@ agent-sandbox's `dbm` is the case (Stage 5.3). `none` is accepted only under
 would run every unnamed session's calls unasked), a grant never has it, and the self-declared
 `clientInfo.name` never selects it. `static_token: none` exists, but the static token reaches
 no administration tool, so automation that mints grants needs an OAuth client.
+
+`standards` (both roles, judged per role) turns on the homelab compose standards checks
+(`hlctrl_core::standards`; the rules are `homelab_usage` section `standards`). They run on
+every compose-file write or edit, `homelab_secret_wire`, compose `up` and `rebuild`, and
+`homelab_compose_standards` / `hlctrl compose standards`. A **tenant** is refused an error
+finding (`denied`, rule `standards`); the **admin** (operator sessions and the CLI) gets every
+finding as a warning and is never refused, so the section needs no entry for the admin to get
+past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same
+section from its config clone. The section is validated whole at load: an unknown key, a rule
+id that is not a standards rule, a range that is not an IPv4 CIDR with no host bits, an
+egress network not named `net-*`, a ZFS property name that is not one, or an exception
+without its project, rules or reason refuses the whole file.
+
+```yaml
+standards:
+  enabled: true
+  traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
+  socket_proxy_images: [wollomatic/socket-proxy]   # repositories, no tag: may mount the socket
+  nodes:
+    charlie:
+      pinned_range: 198.51.128.0/17           # where ipam subnets and ipv4_address pins go
+      egress:                                # egress network -> the project that owns it
+        net-internet: traefik
+        net-vpn: media-tools
+      # Optional, for the project lifecycle tools (no check reads them but the two traefik keys):
+      # traefik_project: traefik             # this node's traefik project (default: the global one)
+      # traefik_service: traefik             # its traefik service (default: traefik)
+      # datasets:
+      #   props: {compression: lz4, atime: "off", xattr: sa, dnodesize: auto}
+      #   sanoid_template: docker            # use_template of a new project's sanoid section
+      # replica: {node: charlie, prefix: bulk/backup/syncoid}
+    alpha:
+      pinned_range: 198.19.128.0/17
+      egress: {net-internet: traefik}
+    delta:
+      pinned_range: 203.0.128.0/17
+      egress: {net-internet: traefik}
+  exceptions:                                # {node?, project, service?, rules, reason}
+    - node: charlie
+      project: tdarr-test
+      rules: [standards:net_traefik, standards:network_name, standards:network_internal]
+      reason: the /scratch/tdarr/test stacks stay on net-traefik until they are retired
+    - node: charlie
+      project: common
+      rules: [standards:reserved_network, standards:egress_owner, standards:network_internal]
+      reason: net-internet and net-traefik are still declared by the deleted common project
+    - project: devbox-manager
+      rules: [standards:network_name, standards:network_internal, standards:network_unnamed]
+      reason: devbox box networks are created per box by the manager
+    - node: charlie
+      project: gitea
+      service: runner-1
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount, homelab-admin issue 284
+    - node: charlie
+      project: github-runner
+      rules: [standards:socket_mount]
+      reason: CI runner socket mount, homelab-admin issue 286
+```
+
+The exceptions above are the owner's current ones, as an example: the project names of the
+`/scratch/tdarr/test` stacks, the devbox manager and the runners are yours to fill in (list
+each test-stack project separately). An exception names its `project`, optionally its `node`
+(absent: every node) and `service` (absent: the project's every service and its project-wide
+findings), the rule ids it covers, and why. A covered finding is reported `excepted` with the
+reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
+addressing unchecked there (comments on pins are still checked), and a network named in no
+`egress` map is an ordinary network that must be `internal: true`.
 
 Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
 the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
@@ -723,7 +791,23 @@ Notes:
     would kill itself mid-call and the helper would kill compose half-way. Without
     `HLCTRL_MCP_SELF_SERVICE` every lifecycle verb on the project is refused; `pull` still
     asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
-  - **both:** reads of the project's `secrets/` are refused.
+  - **both:** reads of the project's `secrets/` are refused. And a compose operation
+    that would remove or recreate a docker network the server's own container is attached
+    to is refused (`self_network`), on any project of the server's node: `down`, `rmi` or
+    `rm` of the project that declares the network non-external, or `up` or `rebuild`
+    whose rendered definition of it differs from the live network (driver, `internal`,
+    `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what compose would recreate
+    it for). The server reaches its node through that network, so the operation would cut
+    it off mid-run. Do such work over ssh on the node, or with `hlctrl compose` from a
+    workstation. If the server's address on that network moves (for example alpha's
+    `net-internet`, where the server is pinned at an address the `hlctrl` key's `from=`
+    allows), add the new address to the key's `from=` pins first, move the server, then
+    drop the old one. The guard reads the server's networks with
+    `docker.container_detail` and the project's with the helper op `compose.networks`, so
+    the node's helper must be this release's: an older one makes the guard refuse
+    (`reason: unknown`) every `down`, `rmi`, `rm`, `up` and `rebuild` on the server's node
+    until it is updated (`hlctrl privileges --update`). Without the self variables the
+    server does not know its own container, and the guard does not apply.
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
 - A tool response is a `text/event-stream` held open for as long as the call runs (minutes
@@ -1084,7 +1168,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); no YAML anchors, duplicate keys or unknown keys |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
-| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an unknown key) |
+| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
 | An admin call answers `approval_unavailable` | The session has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
 | Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |

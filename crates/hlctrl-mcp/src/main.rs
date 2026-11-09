@@ -1168,6 +1168,18 @@ struct ComposeBaselineParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeStandardsParams {
+    /// One compose project: a project, service or container name. Omit to
+    /// check every project (on `node`, or on every node).
+    #[serde(default)]
+    service: Option<String>,
+    /// The node: with `service`, needed only when it exists on more than
+    /// one node; without, the node whose projects are checked.
+    #[serde(default)]
+    node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct SecretSetParams {
     /// Service name.
     service: String,
@@ -1485,8 +1497,8 @@ struct ChangelogListParams {
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
-    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations, discovery,
-    /// refusals, limits. Omit for the whole document.
+    /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations,
+    /// standards, discovery, refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
 }
@@ -3027,7 +3039,8 @@ impl HomelabServer {
         let judge =
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_EDIT, "file.edit");
         let shared = self.report_shared(&resolved.node);
-        let gate = Self::write_gate(&principal, &judge, &shared);
+        let policy = self.policy.current();
+        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
         let change = match self
             .edit_file_of(&inv, &resolved, &p.read_sha256, &edit, &attrs, holder, gate)
             .await
@@ -3139,7 +3152,8 @@ impl HomelabServer {
         let judge =
             approval::content::WriteJudge::new(self, &principal, TOOL_FILE_WRITE, "file.write");
         let shared = self.report_shared(&resolved.node);
-        let gate = Self::write_gate(&principal, &judge, &shared);
+        let policy = self.policy.current();
+        let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
         let change = match self
             .write_whole_of(
                 &inv,
@@ -3586,7 +3600,8 @@ impl HomelabServer {
             .await?;
             let judge = approval::content::WriteJudge::new(self, &principal, TOOL, OP);
             let shared = self.report_shared(&project.0.node);
-            let gate = Self::write_gate(&principal, &judge, &shared);
+            let policy = self.policy.current();
+            let gate = Self::write_gate(&principal, &judge, &shared, policy.standards());
             let req = WireRequest {
                 wiring: &wiring,
                 compose_service: p.compose_service.as_deref(),
@@ -3947,8 +3962,10 @@ impl HomelabServer {
                        homelab_dataset_set, except `mountpoint` (the argument), and is asked to approve a \
                        create that does (trigger `dataset_props`; a create of ordinary properties runs \
                        unasked), while a grant is refused them (`dredge:` is `denied`, rule \
-                       `reserved_property`; the rest `invalid_input`). The node's policy must allow the \
-                       dataset (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
+                       `reserved_property`; the rest `invalid_input`). A grant's dataset must be \
+                       allowed by the node's policy (`allow_datasets`), otherwise `denied`; the \
+                       owner is asked instead (trigger `write_unlisted_dataset`), and \
+                       `block_datasets` refuses every caller. A mountpoint that exists must be \
                        an empty directory (`conflict`, reason `mountpoint_not_empty`); one where the \
                        helper's own files are is `denied` (rule `helper_integrity`) for every caller. \
                        If anything \
@@ -3998,6 +4015,16 @@ impl HomelabServer {
                     auth.req.relaxed_props(),
                 )
                 .await?;
+                // An admin's create outside `fs.allow_datasets` runs (the
+                // helper admits it) once the owner approves it.
+                if !auth.mgr.lists_dataset(&auth.would_be) {
+                    self.approve_write_unlisted_dataset(
+                        &principal,
+                        &auth.node,
+                        &auth.would_be.to_string(),
+                    )
+                    .await?;
+                }
                 Ok(auth)
             })
             .await
@@ -5040,6 +5067,47 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_compose_standards",
+        description = "Check compose projects against the homelab compose standards (absolute \
+                       ${PROJECT_BASE_PATH} paths, net-* networks, internal inner networks, \
+                       egress and reverse-proxy networks, pinned addressing, the docker socket \
+                       behind a hardened proxy, image pins): one project (`service`), or every \
+                       project on `node` or on every node. Each finding has `rule`, \
+                       `severity`, `file`, `line`, `quote`, `fix`, and `excepted` (the reason) \
+                       when the owner accepted it. The same checks run on compose writes and \
+                       on `up`/`rebuild`, where an error finding refuses a grant and is a \
+                       warning for an operator; this read refuses no one. Rules and examples: \
+                       homelab_usage section `standards`. Read-only."
+    )]
+    async fn homelab_compose_standards(
+        &self,
+        Parameters(p): Parameters<ComposeStandardsParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.standards";
+        let result = async {
+            let principal = Self::caller()?;
+            let enabled = self.policy.current().standards().is_some_and(|c| c.enabled);
+            if let Some(service) = p.service.as_deref() {
+                let (inv, project) = self
+                    .project_target(&principal, OP, service, p.node.as_deref())
+                    .await?;
+                self.enforce_policy(OP, Some(&project.0.project), None)?;
+                let one = self.compose_standards_of(&inv, project).await?;
+                return Ok::<_, HlError>(json!({"enabled": enabled, "projects": [one],
+                                               "errors": []}));
+            }
+            let gate = self.list_gate(&principal, OP, json!({"node": p.node}))?;
+            if !enabled {
+                return Ok(json!({"enabled": false, "projects": [], "errors": []}));
+            }
+            let (projects, errors) = self.standards_listed(&gate, p.node.as_deref()).await?;
+            Ok(json!({"enabled": true, "projects": projects, "errors": errors}))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_compose_baseline",
         description = "Read a compose project's baseline: the out-of-scope items (binds, \
                        networks, volumes, capabilities, devices, project-level network and \
@@ -5157,12 +5225,32 @@ impl HomelabServer {
         // judged by the helper's own run. `start` and `restart` run the
         // containers that exist and deploy nothing new: they ask nothing and
         // record nothing.
-        let approved = if matches!(
+        //
+        // Both verbs face the compose standards first (`hlctrl_core::standards`):
+        // a tenant is refused an error finding before anything runs; an
+        // admin's findings are warnings in the response (and shown in the
+        // prompt when the call asks anyway).
+        let deploys = matches!(
             p.operation,
             ComposeOperation::Up | ComposeOperation::Rebuild
-        ) {
-            let target = json!({"node": auth.project.node, "project": auth.project.project,
+        );
+        let (standards, pre) = if deploys {
+            match self
+                .run_standards(&principal, &inv, &auth.project, &auth.caller())
+                .await
+            {
+                Ok(Some((r, check))) => (Some(r), Some(check)),
+                Ok(None) => (None, None),
+                Err(e) => return Json(ToolOutput::err(&e)),
+            }
+        } else {
+            (None, None)
+        };
+        let approved = if deploys {
+            let mut target = json!({"node": auth.project.node, "project": auth.project.project,
                                 "operation": op_str(&p.operation), "services": p.services});
+            approval::content::with_standards(&mut target, standards.as_ref());
+            let pre = pre.filter(|_| matches!(principal, Principal::Operator { .. }));
             match self
                 .approve_compose_render(
                     &principal,
@@ -5174,6 +5262,7 @@ impl HomelabServer {
                     None,
                     &auth.services,
                     Vec::new(),
+                    pre,
                 )
                 .await
             {
@@ -5300,6 +5389,9 @@ impl HomelabServer {
             );
             // `stage` says whether the separate build or the `up` failed.
             echo_request(&mut body, &p, result.stage);
+            if let Some(r) = &standards {
+                body["standards"] = r.to_value();
+            }
             return Json(ToolOutput::ok(body));
         }
 
@@ -5329,6 +5421,9 @@ impl HomelabServer {
         // run did not enable (a profile) is not asked about again either.
         if let Some(b) = self.record_approved(approved).await {
             body["baseline"] = b;
+        }
+        if let Some(r) = &standards {
+            body["standards"] = r.to_value();
         }
         Json(ToolOutput::ok(body))
     }
@@ -10912,6 +11007,258 @@ mod tests {
         (h, server)
     }
 
+    /// The `docker.container_detail` of container `name`, attached to
+    /// `networks` (`(name, ip)`).
+    fn self_detail(
+        name: &str,
+        networks: &[(&str, &str)],
+    ) -> hlctrl_priv::proto::docker_ops::ContainerDetail {
+        use hlctrl_priv::proto::docker_ops::{ContainerDetail, DetailNetwork, DetailState};
+        ContainerDetail {
+            id: "0".repeat(64),
+            name: name.into(),
+            image_ref: "img:latest".into(),
+            state: DetailState {
+                status: "running".into(),
+                exit_code: 0,
+                restart_count: 0,
+                started_at: "t".into(),
+                finished_at: "f".into(),
+                oom_killed: false,
+            },
+            health: None,
+            env: vec![],
+            env_withheld: 0,
+            mounts: vec![],
+            networks: networks
+                .iter()
+                .map(|(n, ip)| DetailNetwork {
+                    name: (*n).into(),
+                    ip: (*ip).into(),
+                    aliases: vec![],
+                })
+                .collect(),
+            labels: Default::default(),
+            restart_policy: "always".into(),
+            truncated: false,
+            redactions: 0,
+            scrub_incomplete: false,
+        }
+    }
+
+    /// A node `nodeA` where this server runs as `mcp-hl-ctrl` (service
+    /// `mcp`), attached to `net-internet`, which project `traefik` (service
+    /// `traefik`) declares with `subnet` while the live network has
+    /// 198.19.129.0/24.
+    fn self_network_server(
+        dir: &std::path::Path,
+        subnet: &'static str,
+        external: bool,
+    ) -> (hlctrl_core::priv_client::testing::FakeHelper, HomelabServer) {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeNetworks, DockerContainerDetail, DockerPs, IpamPool, LiveNetwork, NetworkSpec,
+            NetworksReport, ProjectNetwork, PsFilter,
+        };
+        let (h, mut server) = self_target_server(dir, &["nodeA"], vec![]);
+        if let Some(id) = server.self_identity.as_mut() {
+            id.service = Some("mcp".into());
+        }
+        h.on::<DockerPs, _>(|p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "traefik" => {
+                    vec![compose_row("traefik", "traefik")]
+                }
+                PsFilter::Project(p) if p.as_str() == "mcp-hl-ctrl" => {
+                    vec![compose_row("mcp-hl-ctrl", "mcp")]
+                }
+                _ => vec![],
+            })
+        });
+        h.on::<DockerContainerDetail, _>(|p| {
+            Ok(self_detail(
+                p.container.as_str(),
+                &[
+                    ("net-internet", "198.19.129.10"),
+                    ("net-monitor", "198.19.140.3"),
+                ],
+            ))
+        });
+        let pool = |s: &str| IpamPool {
+            subnet: Some(s.into()),
+            gateway: None,
+            ip_range: None,
+        };
+        h.on::<ComposeNetworks, _>(move |p| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![ProjectNetwork {
+                    key: "net-internet".into(),
+                    name: "net-internet".into(),
+                    external,
+                    rendered: NetworkSpec {
+                        ipam: vec![pool(subnet)],
+                        ..NetworkSpec::default()
+                    },
+                    live: Some(LiveNetwork {
+                        spec: NetworkSpec {
+                            driver: Some("bridge".into()),
+                            internal: Some(false),
+                            attachable: Some(false),
+                            enable_ipv6: Some(false),
+                            ipam: vec![pool("198.19.129.0/24")],
+                            ..NetworkSpec::default()
+                        },
+                        project: Some(p.project.as_str().into()),
+                    }),
+                }],
+                redactions: 0,
+            })
+        });
+        (h, server)
+    }
+
+    fn traefik(op: ComposeLifecycleOperation) -> ComposeLifecycleParams {
+        ComposeLifecycleParams {
+            service: "traefik".into(),
+            reason: None,
+            ..self_lifecycle(op, &[])
+        }
+    }
+
+    fn traefik_remove(op: ComposeRemoveOperation) -> ComposeRemoveParams {
+        ComposeRemoveParams {
+            service: "traefik".into(),
+            node: None,
+            operation: op,
+            services: vec![],
+            reason: None,
+            changelog: true,
+        }
+    }
+
+    fn assert_self_network(
+        out: &ToolOutput,
+        h: &hlctrl_core::priv_client::testing::FakeHelper,
+        reason: &str,
+    ) {
+        use hlctrl_priv::proto::method::Method;
+        assert_eq!(out.0["error"], "self_network", "{}", out.0);
+        assert_eq!(out.0["data"]["reason"], reason, "{}", out.0);
+        assert_eq!(out.0["data"]["project"], "traefik", "{}", out.0);
+        let msg = out.0["message"].as_str().unwrap();
+        assert!(
+            msg.contains("ssh") && msg.contains("hlctrl compose"),
+            "{msg}"
+        );
+        assert!(msg.contains("from="), "{msg}");
+        assert!(
+            h.calls_of(Method::ComposeRun).is_empty(),
+            "{:?}",
+            h.methods()
+        );
+    }
+
+    /// `down` and `rmi` of the project that owns a network this server is
+    /// attached to are refused for an admin, unasked, and nothing runs.
+    #[tokio::test]
+    async fn a_down_of_the_project_owning_the_servers_network_is_refused() {
+        use approval::elicit::Answer;
+        for op in [ComposeRemoveOperation::Down, ComposeRemoveOperation::Rmi] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[Answer::Approved],
+                server.homelab_compose_remove(Parameters(traefik_remove(op))),
+            )
+            .await;
+            assert_self_network(&out, &h, "removes");
+            assert_eq!(out.0["data"]["networks"], json!(["net-internet"]));
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+    }
+
+    /// An `up` that would recreate the network (a changed subnet) is
+    /// refused; one whose definition matches the live network runs; a
+    /// project that declares the network external is never refused.
+    #[tokio::test]
+    async fn an_up_is_refused_only_when_it_would_recreate_the_servers_network() {
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert_self_network(&out, &h, "recreates");
+        assert!(
+            out.0["message"].as_str().unwrap().contains("ipam.config"),
+            "{}",
+            out.0
+        );
+
+        for (subnet, external) in [("198.19.129.0/24", false), ("198.19.130.0/24", true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), subnet, external);
+            let Json(out) = server
+                .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+                .await;
+            assert!(
+                out.0.get("error").is_none(),
+                "{subnet} {external}: {}",
+                out.0
+            );
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), subnet, external);
+            let Json(out) = server
+                .homelab_compose_remove(Parameters(traefik_remove(ComposeRemoveOperation::Down)))
+                .await;
+            if external {
+                assert_ne!(out.0["error"], "self_network", "{}", out.0);
+            } else {
+                assert_self_network(&out, &h, "removes");
+            }
+        }
+    }
+
+    /// A verb that never removes or recreates a network is not checked, nor
+    /// is anything without the self variables; when the project's networks
+    /// cannot be read (an older helper), the guard refuses (`unknown`).
+    #[tokio::test]
+    async fn the_self_network_guard_applies_only_where_it_can_matter() {
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Restart)))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, mut server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        server.self_identity = None;
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeNetworks, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Unavailable,
+                "unknown method compose.networks",
+            ))
+        });
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert_self_network(&out, &h, "unknown");
+    }
+
     /// Lifecycle params of `op` on `services` of the project of `mcp`.
     fn self_lifecycle(op: ComposeLifecycleOperation, services: &[&str]) -> ComposeLifecycleParams {
         ComposeLifecycleParams {
@@ -12342,8 +12689,8 @@ mod tests {
 
     #[tokio::test]
     async fn destroy_preflight_reports_the_hierarchy_for_a_resolved_node() {
-        // The policy allows no dataset: reading it is permitted, destroying
-        // it is a blocker, and the dry run is not made.
+        // The policy allows no dataset. For the operator (an admin) that is
+        // no blocker: its destroy asks instead, so the dry run is made.
         let h = app_node(&[]);
         let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let Json(out) = server
@@ -12358,14 +12705,59 @@ mod tests {
         assert_eq!(out.0["node"], "box4");
         assert_eq!(out.0["dataset"], "pool/app");
         assert_eq!(out.0["datasets"][0]["name"], "pool/app", "{:?}", out.0);
-        assert_eq!(out.0["blockers"][0]["kind"], "guard_denied", "{:?}", out.0);
-        assert_eq!(out.0["dry_run"]["ok"], false);
-        assert!(
-            !h.methods().contains(&Method::ZfsDestroy),
-            "{:?}",
-            h.methods()
-        );
+        assert_eq!(out.0["blockers"], json!([]), "{:?}", out.0);
+        assert_eq!(out.0["dry_run"]["ok"], true, "{:?}", out.0);
+        assert_eq!(real_destroys(&h), 0);
         assert!(h.sessions().is_empty(), "a preflight takes no locks");
+    }
+
+    /// An admin's destroy of a dataset no `fs.allow_datasets` entry covers
+    /// (a syncoid replica of a retired service, say) runs after the
+    /// preflight, as the admin it is; the owner's approval is the tool's
+    /// own (`always`, asked before the handler runs, for every mutating
+    /// dataset tool but the create, which asks `write_unlisted_dataset`). A
+    /// `block_datasets` entry still refuses it (it is not even shown).
+    #[tokio::test]
+    async fn an_admin_destroy_of_an_unlisted_dataset_runs_behind_the_tools_approval() {
+        let modes = approval::config::ApprovalSection::default();
+        for tool in [
+            "homelab_dataset_destroy",
+            "homelab_dataset_set",
+            "homelab_dataset_share",
+            "homelab_dataset_rollback",
+            "homelab_snapshot_destroy",
+        ] {
+            assert_eq!(
+                modes.tool_mode(tool),
+                approval::config::ToolMode::Always,
+                "{tool}"
+            );
+        }
+
+        let h = app_node(&[]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("pool/app")))
+            .await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["destroyed"], json!(["pool/app"]));
+        let real: Vec<_> = h
+            .calls_of(Method::ZfsDestroy)
+            .into_iter()
+            .filter(|c| c.params["dry_run"] != json!(true))
+            .collect();
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].params["role"], json!("admin"));
+
+        let h = app_node(&[]);
+        h.with_policy(node_policy("/pool/docker", &[], &["pool/app"]));
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("pool/app")))
+            .await;
+        // A block covers reads too, so the dataset is not even shown.
+        assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        assert_eq!(real_destroys(&h), 0);
     }
 
     #[tokio::test]
@@ -15259,6 +15651,59 @@ nodes:
                     .unwrap(),
             );
             let Json(out) = server.homelab_dataset_create(Parameters(relaxed())).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 2);
+        }
+
+        /// An admin's create of a dataset no `fs.allow_datasets` entry
+        /// covers asks (trigger `write_unlisted_dataset`), once, together
+        /// with any other reason of the call; `write_unlisted_dataset: never`
+        /// lets it run unasked. A create under an entry does not ask.
+        #[tokio::test]
+        async fn an_admin_create_outside_allow_datasets_asks() {
+            let h = app_node(&["pool/app"]);
+            create_ok(&h);
+            let (_dir, mut server) = zfs_server(&h);
+            let call = |props: &'static [(&'static str, &'static str)]| {
+                server.homelab_dataset_create(Parameters(create_params("pool/new", props)))
+            };
+            let Json(out) = call(&[("compression", "lz4")]).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Declined],
+                call(&[("compression", "lz4")]),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("allow_datasets"), "{}", asked[0]);
+            assert!(h.calls_of(Method::ZfsCreate).is_empty());
+
+            // With a relaxed property too: still one prompt, naming both.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Approved],
+                call(&[("readonly", "on")]),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("allow_datasets"), "{}", asked[0]);
+            assert!(asked[0].contains("readonly=on"), "{}", asked[0]);
+            let calls = h.calls_of(Method::ZfsCreate);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["role"], json!("admin"));
+
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval:\n  triggers: {write_unlisted_dataset: never}\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create_params("pool/new", &[])))
+                .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(h.calls_of(Method::ZfsCreate).len(), 2);
         }
@@ -19352,6 +19797,438 @@ nodes:
         }
     }
 
+    /// The compose standards (`hlctrl_core::standards`) on every wired path:
+    /// a tenant is refused an error finding and nothing is written or run;
+    /// the admin gets the findings in the response, and in a prompt the
+    /// call raises anyway; `homelab_compose_standards` reads them.
+    mod compose_standards {
+        use super::*;
+        use approval::elicit::Answer;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeConfig, ConfigReport, ItemStatus, RenderItem, StandardsFile, StandardsSources,
+        };
+
+        const POLICY: &str = "standards: {enabled: true, traefik_project: traefik}\n";
+
+        /// A project whose one service pins its image by digest: one
+        /// `standards:image_digest` error, on line 3.
+        const DIGEST: &str = "services:\n  web:\n    image: nginx@sha256:abc\n    networks: [net-myapp]\nnetworks:\n  net-myapp: {name: net-myapp, internal: true}\n";
+
+        fn report(items: Vec<RenderItem>) -> ConfigReport {
+            ConfigReport {
+                ok: true,
+                items,
+                standards: Some(StandardsSources {
+                    project_dir: "/p/myapp".into(),
+                    files: vec![StandardsFile {
+                        path: "/p/myapp/compose.yaml".into(),
+                        text: DIGEST.into(),
+                        included: false,
+                        base_path: Some("/p/myapp".into()),
+                        base_path_unresolved: None,
+                    }],
+                    render: json!({
+                        "services": {"web": {"image": "nginx@sha256:abc",
+                                             "networks": {"net-myapp": null}}},
+                        "networks": {"net-myapp": {"name": "net-myapp", "internal": true}},
+                    }),
+                    omitted: Vec::new(),
+                }),
+                ..ConfigReport::default()
+            }
+        }
+
+        fn serve(h: &FakeHelper, items: Vec<RenderItem>) {
+            h.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+                if let Some(c) = &p.candidate {
+                    ctx.read_input(&c.content)?;
+                }
+                Ok(report(items.clone()))
+            });
+        }
+
+        fn on(server: &mut HomelabServer) {
+            server.policy =
+                policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(POLICY).unwrap());
+        }
+
+        fn assert_refused(out: &Value) {
+            assert_eq!(out["error"], "denied", "{out}");
+            assert_eq!(out["data"]["rule"], "standards", "{out}");
+            assert_eq!(
+                out["data"]["findings"][0]["rule"], "standards:image_digest",
+                "{out}"
+            );
+            assert_eq!(out["data"]["findings"][0]["line"], 3, "{out}");
+            assert_eq!(
+                out["data"]["findings"][0]["quote"], "image: nginx@sha256:abc",
+                "{out}"
+            );
+            assert_eq!(out["hints"][0]["rule"], "standards:image_digest", "{out}");
+            assert_eq!(out["hints"][0]["usage_section"], "standards", "{out}");
+        }
+
+        fn assert_warned(out: &Value) {
+            assert!(out.get("error").is_none(), "{out}");
+            assert_eq!(out["standards"]["checked"], true, "{out}");
+            assert_eq!(
+                out["standards"]["findings"][0]["rule"], "standards:image_digest",
+                "{out}"
+            );
+            assert_eq!(
+                out["standards"]["findings"][0]["severity"], "error",
+                "{out}"
+            );
+            assert!(
+                out["standards"]["summary"]
+                    .as_str()
+                    .unwrap()
+                    .contains("1 error(s) a tenant would be refused for"),
+                "{out}"
+            );
+        }
+
+        fn write_params() -> Parameters<FileWriteParams> {
+            Parameters(FileWriteParams {
+                changelog: false,
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: "compose.yaml".to_string(),
+                kind: EntryKind::File,
+                content: Some(DIGEST.to_string()),
+                read_sha256: Some(hlctrl_core::files::model::content_hash("services: {}\n")),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: Some("pin".into()),
+            })
+        }
+
+        fn edit_params() -> Parameters<FileEditParams> {
+            Parameters(FileEditParams {
+                changelog: false,
+                service: Some("myapp".to_string()),
+                root: None,
+                node: Some("box4".to_string()),
+                path: Some("compose.yaml".to_string()),
+                target: None,
+                edits: None,
+                content: Some(DIGEST.to_string()),
+                read_sha256: hlctrl_core::files::model::content_hash("services: {}\n"),
+                owner: None,
+                group: None,
+                mode: None,
+                reason: Some("pin".into()),
+            })
+        }
+
+        fn file_grant(op: &str) -> Principal {
+            grant_with(json!({"allow": [{"ops": [op],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+        }
+
+        #[tokio::test]
+        async fn a_compose_write_refuses_a_tenant_and_warns_the_admin() {
+            let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.write"),
+                n.server.homelab_file_write(write_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            let Json(out) = n.server.homelab_file_write(write_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                DIGEST
+            );
+        }
+
+        #[tokio::test]
+        async fn a_compose_edit_refuses_a_tenant_and_warns_the_admin() {
+            let Some(mut n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.edit"),
+                n.server.homelab_file_edit(edit_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                "services: {}\n"
+            );
+            let Json(out) = n.server.homelab_file_edit(edit_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                DIGEST
+            );
+        }
+
+        /// The checks off (no section): a write carries no `standards`.
+        #[tokio::test]
+        async fn without_the_section_nothing_is_checked() {
+            let Some(n) = FileNode::writable(|_| {}, "") else {
+                return;
+            };
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("file.write"),
+                n.server.homelab_file_write(write_params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert!(out.0.get("standards").is_none(), "{}", out.0);
+        }
+
+        fn wire_params() -> Parameters<SecretWireParams> {
+            Parameters(SecretWireParams {
+                service: "myapp".into(),
+                node: None,
+                compose_service: None,
+                file: None,
+                env_file: None,
+                file_var: Some("POSTGRES_PASSWORD".into()),
+                name: Some("db_password".into()),
+                reason: Some("deliver the password".into()),
+                changelog: false,
+            })
+        }
+
+        #[tokio::test]
+        async fn a_secret_wire_refuses_a_tenant_and_warns_the_admin() {
+            const BEFORE: &str = "services:\n  myapp:\n    image: postgres\n";
+            let Some(mut n) = FileNode::writable(
+                |app| {
+                    std::fs::write(app.join("compose.yaml"), BEFORE).unwrap();
+                    std::fs::create_dir_all(app.join("secrets")).unwrap();
+                    std::fs::write(app.join("secrets/db_password"), "pw").unwrap();
+                },
+                "",
+            ) else {
+                return;
+            };
+            on(&mut n.server);
+            serve(&n.helper, Vec::new());
+            let Json(out) = principal::scope(
+                file_grant("secret.wire"),
+                n.server.homelab_secret_wire(wire_params()),
+            )
+            .await;
+            assert_refused(&out.0);
+            assert_eq!(
+                std::fs::read_to_string(n.app("compose.yaml")).unwrap(),
+                BEFORE
+            );
+            let Json(out) = n.server.homelab_secret_wire(wire_params()).await;
+            assert_warned(&out.0);
+            assert_eq!(out.0["changed"], true, "{}", out.0);
+        }
+
+        fn up_grant(op: &str) -> Principal {
+            grant_with(json!({"allow": [{"ops": [op],
+                "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}))
+        }
+
+        #[tokio::test]
+        async fn an_up_or_rebuild_refuses_a_tenant_and_warns_the_admin() {
+            for op in [
+                ComposeLifecycleOperation::Up,
+                ComposeLifecycleOperation::Rebuild,
+            ] {
+                let (_d, mut server, h) = compose_server_fixture();
+                on(&mut server);
+                serve(&h, Vec::new());
+                let key = if matches!(op, ComposeLifecycleOperation::Up) {
+                    "compose.up"
+                } else {
+                    "compose.rebuild"
+                };
+                let Json(out) = principal::scope(
+                    up_grant(key),
+                    server.homelab_compose(compose_params(op, &[], None)),
+                )
+                .await;
+                assert_refused(&out.0);
+                assert!(h.calls_of(Method::ComposeRun).is_empty());
+                let dry = &h.calls_of(Method::ComposeConfig)[0].params;
+                assert_ne!(dry["role"], "admin", "{dry}");
+                assert!(dry.to_string().contains("myapp"), "{dry}");
+
+                let Json(out) = server.homelab_compose(compose_params(op, &[], None)).await;
+                assert_eq!(out.0["ok"], true, "{}", out.0);
+                assert_warned(&out.0);
+                assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+                // The admin's approval reused the standards' dry run.
+                assert_eq!(h.calls_of(Method::ComposeConfig).len(), 2);
+            }
+        }
+
+        /// The findings show in a prompt the call raises anyway, and never
+        /// raise one themselves.
+        #[tokio::test]
+        async fn an_admin_prompt_shows_the_findings() {
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(
+                &h,
+                vec![RenderItem {
+                    service: Some("web".into()),
+                    item: Item::Network {
+                        name: "net-ext".into(),
+                    },
+                    elevated: false,
+                    rule: "network:external".into(),
+                    status: ItemStatus::New,
+                }],
+            );
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[Answer::Approved],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("Compose standards"), "{}", asked[0]);
+            assert!(asked[0].contains("standards:image_digest"), "{}", asked[0]);
+
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose",
+                &[],
+                server.homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+            )
+            .await;
+            assert_eq!(out.0["ok"], true, "{}", out.0);
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+
+        fn standards_params() -> Parameters<ComposeStandardsParams> {
+            Parameters(ComposeStandardsParams {
+                service: Some("web".into()),
+                node: None,
+            })
+        }
+
+        /// The fleet tool reads the findings for both roles and refuses no
+        /// one inside its scope; a grant outside it is refused.
+        #[tokio::test]
+        async fn the_standards_tool_reports_for_both_roles() {
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            let Json(out) = server.homelab_compose_standards(standards_params()).await;
+            assert_eq!(out.0["enabled"], true, "{}", out.0);
+            assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+            assert_eq!(
+                out.0["projects"][0]["findings"][0]["rule"], "standards:image_digest",
+                "{}",
+                out.0
+            );
+            assert_eq!(h.calls_of(Method::ComposeConfig)[0].params["role"], "admin");
+
+            let Json(out) = principal::scope(
+                up_grant("compose.standards"),
+                server.homelab_compose_standards(standards_params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(
+                out.0["projects"][0]["findings"][0]["rule"], "standards:image_digest",
+                "{}",
+                out.0
+            );
+
+            let Json(out) = principal::scope(
+                grant_with(json!({"allow": [{"ops": ["compose.standards"],
+                    "target": {"type": "project", "node": "nodeA", "project": "other"}}]})),
+                server.homelab_compose_standards(standards_params()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+        }
+
+        /// Without `service`, every project of the node the caller may read:
+        /// an operator all of them, a grant only its own.
+        #[tokio::test]
+        async fn the_standards_tool_lists_a_nodes_projects() {
+            use hlctrl_priv::proto::docker_ops::{
+                ComposeDiscover, DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            let (_d, mut server, h) = compose_server_fixture();
+            on(&mut server);
+            serve(&h, Vec::new());
+            h.on::<ComposeDiscover, _>(|_| {
+                let p = |name: &str| DiscoveredProject {
+                    project: ProjectName::parse(name).unwrap(),
+                    root: RootName::parse("apps").unwrap(),
+                    dir: PathRef {
+                        root: RootName::parse("apps").unwrap(),
+                        rel: RelPath::parse(name).unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                };
+                Ok(DiscoverResult {
+                    projects: vec![p("myapp"), p("other")],
+                    skipped: vec![],
+                })
+            });
+            let params = || {
+                Parameters(ComposeStandardsParams {
+                    service: None,
+                    node: Some("nodeA".into()),
+                })
+            };
+            let Json(out) = server.homelab_compose_standards(params()).await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let names: Vec<&str> = out.0["projects"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|p| p["project"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["myapp", "other"], "{}", out.0);
+            let Json(out) = principal::scope(
+                up_grant("compose.standards"),
+                server.homelab_compose_standards(params()),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(out.0["projects"].as_array().unwrap().len(), 1, "{}", out.0);
+            assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+        }
+
+        /// Off: the tool says so and renders nothing.
+        #[tokio::test]
+        async fn the_standards_tool_off_renders_nothing() {
+            let (_d, server, h) = compose_server_fixture();
+            serve(&h, Vec::new());
+            let Json(out) = server.homelab_compose_standards(standards_params()).await;
+            assert_eq!(out.0["enabled"], false, "{}", out.0);
+            assert!(out.0["projects"][0].get("findings").is_none(), "{}", out.0);
+            assert!(h.calls_of(Method::ComposeConfig).is_empty());
+        }
+    }
+
     /// `homelab_compose_baseline`: a read of `compose.baseline` for the
     /// caller's role, grantable on the project.
     mod compose_baseline_tool {
@@ -23405,6 +24282,7 @@ nodes:
                 "homelab_file_read",
                 "homelab_secret_list",
                 "homelab_compose_baseline",
+                "homelab_compose_standards",
                 "homelab_dataset_list",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
@@ -24447,7 +25325,8 @@ nodes:
                 "homelab_which"
                 | "homelab_check"
                 | "homelab_secret_list"
-                | "homelab_compose_baseline" => {
+                | "homelab_compose_baseline"
+                | "homelab_compose_standards" => {
                     json!({"service": "jellyfin", "node": "nodeA"})
                 }
                 "homelab_logs" | "homelab_inspect" => {
@@ -24530,6 +25409,7 @@ nodes:
                 "homelab_file_rename" => server.homelab_file_rename(p(args)).await,
                 "homelab_secret_list" => server.homelab_secret_list(p(args)).await,
                 "homelab_compose_baseline" => server.homelab_compose_baseline(p(args)).await,
+                "homelab_compose_standards" => server.homelab_compose_standards(p(args)).await,
                 "homelab_secret_set" => server.homelab_secret_set(p(args)).await,
                 "homelab_secret_generate" => server.homelab_secret_generate(p(args)).await,
                 "homelab_secret_copy" => server.homelab_secret_copy(p(args)).await,
@@ -28478,6 +29358,23 @@ nodes:
                         vec![compose_row("mcp-hl-ctrl", "mcp")],
                     );
                     server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+                    // The self-network guard finds the server's container,
+                    // and a project that declares no network of its.
+                    h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(|_| {
+                        Ok(vec![compose_row("mcp-hl-ctrl", "mcp")])
+                    });
+                    h.on::<hlctrl_priv::proto::docker_ops::DockerContainerDetail, _>(|p| {
+                        Ok(self_detail(
+                            p.container.as_str(),
+                            &[("net-internet", "10.0.0.2")],
+                        ))
+                    });
+                    h.on::<hlctrl_priv::proto::docker_ops::ComposeNetworks, _>(|_| {
+                        Ok(hlctrl_priv::proto::docker_ops::NetworksReport {
+                            ok: true,
+                            ..Default::default()
+                        })
+                    });
                     (h, server)
                 };
                 let runs = |h: &FakeHelper| h.calls_of(Method::ComposeRun).len();

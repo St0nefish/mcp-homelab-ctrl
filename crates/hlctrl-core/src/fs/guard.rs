@@ -149,7 +149,31 @@ impl PathGuard {
     /// [`evaluate`](Self::evaluate) with [`Operation::denial_effect`] applied.
     /// This is the entry point callers should use.
     pub fn apply(&self, target: Target<'_>, op: Operation) -> Outcome {
-        match self.evaluate(target, op) {
+        Self::outcome(self.evaluate(target, op), op)
+    }
+
+    /// [`apply`](Self::apply) for a caller of kind `caller`
+    /// ([`evaluate_for`](Self::evaluate_for)): an admin's mutation needs no
+    /// allow entry. A dataset mutation of an admin's that no
+    /// `fs.allow_datasets` entry covers is admitted here and asks at the
+    /// server (an `always` tool, or `write_unlisted_dataset`).
+    pub fn apply_for(&self, target: Target<'_>, op: Operation, caller: CallerKind) -> Outcome {
+        Self::outcome(self.evaluate_for(target, op, caller), op)
+    }
+
+    /// [`permits`](Self::permits) for a caller of kind `caller`
+    /// ([`apply_for`](Self::apply_for)).
+    pub fn permits_for(
+        &self,
+        target: Target<'_>,
+        op: Operation,
+        caller: CallerKind,
+    ) -> Result<bool, FsError> {
+        self.apply_for(target, op, caller).into_result()
+    }
+
+    fn outcome(decision: Decision, op: Operation) -> Outcome {
+        match decision {
             Decision::Allow => Outcome::Allowed,
             Decision::Deny(reason) => match op.denial_effect() {
                 DenialEffect::Skip => Outcome::Skipped(reason),

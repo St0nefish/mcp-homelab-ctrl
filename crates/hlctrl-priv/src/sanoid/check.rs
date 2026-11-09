@@ -1,23 +1,29 @@
 //! Validating a candidate `sanoid.conf` with `sanoid` itself (§11.12).
 //!
-//! sanoid has no configuration-check flag: it reads and checks its whole
-//! configuration (`init`) on every run, and dies on a file it cannot parse or
-//! a key it does not know. The check therefore runs sanoid in the one mode
-//! that changes nothing:
+//! sanoid has no configuration-check flag (none through 2.3.0; there is no
+//! `--configcheck`): it reads and checks its whole configuration (`init`) on
+//! every run, and dies on a file it cannot parse, a key it does not know or
+//! a `sanoid.defaults.conf` older than it needs. The check therefore runs
+//! sanoid with no action at all, so that `init` is all it does:
 //!
 //! ```text
 //! sanoid --configdir <scratch> --cache-dir <scratch>/cache --run-dir <scratch>/run
-//!        --take-snapshots --readonly
+//!        --readonly
 //! ```
 //!
-//! `--readonly` makes `--take-snapshots` print what it would do: no snapshot
-//! is taken and no `pre_snapshot_script` or `post_snapshot_script` runs. The
-//! scratch directory holds the candidate and a copy of the real
-//! `sanoid.defaults.conf`, and takes sanoid's own cache and lock files, so
-//! the node's `/var/cache/sanoid` and `/var/run/sanoid` are not touched. An
-//! action flag is required on top of the directory options: with only
-//! `--configdir`, `--cache-dir` and `--run-dir` sanoid falls back to
-//! `--cron --verbose`, which takes and prunes snapshots.
+//! sanoid falls back to `--cron --verbose` (take and prune) when fewer than
+//! four options are set, counting its three directory defaults; `--readonly`
+//! is the fourth, and holds on its own too: it takes no snapshot and runs no
+//! `pre_snapshot_script` or `post_snapshot_script` even in a mode that would.
+//! With no action flag sanoid lists no snapshot. That listing (a `zfs get` of
+//! every snapshot under every configured dataset, which `--take-snapshots`
+//! needs) is what makes a full pass slow on a node with many snapshots, slow
+//! enough to outlast the helper's child timeout. What `init` still asks zfs is
+//! the child datasets of each `recursive` section (`zfs list -t
+//! filesystem,volume -r`), which reads no snapshot. The scratch directory
+//! holds the candidate and a copy of the real `sanoid.defaults.conf`, and
+//! takes sanoid's own cache and lock files, so the node's `/var/cache/sanoid`
+//! and `/var/run/sanoid` are not touched.
 
 use std::borrow::Cow;
 use std::ffi::OsStr;
@@ -296,7 +302,6 @@ pub fn command<'a>(programs: &'a Programs, scratch: &'a Scratch) -> Result<Cmd<'
             .fd_child(fd, &Sub::Cache)?
             .lit("--run-dir")
             .fd_child(fd, &Sub::Run)?
-            .lit("--take-snapshots")
             .lit("--readonly"))
     };
     build().map_err(|e| HelperError::from(ExecError::from(e)))

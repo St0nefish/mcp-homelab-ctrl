@@ -133,6 +133,7 @@ methods! {
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
     ComposeDrift => "compose.drift",
+    ComposeNetworks => "compose.networks",
     // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
@@ -199,7 +200,8 @@ impl Method {
             | Method::ComposePs
             | Method::ComposeBaseline
             | Method::ComposeDrift
-            | Method::HostRefScan => false,
+            | Method::HostRefScan
+            | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
@@ -314,7 +316,8 @@ impl Method {
             | Method::ComposeBaselineAdd
             | Method::ComposeDrift
             | Method::SecretDirEnsure
-            | Method::HostRefScan => true,
+            | Method::HostRefScan
+            | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet
             | Method::PolicySync

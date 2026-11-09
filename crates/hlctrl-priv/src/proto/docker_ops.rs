@@ -2049,7 +2049,78 @@ pub struct ConfigReport {
     /// `error`, the paths and the items. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// What the controller's compose standards checks read
+    /// (`hlctrl_core::standards`): the raw compose files and the render.
+    /// Omitted when the project did not render, and by a helper that
+    /// predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standards: Option<StandardsSources>,
 }
+
+/// The sources of a project's compose standards check: what a render no
+/// longer shows (relative paths as written, the list or mapping form of a
+/// network attachment, comments, line numbers) comes from the raw files, and
+/// what compose decided (merged `extends`, interpolated values, the implicit
+/// `default` network) from the render. Known secret values are scrubbed
+/// from both, as from the rest of the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsSources {
+    /// The project directory, absolute.
+    pub project_dir: String,
+    /// Every compose file compose reads for the project, the `-f` files
+    /// first (a candidate in place of its file), then each file reached
+    /// through `include` or `extends` inside the project directory.
+    pub files: Vec<StandardsFile>,
+    /// The project's render (`docker compose config --format json`, every
+    /// profile enabled), cut to the keys the standards read
+    /// ([`STANDARDS_SERVICE_KEYS`]): no environment.
+    pub render: serde_json::Value,
+    /// Files left out of `files` because the sources would exceed
+    /// [`STANDARDS_SOURCES_MAX`] bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+}
+
+/// One raw compose file of [`StandardsSources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsFile {
+    /// Absolute.
+    pub path: String,
+    pub text: String,
+    /// Reached through an `include` (directly, or through a file that was).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub included: bool,
+    /// `${PROJECT_BASE_PATH}` as compose resolves it in this file: from
+    /// the project's `.env`, and in an included file the including file's
+    /// value first. `None` when no env file sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    /// Why `${PROJECT_BASE_PATH}` could not be resolved here, when an env
+    /// file might set it but the helper could not read it as compose would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path_unresolved: Option<String>,
+}
+
+/// The service keys a [`StandardsSources::render`] keeps.
+pub const STANDARDS_SERVICE_KEYS: &[&str] = &[
+    "image",
+    "build",
+    "networks",
+    "network_mode",
+    "labels",
+    "volumes",
+    "user",
+    "read_only",
+    "cap_drop",
+    "command",
+    "entrypoint",
+    "env_file",
+];
+
+/// The most bytes of raw file text a [`StandardsSources`] carries.
+pub const STANDARDS_SOURCES_MAX: usize = 4 * 1024 * 1024;
 
 /// `services` and every service they depend on in `depends_on` (each
 /// service's dependencies, [`ConfigReport::depends_on`]), transitively: what
@@ -2373,6 +2444,115 @@ pub struct OneshotResult {
     pub redactions: u32,
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub container_left: bool,
+}
+
+/// `compose.networks`: the project's top-level networks as compose renders
+/// them (every profile enabled), each beside the live docker network of
+/// that name. Reads only; the admin's alone (`denied`, rule `admin_only`,
+/// for a tenant). The MCP server asks it for its own self-network guard,
+/// whatever the caller.
+pub struct ComposeNetworks;
+
+impl Op for ComposeNetworks {
+    const METHOD: Method = Method::ComposeNetworks;
+    type Params = NetworksParams;
+    type Result = NetworksReport;
+}
+
+/// `compose.networks`'s request: the project, and who asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworksParams {
+    pub project: ProjectName,
+    /// Who the request is made for: an admin.
+    pub role: Role,
+}
+
+/// `compose.networks`'s result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworksReport {
+    /// Compose rendered the project.
+    pub ok: bool,
+    /// Why not: compose's bounded stderr, or the pre-check's refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Every top-level network the render declares, by key.
+    #[serde(default)]
+    pub networks: Vec<ProjectNetwork>,
+    /// How many secret values (§8.2) were replaced by `<redacted>`. Omitted
+    /// when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+}
+
+/// One top-level network of a project's render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ProjectNetwork {
+    /// Its key under the render's `networks`.
+    pub key: String,
+    /// The docker name compose gives it: its `name`, else the key when
+    /// external, else `<project>_<key>`.
+    pub name: String,
+    /// `external`: compose never creates, recreates or removes it.
+    pub external: bool,
+    /// What the render sets; a field it leaves out is `None` (or empty).
+    pub rendered: NetworkSpec,
+    /// The docker network of that name, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveNetwork>,
+}
+
+/// A network's definition, as compose renders it or as `docker network
+/// inspect` reports it. In a render, a field compose leaves out is `None`
+/// (or empty); a live network fills every field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_ipv6: Option<bool>,
+    /// `driver_opts` / `.Options`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: std::collections::BTreeMap<String, String>,
+    /// `ipam.driver` / `.IPAM.Driver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipam_driver: Option<String>,
+    /// `ipam.config` / `.IPAM.Config`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipam: Vec<IpamPool>,
+    /// `labels` / `.Labels`, less compose's own `com.docker.compose.*`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// One IPAM pool of a network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct IpamPool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_range: Option<String>,
+}
+
+/// A live docker network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LiveNetwork {
+    pub spec: NetworkSpec,
+    /// Its `com.docker.compose.project` label: the project that created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
 }
 
 /// `compose.ps`.

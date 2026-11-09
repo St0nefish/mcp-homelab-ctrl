@@ -8,7 +8,7 @@
 
 use hlctrl_priv::proto::docker_ops::{
     BaselineSource, BindViolation, Candidate, ComposeConfig, ComposeLocate, ConfigParams,
-    ConfigReport, ItemStatus, ProjectParams, RenderItem,
+    ConfigReport, ItemStatus, ProjectParams, RenderItem, StandardsSources,
 };
 use hlctrl_priv::proto::role::{AllowanceFields, Role};
 use hlctrl_priv::proto::stream::StreamIn;
@@ -75,6 +75,9 @@ pub struct RenderCheck {
     /// Each rendered service's dependencies (`ConfigReport::depends_on`):
     /// what a run naming services deploys besides them.
     pub depends_on: std::collections::BTreeMap<String, Vec<String>>,
+    /// What the compose standards checks read (`ConfigReport::standards`):
+    /// `None` from a helper that predates it.
+    pub standards: Option<StandardsSources>,
 }
 
 impl RenderCheck {
@@ -100,6 +103,7 @@ pub fn check_config_report(report: &ConfigReport) -> Result<RenderCheck> {
             refusals: report.refusals.clone(),
             baseline: report.baseline,
             depends_on: report.depends_on.clone(),
+            standards: report.standards.clone(),
         });
     }
     Err(HlError::ValidationFailed {

@@ -56,23 +56,32 @@ fn limits() -> CaptureLimits {
 }
 
 #[test]
-fn the_command_is_a_readonly_snapshot_pass_over_a_private_directory() {
+fn the_command_is_a_readonly_init_only_run_over_a_private_directory() {
     let fx = Fx::new("exit 0");
     let scratch = fx.scratch("[a]\n");
     let cmd = command(&fx.programs, &scratch).unwrap();
     let argv = cmd.summary().0;
     let n = scratch.dir.as_fd().as_raw_fd();
     let _ = n;
-    assert_eq!(argv.len(), 8, "{argv:?}");
+    assert_eq!(argv.len(), 7, "{argv:?}");
     assert_eq!(argv[0], "--configdir");
     assert!(argv[1].starts_with("/proc/self/fd/"), "{argv:?}");
     assert_eq!(argv[2], "--cache-dir");
     assert_eq!(argv[3], format!("{}/cache", argv[1]));
     assert_eq!(argv[4], "--run-dir");
     assert_eq!(argv[5], format!("{}/run", argv[1]));
-    // The action flag keeps sanoid out of its `--cron` default, and
-    // `--readonly` keeps it from taking a snapshot or running a script.
-    assert_eq!(argv[6..], ["--take-snapshots", "--readonly"]);
+    // No action flag: sanoid only parses and checks the configuration and
+    // lists no snapshot. `--readonly` is the fourth option, which keeps it
+    // out of its `--cron` default, and takes no snapshot on its own.
+    assert_eq!(argv[6..], ["--readonly"]);
+    for action in [
+        "--take-snapshots",
+        "--prune-snapshots",
+        "--cron",
+        "--force-update",
+    ] {
+        assert!(!argv.contains(&action.to_string()), "{argv:?}");
+    }
 }
 
 use std::os::fd::AsRawFd as _;
@@ -181,8 +190,8 @@ exit 255
         e.data
     );
     assert_eq!(e.data["argv"][0], "--configdir");
-    assert_eq!(e.data["argv"][6], "--take-snapshots");
-    assert_eq!(e.data["argv"][7], "--readonly");
+    assert_eq!(e.data["argv"][6], "--readonly");
+    assert!(e.data["argv"].get(7).is_none(), "{:?}", e.data);
 }
 
 #[test]
@@ -202,4 +211,29 @@ fn a_scratch_directory_is_refused_in_a_shared_base() {
     let e = Scratch::create(&fx.base(), b"", b"").err().unwrap();
     assert_eq!(e.kind, ErrorKind::Internal);
     assert_eq!(e.data_str("reason"), Some("runtime_dir"));
+}
+
+#[test]
+fn the_check_takes_no_action_so_it_stays_inside_a_short_timeout() {
+    // A fake sanoid that would outlast the limit on any action that lists
+    // snapshots (as a real one does on a node with many of them) and accepts
+    // only the init-only form.
+    let fx = Fx::new(
+        r#"
+for a in "$@"; do
+  case "$a" in
+    --take-snapshots|--prune-snapshots|--cron|--force-update|--monitor-*) sleep 30 ;;
+  esac
+done
+[ "$7" = --readonly ] && [ "$#" -eq 7 ] || exit 9
+"#,
+    );
+    let scratch = fx.scratch("[a]\nautosnap = yes\n");
+    let short = CaptureLimits {
+        timeout: std::time::Duration::from_secs(5),
+        ..limits()
+    };
+    let started = std::time::Instant::now();
+    run(&fx.programs, &scratch, &short).unwrap();
+    assert!(started.elapsed() < std::time::Duration::from_secs(5));
 }

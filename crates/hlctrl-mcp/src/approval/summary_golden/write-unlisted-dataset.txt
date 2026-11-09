@@ -1,0 +1,9 @@
+Create dataset bulk/backup/syncoid/media on box1
+Why it asks: creates a dataset no allow_datasets entry covers
+
+Reasons:
+  - it creates dataset bulk/backup/syncoid/media, which no fs.allow_datasets entry covers
+Target (as the server resolved it):
+  node: box1
+  dataset: bulk/backup/syncoid/media
+Tool: homelab_dataset_create (dataset.create)

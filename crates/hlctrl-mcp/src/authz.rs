@@ -1403,6 +1403,7 @@ impl HomelabServer {
         )?;
         self.self_compose_gate(principal, op, &inv, &m, service, services)
             .await?;
+        self.self_network_gate(op, &inv, &m).await?;
         let scope = if permits(principal, op, &project_of(&m)) {
             ComposeScope::Project
         } else if by_container {
@@ -1512,6 +1513,106 @@ impl HomelabServer {
             id.node
         );
         self.approve_self_target(principal, op, target, what).await
+    }
+
+    /// Refuse, for every caller, a compose `op` on project `m` that would
+    /// remove or recreate a docker network this server's own container is
+    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`,
+    /// `rmi` or `rm` of a project declaring one non-external, `up` or `rebuild`
+    /// whose rendered definition of one differs from the live network. Only
+    /// on this server's own node, and only with the self variables set;
+    /// any other op passes. When the server's networks or the project's
+    /// cannot be read, it is refused too (`reason: unknown`): it cannot be
+    /// ruled out.
+    async fn self_network_gate(
+        &self,
+        op: &'static str,
+        inv: &Inventory,
+        m: &ServiceMatch,
+    ) -> Result<(), HlError> {
+        use hlctrl_core::self_network::{self, Effect};
+        let Some(id) = &self.self_identity else {
+            return Ok(());
+        };
+        let Some(effect) = Effect::of_op(op) else {
+            return Ok(());
+        };
+        if m.node != id.node {
+            return Ok(());
+        }
+        let refuse = |reason: &str, networks: Vec<String>, what: String| {
+            let mut data = hlctrl_core::error::ErrorData::new();
+            data.insert("node".into(), json!(m.node));
+            data.insert("project".into(), json!(m.project));
+            data.insert("op".into(), json!(op));
+            data.insert("reason".into(), json!(reason));
+            data.insert("networks".into(), json!(networks));
+            HlError::SelfNetwork {
+                message: format!(
+                    "{op} of '{}' on {}: {what}. This server reaches {} through those \
+                     networks, so the operation would cut it off mid-run. Do it over ssh on \
+                     the node, or with `hlctrl compose` from a workstation; if this server's \
+                     address on the network moves, update the hlctrl key's `from=` pins first",
+                    m.project, m.node, m.node
+                ),
+                data,
+            }
+        };
+        let unknown = |what: &str, e: HlError| {
+            refuse(
+                "unknown",
+                Vec::new(),
+                format!(
+                    "{what} could not be read ({}: {e}), so it cannot be ruled out that it \
+                     removes or recreates a network this server is attached to",
+                    code_of(&e)
+                ),
+            )
+        };
+        let own = self_network::own_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &id.node,
+            &id.project,
+            id.service.as_deref(),
+        )
+        .await
+        .map_err(|e| unknown("this server's own networks", e))?;
+        let report = self_network::project_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &m.node,
+            &m.project,
+        )
+        .await
+        .map_err(|e| unknown("the project's networks", e))?;
+        let hits = self_network::collisions(effect, &m.project, &own, &report);
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let what = hits
+            .iter()
+            .map(|c| match c.effect {
+                Effect::Removes => format!("it removes network {}", c.network),
+                Effect::Recreates => format!(
+                    "it recreates network {} (its {} differ from the live network)",
+                    c.network,
+                    c.differs.join(", ")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let reason = match effect {
+            Effect::Removes => "removes",
+            Effect::Recreates => "recreates",
+        };
+        Err(refuse(
+            reason,
+            hits.into_iter().map(|c| c.network).collect(),
+            what,
+        ))
     }
 
     /// The containers a compose call of `op` on `services` of project `m`
@@ -2717,6 +2818,111 @@ impl HomelabServer {
             auth.caller().role_for([&project]),
         )
         .await
+    }
+
+    /// The authorized project's compose standards report
+    /// (`compose.standards`): a dry run judged for the caller, then the
+    /// findings. A read: it refuses no one ([`hlctrl_core::standards::report`]).
+    pub(crate) async fn compose_standards_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<Value, HlError> {
+        auth.require("compose.standards")?;
+        let m = &auth.subject.0;
+        let entry = node_entry(inv, &m.node)?;
+        let project = node_ops::oneshot_project(m)?;
+        let policy = self.policy.current();
+        let report = hlctrl_core::standards::project_report(
+            self.runner.as_ref(),
+            policy.standards(),
+            &m.node,
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &project,
+            auth.caller().role_for([&project]),
+        )
+        .await?;
+        Ok(standards_value(&m.node, &m.project, report.as_ref()))
+    }
+
+    /// `homelab_compose_standards` without a service: every compose project
+    /// on `node` (every helper node when `None`) the gate keeps, each with
+    /// its report, and the nodes or projects that could not be read. A
+    /// grant that keeps none is refused like any call outside its scope.
+    pub(crate) async fn standards_listed(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<Value>), HlError> {
+        let principal = gate.principal();
+        let named = json!({"type": "node", "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        if let Some(n) = node
+            && inv.get(n).is_none()
+        {
+            return Err(HlError::UnknownNode {
+                node: n.to_string(),
+            });
+        }
+        let policy = self.policy.current();
+        let caller = principal.caller_role();
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let mut projects = Vec::new();
+        let mut errors = Vec::new();
+        for (name, entry) in inv.helper_nodes() {
+            if node.is_some_and(|n| n != name) || scope.as_ref().is_some_and(|s| !s.contains(name))
+            {
+                continue;
+            }
+            let roots = match discovery::project_roots(runner, &inv, &self.cfg, name).await {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(json!({"node": name, "error": hlctrl_core::error::envelope(&e)}));
+                    continue;
+                }
+            };
+            for (project, root) in roots {
+                let target = OpTarget::Project {
+                    node: name.to_string(),
+                    project: project.clone(),
+                    root: Some(root),
+                };
+                if !gate.keep(&target) {
+                    continue;
+                }
+                let Ok(pn) = hlctrl_core::priv_client::proto::types::ProjectName::parse(&project)
+                else {
+                    continue;
+                };
+                match hlctrl_core::standards::project_report(
+                    runner,
+                    policy.standards(),
+                    name,
+                    &entry.ssh_host,
+                    &self.cfg.deploy_user,
+                    &pn,
+                    caller.role_for([&pn]),
+                )
+                .await
+                {
+                    Ok(r) => projects.push(standards_value(name, &project, r.as_ref())),
+                    // A directory with no compose file yet has nothing to check.
+                    Err(HlError::Helper { error, .. })
+                        if error.data.get("reason").and_then(Value::as_str)
+                            == Some("no_compose_file") => {}
+                    Err(e) => errors.push(json!({
+                        "node": name, "project": project,
+                        "error": hlctrl_core::error::envelope(&e),
+                    })),
+                }
+            }
+        }
+        if projects.is_empty() && errors.is_empty() && matches!(principal, Principal::Grant(_)) {
+            return Err(self.refuse(gate.op, named, "no project in scope"));
+        }
+        Ok((projects, errors))
     }
 
     pub(crate) async fn secret_set_of(
@@ -3966,4 +4172,19 @@ pub(crate) fn node_entry<'a>(
     inv.get(node).ok_or_else(|| HlError::UnknownNode {
         node: node.to_string(),
     })
+}
+
+/// One project's entry of a `homelab_compose_standards` response.
+pub(crate) fn standards_value(
+    node: &str,
+    project: &str,
+    report: Option<&hlctrl_core::standards::StandardsReport>,
+) -> Value {
+    let mut v = json!({"node": node, "project": project});
+    if let Some(r) = report {
+        v["checked"] = json!(r.checked);
+        v["findings"] = json!(r.findings);
+        v["summary"] = json!(r.summary);
+    }
+    v
 }

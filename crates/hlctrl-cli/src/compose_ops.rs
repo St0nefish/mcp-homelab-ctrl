@@ -27,7 +27,9 @@ use hlctrl_core::discovery;
 use hlctrl_core::display_escape::{escape_line, escape_text};
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::priv_client::proto::docker_ops::Signal;
+use hlctrl_core::priv_client::proto::types::ProjectName;
 use hlctrl_core::ssh::SshRunner;
+use hlctrl_core::standards::{StandardsConfig, StandardsReport};
 
 // ---------------------------------------------------------------------------
 // ComposeOp value-enum
@@ -50,6 +52,9 @@ pub enum ComposeOp {
     Kill,
     /// Staleness / image freshness check (does NOT use the scheduler).
     Check,
+    /// The homelab compose standards findings of each project (a read; does
+    /// NOT use the scheduler).
+    Standards,
 }
 
 /// `--signal`: one of the helper's closed set, by its plain name (`KILL`).
@@ -81,7 +86,7 @@ pub fn op_to_cmd(op: ComposeOp, signal: Option<Signal>, build: BuildOpts) -> Opt
         ComposeOp::Rebuild => Some(ComposeCmd::Rebuild(build)),
         ComposeOp::Rm => Some(ComposeCmd::Rm),
         ComposeOp::Rmi => Some(ComposeCmd::Rmi),
-        ComposeOp::Check => None,
+        ComposeOp::Check | ComposeOp::Standards => None,
     }
 }
 
@@ -101,7 +106,91 @@ pub fn op_name(op: ComposeOp) -> &'static str {
         ComposeOp::Rmi => "rmi",
         ComposeOp::Kill => "kill",
         ComposeOp::Check => "check",
+        ComposeOp::Standards => "standards",
     }
+}
+
+// ---------------------------------------------------------------------------
+// Compose standards
+// ---------------------------------------------------------------------------
+
+/// One target's compose standards report: the project's dry run judged for
+/// the admin, then [`hlctrl_core::standards::report`] (the CLI is always
+/// the admin and is never refused). `None` when the checks are off.
+///
+/// # Errors
+///
+/// The dry run's, with its `HlError` kept.
+pub async fn standards_of(
+    runner: &dyn SshRunner,
+    cfg: Option<&StandardsConfig>,
+    target: &ComposeTarget,
+) -> hlctrl_core::Result<Option<StandardsReport>> {
+    let project =
+        ProjectName::parse(&target.project).map_err(|e| hlctrl_core::HlError::InvalidInput {
+            message: format!("project {:?}: {e}", target.project),
+        })?;
+    hlctrl_core::standards::project_report(
+        runner,
+        cfg,
+        &target.node,
+        &target.ssh_host,
+        &target.ssh_user,
+        &project,
+        target.caller.role_for([&project]),
+    )
+    .await
+}
+
+/// `compose standards`'s body: `{"enabled", "projects": [{node, project,
+/// checked, findings, summary}], "errors": [{node, project, error}]}` (the
+/// tool's shape), and whether a project could not be checked.
+pub fn standards_body(
+    enabled: bool,
+    results: &[(&ComposeTarget, hlctrl_core::Result<Option<StandardsReport>>)],
+) -> (serde_json::Value, bool) {
+    let mut projects = Vec::new();
+    let mut errors = Vec::new();
+    for (t, r) in results {
+        match r {
+            Ok(r) => {
+                let mut v = serde_json::json!({"node": t.node, "project": t.project});
+                if let Some(r) = r {
+                    v["checked"] = serde_json::json!(r.checked);
+                    v["findings"] = serde_json::json!(r.findings);
+                    v["summary"] = serde_json::json!(r.summary);
+                }
+                projects.push(v);
+            }
+            Err(e) => errors.push(serde_json::json!({
+                "node": t.node, "project": t.project,
+                "error": hlctrl_core::error::envelope(e),
+            })),
+        }
+    }
+    let failed = !errors.is_empty();
+    (
+        serde_json::json!({"enabled": enabled, "projects": projects, "errors": errors}),
+        failed,
+    )
+}
+
+/// The terminal lines of `report` for project `key`: its summary, then one
+/// `warning:` line per finding, escaped (they quote node files).
+pub fn standards_lines(key: &str, report: &StandardsReport) -> Vec<String> {
+    let mut out = vec![escape_line(&format!("{key}: {}", report.summary)).into_owned()];
+    for f in &report.findings {
+        let tag = if f.excepted.is_some() {
+            "excepted"
+        } else {
+            "warning"
+        };
+        out.push(escape_line(&format!("  {tag}: {}", f.line_text())).into_owned());
+        if let Some(q) = &f.quote {
+            out.push(escape_line(&format!("      | {q}")).into_owned());
+        }
+    }
+    out
 }
 
 // ---------------------------------------------------------------------------
@@ -202,7 +291,10 @@ impl TargetSelection {
                 "--services needs a <SERVICE> target: --node and --all-nodes select whole projects"
             ));
         }
-        if matches!(op, ComposeOp::Down | ComposeOp::Rmi | ComposeOp::Check) {
+        if matches!(
+            op,
+            ComposeOp::Down | ComposeOp::Rmi | ComposeOp::Check | ComposeOp::Standards
+        ) {
             return Err(anyhow!(
                 "--services cannot be combined with down, rmi or check: they act on the whole project"
             ));
@@ -1632,6 +1724,79 @@ nodes:
             lines[2].starts_with("[box4/myapp] hint (not_allowed): ")
                 && lines[2].ends_with("(hlctrl usage --section bind-mounts)"),
             "{s}"
+        );
+    }
+
+    // -----------------------------------------------------------------------
+    // compose standards
+    // -----------------------------------------------------------------------
+
+    /// `compose standards` (and the warnings `up` prints) dry-run each
+    /// target for the admin and report its findings as the tool does,
+    /// escaped for the terminal; a finding never fails the command.
+    #[tokio::test]
+    async fn standards_reports_each_target_for_the_admin() {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeConfig, ConfigReport, StandardsFile, StandardsSources,
+        };
+        let h = FakeHelper::new();
+        h.on::<ComposeConfig, _>(|_| {
+            Ok(ConfigReport {
+                ok: true,
+                standards: Some(StandardsSources {
+                    project_dir: "/p/myapp".into(),
+                    files: vec![StandardsFile {
+                        path: "/p/myapp/compose.yaml".into(),
+                        text: "services:\n  web:\n    image: nginx@sha256:abc\u{1b}\n".into(),
+                        included: false,
+                        base_path: Some("/p/myapp".into()),
+                        base_path_unresolved: None,
+                    }],
+                    render: serde_json::json!({"services": {"web": {
+                        "image": "nginx@sha256:abc", "network_mode": "host"}}}),
+                    omitted: Vec::new(),
+                }),
+                ..ConfigReport::default()
+            })
+        });
+        let cfg = StandardsConfig::from_server_yaml(
+            "standards: {enabled: true, traefik_project: traefik}\n",
+        )
+        .unwrap();
+        let t = ComposeTarget::new(
+            "box4",
+            "myapp",
+            "box4.lan",
+            "hlctrl",
+            "/p/myapp/compose.yaml",
+            crate::CLI_CALLER,
+        );
+        let r = standards_of(&h, cfg.as_ref(), &t).await.unwrap().unwrap();
+        assert_eq!(r.findings.len(), 1);
+        assert_eq!(r.findings[0].rule.id(), "standards:image_digest");
+        assert_eq!(
+            h.calls_of(hlctrl_priv::proto::Method::ComposeConfig)[0].params["role"],
+            "admin"
+        );
+        let lines = standards_lines(&t.key, &r);
+        assert!(
+            lines[1].starts_with("  warning: standards:image_digest"),
+            "{lines:?}"
+        );
+        assert!(lines[2].contains("\\u{1b}"), "escaped: {lines:?}");
+        let results = vec![(&t, Ok(Some(r)))];
+        let (body, failed) = standards_body(true, &results);
+        assert!(!failed);
+        assert_eq!(body["projects"][0]["findings"][0]["line"], 3);
+        // Off: nothing is asked.
+        let off = StandardsConfig::from_server_yaml(
+            "standards: {enabled: false, traefik_project: traefik}\n",
+        )
+        .unwrap();
+        assert_eq!(standards_of(&h, off.as_ref(), &t).await.unwrap(), None);
+        assert_eq!(
+            h.calls_of(hlctrl_priv::proto::Method::ComposeConfig).len(),
+            1
         );
     }
 }

@@ -1431,6 +1431,12 @@ controller decides:
     `compose.baseline` reads the record (or a seed preview), served as
     `homelab_compose_baseline` (grantable on a project, root or node rule) and
     `hlctrl compose-baseline`.
+  - **Compose standards** (server side, per role; operation-safety §8.9).
+    `compose.config` also reports the raw compose files and a cut of the
+    render; the controller's `hlctrl_core::standards::check` judges them
+    against `server.yaml` `standards`. A tenant is refused an error finding
+    on a compose write or `up`/`rebuild`; the admin gets every finding as a
+    warning and is never refused. Node policy holds nothing for it.
     What the helper cannot vouch for between check and verb (symlinks, remote
     includes, `$` paths, unverified socket proxies) is refused whatever the
     allowance holds. A tenant's vetted socket proxies and allowance-pinned

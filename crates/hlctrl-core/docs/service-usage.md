@@ -56,7 +56,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
   privileged container, a call on the server's own project, a change of a policy root's
   own attributes, a change of a path no `allow_paths` entry covers (a host file outside
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
-  create with a property a tenant could not set. The owner's `server.yaml` can change any
+  create with a property a tenant could not set or of a dataset no `allow_datasets` entry
+  covers. The owner's `server.yaml` can change any
   of these. The client shows the question, or the call answers `approval_required`: then
   call `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given
   (the summary is several lines of plain text, a diff among them: pass every line and
@@ -570,12 +571,20 @@ name, judged here.
     argument; it asks approval only when the create gives a property a tenant could not
     set (the `dredge:` properties, `readonly`, `canmount`, a wide `sharenfs`, ...), and a
     create of ordinary properties runs unasked. `encryption` is never settable.
+    No `allow_datasets` entry is needed for any of these, or for a dataset destroy (a
+    syncoid replica of a retired service, say): the tool asks instead, as an `always`
+    tool, or for a create of a dataset no entry covers by `write_unlisted_dataset`. A
+    snapshot create and a hold still need an entry.
   - **tenant:** the properties a grant may set, on a create as on a set (`compression`,
     `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `xattr`, `acltype`); `pre-`
     snapshots only for a rollback or a snapshot destroy; any other property, on a create
-    or a set, is refused (a `dredge:` one with `reserved_property`).
-  - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
-    `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
+    or a set, is refused (a `dredge:` one with `reserved_property`). Every dataset
+    change, snapshot and hold needs an `allow_datasets` entry (`denied`, rule
+    `allow_datasets`); that scope is final.
+  - **both:** `block_datasets` refuses a dataset and everything under it, and dockerd's
+    `docker/system` datasets and a pool root are never changed. A dataset mounted where
+    the helper's own files are (`/`, `/etc`, `/var/lib`, ...), or one with a child
+    mounted there, is refused a rollback, a
     destroy, an unmount and a change of `mountpoint`, `canmount`, `readonly` or
     `sharenfs` (a tuning property such as `compression` or `atime` is allowed), and a
     create whose mountpoint, given or
@@ -692,6 +701,14 @@ name, judged here.
     lifecycle verb that touches only other services of the project asks, and so does `pull`.
   - **tenant:** nothing reaches it (`self_target`); the refusal is final.
   - **both:** its `secrets/` cannot be read (`self_target`).
+- The MCP server's own networks (`self_network`), **both** roles, on the server's node: a
+  compose `down`, `rmi` or `rm` of a project that declares, non-external, a network the
+  server's container is attached to, and an `up` or `rebuild` whose rendered definition of
+  that network differs from the live one (so compose would recreate it), are refused. The
+  server would lose its connection mid-run. `data.reason` is `removes`, `recreates`, or
+  `unknown` when the networks could not be read; `data.networks` names them. Not
+  approvable: tell the user, who does it over ssh or with `hlctrl compose` from a
+  workstation. Without the server's self variables this guard does not apply.
 - For why something is down, look before changing anything.
 
 ### The baseline
@@ -774,6 +791,120 @@ a tenant's runs with it.
     you change a project. Checking a compose file (`compose.config`) never changes the
     baseline.
 
+## standards
+
+The homelab compose standards: house rules every compose project follows, checked by the
+server on every compose-file write or edit (`homelab_file_write`, `homelab_file_edit`,
+`homelab_secret_wire`), on `homelab_compose` `up` and `rebuild`, and on demand with
+`homelab_compose_standards` (`hlctrl compose standards`). They are on when the server's
+`server.yaml` has a `standards` section with `enabled: true`.
+
+- **Tenant:** a finding of severity `error` refuses the call (`denied`, rule `standards`);
+  `data.findings` lists each one with its `rule`, `file`, `line`, `quote` and `fix`, and
+  nothing was written or run. A `warning` is reported only. Fix the file and retry.
+- **Admin:** never refused. Every finding comes back as a warning in the response's
+  `standards` (`findings` and a one-line `summary`), so a migration may pass through a
+  non-compliant state. When the call asks for approval anyway, the prompt shows them; they
+  never make a call ask.
+- A finding the owner accepted is reported with `excepted` (the reason) and refuses no one.
+
+Each rule, with the right form:
+
+- `standards:paths_relative`, `standards:paths_base_var`, `standards:base_path_env`
+  (errors): every path is absolute. The project `.env` sets `PROJECT_BASE_PATH` to the
+  project directory; bind sources, `secrets:`/`configs:` `file:` and build contexts inside
+  the project are written `${PROJECT_BASE_PATH}/...`; `env_file`, `include` and `extends`
+  are absolute (a literal path, or `${PROJECT_BASE_PATH}/...`). In an `include:`d file the
+  parent's `.env` wins, so the variable is the parent's root:
+
+  ```yaml
+  # .env: PROJECT_BASE_PATH=/fast/docker/data/web
+  services:
+    app:
+      volumes:
+        - ${PROJECT_BASE_PATH}/data:/data
+      env_file: /fast/docker/data/web/secrets/app.env
+  # in child/compose.yml, included by the project:
+  #   - ${PROJECT_BASE_PATH}/child/data:/data
+  ```
+
+- `standards:network_name`, `standards:network_unnamed`, `standards:network_default`
+  (errors): every network is `net-*`, the project's own declared with `name:`, and every
+  service lists its networks (no implicit `default`).
+- `standards:network_internal` (error): the project's own bridge networks are
+  `internal: true`. `standards:egress_owner` (error): an egress network (`net-internet`, on
+  some nodes `net-vpn`) is declared only by its configured owner; everyone else declares
+  it `external: true`.
+
+  ```yaml
+  networks:
+    net-web:
+      name: net-web
+      internal: true
+    net-internet:
+      external: true
+  ```
+
+- `standards:egress_attach` (error): a service on an egress network attaches in mapping
+  form with `gw_priority: -1`, so its peers resolve on the internal network first:
+
+  ```yaml
+      networks:
+        net-web:
+        net-internet:
+          gw_priority: -1
+  ```
+
+- `standards:rp_label`, `standards:rp_join`, `standards:rp_unrouted`, `standards:rp_slug`,
+  `standards:net_traefik` (errors): a `traefik.enable=true` service has the label
+  `traefik.docker.network=net-rp-<slug>` (slug at most 16 characters), joins that network
+  and the project declares it `external: true`; a service without `traefik.enable=true`
+  joins no `net-rp-*`; nothing new joins the legacy `net-traefik` (what the project's
+  baseline already holds there stays).
+
+  ```yaml
+      labels:
+        - traefik.enable=true
+        - traefik.docker.network=net-rp-web
+      networks: {net-web: null, net-rp-web: null}
+  networks:
+    net-rp-web:
+      external: true
+  ```
+
+- `standards:reserved_network` (error): `net-rp-*`, `net-socket-proxy` and `net-traefik`
+  are declared (not `external`) only by the configured traefik project.
+- `standards:address_range` (error), `standards:address_comment` (warning): an `ipam`
+  subnet or an `ipv4_address` pin lies inside the node's pinned range (the upper /17 of
+  its docker /16, never 172.x) and carries a comment, on its line or the line above,
+  naming what depends on it. Macvlan and ipvlan networks are exempt.
+
+  ```yaml
+      ipam:
+        config:
+          - subnet: 198.51.130.0/24  # host policy routing for the VPN
+  ```
+
+- `standards:socket_mount`, `standards:socket_proxy` (errors): only the configured
+  socket-proxy image mounts `/var/run/docker.sock`, and it runs hardened: the socket
+  `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom`
+  argument.
+
+  ```yaml
+    socket-proxy:
+      image: wollomatic/socket-proxy:1
+      user: 65534:999
+      read_only: true
+      cap_drop: [ALL]
+      command: [-allowfrom=traefik, -allowGET=/version]
+      volumes:
+        - /var/run/docker.sock:/var/run/docker.sock:ro
+  ```
+
+- `standards:image_digest` (error), `standards:image_version_pin` (warning): use `:latest`,
+  or a major tag where a major update can break what is built on it; never a digest, and
+  not a full version.
+
 ## discovery
 
 - `homelab_which` resolves a service to its node, project directory and containers.
@@ -799,6 +930,7 @@ document that explains it.
 | `forbidden_by_grant` | The grant has no allow rule for `op` on what the call named (`op` says which), or what it named does not exist. | Never returned. | Work inside the grant; an op or target it does not list needs a wider grant, which only the owner issues. |
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
+| `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |
 | `scrub_unavailable` | Loki lines could not be scrubbed by the node, so none are returned; `cause` says why. | Fix the cause (a node down, unreadable `secrets/` entries), or read current logs with `source=docker`. | A host journal always ends here (it needs every project's secrets); read your containers' logs instead. |

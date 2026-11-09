@@ -116,7 +116,8 @@ the owner needs neither a config edit nor ssh to get past it.
   Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
   admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
-  reads a project's baseline.
+  reads a project's baseline; `standards` is the homelab compose standards check
+  (`server.yaml` `standards`): a tenant is refused an error finding, the admin warned.
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
   `compose.build` over `SshRunner::priv_client`; the helper runs `docker compose
@@ -128,7 +129,7 @@ the owner needs neither a config edit nor ssh to get past it.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
-  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check>`,
+  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check|standards>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,

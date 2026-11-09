@@ -36,6 +36,8 @@ pub mod loki;
 pub mod node_ops;
 pub mod op_target;
 pub mod resolver;
+pub mod self_network;
+pub mod standards;
 pub mod usage;
 
 pub use error::{HlError, Result, SshError};

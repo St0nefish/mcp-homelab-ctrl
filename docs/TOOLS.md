@@ -46,7 +46,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -194,7 +194,12 @@ and disagree resolve to `required`.
     path in a root the entries leave out, such as a `projects: false` data
     root), asks, once per call for every such path (reason kind
     `write_unlisted_path`, one per path; target `{node, paths}`); a read or
-    listing never does, and a write under an `allow_paths` entry never does. `secret_delete`: every `homelab_secret_delete` asks
+    listing never does, and a write under an `allow_paths` entry never does.
+    `write_unlisted_dataset`: an admin's `homelab_dataset_create` of a dataset
+    no `fs.allow_datasets` entry covers asks (reason kind
+    `write_unlisted_dataset`, naming the dataset; target `{node, dataset}`);
+    the helper admits it, held to `block_datasets` and the floor. The other
+    dataset mutations are `always` tools. `secret_delete`: every `homelab_secret_delete` asks
     (reason kind `secret_delete`, naming the project and the secret, with
     `(key K)` for one key; target `{node, project, name, key?}`): the value is
     gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
@@ -208,7 +213,8 @@ and disagree resolve to `required`.
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **One call, one prompt.** A call gathers every reason it needs (the
     tool's `always` mode, `self_target`, `exec_privileged`,
-    `write_unlisted_path`, `root_itself`, `secret_delete`, `dataset_props`, a
+    `write_unlisted_path`, `write_unlisted_dataset`, `root_itself`,
+    `secret_delete`, `dataset_props`, a
     render's new items) before it asks, and asks once, the summary listing all of them,
     before it changes anything: at the end of its target resolution, or, for
     a compose-file write (a `homelab_secret_wire` included) and a compose op,
@@ -262,6 +268,29 @@ and disagree resolve to `required`.
     allowance field that admits it), and its compose ops are refused the
     same way by the helper's run. A helper too old to serve `compose.config`
     fails the gated call `unsupported_operation`.
+  - **Compose standards.** With `server.yaml` `standards.enabled: true`
+    (`hlctrl_core::standards`; rules and examples in `homelab_usage` section
+    `standards`), the same render is checked against the homelab compose
+    standards on `homelab_file_write`, `homelab_file_edit` and
+    `homelab_secret_wire` of a compose file and on `homelab_compose` `up` and
+    `rebuild`. The render comes from `compose.config` with the caller's role;
+    the helper reports the raw compose files (each with its
+    `${PROJECT_BASE_PATH}`) and the render (`ConfigReport.standards`). Each
+    finding is `{ "rule", "severity" ("error" | "warning"), "service"?,
+    "file"?, "line"?, "quote"?, "message", "fix", "excepted"? }`; `rule` is a
+    stable `standards:<name>` id; `excepted` is the reason of the
+    `standards.exceptions` entry that covers it (it never refuses). Per
+    caller: a **grant** is refused when a finding of severity `error` is not
+    excepted: `denied` with `data.rule: "standards"`, `data.node`,
+    `data.project` and `data.findings`, a hint per rule, and nothing written
+    or run (a write is checked again under the lock). An **operator** is
+    never refused: the response carries `standards`: `{ "checked",
+    "findings", "summary" }` (a one-line count), and when the call asks for
+    approval anyway its summary shows the findings (the first eight, under
+    *Compose standards*); they never make a call ask. `checked: false` means
+    the node's helper does not report the sources yet (nothing was checked,
+    nothing refused). The checks are off, and `standards` absent, without
+    the section.
   - **Which gate.** Chosen per session, in this order:
     `approval.gate.clients[<OAuth client_id>]` (the client of the verified
     access token) for an OAuth operator, or `approval.gate.static_token` for
@@ -999,7 +1028,11 @@ and disagree resolve to `required`.
   `homelab_sanoid_set` and `homelab_sanoid_remove` `/before`, `/after`,
   `/kept_keys/*`; `homelab_grant_list` `/grants/*/latest_report/message`,
   `/grants/*/latest_report/link`; `homelab_grant_show`
-  `/grant/reports/*/message`, `/grant/reports/*/link`. Every other tool has
+  `/grant/reports/*/message`, `/grant/reports/*/link`; `homelab_file_edit`,
+  `homelab_file_write`, `homelab_secret_wire` and `homelab_compose` also
+  `/standards/findings/*/quote`, `/message`, `/fix` and `/excepted` under the
+  same prefix; `homelab_compose_standards` the same four under
+  `/projects/*/findings/*`, and `/errors/*/error/message`. Every other tool has
   an empty list. *CLI:* unchanged; it prints the raw text for a human.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
@@ -1703,7 +1736,10 @@ its owner, group and mode.
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
   `baseline` is present after an approved compose-file edit (§Conventions,
-  *Content approval*).
+  *Content approval*). `standards` is present on an operator's edit of a
+  compose file while the standards are on (§Conventions, *Compose
+  standards*); a grant's edit with an error finding is refused `denied`
+  (rule `standards`).
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
   "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
   `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
@@ -1783,6 +1819,9 @@ Write a file in full, creating it if needed; or create a directory.
   `bind_denied` when the render refuses (§Conventions, *Content approval*;
   the same holds for `homelab_file_edit`). After an approved write the
   response carries `baseline` (`{"added", "created"}` or `{"error"}`).
+- The compose standards (§Conventions, *Compose standards*) judge the
+  candidate: an operator's response carries `standards`, a grant with an
+  error finding is refused `denied` (rule `standards`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
 - Content over the 1 MiB cap is refused before anything is sent, as a read
@@ -2315,7 +2354,9 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   (`self_target`) and an operator asked (*Self identity*).
 - **Returns:** the `homelab_file_write` body of the compose file (`node`,
   `path`, `diff`, `sha256`, `size`, `created`, `attrs`, `attr_warnings`,
-  `snapshot`, `warnings?`, `changelog`, `baseline?`) plus `service` (the
+  `snapshot`, `warnings?`, `changelog`, `baseline?`, `standards?`: the
+  edited file faces the compose standards as `homelab_file_edit`'s does)
+  plus `service` (the
   compose service wired), `wiring` (`{"env_file": NAME}` or `{"file_var":
   "VAR_FILE", "name", "target": "/run/secrets/NAME"}`) and `changed`. With
   `changed: false` only `node`, `path`, `service`, `wiring`, `changed` and
@@ -2325,7 +2366,8 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
 - **Errors:** `invalid_input`, `reason_required`, `forbidden_by_grant`,
   `self_target`, `approval_*`, `ambiguous`, `not_found` (the secret, or the
   service), `validation_failed` (the project does not render), `stale_read`,
-  `locked`, `bind_denied` (a grant), `helper`.
+  `locked`, `bind_denied` (a grant), `denied` (rule `standards`, a grant),
+  `helper`.
 - **CLI.** `hlctrl secret-wire <service> [--node N] [--compose-service S]
   [--file F] (--env-file NAME | --file-var VAR --name NAME) [--reason R]
   [--no-changelog] [--yes]`: the same function (`secret_wire_matched`),
@@ -2789,8 +2831,11 @@ or state rows reach the caller.
   preflight run again.
 
   In the preflight, a destroy the path guard would refuse is a `guard_denied`
-  blocker, not an error: the mutation of a dataset that no `allow_datasets`
-  entry of the node policy's `fs` mapping covers is denied by default.
+  blocker, not an error: for a **tenant**, the mutation of a dataset that no
+  `allow_datasets` entry of the node policy's `fs` mapping covers is denied by
+  default; for **every caller**, a `block_datasets` entry or the floor
+  (`docker/system`) refuses it. An **admin** needs no `allow_datasets` entry:
+  the destroy asks the owner (it is an `always` tool) instead.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled), `unsupported` (a node that is not ZFS, or no enabled ZFS node
   at all), `unknown_node` (`node` is not in the
@@ -2848,7 +2893,7 @@ behave, and what each refusal means. The text is
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
-  `discovery`, `refusals`, `limits`. Omit it for the whole document.
+  `standards`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
   ```json
@@ -3891,6 +3936,11 @@ the tag. Any of these refuses the operation before compose runs.
   asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
   by the helper alone and never grows the baseline: it narrows it to what
   the current render still holds.
+- **Compose standards.** While the standards are on, `up` and `rebuild`
+  dry-run the project for the caller's role first (§Conventions, *Compose
+  standards*; an operator's content approval reuses that render): a grant
+  with an error finding is refused `denied` (rule `standards`) and nothing
+  runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
@@ -3898,7 +3948,9 @@ the tag. Any of these refuses the operation before compose runs.
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
   glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
-  `RunEvent`s) exist only on the CLI, which also runs `check`. `--services`
+  `RunEvent`s) exist only on the CLI, which also runs `check` and
+  `standards` (`homelab_compose_standards`); `up` and `rebuild` print the
+  standards findings to stderr first and are never refused one. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
   the tool's `containers` body.
 - **Self-target** — `self_target`, same envelope, raised after discovery and
@@ -3910,6 +3962,12 @@ the tag. Any of these refuses the operation before compose runs.
   service (`HLCTRL_MCP_SELF_SERVICE`; every lifecycle verb while unset);
   `pull`, and lifecycle verbs on its other services, ask for approval
   instead.
+- **Self-network** — `self_network` (`data` `{node, project, op, reason,
+  networks}`), for every caller, raised after discovery and before any
+  `compose.run`: on the server's own node, an `up` or `rebuild` that would
+  recreate, or a `down`, `rmi` or `rm` that would remove, a network the
+  server's own container is attached to, or one where that cannot be ruled
+  out (`reason: unknown`). See *Self identity*.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
   takes the project's lock itself, before running compose), and split by
   shape:
@@ -4023,6 +4081,41 @@ again (§Conventions, *Content approval*). Never writes.
   prints the record's state, then the project items and each service's items
   (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
 
+### `homelab_compose_standards`
+
+Checks compose projects against the homelab compose standards (§Conventions,
+*Compose standards*) as they stand on the node. A read: it refuses no one.
+
+- Arguments: `service?` (a project, service or container name, resolved as
+  for `homelab_compose_baseline`), `node?`. With `service`: that one project
+  (`node` only to pick among nodes). Without: every compose project on
+  `node`, or on every helper node; for a grant, only the projects its
+  `compose.standards` rules cover, on the nodes they name.
+- Each project is dry-run by its node's helper (`compose.config`, every
+  profile enabled) with the caller's role, then checked
+  (`hlctrl_core::standards::project_report`).
+- **Returns:** `{ "enabled", "projects": [{ "node", "project", "checked"?,
+  "findings"?, "summary"? }], "errors": [{ "node", "project"?, "error" }] }`.
+  `checked`, `findings` and `summary` are absent while the standards are off
+  (`enabled: false`, and then nothing is asked of any node when no `service`
+  is named). A project that does not render, or a node that could not be
+  asked, is an `errors` entry; a project directory with no compose file yet
+  is skipped.
+- **Errors:** target resolution (`not_found`, `ambiguous`) with `service`;
+  `unknown_node`; a grant outside its rules is `forbidden_by_grant`.
+- Tier: base, read. Mode `never` (no approval). Op `compose.standards`,
+  grantable on a `project`, `root` or `node` target. Policy key
+  `compose.standards`, no reason required.
+- **CLI.** `hlctrl compose standards [<SERVICE> [--node N] | --node N |
+  --all-nodes] [-o json]`, over the same `project_report`, for the admin. The
+  table prints each project's summary, then one `warning:` (or `excepted:`)
+  line per finding with its quoted line, escaped for the terminal; `-o json`
+  is the tool's body. It exits 1 when a project could not be checked, never
+  for a finding. `hlctrl compose up` and `rebuild` print the same lines to
+  stderr before they run, and `hlctrl file-write`, `file-edit` and
+  `secret-wire` print a compose file's findings to stderr (their `-o json`
+  body carries `standards`); none of them is refused a finding.
+
 ### `homelab_compose_remove`
 
 Take down a service's compose project, or remove its containers or its
@@ -4122,10 +4215,13 @@ emitted.
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
 - **Guard:** the node policy's `fs` mapping must let the caller name the
-  dataset and allow `Destroy` on it and on every descendant. Mutations are
-  default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
-  dataset it names and everything under it (e.g. `pool4/backup/syncoid` for a
-  replica hierarchy). A dataset the guard will not let be named, or will not let
+  dataset and allow `Destroy` on it and on every descendant. For a **tenant**,
+  mutations are default-deny, so a node needs an `allow_datasets` entry
+  covering the target; an entry admits the dataset it names and everything
+  under it (e.g. `pool4/backup/syncoid` for a replica hierarchy). For an
+  **admin**, no allow entry is needed (the tool's `always` approval stands in
+  for it); `block_datasets`, the floor (`docker/system`, a pool root,
+  `helper_integrity`) and the preflight's blockers bind every caller. A dataset the guard will not let be named, or will not let
   be destroyed, fails the call `denied`: after the pool has been resolved (a
   read-only `zfs.pools`), before the preflight reads anything, and before
   anything is changed. A *descendant* the guard refuses or hides is a
@@ -4237,8 +4333,8 @@ emitted.
   - Listing one client in `sharenfs` by both IP address and hostname produces
     duplicate-export warnings that make unsharing unreliable; use one.
   - A syncoid replica is not pruned with its source. Destroy it with a second
-    call against the replica's node and pool (an `allow_datasets` entry in
-    that node's policy is needed there).
+    call against the replica's node and pool. An admin needs no
+    `allow_datasets` entry there; a grant does.
   - After destroying a dataset that had a `zfs-mount-generator` systemd mount
     unit, run `systemctl daemon-reload` on the node; the tool does not.
   - A dataset reported orphaned may still be bind-mounted by another compose
@@ -4350,7 +4446,13 @@ emitted.
 
 Each is served by the node's helper (`hlctrl-priv`), which checks its policy
 (`allow_datasets` / `block_datasets` for datasets, the roots for paths) and
-takes the locks it needs itself. A dataset argument is a lookup key: the node is
+takes the locks it needs itself. A **tenant**'s dataset mutation needs an
+`allow_datasets` entry. An **admin**'s does not (create, set, inherit, share,
+rollback, snapshot destroy and a hold release, destroy): the tool asks the
+owner instead, as an `always` tool, or for `homelab_dataset_create` by the
+trigger `write_unlisted_dataset`. `block_datasets` and the floor bind every
+caller. A snapshot or a hold (`homelab_snapshot_create`, which asks nothing)
+still needs an `allow_datasets` entry for every caller. A dataset argument is a lookup key: the node is
 the one hosting the dataset's pool (`node` names it when more than one does;
 `ambiguous`, `not_found` otherwise), and the helper's own validation applies at
 the handler — a name with a wildcard (`* ? [`), an empty or `.` component, a
@@ -4516,7 +4618,10 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   `refquota`, `xattr` and `acltype`; anything else is `forbidden_by_grant`,
   checked before the node is asked (§Routes and principals, *Grant
   enforcement*).
-- Tier: write; `dynamic` approval (`dataset_props` above; no approval flag). Policy key `dataset.create`.
+- Tier: write; `dynamic` approval (`dataset_props` above, and
+  `write_unlisted_dataset`: an admin's create of a dataset no
+  `fs.allow_datasets` entry covers asks, in the same prompt; a grant's is
+  `denied`, rule `allow_datasets`; no approval flag). Policy key `dataset.create`.
 - **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
   root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
   dev, ino> | null, "warnings"?: ["not_shared"], "changelog" }`. `mountpoint`
@@ -4699,8 +4804,10 @@ the file.
   or the program is not found); see `docs/filesystem-privileges.md`.
 - **Write.** The candidate file is checked by sanoid itself in a private
   scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
-  --take-snapshots --readonly`, which takes no snapshot and runs no script;
-  sanoid has no check-only flag). A rejection is `helper` with `kind:
+  --readonly`, with no action flag: sanoid only parses and checks the
+  configuration, lists no snapshot, takes none and runs no script, so the
+  check is quick however many snapshots the node has; sanoid has no
+  check-only flag). A rejection is `helper` with `kind:
   command_failed`, `data.reason: sanoid_check`, sanoid's exit code and its
   stderr in `data.stderr`, and the file is untouched; without sanoid installed
   the op is `unavailable`. Then the candidate is written beside the file,
@@ -5789,6 +5896,7 @@ grant's changes are always recorded*).
       new_bind: outside_project  # outside_project | any | never
       elevated: ask              # ask | never (and so on)
       write_unlisted_path: ask
+      write_unlisted_dataset: ask
       exec_privileged: ask
       self_target: ask
       root_itself: ask
@@ -5808,7 +5916,8 @@ grant's changes are always recorded*).
   `root_itself` (`homelab_file_attrs` on a policy root itself),
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: outside every root, or in a root the entries leave out),
-  `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
+  `write_unlisted_dataset` (an admin's `homelab_dataset_create` of a dataset
+  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends
@@ -5951,6 +6060,34 @@ What is guarded:
   server's own, is refused with `self_target` for both roles, since which
   project encloses the path is not known. A read is not refused for either.
   `homelab_secret_list` (names only) is not guarded.
+
+**The server's own networks (`self_network`, both roles).** On the
+server's own node (`HLCTRL_MCP_SELF_NODE`), `homelab_compose` `up` and
+`rebuild` and `homelab_compose_remove` `down`, `rmi` and `rm` are refused for
+every caller, unasked, when they would remove or recreate a docker network the
+server's own container is attached to: the server reaches its node through it,
+and would lose the connection mid-run. The server's networks are those of the
+containers of `HLCTRL_MCP_SELF_PROJECT` (of `HLCTRL_MCP_SELF_SERVICE` when
+set), read with `docker.container_detail`; the target project's are its
+rendered top-level networks beside the live ones (helper op
+`compose.networks`, asked as the admin). `down`, `rmi` and `rm` are refused
+when the project declares one of them non-external; `up` and `rebuild` when
+the project created it (its `com.docker.compose.project` label) and its
+rendered definition differs from the live network in what the render sets:
+`driver` (default `bridge`), `internal`, `attachable`, `enable_ipv6`,
+`driver_opts` (each rendered option), `ipam.driver`, `ipam.config` (the
+pools, their subnet, gateway and range) or `labels`. This approximates
+compose's own `config-hash` comparison: an option or label the render drops,
+or a field it leaves to the daemon's default, is not seen. A project that
+does not render is not refused (compose cannot run it either). Error
+`self_network`, with `data` `{node, project, op, reason, networks}`;
+`reason` is `removes`, `recreates`, or `unknown` when the server's networks
+or the project's could not be read (an older helper without
+`compose.networks`, no running container of the server's own project), which
+is refused too. The message says to do it over ssh or with `hlctrl compose`
+from a workstation, and to update the `hlctrl` key's `from=` pins before the
+server's address on the network moves. Without the self variables the guard
+does not apply. The CLI has no such guard: it does not run inside the server.
 
 An admin's approval follows the tool's mode: a tool set to `never` in
 `approval.tools` runs unasked, and `approval.triggers.self_target: never`
@@ -6758,6 +6895,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
 | `homelab_compose_baseline` | `compose.baseline` | project | yes |
+| `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
 | `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |

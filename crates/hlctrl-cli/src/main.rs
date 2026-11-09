@@ -1426,6 +1426,77 @@ async fn run_compose_cmd(
     }
 
     // ------------------------------------------------------------------
+    // Step 2b: the compose standards. `standards` reports them; `up` and
+    // `rebuild` print them as warnings first (the admin is never refused).
+    // ------------------------------------------------------------------
+    if matches!(
+        op,
+        ComposeOp::Standards | ComposeOp::Up | ComposeOp::Rebuild
+    ) {
+        let standards = load_standards(cfg)?;
+        let enabled = standards.as_ref().is_some_and(|c| c.enabled);
+        if op == ComposeOp::Standards || enabled {
+            let mut results = Vec::new();
+            for t in &targets {
+                let r = if enabled {
+                    compose_ops::standards_of(runner.as_ref(), standards.as_ref(), t).await
+                } else {
+                    Ok(None)
+                };
+                results.push((t, r));
+            }
+            if op == ComposeOp::Standards {
+                let (body, failed) = compose_ops::standards_body(enabled, &results);
+                match out {
+                    OutputFormat::Json => emit(out, &body),
+                    OutputFormat::Table => {
+                        if !enabled {
+                            println!(
+                                "compose standards are off (no enabled `standards` section in server.yaml)"
+                            );
+                        }
+                        for (t, r) in &results {
+                            match r {
+                                Ok(Some(r)) => {
+                                    for l in compose_ops::standards_lines(&t.key, r) {
+                                        println!("{l}");
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => eprintln!(
+                                    "{}: {}",
+                                    escape_line(&t.key),
+                                    escape_line(&e.to_string())
+                                ),
+                            }
+                        }
+                    }
+                }
+                if failed {
+                    process::exit(1);
+                }
+                return Ok(());
+            }
+            for (t, r) in &results {
+                match r {
+                    Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
+                        for l in compose_ops::standards_lines(&t.key, r) {
+                            eprintln!("{l}");
+                        }
+                    }
+                    Ok(_) => {}
+                    // The run's own render reports a project that does not render.
+                    Err(e) => eprintln!(
+                        "warning: {}: compose standards not checked: {}",
+                        escape_line(&t.key),
+                        escape_line(&e.to_string())
+                    ),
+                }
+            }
+        }
+    }
+
+    // ------------------------------------------------------------------
     // Step 3: Build dep graph from remote YAML
     // ------------------------------------------------------------------
     let yaml_map = fetch_yaml_for_targets(
@@ -1678,6 +1749,25 @@ fn logs_loki(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The compose standards the CLI checks, read as the MCP server reads them:
+/// the `standards` section of `server.yaml` in the config clone
+/// ([`hlctrl_core::standards::StandardsConfig::load`], that key only).
+/// Absent (no clone, no file, no section): the checks are off.
+///
+/// # Errors
+///
+/// A `server.yaml` that cannot be read as a standards setting.
+fn load_standards(cfg: &Config) -> Result<Option<hlctrl_core::standards::StandardsConfig>> {
+    let path = cfg.server_config_path();
+    hlctrl_core::standards::StandardsConfig::load(&path).with_context(|| {
+        format!(
+            "{} in {} could not be read as a compose standards setting",
+            hlctrl_core::config::SERVER_CONFIG_FILE,
+            path.parent().unwrap_or(&path).display()
+        )
+    })
 }
 
 /// The CLI's Loki settings, read as the MCP server reads them: the `loki`

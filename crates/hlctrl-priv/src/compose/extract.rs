@@ -1629,10 +1629,107 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
     Ok(out)
 }
 
+/// The top-level networks of a rendered project (`docker compose config
+/// --format json`), each with its docker name ([`network_name`]), whether it
+/// is external, and what the render sets of its definition. A field the
+/// render leaves out stays `None` (or empty); `labels` and `driver_opts`
+/// values that are not strings are skipped. Nothing live is read.
+///
+/// # Errors
+///
+/// [`ExtractError`] when the bytes are not a JSON document.
+pub fn project_networks(
+    bytes: &[u8],
+    project: &str,
+) -> Result<Vec<crate::proto::docker_ops::ProjectNetwork>, ExtractError> {
+    use crate::proto::docker_ops::{IpamPool, NetworkSpec, ProjectNetwork};
+    let doc: Json = serde_json::from_slice(bytes).map_err(|e| ExtractError(e.to_string()))?;
+    let top = doc.get("networks").and_then(Json::as_object);
+    let text = |v: Option<&Json>| v.and_then(as_str).map(str::to_string);
+    let strings = |v: Option<&Json>| -> BTreeMap<String, String> {
+        v.and_then(Json::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| as_str(v).map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for (key, def) in top.into_iter().flatten() {
+        let ipam = def.get("ipam");
+        let mut labels = strings(def.get("labels"));
+        labels.retain(|k, _| !k.starts_with("com.docker.compose."));
+        out.push(ProjectNetwork {
+            key: key.clone(),
+            name: network_name(top, key, project),
+            external: network_external(top, key),
+            rendered: NetworkSpec {
+                driver: text(def.get("driver")),
+                internal: def.get("internal").and_then(Json::as_bool),
+                attachable: def.get("attachable").and_then(Json::as_bool),
+                enable_ipv6: def.get("enable_ipv6").and_then(Json::as_bool),
+                options: strings(def.get("driver_opts")),
+                ipam_driver: text(ipam.and_then(|i| i.get("driver"))),
+                ipam: ipam
+                    .and_then(|i| i.get("config"))
+                    .and_then(Json::as_array)
+                    .map(|pools| {
+                        pools
+                            .iter()
+                            .map(|p| IpamPool {
+                                subnet: text(p.get("subnet")),
+                                gateway: text(p.get("gateway")),
+                                ip_range: text(p.get("ip_range")),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                labels,
+            },
+            live: None,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn project_networks_name_and_define_each_top_level_network() {
+        let doc = json!({
+            "services": {"app": {"image": "x"}},
+            "networks": {
+                "net-internet": {
+                    "name": "net-internet",
+                    "driver": "bridge",
+                    "driver_opts": {"com.docker.network.bridge.enable_icc": "false"},
+                    "ipam": {"config": [{"subnet": "198.19.129.0/24"}]},
+                    "labels": {"owner": "traefik", "com.docker.compose.network": "x"}
+                },
+                "default": {},
+                "lan": {"external": true}
+            }
+        });
+        let nets = project_networks(doc.to_string().as_bytes(), "traefik").unwrap();
+        let by = |k: &str| nets.iter().find(|n| n.key == k).unwrap();
+        let inet = by("net-internet");
+        assert_eq!(inet.name, "net-internet");
+        assert!(!inet.external);
+        assert_eq!(inet.rendered.driver.as_deref(), Some("bridge"));
+        assert_eq!(
+            inet.rendered.ipam[0].subnet.as_deref(),
+            Some("198.19.129.0/24")
+        );
+        assert_eq!(inet.rendered.labels.len(), 1);
+        assert_eq!(inet.rendered.internal, None);
+        assert_eq!(by("default").name, "traefik_default");
+        assert!(by("lan").external);
+        assert_eq!(by("lan").name, "lan");
+    }
 
     fn kinds(r: &Rendered) -> Vec<(Option<&str>, HostPathKind, &str, bool)> {
         r.host_paths

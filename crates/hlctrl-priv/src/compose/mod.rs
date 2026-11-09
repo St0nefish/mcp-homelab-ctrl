@@ -19,6 +19,8 @@
 //!   compiled-in admin and tenant rules ([`decide::decide`]).
 //! - [`keys`] — the rendered keys the checks judge or know to be harmless;
 //!   any other is refused (`unjudged_key`).
+//! - [`standards`] — the sources `compose.config` reports for the
+//!   controller's compose standards checks: the raw files and the render.
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
@@ -40,6 +42,7 @@ pub mod keys;
 pub mod project;
 pub mod proxy;
 pub mod redact;
+pub mod standards;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, OwnedFd};
@@ -405,6 +408,27 @@ pub fn collect_refs(
     start: Vec<(NormPath, Option<Vec<u8>>)>,
     read: &mut ReadFile<'_>,
 ) -> (Vec<HostPath>, Option<String>) {
+    collect_refs_visiting(dir, start, read, &mut |_| {})
+}
+
+/// One compose file [`collect_refs_visiting`] parsed: its real path, its
+/// text, the variables it is interpolated with, and whether it was reached
+/// through an `include`.
+pub struct Visited<'a> {
+    pub path: &'a NormPath,
+    pub text: &'a str,
+    pub env: &'a interp::Env,
+    pub included: bool,
+}
+
+/// [`collect_refs`], calling `visit` for each compose file it parsed, in
+/// the order it read them (the `-f` files first).
+pub fn collect_refs_visiting(
+    dir: &NormPath,
+    start: Vec<(NormPath, Option<Vec<u8>>)>,
+    read: &mut ReadFile<'_>,
+    visit: &mut dyn FnMut(Visited<'_>),
+) -> (Vec<HostPath>, Option<String>) {
     let mut paths = Vec::new();
     let mut yaml_error = None;
     let project_env = interp::Env::project(match join(dir, ".env") {
@@ -418,15 +442,23 @@ pub fn collect_refs(
         Err(_) => Err("the project's .env has no path".to_string()),
     });
     // (file, content if already known, depth, the base its paths resolve
-    // against, the variables it is interpolated with)
-    type Entry = (NormPath, Option<Vec<u8>>, usize, NormPath, interp::Env);
+    // against, the variables it is interpolated with, reached through an
+    // include)
+    type Entry = (
+        NormPath,
+        Option<Vec<u8>>,
+        usize,
+        NormPath,
+        interp::Env,
+        bool,
+    );
     let mut queue: Vec<Entry> = start
         .into_iter()
         .rev()
-        .map(|(f, c)| (f, c, 0, dir.clone(), project_env.clone()))
+        .map(|(f, c)| (f, c, 0, dir.clone(), project_env.clone(), false))
         .collect();
     let mut seen: BTreeSet<(NormPath, NormPath, interp::Env)> = BTreeSet::new();
-    while let Some((abs, content, depth, base, env)) = queue.pop() {
+    while let Some((abs, content, depth, base, env, included)) = queue.pop() {
         if !seen.insert((abs.clone(), base.clone(), env.clone())) {
             continue;
         }
@@ -450,6 +482,12 @@ pub fn collect_refs(
             yaml_error = Some(format!("{abs} is not UTF-8"));
             continue;
         };
+        visit(Visited {
+            path: &abs,
+            text: &text,
+            env: &env,
+            included,
+        });
         let refs = match extract::raw_refs(&text, &base.to_string()) {
             Ok(r) => r,
             Err(e) => {
@@ -477,8 +515,9 @@ pub fn collect_refs(
                     Some(inc) => include_env(dir, &base, &env, inc, read),
                     None => env.clone(),
                 };
+                let next_included = included || r.include_env.is_some();
                 if let Some(next_base) = next_base {
-                    queue.push((target, None, depth + 1, next_base, next_env));
+                    queue.push((target, None, depth + 1, next_base, next_env, next_included));
                 }
             }
             paths.push(hp);
@@ -1608,6 +1647,60 @@ mod tests {
                 (h.kind, bind::lexical(&h.path, &base).unwrap().to_string())
             })
             .collect()
+    }
+
+    /// The visitor sees each parsed file once per environment, the `-f`
+    /// file first, with the variables it is interpolated with: an included
+    /// file the including project's `PROJECT_BASE_PATH`, over its own `.env`.
+    #[test]
+    fn the_visitor_sees_each_file_with_its_variables() {
+        let files: BTreeMap<String, String> = [
+            ("/p/web/.env", "PROJECT_BASE_PATH=/p/web\n"),
+            (
+                "/p/web/compose.yml",
+                "include:\n  - child/compose.yml\nservices:\n  web:\n    image: x\n",
+            ),
+            (
+                "/p/web/child/.env",
+                "PROJECT_BASE_PATH=/p/web/child\nOWN=1\n",
+            ),
+            (
+                "/p/web/child/compose.yml",
+                "services:\n  c:\n    image: y\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut seen = Vec::new();
+        let (_, err) = collect_refs_visiting(
+            &np("/p/web"),
+            vec![(np("/p/web/compose.yml"), None)],
+            &mut |abs| Ok(files.get(&abs.to_string()).map(|s| s.as_bytes().to_vec())),
+            &mut |v| {
+                seen.push((
+                    v.path.to_string(),
+                    v.included,
+                    interp::substitute("${PROJECT_BASE_PATH}", v.env).ok(),
+                ));
+            },
+        );
+        assert_eq!(err, None);
+        assert_eq!(
+            seen,
+            [
+                (
+                    "/p/web/compose.yml".to_string(),
+                    false,
+                    Some("/p/web".to_string())
+                ),
+                (
+                    "/p/web/child/compose.yml".to_string(),
+                    true,
+                    Some("/p/web".to_string())
+                ),
+            ]
+        );
     }
 
     /// A `-f sub/override.yml` resolves against the project directory, as

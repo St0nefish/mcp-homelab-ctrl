@@ -108,6 +108,7 @@ fn op_schema(m: Method) -> Value {
         docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposeOneshot,
         docker_ops::ComposePs, docker_ops::ComposeBaseline, docker_ops::ComposeBaselineAdd,
         docker_ops::ComposeDrift,
+        docker_ops::ComposeNetworks,
         sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
         host_ops::HostRefScan,
     }

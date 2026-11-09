@@ -1317,8 +1317,14 @@ fn create_refusals() {
     );
     let cases = [
         (json!({"dataset": "tank"}), "denied"),
-        (json!({"dataset": "tank/other/x"}), "denied"),
+        // A tenant needs an allow entry; an admin does not (its tool asks),
+        // but a block refuses both.
+        (as_tenant(json!({"dataset": "tank/other/x"})), "denied"),
         (json!({"dataset": "tank/data/blocked/x"}), "denied"),
+        (
+            as_tenant(json!({"dataset": "tank/data/blocked/x"})),
+            "denied",
+        ),
         (
             json!({"dataset": "tank/data/x", "props": {"mountpoint": "/x"}}),
             "schema",
@@ -1970,7 +1976,7 @@ fn destroy_refuses_pool_roots_foreign_datasets_and_outside_clones() {
     assert_eq!(data(&r, "rule"), "pool_root");
     let r = fx.call(
         "zfs.destroy",
-        json!({"dataset": "tank/other", "dry_run": true}),
+        as_tenant(json!({"dataset": "tank/other", "dry_run": true})),
     );
     assert_eq!(data(&r, "rule"), "allow_datasets");
     let r = fx.call(
@@ -1998,6 +2004,133 @@ fn destroy_refuses_a_tree_reaching_a_blocked_dataset() {
     assert_eq!(kind(&r), "denied");
     assert_eq!(data(&r, "rule"), "block_datasets");
     assert_eq!(data(&r, "target"), "tank/data/blocked");
+}
+
+const REPLICA: &str = "tank/backup/syncoid/app";
+
+/// An admin's dataset mutations need no `fs.allow_datasets` entry: the
+/// destroy of a syncoid replica outside every entry dry-runs and, in a
+/// session holding its keys, runs. A tenant is refused it (`allow_datasets`),
+/// and a block still refuses an admin.
+#[test]
+fn an_admin_destroys_a_dataset_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("list -Hp -t filesystem,volume -r -o name -- {REPLICA}"),
+            &format!("{REPLICA}\n"),
+        ),
+        ok(
+            &format!(
+                "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -r -- {REPLICA}"
+            ),
+            &format!("{REPLICA}@syncoid_a\t0\t-\t1\t1\n"),
+        ),
+        ok(
+            &format!("destroy -r -n -v -- {REPLICA}"),
+            &format!(
+                "would destroy {REPLICA}@syncoid_a\nwould destroy {REPLICA}\nwould reclaim 4K\n"
+            ),
+        ),
+        ok(&format!("unmount -- {REPLICA}"), ""),
+        ok(&format!("destroy -r -- {REPLICA}"), ""),
+    ]) else {
+        return;
+    };
+    fx.mounts(&[]);
+
+    let r = fx.call(
+        "zfs.destroy",
+        as_tenant(json!({"dataset": REPLICA, "dry_run": true})),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_datasets");
+    let r = fx.call("zfs.destroy_keys", as_tenant(json!({"dataset": REPLICA})));
+    assert_eq!(data(&r, "rule"), "allow_datasets");
+    assert!(!fx.ran("destroy"));
+
+    let r = fx.call("zfs.destroy", json!({"dataset": REPLICA, "dry_run": true}));
+    assert_eq!(
+        result(&r)["would_destroy"],
+        json!([format!("{REPLICA}@syncoid_a"), REPLICA])
+    );
+    let r = fx.call("zfs.destroy_keys", json!({"dataset": REPLICA}));
+    assert!(r.get("result").is_some(), "{r}");
+
+    let mut c = fx.conn();
+    let keys = [
+        ("dataset", "tank", "sh"),
+        ("dataset", "tank/backup", "sh"),
+        ("dataset", "tank/backup/syncoid", "sh"),
+        ("dataset", REPLICA, "ex"),
+    ];
+    assert!(c.session(&keys).get("result").is_some());
+    let r = c.call("zfs.unmount", json!({"dataset": REPLICA}));
+    assert_eq!(kind(&r), "<none>", "{r}");
+    let r = c.call("zfs.destroy", json!({"dataset": REPLICA}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &["destroy", "-r", "--", REPLICA]
+    );
+    drop(c);
+
+    // A block binds the admin too, and a pool root is never destroyed.
+    let r = fx.call(
+        "zfs.destroy",
+        json!({"dataset": "tank/data/blocked", "dry_run": true}),
+    );
+    assert_eq!(data(&r, "rule"), "block_datasets");
+    let r = fx.call("zfs.destroy", json!({"dataset": "tank", "dry_run": true}));
+    assert_eq!(data(&r, "rule"), "pool_root");
+}
+
+/// An admin sets and inherits a property of a dataset no allow entry
+/// covers, and destroys a non-`pre-` snapshot of it; a tenant is refused
+/// all three by `allow_datasets`; `docker/system` refuses both.
+#[test]
+fn an_admin_changes_a_dataset_no_allow_entry_covers() {
+    let get = "get -Hp -o property,value,source -- com.example:note tank/other";
+    let Some(fx) = Fx::new(vec![
+        ok(get, "com.example:note\t-\t-\n"),
+        ok("set -- com.example:note=x tank/other", ""),
+        ok("inherit -- com.example:note tank/other", ""),
+        ok(
+            "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -- tank/other@manual",
+            "tank/other@manual\t0\t-\t1\t10\n",
+        ),
+        ok("destroy -- tank/other@manual", ""),
+    ]) else {
+        return;
+    };
+    let set = json!({"dataset": "tank/other", "prop": "com.example:note", "value": "x"});
+    let inherit = json!({"dataset": "tank/other", "prop": "com.example:note"});
+    for (method, params) in [("zfs.set", &set), ("zfs.inherit", &inherit)] {
+        let r = fx.call(method, as_tenant(params.clone()));
+        assert_eq!(data(&r, "rule"), "allow_datasets", "{method}: {r}");
+    }
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        as_tenant(json!({"snapshot": "tank/other@pre-x"})),
+    );
+    assert_eq!(data(&r, "rule"), "allow_datasets", "{r}");
+    assert!(!fx.ran("set") && !fx.ran("inherit") && !fx.ran("destroy"));
+
+    let r = fx.call("zfs.set", set);
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call("zfs.inherit", inherit);
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        json!({"snapshot": "tank/other@manual"}),
+    );
+    assert_eq!(kind(&r), "<none>", "{r}");
+    assert!(fx.ran("destroy"), "{:?}", fx.argvs());
+
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/docker/system/x", "prop": "com.example:note", "value": "x"}),
+    );
+    assert_eq!(data(&r, "rule"), "docker_system", "{r}");
 }
 
 #[test]
@@ -3610,8 +3743,10 @@ fn rename_refusals() {
         rule(&call("tank/data/x", "tank/data/blocked/y")),
         "block_datasets"
     );
-    assert_eq!(rule(&call("tank/data/x", "tank/other/y")), "allow_datasets");
-    assert_eq!(rule(&call("tank/other/x", "tank/data/y")), "allow_datasets");
+    // The admin needs no `fs.allow_datasets` entry (the server asks first);
+    // a block still binds.
+    assert_ne!(rule(&call("tank/data/x", "tank/other/y")), "allow_datasets");
+    assert_ne!(rule(&call("tank/other/x", "tank/data/y")), "allow_datasets");
     for bad in ["tank/data/*", "tank/data/y@s", "tank/data/y#b", "-x/y"] {
         assert_eq!(kind(&call("tank/data/x", bad)), "schema", "{bad}");
     }

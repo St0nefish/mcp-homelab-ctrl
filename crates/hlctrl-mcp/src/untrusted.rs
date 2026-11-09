@@ -27,6 +27,17 @@ const SANOID_CHANGE: &[&str] = &["/before", "/after", "/kept_keys/*"];
 /// `ambiguous` candidates are names this server enumerated.
 const ENVELOPE: &[&str] = &["/message", "/data", "/holders/*/holder/reason"];
 
+/// A compose-file write's result: its diff, a failed baseline record, and
+/// the compose standards findings (they quote and name the file's content).
+const WRITE_WITH_STANDARDS: &[&str] = &[
+    "/diff",
+    "/baseline/error",
+    "/standards/findings/*/quote",
+    "/standards/findings/*/message",
+    "/standards/findings/*/fix",
+    "/standards/findings/*/excepted",
+];
+
 /// Every routed tool with the paths of its result that carry untrusted text.
 /// `&[]` means the result holds only this server's own structured data. A new
 /// tool fails `table_covers_exactly_the_registered_tools` until it has an
@@ -117,8 +128,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     // `baseline.error`: a failed `compose.baseline_add` after an approval
     // (`approval::content`), whose envelope quotes the helper.
-    ("homelab_file_edit", &["/diff", "/baseline/error"]),
-    ("homelab_file_write", &["/diff", "/baseline/error"]),
+    ("homelab_file_edit", WRITE_WITH_STANDARDS),
+    ("homelab_file_write", WRITE_WITH_STANDARDS),
     ("homelab_file_attrs", &[]),
     ("homelab_secret_list", &[]),
     ("homelab_secret_set", &[]),
@@ -126,7 +137,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_secret_generate", &[]),
     ("homelab_secret_copy", &[]),
     ("homelab_secret_delete", &[]),
-    ("homelab_secret_wire", &["/diff", "/baseline/error"]),
+    ("homelab_secret_wire", WRITE_WITH_STANDARDS),
     ("homelab_file_remove", &[]),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),
@@ -175,10 +186,29 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_approve", &[]),
     (
         "homelab_compose",
-        &["/stdout", "/containers/*/reported", "/baseline/error"],
+        &[
+            "/stdout",
+            "/containers/*/reported",
+            "/baseline/error",
+            "/standards/findings/*/quote",
+            "/standards/findings/*/message",
+            "/standards/findings/*/fix",
+            "/standards/findings/*/excepted",
+        ],
     ),
     // Item values come from compose files; service names are the keys.
     ("homelab_compose_baseline", &["/project_items", "/services"]),
+    // A finding quotes and names what a compose file holds.
+    (
+        "homelab_compose_standards",
+        &[
+            "/projects/*/findings/*/quote",
+            "/projects/*/findings/*/message",
+            "/projects/*/findings/*/fix",
+            "/projects/*/findings/*/excepted",
+            "/errors/*/error/message",
+        ],
+    ),
     (
         "homelab_compose_remove",
         &["/stdout", "/containers/*/reported"],
@@ -993,6 +1023,7 @@ mod tests {
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(1),
+            standards: None,
         };
         // After an approval whose `compose.baseline_add` failed, the
         // handler adds `baseline: {error: <envelope>}`.
@@ -1000,9 +1031,30 @@ mod tests {
             v["baseline"] = json!({"error": {"error": "helper", "message": "m"}});
             v
         };
+        // An admin's write with an excepted standards finding.
+        let with_standards = |mut v: Value| {
+            v["standards"] = json!({"checked": true, "summary": "s", "findings": [{
+                "rule": "standards:image_digest", "severity": "error", "quote": "image: x@y",
+                "message": "m", "fix": "f", "excepted": "r"}]});
+            v
+        };
         let edit = c.to_edit_value(json!(null));
-        assert_paths_resolve_in("homelab_file_edit", &[edit.clone(), with_baseline(edit)]);
+        assert_paths_resolve_in(
+            "homelab_file_edit",
+            &[
+                edit.clone(),
+                with_baseline(edit.clone()),
+                with_standards(edit),
+            ],
+        );
         let write = c.to_value(json!(null));
-        assert_paths_resolve_in("homelab_file_write", &[write.clone(), with_baseline(write)]);
+        assert_paths_resolve_in(
+            "homelab_file_write",
+            &[
+                write.clone(),
+                with_baseline(write.clone()),
+                with_standards(write),
+            ],
+        );
     }
 }

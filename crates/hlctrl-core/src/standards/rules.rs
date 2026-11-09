@@ -1,0 +1,1093 @@
+//! The standards checks, one function per group of rules.
+//!
+//! Each fact is read where it is decided:
+//!
+//! - **from the raw files** ([`super::yaml`]): what compose's render no
+//!   longer shows — a path as written (relative, literal or
+//!   `${PROJECT_BASE_PATH}`), whether a network was declared with `name:`,
+//!   comments — and the line every finding is placed on;
+//! - **from the render**: what compose decided — merged `extends`,
+//!   interpolated values, the implicit `default` network, each network's
+//!   effective name, driver, `internal` and `ipam`, each attachment's
+//!   `gw_priority` and `ipv4_address`, labels, mounts, the image;
+//! - **from the render items**: whether the baseline holds a service's
+//!   attachment to `net-traefik` (rule `net_traefik`: nothing new joins it).
+//!
+//! A fact the render shows but no raw file places (it came through an
+//! anchor, or an `extends` of a file outside the project) is reported with
+//! the nearest key the raw files do show, or with no line.
+
+use std::net::Ipv4Addr;
+
+use hlctrl_priv::baseline::item::Item;
+use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem, StandardsFile, StandardsSources};
+use serde_json::{Map, Value};
+
+use super::yaml::{self, Node};
+use super::{
+    BASE_PATH_VAR, Cidr, Finding, NET_PREFIX, NET_SOCKET_PROXY, NET_TRAEFIK, NodeStandards,
+    RP_PREFIX, RP_SLUG_MAX, Rule, StandardsConfig, Target, image_repo,
+};
+
+/// Where the docker socket is mounted from.
+const SOCKET_PATHS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
+
+/// One step of a path into a raw file.
+#[derive(Debug, Clone, Copy)]
+enum Seg<'a> {
+    Key(&'a str),
+    Idx(usize),
+}
+use Seg::{Idx, Key};
+
+/// A place in a raw file.
+#[derive(Debug, Clone, Copy)]
+struct Loc {
+    file: usize,
+    line: usize,
+}
+
+struct Raw<'a> {
+    file: &'a StandardsFile,
+    root: Option<Node>,
+}
+
+struct Ctx<'a> {
+    cfg: &'a StandardsConfig,
+    target: Target<'a>,
+    node: NodeStandards,
+    project_dir: String,
+    raws: Vec<Raw<'a>>,
+    render: &'a Value,
+    items: &'a [RenderItem],
+    out: Vec<Finding>,
+}
+
+/// Every finding of `sources` (no exception applied).
+pub fn all(
+    cfg: &StandardsConfig,
+    target: Target<'_>,
+    sources: &StandardsSources,
+    items: &[RenderItem],
+) -> Vec<Finding> {
+    let mut ctx = Ctx {
+        cfg,
+        target,
+        node: cfg.node(target.node),
+        project_dir: sources.project_dir.trim_end_matches('/').to_string(),
+        raws: sources
+            .files
+            .iter()
+            .map(|file| Raw {
+                file,
+                root: yaml::parse(&file.text),
+            })
+            .collect(),
+        render: &sources.render,
+        items,
+        out: Vec::new(),
+    };
+    base_path_env(&mut ctx);
+    paths(&mut ctx);
+    networks(&mut ctx);
+    services(&mut ctx);
+    ctx.out
+}
+
+impl Ctx<'_> {
+    /// The deepest place `path` reaches in any raw file (the first file on
+    /// a tie); `None` when no file has even its first step.
+    fn locate(&self, path: &[Seg<'_>]) -> Option<Loc> {
+        self.locate_depth(path).map(|(_, l)| l)
+    }
+
+    /// The place `path` reaches in full in a raw file.
+    fn locate_full(&self, path: &[Seg<'_>]) -> Option<Loc> {
+        self.locate_depth(path)
+            .filter(|(d, _)| *d == path.len())
+            .map(|(_, l)| l)
+    }
+
+    /// [`Self::locate`] with how many steps of `path` it reached.
+    fn locate_depth(&self, path: &[Seg<'_>]) -> Option<(usize, Loc)> {
+        let mut best: Option<(usize, Loc)> = None;
+        for (i, raw) in self.raws.iter().enumerate() {
+            let Some(root) = &raw.root else { continue };
+            let mut node = root;
+            let mut depth = 0;
+            let mut line = None;
+            for seg in path {
+                let next = match (seg, node) {
+                    (Key(k), Node::Map { .. }) => node.entry(k).map(|e| (e.line, &e.value)),
+                    (Key(k), Node::Seq { items, .. }) => items
+                        .iter()
+                        .find(|n| {
+                            n.as_str().is_some_and(|s| {
+                                s == *k
+                                    || s.strip_prefix(*k)
+                                        .is_some_and(|r| r.starts_with('=') || r.starts_with(':'))
+                            })
+                        })
+                        .map(|n| (n.line(), n)),
+                    (Idx(n), Node::Seq { items, .. }) => items.get(*n).map(|n| (n.line(), n)),
+                    _ => None,
+                };
+                let Some((l, n)) = next else { break };
+                depth += 1;
+                line = Some(l);
+                node = n;
+            }
+            if let Some(line) = line
+                && best.is_none_or(|(d, _)| depth > d)
+            {
+                best = Some((depth, Loc { file: i, line }));
+            }
+        }
+        best
+    }
+
+    fn push(
+        &mut self,
+        rule: Rule,
+        service: Option<&str>,
+        loc: Option<Loc>,
+        message: String,
+        fix: String,
+    ) {
+        let (file, line, quote) = match loc {
+            Some(l) => {
+                let f = self.raws[l.file].file;
+                (
+                    Some(f.path.clone()),
+                    Some(l.line),
+                    yaml::source_line(&f.text, l.line).map(|q| q.trim_start().to_string()),
+                )
+            }
+            None => (None, None, None),
+        };
+        self.out.push(Finding {
+            rule,
+            severity: rule.severity(),
+            service: service.map(str::to_string),
+            file,
+            line,
+            quote,
+            message,
+            fix,
+            excepted: None,
+        });
+    }
+
+    /// Whether the raw line at `loc` carries a comment.
+    fn commented(&self, loc: Option<Loc>) -> bool {
+        loc.is_some_and(|l| yaml::has_comment(&self.raws[l.file].file.text, l.line))
+    }
+
+    fn render_networks(&self) -> Option<&Map<String, Value>> {
+        self.render.get("networks").and_then(Value::as_object)
+    }
+
+    /// The effective name of the render's network `key`.
+    fn net_name(&self, key: &str) -> String {
+        self.render_networks()
+            .and_then(|n| n.get(key))
+            .and_then(|d| d.get("name"))
+            .and_then(Value::as_str)
+            .unwrap_or(key)
+            .to_string()
+    }
+
+    fn is_traefik_project(&self) -> bool {
+        self.target.project == self.cfg.traefik_project_for(self.target.node)
+    }
+}
+
+// ---- rule 1: paths ----------------------------------------------------------
+
+/// The `.env` sets `PROJECT_BASE_PATH` to the project directory.
+fn base_path_env(ctx: &mut Ctx<'_>) {
+    let Some(main) = ctx.raws.iter().find(|r| !r.file.included) else {
+        return;
+    };
+    let dir = ctx.project_dir.clone();
+    let fix = format!("set `{BASE_PATH_VAR}={dir}` in {dir}/.env");
+    let message = match (&main.file.base_path, &main.file.base_path_unresolved) {
+        (_, Some(why)) => format!("{BASE_PATH_VAR} cannot be read from .env: {why}"),
+        (None, None) => format!("the project .env does not set {BASE_PATH_VAR}"),
+        (Some(v), None) if v.trim_end_matches('/') != dir => {
+            format!("the project .env sets {BASE_PATH_VAR}={v}, not the project directory")
+        }
+        (Some(_), None) => return,
+    };
+    ctx.out.push(Finding {
+        rule: Rule::BasePathEnv,
+        severity: Rule::BasePathEnv.severity(),
+        service: None,
+        file: Some(format!("{dir}/.env")),
+        line: None,
+        quote: None,
+        message,
+        fix,
+        excepted: None,
+    });
+}
+
+/// What a path names.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum PathKind {
+    Bind,
+    Secret,
+    Config,
+    Context,
+    EnvFile,
+    Include,
+    Extends,
+}
+
+impl PathKind {
+    fn what(self) -> &'static str {
+        match self {
+            PathKind::Bind => "bind source",
+            PathKind::Secret => "secret file",
+            PathKind::Config => "config file",
+            PathKind::Context => "build context",
+            PathKind::EnvFile => "env_file",
+            PathKind::Include => "include",
+            PathKind::Extends => "extends file",
+        }
+    }
+
+    /// Written `${PROJECT_BASE_PATH}/...` when inside the project.
+    fn wants_base_var(self) -> bool {
+        matches!(
+            self,
+            PathKind::Bind | PathKind::Secret | PathKind::Config | PathKind::Context
+        )
+    }
+}
+
+/// One path as written in a raw file.
+struct RawPath {
+    kind: PathKind,
+    service: Option<String>,
+    value: String,
+    line: usize,
+}
+
+/// How a path is written.
+#[derive(Debug, PartialEq, Eq)]
+enum Form {
+    /// `${PROJECT_BASE_PATH}/...` (or `$PROJECT_BASE_PATH`).
+    BaseVar,
+    /// A literal absolute path.
+    Literal,
+    /// Another variable: what it resolves to is not known here.
+    Other,
+    Relative,
+}
+
+fn form(v: &str) -> Form {
+    for var in [format!("${{{BASE_PATH_VAR}}}"), format!("${BASE_PATH_VAR}")] {
+        if let Some(rest) = v.strip_prefix(&var)
+            && (rest.is_empty() || rest.starts_with('/'))
+        {
+            return Form::BaseVar;
+        }
+    }
+    if v.starts_with('/') {
+        Form::Literal
+    } else if v.starts_with('$') {
+        Form::Other
+    } else {
+        Form::Relative
+    }
+}
+
+/// `p` joined onto `base` and normalized lexically (`.` and `..`).
+fn lexical(base: &str, p: &str) -> String {
+    let joined = if p.starts_with('/') {
+        p.to_string()
+    } else {
+        format!("{base}/{p}")
+    };
+    let mut parts: Vec<&str> = Vec::new();
+    for c in joined.split('/') {
+        match c {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            c => parts.push(c),
+        }
+    }
+    format!("/{}", parts.join("/"))
+}
+
+/// `abs` written with `${PROJECT_BASE_PATH}` when it is inside `dir`.
+fn under(dir: &str, abs: &str) -> Option<String> {
+    if abs == dir {
+        return Some(format!("${{{BASE_PATH_VAR}}}"));
+    }
+    abs.strip_prefix(dir)
+        .and_then(|r| r.strip_prefix('/'))
+        .map(|r| format!("${{{BASE_PATH_VAR}}}/{r}"))
+}
+
+/// The source of a short-form volume (`src:dst[:opts]`), a `:` inside
+/// `${...}` not splitting it.
+fn short_source(v: &str) -> &str {
+    let mut depth = 0usize;
+    let b = v.as_bytes();
+    for (i, c) in v.char_indices() {
+        match c {
+            '{' if i > 0 && b[i - 1] == b'$' => depth += 1,
+            '}' if depth > 0 => depth -= 1,
+            ':' if depth == 0 => return &v[..i],
+            _ => {}
+        }
+    }
+    v
+}
+
+/// Whether a volume source names a host path (compose: `.`, `/`, `~` or a
+/// variable that renders to one), not a named volume.
+fn is_host_path(src: &str) -> bool {
+    src.starts_with(['.', '/', '~', '$'])
+}
+
+/// A build context that is not a local directory.
+fn is_remote_context(v: &str) -> bool {
+    v.contains("://") || v.starts_with("git@") || v.starts_with("github.com/")
+}
+
+/// Every path a raw file names.
+fn raw_paths(root: &Node) -> Vec<RawPath> {
+    let mut out = Vec::new();
+    let mut push = |kind, service: Option<&str>, n: &Node| {
+        if let Some(v) = n.as_str() {
+            out.push(RawPath {
+                kind,
+                service: service.map(str::to_string),
+                value: v.to_string(),
+                line: n.line(),
+            });
+        }
+    };
+    for e in root.get("services").map(Node::entries).unwrap_or_default() {
+        let svc = Some(e.key.as_str());
+        let s = &e.value;
+        for v in s.get("volumes").map(Node::items).unwrap_or_default() {
+            match v {
+                Node::Scalar { value, line } => {
+                    let src = short_source(value);
+                    if is_host_path(src) {
+                        push(
+                            PathKind::Bind,
+                            svc,
+                            &Node::Scalar {
+                                value: src.to_string(),
+                                line: *line,
+                            },
+                        );
+                    }
+                }
+                Node::Map { .. } => {
+                    let bind = match v.get("type").and_then(Node::as_str) {
+                        Some(t) => t == "bind",
+                        None => v
+                            .get("source")
+                            .and_then(Node::as_str)
+                            .is_some_and(is_host_path),
+                    };
+                    if bind && let Some(src) = v.get("source") {
+                        push(PathKind::Bind, svc, src);
+                    }
+                }
+                _ => {}
+            }
+        }
+        match s.get("build") {
+            Some(b @ Node::Scalar { .. }) => push(PathKind::Context, svc, b),
+            Some(b @ Node::Map { .. }) => {
+                if let Some(c) = b.get("context") {
+                    push(PathKind::Context, svc, c);
+                }
+            }
+            _ => {}
+        }
+        match s.get("env_file") {
+            Some(f @ Node::Scalar { .. }) => push(PathKind::EnvFile, svc, f),
+            Some(Node::Seq { items, .. }) => {
+                for f in items {
+                    match f {
+                        Node::Map { .. } => {
+                            if let Some(p) = f.get("path") {
+                                push(PathKind::EnvFile, svc, p);
+                            }
+                        }
+                        f => push(PathKind::EnvFile, svc, f),
+                    }
+                }
+            }
+            _ => {}
+        }
+        if let Some(f) = s.get("extends").and_then(|x| x.get("file")) {
+            push(PathKind::Extends, svc, f);
+        }
+    }
+    for (key, kind) in [("secrets", PathKind::Secret), ("configs", PathKind::Config)] {
+        for e in root.get(key).map(Node::entries).unwrap_or_default() {
+            if let Some(f) = e.value.get("file") {
+                push(kind, None, f);
+            }
+        }
+    }
+    for inc in root.get("include").map(Node::items).unwrap_or_default() {
+        match inc {
+            Node::Map { .. } => {
+                for key in ["path", "project_directory", "env_file"] {
+                    match inc.get(key) {
+                        Some(Node::Seq { items, .. }) => {
+                            for p in items {
+                                push(PathKind::Include, None, p);
+                            }
+                        }
+                        Some(p) => push(PathKind::Include, None, p),
+                        None => {}
+                    }
+                }
+            }
+            p => push(PathKind::Include, None, p),
+        }
+    }
+    out
+}
+
+/// Rule 1: no relative paths; bind, secret and context sources inside the
+/// project written `${PROJECT_BASE_PATH}/...`.
+fn paths(ctx: &mut Ctx<'_>) {
+    let dir = ctx.project_dir.clone();
+    let mut found = Vec::new();
+    for (i, raw) in ctx.raws.iter().enumerate() {
+        let Some(root) = &raw.root else { continue };
+        // A -f file's relative paths resolve against the project directory
+        // (`--project-directory .`), an included file's against its own.
+        let base = if raw.file.included {
+            raw.file
+                .path
+                .rsplit_once('/')
+                .map_or(dir.clone(), |(d, _)| d.to_string())
+        } else {
+            dir.clone()
+        };
+        for p in raw_paths(root) {
+            found.push((i, base.clone(), p));
+        }
+    }
+    for (file, base, p) in found {
+        let loc = Some(Loc { file, line: p.line });
+        let what = p.kind.what();
+        match form(&p.value) {
+            Form::Relative => {
+                if p.kind == PathKind::Context && is_remote_context(&p.value) {
+                    continue;
+                }
+                let abs = lexical(&base, p.value.trim_start_matches('~'));
+                let written = match under(&dir, &abs) {
+                    Some(v) if p.kind.wants_base_var() => v,
+                    _ if p.value.starts_with('~') => "an absolute path".to_string(),
+                    _ => abs,
+                };
+                ctx.push(
+                    Rule::PathsRelative,
+                    p.service.as_deref(),
+                    loc,
+                    format!("{what} {:?} is a relative path", p.value),
+                    format!("write it as {written}"),
+                );
+            }
+            Form::Literal if p.kind.wants_base_var() => {
+                let abs = lexical("/", &p.value);
+                if let Some(v) = under(&dir, &abs) {
+                    ctx.push(
+                        Rule::PathsBaseVar,
+                        p.service.as_deref(),
+                        loc,
+                        format!("{what} {:?} inside the project is a literal path", p.value),
+                        format!("write it as {v}"),
+                    );
+                }
+            }
+            Form::Literal | Form::BaseVar | Form::Other => {}
+        }
+    }
+}
+
+// ---- rules 2, 3, 5, 6 and 7: network declarations ---------------------------
+
+fn bool_at(v: &Value, key: &str) -> bool {
+    match v.get(key) {
+        Some(Value::Bool(b)) => *b,
+        Some(Value::String(s)) => s.eq_ignore_ascii_case("true"),
+        _ => false,
+    }
+}
+
+/// A driver whose addresses are LAN addresses, not the docker pool.
+fn lan_driver(driver: &str) -> bool {
+    matches!(driver, "macvlan" | "ipvlan")
+}
+
+fn reserved_for_traefik(name: &str) -> bool {
+    name.starts_with(RP_PREFIX) || name == NET_SOCKET_PROXY || name == NET_TRAEFIK
+}
+
+fn networks(ctx: &mut Ctx<'_>) {
+    let Some(nets) = ctx.render_networks().cloned() else {
+        return;
+    };
+    let project = ctx.target.project.to_string();
+    for (key, def) in &nets {
+        let decl = ctx.locate(&[Key("networks"), Key(key)]);
+        let declared_raw = ctx.raws.iter().any(|r| {
+            r.root
+                .as_ref()
+                .and_then(|n| n.get("networks"))
+                .and_then(|n| n.entry(key))
+                .is_some()
+        });
+        if key == "default" && !declared_raw {
+            // The implicit default network: [`Rule::NetworkDefault`] says it.
+            continue;
+        }
+        let name = ctx.net_name(key);
+        let external = bool_at(def, "external");
+        let driver = def
+            .get("driver")
+            .and_then(Value::as_str)
+            .unwrap_or("bridge")
+            .to_string();
+        if !name.starts_with(NET_PREFIX) {
+            ctx.push(
+                Rule::NetworkName,
+                None,
+                decl,
+                format!("network {name:?} is not named net-*"),
+                format!("name it net-{project} (or net-<purpose>) with `name:`"),
+            );
+        }
+        if let Some(slug) = name.strip_prefix(RP_PREFIX)
+            && (slug.is_empty() || slug.chars().count() > RP_SLUG_MAX)
+        {
+            ctx.push(
+                Rule::RpSlug,
+                None,
+                decl,
+                format!(
+                    "reverse-proxy network {name:?} has a slug of {} characters",
+                    slug.chars().count()
+                ),
+                format!("use a slug of 1 to {RP_SLUG_MAX} characters (net-rp-<slug>)"),
+            );
+        }
+        if external {
+            continue;
+        }
+        let raw_named = ctx.raws.iter().any(|r| {
+            r.root
+                .as_ref()
+                .and_then(|n| n.get("networks"))
+                .and_then(|n| n.get(key))
+                .and_then(|d| d.get("name"))
+                .is_some()
+        });
+        if declared_raw && !raw_named {
+            ctx.push(
+                Rule::NetworkUnnamed,
+                None,
+                decl,
+                format!(
+                    "network {key:?} is declared without `name:`, so compose names it {name:?}"
+                ),
+                format!("add `name: net-{project}` (or the net-* name it should have)"),
+            );
+        }
+        let egress_owner = ctx.node.egress.get(&name).cloned();
+        match &egress_owner {
+            Some(owner) if *owner != project => ctx.push(
+                Rule::EgressOwner,
+                None,
+                decl,
+                format!("egress network {name:?} is declared here; its owner is project {owner}"),
+                "declare it `external: true` and leave it to its owner".into(),
+            ),
+            _ => {}
+        }
+        if reserved_for_traefik(&name) && !ctx.is_traefik_project() {
+            let owner = ctx.cfg.traefik_project_for(ctx.target.node).to_string();
+            ctx.push(
+                Rule::ReservedNetwork,
+                None,
+                decl,
+                format!(
+                    "network {name:?} belongs to the traefik project ({owner}) and is declared here"
+                ),
+                "declare it `external: true`; the traefik project owns it".into(),
+            );
+        }
+        if driver == "bridge" && egress_owner.is_none() && !bool_at(def, "internal") {
+            ctx.push(
+                Rule::NetworkInternal,
+                None,
+                decl,
+                format!("network {name:?} is not internal"),
+                "add `internal: true`; egress comes only from the egress networks".into(),
+            );
+        }
+        if lan_driver(&driver) {
+            continue;
+        }
+        let configs = def
+            .get("ipam")
+            .and_then(|i| i.get("config"))
+            .and_then(Value::as_array)
+            .cloned()
+            .unwrap_or_default();
+        for (i, c) in configs.iter().enumerate() {
+            for field in ["subnet", "ip_range"] {
+                let Some(v) = c.get(field).and_then(Value::as_str) else {
+                    continue;
+                };
+                let loc = ctx.locate(&[
+                    Key("networks"),
+                    Key(key),
+                    Key("ipam"),
+                    Key("config"),
+                    Idx(i),
+                    Key(field),
+                ]);
+                pin_checks(
+                    ctx,
+                    None,
+                    loc,
+                    &format!("{field} {v} of network {name:?}"),
+                    |r| Cidr::parse(v).ok().map(|c| r.contains(c)),
+                );
+            }
+        }
+    }
+}
+
+/// The addressing rules for one pin: inside the node's pinned range (when
+/// one is configured and `inside` can tell), and commented.
+fn pin_checks(
+    ctx: &mut Ctx<'_>,
+    service: Option<&str>,
+    loc: Option<Loc>,
+    what: &str,
+    inside: impl Fn(Cidr) -> Option<bool>,
+) {
+    if let Some(range) = ctx.node.pinned_range
+        && inside(range) == Some(false)
+    {
+        ctx.push(
+            Rule::AddressRange,
+            service,
+            loc,
+            format!("{what} is outside the node's pinned range {range}"),
+            format!("pin inside {range}, or drop the pin and take a pool address"),
+        );
+    }
+    if loc.is_some() && !ctx.commented(loc) {
+        ctx.push(
+            Rule::AddressComment,
+            service,
+            loc,
+            format!("{what} is pinned with no comment"),
+            "add a line comment naming what outside docker depends on the pin".into(),
+        );
+    }
+}
+
+// ---- rules 2, 4, 5, 7, 8 and 9: services --------------------------------------
+
+fn labels(def: &Value) -> Map<String, Value> {
+    match def.get("labels") {
+        Some(Value::Object(m)) => m.clone(),
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(|l| match l.split_once('=') {
+                Some((k, v)) => (k.to_string(), Value::String(v.to_string())),
+                None => (l.to_string(), Value::String(String::new())),
+            })
+            .collect(),
+        _ => Map::new(),
+    }
+}
+
+fn args(v: Option<&Value>) -> Vec<String> {
+    match v {
+        Some(Value::Array(a)) => a
+            .iter()
+            .filter_map(Value::as_str)
+            .map(str::to_string)
+            .collect(),
+        Some(Value::String(s)) => s.split_whitespace().map(str::to_string).collect(),
+        _ => Vec::new(),
+    }
+}
+
+/// Whether `user` (`uid[:gid]` or `name[:group]`) is root.
+fn root_user(user: &str) -> bool {
+    let u = user.split(':').next().unwrap_or(user);
+    u.is_empty() || u == "0" || u == "root"
+}
+
+/// A tag pinned past the major (`1.2`, `v1.2.3`, `1.2-alpine`).
+fn full_version(tag: &str) -> bool {
+    let t = tag.strip_prefix('v').unwrap_or(tag);
+    let mut parts = t.splitn(3, |c: char| !c.is_ascii_digit());
+    let major = parts.next().unwrap_or("");
+    !major.is_empty() && t[major.len()..].starts_with('.') && {
+        let rest = &t[major.len() + 1..];
+        rest.starts_with(|c: char| c.is_ascii_digit())
+    }
+}
+
+fn services(ctx: &mut Ctx<'_>) {
+    let Some(services) = ctx
+        .render
+        .get("services")
+        .and_then(Value::as_object)
+        .cloned()
+    else {
+        return;
+    };
+    let nets = ctx.render_networks().cloned().unwrap_or_default();
+    for (svc, def) in &services {
+        let s = Some(svc.as_str());
+        let at = |ctx: &Ctx<'_>, rest: &[Seg<'_>]| {
+            let mut p = vec![Key("services"), Key(svc)];
+            p.extend_from_slice(rest);
+            ctx.locate(&p)
+        };
+        let joined: Map<String, Value> = def
+            .get("networks")
+            .and_then(Value::as_object)
+            .cloned()
+            .unwrap_or_default();
+        let names: Vec<(String, String)> = joined
+            .keys()
+            .map(|k| (k.clone(), ctx.net_name(k)))
+            .collect();
+        if def.get("network_mode").is_none() {
+            // A `default` network the project declares with a `name:` is not
+            // the implicit one: its own rules judge it.
+            let default_named = ctx.raws.iter().any(|r| {
+                r.root
+                    .as_ref()
+                    .and_then(|n| n.get("networks"))
+                    .and_then(|n| n.get("default"))
+                    .and_then(|d| d.get("name"))
+                    .is_some()
+            });
+            if joined.contains_key("default") && !default_named {
+                let loc = at(ctx, &[Key("networks"), Key("default")]);
+                ctx.push(
+                    Rule::NetworkDefault,
+                    s,
+                    loc,
+                    format!("service {svc} is on the project's default network"),
+                    "list the service's networks (net-<project> and any it calls over)".into(),
+                );
+            }
+            for (key, name) in &names {
+                let att = &joined[key];
+                let loc = at(ctx, &[Key("networks"), Key(key)]);
+                if ctx.node.egress.contains_key(name)
+                    && att.get("gw_priority").and_then(Value::as_i64) != Some(-1)
+                {
+                    ctx.push(
+                        Rule::EgressAttach,
+                        s,
+                        loc,
+                        format!(
+                            "service {svc} joins egress network {name} without gw_priority: -1"
+                        ),
+                        format!("attach in mapping form: `{key}: {{gw_priority: -1}}`"),
+                    );
+                }
+                if let Some(ip) = att.get("ipv4_address").and_then(Value::as_str) {
+                    let driver = nets
+                        .get(key)
+                        .and_then(|d| d.get("driver"))
+                        .and_then(Value::as_str)
+                        .unwrap_or("bridge");
+                    if !lan_driver(driver) {
+                        let loc = at(ctx, &[Key("networks"), Key(key), Key("ipv4_address")]);
+                        let parsed: Option<Ipv4Addr> = ip.parse().ok();
+                        pin_checks(ctx, s, loc, &format!("ipv4_address {ip} on {name}"), |r| {
+                            parsed.map(|a| r.contains_addr(a))
+                        });
+                    }
+                }
+                if name == NET_TRAEFIK && net_traefik_is_new(ctx.items, svc) {
+                    ctx.push(
+                        Rule::NetTraefik,
+                        s,
+                        loc,
+                        format!("service {svc} newly joins the legacy {NET_TRAEFIK}"),
+                        "route it through its own net-rp-<slug> network instead".into(),
+                    );
+                }
+            }
+        }
+        reverse_proxy(ctx, svc, def, &names, &nets);
+        socket(ctx, svc, def);
+        image(ctx, svc, def);
+    }
+}
+
+/// Whether `svc`'s attachment to `net-traefik` is outside its baseline.
+fn net_traefik_is_new(items: &[RenderItem], svc: &str) -> bool {
+    items.iter().any(|i| {
+        i.service.as_deref() == Some(svc)
+            && matches!(&i.item, Item::Network { name } if name == NET_TRAEFIK)
+            && i.status != ItemStatus::InBaseline
+    })
+}
+
+/// Rule 5.
+fn reverse_proxy(
+    ctx: &mut Ctx<'_>,
+    svc: &str,
+    def: &Value,
+    names: &[(String, String)],
+    nets: &Map<String, Value>,
+) {
+    let s = Some(svc);
+    let labels = labels(def);
+    let routed = labels
+        .get("traefik.enable")
+        .and_then(Value::as_str)
+        .is_some_and(|v| v.eq_ignore_ascii_case("true"));
+    let label_loc = |ctx: &Ctx<'_>, label: &str| {
+        ctx.locate_full(&[Key("services"), Key(svc), Key("labels"), Key(label)])
+    };
+    if !routed {
+        if ctx.is_traefik_project() {
+            return;
+        }
+        for (key, name) in names {
+            if name.starts_with(RP_PREFIX) {
+                let loc = ctx.locate(&[Key("services"), Key(svc), Key("networks"), Key(key)]);
+                ctx.push(
+                    Rule::RpUnrouted,
+                    s,
+                    loc,
+                    format!("service {svc} joins {name} without traefik.enable=true"),
+                    format!("remove {name} from the service: only routed services join it"),
+                );
+            }
+        }
+        return;
+    }
+    let label = labels.get("traefik.docker.network").and_then(Value::as_str);
+    let Some(rp) = label.filter(|v| v.starts_with(RP_PREFIX)) else {
+        let loc = label_loc(ctx, "traefik.docker.network")
+            .or_else(|| label_loc(ctx, "traefik.enable"))
+            .or_else(|| ctx.locate(&[Key("services"), Key(svc), Key("labels")]));
+        ctx.push(
+            Rule::RpLabel,
+            s,
+            loc,
+            match label {
+                Some(v) => format!("service {svc} routes over {v:?}, not a net-rp-* network"),
+                None => format!(
+                    "service {svc} has traefik.enable=true and no traefik.docker.network label"
+                ),
+            },
+            format!(
+                "add the label traefik.docker.network=net-rp-{}",
+                ctx.target.project
+            ),
+        );
+        return;
+    };
+    let Some((key, _)) = names.iter().find(|(_, n)| n == rp) else {
+        let loc = ctx.locate(&[Key("services"), Key(svc), Key("networks")]);
+        ctx.push(
+            Rule::RpJoin,
+            s,
+            loc,
+            format!("service {svc} is routed over {rp} but does not join it"),
+            format!("add {rp} to the service's networks and declare it `external: true`"),
+        );
+        return;
+    };
+    if !ctx.is_traefik_project() && !nets.get(key).is_some_and(|d| bool_at(d, "external")) {
+        let loc = ctx.locate(&[Key("networks"), Key(key)]);
+        ctx.push(
+            Rule::RpJoin,
+            s,
+            loc,
+            format!("{rp} is not declared `external: true` in this project"),
+            format!("declare {rp} with `external: true`; the traefik project owns it"),
+        );
+    }
+}
+
+/// Rule 8.
+fn socket(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    let s = Some(svc);
+    let Some(vol) = def
+        .get("volumes")
+        .and_then(Value::as_array)
+        .into_iter()
+        .flatten()
+        .find(|v| {
+            v.get("type").and_then(Value::as_str) == Some("bind")
+                && v.get("source")
+                    .and_then(Value::as_str)
+                    .is_some_and(|p| SOCKET_PATHS.contains(&p))
+        })
+    else {
+        return;
+    };
+    let loc = ctx.locate(&[Key("services"), Key(svc), Key("volumes")]);
+    let image = def.get("image").and_then(Value::as_str).unwrap_or("");
+    let repo = image_repo(image);
+    if !ctx.cfg.socket_proxy_images.contains(&repo) {
+        let vetted = ctx.cfg.socket_proxy_images.join(", ");
+        ctx.push(
+            Rule::SocketMount,
+            s,
+            loc,
+            format!("service {svc} ({image}) mounts the docker socket"),
+            format!(
+                "reach the docker API through a socket proxy ({}) instead of the socket",
+                if vetted.is_empty() {
+                    "none configured"
+                } else {
+                    &vetted
+                }
+            ),
+        );
+        return;
+    }
+    let mut missing: Vec<(&str, Vec<Seg<'_>>)> = Vec::new();
+    if !bool_at(vol, "read_only") {
+        missing.push(("the socket mounted `:ro`", vec![Key("volumes")]));
+    }
+    if !bool_at(def, "read_only") {
+        missing.push(("`read_only: true`", vec![Key("read_only")]));
+    }
+    if !args(def.get("cap_drop"))
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("ALL"))
+    {
+        missing.push(("`cap_drop: [ALL]`", vec![Key("cap_drop")]));
+    }
+    if def
+        .get("user")
+        .and_then(Value::as_str)
+        .is_none_or(root_user)
+    {
+        missing.push(("a non-root `user`", vec![Key("user")]));
+    }
+    let argv: Vec<String> = args(def.get("entrypoint"))
+        .into_iter()
+        .chain(args(def.get("command")))
+        .collect();
+    if !argv.iter().any(|a| a.starts_with("-allowfrom")) {
+        missing.push(("an `-allowfrom` argument", vec![Key("command")]));
+    }
+    for (what, rest) in missing {
+        let mut p = vec![Key("services"), Key(svc)];
+        p.extend(rest);
+        let loc = ctx.locate(&p);
+        ctx.push(
+            Rule::SocketProxy,
+            s,
+            loc,
+            format!("socket proxy {svc} lacks {what}"),
+            format!("give the socket proxy {what}"),
+        );
+    }
+}
+
+/// Rule 9.
+fn image(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
+    let Some(image) = def.get("image").and_then(Value::as_str) else {
+        return;
+    };
+    let loc = ctx.locate(&[Key("services"), Key(svc), Key("image")]);
+    let repo = image_repo(image);
+    if image.contains('@') {
+        ctx.push(
+            Rule::ImageDigest,
+            Some(svc),
+            loc,
+            format!("image {image} is pinned by digest"),
+            format!("use {repo}:latest, or a major tag where a major update can break it"),
+        );
+        return;
+    }
+    let slash = image.rfind('/').map_or(0, |i| i + 1);
+    if let Some((_, tag)) = image[slash..].split_once(':')
+        && full_version(tag)
+    {
+        let major = tag
+            .strip_prefix('v')
+            .unwrap_or(tag)
+            .split('.')
+            .next()
+            .unwrap_or("");
+        ctx.push(
+            Rule::ImageVersionPin,
+            Some(svc),
+            loc,
+            format!("image {image} is pinned to a full version"),
+            format!("use {repo}:latest, or the major pin {repo}:{major} where a major update can break it"),
+        );
+    }
+}
+
+#[cfg(test)]
+mod unit {
+    use super::*;
+
+    #[test]
+    fn forms_and_sources() {
+        assert_eq!(form("${PROJECT_BASE_PATH}/data"), Form::BaseVar);
+        assert_eq!(form("$PROJECT_BASE_PATH/data"), Form::BaseVar);
+        assert_eq!(form("${PROJECT_BASE_PATH_X}/data"), Form::Other);
+        assert_eq!(form("/srv/x"), Form::Literal);
+        assert_eq!(form("./x"), Form::Relative);
+        assert_eq!(form("x"), Form::Relative);
+        assert_eq!(short_source("${A:-/x}:/d:ro"), "${A:-/x}");
+        assert_eq!(short_source("./a:/b"), "./a");
+        assert_eq!(lexical("/p/web", "./a/../b"), "/p/web/b");
+        assert_eq!(
+            under("/p/web", "/p/web/b"),
+            Some("${PROJECT_BASE_PATH}/b".into())
+        );
+        assert_eq!(under("/p/web", "/p/webx"), None);
+    }
+
+    #[test]
+    fn versions_and_users() {
+        for t in ["1.2", "v1.2.3", "1.27-alpine", "2.4.1"] {
+            assert!(full_version(t), "{t}");
+        }
+        for t in ["1", "latest", "v2", "alpine", "1-alpine", "1.x"] {
+            assert!(!full_version(t), "{t}");
+        }
+        assert!(root_user("0:0"));
+        assert!(root_user("root"));
+        assert!(!root_user("65534:999"));
+        assert_eq!(image_repo("docker.io/library/nginx:1.2@sha256:ab"), "nginx");
+        assert_eq!(image_repo("ghcr.io:443/a/b:1"), "ghcr.io:443/a/b");
+    }
+}

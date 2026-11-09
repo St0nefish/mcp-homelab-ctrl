@@ -1261,7 +1261,9 @@ impl ZfsManager {
         root: &DatasetId,
     ) -> Result<DestroyPreflight, FsError> {
         let guard = self.guard();
-        let root_name = root.token_for(guard, Operation::Read)?.to_string();
+        let root_name = root
+            .token_for(guard, Operation::Read, self.caller_kind())?
+            .to_string();
         let wire_root = Dataset::from(root.name().clone());
         let mut blockers = Vec::new();
         if root.name().depth() == 1 {
@@ -1304,9 +1306,11 @@ impl ZfsManager {
                 hidden_reason.get_or_insert_with(|| reason.source.to_string());
                 continue;
             }
-            if let Outcome::Refused(reason) | Outcome::Skipped(reason) =
-                guard.apply(Target::Dataset(&name), Operation::Destroy)
-            {
+            if let Outcome::Refused(reason) | Outcome::Skipped(reason) = guard.apply_for(
+                Target::Dataset(&name),
+                Operation::Destroy,
+                self.caller_kind(),
+            ) {
                 blockers.push(Blocker::GuardDenied {
                     dataset: Some(row.name.clone()),
                     count: 1,
@@ -1431,7 +1435,7 @@ impl ZfsManager {
         }
 
         // 4. Dry run, only when the guard would allow the real thing.
-        let dry_run = match root.token_for(guard, Operation::Destroy) {
+        let dry_run = match root.token_for(guard, Operation::Destroy, self.caller_kind()) {
             Err(e) => DryRun {
                 ok: false,
                 error: Some(format!("not run: {e}")),
@@ -1568,7 +1572,7 @@ impl ZfsManager {
         let guard = self.guard();
         let root = DatasetId::from_name(dataset.clone(), guard)?;
         // Before any call: a refused destroy costs nothing.
-        root.token_for(guard, Operation::Destroy)?;
+        root.token_for(guard, Operation::Destroy, self.caller_kind())?;
         if root.name().depth() == 1 {
             return Err(DestroyError::PoolRoot {
                 dataset: root.name().to_string(),
@@ -1644,7 +1648,11 @@ impl ZfsManager {
         {
             let snapshot =
                 SnapshotName::parse(&h.snapshot).map_err(|e| FsError::Parse(e.to_string()))?;
-            guard.permits(Target::Dataset(snapshot.dataset()), Operation::Destroy)?;
+            guard.permits_for(
+                Target::Dataset(snapshot.dataset()),
+                Operation::Destroy,
+                self.caller_kind(),
+            )?;
             let tag = hlctrl_priv::proto::zfs_ops::HoldTag::parse(&h.tag)
                 .map_err(|e| FsError::Parse(e.to_string()))?;
             releases.push((
@@ -1664,16 +1672,16 @@ impl ZfsManager {
             d.kind == "filesystem" && d.mounted && !matches!(d.sharenfs.as_str(), "off" | "-")
         }) {
             let id = DatasetId::parse(&ds.name, guard)?;
-            id.token_for(guard, Operation::Destroy)?;
+            id.token_for(guard, Operation::Destroy, self.caller_kind())?;
             unshares.push((ds.name.clone(), wire_dataset(&ds.name)?));
         }
         let mut unmounts = Vec::new();
         for ds in unmount_order(&pre.datasets) {
             let id = DatasetId::parse(&ds.name, guard)?;
-            id.token_for(guard, Operation::Destroy)?;
+            id.token_for(guard, Operation::Destroy, self.caller_kind())?;
             unmounts.push((ds.name.clone(), wire_dataset(&ds.name)?));
         }
-        root.token_for(guard, Operation::Destroy)?;
+        root.token_for(guard, Operation::Destroy, self.caller_kind())?;
         let wire_root = Dataset::from(root.name().clone());
         let devs = devices(&pre.mounts);
 
@@ -3233,17 +3241,75 @@ mod tests {
         }));
     }
 
+    /// A tenant's destroy of a dataset no `fs.allow_datasets` entry covers
+    /// is refused before any call.
     #[tokio::test]
-    async fn an_unconfigured_guard_refuses_with_zero_calls() {
+    async fn an_unconfigured_guard_refuses_a_tenant_with_zero_calls() {
         let node = Arc::new(Mutex::new(app()));
         let h = serve(&node);
         let m = ZfsManager::new(
             Arc::new(h.clone()),
             "box4",
             "deployer",
-            crate::caller::CallerRole::Admin,
+            crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
         );
         let e = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap_err();
+        assert!(matches!(HlError::from(e), HlError::Denied { .. }));
+        assert!(h.logged().is_empty());
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(
+            pre.blockers
+                .iter()
+                .any(|b| matches!(b, Blocker::GuardDenied { .. })),
+            "{:?}",
+            pre.blockers
+        );
+        assert!(!pre.dry_run.ok);
+    }
+
+    /// An admin's destroy needs no `fs.allow_datasets` entry (the server
+    /// asks for it instead): with none, the preflight reports no guard
+    /// blocker and dry-runs, and the destroy runs after it. A
+    /// `block_datasets` entry still refuses it before any call.
+    #[tokio::test]
+    async fn an_admin_destroys_a_dataset_no_allow_entry_covers() {
+        let (_n, h, m) = setup(app());
+        let m = m.with_guard(PathGuard::new());
+        assert!(!m.lists_dataset(&ds("pool/app")));
+        let pre = m.dataset_destroy_preflight(&ds("pool/app")).await.unwrap();
+        assert!(pre.blockers.is_empty(), "{:?}", pre.blockers);
+        assert!(pre.dry_run.ok);
+        let out = m
+            .destroy_dataset(&ds("pool/app"), &nothing())
+            .await
+            .unwrap();
+        assert_eq!(out.destroyed, vec!["pool/app@s1", "pool/app"]);
+        let real: Vec<_> = h
+            .calls_of(Method::ZfsDestroy)
+            .into_iter()
+            .filter(|c| c.params["dry_run"] != true)
+            .collect();
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].params["role"], "admin");
+
+        let node = Arc::new(Mutex::new(app()));
+        let h = serve(&node);
+        let blocked = ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "deployer",
+            crate::caller::CallerRole::Admin,
+        )
+        .with_guard(
+            PathGuard::builder()
+                .block(Namespace::Dataset, "pool/app")
+                .unwrap()
+                .build(),
+        );
+        let e = blocked
             .destroy_dataset(&ds("pool/app"), &nothing())
             .await
             .unwrap_err();
