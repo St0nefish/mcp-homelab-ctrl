@@ -793,13 +793,13 @@ Notes:
     asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
   - **both:** reads of the project's `secrets/` are refused. And a compose operation
     that would remove or recreate a docker network the server's own container is attached
-    to is refused (`self_network`), on any project of the server's node: `down`, `rmi` or
-    `rm` of the project that declares the network non-external, or `up` or `rebuild`
-    whose rendered definition of it differs from the live network (driver, `internal`,
-    `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what compose would recreate
-    it for). The server reaches its node through that network, so the operation would cut
-    it off mid-run. Do such work over ssh on the node, or with `hlctrl compose` from a
-    workstation. If the server's address on that network moves (for example alpha's
+    to is refused (`self_network`), on any project of the server's node: `down` or `rmi`
+    of the project that declares the network non-external (`rm` removes no network),
+    or `up` or `rebuild` whose rendered definition of it differs from the live network
+    (driver, `internal`, `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what
+    compose would recreate it for). The server reaches its node through that network, so
+    the operation would cut it off mid-run. Do such work over ssh on the node, or with
+    `hlctrl compose` from a workstation. If the server's address on that network moves (for example alpha's
     `net-internet`, where the server is pinned at an address the `hlctrl` key's `from=`
     allows), add the new address to the key's `from=` pins first, move the server, then
     drop the old one. The guard reads the server's networks with

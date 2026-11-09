@@ -1517,8 +1517,8 @@ impl HomelabServer {
 
     /// Refuse, for every caller, a compose `op` on project `m` that would
     /// remove or recreate a docker network this server's own container is
-    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`,
-    /// `rmi` or `rm` of a project declaring one non-external, `up` or `rebuild`
+    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`
+    /// or `rmi` of a project declaring one non-external, `up` or `rebuild`
     /// whose rendered definition of one differs from the live network. Only
     /// on this server's own node, and only with the self variables set;
     /// any other op passes. When the server's networks or the project's

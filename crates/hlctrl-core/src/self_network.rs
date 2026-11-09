@@ -8,7 +8,8 @@
 //! from the live network makes compose recreate it; either way the server
 //! loses the connection mid-operation, and the helper then kills compose
 //! half-way. So the server refuses those operations for every caller
-//! (`down`, `rmi` and `rm`; `up` and `rebuild`).
+//! (`down` and `rmi`; `up` and `rebuild`). `rm` removes stopped containers
+//! and no network, so it passes.
 //!
 //! What is read, all through the node's helper:
 //!
@@ -46,7 +47,7 @@ use crate::ssh::SshRunner;
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Effect {
     /// `down` and `rmi` (`down --rmi all`): every network the project
-    /// declares non-external is removed. `rm` is guarded alike.
+    /// declares non-external is removed.
     Removes,
     /// `up`, `rebuild`: a network the project declares non-external whose
     /// rendered definition differs from the live one is recreated.
@@ -58,7 +59,7 @@ impl Effect {
     /// op that never removes or recreates a network.
     pub fn of_op(op: &str) -> Option<Self> {
         match op {
-            "compose.down" | "compose.rmi" | "compose.rm" => Some(Effect::Removes),
+            "compose.down" | "compose.rmi" => Some(Effect::Removes),
             "compose.up" | "compose.rebuild" => Some(Effect::Recreates),
             _ => None,
         }
@@ -347,11 +348,11 @@ mod tests {
     #[test]
     fn the_effect_of_each_compose_op() {
         assert_eq!(Effect::of_op("compose.down"), Some(Effect::Removes));
-        assert_eq!(Effect::of_op("compose.rm"), Some(Effect::Removes));
         assert_eq!(Effect::of_op("compose.rmi"), Some(Effect::Removes));
         assert_eq!(Effect::of_op("compose.up"), Some(Effect::Recreates));
         assert_eq!(Effect::of_op("compose.rebuild"), Some(Effect::Recreates));
         for op in [
+            "compose.rm",
             "compose.pull",
             "compose.start",
             "compose.restart",

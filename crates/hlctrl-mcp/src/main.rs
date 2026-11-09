@@ -11193,6 +11193,25 @@ mod tests {
         }
     }
 
+    /// `rm` removes stopped containers and no network: the guard does not
+    /// read the project's networks, and the call goes on to its approval.
+    #[tokio::test]
+    async fn an_rm_of_the_project_owning_the_servers_network_is_not_guarded() {
+        use approval::elicit::Answer;
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        let (Json(out), asked) = in_asking_session(
+            "homelab_compose_remove",
+            &[Answer::Approved],
+            server.homelab_compose_remove(Parameters(traefik_remove(ComposeRemoveOperation::Rm))),
+        )
+        .await;
+        assert_ne!(out.0["error"], "self_network", "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+        assert_eq!(asked.len(), 1, "{asked:?}");
+    }
+
     /// An `up` that would recreate the network (a changed subnet) is
     /// refused; one whose definition matches the live network runs; a
     /// project that declares the network external is never refused.

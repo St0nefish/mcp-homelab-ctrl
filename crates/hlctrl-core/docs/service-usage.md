@@ -702,7 +702,7 @@ name, judged here.
   - **tenant:** nothing reaches it (`self_target`); the refusal is final.
   - **both:** its `secrets/` cannot be read (`self_target`).
 - The MCP server's own networks (`self_network`), **both** roles, on the server's node: a
-  compose `down`, `rmi` or `rm` of a project that declares, non-external, a network the
+  compose `down` or `rmi` of a project that declares, non-external, a network the
   server's container is attached to, and an `up` or `rebuild` whose rendered definition of
   that network differs from the live one (so compose would recreate it), are refused. The
   server would lose its connection mid-run. `data.reason` is `removes`, `recreates`, or

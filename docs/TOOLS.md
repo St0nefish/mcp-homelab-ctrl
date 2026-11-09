@@ -3973,7 +3973,7 @@ the tag. Any of these refuses the operation before compose runs.
 - **Self-network** — `self_network` (`data` `{node, project, op, reason,
   networks}`), for every caller, raised after discovery and before any
   `compose.run`: on the server's own node, an `up` or `rebuild` that would
-  recreate, or a `down`, `rmi` or `rm` that would remove, a network the
+  recreate, or a `down` or `rmi` that would remove, a network the
   server's own container is attached to, or one where that cannot be ruled
   out (`reason: unknown`). See *Self identity*.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
@@ -6071,15 +6071,16 @@ What is guarded:
 
 **The server's own networks (`self_network`, both roles).** On the
 server's own node (`HLCTRL_MCP_SELF_NODE`), `homelab_compose` `up` and
-`rebuild` and `homelab_compose_remove` `down`, `rmi` and `rm` are refused for
+`rebuild` and `homelab_compose_remove` `down` and `rmi` are refused for
 every caller, unasked, when they would remove or recreate a docker network the
 server's own container is attached to: the server reaches its node through it,
 and would lose the connection mid-run. The server's networks are those of the
 containers of `HLCTRL_MCP_SELF_PROJECT` (of `HLCTRL_MCP_SELF_SERVICE` when
 set), read with `docker.container_detail`; the target project's are its
 rendered top-level networks beside the live ones (helper op
-`compose.networks`, asked as the admin). `down`, `rmi` and `rm` are refused
-when the project declares one of them non-external; `up` and `rebuild` when
+`compose.networks`, asked as the admin). `down` and `rmi` are refused when
+the project declares one of them non-external (`rm` removes stopped containers
+and no network, and is not checked); `up` and `rebuild` when
 the project created it (its `com.docker.compose.project` label) and its
 rendered definition differs from the live network in what the render sets:
 `driver` (default `bridge`), `internal`, `attachable`, `enable_ipv6`,
