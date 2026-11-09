@@ -354,6 +354,9 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     ),
+    // Project lifecycles: operator only (traefik, datasets, replicas and
+    // other projects' references are beyond any project).
+    entry("homelab_project_route", &["project.route"], Node, false),
     // A read: the project's compose standards findings.
     entry(
         "homelab_compose_standards",

@@ -323,6 +323,65 @@ async fn other_projects(
     Ok(out)
 }
 
+/// `(project, file, line)` of every project on `node` but `exclude` whose
+/// raw compose files join one of `networks` as external.
+///
+/// # Errors
+///
+/// As [`dependents`]'s project listing.
+pub async fn external_consumers(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    exclude: &[ProjectName],
+    networks: &[String],
+) -> Result<Vec<(ProjectName, String, Option<u32>)>> {
+    let roots =
+        crate::discovery::project_roots(ctx.runner.as_ref(), ctx.inv, ctx.cfg, node).await?;
+    let entry = ctx.entry(node)?;
+    let host = entry.ssh_host.clone();
+    let user = ctx.cfg.deploy_user.clone();
+    let others: Vec<ProjectName> = roots
+        .keys()
+        .filter_map(|p| ProjectName::parse(p).ok())
+        .filter(|p| !exclude.contains(p))
+        .collect();
+    let found = stream::iter(others)
+        .map(|p| {
+            let host = host.clone();
+            let user = user.clone();
+            async move {
+                let check = crate::files::validate::dry_run(
+                    ctx.runner.as_ref(),
+                    &host,
+                    &user,
+                    &p,
+                    Role::Admin,
+                    None,
+                )
+                .await;
+                (p, check)
+            }
+        })
+        .buffer_unordered(RENDER_PARALLEL)
+        .collect::<Vec<_>>()
+        .await;
+    let mut out = Vec::new();
+    for (p, check) in found {
+        let Some(src) = check.ok().and_then(|c| c.standards) else {
+            continue;
+        };
+        for f in &src.files {
+            for (line, name) in external_joins(&f.text) {
+                if networks.contains(&name) {
+                    out.push((p.clone(), f.path.clone(), line));
+                }
+            }
+        }
+    }
+    out.sort();
+    Ok(out)
+}
+
 /// The networks a compose file declares `external` (by `name:`, else by
 /// key), each with the line of its key when it can be placed.
 pub fn external_joins(text: &str) -> Vec<(Option<u32>, String)> {

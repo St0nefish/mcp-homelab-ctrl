@@ -26,6 +26,7 @@
 //!     root_itself: ask
 //!     secret_delete: ask
 //!     dataset_props: ask
+//!     rp_change: ask
 //!     other: ask
 //! ```
 //!
@@ -374,6 +375,10 @@ pub struct Triggers {
     /// could not set (the reserved `dredge:` namespace, an admin-only native
     /// property, a wider `sharenfs`). A create of ordinary properties never asks.
     pub dataset_props: Ask,
+    /// `homelab_project_route` (and a routed create): adding or removing a
+    /// `net-rp-*` network on the node's traefik recreates traefik, which
+    /// drops every routed connection for a moment.
+    pub rp_change: Ask,
     /// Every other new out-of-scope compose item.
     pub other: Ask,
 }
@@ -391,6 +396,7 @@ impl Default for Triggers {
             root_itself: Ask::Ask,
             secret_delete: Ask::Ask,
             dataset_props: Ask::Ask,
+            rp_change: Ask::Ask,
             other: Ask::Ask,
         }
     }
@@ -484,6 +490,7 @@ mod tests {
             t.root_itself,
             t.secret_delete,
             t.dataset_props,
+            t.rp_change,
             t.other,
         ] {
             assert_eq!(ask, Ask::Ask);

@@ -392,6 +392,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_secret_wire` | `compose.locate`, `path.resolve` (the secret exists), `file.read`, `compose.config` of the file as it is and as edited (no new item); then as `homelab_file_edit`: `compose.config{candidate}`, session: snapshot, `compose.config{candidate}` again, `file.write` | reversible |
 | `homelab_secret_delete` | `path.resolve` and, for one key, `secret.env_keys` (it must exist); session: snapshot anchored on the secret, `secret.delete` | reversible (by the snapshot); approval (admin, trigger `secret_delete`) |
 | `homelab_dataset_create` | `zfs.create`; on btrfs `btrfs.subvolume_create` | recoverable by hand; approval (admin, trigger `dataset_props`, only when the create gives an admin-only property) |
+| `homelab_project_route` | `docker.networks`, `compose.config` (dry runs), `file.read`, `file.write` (traefik's compose, under its lock with a `pre-` snapshot), `compose.run` `up` of traefik's service, `docker.network_remove` | recoverable by hand (the edit is snapshotted; the network is recreated by `up`); approval (admin, trigger `rp_change`); not grantable |
 | `homelab_dataset_set` | `zfs.set`, or `zfs.inherit` with `inherit: true` | recoverable by hand; approval |
 | `homelab_dataset_share` | `zfs.share` | recoverable by hand; approval |
 | `homelab_sanoid_get` | `zfs.list` (resolution), `sanoid.get` | read |

@@ -15,7 +15,7 @@ never on the host.
 
 ## Tool index
 
-59 tools: 21 base, 29 write, 9 admin. `*` marks an `always` tool
+60 tools: 21 base, 30 write, 9 admin. `*` marks an `always` tool
 (§Conventions, *Approval*): the sixteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -5759,6 +5759,85 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ---
 
+## Project lifecycle tools — tier: write (operators)
+
+Create, tear down, rename and route compose projects, as one call each.
+The logic is `hlctrl_core::lifecycle`, shared with the `hlctrl project-*`
+commands.
+
+**Plan, then execute.** A call first plans: every read and dry run, and
+every check that could stop it. A refusal at plan time changes nothing. The
+plan's steps are then run in order, each recorded in the result's journal:
+
+```json
+{ "lifecycle": "route", "node": "charlie", "project": "traefik",
+  "outcome": "planned|complete|partial", "run_id": "lc-20261109-153012-ab12",
+  "steps": [ { "id": "edit", "action": "declare and attach net-rp-media in ...",
+               "status": "done|skipped|failed|not_run|compensated",
+               "detail": {}, "error": {} } ],
+  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why"} ],
+  "warnings": [], "changelog": {} }
+```
+
+A step that is already in place is `skipped` with `detail.why`, so
+re-running a call that stopped part-way finishes it. A failed step stops the
+call: the later steps are `not_run`, and the error is
+`lifecycle_incomplete`, with the whole journal in `data` and the failed
+step's own error in `cause`.
+
+**Approval.** One prompt per call, listing every step (reason kind
+`lifecycle_steps`), together with whatever the plan fires: `rp_change`,
+`write_unlisted_dataset`, `dataset_props`, `self_target`. A `dynamic`
+lifecycle tool whose plan fires none runs unasked.
+
+**Changelog.** Each call that ran writes one entry, tags `[project,
+<op>]`, with the run id, a step table and what is left; even without a
+`reason`. `changelog: false` suppresses it. The sub-steps write none.
+
+**Grants.** The lifecycle ops that reach beyond one project
+(`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
+
+### `homelab_project_route`
+
+Give a project its own reverse-proxy network on a node's traefik, or take
+one away. Op `project.route`, mode `dynamic` (trigger `rp_change`).
+
+**Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
+`[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`
+(`add` | `remove`); `project?` (the project the network is for: its own
+compose joining it does not make the slug taken); `reason?`; `changelog?`.
+
+The traefik project and service are server.yaml's `standards`
+(`nodes.<node>.traefik_project` over `traefik_project`, `traefik_service`,
+default `traefik`); a node without one is `not_found`.
+
+**Plan.** Reads traefik's compose file and plans the textual edit: under
+the top-level `networks`, `net-rp-<slug>` with `name` and `internal: true`
+(the key order and `driver` of an existing `net-rp-*` declaration copied),
+and the network added to traefik's service (`- net-rp-<slug>` in list
+form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
+comment above the declaration kept with a warning. Anchors, flow style at
+the edit point, several documents and tabs are `invalid_input` ("edit by
+hand"); the result must parse to exactly the original plus or minus the
+two, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+a docker network of that name traefik does not declare, or another
+project's compose joining it. The compose standards run on the file before
+and after: an error finding the edit would add is `invalid_input`.
+
+**Steps:** `edit` (the compose write path: traefik's lock, the `pre-`
+snapshot, compare-and-swap); `self_network` (the server's self-network
+guard on traefik's `up`); `up` (`compose up` of traefik's service, which
+creates the network; traefik restarts, about 2 s for every route; on the
+server's own node the response may be lost, and the changelog entry's run
+id finds the outcome); then for `add` `confirm` (the network exists,
+internal, labelled with the traefik project), for `remove`
+`network_remove` (`docker.network_remove`, refused while a container is
+attached: `lifecycle_incomplete` with the cause `conflict`, reason
+`in_use`).
+
+**CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
+[--reason R] [--no-changelog]`; `-o json` prints the journal.
+
 ## Configuration
 
 ### Per-operation policy
@@ -5902,6 +5981,7 @@ grant's changes are always recorded*).
       root_itself: ask
       secret_delete: ask
       dataset_props: ask
+      rp_change: ask
       other: ask
   ```
 
@@ -5917,7 +5997,7 @@ grant's changes are always recorded*).
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: outside every root, or in a root the entries leave out),
   `write_unlisted_dataset` (an admin's `homelab_dataset_create` of a dataset
-  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
+  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's), `rp_change` (a project lifecycle call that adds or removes a `net-rp-*` network on a node's traefik, which recreates traefik) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends

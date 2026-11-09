@@ -1,0 +1,188 @@
+//! `hlctrl project-*` and `hlctrl drift`: the CLI twins of the project
+//! lifecycle tools, over the same `hlctrl_core::lifecycle` functions. The
+//! CLI is the owner at a terminal: it asks nothing (teardown's typed
+//! confirmation aside), prints the journal, and exits non-zero when a step
+//! failed.
+
+use std::sync::Arc;
+
+use anyhow::Result;
+use clap::{Subcommand, ValueEnum};
+use hlctrl_compose::lifecycle::DispatchCompose;
+use hlctrl_core::caller::CallerRole;
+use hlctrl_core::config::Config;
+use hlctrl_core::error::HlError;
+use hlctrl_core::git::GitRepo;
+use hlctrl_core::inventory::Inventory;
+use hlctrl_core::lifecycle::Journal;
+use hlctrl_core::lifecycle::ctx::LifecycleCtx;
+use hlctrl_core::lifecycle::judge::AdminCli;
+use hlctrl_core::ssh::SshRunner;
+use hlctrl_core::standards::StandardsConfig;
+use hlctrl_priv::proto::ops::HolderTool;
+use hlctrl_priv::proto::types::ProjectName;
+
+/// Add or remove a reverse-proxy network.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum RouteActionArg {
+    Add,
+    Remove,
+}
+
+/// The lifecycle commands.
+#[derive(Debug, Subcommand)]
+pub enum LifecycleCmd {
+    /// Give a project its own reverse-proxy network (`net-rp-<slug>`) on a
+    /// node's traefik, or take one away: the traefik compose file is
+    /// edited (declaration and attachment), traefik's service brought up
+    /// (about 2 s without any route), and the network checked or removed.
+    /// The traefik project and service are server.yaml `standards`'.
+    ProjectRoute {
+        /// `add` or `remove`.
+        #[arg(value_enum)]
+        action: RouteActionArg,
+        /// The node whose traefik changes.
+        #[arg(long)]
+        node: String,
+        /// The network is `net-rp-<slug>` (at most 16 characters).
+        #[arg(long)]
+        slug: String,
+        /// The project the network is for (its own compose joining the
+        /// network does not make the slug taken).
+        #[arg(long)]
+        project: Option<String>,
+        /// Why; recorded in the changelog entry the call always writes.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Write no changelog entry.
+        #[arg(long)]
+        no_changelog: bool,
+    },
+}
+
+/// What every lifecycle command needs.
+pub struct Env<'a> {
+    pub inv: &'a Inventory,
+    pub cfg: &'a Config,
+    pub runner: Arc<dyn SshRunner>,
+    pub standards: Option<&'a StandardsConfig>,
+    pub json: bool,
+}
+
+fn invalid(e: impl std::fmt::Display) -> HlError {
+    HlError::InvalidInput {
+        message: e.to_string(),
+    }
+}
+
+/// The journal printed, the changelog written, and whether the call
+/// completed.
+async fn finish(
+    env: &Env<'_>,
+    result: std::result::Result<Journal, HlError>,
+    reason: Option<&str>,
+    changelog: bool,
+) -> Result<bool> {
+    let mode = hlctrl_core::changelog::EntryMode::from_flag(changelog);
+    let log = |j: &Journal| {
+        let j = j.clone();
+        async move {
+            hlctrl_core::changelog::log_lifecycle(
+                env.cfg,
+                &GitRepo::new(&env.cfg.state_root),
+                &tokio::sync::RwLock::new(()),
+                &j,
+                reason,
+                mode,
+            )
+            .await
+        }
+    };
+    let (mut journal, ok, cause) = match result {
+        Ok(j) => (j, true, None),
+        Err(HlError::Lifecycle(l)) => {
+            let l = *l;
+            (l.journal, false, Some(l.source))
+        }
+        Err(e) => return Err(e.into()),
+    };
+    if journal.outcome != hlctrl_core::lifecycle::Outcome::Planned {
+        journal.changelog = log(&journal).await;
+    }
+    if env.json {
+        let mut v = journal.to_value();
+        if let Some(c) = &cause {
+            v["error"] = hlctrl_core::error::envelope(c);
+        }
+        println!("{}", serde_json::to_string_pretty(&v)?);
+    } else {
+        print!(
+            "{}",
+            hlctrl_core::display_escape::escape_text(&journal.render())
+        );
+        if let Some(c) = &cause {
+            eprintln!(
+                "error: {}",
+                hlctrl_core::display_escape::escape_line(&c.to_string())
+            );
+        }
+    }
+    Ok(ok)
+}
+
+/// Run `cmd`; `false` when a step failed (the journal was printed).
+///
+/// # Errors
+///
+/// A refusal before anything ran, as the error it is.
+pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
+    let compose = DispatchCompose {
+        runner: Arc::clone(&env.runner),
+        hosts: DispatchCompose::hosts_of(env.inv),
+        user: env.cfg.deploy_user.clone(),
+        tool: HolderTool::Cli,
+        caller: CallerRole::Admin,
+    };
+    let ctx = |reason: &Option<String>| LifecycleCtx {
+        runner: Arc::clone(&env.runner),
+        inv: env.inv,
+        cfg: env.cfg,
+        caller: CallerRole::Admin,
+        standards: env.standards,
+        tool: HolderTool::Cli,
+        reason: reason.clone(),
+        compose: &compose,
+        judge: &AdminCli,
+    };
+    match cmd {
+        LifecycleCmd::ProjectRoute {
+            action,
+            node,
+            slug,
+            project,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::route::{RouteAction, RouteRequest, route};
+            let project = project
+                .as_deref()
+                .map(ProjectName::parse)
+                .transpose()
+                .map_err(invalid)?;
+            let r = route(
+                &ctx(&reason),
+                RouteRequest {
+                    node,
+                    slug,
+                    action: match action {
+                        RouteActionArg::Add => RouteAction::Add,
+                        RouteActionArg::Remove => RouteAction::Remove,
+                    },
+                    project,
+                },
+            )
+            .await;
+            finish(env, r, reason.as_deref(), !no_changelog).await
+        }
+    }
+}

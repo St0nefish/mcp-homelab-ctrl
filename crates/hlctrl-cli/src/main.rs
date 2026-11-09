@@ -15,6 +15,7 @@
 
 mod compose_ops;
 mod dataset_destroy;
+mod lifecycle_cmds;
 mod node_cmds;
 mod privileges;
 
@@ -361,6 +362,11 @@ enum Cmd {
         #[arg(long)]
         reason: Option<String>,
     },
+
+    /// Project lifecycles (`project-route`, ...): the CLI twins of the
+    /// `homelab_project_*` tools.
+    #[command(flatten)]
+    Lifecycle(lifecycle_cmds::LifecycleCmd),
 
     /// Node-helper file, dataset, docker-image and lock commands
     /// (`file-remove`, `dataset-create`, `lock-status`, ...).
@@ -971,6 +977,27 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             )
             .await?;
             if !clear {
+                process::exit(1);
+            }
+        }
+
+        Cmd::Lifecycle(cmd) => {
+            let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
+            let standards = load_standards(&cfg)?;
+            let ok = lifecycle_cmds::run(
+                &lifecycle_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    standards: standards.as_ref(),
+                    json: matches!(out, OutputFormat::Json),
+                },
+                cmd,
+            )
+            .await?;
+            if !ok {
                 process::exit(1);
             }
         }

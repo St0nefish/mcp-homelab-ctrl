@@ -16,6 +16,7 @@ rmcp = { version = "1.8", features = ["server", "macros", "transport-streamable-
 axum         = { workspace = true }
 schemars     = { workspace = true }
 tokio        = { workspace = true }
+async-trait  = { workspace = true }
 serde        = { workspace = true }
 serde_json   = { workspace = true }
 serde_yaml_ng = { workspace = true }
@@ -66,7 +67,6 @@ hlctrl-test-harness = { workspace = true }
 hlctrl-core = { workspace = true, features = ["test-support"] }
 # The helper's protocol types, for canned helper answers.
 hlctrl-priv = { workspace = true }
-async-trait = { workspace = true }
 # `testing`: throwaway signing keys, token minting and a fake JWKS server for
 # the auth tests. The feature list repeats the normal dependency's for
 # readability; under resolver 2, dev-dependency features never reach a normal

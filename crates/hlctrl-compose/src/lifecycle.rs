@@ -7,6 +7,8 @@ use std::sync::Arc;
 use async_trait::async_trait;
 use hlctrl_core::caller::CallerRole;
 use hlctrl_core::error::{HlError, Result};
+use std::collections::BTreeMap;
+
 use hlctrl_core::inventory::Inventory;
 use hlctrl_core::lifecycle::compose_step::ComposeStep;
 use hlctrl_core::ssh::SshRunner;
@@ -22,10 +24,20 @@ use crate::model::{BuildOpts, ComposeCmd, ComposeTarget};
 /// The dispatch-backed [`ComposeStep`].
 pub struct DispatchCompose {
     pub runner: Arc<dyn SshRunner>,
-    pub inv: Inventory,
+    /// Each enabled node's ssh host.
+    pub hosts: BTreeMap<String, String>,
     pub user: String,
     pub tool: HolderTool,
     pub caller: CallerRole,
+}
+
+impl DispatchCompose {
+    /// Every enabled node's ssh host, from `inv`.
+    pub fn hosts_of(inv: &Inventory) -> BTreeMap<String, String> {
+        inv.enabled_nodes()
+            .map(|(n, e)| (n.to_string(), e.ssh_host.clone()))
+            .collect()
+    }
 }
 
 /// The [`ComposeCmd`] of a lifecycle's verb.
@@ -53,13 +65,13 @@ impl ComposeStep for DispatchCompose {
         verb: ComposeVerb,
         services: &[ServiceName],
     ) -> Result<Value> {
-        let entry = self.inv.get(node).ok_or_else(|| HlError::UnknownNode {
+        let host = self.hosts.get(node).ok_or_else(|| HlError::UnknownNode {
             node: node.to_string(),
         })?;
         let target = ComposeTarget::new(
             node,
             project.as_str(),
-            entry.ssh_host.clone(),
+            host.clone(),
             self.user.clone(),
             String::new(),
             self.caller.clone(),

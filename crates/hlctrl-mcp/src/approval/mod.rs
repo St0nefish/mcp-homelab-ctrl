@@ -113,6 +113,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_secret_delete",
     "homelab_secret_wire",
     "homelab_dataset_create",
+    "homelab_project_route",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -180,6 +181,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_grant_schema", Never),
         ("homelab_grant_validate", Never),
         ("homelab_audit_list", Never),
+        ("homelab_project_route", Dynamic),
         (APPROVE_TOOL, Never),
     ]
 };
@@ -228,6 +230,17 @@ pub enum Reason {
     /// `dataset_props`: the create gives `dataset` the properties `props` (each
     /// `name=value`), which a tenant could not set.
     DatasetProps { dataset: String, props: Vec<String> },
+    /// A project lifecycle call (`homelab_project_*`): every step it runs,
+    /// in order, so the one prompt shows all of it. Added whenever another
+    /// reason fires or the tool is `always`; never on its own.
+    LifecycleSteps { op: String, steps: Vec<String> },
+    /// `rp_change`: the call adds (or removes) reverse-proxy network
+    /// `network` on `node`'s traefik, which recreates traefik.
+    RpChange {
+        node: String,
+        network: String,
+        add: bool,
+    },
 }
 
 impl Reason {
@@ -243,6 +256,8 @@ impl Reason {
             Reason::WriteUnlistedDataset { .. } => "write_unlisted_dataset",
             Reason::SecretDelete { .. } => "secret_delete",
             Reason::DatasetProps { .. } => "dataset_props",
+            Reason::LifecycleSteps { .. } => "lifecycle_steps",
+            Reason::RpChange { .. } => "rp_change",
         }
     }
 
@@ -267,6 +282,12 @@ impl Reason {
             }
             Reason::DatasetProps { dataset, props } => {
                 json!({"kind": self.kind(), "dataset": dataset, "props": props})
+            }
+            Reason::LifecycleSteps { op, steps } => {
+                json!({"kind": self.kind(), "op": op, "steps": steps})
+            }
+            Reason::RpChange { node, network, add } => {
+                json!({"kind": self.kind(), "node": node, "network": network, "add": add})
             }
         }
     }

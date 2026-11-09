@@ -45,6 +45,18 @@ pub trait LifecycleJudge: Send + Sync {
 
     /// The gate every compose-file write of the call runs under.
     fn write_gate(&self) -> WriteGate<'_>;
+
+    /// Refuse a step that would cut the MCP server off its own networks:
+    /// `op` (`compose.up`, `compose.down`, `network.remove`) on `target`
+    /// (a project, or the network removed) of `node`. The server knows its
+    /// own container; the CLI has none to guard.
+    ///
+    /// # Errors
+    ///
+    /// [`crate::error::HlError::SelfNetwork`].
+    async fn self_network(&self, _node: &str, _target: &str, _op: &str) -> Result<()> {
+        Ok(())
+    }
 }
 
 /// The CLI: the owner at a terminal, asked nothing (teardown's typed

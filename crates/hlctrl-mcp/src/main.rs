@@ -85,6 +85,7 @@ mod grants;
 mod health;
 mod infra_issue;
 mod keepalive;
+mod lifecycle;
 mod liveness;
 mod mcp_trace;
 mod ops;
@@ -1165,6 +1166,35 @@ struct ComposeBaselineParams {
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
+}
+
+/// Add or remove a reverse-proxy network.
+#[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
+#[serde(rename_all = "lowercase")]
+enum RouteActionArg {
+    Add,
+    Remove,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectRouteParams {
+    /// The node whose traefik gets (or loses) the network.
+    node: String,
+    /// The network is `net-rp-<slug>`: `[a-z0-9][a-z0-9-]*`, at most 16
+    /// characters.
+    slug: String,
+    /// `add` or `remove`.
+    action: RouteActionArg,
+    /// The project the network is for: its own compose joining the network
+    /// does not make the slug taken (optional).
+    #[serde(default)]
+    project: Option<String>,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -5064,6 +5094,83 @@ impl HomelabServer {
             changelog: p.changelog,
         })
         .await
+    }
+
+    #[tool(
+        name = "homelab_project_route",
+        description = "Give a project its own reverse-proxy network on a node's traefik, or \
+                       take one away (`action`: add|remove): `net-rp-<slug>` is declared \
+                       (`name`, `internal: true`) in the traefik project's compose file and \
+                       traefik's service is attached to it, then traefik's service is brought \
+                       `up` (which creates the network; traefik restarts, about 2 s for every \
+                       route) and the network is checked; `remove` takes both out, brings \
+                       traefik up and removes the network, which fails while a container is \
+                       still attached. The traefik project and service are the `standards` \
+                       section's (`traefik_project`, `traefik_service`). The slug is refused \
+                       when docker already has the network and traefik does not declare it, or \
+                       another project joins it (`denied`, rule `lifecycle:slug_taken`), and \
+                       the edit when it would add a compose standards error. Asks the owner \
+                       once, listing every step (trigger `rp_change`). Returns the journal: \
+                       each step `done`, `skipped`, `failed` or `not_run`, and `left_for_you`; \
+                       a failed step is `lifecycle_incomplete` with the journal in `data`, and \
+                       re-running the call finishes it. Operators only."
+    )]
+    async fn homelab_project_route(
+        &self,
+        Parameters(p): Parameters<ProjectRouteParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::route::{RouteAction, RouteRequest, route};
+        const OP: &str = "project.route";
+        const TOOL: &str = "homelab_project_route";
+        let result = async {
+            self.enforce_policy(OP, p.project.as_deref(), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: OP.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let project = p
+                .project
+                .as_deref()
+                .map(hlctrl_core::priv_client::proto::types::ProjectName::parse)
+                .transpose()
+                .map_err(|e| HlError::InvalidInput {
+                    message: e.to_string(),
+                })?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            route(
+                &ctx,
+                RouteRequest {
+                    node: p.node.clone(),
+                    slug: p.slug.clone(),
+                    action: match p.action {
+                        RouteActionArg::Add => RouteAction::Add,
+                        RouteActionArg::Remove => RouteAction::Remove,
+                    },
+                    project,
+                },
+            )
+            .await
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
     }
 
     #[tool(

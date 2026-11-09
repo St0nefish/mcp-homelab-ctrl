@@ -1524,7 +1524,7 @@ impl HomelabServer {
     /// any other op passes. When the server's networks or the project's
     /// cannot be read, it is refused too (`reason: unknown`): it cannot be
     /// ruled out.
-    async fn self_network_gate(
+    pub(crate) async fn self_network_gate(
         &self,
         op: &'static str,
         inv: &Inventory,

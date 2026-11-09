@@ -26,6 +26,8 @@
 pub mod compose_step;
 pub mod ctx;
 pub mod judge;
+pub mod route;
+pub mod rp;
 pub mod scan;
 #[cfg(test)]
 pub(crate) mod testing;

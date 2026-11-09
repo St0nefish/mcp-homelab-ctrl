@@ -283,6 +283,30 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "project-route-add",
+            target(
+                "homelab_project_route",
+                "project.route",
+                json!({"node": "charlie", "project": "traefik"}),
+                vec![
+                    Reason::LifecycleSteps {
+                        op: "project.route".into(),
+                        steps: vec![
+                            "declare and attach net-rp-media in /tank/apps/traefik/compose.yaml".into(),
+                            "check this server keeps its networks across up of traefik/traefik".into(),
+                            "compose up traefik traefik on charlie".into(),
+                            "check net-rp-media exists, internal".into(),
+                        ],
+                    },
+                    Reason::RpChange {
+                        node: "charlie".into(),
+                        network: "net-rp-media".into(),
+                        add: true,
+                    },
+                ],
+            ),
+        ),
+        (
             "secret-wire-self-target",
             target(
                 "homelab_secret_wire",
