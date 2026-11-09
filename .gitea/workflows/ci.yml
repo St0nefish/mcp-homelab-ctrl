@@ -4,9 +4,10 @@ name: CI
 # Per PR, side by side from the start:
 #
 #   ci-fast  always runs, never skipped; the gate over two jobs that run side by side:
-#            lint (general runner): workflow/script lint, the workspace version rules and
-#            the flake's eval-only module check, always; rust (heavy runner): fmt, clippy,
-#            unit tests, a compile of every test target and
+#            lint (general runner): workflow/script lint, the workspace version rules, the
+#            RustSec advisory check (deny.toml) and the flake's eval-only module check,
+#            always; rust (heavy runner): fmt, clippy, unit tests, a compile of every test
+#            target and
 #            `cargo publish --workspace --dry-run` (no token: the cargo index is public)
 #            when a code path changed (.gitea/scripts/code-paths.sh). Neither job is given
 #            a repository secret: both run code from an unarmed head
@@ -157,6 +158,21 @@ jobs:
           tar -xzf "${tmp}/${archive}" -C "${tmp}" actionlint
           "${tmp}/actionlint" -version
           "${tmp}/actionlint" -config-file .gitea/actionlint.yaml .gitea/workflows/*.y*ml
+
+      # RustSec: fails on a vulnerable, unsound or unmaintained crate or a yanked version in
+      # Cargo.lock (deny.toml). The pinned, checksum-verified cargo-deny reads the graph
+      # through `cargo metadata --locked`, which needs a toolchain but runs no build script.
+      # Runs on every PR (a new advisory can land against an untouched lockfile); no secret.
+      - name: Read the Rust toolchain
+        id: rust
+        run: echo "version=$(.gitea/scripts/rust-version.sh)" >> "$GITHUB_OUTPUT"
+
+      - uses: dtolnay/rust-toolchain@02cb101ec7c40f2c49e1d9714d64511d8e1b74de # master, 2026-09-29
+        with:
+          toolchain: ${{ steps.rust.outputs.version }}
+
+      - name: RustSec advisories
+        run: .gitea/scripts/check-advisories.sh
 
       # flake.nix is not a code path, so this runs on every PR. Eval only (the NixOS module's
       # assertions and policy modes; nothing is built beyond a trivial derivation), in a
