@@ -5894,8 +5894,13 @@ derives from the directory); `owner?`, `group?`, `mode?` (of the project
 directory, as `homelab_dataset_create`); `props?` (properties beyond the
 node's configured ones); `route?: {slug?}` (slug default the project's
 name, at most 16 characters); `scaffold?: {services: [{name, image,
-pin_reason?, healthcheck?, publish?: [{host, container}], routed?,
-egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`.
+pin_reason?, healthcheck?, no_healthcheck?, publish?: [{host, container}],
+routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
+scaffold service gives `healthcheck` (a string, run by the container's
+shell as `CMD-SHELL`; or an array, exec'd as `CMD` for an image without a
+shell, such as `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`)
+or `no_healthcheck` (the reason it has none); neither is `denied`, rule
+`lifecycle:healthcheck_required`, with a hint to **standards**.
 
 The node needs exactly one projects root, mounted from a ZFS dataset
 (else `invalid_input`; a node without ZFS is `unsupported`). The node's
@@ -5916,8 +5921,9 @@ path; another content is `denied`, rule `lifecycle:file_differs`);
 `traefik.enable`, `traefik.docker.network` and the loadbalancer port, an
 egress one on `net-internet` in mapping form with `gw_priority: -1`;
 every service with `security_opt: [no-new-privileges:true]`; a
-`healthcheck` running `healthcheck` (`CMD-SHELL`), else `healthcheck:
-{disable: true}` with a comment saying none was given; `publish` ports as
+`healthcheck:` with `test: ["CMD-SHELL", ...]` or `["CMD", ...]` and
+`interval: 30s`, or `healthcheck: {disable: true}` with `no_healthcheck`
+as the comment on its line; `publish` ports as
 `"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
 image tag other than `latest` with `pin_reason` as the comment on its
 line (required for such a tag; a digest is refused); no relative path; it
@@ -5925,7 +5931,10 @@ passes `homelab_compose_standards` with no error finding). The scaffold is rende
 written; a grant's render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
-(`invalid_input`); a directory that exists and is not the project's
+(`invalid_input`), a scaffold service with neither `healthcheck` nor
+`no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); a node
+without ZFS (`unsupported`, with a hint); a directory that exists and is
+not the project's
 dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
 files (`lifecycle:dataset_not_empty`); a grant's `route`
 (`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
@@ -5941,7 +5950,8 @@ contents and the first `up`, DNS and authentication rules.
 **CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
 [--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
 [,egress][,port=N][,publish=H:C]...]... [--pin service=reason]...
-[--health service=command]... [--preflight] [--reason R] [--no-changelog]`.
+[--health service=command]... [--health-exec 'service=["argv",...]']...
+[--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
 
 ### `homelab_project_teardown`
 
@@ -6030,7 +6040,9 @@ line still naming it is left for you).
 The compose `name:` and the project's own network names are not
 rewritten: with `name:` set nothing changes; without it the project name
 follows the directory, and `left_for_you` says so. **Left for you** also:
-policy entries, grants and kopia policies naming the old path.
+every dependent the rename does not change itself (all but the sanoid
+sections it moves and the host references the rescan reports), and policy
+entries, grants and kopia policies naming the old path.
 
 **CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
 [--reason R] [--no-changelog]`.

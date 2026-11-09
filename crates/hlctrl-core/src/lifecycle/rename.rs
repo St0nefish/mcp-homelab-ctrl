@@ -15,6 +15,8 @@
 //! `env` (`PROJECT_BASE_PATH` in the new `.env`); `sanoid` (each section
 //! at or under the old name moved, keys kept); `start` (`up` of the services
 //! that ran); `rescan` (what still names the old path, for the owner).
+//! Every other dependent is left for the owner too: nothing outside the
+//! dataset, its replica, `.env` and the sanoid sections is rewritten.
 //!
 //! The compose `name:` and the project's own network names are not
 //! rewritten: with `name:` set nothing changes; without it the project name
@@ -495,6 +497,19 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
         Ok(StepEnd::Done(json!({"left": still.len()})))
     })
     .await;
+    // Every dependent the rename does not change itself (it moves the
+    // sanoid sections; the rescan re-reads the host references).
+    for d in &p.dependents {
+        if matches!(d.kind.as_str(), "sanoid_section" | "host_reference") {
+            continue;
+        }
+        run.left(LeftItem::new(
+            &d.kind,
+            d.where_.clone(),
+            d.text.clone(),
+            "it names the old project or path; the rename does not rewrite it",
+        ));
+    }
     for (path, line, text) in still {
         run.left(LeftItem::new(
             "host_reference",

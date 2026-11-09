@@ -994,6 +994,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     runner,
                     standards: standards.as_ref(),
                     json: matches!(out, OutputFormat::Json),
+                    capture: None,
                 },
                 cmd,
             )

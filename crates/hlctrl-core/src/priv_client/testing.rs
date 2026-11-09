@@ -802,7 +802,7 @@ impl PrivTransport for Lossy {
 }
 
 /// The helper's `tenant_scope` refusal of `target`.
-fn tenant_scope(target: &str) -> HelperError {
+pub fn tenant_scope(target: &str) -> HelperError {
     HelperError::new(
         hlctrl_priv::proto::ErrorKind::Denied,
         format!("{target} is outside this caller's projects"),
@@ -812,7 +812,7 @@ fn tenant_scope(target: &str) -> HelperError {
 }
 
 /// Whether `role` may touch `project`: the admin always, a tenant holding it.
-fn role_holds(
+pub fn role_holds(
     role: &hlctrl_priv::proto::role::Role,
     project: &hlctrl_priv::proto::types::ProjectName,
 ) -> bool {

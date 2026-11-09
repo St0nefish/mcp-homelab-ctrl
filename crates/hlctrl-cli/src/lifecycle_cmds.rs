@@ -64,6 +64,9 @@ pub enum RouteActionArg {
 }
 
 /// The lifecycle commands.
+// Parsed once per process and moved into `run`: the size of the create's
+// variant costs nothing worth boxing it for.
+#[allow(clippy::large_enum_variant)]
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
     /// What on a node no longer matches what it should be: missing policy
@@ -155,11 +158,20 @@ pub enum LifecycleCmd {
         /// (repeatable; required for every such tag).
         #[arg(long = "pin", value_name = "SERVICE=REASON")]
         pins: Vec<String>,
-        /// A scaffold service's healthcheck command (`CMD-SHELL`),
-        /// `service=command` (repeatable; without one the healthcheck is
-        /// disabled with a comment).
+        /// A scaffold service's healthcheck command, run by its shell
+        /// (`CMD-SHELL`), `service=command` (repeatable). Every service needs
+        /// this, `--health-exec` or `--no-health`.
         #[arg(long = "health", value_name = "SERVICE=COMMAND")]
         health: Vec<String>,
+        /// A scaffold service's healthcheck exec'd without a shell (`CMD`),
+        /// `service=<JSON array>`, e.g. `web=["/probe/busybox","true"]`
+        /// (repeatable).
+        #[arg(long = "health-exec", value_name = "SERVICE=ARGV")]
+        health_exec: Vec<String>,
+        /// Why a scaffold service has no healthcheck, `service=reason`
+        /// (repeatable): the comment on its `healthcheck: {disable: true}`.
+        #[arg(long = "no-health", value_name = "SERVICE=REASON")]
+        no_health: Vec<String>,
         /// Print the plan; change nothing.
         #[arg(long)]
         preflight: bool,
@@ -204,6 +216,9 @@ pub struct Env<'a> {
     pub runner: Arc<dyn SshRunner>,
     pub standards: Option<&'a StandardsConfig>,
     pub json: bool,
+    /// Where the tests read what was printed: each journal (its `-o json`
+    /// body) or drift report. `None` outside them.
+    pub capture: Option<&'a std::sync::Mutex<Vec<serde_json::Value>>>,
 }
 
 fn invalid(e: impl std::fmt::Display) -> HlError {
@@ -246,11 +261,16 @@ async fn finish(
     if journal.outcome != hlctrl_core::lifecycle::Outcome::Planned {
         journal.changelog = log(&journal).await;
     }
+    let mut v = journal.to_value();
+    if let Some(c) = &cause {
+        v["error"] = hlctrl_core::error::envelope(c);
+    }
+    if let Some(cap) = env.capture {
+        cap.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(v.clone());
+    }
     if env.json {
-        let mut v = journal.to_value();
-        if let Some(c) = &cause {
-            v["error"] = hlctrl_core::error::envelope(c);
-        }
         println!("{}", serde_json::to_string_pretty(&v)?);
     } else {
         print!(
@@ -314,6 +334,11 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                 },
             )
             .await?;
+            if let Some(cap) = env.capture {
+                cap.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(v.clone());
+            }
             if env.json {
                 println!("{}", serde_json::to_string_pretty(&v)?);
             } else {
@@ -414,6 +439,8 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             services,
             pins,
             health,
+            health_exec,
+            no_health,
             preflight,
             reason,
             no_changelog,
@@ -434,7 +461,13 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                     .iter()
                     .map(|s| parse_service(s))
                     .collect::<std::result::Result<Vec<_>, _>>()?;
-                for (flag, list) in [("--pin", &pins), ("--health", &health)] {
+                use hlctrl_core::lifecycle::scaffold::HealthcheckTest;
+                for (flag, list) in [
+                    ("--pin", &pins),
+                    ("--health", &health),
+                    ("--health-exec", &health_exec),
+                    ("--no-health", &no_health),
+                ] {
                     for spec in list {
                         let (name, text) = spec.split_once('=').ok_or_else(|| {
                             invalid(format!("{flag} {spec:?} is not service=text"))
@@ -442,18 +475,35 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
                         let svc = svcs.iter_mut().find(|s| s.name == name).ok_or_else(|| {
                             invalid(format!("{flag} {spec:?}: no --service named {name}"))
                         })?;
-                        let slot = if flag == "--pin" {
-                            &mut svc.pin_reason
-                        } else {
-                            &mut svc.healthcheck
-                        };
-                        *slot = Some(text.to_string());
+                        match flag {
+                            "--pin" => svc.pin_reason = Some(text.to_string()),
+                            "--health" => {
+                                svc.healthcheck = Some(HealthcheckTest::Shell(text.to_string()));
+                            }
+                            "--health-exec" => {
+                                let argv: Vec<String> =
+                                    serde_json::from_str(text).map_err(|e| {
+                                        invalid(format!(
+                                            "{flag} {spec:?}: not a JSON array of strings ({e})"
+                                        ))
+                                    })?;
+                                svc.healthcheck = Some(HealthcheckTest::Exec(argv));
+                            }
+                            _ => svc.no_healthcheck = Some(text.to_string()),
+                        }
                     }
                 }
                 Some(svcs)
             };
-            if scaffold.is_none() && !(pins.is_empty() && health.is_empty()) {
-                return Err(invalid("--pin and --health need a --service").into());
+            let flags_given = !(pins.is_empty()
+                && health.is_empty()
+                && health_exec.is_empty()
+                && no_health.is_empty());
+            if scaffold.is_none() && flags_given {
+                return Err(invalid(
+                    "--pin, --health, --health-exec and --no-health need a --service",
+                )
+                .into());
             }
             let req = CreateReq {
                 node,
@@ -518,6 +568,7 @@ fn parse_service(
         image: image.to_string(),
         pin_reason: None,
         healthcheck: None,
+        no_healthcheck: None,
         publish: Vec::new(),
         routed: false,
         egress: false,
@@ -573,5 +624,333 @@ mod tests {
         assert!(parse_service("web=x,publish=80").is_err());
         assert!(parse_service("web").is_err());
         assert!(parse_service("web=x,bogus").is_err());
+    }
+
+    /// The lifecycle commands end to end over a lab node: parsed from
+    /// their command lines, run against the shared functions' canned
+    /// helper, each journal as `-o json` prints it.
+    mod lab {
+        use clap::Parser;
+        use hlctrl_core::lifecycle::lab::Lab;
+        use hlctrl_priv::proto::docker_ops::ComposeVerb;
+        use serde_json::Value;
+
+        use super::super::*;
+
+        #[derive(Parser)]
+        struct Cli {
+            #[command(subcommand)]
+            cmd: LifecycleCmd,
+        }
+
+        struct Run {
+            lab: Lab,
+            tmp: tempfile::TempDir,
+            inv: Inventory,
+            cfg: Config,
+            standards: StandardsConfig,
+        }
+
+        impl Run {
+            fn new() -> Option<Self> {
+                let lab = Lab::new()?;
+                let tmp = tempfile::tempdir().unwrap();
+                let state = lab.state_repo(tmp.path());
+                Some(Self {
+                    inv: lab.inventory(),
+                    cfg: Config::with_state_root(state),
+                    standards: Lab::standards(),
+                    lab,
+                    tmp,
+                })
+            }
+
+            /// `hlctrl <argv>`: whether it completed, what it printed,
+            /// or the error it ended with.
+            async fn run(&self, argv: &[&str]) -> (anyhow::Result<bool>, Vec<Value>) {
+                let cmd =
+                    Cli::try_parse_from(std::iter::once("hlctrl").chain(argv.iter().copied()))
+                        .expect("the command line parses")
+                        .cmd;
+                let capture = std::sync::Mutex::new(Vec::new());
+                let env = Env {
+                    inv: &self.inv,
+                    cfg: &self.cfg,
+                    runner: Arc::new(self.lab.h.clone()),
+                    standards: Some(&self.standards),
+                    json: true,
+                    capture: Some(&capture),
+                };
+                let r = run(&env, cmd).await;
+                (r, capture.into_inner().unwrap())
+            }
+
+            fn datasets(&self) -> Vec<String> {
+                self.lab.st().datasets.keys().cloned().collect()
+            }
+        }
+
+        fn statuses(v: &Value) -> Vec<(String, String)> {
+            v["steps"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .map(|s| {
+                    (
+                        s["id"].as_str().unwrap_or_default().to_string(),
+                        s["status"].as_str().unwrap_or_default().to_string(),
+                    )
+                })
+                .collect()
+        }
+
+        #[tokio::test]
+        async fn teardown_with_yes_runs_every_step_and_logs_it() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "project-teardown",
+                    "media",
+                    "--node",
+                    "box4",
+                    "--yes",
+                    "--reason",
+                    "gone",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            let ids: Vec<String> = statuses(j).into_iter().map(|(i, _)| i).collect();
+            assert_eq!(
+                ids,
+                [
+                    "compose_down",
+                    "own_networks",
+                    "edit",
+                    "self_network",
+                    "up",
+                    "network_remove",
+                    "destroy",
+                    "sanoid",
+                    "destroy_replica"
+                ]
+            );
+            assert!(
+                statuses(j)
+                    .iter()
+                    .all(|(_, s)| s == "done" || s == "skipped"),
+                "{j}"
+            );
+            assert_eq!(j["changelog"]["logged"], true, "{j}");
+            assert_eq!(Lab::landed(t.tmp.path()).len(), 1);
+            assert!(!t.datasets().contains(&"tank/apps/media".to_string()));
+            assert!(t.lab.st().sanoid.is_empty(), "removed through sanoid.get");
+            assert_eq!(
+                t.lab.st().compose.iter().map(|c| c.1).collect::<Vec<_>>(),
+                vec![ComposeVerb::Down, ComposeVerb::Up]
+            );
+        }
+
+        #[tokio::test]
+        async fn teardown_without_yes_off_a_terminal_changes_nothing() {
+            use std::io::IsTerminal;
+            if std::io::stdin().is_terminal() {
+                // The typed confirmation would wait for this terminal.
+                return;
+            }
+            let Some(t) = Run::new() else { return };
+            let before = t.datasets();
+            let (r, _) = t
+                .run(&["project-teardown", "media", "--node", "box4"])
+                .await;
+            let e = r.unwrap_err().to_string();
+            assert!(e.contains("without --yes"), "{e}");
+            assert_eq!(t.datasets(), before);
+            assert!(t.lab.st().compose.is_empty());
+        }
+
+        #[tokio::test]
+        async fn a_hold_refuses_the_teardown_and_release_holds_clears_it() {
+            let Some(t) = Run::new() else { return };
+            t.lab.hold("tank/apps/media@daily", "keep");
+            let (r, _) = t
+                .run(&["project-teardown", "media", "--node", "box4", "--yes"])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("the typed refusal");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:destroy_blocked"
+            );
+            assert!(t.lab.st().compose.is_empty());
+            let (r, _) = t
+                .run(&[
+                    "project-teardown",
+                    "media",
+                    "--node",
+                    "box4",
+                    "--release-holds",
+                    "--preflight",
+                ])
+                .await;
+            assert!(r.unwrap());
+        }
+
+        #[tokio::test]
+        async fn a_failed_destroy_exits_non_zero_with_the_journal() {
+            let Some(t) = Run::new() else { return };
+            t.lab.fail_destroys();
+            let (r, out) = t
+                .run(&["project-teardown", "media", "--node", "box4", "--yes"])
+                .await;
+            assert!(!r.unwrap(), "a failed step is not a completed run");
+            let j = out.last().unwrap();
+            assert_eq!(j["error"]["error"], "helper", "{j}");
+            let st = statuses(j);
+            let at = st.iter().position(|(i, _)| i == "destroy").unwrap();
+            assert_eq!(st[at].1, "failed");
+            assert!(st[at + 1..].iter().all(|(_, s)| s == "not_run"), "{j}");
+            assert_eq!(t.lab.st().sanoid.len(), 1);
+        }
+
+        #[tokio::test]
+        async fn rename_lists_what_still_names_the_old_path() {
+            let Some(t) = Run::new() else { return };
+            let old = t.lab.apps().join("media").display().to_string();
+            t.lab.unit_naming("media-sync.service", &old);
+            let (r, out) = t
+                .run(&["project-rename", "media", "--node", "box4", "--to", "films"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert!(statuses(j).iter().all(|(_, s)| s == "done"), "{j}");
+            assert!(
+                j["left_for_you"].to_string().contains("media-sync.service"),
+                "{j}"
+            );
+            assert!(t.datasets().contains(&"tank/apps/films".to_string()));
+        }
+
+        #[tokio::test]
+        async fn create_writes_each_healthcheck_form_and_route_adds_the_network() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "project-create",
+                    "photos",
+                    "--node",
+                    "box4",
+                    "--route",
+                    "--service",
+                    "web=nginx:latest,routed,port=80,publish=8080:80",
+                    "--service",
+                    "probe=scratchy:2",
+                    "--service",
+                    "job=busybox",
+                    "--health",
+                    "web=wget -qO- http://127.0.0.1/ || exit 1",
+                    "--health-exec",
+                    r#"probe=["/probe/busybox","true"]"#,
+                    "--pin",
+                    "probe=major pin: 3 breaks the config",
+                    "--no-health",
+                    "job=a one-shot: nothing listens",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert!(statuses(j).iter().all(|(_, s)| s == "done"), "{j}");
+            let compose =
+                std::fs::read_to_string(t.lab.apps().join("photos/compose.yaml")).unwrap();
+            assert!(
+                compose.contains(r#"test: ["CMD-SHELL","wget -qO- http://127.0.0.1/ || exit 1"]"#),
+                "{compose}"
+            );
+            assert!(
+                compose.contains(r#"test: ["CMD","/probe/busybox","true"]"#),
+                "{compose}"
+            );
+            assert!(
+                compose.contains("healthcheck: {disable: true}  # a one-shot: nothing listens"),
+                "{compose}"
+            );
+            assert!(compose.contains(r#"- "192.168.1.10:8080:80""#), "{compose}");
+            assert!(
+                compose.contains("image: scratchy:2  # major pin: 3 breaks the config"),
+                "{compose}"
+            );
+            assert!(
+                t.lab
+                    .st()
+                    .networks
+                    .iter()
+                    .any(|n| n.name == "net-rp-photos")
+            );
+
+            // A service with neither is refused, nothing made.
+            let (r, _) = t
+                .run(&[
+                    "project-create",
+                    "books",
+                    "--node",
+                    "box4",
+                    "--service",
+                    "web=nginx",
+                ])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("typed");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:healthcheck_required"
+            );
+            assert!(!t.lab.apps().join("books").exists());
+
+            // Route remove takes it out again.
+            let (r, out) = t
+                .run(&[
+                    "project-route",
+                    "remove",
+                    "--node",
+                    "box4",
+                    "--slug",
+                    "books",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+        }
+
+        #[tokio::test]
+        async fn create_on_a_node_without_zfs_is_unsupported_with_a_hint() {
+            let Some(mut t) = Run::new() else { return };
+            t.inv = Inventory::from_str(
+                &t.lab
+                    .inventory_yaml()
+                    .replace("filesystem: zfs", "filesystem: directory"),
+            )
+            .unwrap();
+            let (r, _) = t.run(&["project-create", "photos", "--node", "box4"]).await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("typed");
+            let env = hlctrl_core::error::envelope(e);
+            assert_eq!(env["error"], "unsupported");
+            assert_eq!(env["hints"][0]["rule"], "unsupported:datasets", "{env}");
+            assert!(t.lab.h.calls().is_empty());
+        }
+
+        #[tokio::test]
+        async fn drift_reads_every_project_for_the_owner() {
+            let Some(t) = Run::new() else { return };
+            t.lab.st().stale = ["media-web".to_string(), "traefik-proxy".to_string()].into();
+            let (r, out) = t
+                .run(&["drift", "--node", "box4", "--check", "container-config"])
+                .await;
+            assert!(r.unwrap());
+            let v = out.last().unwrap().to_string();
+            assert!(
+                v.contains("media-web") && v.contains("traefik-proxy"),
+                "{v}"
+            );
+        }
     }
 }

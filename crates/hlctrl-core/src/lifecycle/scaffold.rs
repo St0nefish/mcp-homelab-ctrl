@@ -3,10 +3,11 @@
 //! own internal network; a routed one also its `net-rp-<slug>` with the
 //! traefik labels; an egress one `net-internet` in mapping form with
 //! `gw_priority: -1`. Every service has `no-new-privileges`, a healthcheck
-//! (the caller's, or a disable with a comment saying none was given), its
-//! published ports on the node's `lan_ip`, and a tag other than `latest`
-//! commented with the caller's reason. No relative path. It passes the
-//! compose standards with no error finding (the test holds it to that).
+//! (the caller's command, or a disable carrying the caller's reason as its
+//! comment: one of the two is required), its published ports on the node's
+//! `lan_ip`, and a tag other than `latest` commented with the caller's
+//! reason. No relative path. It passes the compose standards with no error
+//! finding (the test holds it to that).
 
 use std::fmt::Write as _;
 
@@ -33,11 +34,18 @@ pub struct ScaffoldService {
     /// other tag.
     #[serde(default)]
     pub pin_reason: Option<String>,
-    /// The healthcheck's command, run by the container's shell
-    /// (`CMD-SHELL`; one line, at most 512 characters). Without it the
-    /// healthcheck is disabled with a comment saying none was given.
+    /// The healthcheck's test: a string runs in the container's shell
+    /// (`CMD-SHELL`), an array is exec'd without one (`CMD`, for an image
+    /// with no shell: `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`).
+    /// Each part one line, at most 512 characters. This or `no_healthcheck`
+    /// is required.
     #[serde(default)]
-    pub healthcheck: Option<String>,
+    pub healthcheck: Option<HealthcheckTest>,
+    /// Why the service has no healthcheck: written as the comment on its
+    /// `healthcheck: {disable: true}` line (one line, at most 200
+    /// characters). Given in place of `healthcheck`.
+    #[serde(default)]
+    pub no_healthcheck: Option<String>,
     /// Ports published on the node's `lan_ip` (the node needs one).
     #[serde(default)]
     pub publish: Vec<PublishPort>,
@@ -50,6 +58,31 @@ pub struct ScaffoldService {
     /// The port traefik forwards to (routed services).
     #[serde(default)]
     pub port: Option<u16>,
+}
+
+/// A scaffolded healthcheck's test.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, schemars::JsonSchema)]
+#[serde(untagged)]
+pub enum HealthcheckTest {
+    /// `["CMD-SHELL", <command>]`.
+    Shell(String),
+    /// `["CMD", <argv>...]`: at most 32 arguments.
+    Exec(Vec<String>),
+}
+
+/// The refusal of a service with neither a healthcheck nor a reason for
+/// none (rule `lifecycle:healthcheck_required`).
+fn healthcheck_required(service: &str) -> HlError {
+    let mut data = crate::error::ErrorData::new();
+    data.insert("rule".into(), "lifecycle:healthcheck_required".into());
+    data.insert("service".into(), service.into());
+    HlError::Denied {
+        message: format!(
+            "service {service}: give its healthcheck (a command, or an argv array for an image \
+             without a shell), or no_healthcheck with the reason it has none"
+        ),
+        data,
+    }
 }
 
 /// One published port: `<lan_ip>:<host>:<container>`.
@@ -117,8 +150,10 @@ fn image_ok(s: &str) -> Result<()> {
 ///
 /// [`HlError::InvalidInput`]: no service, a duplicate or bad name, a bad
 /// image, a digest, a tag other than `latest` without a reason, a bad
-/// reason or healthcheck, a routed service without a slug, a port on an
-/// unrouted one, a published port without a `lan_ip`.
+/// reason or healthcheck, both a healthcheck and `no_healthcheck`, a routed
+/// service without a slug, a port on an unrouted one, a published port
+/// without a `lan_ip`. [`HlError::Denied`] (`lifecycle:healthcheck_required`):
+/// a service with neither.
 pub fn compose(
     project: &str,
     slug: Option<&str>,
@@ -189,20 +224,48 @@ pub fn compose(
         let _ = writeln!(out, "{image_line}");
         let _ = writeln!(out, "    restart: unless-stopped");
         let _ = writeln!(out, "    security_opt: [no-new-privileges:true]");
-        match &s.healthcheck {
-            Some(cmd) => {
-                one_line("healthcheck", cmd, 512)?;
-                let quoted = serde_json::to_string(cmd).unwrap_or_default();
+        match (&s.healthcheck, &s.no_healthcheck) {
+            (Some(t), None) => {
+                let test: Vec<String> = match t {
+                    HealthcheckTest::Shell(cmd) => {
+                        one_line("healthcheck", cmd, 512)?;
+                        vec!["CMD-SHELL".to_string(), cmd.clone()]
+                    }
+                    HealthcheckTest::Exec(argv) => {
+                        if argv.is_empty() || argv.len() > 32 {
+                            return Err(HlError::InvalidInput {
+                                message: format!(
+                                    "service {}: a healthcheck argv has 1 to 32 parts",
+                                    s.name
+                                ),
+                            });
+                        }
+                        for a in argv {
+                            one_line("healthcheck argument", a, 512)?;
+                        }
+                        std::iter::once("CMD".to_string())
+                            .chain(argv.iter().cloned())
+                            .collect()
+                    }
+                };
+                let quoted = serde_json::to_string(&test).unwrap_or_default();
                 let _ = writeln!(out, "    healthcheck:");
-                let _ = writeln!(out, "      test: [\"CMD-SHELL\", {quoted}]");
+                let _ = writeln!(out, "      test: {quoted}");
                 let _ = writeln!(out, "      interval: 30s");
             }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "    healthcheck: {{disable: true}}  # none given at create: add a check"
-                );
+            (None, Some(why)) => {
+                one_line("no_healthcheck", why, 200)?;
+                let _ = writeln!(out, "    healthcheck: {{disable: true}}  # {why}");
             }
+            (Some(_), Some(_)) => {
+                return Err(HlError::InvalidInput {
+                    message: format!(
+                        "service {}: give healthcheck or no_healthcheck, not both",
+                        s.name
+                    ),
+                });
+            }
+            (None, None) => return Err(healthcheck_required(&s.name)),
         }
         if let Some(ip) = ip {
             let _ = writeln!(out, "    ports:");
@@ -270,7 +333,8 @@ mod tests {
             name: name.into(),
             image: "nginx:1".into(),
             pin_reason: Some("major pin".into()),
-            healthcheck: None,
+            healthcheck: Some(HealthcheckTest::Shell("true".into())),
+            no_healthcheck: None,
             publish: vec![],
             routed,
             egress,
@@ -302,7 +366,9 @@ mod tests {
     fn the_scaffold_passes_the_compose_standards() {
         let cfg = crate::lifecycle::testing::standards();
         let mut web = svc("web", true, false);
-        web.healthcheck = Some("wget -qO- http://127.0.0.1/ \"x\" || exit 1".into());
+        web.healthcheck = Some(HealthcheckTest::Shell(
+            "wget -qO- http://127.0.0.1/ \"x\" || exit 1".into(),
+        ));
         web.publish = vec![PublishPort {
             host: 8080,
             container: 80,
@@ -310,8 +376,17 @@ mod tests {
         let mut worker = svc("worker", false, true);
         worker.image = "busybox".into();
         worker.pin_reason = None;
+        worker.healthcheck = None;
+        worker.no_healthcheck = Some("a one-shot worker: nothing listens".into());
+        let mut probe = svc("probe", false, false);
+        probe.healthcheck = Some(HealthcheckTest::Exec(vec![
+            "/probe/busybox".into(),
+            "wget".into(),
+            "-qO-".into(),
+            "http://127.0.0.1/".into(),
+        ]));
         let lan: std::net::IpAddr = "192.168.1.10".parse().unwrap();
-        let text = compose("app", Some("app"), Some(lan), &[web, worker]).unwrap();
+        let text = compose("app", Some("app"), Some(lan), &[web, worker, probe]).unwrap();
         let findings = crate::standards::check(
             &cfg,
             Target {
@@ -335,7 +410,54 @@ mod tests {
         assert!(!text.contains("./"));
         assert!(text.contains("    image: nginx:1  # major pin\n"));
         assert!(text.contains("      - \"192.168.1.10:8080:80\"\n"));
-        assert!(text.contains("healthcheck: {disable: true}  # "));
+        assert!(
+            text.contains(
+                "    healthcheck: {disable: true}  # a one-shot worker: nothing listens\n"
+            )
+        );
+        assert!(
+            text.contains(
+                "      test: [\"CMD\",\"/probe/busybox\",\"wget\",\"-qO-\",\"http://127.0.0.1/\"]\n"
+            ),
+            "{text}"
+        );
+        assert!(
+            text.contains(
+                "      test: [\"CMD-SHELL\",\"wget -qO- http://127.0.0.1/ \\\"x\\\" || exit 1\"]\n"
+            ),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn a_service_needs_a_healthcheck_or_the_reason_it_has_none() {
+        let c = |svcs: &[ScaffoldService]| compose("app", None, None, svcs);
+        let mut s = svc("web", false, false);
+        s.healthcheck = None;
+        let e = c(std::slice::from_ref(&s)).unwrap_err();
+        let env = crate::error::envelope(&e);
+        assert_eq!(env["rule"], "lifecycle:healthcheck_required", "{env}");
+        assert_eq!(env["hints"][0]["usage_section"], "standards", "{env}");
+        s.no_healthcheck = Some(String::new());
+        assert!(matches!(
+            c(std::slice::from_ref(&s)),
+            Err(HlError::InvalidInput { .. })
+        ));
+        s.healthcheck = Some(HealthcheckTest::Shell("true".into()));
+        s.no_healthcheck = Some("both".into());
+        assert!(matches!(
+            c(std::slice::from_ref(&s)),
+            Err(HlError::InvalidInput { .. })
+        ));
+        s.no_healthcheck = None;
+        s.healthcheck = Some(HealthcheckTest::Exec(vec![]));
+        assert!(matches!(c(&[s]), Err(HlError::InvalidInput { .. })));
+        // The wire forms: a string or an array.
+        let v: ScaffoldService = serde_json::from_value(serde_json::json!({
+            "name": "a", "image": "x", "healthcheck": ["/probe/busybox", "true"]
+        }))
+        .unwrap();
+        assert!(matches!(v.healthcheck, Some(HealthcheckTest::Exec(_))));
     }
 
     #[test]

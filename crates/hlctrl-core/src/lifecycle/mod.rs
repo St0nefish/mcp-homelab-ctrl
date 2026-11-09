@@ -28,6 +28,10 @@ pub mod create;
 pub mod ctx;
 pub mod drift;
 pub mod judge;
+#[cfg(any(test, feature = "test-support"))]
+pub mod lab;
+#[cfg(test)]
+mod lab_tests;
 pub mod rename;
 pub mod route;
 pub mod rp;

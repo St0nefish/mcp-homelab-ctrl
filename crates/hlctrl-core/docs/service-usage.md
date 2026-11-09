@@ -994,9 +994,12 @@ than by hand: each is one call that plans every step first and then runs them in
 - **`homelab_project_create`** makes the project's dataset under the node's projects
   root with the configured properties and sanoid template, its `.env`
   (`PROJECT_BASE_PATH`), and `secrets/`; with `scaffold` it writes a `compose.yaml` that
-  meets **standards**: give each service's `healthcheck` command (else it is disabled with
-  a comment), a `pin_reason` for any tag other than `latest`, and `publish` ports (they go
-  on the node's `lan_ip`). The first `up` is yours (**compose-operations**).
+  meets **standards**. Each service needs its `healthcheck` (a command for the
+  container's shell, or an argv array for an image without one) or `no_healthcheck` with
+  the reason it has none (the comment on its `disable` line); give a `pin_reason` for any
+  tag other than `latest`, and `publish` ports (they go on the node's `lan_ip`). The first
+  `up` is yours (**compose-operations**). A create needs a ZFS node; elsewhere, make the
+  project directory with `homelab_file_write` (`kind: dir`).
 - **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's
   traefik, or takes it away. Join the network from the project's own compose file.
 - **`homelab_project_rename`** and **`homelab_project_teardown`** report `dependents`:
@@ -1037,7 +1040,7 @@ document that explains it.
 | `self_target` | The call would act on the MCP server's own compose project in a way no caller may: a lifecycle verb that stops or recreates the server's own service, or a read of the project's `secrets/`. For a tenant, anything that reaches the project (exec, file writes, compose). | A lifecycle verb that touches the server's own service is refused (**compose-operations**): name only other services, or redeploy from a workstation with `hlctrl compose`. Its `secrets/` is never read. Other calls on the project ask. | Final: nothing reaches the server's own project. |
 | `denied`, rule `tenant_scope` | The project, or the project a container belongs to, is outside the grant's projects. Exec, logs, inspect, the compose operations and the secret tools are confined this way; a secret copy needs both projects. | Never refused this. | Work only in the grant's projects; another project needs a grant that covers it, which only the owner issues. |
 | `denied`, rule `standards` | The compose project breaks the homelab compose standards (**standards**). `data.findings` lists each finding with its `rule`, `file`, `line`, `quote` and `fix`. | Never refused this: the same findings come back as warnings in the response's `standards`. | Fix every finding of severity `error` and retry; an exception is the owner's to add. |
-| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`. Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
+| `denied`, rule `lifecycle:*` | A project lifecycle tool's plan refused (**lifecycle**): `slug_taken`, `project_exists`, `dataset_not_empty`, `file_differs`, `traefik_project`, `destroy_blocked` (with `data.blockers`), `no_common_snapshot`, `healthcheck_required` (a scaffold service with neither `healthcheck` nor `no_healthcheck`). Nothing ran. | These bind an admin too: fix what the message names and call again. | Same. |
 | `lifecycle_incomplete` | A lifecycle call stopped at a failed step (**lifecycle**). `data` is the journal; `cause` is the step's own error. | Fix the cause, then make the same call again: the steps already in place are skipped. | Same. |
 | `denied`, rule `exec_into_privileged` | Exec or a one-shot into a privileged container or service (**compose-operations**). | Never refused this. | Ask the owner for `exec_privileged` in the grant's allowance. |
 | `denied`, rule `scrubbed_file` | The file's read was scrubbed of a secret value (**secrets**), so the file tools do not write it. | Move the value into `secrets/` (`homelab_secret_set`) and deliver it with `homelab_secret_wire`; then the file reads whole. | Same; ask the owner to set the secret if the grant cannot. |

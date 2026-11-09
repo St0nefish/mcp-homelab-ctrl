@@ -313,7 +313,17 @@ async fn project_file(ctx: &LifecycleCtx<'_>, p: &CreatePlan, name: &str) -> Res
             rel,
         }
         .into();
-        r.exists = false;
+        // What is there now: a re-run finds the file an earlier run wrote.
+        r.exists = ctx
+            .client(&p.req.node)?
+            .call::<hlctrl_priv::proto::fs_ops::PathResolve>(
+                &hlctrl_priv::proto::fs_ops::PathResolveParams {
+                    path: r.path_ref.clone(),
+                    role: ctx.role_for(&p.project),
+                },
+            )
+            .await?
+            .exists;
     }
     r.project = Some(p.project.clone());
     Ok(r)

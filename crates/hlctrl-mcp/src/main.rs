@@ -5297,7 +5297,8 @@ impl HomelabServer {
                        homelab_project_route) and a first compose file (`scaffold`: each \
                        service on `net-<project>`, a routed one on `net-rp-<slug>` with the \
                        traefik labels, an egress one on `net-internet` with `gw_priority: \
-                       -1`), which passes homelab_compose_standards clean. `preflight: true` \
+                       -1`, each with its `healthcheck` or `no_healthcheck` reason), which \
+                       passes homelab_compose_standards clean. `preflight: true` \
                        returns the plan and changes nothing. Refused before anything runs: a \
                        bad name, a directory that exists with content (`denied`, rule \
                        `lifecycle:project_exists` or `lifecycle:dataset_not_empty`), a node \
@@ -30873,6 +30874,8 @@ nodes:
     /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
+    mod lifecycle_edge;
+
     mod protocol_pin {
         use super::*;
         use rmcp::ServerHandler;

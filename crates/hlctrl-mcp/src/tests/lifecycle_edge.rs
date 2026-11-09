@@ -1,0 +1,462 @@
+//! The project lifecycle tools at the MCP edge, over a lab node
+//! (`hlctrl_core::lifecycle::lab`): each tool's happy path with its
+//! changelog entry, the one approval and what a decline leaves, what a
+//! grant is refused, and a run that stops part-way.
+
+use approval::elicit::Answer;
+use hlctrl_core::lifecycle::lab::Lab;
+use hlctrl_priv::proto::docker_ops::ComposeVerb;
+
+use super::*;
+
+/// A server over `lab`, its state clone under `tmp`, with the lab's
+/// standards section as its policy.
+fn lab_server(lab: &Lab, tmp: &std::path::Path) -> HomelabServer {
+    let state = lab.state_repo(tmp);
+    let mut server = test_server(&state, Arc::new(lab.h.clone()));
+    server.policy =
+        policy::SharedPolicy::new(policy::PolicyConfig::from_yaml(Lab::STANDARDS_YAML).unwrap());
+    server
+}
+
+fn args<T: serde::de::DeserializeOwned>(v: Value) -> Parameters<T> {
+    Parameters(serde_json::from_value(v).expect("tool arguments"))
+}
+
+fn statuses(out: &Value) -> Vec<(String, String)> {
+    out["steps"]
+        .as_array()
+        .or_else(|| out["data"]["steps"].as_array())
+        .into_iter()
+        .flatten()
+        .map(|s| {
+            (
+                s["id"].as_str().unwrap_or_default().to_string(),
+                s["status"].as_str().unwrap_or_default().to_string(),
+            )
+        })
+        .collect()
+}
+
+fn steps(v: &[(&str, &str)]) -> Vec<(String, String)> {
+    v.iter()
+        .map(|(a, b)| ((*a).to_string(), (*b).to_string()))
+        .collect()
+}
+
+fn datasets(lab: &Lab) -> Vec<String> {
+    lab.st().datasets.keys().cloned().collect()
+}
+
+fn teardown_args() -> Value {
+    json!({"node": "box4", "project": "media", "reason": "retired"})
+}
+
+/// The summary's step section: a `Steps:` heading, then each step.
+fn assert_steps_listed(summary: &str, actions: &[&str]) {
+    let at = summary
+        .find("Steps:")
+        .unwrap_or_else(|| panic!("no Steps: section in {summary}"));
+    let tail = &summary[at..];
+    for a in actions {
+        assert!(tail.contains(a), "{a:?} not listed in {summary}");
+    }
+}
+
+#[tokio::test]
+async fn teardown_asks_once_runs_every_step_and_logs_the_run() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert_eq!(
+        statuses(&out),
+        steps(&[
+            ("compose_down", "done"),
+            ("own_networks", "skipped"),
+            ("edit", "done"),
+            ("self_network", "done"),
+            ("up", "done"),
+            ("network_remove", "done"),
+            ("destroy", "done"),
+            ("sanoid", "done"),
+            ("destroy_replica", "done"),
+        ]),
+        "{out}"
+    );
+    assert_eq!(out["outcome"], "complete");
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    assert_steps_listed(
+        &asked[0],
+        &[
+            "compose down media on box4",
+            "destroy dataset tank/apps/media",
+            "remove sanoid sections at or under tank/apps/media",
+        ],
+    );
+    // Through the helper: compose.run down, then traefik's up.
+    let runs: Vec<(String, ComposeVerb)> = lab
+        .st()
+        .compose
+        .iter()
+        .map(|(p, v, _)| (p.clone(), *v))
+        .collect();
+    assert_eq!(
+        runs,
+        vec![
+            ("media".to_string(), ComposeVerb::Down),
+            ("traefik".to_string(), ComposeVerb::Up)
+        ]
+    );
+    assert!(!datasets(&lab).contains(&"tank/apps/media".to_string()));
+    assert!(lab.st().sanoid.is_empty());
+    // One changelog entry, landed.
+    assert_eq!(out["changelog"]["logged"], true, "{out}");
+    assert_eq!(Lab::landed(tmp.path()).len(), 1);
+}
+
+#[tokio::test]
+async fn a_declined_teardown_runs_nothing_and_logs_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let before = datasets(&lab);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Declined],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert_eq!(datasets(&lab), before);
+    assert!(lab.st().compose.is_empty());
+    assert!(lab.h.calls_of(Method::ComposeRun).is_empty());
+    assert!(Lab::landed(tmp.path()).is_empty());
+}
+
+#[tokio::test]
+async fn a_held_snapshot_refuses_the_teardown_before_anything_is_asked() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.hold("tank/apps/media@daily", "keep");
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["error"], "denied", "{}", out.0);
+    assert_eq!(out.0["rule"], "lifecycle:destroy_blocked", "{}", out.0);
+    assert_eq!(out.0["hints"][0]["usage_section"], "lifecycle", "{}", out.0);
+    assert!(asked.is_empty(), "{asked:?}");
+    assert!(lab.st().compose.is_empty());
+}
+
+#[tokio::test]
+async fn a_failed_destroy_is_lifecycle_incomplete_with_the_journal_logged() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.fail_destroys();
+    let (Json(out), _) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    let out = out.0;
+    assert_eq!(out["error"], "lifecycle_incomplete", "{out}");
+    let st = statuses(&out);
+    let at = st.iter().position(|(id, _)| id == "destroy").unwrap();
+    assert_eq!(st[at].1, "failed", "{out}");
+    assert!(
+        st[..at].iter().all(|(_, s)| s == "done" || s == "skipped"),
+        "{out}"
+    );
+    assert!(st[at + 1..].iter().all(|(_, s)| s == "not_run"), "{out}");
+    assert!(
+        out["cause"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("zfs destroy failed")
+    );
+    assert_eq!(lab.st().sanoid.len(), 1, "the section stays with the data");
+    assert_eq!(Lab::landed(tmp.path()).len(), 1, "a partial run is logged");
+}
+
+#[tokio::test]
+async fn a_grant_is_refused_teardown_rename_and_route_without_a_call() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let tenant = grant_with(json!({"allow": [{
+        "ops": ["compose.restart"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}));
+    let Json(out) = principal::scope(
+        tenant.clone(),
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    let Json(out) = principal::scope(
+        tenant.clone(),
+        server.homelab_project_rename(args(
+            json!({"node": "box4", "project": "media", "to": "films", "reason": "r"}),
+        )),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_project_route(args(
+            json!({"node": "box4", "slug": "books", "action": "add", "reason": "r"}),
+        )),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(lab.h.calls().is_empty(), "{:?}", lab.h.methods());
+}
+
+#[tokio::test]
+async fn rename_asks_once_and_lists_what_still_names_the_old_path() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let old = lab.apps().join("media").display().to_string();
+    lab.unit_naming("media-sync.service", &old);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_rename",
+        &[Answer::Approved],
+        server.homelab_project_rename(args(
+            json!({"node": "box4", "project": "media", "to": "films", "reason": "r"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert!(statuses(&out).iter().all(|(_, s)| s == "done"), "{out}");
+    assert_eq!(asked.len(), 1);
+    assert_steps_listed(&asked[0], &["zfs rename tank/apps/media tank/apps/films"]);
+    let left = out["left_for_you"].to_string();
+    assert!(left.contains("media-sync.service"), "{out}");
+    assert!(datasets(&lab).contains(&"tank/apps/films".to_string()));
+    assert_eq!(out["changelog"]["logged"], true, "{out}");
+}
+
+#[tokio::test]
+async fn a_declined_rename_renames_nothing() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let (Json(out), _) = in_asking_session(
+        "homelab_project_rename",
+        &[Answer::Declined],
+        server.homelab_project_rename(args(
+            json!({"node": "box4", "project": "media", "to": "films", "reason": "r"}),
+        )),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert!(datasets(&lab).contains(&"tank/apps/media".to_string()));
+    assert!(lab.h.calls_of(Method::ZfsRename).is_empty());
+    assert!(lab.h.calls_of(Method::ComposeRun).is_empty());
+}
+
+#[tokio::test]
+async fn route_add_asks_with_the_rp_change_and_runs_its_steps() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_route",
+        &[Answer::Approved],
+        server.homelab_project_route(args(
+            json!({"node": "box4", "slug": "books", "action": "add", "reason": "r"}),
+        )),
+    )
+    .await;
+    let out = out.0;
+    assert_eq!(
+        statuses(&out),
+        steps(&[
+            ("edit", "done"),
+            ("self_network", "done"),
+            ("up", "done"),
+            ("confirm", "done"),
+        ]),
+        "{out}"
+    );
+    assert_eq!(asked.len(), 1);
+    assert!(asked[0].contains("net-rp-books"), "{}", asked[0]);
+    assert_steps_listed(&asked[0], &["compose up traefik proxy on box4"]);
+    assert_eq!(out["changelog"]["logged"], true, "{out}");
+}
+
+#[tokio::test]
+async fn create_runs_unasked_with_configured_props_and_asks_for_a_route() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let svc = json!([{"name": "web", "image": "nginx:latest",
+                      "healthcheck": "wget -qO- http://127.0.0.1/ || exit 1"}]);
+    // No route, the configured properties, an allowed dataset: unasked.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_create",
+        &[],
+        server.homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": svc}}))),
+    )
+    .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    assert!(asked.is_empty(), "{asked:?}");
+    assert_eq!(
+        statuses(&out),
+        steps(&[
+            ("dataset", "done"),
+            ("sanoid", "done"),
+            ("env", "done"),
+            ("secrets_dir", "done"),
+            ("scaffold", "done"),
+        ]),
+        "{out}"
+    );
+    assert!(lab.apps().join("photos/compose.yaml").is_file());
+    // With a route: asked, and a decline creates nothing.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_create",
+        &[Answer::Declined],
+        server.homelab_project_create(args(json!({
+            "node": "box4", "project": "books", "reason": "r", "route": {}}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+    assert_eq!(asked.len(), 1);
+    assert_steps_listed(&asked[0], &["create dataset tank/apps/books"]);
+    assert!(!lab.apps().join("books").exists());
+}
+
+#[tokio::test]
+async fn a_scaffold_service_without_a_healthcheck_is_refused_with_a_hint() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let Json(out) = server
+        .homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r",
+            "scaffold": {"services": [{"name": "web", "image": "nginx:latest"}]}})))
+        .await;
+    assert_eq!(out.0["rule"], "lifecycle:healthcheck_required", "{}", out.0);
+    assert_eq!(out.0["hints"][0]["usage_section"], "standards", "{}", out.0);
+    assert!(!lab.apps().join("photos").exists());
+}
+
+#[tokio::test]
+async fn a_grant_creates_in_its_root_without_a_route_and_only_there() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let rooted = grant_with(json!({"allow": [{
+        "ops": ["project.create"],
+        "target": {"type": "root", "node": "box4", "root": "apps"}}]}));
+    // A route is the owner's.
+    let Json(out) = principal::scope(
+        rooted.clone(),
+        server.homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r", "route": {}}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(!lab.apps().join("photos").exists());
+    // A grant with no create rule.
+    let other = grant_with(json!({"allow": [{
+        "ops": ["compose.restart"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}));
+    let Json(out) = principal::scope(
+        other,
+        server.homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r"}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+    assert!(lab.h.calls_of(Method::ZfsCreate).is_empty());
+    // Its root, no route: created, never asked.
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_create",
+        &[],
+        principal::scope(
+            rooted,
+            server.homelab_project_create(args(json!({
+                "node": "box4", "project": "photos", "reason": "r"}))),
+        ),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert!(asked.is_empty());
+    assert!(datasets(&lab).contains(&"tank/apps/photos".to_string()));
+}
+
+#[tokio::test]
+async fn a_create_on_a_node_without_zfs_is_unsupported_with_a_hint() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    let state = tmp.path().join("state");
+    std::fs::write(
+        state.join("inventory/nodes.yaml"),
+        lab.inventory_yaml()
+            .replace("filesystem: zfs", "filesystem: directory"),
+    )
+    .unwrap();
+    let Json(out) = server
+        .homelab_project_create(args(json!({
+            "node": "box4", "project": "photos", "reason": "r"})))
+        .await;
+    assert_eq!(out.0["error"], "unsupported", "{}", out.0);
+    assert_eq!(
+        out.0["hints"][0]["rule"], "unsupported:datasets",
+        "{}",
+        out.0
+    );
+    assert!(lab.h.calls_of(Method::ZfsCreate).is_empty());
+}
+
+#[tokio::test]
+async fn a_grants_drift_reads_only_its_own_projects() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().stale = ["media-web".to_string(), "traefik-proxy".to_string()].into();
+    let tenant = grant_with(json!({"allow": [{
+        "ops": ["drift.read"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}));
+    let Json(out) =
+        principal::scope(tenant, server.homelab_drift(args(json!({"node": "box4"})))).await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    let text = out.to_string();
+    assert!(!text.contains("traefik-proxy"), "{text}");
+    assert!(text.contains("media-web"), "{text}");
+    let skipped = out["nodes"][0]["skipped"].to_string();
+    assert!(skipped.contains("orphan_networks"), "{out}");
+    // A grant for another node's project is refused.
+    let elsewhere = grant_with(json!({"allow": [{
+        "ops": ["drift.read"],
+        "target": {"type": "project", "node": "nodeZ", "project": "media"}}]}));
+    let Json(out) = principal::scope(
+        elsewhere,
+        server.homelab_drift(args(json!({"node": "box4"}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+}
