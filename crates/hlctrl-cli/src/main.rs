@@ -1467,7 +1467,13 @@ async fn run_compose_cmd(
             let mut results = Vec::new();
             for t in &targets {
                 let r = if enabled {
-                    compose_ops::standards_of(runner.as_ref(), standards.as_ref(), t).await
+                    compose_ops::standards_of(
+                        runner.as_ref(),
+                        standards.as_ref(),
+                        t,
+                        inv.get(&t.node).and_then(|e| e.lan_ip),
+                    )
+                    .await
                 } else {
                     Ok(None)
                 };

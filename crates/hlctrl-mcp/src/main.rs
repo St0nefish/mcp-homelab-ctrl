@@ -20380,11 +20380,14 @@ nodes:
                     }],
                     render: json!({
                         "services": {"web": {"image": "nginx@sha256:abc",
-                                             "networks": {"net-myapp": null}}},
+                                             "networks": {"net-myapp": null},
+                                             "security_opt": ["no-new-privileges:true"],
+                                             "healthcheck": {"test": ["CMD", "true"]}}},
                         "networks": {"net-myapp": {"name": "net-myapp", "internal": true}},
                     }),
                     omitted: Vec::new(),
                     networks: Vec::new(),
+                    image_healthchecks: Default::default(),
                 }),
                 ..ConfigReport::default()
             }

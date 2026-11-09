@@ -118,8 +118,28 @@ pub enum Rule {
     SocketProxy,
     /// An image pinned by digest.
     ImageDigest,
-    /// An image pinned to a full version where a major pin would do.
-    ImageVersionPin,
+    /// An image on a tag other than `latest` (a major, a version, a build)
+    /// with no line comment saying why it is pinned.
+    ImagePin,
+    /// A published port on every interface (no host address) with no line
+    /// comment.
+    PortBind,
+    /// A published port bound to an address other than the node's LAN
+    /// address (or loopback) with no line comment.
+    PortBindAddress,
+    /// A service without an explicit `no-new-privileges` in `security_opt`,
+    /// or with `no-new-privileges:false` and no line comment.
+    NoNewPrivileges,
+    /// A `cap_add` entry with no line comment saying why.
+    CapAddReason,
+    /// A `cap_add` of `SYS_ADMIN`, `NET_ADMIN` or `SYS_PTRACE`, commented or
+    /// not.
+    CapAddDangerous,
+    /// `privileged: true`.
+    Privileged,
+    /// A service with no `healthcheck` of its own, or one disabled with no
+    /// line comment.
+    Healthcheck,
 }
 
 /// How bad a finding is for a tenant. The admin is never refused.
@@ -155,7 +175,14 @@ impl Rule {
         Rule::SocketMount,
         Rule::SocketProxy,
         Rule::ImageDigest,
-        Rule::ImageVersionPin,
+        Rule::ImagePin,
+        Rule::PortBind,
+        Rule::PortBindAddress,
+        Rule::NoNewPrivileges,
+        Rule::CapAddReason,
+        Rule::CapAddDangerous,
+        Rule::Privileged,
+        Rule::Healthcheck,
     ];
 
     /// The stable id, `standards:<name>`.
@@ -182,7 +209,14 @@ impl Rule {
             Rule::SocketMount => "standards:socket_mount",
             Rule::SocketProxy => "standards:socket_proxy",
             Rule::ImageDigest => "standards:image_digest",
-            Rule::ImageVersionPin => "standards:image_version_pin",
+            Rule::ImagePin => "standards:image_pin",
+            Rule::PortBind => "standards:port_bind",
+            Rule::PortBindAddress => "standards:port_bind_address",
+            Rule::NoNewPrivileges => "standards:no_new_privileges",
+            Rule::CapAddReason => "standards:cap_add_reason",
+            Rule::CapAddDangerous => "standards:cap_add_dangerous",
+            Rule::Privileged => "standards:privileged",
+            Rule::Healthcheck => "standards:healthcheck",
         }
     }
 
@@ -194,9 +228,11 @@ impl Rule {
     /// The rule's severity for a tenant.
     pub const fn severity(self) -> Severity {
         match self {
-            Rule::AddressComment | Rule::ImageVersionPin | Rule::GwPriorityLabel => {
-                Severity::Warning
-            }
+            Rule::AddressComment
+            | Rule::GwPriorityLabel
+            | Rule::PortBindAddress
+            | Rule::CapAddDangerous
+            | Rule::Privileged => Severity::Warning,
             _ => Severity::Error,
         }
     }
@@ -242,6 +278,10 @@ pub struct Finding {
     /// [`Rule::GwPriorityLabel`] finding.
     #[serde(flatten)]
     pub gw: Option<GwDetail>,
+    /// What to add, as YAML: an image's own HEALTHCHECK as the service's
+    /// `healthcheck:` block.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub suggestion: Option<String>,
 }
 
 /// What a finding was found in.
@@ -374,6 +414,9 @@ pub fn summary(findings: &[Finding]) -> String {
 pub struct Target<'a> {
     pub node: &'a str,
     pub project: &'a str,
+    /// The node's LAN address (the inventory's `lan_ip`): what a published
+    /// port should bind. `None`: a port's address is not compared.
+    pub lan_ip: Option<std::net::IpAddr>,
 }
 
 /// Every finding of `sources` for `target`, with the exceptions of `cfg`
@@ -446,10 +489,12 @@ pub fn report(
 ///
 /// The dry run's: [`HlError::ValidationFailed`] when compose cannot render
 /// the project, the helper's error or a transport failure as it came.
+#[allow(clippy::too_many_arguments)]
 pub async fn project_report(
     runner: &dyn crate::ssh::SshRunner,
     cfg: Option<&StandardsConfig>,
     node: &str,
+    lan_ip: Option<std::net::IpAddr>,
     host: &str,
     user: &str,
     project: &hlctrl_priv::proto::types::ProjectName,
@@ -466,6 +511,7 @@ pub async fn project_report(
         Target {
             node,
             project: project.as_str(),
+            lan_ip,
         },
         &check_,
     ) else {

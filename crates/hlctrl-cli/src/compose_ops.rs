@@ -125,6 +125,7 @@ pub async fn standards_of(
     runner: &dyn SshRunner,
     cfg: Option<&StandardsConfig>,
     target: &ComposeTarget,
+    lan_ip: Option<std::net::IpAddr>,
 ) -> hlctrl_core::Result<Option<StandardsReport>> {
     let project =
         ProjectName::parse(&target.project).map_err(|e| hlctrl_core::HlError::InvalidInput {
@@ -134,6 +135,7 @@ pub async fn standards_of(
         runner,
         cfg,
         &target.node,
+        lan_ip,
         &target.ssh_host,
         &target.ssh_user,
         &project,
@@ -1763,9 +1765,12 @@ nodes:
                         base_path_unresolved: None,
                     }],
                     render: serde_json::json!({"services": {"web": {
-                        "image": "nginx@sha256:abc", "network_mode": "host"}}}),
+                        "image": "nginx@sha256:abc", "network_mode": "host",
+                        "security_opt": ["no-new-privileges:true"],
+                        "healthcheck": {"test": ["CMD", "true"]}}}}),
                     omitted: Vec::new(),
                     networks: Vec::new(),
+                    image_healthchecks: Default::default(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1782,7 +1787,10 @@ nodes:
             "/p/myapp/compose.yaml",
             crate::CLI_CALLER,
         );
-        let r = standards_of(&h, cfg.as_ref(), &t).await.unwrap().unwrap();
+        let r = standards_of(&h, cfg.as_ref(), &t, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(r.findings.len(), 1);
         assert_eq!(r.findings[0].rule.id(), "standards:image_digest");
         assert_eq!(
@@ -1804,11 +1812,77 @@ nodes:
             "standards: {enabled: false, traefik_project: traefik}\n",
         )
         .unwrap();
-        assert_eq!(standards_of(&h, off.as_ref(), &t).await.unwrap(), None);
+        assert_eq!(
+            standards_of(&h, off.as_ref(), &t, None).await.unwrap(),
+            None
+        );
         assert_eq!(
             h.calls_of(hlctrl_priv::proto::Method::ComposeConfig).len(),
             1
         );
+    }
+
+    /// The node's `lan_ip` reaches the check: a port on another address is
+    /// a warning line, printed for the admin.
+    #[tokio::test]
+    async fn standards_compares_ports_with_the_nodes_lan_ip() {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeConfig, ConfigReport, StandardsFile, StandardsSources,
+        };
+        let h = FakeHelper::new();
+        h.on::<ComposeConfig, _>(|_| {
+            Ok(ConfigReport {
+                ok: true,
+                standards: Some(StandardsSources {
+                    project_dir: "/p/myapp".into(),
+                    files: vec![StandardsFile {
+                        path: "/p/myapp/compose.yaml".into(),
+                        text: "services:\n  web:\n    image: nginx\n    ports:\n      - 10.0.0.5:80:80\n".into(),
+                        included: false,
+                        base_path: Some("/p/myapp".into()),
+                        base_path_unresolved: None,
+                    }],
+                    render: serde_json::json!({"services": {"web": {
+                        "image": "nginx", "network_mode": "bridge",
+                        "security_opt": ["no-new-privileges:true"],
+                        "healthcheck": {"test": ["CMD", "true"]}}}}),
+                    omitted: Vec::new(),
+                    networks: Vec::new(),
+                    image_healthchecks: Default::default(),
+                }),
+                ..ConfigReport::default()
+            })
+        });
+        let cfg = StandardsConfig::from_server_yaml(
+            "standards: {enabled: true, traefik_project: traefik}\n",
+        )
+        .unwrap();
+        let t = ComposeTarget::new(
+            "box4",
+            "myapp",
+            "box4.lan",
+            "hlctrl",
+            "/p/myapp/compose.yaml",
+            crate::CLI_CALLER,
+        );
+        let r = standards_of(&h, cfg.as_ref(), &t, Some("198.18.1.20".parse().unwrap()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(r.findings.len(), 1, "{r:#?}");
+        assert_eq!(r.findings[0].rule.id(), "standards:port_bind_address");
+        let lines = standards_lines(&t.key, &r);
+        assert!(
+            lines[1].starts_with("  warning: standards:port_bind_address")
+                && lines[1].contains("198.18.1.20"),
+            "{lines:?}"
+        );
+        // Without a lan_ip, the address is not compared.
+        let r = standards_of(&h, cfg.as_ref(), &t, None)
+            .await
+            .unwrap()
+            .unwrap();
+        assert!(r.findings.is_empty(), "{r:#?}");
     }
 
     /// The report adds running containers whose live `GwPriority` differs
@@ -1835,7 +1909,9 @@ nodes:
                     }],
                     render: serde_json::json!({
                         "services": {"web": {"image": "nginx",
-                            "networks": {"net-internet": {"gw_priority": -1}}}},
+                            "networks": {"net-internet": {"gw_priority": -1}},
+                            "security_opt": ["no-new-privileges:true"],
+                            "healthcheck": {"test": ["CMD", "true"]}}},
                         "networks": {"net-internet": {"name": "net-internet", "external": true}},
                     }),
                     omitted: Vec::new(),
@@ -1848,6 +1924,7 @@ nodes:
                         },
                         live: true,
                     }],
+                    image_healthchecks: Default::default(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1908,7 +1985,10 @@ nodes:
             "/p/myapp/compose.yaml",
             crate::CLI_CALLER,
         );
-        let r = standards_of(&h, cfg.as_ref(), &t).await.unwrap().unwrap();
+        let r = standards_of(&h, cfg.as_ref(), &t, None)
+            .await
+            .unwrap()
+            .unwrap();
         assert_eq!(r.findings.len(), 1, "{r:#?}");
         assert_eq!(
             r.findings[0].kind,

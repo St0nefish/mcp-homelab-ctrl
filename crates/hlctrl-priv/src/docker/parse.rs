@@ -104,7 +104,8 @@ pub const PID_FORMAT: &str =
 /// `Id`, `RepoDigests`, `Os` and `Architecture` are always present.
 pub const IMAGE_FORMAT: &str = concat!(
     r#"{"id":{{json .Id}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"#,
-    r#""arch":{{json .Architecture}},"variant":{{json (index . "Variant")}}}"#
+    r#""arch":{{json .Architecture}},"variant":{{json (index . "Variant")}},"#,
+    r#""healthcheck":{{json .Config.Healthcheck}}}"#
 );
 
 /// `docker volume ls --format`: each name as a JSON string.
@@ -885,6 +886,22 @@ struct ImageLine {
     arch: String,
     #[serde(default)]
     variant: Option<String>,
+    #[serde(default)]
+    healthcheck: Option<HealthcheckLine>,
+}
+
+#[derive(Deserialize)]
+struct HealthcheckLine {
+    #[serde(rename = "Test", default)]
+    test: Option<Vec<String>>,
+    #[serde(rename = "Interval", default)]
+    interval: i64,
+    #[serde(rename = "Timeout", default)]
+    timeout: i64,
+    #[serde(rename = "StartPeriod", default)]
+    start_period: i64,
+    #[serde(rename = "Retries", default)]
+    retries: i64,
 }
 
 /// Parse `docker image inspect --format IMAGE_FORMAT` output.
@@ -908,6 +925,16 @@ pub fn image_inspect(bytes: &[u8]) -> Result<ImageInspect, ParseError> {
         os: l.os,
         arch: l.arch,
         variant: l.variant.and_then(non_empty),
+        healthcheck: l.healthcheck.and_then(|h| {
+            let test = h.test.unwrap_or_default();
+            (!test.is_empty()).then_some(crate::proto::docker_ops::ImageHealthcheck {
+                test,
+                interval: h.interval,
+                timeout: h.timeout,
+                start_period: h.start_period,
+                retries: h.retries,
+            })
+        }),
     })
 }
 
@@ -1957,6 +1984,19 @@ mod tests {
         assert_eq!(i.arch, "amd64");
         assert_eq!(i.repo_digests.len(), 1);
         assert_eq!(i.variant, None);
+        assert_eq!(i.healthcheck, None, "no Config.Healthcheck in the row");
+        let i = image_inspect(
+            br#"{"id":"sha256:ab","repo_digests":null,"os":"linux","arch":"amd64","variant":null,"healthcheck":{"Test":["CMD-SHELL","curl -f http://localhost/ || exit 1"],"Interval":30000000000,"Retries":3}}"#,
+        )
+        .unwrap();
+        let h = i.healthcheck.expect("healthcheck");
+        assert_eq!(h.test[0], "CMD-SHELL");
+        assert_eq!((h.interval, h.timeout, h.retries), (30_000_000_000, 0, 3));
+        let i = image_inspect(
+            br#"{"id":"sha256:ab","repo_digests":null,"os":"linux","arch":"amd64","variant":null,"healthcheck":null}"#,
+        )
+        .unwrap();
+        assert_eq!(i.healthcheck, None);
 
         let ls = image_ls(br#"{"Containers":"N/A","CreatedAt":"2024-01-01 00:00:00 +0000 UTC","CreatedSince":"x","Digest":"sha256:cd","ID":"sha256:ab","Repository":"nginx","SharedSize":"N/A","Size":"187MB","Tag":"1","UniqueSize":"N/A","VirtualSize":"187MB"}
 "#).unwrap();

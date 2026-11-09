@@ -807,6 +807,13 @@ server on every compose-file write or edit (`homelab_file_write`, `homelab_file_
   non-compliant state. When the call asks for approval anyway, the prompt shows them; they
   never make a call ask.
 - A finding the owner accepted is reported with `excepted` (the reason) and refuses no one.
+- **A line comment** is what several rules ask for (a pinned tag, a port on every interface,
+  `no-new-privileges:false`, a `cap_add` entry, a disabled healthcheck, a pinned address): a
+  `#` comment at the end of the item's own line, or a comment-only line directly above it.
+  For a list written in flow form (`cap_add: [NET_RAW]`) the item's line is the key's line.
+  What an anchor or a merge key (`<<: *base`) brings in is judged where the anchor's node is
+  written: put the comment there. Comments are read from the raw file; everything else from
+  what compose renders, so a value set through `.env`, `extends` or an anchor counts.
 
 Each rule, with the right form:
 
@@ -851,7 +858,8 @@ Each rule, with the right form:
   resolve on the internal network first and the default route stays on the egress one.
   The expected value comes from the network, never from the caller:
   - **`label`:** the network's own label (the server's `standards.gw_priority_label`; this
-    homelab uses `com.example.gw-priority: "-1"`), read from the live network, or from
+    homelab uses `com.example.gw-priority: "-1"`, beside its own marker
+    `com.example.egress: "true"`, which the checks do not read), read from the live network, or from
     the compose file that declares it when it does not exist yet. A value that is not an
     integer is a `gw_priority_label` warning on the network.
   - **`derived`:** an unlabelled non-internal `bridge` network expects `-1`. Labelling the
@@ -921,9 +929,55 @@ Each rule, with the right form:
         - /var/run/docker.sock:/var/run/docker.sock:ro
   ```
 
-- `standards:image_digest` (error), `standards:image_version_pin` (warning): use `:latest`,
-  or a major tag where a major update can break what is built on it; never a digest, and
-  not a full version.
+- `standards:image_digest` (error), `standards:image_pin` (error): use `:latest`. Any other
+  tag (a major, a version, a build) says on the `image:` line why it is pinned; a digest is
+  refused, commented or not.
+
+  ```yaml
+      image: postgres:16  # major pin: a major update changes the data format
+  ```
+
+- `standards:port_bind` (error), `standards:port_bind_address` (warning): every published
+  port names the interface it listens on, `<ip>:<host>:<container>` (literal, or `${VAR}`
+  from `.env`; the long syntax with `host_ip`). The expected address is the node's LAN
+  address, the inventory's `lan_ip`. A port on every interface needs a line comment saying
+  why; another address than the LAN one (loopback excepted) is a warning without one.
+
+  ```yaml
+      ports:
+        - "${LAN_IP}:8080:80"
+        - "443:443"  # the public edge: every interface
+  ```
+
+- `standards:no_new_privileges` (error): every service says it in `security_opt`;
+  `no-new-privileges:false` carries a line comment.
+
+  ```yaml
+      security_opt: [no-new-privileges:true]
+  ```
+
+- `standards:cap_add_reason` (error), `standards:cap_add_dangerous` (warning),
+  `standards:privileged` (warning): every `cap_add` entry says why on its line;
+  `SYS_ADMIN`, `NET_ADMIN` and `SYS_PTRACE` are named even then. `privileged: true` is
+  named for both callers; a tenant is refused it by the compose check (**capabilities**)
+  unless its baseline or grant holds it, never by the standards.
+
+  ```yaml
+      cap_add:
+        - NET_RAW  # ping in the health probe
+  ```
+
+- `standards:healthcheck` (error): every service has a `healthcheck:` of its own with a
+  `test`, or `healthcheck: {disable: true}` with a line comment. An image's own HEALTHCHECK
+  does not count; when the node has the image, the finding's `suggestion` is that check as
+  the block to add. For the admin this is a finding of severity `error`, the strongest
+  warning there is: it refuses a tenant.
+
+  ```yaml
+      healthcheck:
+        test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/healthz || exit 1"]
+        interval: 30s
+  ```
 
 ## discovery
 

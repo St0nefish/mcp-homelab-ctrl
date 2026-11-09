@@ -912,6 +912,30 @@ pub struct ImageInspect {
     pub arch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// `.Config.Healthcheck`: the image's own HEALTHCHECK, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<ImageHealthcheck>,
+}
+
+/// An image's HEALTHCHECK (`.Config.Healthcheck`), durations in
+/// nanoseconds as docker reports them; zero is unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ImageHealthcheck {
+    /// `Test`: `["CMD", ...]`, `["CMD-SHELL", "..."]` or `["NONE"]`.
+    pub test: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub interval: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub timeout: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub start_period: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub retries: i64,
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -2100,6 +2124,12 @@ pub struct StandardsSources {
     /// decide the `gw_priority` an attachment to it must carry.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub networks: Vec<NamedNetwork>,
+    /// The image-level HEALTHCHECK of each image a service without its own
+    /// `healthcheck` runs, for the images the node has that carry one: the
+    /// standards suggest it as the line to add (an image's check does not
+    /// count as the service's own).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_healthchecks: std::collections::BTreeMap<String, ImageHealthcheck>,
 }
 
 /// One raw compose file of [`StandardsSources`].
@@ -2137,6 +2167,11 @@ pub const STANDARDS_SERVICE_KEYS: &[&str] = &[
     "command",
     "entrypoint",
     "env_file",
+    "ports",
+    "security_opt",
+    "cap_add",
+    "privileged",
+    "healthcheck",
 ];
 
 /// The most bytes of raw file text a [`StandardsSources`] carries.

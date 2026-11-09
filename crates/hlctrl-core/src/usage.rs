@@ -203,6 +203,15 @@ fn usage_of(doc: &str, section: Option<&str>) -> Result<UsageDoc, HlError> {
 mod tests {
     use super::*;
 
+    /// The `standards` section teaches every rule, by its id.
+    #[test]
+    fn the_standards_section_names_every_rule() {
+        let doc = usage(Some(GW_SECTION)).unwrap();
+        for r in crate::standards::Rule::ALL {
+            assert!(doc.content.contains(r.id()), "{} is not taught", r.id());
+        }
+    }
+
     #[test]
     fn the_gw_table_joins_the_standards_section_only() {
         use crate::standards::gw::{GwRow, GwSource};

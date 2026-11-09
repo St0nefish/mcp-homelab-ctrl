@@ -74,13 +74,50 @@ pub fn sources(
     );
     let render = trimmed_render(rendered)?;
     let networks = live_networks(rt, &render)?;
+    let image_healthchecks = image_healthchecks(rt, &render);
     Ok(StandardsSources {
         project_dir: dir.to_string(),
         files,
         render,
         omitted,
         networks,
+        image_healthchecks,
     })
+}
+
+/// The HEALTHCHECK of each image a service of `render` without its own
+/// `healthcheck` runs, for the images the node has that carry one. A
+/// suggestion only: an image the node lacks, or a read that fails, is left
+/// out.
+fn image_healthchecks(
+    rt: &crate::ops::Runtime,
+    render: &Value,
+) -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageHealthcheck> {
+    let mut out = std::collections::BTreeMap::new();
+    let Some(services) = render.get("services").and_then(Value::as_object) else {
+        return out;
+    };
+    for s in services.values() {
+        if s.get("healthcheck").is_some() {
+            continue;
+        }
+        let Some(image) = s.get("image").and_then(Value::as_str) else {
+            continue;
+        };
+        if out.contains_key(image) {
+            continue;
+        }
+        let Ok(r) = crate::proto::docker_ops::ImageRef::parse(image) else {
+            continue;
+        };
+        if let Ok(Some(i)) = crate::docker::image_inspect(&rt.programs, &r)
+            && let Some(h) = i.healthcheck
+            && h.test.first().is_none_or(|t| t != "NONE")
+        {
+            out.insert(image.to_string(), h);
+        }
+    }
+    out
 }
 
 /// The live docker network of each network `render` names (its `name`,

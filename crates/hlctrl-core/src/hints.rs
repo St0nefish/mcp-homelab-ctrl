@@ -500,24 +500,24 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
     use crate::standards::Rule as R;
     let text = match rule {
         R::PathsRelative => {
-            "Write every path absolute: `${PROJECT_BASE_PATH}/...` for binds, secrets and build              contexts, a literal absolute path for env_file, include and extends."
+            "Write every path absolute: `${PROJECT_BASE_PATH}/...` for binds, secrets and build contexts, a literal absolute path for env_file, include and extends."
         }
         R::PathsBaseVar => {
-            "Write a bind, secret or build-context source inside the project as              `${PROJECT_BASE_PATH}/...`."
+            "Write a bind, secret or build-context source inside the project as `${PROJECT_BASE_PATH}/...`."
         }
         R::BasePathEnv => "Set `PROJECT_BASE_PATH=<project directory>` in the project's `.env`.",
         R::NetworkName => "Name every network `net-*`: `net-<project>` or `net-<purpose>`.",
         R::NetworkUnnamed => {
-            "Declare the project's own network with `name: net-<project>`, so compose does not              prefix it."
+            "Declare the project's own network with `name: net-<project>`, so compose does not prefix it."
         }
         R::NetworkDefault => {
             "List each service's networks; no service relies on the implicit `default` network."
         }
         R::NetworkInternal => {
-            "Declare the project's own networks `internal: true`; egress comes only from the              egress networks."
+            "Declare the project's own networks `internal: true`; egress comes only from the egress networks."
         }
         R::EgressOwner => {
-            "Declare an egress network `external: true`; only its configured owner project              declares it."
+            "Declare an egress network `external: true`; only its configured owner project declares it."
         }
         R::GwPriority => {
             "Give the attachment the `gw_priority` its network expects (the network's label, \
@@ -529,10 +529,10 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
              (its owner project), then recreate the network."
         }
         R::RpLabel => {
-            "Give every `traefik.enable=true` service the label              `traefik.docker.network=net-rp-<slug>`."
+            "Give every `traefik.enable=true` service the label `traefik.docker.network=net-rp-<slug>`."
         }
         R::RpJoin => {
-            "Join the routed service to its `net-rp-<slug>` and declare that network              `external: true`."
+            "Join the routed service to its `net-rp-<slug>` and declare that network `external: true`."
         }
         R::RpUnrouted => "Join `net-rp-*` only from services with `traefik.enable=true`.",
         R::RpSlug => "Keep a `net-rp-<slug>` slug to at most 16 characters.",
@@ -540,25 +540,46 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
             "Do not add services to the legacy `net-traefik`; route through `net-rp-<slug>`."
         }
         R::ReservedNetwork => {
-            "Declare `net-rp-*`, `net-socket-proxy` and `net-traefik` `external: true`; the              traefik project owns them."
+            "Declare `net-rp-*`, `net-socket-proxy` and `net-traefik` `external: true`; the traefik project owns them."
         }
         R::AddressRange => {
-            "Pin subnets and addresses only inside the node's pinned range (never 172.x), or              drop the pin."
+            "Pin subnets and addresses only inside the node's pinned range (never 172.x), or drop the pin."
         }
         R::AddressComment => {
             "Put a comment on each pinned subnet or address naming what depends on it."
         }
         R::SocketMount => {
-            "Reach the docker API through the vetted socket proxy; no other image mounts              `/var/run/docker.sock`."
+            "Reach the docker API through the vetted socket proxy; no other image mounts `/var/run/docker.sock`."
         }
         R::SocketProxy => {
-            "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a              non-root `user` and an `-allowfrom` argument."
+            "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom` argument."
         }
         R::ImageDigest => {
             "Use `:latest`, or a major tag where a major update can break it; never a digest."
         }
-        R::ImageVersionPin => {
-            "Pin only the major (`image:16`) where a major update can break it; otherwise use              `:latest`."
+        R::ImagePin => {
+            "Use `:latest`, or keep the pin and say why on the `image:` line (`image: x:16 # <why>`)."
+        }
+        R::PortBind => {
+            "Publish each port on the node's LAN address (`- \"<lan_ip>:8080:80\"`), or say on the line why it listens on every interface."
+        }
+        R::PortBindAddress => {
+            "Bind the port to the node's LAN address (or loopback), or say on the line why it uses another one."
+        }
+        R::NoNewPrivileges => {
+            "Add `security_opt: [no-new-privileges:true]`; `:false` needs a comment on its line saying why."
+        }
+        R::CapAddReason => {
+            "Say on each `cap_add` line why the service needs it (`- NET_RAW # <why>`)."
+        }
+        R::CapAddDangerous => {
+            "Drop SYS_ADMIN, NET_ADMIN or SYS_PTRACE where a narrower capability or a device will do."
+        }
+        R::Privileged => {
+            "Drop `privileged: true` for the capabilities and devices the service needs; a tenant is refused it unless its baseline or grant holds it."
+        }
+        R::Healthcheck => {
+            "Give the service its own `healthcheck:` with a `test` (an image's HEALTHCHECK does not count), or `healthcheck: {disable: true}` with a comment saying why."
         }
     };
     Hint {
