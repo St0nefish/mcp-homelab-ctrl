@@ -26,7 +26,7 @@
 //! is never changed per call.
 
 use rmcp::RoleServer;
-use rmcp::service::Peer;
+use rmcp::service::RequestContext;
 
 use super::config::{GateKind, GateSection, GateSetting};
 use crate::principal::{OperatorCredential, Principal};
@@ -42,9 +42,17 @@ pub struct SessionView {
 }
 
 impl SessionView {
-    /// The view of `peer`'s `initialize`; the default (no name, no
-    /// elicitation) when the session has none, as on the stateless transport.
-    pub fn of(peer: &Peer<RoleServer>) -> Self {
+    /// The view of the `initialize` of the MCP session `ctx` came on; the
+    /// default (no name, no elicitation) for a request outside a session
+    /// (no `Mcp-Session-Id`, as on the stateless transport). rmcp gives such
+    /// a request a stand-in `peer_info` whose `clientInfo` is rmcp's own
+    /// build identity (`rmcp`) with no capabilities: nothing a client
+    /// declared, so it is never read.
+    pub fn of(ctx: &RequestContext<RoleServer>) -> Self {
+        if crate::sessions::session_id(ctx).is_none() {
+            return Self::default();
+        }
+        let peer = &ctx.peer;
         let Some(info) = peer.peer_info() else {
             return Self::default();
         };
@@ -517,5 +525,185 @@ mod tests {
             };
             assert_eq!(s.usable(None, false), Ok(kind), "no sub needed");
         }
+    }
+}
+
+/// What [`SessionView::of`] reads off real rmcp transports: a request
+/// outside an MCP session carries rmcp's stand-in `peer_info` (client
+/// `rmcp`, no capabilities), which must never count as a client identity.
+#[cfg(test)]
+mod transport_tests {
+    use std::sync::Arc;
+
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
+    use rmcp::transport::streamable_http_server::session::local::LocalSessionManager;
+    use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
+    use serde_json::{Value, json};
+
+    use super::*;
+
+    /// Gates keyed on the stand-in's name: `none` for an OAuth client id
+    /// `rmcp`, `approve_tool` for a self-declared `rmcp`. Neither may apply
+    /// to a caller whose verified client id is `cc`.
+    fn bait() -> GateSection {
+        GateSection {
+            clients: [("rmcp".to_string(), GateKind::None)].into(),
+            honours_flag: vec!["rmcp".to_string(), "claude-code".to_string()],
+            ..GateSection::default()
+        }
+    }
+
+    /// One tool that answers with the view of its request and the gate it
+    /// selects for an OAuth operator whose verified client is `cc`.
+    #[derive(Clone)]
+    struct Viewer;
+
+    impl rmcp::ServerHandler for Viewer {
+        async fn call_tool(
+            &self,
+            _request: CallToolRequestParams,
+            ctx: RequestContext<RoleServer>,
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
+            let view = SessionView::of(&ctx);
+            let principal = Principal::Operator {
+                credential: OperatorCredential::OAuth,
+                sub: Some("me".into()),
+                client_id: Some("cc".into()),
+            };
+            let selected = select_for(&principal, &view, &bait());
+            let body = json!({
+                "name": view.client_name,
+                "form": view.form_elicitation,
+                "gate": format!("{:?}", selected.kind),
+            });
+            Ok(CallToolResult::success(vec![ContentBlock::text(body.to_string())]).into())
+        }
+    }
+
+    /// Serve [`Viewer`]; `sessions` is rmcp's legacy session mode.
+    async fn serve(sessions: bool) -> String {
+        let service = StreamableHttpService::new(
+            || Ok(Viewer),
+            Arc::new(LocalSessionManager::default()),
+            StreamableHttpServerConfig::default()
+                .disable_allowed_hosts()
+                .with_legacy_session_mode(sessions),
+        );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let url = format!("http://{}/mcp", listener.local_addr().expect("addr"));
+        let app = axum::Router::new().fallback_service(service);
+        tokio::spawn(async move { axum::serve(listener, app).await });
+        url
+    }
+
+    /// POST `body` with `headers`; the response's session id and the
+    /// JSON-RPC message answering it (a JSON body or an SSE event).
+    async fn post(url: &str, headers: &[(&str, &str)], body: Value) -> (Option<String>, Value) {
+        let mut req = reqwest::Client::new()
+            .post(url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .body(body.to_string());
+        for (k, v) in headers {
+            req = req.header(*k, *v);
+        }
+        let resp = req.send().await.expect("POST");
+        let session = resp
+            .headers()
+            .get("mcp-session-id")
+            .map(|v| v.to_str().expect("ASCII").to_string());
+        let text = resp.text().await.expect("body");
+        let message = if text.trim_start().starts_with('{') {
+            serde_json::from_str(&text).expect("JSON body")
+        } else {
+            text.lines()
+                .filter_map(|l| l.strip_prefix("data:"))
+                .filter_map(|d| serde_json::from_str::<Value>(d.trim_start()).ok())
+                .find(|m| m.get("id").is_some())
+                .expect("an SSE response message")
+        };
+        (session, message)
+    }
+
+    /// The tool's answer in a `tools/call` response.
+    fn answer(message: &Value) -> Value {
+        let text = message["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap_or_else(|| panic!("a tool result: {message}"));
+        serde_json::from_str(text).expect("tool body")
+    }
+
+    fn call() -> Value {
+        json!({"jsonrpc": "2.0", "id": 1, "method": "tools/call",
+               "params": {"name": "view", "arguments": {}}})
+    }
+
+    /// No session: neither the stand-in name nor the auto gate it would
+    /// pick, and `none` only by the verified client id, which is `cc`.
+    fn assert_no_identity(got: &Value) {
+        assert_eq!(got["name"], Value::Null, "{got}");
+        assert_eq!(got["form"], false, "{got}");
+        assert_eq!(got["gate"], "Link", "{got}");
+    }
+
+    #[tokio::test]
+    async fn a_stateless_request_has_no_client_identity() {
+        let url = serve(false).await;
+        let (session, message) =
+            post(&url, &[("MCP-Protocol-Version", "2025-11-25")], call()).await;
+        assert_eq!(session, None);
+        assert_no_identity(&answer(&message));
+    }
+
+    /// A 2026-07-28 request (per-request `_meta`, no session) declares a
+    /// name and form elicitation in its `_meta`; it is still no session,
+    /// so nothing is read.
+    #[tokio::test]
+    async fn a_2026_request_has_no_client_identity() {
+        let url = serve(true).await;
+        let mut body = call();
+        body["params"]["_meta"] = json!({
+            "io.modelcontextprotocol/protocolVersion": "2026-07-28",
+            "io.modelcontextprotocol/clientInfo": {"name": "claude-code", "version": "1"},
+            "io.modelcontextprotocol/clientCapabilities": {"elicitation": {"form": {}}},
+        });
+        let headers = [
+            ("MCP-Protocol-Version", "2026-07-28"),
+            ("Mcp-Method", "tools/call"),
+            ("Mcp-Name", "view"),
+        ];
+        let (session, message) = post(&url, &headers, body).await;
+        assert_eq!(session, None);
+        assert_no_identity(&answer(&message));
+    }
+
+    /// In a session the client's own `initialize` is read: its name and
+    /// form elicitation pick elicitation (the stand-in never shows).
+    #[tokio::test]
+    async fn a_session_reads_its_initialize() {
+        let url = serve(true).await;
+        let init = json!({"jsonrpc": "2.0", "id": 0, "method": "initialize",
+            "params": {"protocolVersion": "2025-11-25",
+                       "capabilities": {"elicitation": {"form": {}}},
+                       "clientInfo": {"name": "claude-code", "version": "1"}}});
+        let (session, _) = post(&url, &[], init).await;
+        let session = session.expect("a session id");
+        let sid = [("Mcp-Session-Id", session.as_str())];
+        reqwest::Client::new()
+            .post(&url)
+            .header("Accept", "application/json, text/event-stream")
+            .header("Content-Type", "application/json")
+            .header("Mcp-Session-Id", session.as_str())
+            .body(json!({"jsonrpc": "2.0", "method": "notifications/initialized"}).to_string())
+            .send()
+            .await
+            .expect("initialized");
+        let (_, message) = post(&url, &sid, call()).await;
+        let got = answer(&message);
+        assert_eq!(got["name"], "claude-code", "{got}");
+        assert_eq!(got["form"], true, "{got}");
+        assert_eq!(got["gate"], "Elicitation", "{got}");
     }
 }

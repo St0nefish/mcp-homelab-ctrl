@@ -15,7 +15,7 @@
 //! reviews is the server's reading of the spec and never the model's.
 
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{GetPromptResult, PromptMessage, PromptMessageRole};
+use rmcp::model::{GetPromptResult, PromptMessage, Role};
 use rmcp::{ErrorData, prompt, prompt_router, schemars};
 use serde::Deserialize;
 
@@ -37,7 +37,7 @@ pub struct SandboxPlanArgs {
 }
 
 fn user(text: String) -> GetPromptResult {
-    GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
 }
 
 fn kind_name(kind: TargetKind) -> &'static str {

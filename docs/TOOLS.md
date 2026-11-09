@@ -128,6 +128,14 @@ and disagree resolve to `required`.
   session the server has ended gets `404` (the client then initializes a new one),
   including in the few seconds while the session's last responses drain; the server logs
   `request for an ended session` for it.
+- **Protocol version:** the server speaks the MCP revisions that have an
+  `initialize` handshake, 2024-11-05 through 2025-11-25
+  (`HomelabServer::supported_protocol_versions`), and no later one. Approvals are
+  bound to the MCP session and asked by server-initiated elicitation, and
+  2026-07-28 has neither. A 2026-07-28 client's `server/discover` probe, and any
+  request carrying 2026-07-28 `_meta`, is answered `-32022` (unsupported protocol
+  version, `data.supported` listing the revisions above). The client then
+  initializes a session, at 2025-11-25.
 - **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header (on
     `/mcp/grant`, a grant token instead; §Routes and principals). All read

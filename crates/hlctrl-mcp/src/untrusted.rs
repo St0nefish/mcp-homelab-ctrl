@@ -289,7 +289,7 @@ pub fn mark_result(tool: &str, r: &mut rmcp::model::CallToolResult) {
         return;
     };
     if mark(tool, value) {
-        r.content = vec![rmcp::model::Content::text(value.to_string())];
+        r.content = vec![rmcp::model::ContentBlock::text(value.to_string())];
     }
 }
 

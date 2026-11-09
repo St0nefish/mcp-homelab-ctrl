@@ -526,7 +526,7 @@ pub fn warn_result(ctx: &CallCtx, r: &mut rmcp::model::CallToolResult) {
     };
     body.insert("approval_warning".to_string(), json!(unasked.warning()));
     let text = Value::Object(body.clone()).to_string();
-    r.content = vec![rmcp::model::Content::text(text)];
+    r.content = vec![rmcp::model::ContentBlock::text(text)];
 }
 
 /// Of `items`, the ones an answer of the call being served approved: each

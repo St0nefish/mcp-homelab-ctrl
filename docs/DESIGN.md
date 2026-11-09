@@ -1225,6 +1225,16 @@ elicitation only when the whole summary fits the client's dialog
 (`approval.gate.elicitation_max_lines` lines, 76 columns), and such a session
 lists `homelab_approve`. A forced gate is never changed per call.
 
+**Protocol version.** Gate selection reads the session's `initialize`
+(`approval::gate::SessionView::of`). A request outside a session is read as having
+declared nothing, and the stand-in `clientInfo` that rmcp gives it is ignored.
+The `approve_tool` store binds a held call to the MCP session. Elicitation and the
+in-flight keep-alive are server-initiated requests. All of this needs an MCP session,
+so the server serves only the revisions with an `initialize` handshake, up to
+2025-11-25 (`HomelabServer::supported_protocol_versions`). A 2026-07-28 client's
+`server/discover` is refused with `-32022`, and the client falls back to
+`initialize`.
+
 - **`elicitation`:** one form elicitation from inside the tool call, the
   server-built summary as its message and one required boolean. Only
   `accept` with `true` approves; a decline, a cancel, a missing `content` and
