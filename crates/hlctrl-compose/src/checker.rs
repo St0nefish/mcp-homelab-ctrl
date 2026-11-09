@@ -634,6 +634,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "amd64".into(),
                 variant: None,
+                healthcheck: None,
             })
         });
         h
@@ -699,6 +700,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "amd64".into(),
                 variant: None,
+                healthcheck: None,
             })
         });
 
