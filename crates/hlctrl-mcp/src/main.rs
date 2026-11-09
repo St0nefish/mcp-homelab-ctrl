@@ -3947,8 +3947,10 @@ impl HomelabServer {
                        homelab_dataset_set, except `mountpoint` (the argument), and is asked to approve a \
                        create that does (trigger `dataset_props`; a create of ordinary properties runs \
                        unasked), while a grant is refused them (`dredge:` is `denied`, rule \
-                       `reserved_property`; the rest `invalid_input`). The node's policy must allow the \
-                       dataset (`allow_datasets`); otherwise `denied`. A mountpoint that exists must be \
+                       `reserved_property`; the rest `invalid_input`). A grant's dataset must be \
+                       allowed by the node's policy (`allow_datasets`), otherwise `denied`; the \
+                       owner is asked instead (trigger `write_unlisted_dataset`), and \
+                       `block_datasets` refuses every caller. A mountpoint that exists must be \
                        an empty directory (`conflict`, reason `mountpoint_not_empty`); one where the \
                        helper's own files are is `denied` (rule `helper_integrity`) for every caller. \
                        If anything \
@@ -3998,6 +4000,16 @@ impl HomelabServer {
                     auth.req.relaxed_props(),
                 )
                 .await?;
+                // An admin's create outside `fs.allow_datasets` runs (the
+                // helper admits it) once the owner approves it.
+                if !auth.mgr.lists_dataset(&auth.would_be) {
+                    self.approve_write_unlisted_dataset(
+                        &principal,
+                        &auth.node,
+                        &auth.would_be.to_string(),
+                    )
+                    .await?;
+                }
                 Ok(auth)
             })
             .await
@@ -12342,8 +12354,8 @@ mod tests {
 
     #[tokio::test]
     async fn destroy_preflight_reports_the_hierarchy_for_a_resolved_node() {
-        // The policy allows no dataset: reading it is permitted, destroying
-        // it is a blocker, and the dry run is not made.
+        // The policy allows no dataset. For the operator (an admin) that is
+        // no blocker: its destroy asks instead, so the dry run is made.
         let h = app_node(&[]);
         let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
         let Json(out) = server
@@ -12358,14 +12370,59 @@ mod tests {
         assert_eq!(out.0["node"], "box4");
         assert_eq!(out.0["dataset"], "pool/app");
         assert_eq!(out.0["datasets"][0]["name"], "pool/app", "{:?}", out.0);
-        assert_eq!(out.0["blockers"][0]["kind"], "guard_denied", "{:?}", out.0);
-        assert_eq!(out.0["dry_run"]["ok"], false);
-        assert!(
-            !h.methods().contains(&Method::ZfsDestroy),
-            "{:?}",
-            h.methods()
-        );
+        assert_eq!(out.0["blockers"], json!([]), "{:?}", out.0);
+        assert_eq!(out.0["dry_run"]["ok"], true, "{:?}", out.0);
+        assert_eq!(real_destroys(&h), 0);
         assert!(h.sessions().is_empty(), "a preflight takes no locks");
+    }
+
+    /// An admin's destroy of a dataset no `fs.allow_datasets` entry covers
+    /// (a syncoid replica of a retired service, say) runs after the
+    /// preflight, as the admin it is; the owner's approval is the tool's
+    /// own (`always`, asked before the handler runs, for every mutating
+    /// dataset tool but the create, which asks `write_unlisted_dataset`). A
+    /// `block_datasets` entry still refuses it (it is not even shown).
+    #[tokio::test]
+    async fn an_admin_destroy_of_an_unlisted_dataset_runs_behind_the_tools_approval() {
+        let modes = approval::config::ApprovalSection::default();
+        for tool in [
+            "homelab_dataset_destroy",
+            "homelab_dataset_set",
+            "homelab_dataset_share",
+            "homelab_dataset_rollback",
+            "homelab_snapshot_destroy",
+        ] {
+            assert_eq!(
+                modes.tool_mode(tool),
+                approval::config::ToolMode::Always,
+                "{tool}"
+            );
+        }
+
+        let h = app_node(&[]);
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("pool/app")))
+            .await;
+        assert!(out.0.get("error").is_none(), "{:?}", out.0);
+        assert_eq!(out.0["destroyed"], json!(["pool/app"]));
+        let real: Vec<_> = h
+            .calls_of(Method::ZfsDestroy)
+            .into_iter()
+            .filter(|c| c.params["dry_run"] != json!(true))
+            .collect();
+        assert_eq!(real.len(), 1);
+        assert_eq!(real[0].params["role"], json!("admin"));
+
+        let h = app_node(&[]);
+        h.with_policy(node_policy("/pool/docker", &[], &["pool/app"]));
+        let (_dir, server) = destroy_server_on(Arc::new(h.clone()), None);
+        let Json(out) = server
+            .homelab_dataset_destroy(Parameters(destroy_params("pool/app")))
+            .await;
+        // A block covers reads too, so the dataset is not even shown.
+        assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        assert_eq!(real_destroys(&h), 0);
     }
 
     #[tokio::test]
@@ -15259,6 +15316,59 @@ nodes:
                     .unwrap(),
             );
             let Json(out) = server.homelab_dataset_create(Parameters(relaxed())).await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsCreate).len(), 2);
+        }
+
+        /// An admin's create of a dataset no `fs.allow_datasets` entry
+        /// covers asks (trigger `write_unlisted_dataset`), once, together
+        /// with any other reason of the call; `write_unlisted_dataset: never`
+        /// lets it run unasked. A create under an entry does not ask.
+        #[tokio::test]
+        async fn an_admin_create_outside_allow_datasets_asks() {
+            let h = app_node(&["pool/app"]);
+            create_ok(&h);
+            let (_dir, mut server) = zfs_server(&h);
+            let call = |props: &'static [(&'static str, &'static str)]| {
+                server.homelab_dataset_create(Parameters(create_params("pool/new", props)))
+            };
+            let Json(out) = call(&[("compression", "lz4")]).await;
+            assert_eq!(out.0["error"], "approval_unavailable", "{:?}", out.0);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Declined],
+                call(&[("compression", "lz4")]),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("allow_datasets"), "{}", asked[0]);
+            assert!(h.calls_of(Method::ZfsCreate).is_empty());
+
+            // With a relaxed property too: still one prompt, naming both.
+            let (Json(out), asked) = in_asking_session(
+                "homelab_dataset_create",
+                &[approval::elicit::Answer::Approved],
+                call(&[("readonly", "on")]),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{:?}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(asked[0].contains("allow_datasets"), "{}", asked[0]);
+            assert!(asked[0].contains("readonly=on"), "{}", asked[0]);
+            let calls = h.calls_of(Method::ZfsCreate);
+            assert_eq!(calls.len(), 1);
+            assert_eq!(calls[0].params["role"], json!("admin"));
+
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "approval:\n  triggers: {write_unlisted_dataset: never}\n",
+                )
+                .unwrap(),
+            );
+            let Json(out) = server
+                .homelab_dataset_create(Parameters(create_params("pool/new", &[])))
+                .await;
             assert!(out.0.get("error").is_none(), "{:?}", out.0);
             assert_eq!(h.calls_of(Method::ZfsCreate).len(), 2);
         }

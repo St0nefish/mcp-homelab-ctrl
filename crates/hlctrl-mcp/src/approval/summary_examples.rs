@@ -272,6 +272,17 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "write-unlisted-dataset",
+            target(
+                "homelab_dataset_create",
+                "dataset.create",
+                json!({"node": "box1", "dataset": "bulk/backup/syncoid/media"}),
+                vec![Reason::WriteUnlistedDataset {
+                    dataset: "bulk/backup/syncoid/media".into(),
+                }],
+            ),
+        ),
+        (
             "secret-wire-self-target",
             target(
                 "homelab_secret_wire",

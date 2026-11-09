@@ -324,8 +324,11 @@ NixOS.
   validation (real directories named `sanoid-<16 hex>` owned by the helper's user, never
   following a symlink).
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
-  is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
-  in the policy, outside the compiled-in floor.
+  is needed. Which datasets a **tenant** may change is `fs.allow_datasets` minus
+  `fs.block_datasets` in the policy, outside the compiled-in floor. An **admin** may change any
+  dataset outside `fs.block_datasets` and the floor (the controller asks the owner first); a
+  snapshot or a hold, and `sanoid.set`/`sanoid.remove`, still need an `allow_datasets` entry
+  for every caller.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume
   list/show/get-default`, read-only snapshots, and `subvolume create` and `subvolume delete`, all as root. `btrfs filesystem show` needs root to see anything. Which
   subvolumes it may create and delete (and which snapshots it may delete) is the policy's

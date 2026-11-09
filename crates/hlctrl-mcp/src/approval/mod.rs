@@ -8,6 +8,7 @@
 //!   `approval.tools` over [`DEFAULT_MODES`]. `always` asks on every call;
 //!   `dynamic` only when a trigger fires (`exec_privileged`, `self_target`,
 //!   `secret_delete`, `dataset_props`, `root_itself`, `write_unlisted_path`,
+//!   `write_unlisted_dataset`,
 //!   and for compose content the items a dry run reports that nothing
 //!   established yet: [`content`], [`triggers`]); `never` never asks.
 //! - **One call, one prompt:** a call's gate points gather their reasons
@@ -216,6 +217,9 @@ pub enum Reason {
     /// every policy root, or a path in a root the entries leave out (a data
     /// root).
     WriteUnlistedPath { path: String },
+    /// `write_unlisted_dataset`: the call creates `dataset`, which no
+    /// `fs.allow_datasets` entry of the node covers.
+    WriteUnlistedDataset { dataset: String },
     /// `secret_delete`: the call deletes `secret` (a secret file's name, or
     /// one key of an env file) of `project`; only its `pre-` snapshot
     /// brings it back.
@@ -235,6 +239,7 @@ impl Reason {
             Reason::NewItems { .. } => "new_items",
             Reason::RootItself { .. } => "root_itself",
             Reason::WriteUnlistedPath { .. } => "write_unlisted_path",
+            Reason::WriteUnlistedDataset { .. } => "write_unlisted_dataset",
             Reason::SecretDelete { .. } => "secret_delete",
             Reason::DatasetProps { .. } => "dataset_props",
         }
@@ -252,6 +257,9 @@ impl Reason {
             }
             Reason::RootItself { path } | Reason::WriteUnlistedPath { path } => {
                 json!({"kind": self.kind(), "path": path})
+            }
+            Reason::WriteUnlistedDataset { dataset } => {
+                json!({"kind": self.kind(), "dataset": dataset})
             }
             Reason::SecretDelete { project, secret } => {
                 json!({"kind": self.kind(), "project": project, "secret": secret})
@@ -1360,6 +1368,53 @@ impl crate::HomelabServer {
                 reasons: vec![Reason::DatasetProps {
                     dataset: dataset.to_string(),
                     props,
+                }],
+            },
+        )
+        .await
+    }
+
+    /// The approval of an admin's `dataset.create` of `dataset` on `node`,
+    /// a dataset no `fs.allow_datasets` entry covers (trigger
+    /// `write_unlisted_dataset`). The helper admits an admin's dataset
+    /// mutation outside the entries, held to `fs.block_datasets` and the
+    /// floor, and this approval stands in for the entry, as
+    /// `write_unlisted_path` does for a path. The other dataset mutations
+    /// (`homelab_dataset_destroy`, `_set`, `_share`, `_rollback`,
+    /// `homelab_snapshot_destroy`) are `always` tools and ask on every call.
+    /// `write_unlisted_dataset: never` lets it run unasked. A grant is never
+    /// asked: a tenant's create outside the entries is refused by the helper.
+    pub(crate) async fn approve_write_unlisted_dataset(
+        &self,
+        principal: &Principal,
+        node: &str,
+        dataset: &str,
+    ) -> Result<(), HlError> {
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self
+            .policy
+            .current()
+            .approval()
+            .triggers
+            .write_unlisted_dataset
+            == config::Ask::Never
+        {
+            return Ok(());
+        }
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("dataset".to_string(), json!(dataset));
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: "homelab_dataset_create".to_string(),
+                op: "dataset.create".to_string(),
+                target_label: "Target",
+                target,
+                reasons: vec![Reason::WriteUnlistedDataset {
+                    dataset: dataset.to_string(),
                 }],
             },
         )

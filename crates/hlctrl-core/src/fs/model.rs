@@ -26,6 +26,7 @@ use serde::{Serialize, Serializer};
 use crate::fs::error::FsError;
 use crate::fs::guard::{Operation, Outcome, PathGuard, Target};
 use crate::fs::path::DatasetName;
+use hlctrl_priv::proto::role::CallerKind;
 
 // ---------------------------------------------------------------------------
 // Backend
@@ -127,12 +128,25 @@ impl DatasetId {
     }
 
     /// The raw dataset name, released only against a fresh guard evaluation
-    /// for `op`. `pub(crate)` as the module docs explain.
+    /// for `op` by a caller of kind `caller`. `pub(crate)` as the module docs
+    /// explain. A mutation is judged for the caller
+    /// ([`PathGuard::apply_for`]: an admin's needs no `fs.allow_datasets`
+    /// entry, every block still binds); a read as construction judges it.
     ///
     /// # Errors
     /// [`FsError::Denied`] if the guard refuses `op` on this dataset.
-    pub(crate) fn token_for(&self, guard: &PathGuard, op: Operation) -> Result<&str, FsError> {
-        require(guard, Target::Dataset(&self.name), op)?;
+    pub(crate) fn token_for(
+        &self,
+        guard: &PathGuard,
+        op: Operation,
+        caller: CallerKind,
+    ) -> Result<&str, FsError> {
+        let target = Target::Dataset(&self.name);
+        if op.is_mutating() {
+            guard.apply_for(target, op, caller).into_result()?;
+        } else {
+            require(guard, target, op)?;
+        }
         Ok(&self.raw)
     }
 }
@@ -166,19 +180,61 @@ mod dataset_id_tests {
     }
 
     #[test]
-    fn destroy_token_requires_an_allow_entry() {
+    fn a_tenant_destroy_token_requires_an_allow_entry() {
         let unconfigured = PathGuard::new();
         let id = DatasetId::parse("pool/app", &unconfigured).expect("reads are broad");
         assert!(matches!(
-            id.token_for(&unconfigured, Operation::Destroy),
+            id.token_for(&unconfigured, Operation::Destroy, CallerKind::Tenant),
             Err(FsError::Denied(_))
         ));
         let guard = allow_pool();
         let id = DatasetId::parse("pool/app", &guard).unwrap();
         assert_eq!(
-            id.token_for(&guard, Operation::Destroy).unwrap(),
+            id.token_for(&guard, Operation::Destroy, CallerKind::Tenant)
+                .unwrap(),
             "pool/app"
         );
+    }
+
+    /// An admin's destroy needs no allow entry (the server asks instead),
+    /// but `block_datasets` and the compiled-in blocks still refuse it.
+    #[test]
+    fn an_admin_destroy_token_needs_no_allow_entry_but_a_block_binds() {
+        let guard = PathGuard::builder()
+            .allow(Namespace::Dataset, "pool/apps")
+            .unwrap()
+            .block(Namespace::Dataset, "pool/locked")
+            .unwrap()
+            .build();
+        let replica = DatasetId::parse("bulk/backup/syncoid/app", &guard).unwrap();
+        assert_eq!(
+            replica
+                .token_for(&guard, Operation::Destroy, CallerKind::Admin)
+                .unwrap(),
+            "bulk/backup/syncoid/app"
+        );
+        assert!(matches!(
+            replica.token_for(&guard, Operation::Destroy, CallerKind::Tenant),
+            Err(FsError::Denied(_))
+        ));
+        // A blocked dataset is refused before a token is asked for, and the
+        // token refuses it for an admin too.
+        let locked = DatasetId {
+            name: DatasetName::parse("pool/locked").unwrap(),
+            raw: "pool/locked".into(),
+        };
+        assert!(matches!(
+            locked.token_for(&guard, Operation::Destroy, CallerKind::Admin),
+            Err(FsError::Denied(_))
+        ));
+        let system = DatasetId {
+            name: DatasetName::parse("pool/docker/system/abc").unwrap(),
+            raw: "pool/docker/system/abc".into(),
+        };
+        assert!(matches!(
+            system.token_for(&guard, Operation::Destroy, CallerKind::Admin),
+            Err(FsError::Denied(_))
+        ));
     }
 
     #[test]

@@ -20,6 +20,7 @@
 //!     new_bind: outside_project  # outside_project | any | never
 //!     elevated: ask              # ask | never, and so on
 //!     write_unlisted_path: ask
+//!     write_unlisted_dataset: ask
 //!     exec_privileged: ask
 //!     self_target: ask
 //!     root_itself: ask
@@ -359,6 +360,11 @@ pub struct Triggers {
     pub new_bind: BindTrigger,
     pub elevated: Ask,
     pub write_unlisted_path: Ask,
+    /// `homelab_dataset_create`: an admin's create of a dataset no
+    /// `fs.allow_datasets` entry covers. The helper admits an admin's dataset
+    /// mutation outside the entries; the other dataset mutations are `always`
+    /// tools and ask on every call.
+    pub write_unlisted_dataset: Ask,
     pub exec_privileged: Ask,
     pub self_target: Ask,
     pub root_itself: Ask,
@@ -379,6 +385,7 @@ impl Default for Triggers {
             new_bind: BindTrigger::OutsideProject,
             elevated: Ask::Ask,
             write_unlisted_path: Ask::Ask,
+            write_unlisted_dataset: Ask::Ask,
             exec_privileged: Ask::Ask,
             self_target: Ask::Ask,
             root_itself: Ask::Ask,
@@ -471,6 +478,7 @@ mod tests {
         for ask in [
             t.elevated,
             t.write_unlisted_path,
+            t.write_unlisted_dataset,
             t.exec_privileged,
             t.self_target,
             t.root_itself,

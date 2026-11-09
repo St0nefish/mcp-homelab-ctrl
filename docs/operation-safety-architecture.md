@@ -1203,9 +1203,16 @@ no allow entry (a file tool's write of a path no entry covers asks the owner,
 floor (§7.1) still apply to them (`RuleSet::evaluate_admin`,
 `evaluate_read_admin`). `homelab_secret_wire` and the secret tools ask no such
 question, so the controller keeps the allow entry required for their writes. The dataset
-lists bind both roles alike: a dataset mutation outside `allow_datasets` is
-refused to an admin too, because they hold the node's facts (which datasets the
-tool may touch at all), not a per-caller allowance.
+lists follow the same split. A **tenant**'s dataset mutation outside
+`allow_datasets` is refused. An **admin**'s is admitted by the helper
+(`ops::zfs::dataset_check_for`, `RuleSet::evaluate_admin`) and by the
+controller's guard (`PathGuard::apply_for`): create, set, inherit, share,
+rollback, snapshot destroy, hold release and destroy. Each of those tools asks
+the owner: `homelab_dataset_create` by the trigger `write_unlisted_dataset`,
+the others as `always` tools. A snapshot or a hold still needs an entry for
+every caller (`homelab_snapshot_create` asks nothing). `block_datasets`, the
+`docker/system` floor, the pool-root refusal, `helper_integrity`, the destroy
+preflight's blockers and a tenant's `pre-` rule bind every caller.
 
 **Default-deny, an allow-list that inherits, a block-list that overrides it.**
 Reachability is a property of configuration, not of shape. There is no depth
@@ -2225,7 +2232,8 @@ mutation, so a partial run is reportable.
   unreliable.
 - **Replicas.** Deleting a syncoid source does not prune its replica. Destroy the
   replica separately, on the node and pool that hold it; that pool's dataset
-  needs an `allow_datasets` entry in that node's policy.
+  needs an `allow_datasets` entry in that node's policy for a grant; an admin
+  needs none (the destroy asks).
 - **systemd mount units.** After destroying a dataset that had a
   `zfs-mount-generator` mount unit, run `systemctl daemon-reload` on the node;
   the destroy does not.

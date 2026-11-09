@@ -194,7 +194,12 @@ and disagree resolve to `required`.
     path in a root the entries leave out, such as a `projects: false` data
     root), asks, once per call for every such path (reason kind
     `write_unlisted_path`, one per path; target `{node, paths}`); a read or
-    listing never does, and a write under an `allow_paths` entry never does. `secret_delete`: every `homelab_secret_delete` asks
+    listing never does, and a write under an `allow_paths` entry never does.
+    `write_unlisted_dataset`: an admin's `homelab_dataset_create` of a dataset
+    no `fs.allow_datasets` entry covers asks (reason kind
+    `write_unlisted_dataset`, naming the dataset; target `{node, dataset}`);
+    the helper admits it, held to `block_datasets` and the floor. The other
+    dataset mutations are `always` tools. `secret_delete`: every `homelab_secret_delete` asks
     (reason kind `secret_delete`, naming the project and the secret, with
     `(key K)` for one key; target `{node, project, name, key?}`): the value is
     gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
@@ -208,7 +213,8 @@ and disagree resolve to `required`.
     `new_bind`, `elevated`, `other`) are *Content approval*, below.
   - **One call, one prompt.** A call gathers every reason it needs (the
     tool's `always` mode, `self_target`, `exec_privileged`,
-    `write_unlisted_path`, `root_itself`, `secret_delete`, `dataset_props`, a
+    `write_unlisted_path`, `write_unlisted_dataset`, `root_itself`,
+    `secret_delete`, `dataset_props`, a
     render's new items) before it asks, and asks once, the summary listing all of them,
     before it changes anything: at the end of its target resolution, or, for
     a compose-file write (a `homelab_secret_wire` included) and a compose op,
@@ -2789,8 +2795,11 @@ or state rows reach the caller.
   preflight run again.
 
   In the preflight, a destroy the path guard would refuse is a `guard_denied`
-  blocker, not an error: the mutation of a dataset that no `allow_datasets`
-  entry of the node policy's `fs` mapping covers is denied by default.
+  blocker, not an error: for a **tenant**, the mutation of a dataset that no
+  `allow_datasets` entry of the node policy's `fs` mapping covers is denied by
+  default; for **every caller**, a `block_datasets` entry or the floor
+  (`docker/system`) refuses it. An **admin** needs no `allow_datasets` entry:
+  the destroy asks the owner (it is an `always` tool) instead.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled), `unsupported` (a node that is not ZFS, or no enabled ZFS node
   at all), `unknown_node` (`node` is not in the
@@ -4122,10 +4131,13 @@ emitted.
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
 - **Guard:** the node policy's `fs` mapping must let the caller name the
-  dataset and allow `Destroy` on it and on every descendant. Mutations are
-  default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
-  dataset it names and everything under it (e.g. `pool4/backup/syncoid` for a
-  replica hierarchy). A dataset the guard will not let be named, or will not let
+  dataset and allow `Destroy` on it and on every descendant. For a **tenant**,
+  mutations are default-deny, so a node needs an `allow_datasets` entry
+  covering the target; an entry admits the dataset it names and everything
+  under it (e.g. `pool4/backup/syncoid` for a replica hierarchy). For an
+  **admin**, no allow entry is needed (the tool's `always` approval stands in
+  for it); `block_datasets`, the floor (`docker/system`, a pool root,
+  `helper_integrity`) and the preflight's blockers bind every caller. A dataset the guard will not let be named, or will not let
   be destroyed, fails the call `denied`: after the pool has been resolved (a
   read-only `zfs.pools`), before the preflight reads anything, and before
   anything is changed. A *descendant* the guard refuses or hides is a
@@ -4237,8 +4249,8 @@ emitted.
   - Listing one client in `sharenfs` by both IP address and hostname produces
     duplicate-export warnings that make unsharing unreliable; use one.
   - A syncoid replica is not pruned with its source. Destroy it with a second
-    call against the replica's node and pool (an `allow_datasets` entry in
-    that node's policy is needed there).
+    call against the replica's node and pool. An admin needs no
+    `allow_datasets` entry there; a grant does.
   - After destroying a dataset that had a `zfs-mount-generator` systemd mount
     unit, run `systemctl daemon-reload` on the node; the tool does not.
   - A dataset reported orphaned may still be bind-mounted by another compose
@@ -4350,7 +4362,13 @@ emitted.
 
 Each is served by the node's helper (`hlctrl-priv`), which checks its policy
 (`allow_datasets` / `block_datasets` for datasets, the roots for paths) and
-takes the locks it needs itself. A dataset argument is a lookup key: the node is
+takes the locks it needs itself. A **tenant**'s dataset mutation needs an
+`allow_datasets` entry. An **admin**'s does not (create, set, inherit, share,
+rollback, snapshot destroy and a hold release, destroy): the tool asks the
+owner instead, as an `always` tool, or for `homelab_dataset_create` by the
+trigger `write_unlisted_dataset`. `block_datasets` and the floor bind every
+caller. A snapshot or a hold (`homelab_snapshot_create`, which asks nothing)
+still needs an `allow_datasets` entry for every caller. A dataset argument is a lookup key: the node is
 the one hosting the dataset's pool (`node` names it when more than one does;
 `ambiguous`, `not_found` otherwise), and the helper's own validation applies at
 the handler — a name with a wildcard (`* ? [`), an empty or `.` component, a
@@ -4516,7 +4534,10 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   `refquota`, `xattr` and `acltype`; anything else is `forbidden_by_grant`,
   checked before the node is asked (§Routes and principals, *Grant
   enforcement*).
-- Tier: write; `dynamic` approval (`dataset_props` above; no approval flag). Policy key `dataset.create`.
+- Tier: write; `dynamic` approval (`dataset_props` above, and
+  `write_unlisted_dataset`: an admin's create of a dataset no
+  `fs.allow_datasets` entry covers asks, in the same prompt; a grant's is
+  `denied`, rule `allow_datasets`; no approval flag). Policy key `dataset.create`.
 - **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
   root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
   dev, ino> | null, "warnings"?: ["not_shared"], "changelog" }`. `mountpoint`
@@ -5791,6 +5812,7 @@ grant's changes are always recorded*).
       new_bind: outside_project  # outside_project | any | never
       elevated: ask              # ask | never (and so on)
       write_unlisted_path: ask
+      write_unlisted_dataset: ask
       exec_privileged: ask
       self_target: ask
       root_itself: ask
@@ -5810,7 +5832,8 @@ grant's changes are always recorded*).
   `root_itself` (`homelab_file_attrs` on a policy root itself),
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: outside every root, or in a root the entries leave out),
-  `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
+  `write_unlisted_dataset` (an admin's `homelab_dataset_create` of a dataset
+  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's) and the compose-content triggers `new_network`, `new_bind`,
   `elevated` and `other` (*Content approval*) are the ones in force
   (§Conventions, *Approval*); `self_target` asks on any tool not set to
   `never`, an `always` one included. A reload that changes the section sends
