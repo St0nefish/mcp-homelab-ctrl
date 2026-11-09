@@ -109,7 +109,8 @@ which role and direction.
 - `compose.grants`
 - `compose.networks`
 
-Their content moves to grant fields and `server.yaml` `shared`. There is no compatibility
+Their content moves to data roots (`bind.allow`, below), grant fields and `server.yaml`
+`shared`. There is no compatibility
 window: a policy that still sets one fails to load, with an error naming where its content
 goes, so the keys are removed from every node policy before the release (the upgrade
 record, section 1.5).
@@ -124,6 +125,19 @@ record, section 1.5).
 - `snapshots.pre_ttl`
 - `sanoid`
 - `btrfs.subvolumes`
+
+**Data locations are roots.** A location containers bind that is not a project (media,
+documents, model stores) is declared as a root with `projects: false`. The elevated set
+(`baseline::item::elevated`) counts a bind outside every policy root as reaching the host,
+and the roots it reads (`HostRoots`, from `ops::compose::host_roots`) are every root of the
+policy, `projects` or not. So a bind inside a data root is an ordinary item for both roles:
+the admin is not asked about it as elevated, a tenant's first run seeds it from the running
+containers, and it is not pinned to the service's definition. A data root changes nothing
+else: it gives no tenant a project or a path (file access still needs an `fs.allow_paths`
+entry and, for a tenant, a grant path target), and the file tools write nothing in it
+without an `fs.allow_paths` entry. Roots may not nest (`PolicyError::RootsOverlap`), so a
+data location above an existing root is merged with it or split around it. The retired
+`bind.allow` entries are exactly such locations, and become data roots, not grant binds.
 
 The full mapping is in section 1 of the disposition file. The grant and `server.yaml`
 schema as built is in `TOOLS.md` (`homelab_grant_schema`, Configuration); the disposition
@@ -576,13 +590,8 @@ These describe the result; each changes in the same commit as the code it descri
 - **The `link` gate** (an approval page behind an OIDC login) is not built. A session on
   it has no usable gate and `approval.gate.unavailable` decides. Whether to build it, or to
   retire the gate name, is undecided.
-- **dbm's token claim.** That Authelia's client-credentials token for dbm carries the
-  client id the server reads (`client_id`, else `azp`) under the key written in
-  `approval.gate.clients` is unverified: not yet done (upgrade record, 1.9).
 - **Setuid/setgid** as a floor entry or an admin approval (floor item 6).
 - **A hash prefix or fingerprint in `homelab_secret_list`.** Not provided.
-- **The live-stack audit** (`/home/user/handoff-live-stack-audit.md`): what the real nodes
-  use, to check the floor, `shared` and the elevated set. Not done.
 - **The 0.4.0 release is abandoned** and will not be cut. This work lands before the next
   release; the upgrade record for the combined change is `two-caller-roles-upgrade.md`.
 
@@ -597,3 +606,21 @@ Settled with the owner:
 - **Q7:** `exec_privileged` defaults to false and can be allowed.
 - **Q11:** values are scrubbed instead of refused.
 - **Elicitation:** both gates are built, and the owner chooses in practice.
+
+Checked against the live stack (read-only audit, 2026-11-09; the per-node facts are the
+upgrade record's Appendix A):
+
+- **Compose keys:** every top-level and service-level key the owner's projects use is one
+  `compose::keys` knows, so the `unjudged_key` rule refuses no key in use today. Closed.
+- **dbm's token claim:** Authelia's client-credentials token for dbm is a JWT (`RS256`,
+  `at+jwt`) with `client_id: dbm-manager` and no `azp`; the server reads `client_id` first
+  (`oauth-resource-server` `client_id_of`), so the gate key is `dbm-manager`. Its scopes are
+  an `scp` array, which the server reads by default. Closed.
+- **Data roots:** the nodes' `bind.allow` paths are shared data locations behind about 25
+  projects' binds. Declared as `projects: false` roots, their binds are not elevated;
+  undeclared, each would be. This is node layout, recorded above under *Node policy after
+  the change*.
+- **The elevated set** in use: the docker socket (proxies, runners, watchtower, a devbox),
+  devices (`/dev/dri`, `/dev/kfd`, `/dev/kvm`, a serial adapter), `SYS_ADMIN` on one
+  service, and a few binds outside any data location (`/var/lib/gha-*`, a directory at the
+  filesystem root, `/var/log/journal:ro`). No `privileged` and no host namespace anywhere.

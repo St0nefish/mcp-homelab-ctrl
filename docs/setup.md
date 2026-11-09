@@ -149,9 +149,31 @@ version: 1
 peer_uid: 990        # must equal the uid of the node's `hlctrl` account (Stage 2)
 roots:
   srv: {path: /srv, projects: true}   # compose projects live in /srv/<project>/
+  # media: {path: /tank/media, projects: false}   # a data location containers bind
 fs:
   allow_paths: ["/srv/**"]            # where writes inside the roots may land
 ```
+
+**Declare every data location your containers bind as a root with `projects: false`**:
+media libraries, document stores, model directories, ingest folders, anything outside the
+project directories that services mount. A bind whose source lies outside every root is
+*elevated* (it reaches the host), whatever its mode; a bind inside any root, a
+`projects: false` one included, is not.
+
+- **Admin** (operator sessions, the CLI): a bind of an undeclared location is listed as
+  elevated in the approval of every `up` that adds it; inside a data root it is an ordinary
+  item, asked about only when new (trigger `new_bind`), and not at all once recorded.
+- **Tenant** (grant tokens): a bind of an undeclared location is never seeded from the
+  running containers, needs an admin `up` (or an allowance naming it) before a grant can
+  run the project, and is lost when the tenant changes the service's definition. Inside a
+  data root it is seeded at the tenant's first run and survives such a change; a new one
+  still needs the grant's `binds` allowance.
+
+A data root gives nothing else: it is no project, it gives no tenant a path, and the file
+tools write in it only where `fs.allow_paths` says. Roots may not overlap: a data location
+that contains an existing root (or lies inside one) is refused at load
+(`PolicyError::RootsOverlap`), so merge the two into one root or declare the data
+location's other subdirectories as separate roots.
 
 `fs.allow_paths` (each entry at or beneath a root) is default-deny for writes inside the
 roots, for every caller, and for a tenant's reads too. An admin's read inside a root needs no
@@ -166,7 +188,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 |---|---|
 | `version` | must be `1` |
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
-| `roots.<name>` | `path`, and `projects: true` for a root compose projects live in |
+| `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind |
 | `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, no write lands in a root and a tenant reads nothing there |
 | `compose.pull_budget_secs` | longest all image pulls of one compose operation may take together; absent, 15 minutes; 1 to 7200 |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |

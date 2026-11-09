@@ -56,10 +56,18 @@
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
   and reports `server_config` degraded). So nothing new goes into either file before the
   component that reads it runs the new version.
-- **Nothing needs adding to node policy.** The compose rules are compiled into the helper
+- **No allowlist goes into node policy.** The compose rules are compiled into the helper
   and decided per caller: an operator session or the CLI (admin) is refused only the floor,
   and a grant (tenant) is held to its projects plus its grant's allowance and `server.yaml`
-  `shared`. Node policy keeps only the node's own facts (`setup.md`, Stage 1).
+  `shared`. Node policy keeps only the node's own facts (`setup.md`, Stage 1). One of those
+  facts matters more now: the **data locations** containers bind (media, documents, model
+  stores) are declared as roots with `projects: false`. The elevated set
+  (`baseline::item::elevated`) counts a bind of any source outside every policy root as
+  elevated, and its `HostRoots` (`ops::compose::host_roots`) holds every root, `projects`
+  or not; so a bind inside a data root is an ordinary item, and a bind of an undeclared
+  data location is elevated (asks the admin, is never seeded for a tenant, and is pinned to
+  the service's definition). The `bind.allow` paths a node had are exactly such locations
+  (3.4, Appendix A).
 
 ## 1. Before the release
 
@@ -125,15 +133,28 @@ The two helpers cannot share one policy: the new helper refuses the retired keys
 0.3.32 helper enforces them. Remove them while the old helpers run, as the last step before
 the release, so the gap is only the release workflow's run plus the startup helper update.
 
-- [ ] Add nothing else to any `nodes/<host>/policy.yaml`. In particular do not add
-      `compose.pull_budget_secs` yet: the 0.3.32 helper rejects it.
-- [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table).
-      None of it is needed for operator sessions or the CLI; it matters only for grants.
+- [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. In
+      particular do not add `compose.pull_budget_secs` yet: the 0.3.32 helper rejects it.
+- [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table;
+      this deployment's rewrite is Appendix A). The `bind.allow` paths become data roots
+      (`roots.<name>: {path, projects: false}`); the rest is needed only for grants.
+- [ ] Check each data root before committing it. A root's path must be absolute and
+      normalized, an existing directory with no symlink component, not at, above or under
+      a forbidden root (`policy::FORBIDDEN_ROOTS`), and must not overlap another root:
+      roots may not nest (`PolicyError::RootsOverlap`, `Policy::from_file`), so a data
+      location at or above an existing root cannot be declared as written. The 0.3.32
+      helper accepts `projects: false` roots (its `RootEntry` is the same), so they may go
+      in with the removal below or before it. Validate the drafted file on the node with
+      the installed helper: `hlctrl-priv check-policy <draft>` (`--no-owner-check` for a
+      draft root does not own) exits 0; it checks that every root exists with no symlink.
+      A helper built from the release's commit catches a leftover retired key too (run
+      off the node with `--no-owner-check --no-host-check`); the 0.3.32 one accepts them.
 - [ ] Right before `tea releases create` (section 2), commit the removal of
       `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` from every
-      `nodes/<host>/policy.yaml` and let the **old** server's webhook sync it to the old
-      helpers. Confirm with `hlctrl privileges --status --all-nodes` (old CLI) that every
-      node's policy digest moved. A node with a hand-installed static policy: edit
+      `nodes/<host>/policy.yaml`, together with the data roots, and let the **old**
+      server's webhook sync it to the old helpers. Confirm with
+      `hlctrl privileges --status --all-nodes` (old CLI) that every node's policy digest
+      moved. A node with a hand-installed static policy: edit
       `/etc/hlctrl/policy.yaml` on the node the same way.
 - [ ] **The window.** From that sync until a node runs the new helper, its 0.3.32 helper
       refuses, for every caller (it has no roles), each compose operation whose services
@@ -221,14 +242,14 @@ longer, so update them soon after the canary checks pass:
       approved upstream at devbox creation. The grant tools that change a grant are
       `always`, and `approval.gate.unavailable.always` defaults to `refuse`, so without a
       gate entry each such call answers `approval_unavailable` and no devbox gets its
-      grant. Look up the `client_id` of dbm's client-credentials client in Authelia (1.9)
-      and add it with `none`:
+      grant. dbm's client id is `dbm-manager` (verified 2026-11-09 from its token, 1.9);
+      add it with `none`:
 
       ```yaml
       approval:
         gate:
           clients:
-            <dbm client_id>: none
+            dbm-manager: none
       ```
 
       If dbm authenticates with the static bearer instead, the entry is
@@ -237,8 +258,7 @@ longer, so update them soon after the canary checks pass:
       draft right after the redeploy (3.2); until that commit, devbox creation fails.
       The gate is `none`, never `approve_tool`: dbm is headless, and headless Claude Code
       denies the flagged `homelab_approve` call, which needs an interactive human. The
-      key must equal the client id the server reads from dbm's token; confirm that
-      before the release (the pre-release check in 1.9).
+      key equals the client id the server reads from dbm's token (checked, 1.9).
 - [ ] Decide whether any op should still require a `reason` from an operator. The built-in
       `require_reason` defaults (`compose.up`/`down`, `secret.generate`/`copy`, sanoid,
       exec) are gone: an admin is required a reason only where `server.yaml` opts in. A
@@ -261,13 +281,20 @@ longer, so update them soon after the canary checks pass:
       `always` tool).
 - [ ] The `hlctrl:grants` scope is no longer needed: every OAuth operator sees the grant
       tools, and the static token still cannot reach them. Dropping it from the client
-      config is optional cleanup.
+      config is optional cleanup. For dbm, which requests `mcp:read hlctrl:grants` today,
+      the scopes become `mcp:read`: the server requires `mcp:read` by default
+      (`DEFAULT_OAUTH_REQUIRED_SCOPE` in `hlctrl-mcp` `main.rs`, unless
+      `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE(S)` names others) and reads it from Authelia's `scp`
+      array (`oauth-resource-server` `DEFAULT_SCOPE_CLAIMS` is `scope` and `scp`).
 - [ ] No approval-page OIDC client is needed: the `link` gate is not built in this release.
-- [ ] Note the `client_id` of agent-sandbox `dbm`'s client-credentials client, for its
-      `none` gate (1.8).
-- [ ] **Pre-release check, unverified: not yet done.** Confirm that the access token
-      Authelia issues to dbm's client for the client-credentials grant carries a `client_id`
-      (or `azp`) claim equal to the key written under `approval.gate.clients` (1.8).
+- [x] The `client_id` of agent-sandbox `dbm`'s client-credentials client is `dbm-manager`
+      (1.8).
+- [x] **Pre-release check, verified 2026-11-09.** The access token Authelia issues to dbm's
+      client for the client-credentials grant is a JWT (`RS256`, `typ` `at+jwt`) with
+      `client_id: dbm-manager`, `aud` the MCP URL, no `azp`, and its scopes in an `scp`
+      array (no `scope` string). The server reads `client_id` first, so the gate key is
+      `dbm-manager`. The notes below are how it was checked; repeat them only if dbm's
+      Authelia client changes.
       - **Which claim the server reads.** The server takes the client id from the verified
       access token's claims: `client_id` (RFC 9068 section 2.2) first, else `azp`, the
       first of the two that is a non-empty string (`oauth-resource-server` 0.4.0,
@@ -315,8 +342,8 @@ longer, so update them soon after the canary checks pass:
         (`access_token_signed_response_alg`). Authelia's introspection endpoint
         (`/api/oidc/introspection`) shows an opaque token's `client_id` as a diagnostic
         only; it does not make the token acceptable. Interactive operator tokens are
-        already accepted as JWTs; whether dbm's client-credentials token is one is the
-        unverified part.
+        already accepted as JWTs, and dbm's client-credentials token is one (checked
+        2026-11-09).
 
 ## 2. The release
 
@@ -376,25 +403,25 @@ network is refused it; operator sessions are unaffected.
 - [ ] `approval`: how an operator session's calls are approved. An absent section gives the
       defaults; write it out only to change one:
 
-      ```yaml
-      approval:
-        gate:
-          default: auto              # auto | elicitation | approve_tool | link (never none)
-          honours_flag: [claude-code]
-          clients:                   # OAuth client_id -> elicitation | approve_tool | link | none
-            <dbm client_id>: none    # agent-sandbox dbm (1.8, D19)
-          # static_token: none       # the static bearer's gate; it reaches no grant tool, so not dbm's
-          pending_ttl: 5m
-          link_ttl: 10m
-          unavailable:               # a map; a scalar refuses the file
-            dynamic: allow           # allow | refuse
-            always: refuse           # allow | refuse
-          elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
-        tools: {}                    # tool -> always | dynamic | never
-        triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
-                   write_outside_roots: ask, exec_privileged: ask, self_target: ask,
-                   root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
-      ```
+  ```yaml
+  approval:
+    gate:
+      default: auto              # auto | elicitation | approve_tool | link (never none)
+      honours_flag: [claude-code]
+      clients:                   # OAuth client_id -> elicitation | approve_tool | link | none
+        dbm-manager: none        # agent-sandbox dbm (1.8, D19)
+      # static_token: none       # the static bearer's gate; it reaches no grant tool, so not dbm's
+      pending_ttl: 5m
+      link_ttl: 10m
+      unavailable:               # a map; a scalar refuses the file
+        dynamic: allow           # allow | refuse
+        always: refuse           # allow | refuse
+      elicitation_max_lines: 3   # lines the elicitation dialog shows (D20)
+    tools: {}                    # tool -> always | dynamic | never
+    triggers: {new_network: unshared, new_bind: outside_project, elevated: ask,
+               write_outside_roots: ask, exec_privileged: ask, self_target: ask,
+               root_itself: ask, secret_delete: ask, dataset_props: ask, other: ask}
+  ```
 
   - `unavailable.dynamic: allow` runs a call a trigger made ask, in a session where no
     gate can ask (a client with no elicitation outside `honours_flag`, or the static token
@@ -407,13 +434,13 @@ network is refused it; operator sessions are unaffected.
   - A `tools` key naming no tool or a former tool, a scalar `unavailable`,
     `default: none`, or `link_ttl` under `pending_ttl`, refuses the file.
 - [ ] dbm's `none` entry (1.8). Check: a devbox creation mints its grant, and
-      `homelab_audit_list` shows an `approved_upstream (client_id <id>)` row for it.
+      `homelab_audit_list` shows an `approved_upstream (client_id dbm-manager)` row for it.
 - [ ] The headless client id, if made (1.9): `approval.gate.clients: {<id>: none}` for
       trusted automation such as dbm (`approve_tool` would not work for it: headless Claude
       Code denies the flagged call). A headless client that is not trusted gets no entry
       and is decided by `unavailable`.
-- [ ] The pre-release token check of 1.9: the key written for dbm equals the `client_id`
-      (else `azp`) claim of its client-credentials token. **Unverified: not yet done.**
+- [x] The pre-release token check of 1.9: the key written for dbm, `dbm-manager`, equals
+      the `client_id` claim of its client-credentials token (verified 2026-11-09).
 - [ ] The `require_reason` entries decided in 1.8.
 - [ ] Check: `/healthz` stays `ok`, and the server log shows the reload with no parse error.
 
@@ -448,21 +475,28 @@ network is refused it; operator sessions are unaffected.
 - [ ] With a canary only: update each remaining node by the path chosen in 1.6, confirm
       with `hlctrl privileges --status --all-nodes`, repeat 3.3 on each, and restore the
       `update:` sections removed in 1.6 (from now on `policy.sync` succeeds).
-- [ ] Move the retired keys' content where a grant needs it. An admin needs none of it.
+- [ ] Move the retired keys' content where it now belongs. The data locations went into
+      node policy as data roots in 1.5; the rest is per caller. For the admin each
+      remaining item is one approval at its first `up` (then recorded in the baseline);
+      only a tenant grant that must add such an item new sets it as an allowance.
 
-      | Retired node-policy key | Goes to |
-      |---|---|
-      | `exec_into_privileged` | grant rule `exec_privileged: true` (admin: asks, trigger `exec_privileged`) |
-      | `bind.allow`, `bind.profiles`, `bind.global_profiles`, `bind.grants` | grant `compose.binds` (`{source, mode}`), `devices`, `bind_classes`, `secret_mounts`; or `server.yaml` `shared` for a non-elevated item every grant on the node needs |
-      | `bind.classes` | grant `compose.bind_classes` (`gpu`, `host_metrics`, `host_logs`, `docker_state`) |
-      | `bind.write_proxies` | grant `compose.socket_proxy: write` |
-      | `compose.grants."<project>/<service>"` | the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom`, `image` |
-      | `compose.networks` | `server.yaml` `shared.nodes.<node>.networks`, or a grant's `networks` |
+  ```text
+  | Retired node-policy key | Goes to |
+  |---|---|
+  | `exec_into_privileged` | gone. Admin: asks (trigger `exec_privileged`). Tenant: grant rule `exec_privileged: true` |
+  | `bind.allow` (shared data locations) | **node policy data roots**, `roots.<name>: {path, projects: false}` (1.5). Node layout, not a grant: it keeps every bind inside them non-elevated for both roles. Paths that may not nest with an existing root are split or merged (1.5, Appendix A) |
+  | `bind.profiles`, `bind.global_profiles` that name a data location | data roots, as `bind.allow` |
+  | `bind.classes`; `bind.profiles` and `bind.grants` that name specific services, devices or host paths | gone. Admin: one approval each (trigger `elevated`, or `new_bind`/`other` for a non-elevated item). Tenant: only a grant that needs one sets it: `compose.binds` (`{source, mode}`), `bind_classes` (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices`, `secret_mounts` |
+  | `bind.write_proxies` | gone. A write-tier socket proxy is an elevated item: the admin approves it once; a tenant needs `compose.socket_proxy: write` |
+  | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom`, `image` |
+  | `compose.networks` | `server.yaml` `shared.nodes.<node>.networks` (admitted for every tenant, and asked of no admin under `new_network: unshared`), or a grant's `networks` |
 
-      Many of these need no allowance at all: an item an admin `up` recorded in the
-      project's baseline stays usable by the tenant (3.6). Add an allowance for what a
-      tenant must add new, or for an elevated item on a service whose definition the tenant
-      edits.
+  Most of the tenant column needs no allowance at all: an item an admin `up` recorded in
+  the project's baseline stays usable by the tenant (3.6), and a non-elevated item of a
+  running container (a bind inside a data root included) is seeded at the tenant's
+  first run. Add an allowance only for what a tenant must add new, or for an elevated
+  item on a service whose definition the tenant edits.
+  ```
 
 ### 3.5 Grants
 
@@ -499,7 +533,12 @@ run or an approved change.
 - [ ] For each project with privileged or elevated services that a grant will run, run one
       admin `up` before the grant relies on it: `hlctrl compose up <service>` asks nothing,
       while an operator session's `homelab_compose up` asks once for the elevated and other
-      new items. An `up` of an unchanged project recreates nothing.
+      new items. An `up` of an unchanged project recreates nothing. A project a grant does
+      not run needs no such `up`. One more case needs it: the seed records what a
+      container shows, never the project's own network or volume definitions
+      (`baseline/seed.rs`), so a project that defines a non-bridge network (a macvlan, for
+      example) also needs an admin `up` before a grant runs it, or the grant's
+      `network_drivers` allowance.
 - [ ] Check each with `homelab_compose_baseline {service}` (`hlctrl compose-baseline
       <service>`): a recorded record, the elevated items marked.
 
@@ -626,3 +665,140 @@ Both:
   both images, so only the dropped `/root/.ssh` mount (3.1) comes back. Root reads the
   `PUID`-owned files, so nothing is chowned back.
 - **Baseline records** on the nodes are ignored by a 0.3.32 helper and harmless.
+
+## Appendix A. For this deployment
+
+From a read-only audit of the owner's stack on 2026-11-09 (node policies, every compose
+project's rendered config, the dbm token's claims; no secret value read). node6 is dead and
+out of scope.
+
+### Nodes
+
+| Node | OS | Helper | `update:` | Retired keys present |
+|---|---|---|---|---|
+| charlie | Ubuntu | 0.3.32 | yes | `bind:` (`allow`, `classes`, `profiles`, `grants`); `compose.grants` (about 30 service entries) |
+| alpha | Ubuntu | 0.3.32 | yes | `bind:` (`classes` host-logs; profiles docker-socket and homeassistant-serial; `grants`) |
+| delta | NixOS | 0.3.32 | yes | `bind:` (`classes` host-logs; `write_proxies: watchtower/watchtower-socket-proxy`) |
+
+No node sets `exec_into_privileged` or `compose.networks`. Every compose key in use is one
+`compose::keys` knows, so no project is refused `unjudged_key` for a key it uses today.
+
+Roots today: charlie `docker=/fast/docker/data` and `mctest=/scratch/tdarr/test`; alpha
+`docker=/store/docker/data`; delta `docker=/delta/docker/data`. Each node's `fs.allow_paths`
+is the same paths.
+
+### A.1 Node policy rewrite (1.5)
+
+**charlie.** Delete the whole `bind:` section and the whole `compose.grants` section. Add the
+six `bind.allow` paths as data roots. They are the data locations behind about 25 projects'
+binds (plex, jellyfin, every *arr, immich, nextcloud, gitea packages, tdarr, llm models,
+triage, pdf, bambu-studio); left undeclared, every one of those binds is elevated.
+
+```yaml
+roots:
+  docker:    {path: /fast/docker/data, projects: true}   # as today
+  media:     {path: /bulk/media, projects: false}
+  documents: {path: /bulk/documents, projects: false}
+  data:      {path: /bulk/data, projects: false}
+  ingest:    {path: /scratch/ingest, projects: false}
+  ai-models: {path: /scratch/ai/models, projects: false}
+  tdarr:     {path: /scratch/tdarr, projects: false}        # replaces mctest; see below
+```
+
+**`/scratch/tdarr` cannot sit beside the existing `mctest=/scratch/tdarr/test` root.** Roots may
+not nest: `Policy::from_file` refuses any two roots where one is at or beneath the other
+(`PolicyError::RootsOverlap`; the test `overlapping_roots`). Two ways out, depending on what
+`mctest` is (not captured by the audit: check its `projects` flag on charlie):
+
+- **Merge (proposed, when `mctest` is not a projects root):** drop the `mctest` root and
+  declare `tdarr=/scratch/tdarr` as above. Keep `/scratch/tdarr/test` (and its glob) in
+  `fs.allow_paths`: an entry must lie beneath some root (`AllowPathOutsideRoots`), and it
+  now lies beneath `tdarr`, so file-tool access there is unchanged. Only a caller that
+  addresses files by the root name `mctest` changes (to `tdarr` with `rel` `test/...`).
+- **Split (when `mctest` must stay, e.g. it holds compose projects):** keep `mctest` and
+  declare one data root per child of `/scratch/tdarr` other than `test` (list them on charlie).
+  A bind of `/scratch/tdarr` itself then lies outside every root and stays elevated.
+
+`fs.allow_paths`: leave as today. A data root needs no entry for binds; it only scopes the
+file tools. Without one, the file tools read inside a data root (admin) but write nothing
+there for either role (the closed fallthrough, `ops::path_decision`). Add an entry only for a
+subtree the file tools should write. (Left undeclared, the same location would be an
+admin-only absolute path whose writes ask, `write_outside_roots`.)
+
+**alpha.** Delete the whole `bind:` section. No data roots: its `bind:` held classes,
+profiles and grants for specific services, not shared data locations.
+
+**delta.** Delete the whole `bind:` section. No data roots.
+
+On every node: add nothing else (not `compose.pull_budget_secs`) until its new helper runs.
+
+### A.2 `server.yaml` (3.2)
+
+```yaml
+shared:
+  nodes:
+    charlie:  {networks: [net-internet, net-traefik]}
+    alpha: {networks: [net-internet, net-traefik]}
+    delta:  {networks: [net-internet, net-traefik]}
+approval:
+  gate:
+    clients:
+      dbm-manager: none
+```
+
+`net-internet` and `net-traefik` are on every node. charlie's per-project `net-rp-*` networks
+(traefik-owned, internal, joined as external), `net-llm` and its other cross-project
+networks are not shared on purpose: each is granted to the one grant that needs it
+(`networks`), and for the admin each is recorded at the first `up` that uses it.
+
+`dbm-manager` is verified (1.9, 2026-11-09): dbm's client-credentials token is a JWT whose
+`client_id` is `dbm-manager`, which the server reads before `azp` (it has none).
+
+### A.3 Authelia: dbm's scopes
+
+dbm no longer needs `hlctrl:grants`: its scopes become `mcp:read` (today it requests
+`mcp:read hlctrl:grants`). Its token carries scopes in an `scp` array, which the server reads
+by default. Changing it is optional cleanup and can be done any time after the release.
+
+### A.4 Elevated items that will each ask once
+
+These are elevated whatever the roots (`baseline::item::elevated`). For the admin, each is
+listed in the one approval of the first operator-session `up` of its project (or recorded
+unasked by `hlctrl compose up`), then held in the baseline. A tenant never gets them from
+the seed.
+
+- **Binds outside every data location:**
+  - charlie github-runners: `/var/lib/gha-*`;
+  - charlie llm-router: `/llm-router/config`, `/llm-router/models`,
+    `/llm-router/dashboard-data` (at the filesystem root);
+  - charlie and alpha monitoring (alloy): `/var/log/journal:ro`.
+- **The docker socket:**
+  - charlie: common/socket-proxy, traefik/socket-proxy, 3 gitea runners, 9 github-runners,
+    mcp-devbox, watchtower;
+  - alpha: watchtower, traefik/socket-proxy;
+  - delta: traefik/socket-proxy and watchtower/watchtower-socket-proxy.
+
+  A vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`) of
+  the read tier is in scope, not elevated; its tier is read from its environment, which the
+  audit did not record. watchtower-socket-proxy on delta was the node's `write_proxies`
+  entry, so it is write tier and elevated; check the other proxies' tier with
+  `homelab_compose_baseline` (or the `compose.config` report) after the update.
+- **Devices:** charlie `/dev/dri` and `/dev/kfd` on llm, llama-cpp, llm-router and radiance;
+  charlie `/dev/kvm` on github-runners nix-config-1; alpha `/dev/ttyUSB0` on homeassistant.
+- **Capabilities:** `SYS_ADMIN` on charlie changedetection/sockpuppet.
+- Nowhere: `privileged`, host namespaces.
+
+Not elevated, but not seeded either (project network definitions are never seeded): alpha
+homeassistant's macvlan `net-iot` (parent `eth0.5`) and alpha unifi's macvlan `net-default`
+and `net-management` (parents `eth0`, `eth0.3`). Their static `ipv4_address` and fixed
+`mac_address` are known keys. The admin is asked once for each definition at the first
+`up`.
+
+### A.5 Admin `up` before a grant
+
+Run one admin `up` (3.6) of a project **only before a tenant grant relies on it**, and only
+for a project in A.4: one with an elevated item, or (unifi, homeassistant) a project-defined
+macvlan network. A project no grant runs needs nothing: the admin's own first `up` asks
+once and records it. A project whose out-of-scope items are only binds inside the data roots
+and the shared networks needs no admin `up` even for a grant: the tenant's first run seeds
+them from the running containers.
