@@ -38,7 +38,11 @@ serde_yaml_ng = "0.10"
 thiserror    = "2"
 anyhow       = "1"
 clap         = { version = "4",    features = ["derive"] }
-reqwest      = { version = "0.12", features = ["json", "rustls-tls"], default-features = false }
+# `rustls` is reqwest 0.13's rustls feature: the aws-lc-rs provider and the platform
+# certificate verifier (the system trust store, so a runtime image needs ca-certificates).
+# `rustls-no-provider` would need a provider installed in every binary and test.
+# `query`: RequestBuilder::query is a feature since 0.13.
+reqwest      = { version = "0.13", features = ["json", "query", "rustls"], default-features = false }
 sha2         = "0.11"
 hmac         = "0.13"
 # Per-process key for the opaque freshness token of redacted files.
