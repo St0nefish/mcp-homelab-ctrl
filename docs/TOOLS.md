@@ -6062,7 +6062,11 @@ the exact `zfs rename` and warns that the next syncoid run sends
 everything); `verify_common` (the guid check again under the new names);
 `env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
 on the content read); `sanoid` (each section at or under the old name
-removed and set again under the new one, its keys kept); `start` (`up` of
+set under the new one, its keys kept, then the old one removed: a set
+that fails fails the step with the old section intact and a
+`sanoid_section` item saying the new name has no snapshots configured; a
+remove that fails after it leaves the step done, its `not_removed` listing
+the old section, and a `sanoid_section` item naming it); `start` (`up` of
 the services that ran); `rescan` (`host.ref_scan` of the old path: each
 line still naming it is left for you).
 

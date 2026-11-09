@@ -13,7 +13,8 @@
 //! `zfs.rename`; when it fails, the share and the services are put back and
 //! `stop` reads `compensated`); `rename_replica`; `verify_common`;
 //! `env` (`PROJECT_BASE_PATH` in the new `.env`); `sanoid` (each section
-//! at or under the old name moved, keys kept); `start` (`up` of the services
+//! at or under the old name moved, keys kept: set under the new name, then
+//! removed under the old); `start` (`up` of the services
 //! that ran); `rescan` (what still names the old path, for the owner).
 //! Every other dependent is left for the owner too: nothing outside the
 //! dataset, its replica, `.env` and the sanoid sections is rewritten.
@@ -442,8 +443,14 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
         .await;
     }
     run.step("env", async { rewrite_env(ctx, &p).await }).await;
-    run.step("sanoid", async { move_sanoid(ctx, &p).await })
-        .await;
+    let mut sanoid_left = Vec::new();
+    run.step("sanoid", async {
+        move_sanoid(ctx, &p, &mut sanoid_left).await
+    })
+    .await;
+    for l in sanoid_left {
+        run.left(l);
+    }
     run.step("start", async {
         if p.running.is_empty() {
             return Ok(StepEnd::Skipped("nothing was running".into()));
@@ -612,8 +619,20 @@ async fn rewrite_env(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
     Ok(StepEnd::Done(json!({"path": resolved.path})))
 }
 
-/// Each sanoid section at or under the old name, moved with its keys.
-async fn move_sanoid(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> {
+/// Each sanoid section at or under the old name, moved with its keys: the
+/// new section built (and so validated) first, set, and only then the old
+/// one removed, so a failure never leaves the dataset without one. Sections
+/// of the two names coexist for a moment; they name different datasets.
+///
+/// A set that fails fails the step with the old section intact, and `left`
+/// says the new name has no snapshots configured. A remove that fails after
+/// its set does not: the new section holds, and `left` names the old one
+/// to remove.
+async fn move_sanoid(
+    ctx: &LifecycleCtx<'_>,
+    p: &RenamePlan,
+    left: &mut Vec<LeftItem>,
+) -> Result<StepEnd> {
     let node = p.req.node.as_str();
     let names = scan::sanoid_sections(ctx, node, &p.from.to_string()).await?;
     if names.is_empty() {
@@ -622,6 +641,7 @@ async fn move_sanoid(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
     let zfs = ctx.zfs(node, Lifecycle::Rename.op()).await?;
     let from = p.from.to_string();
     let mut moved = Vec::new();
+    let mut stale = Vec::new();
     for name in names {
         let new_name = format!("{}{}", p.to, &name[from.len()..]);
         let old = Dataset::parse(&name).map_err(|e| invalid(e.to_string()))?;
@@ -639,18 +659,54 @@ async fn move_sanoid(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
         let flag = |k: &str| val(k).map(|v| matches!(v.as_str(), "yes" | "1" | "true"));
         let templates: Option<Vec<String>> =
             val("use_template").map(|v| v.split(',').map(|t| t.trim().to_string()).collect());
-        let removed = zfs.sanoid_remove(&old, &got.sha256.to_string()).await?;
-        let set = crate::fs::sanoid::SetRequest::parse(
+        let not_set = |left: &mut Vec<LeftItem>| {
+            left.push(LeftItem::new(
+                "sanoid_section",
+                node,
+                format!(
+                    "snapshots are not configured for {new_name}: set its section \
+                     (homelab_sanoid_set, the keys of [{name}]), then remove [{name}]"
+                ),
+                "the rename could not set the new sanoid section; the old one is kept",
+            ));
+        };
+        let set = match crate::fs::sanoid::SetRequest::parse(
             &new,
-            &removed.sha256_after.to_string(),
+            &got.sha256.to_string(),
             templates.as_deref(),
             flag("autosnap"),
             flag("autoprune"),
             val("recursive").as_deref(),
             flag("process_children_only"),
-        )?;
-        zfs.sanoid_set(&set).await?;
+        ) {
+            Ok(set) => set,
+            Err(e) => {
+                not_set(left);
+                return Err(e);
+            }
+        };
+        let after = match zfs.sanoid_set(&set).await {
+            Ok(r) => r.sha256_after,
+            Err(e) => {
+                not_set(left);
+                return Err(e);
+            }
+        };
+        if let Err(e) = zfs.sanoid_remove(&old, &after.to_string()).await {
+            left.push(LeftItem::new(
+                "sanoid_section",
+                node,
+                format!("remove [{name}] from sanoid.conf (homelab_sanoid_remove): {e}"),
+                "the rename set the new section but could not remove the old one, which names \
+                 a dataset that no longer exists",
+            ));
+            stale.push(name.clone());
+        }
         moved.push(json!({"from": name, "to": new_name}));
     }
-    Ok(StepEnd::Done(json!({"moved": moved})))
+    let mut detail = json!({"moved": moved});
+    if !stale.is_empty() {
+        detail["not_removed"] = json!(stale);
+    }
+    Ok(StepEnd::Done(detail))
 }

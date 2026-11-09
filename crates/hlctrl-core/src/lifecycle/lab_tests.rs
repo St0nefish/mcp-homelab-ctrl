@@ -433,6 +433,76 @@ async fn a_rename_moves_dataset_replica_env_and_sanoid_and_lists_what_it_left() 
     assert!(asked[0].destructive);
 }
 
+/// The sanoid move sets the new section before it removes the old one: a
+/// set that fails fails the step with the old section intact and says the
+/// new name has no snapshots configured.
+#[tokio::test]
+async fn a_failed_sanoid_set_keeps_the_old_section() {
+    let Some(t) = T::new() else { return };
+    t.lab
+        .h
+        .on::<hlctrl_priv::proto::sanoid_ops::SanoidSet, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::Internal,
+                "sanoid.conf is read-only (test)",
+            ))
+        });
+    let e = super::rename::rename(&t.ctx(), rename_req())
+        .await
+        .unwrap_err();
+    let (j, _) = partial(e);
+    assert_eq!(
+        j.step("sanoid").map(|s| s.status),
+        Some(Failed),
+        "{}",
+        j.render()
+    );
+    let sanoid: Vec<String> = t.lab.st().sanoid.keys().cloned().collect();
+    assert_eq!(sanoid, vec!["tank/apps/media".to_string()]);
+    assert!(
+        j.left_for_you
+            .iter()
+            .any(|l| l.kind == "sanoid_section"
+                && l.what.contains("not configured for tank/apps/films")),
+        "{:?}",
+        j.left_for_you
+    );
+}
+
+/// A remove that fails after the set leaves both sections, the step done
+/// (the new name is snapshotted), and the old section listed for removal.
+#[tokio::test]
+async fn a_failed_sanoid_remove_after_the_set_is_left_for_the_owner() {
+    let Some(t) = T::new() else { return };
+    t.lab
+        .h
+        .on::<hlctrl_priv::proto::sanoid_ops::SanoidRemove, _>(|_| {
+            Err(HelperError::new(
+                ErrorKind::Internal,
+                "sanoid.conf is busy (test)",
+            ))
+        });
+    let j = super::rename::rename(&t.ctx(), rename_req()).await.unwrap();
+    assert_eq!(
+        j.step("sanoid").map(|s| s.status),
+        Some(Done),
+        "{}",
+        j.render()
+    );
+    let sanoid: Vec<String> = t.lab.st().sanoid.keys().cloned().collect();
+    assert_eq!(
+        sanoid,
+        vec!["tank/apps/films".to_string(), "tank/apps/media".to_string()]
+    );
+    assert!(
+        j.left_for_you
+            .iter()
+            .any(|l| l.kind == "sanoid_section" && l.what.starts_with("remove [tank/apps/media]")),
+        "{:?}",
+        j.left_for_you
+    );
+}
+
 /// A project compose does not render keeps the `name:` its file sets: the
 /// rename reads it from the file as written, starts the services under it,
 /// and says the render failed.
