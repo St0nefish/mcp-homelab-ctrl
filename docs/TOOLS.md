@@ -284,10 +284,23 @@ and disagree resolve to `required`.
     `rebuild`. The render comes from `compose.config` with the caller's role;
     the helper reports the raw compose files (each with its
     `${PROJECT_BASE_PATH}`) and the render (`ConfigReport.standards`). Each
-    finding is `{ "rule", "severity" ("error" | "warning"), "service"?,
-    "file"?, "line"?, "quote"?, "message", "fix", "excepted"? }`; `rule` is a
-    stable `standards:<name>` id; `excepted` is the reason of the
-    `standards.exceptions` entry that covers it (it never refuses). Per
+    finding is `{ "rule", "severity" ("error" | "warning"), "kind" ("file" |
+    "drift"), "service"?, "file"?, "line"?, "quote"?, "message", "fix",
+    "excepted"? }`; `rule` is a stable `standards:<name>` id; `excepted` is
+    the reason of the `standards.exceptions` entry that covers it (it never
+    refuses). A `standards:gw_priority` or `standards:gw_priority_label`
+    finding also carries `network`, `expected`?, `source` (`label` |
+    `derived`), `actual`? (what the file sets, or the live endpoint for
+    `drift`), `container`? (`drift` only) and `yaml`? (the exact line to add
+    under the attachment, indented, or the service's `networks:` block
+    converted from the list form to the map form). The expected value is the
+    network's label (`standards.gw_priority_label`), read from the live
+    network (`ConfigReport.standards.networks`) or, for a network that does
+    not exist yet, from its declaration (this project's, or its owner
+    project's render, read by the server as the admin); else `-1` derived
+    for a non-internal bridge; internal and non-bridge networks are not
+    checked. `drift` findings come only from `homelab_compose_standards` and
+    never refuse. Per
     caller: a **grant** is refused when a finding of severity `error` is not
     excepted: `denied` with `data.rule: "standards"`, `data.node`,
     `data.project` and `data.findings`, a hint per rule, and nothing written
@@ -1388,7 +1401,7 @@ Never `docker exec`.
   "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
   "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
-  "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
+  "rw" }], "networks": [{ "name", "ip", "aliases", "gw_priority"? }], "labels": {
   "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked", "redactions"? }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
   `env` is in docker's order, each entry split at its first `=`. Each list
@@ -2913,7 +2926,15 @@ behave, and what each refusal means. The text is
   verbatim. With it: `section` is the slug as the document spells it, and
   `content` that section's body without its `##` heading and surrounding
   blank lines, ending in one newline. `sections` lists every slug in document
-  order either way.
+  order either way. While the compose standards are on, the whole document
+  and section `standards` end with a live part the server reads from each
+  helper node (`docker.networks`, asked as the admin whoever calls): a
+  `### gw_priority per network (live)` table per node, and the same rows in
+  `gw_priority`: `{ "<node>": [{ "network", "driver", "internal",
+  "expected"?, "source"?, "note"? }] }`. An operator sees every network; a
+  grant only those that expect a value. A node that could not be read says
+  so in the text. The CLI (`hlctrl usage`) adds the same part for the admin
+  when its configuration, config clone and inventory can be read.
 - **Errors:** `invalid_input` for an unknown section; the message names the
   valid slugs.
 - **CLI.** `hlctrl usage [--section <slug>]`: the same core function
@@ -4103,7 +4124,14 @@ Checks compose projects against the homelab compose standards (§Conventions,
   profile enabled) with the caller's role, then checked
   (`hlctrl_core::standards::project_report`).
 - **Returns:** `{ "enabled", "projects": [{ "node", "project", "checked"?,
-  "findings"?, "summary"? }], "errors": [{ "node", "project"?, "error" }] }`.
+  "findings"?, "summary"?, "drift_error"? }], "errors": [{ "node",
+  "project"?, "error" }] }`. Besides the file findings, each running
+  container whose live endpoint `GwPriority` on a network differs from what
+  the network expects is a finding of kind `drift` (`container`, `network`,
+  `expected`, `actual`, `source`; read with `docker.container_detail` for
+  the caller's role, `hlctrl_core::standards::drift::gw_priority_drift`);
+  `drift_error` says why the containers could not be read. An engine older
+  than 28 reports no `GwPriority`, and its endpoints are not judged.
   `checked`, `findings` and `summary` are absent while the standards are off
   (`enabled: false`, and then nothing is asked of any node when no `service`
   is named). A project that does not render, or a node that could not be

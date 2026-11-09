@@ -519,7 +519,15 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
         R::EgressOwner => {
             "Declare an egress network `external: true`; only its configured owner project              declares it."
         }
-        R::EgressAttach => "Attach to an egress network in mapping form with `gw_priority: -1`.",
+        R::GwPriority => {
+            "Give the attachment the `gw_priority` its network expects (the network's label, \
+             else -1 for a non-internal bridge), in the map form: `<network>:` then an \
+             indented `gw_priority: <value>`; recreate the container for a drift finding."
+        }
+        R::GwPriorityLabel => {
+            "Set the network's gw_priority label to an integer where the network is declared \
+             (its owner project), then recreate the network."
+        }
         R::RpLabel => {
             "Give every `traefik.enable=true` service the label              `traefik.docker.network=net-rp-<slug>`."
         }

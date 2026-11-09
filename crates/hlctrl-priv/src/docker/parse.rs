@@ -14,7 +14,8 @@ use super::args::{ContainerId, NetworkName, VolumeName};
 use crate::proto::docker_ops::{
     ComposePsRow, ContainerDetail, ContainerInspect, ContainerRow, DETAIL_HEALTH_LOG_MAX,
     DETAIL_LIST_MAX, DETAIL_VALUE_MAX, DetailHealth, DetailMount, DetailNetwork, DetailState,
-    DfResult, DfRow, EnvVar, HealthProbe, ImageInspect, ImagePruneResult, ImageRow,
+    DfResult, DfRow, EnvVar, HealthProbe, ImageInspect, ImagePruneResult, ImageRow, NetworkMember,
+    NetworkRow, WellKnownLabel,
 };
 
 /// `docker ps --format`: one JSON object per container. `.Labels` is a
@@ -662,6 +663,9 @@ struct NetworkLine {
     ip: String,
     #[serde(rename = "Aliases", default)]
     aliases: Option<Vec<String>>,
+    /// Docker Engine 28 and newer.
+    #[serde(rename = "GwPriority", default)]
+    gw_priority: Option<i64>,
 }
 
 #[derive(Deserialize)]
@@ -768,6 +772,7 @@ pub fn container_detail(bytes: &[u8]) -> Result<ContainerDetail, ParseError> {
             let aliases = n.aliases.unwrap_or_default();
             aliases_over |= aliases.len() > DETAIL_LIST_MAX;
             DetailNetwork {
+                gw_priority: n.gw_priority,
                 name: bound(name),
                 ip: bound(n.ip),
                 aliases: aliases
@@ -1234,6 +1239,152 @@ pub fn network_inspect(bytes: &[u8]) -> Result<Vec<NetworkInfo>, ParseError> {
     json_lines("docker network inspect", bytes)
 }
 
+/// `docker network inspect --format` for `docker.networks`: what a network
+/// is and who is attached. Every field is one the network inspect struct
+/// always has.
+pub const NETWORKS_FORMAT: &str = concat!(
+    r#"{"name":{{json .Name}},"id":{{json .Id}},"driver":{{json .Driver}},"#,
+    r#""internal":{{json .Internal}},"ipam":{{json .IPAM.Config}},"#,
+    r#""labels":{{json .Labels}},"containers":{{json .Containers}}}"#
+);
+
+/// `docker ps --format` for `docker.container_labels`: id, names, and each
+/// [`WellKnownLabel`] fetched on its own with `.Label` (a fixed set; no
+/// other label is read).
+pub const LABELS_FORMAT: &str = concat!(
+    r#"{"id":{{json .ID}},"names":{{json .Names}},"#,
+    r#""traefik_enable":{{json (.Label "traefik.enable")}},"#,
+    r#""traefik_docker_network":{{json (.Label "traefik.docker.network")}},"#,
+    r#""compose_project":{{json (.Label "com.docker.compose.project")}},"#,
+    r#""compose_service":{{json (.Label "com.docker.compose.service")}},"#,
+    r#""compose_config_hash":{{json (.Label "com.docker.compose.config-hash")}}}"#
+);
+
+#[derive(Deserialize)]
+struct EndpointLine {
+    #[serde(rename = "Name", default)]
+    name: String,
+    #[serde(rename = "IPv4Address", default)]
+    ipv4: String,
+}
+
+#[derive(Deserialize)]
+struct NetworksLine {
+    name: String,
+    id: String,
+    driver: String,
+    internal: bool,
+    #[serde(default)]
+    ipam: Option<Vec<IpamConfigLine>>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    containers: Option<BTreeMap<String, EndpointLine>>,
+}
+
+/// Parse `docker network inspect --format NETWORKS_FORMAT`: one row per
+/// network, its members sorted by container name and cut at
+/// `members_max`.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn networks(bytes: &[u8], members_max: usize) -> Result<Vec<NetworkRow>, ParseError> {
+    let lines: Vec<NetworksLine> = json_lines("docker network inspect", bytes)?;
+    Ok(lines
+        .into_iter()
+        .map(|l| {
+            let mut members: Vec<NetworkMember> = l
+                .containers
+                .unwrap_or_default()
+                .into_values()
+                .map(|e| NetworkMember {
+                    container: e.name.strip_prefix('/').unwrap_or(&e.name).to_string(),
+                    ipv4: non_empty(e.ipv4),
+                })
+                .collect();
+            members.sort_by(|a, b| a.container.cmp(&b.container));
+            let members_truncated = members.len() > members_max;
+            members.truncate(members_max);
+            NetworkRow {
+                name: l.name,
+                id: l.id,
+                driver: l.driver,
+                internal: l.internal,
+                subnets: l
+                    .ipam
+                    .unwrap_or_default()
+                    .into_iter()
+                    .filter_map(|c| non_empty(c.subnet))
+                    .collect(),
+                labels: l.labels.unwrap_or_default(),
+                members,
+                members_truncated,
+            }
+        })
+        .collect())
+}
+
+#[derive(Deserialize)]
+struct LabelsLine {
+    id: String,
+    names: String,
+    traefik_enable: String,
+    traefik_docker_network: String,
+    compose_project: String,
+    compose_service: String,
+    compose_config_hash: String,
+}
+
+/// One container as [`LABELS_FORMAT`] renders it: every
+/// [`WellKnownLabel`] it carries (an empty value is absent).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LabelsEntry {
+    pub id: ContainerId,
+    /// The first of `.Names`.
+    pub name: String,
+    pub labels: BTreeMap<WellKnownLabel, String>,
+}
+
+/// Parse `docker ps --format LABELS_FORMAT`.
+///
+/// # Errors
+///
+/// [`ParseError`] for a row that is not the template's JSON, or an id that
+/// is not 64 hex characters.
+pub fn container_labels(bytes: &[u8]) -> Result<Vec<LabelsEntry>, ParseError> {
+    let lines: Vec<LabelsLine> = json_lines("docker ps", bytes)?;
+    lines
+        .into_iter()
+        .enumerate()
+        .map(|(i, l)| {
+            let id = ContainerId::parse(&l.id).ok_or_else(|| ParseError {
+                what: "docker ps",
+                line: i + 1,
+                detail: "id is not 64 lowercase hex characters".into(),
+            })?;
+            let labels = [
+                (WellKnownLabel::TraefikEnable, l.traefik_enable),
+                (
+                    WellKnownLabel::TraefikDockerNetwork,
+                    l.traefik_docker_network,
+                ),
+                (WellKnownLabel::ComposeProject, l.compose_project),
+                (WellKnownLabel::ComposeService, l.compose_service),
+                (WellKnownLabel::ComposeConfigHash, l.compose_config_hash),
+            ]
+            .into_iter()
+            .filter(|(_, v)| !v.is_empty())
+            .collect();
+            Ok(LabelsEntry {
+                id,
+                name: l.names.split(',').next().unwrap_or_default().to_string(),
+                labels,
+            })
+        })
+        .collect()
+}
+
 #[derive(Deserialize)]
 struct ComposePsLine {
     #[serde(rename = "Name")]
@@ -1692,7 +1843,7 @@ mod tests {
                 &state,
                 r#"["DB_PASSWORD=s3cret","URL=a=b","BARE"," SPACE =x "]"#,
                 r#"[{"Type":"bind","Source":"/srv/web","Destination":"/data","RW":false},{"Type":"volume","Name":"v","Source":"/var/lib/docker/volumes/v/_data","Destination":"/v"}]"#,
-                r#"{"front":{"IPAddress":"172.18.0.2","Aliases":["web","web-1"]},"back":{"IPAddress":"","Aliases":null}}"#,
+                r#"{"front":{"IPAddress":"172.18.0.2","Aliases":["web","web-1"],"GwPriority":-1},"back":{"IPAddress":"","Aliases":null}}"#,
             )
             .as_bytes(),
         )
@@ -1726,6 +1877,8 @@ mod tests {
             .map(|n| (n.name.as_str(), n.ip.as_str(), n.aliases.len()))
             .collect();
         assert_eq!(nets, [("back", "", 0), ("front", "172.18.0.2", 2)]);
+        let prio: Vec<Option<i64>> = d.networks.iter().map(|n| n.gw_priority).collect();
+        assert_eq!(prio, [None, Some(-1)], "an older engine reports none");
         assert!(!d.truncated);
     }
 

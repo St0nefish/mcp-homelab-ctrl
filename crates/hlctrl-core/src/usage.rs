@@ -24,6 +24,52 @@ pub struct UsageDoc {
     pub content: String,
     /// Every section slug, in document order.
     pub sections: Vec<String>,
+    /// The live part of section `standards`: per node, every network and
+    /// the `gw_priority` attachments to it must carry, with its source
+    /// ([`with_gw_tables`]). Empty for the compiled-in text alone.
+    #[serde(skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub gw_priority: std::collections::BTreeMap<String, Vec<crate::standards::gw::GwRow>>,
+}
+
+/// The section the live `gw_priority` table belongs to.
+pub const GW_SECTION: &str = "standards";
+
+/// Whether `doc` shows section [`GW_SECTION`] (the whole document, or that
+/// section).
+pub fn shows_gw_section(doc: &UsageDoc) -> bool {
+    doc.section
+        .as_deref()
+        .is_none_or(|s| s.eq_ignore_ascii_case(GW_SECTION))
+}
+
+/// `doc` with the live per-node `gw_priority` table appended to its text
+/// (and in [`UsageDoc::gw_priority`]), when it shows section
+/// [`GW_SECTION`]. `tables` holds each node's rows, or why they could not
+/// be read; the compiled-in rules stay as they are.
+pub fn with_gw_tables(
+    mut doc: UsageDoc,
+    tables: std::collections::BTreeMap<String, Result<Vec<crate::standards::gw::GwRow>, String>>,
+) -> UsageDoc {
+    if !shows_gw_section(&doc) || tables.is_empty() {
+        return doc;
+    }
+    let mut text = String::from(
+        "\n### gw_priority per network (live)\n\nWhat an attachment to each network must \
+         carry, read from the node now: `label` is the network's own label, `derived` the -1 \
+         an unlabelled non-internal bridge network expects.\n\n",
+    );
+    for (node, rows) in tables {
+        match rows {
+            Ok(rows) => {
+                text.push_str(&crate::standards::gw::table_markdown(&node, &rows));
+                doc.gw_priority.insert(node, rows);
+            }
+            Err(why) => text.push_str(&format!("#### {node}\n\nnot read: {why}\n")),
+        }
+        text.push('\n');
+    }
+    doc.content.push_str(&text);
+    doc
 }
 
 /// One `## <slug>` section of a document.
@@ -130,6 +176,7 @@ fn usage_of(doc: &str, section: Option<&str>) -> Result<UsageDoc, HlError> {
             section: None,
             content: doc.to_string(),
             sections,
+            gw_priority: Default::default(),
         });
     };
     match split
@@ -141,6 +188,7 @@ fn usage_of(doc: &str, section: Option<&str>) -> Result<UsageDoc, HlError> {
             section: Some(s.slug.to_string()),
             content: format!("{}\n", s.body),
             sections,
+            gw_priority: Default::default(),
         }),
         None => Err(HlError::InvalidInput {
             message: format!(
@@ -154,6 +202,43 @@ fn usage_of(doc: &str, section: Option<&str>) -> Result<UsageDoc, HlError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_gw_table_joins_the_standards_section_only() {
+        use crate::standards::gw::{GwRow, GwSource};
+        let row = GwRow {
+            network: "net-internet".into(),
+            driver: "bridge".into(),
+            internal: false,
+            expected: Some(-1),
+            source: Some(GwSource::Label),
+            note: None,
+        };
+        let tables = || {
+            [
+                ("charlie".to_string(), Ok(vec![row.clone()])),
+                ("delta".to_string(), Err("helper too old".to_string())),
+            ]
+            .into()
+        };
+        let doc = with_gw_tables(usage(Some("STANDARDS")).unwrap(), tables());
+        assert!(
+            doc.content
+                .contains("| `net-internet` | bridge | false | -1 | label |"),
+            "{}",
+            doc.content
+        );
+        assert!(
+            doc.content
+                .contains("#### delta\n\nnot read: helper too old")
+        );
+        assert_eq!(doc.gw_priority["charlie"], std::slice::from_ref(&row));
+        let whole = with_gw_tables(usage(None).unwrap(), tables());
+        assert!(whole.content.contains("### gw_priority per network (live)"));
+        let other = with_gw_tables(usage(Some("secrets")).unwrap(), tables());
+        assert!(!other.content.contains("gw_priority per network"));
+        assert!(other.gw_priority.is_empty());
+    }
 
     /// The `## ` heading lines of `doc` outside fences, found independently
     /// of [`split_sections`]'s bookkeeping.

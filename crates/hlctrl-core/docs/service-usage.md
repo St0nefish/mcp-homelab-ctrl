@@ -845,8 +845,24 @@ Each rule, with the right form:
       external: true
   ```
 
-- `standards:egress_attach` (error): a service on an egress network attaches in mapping
-  form with `gw_priority: -1`, so its peers resolve on the internal network first:
+- `standards:gw_priority` (error), `standards:gw_priority_label` (warning): every
+  attachment to a network that expects a `gw_priority` carries exactly that value
+  (`services.<svc>.networks.<net>.gw_priority`, Docker Engine 28 and newer), so peers
+  resolve on the internal network first and the default route stays on the egress one.
+  The expected value comes from the network, never from the caller:
+  - **`label`:** the network's own label (the server's `standards.gw_priority_label`; this
+    homelab uses `com.example.gw-priority: "-1"`), read from the live network, or from
+    the compose file that declares it when it does not exist yet. A value that is not an
+    integer is a `gw_priority_label` warning on the network.
+  - **`derived`:** an unlabelled non-internal `bridge` network expects `-1`. Labelling the
+    network makes it explicit.
+  - **Not checked:** internal networks, and other drivers (macvlan, ipvlan, host, none,
+    overlay).
+
+  Each finding names the service, the network, the `expected` value and its `source`, and
+  carries `yaml`: the exact line to add under the attachment, or, for the list form
+  `networks: [a, b]` (which cannot carry it), the whole `networks:` block in the map form.
+  The table below lists, per node, every network and what it expects.
 
   ```yaml
       networks:
@@ -854,6 +870,10 @@ Each rule, with the right form:
         net-internet:
           gw_priority: -1
   ```
+
+  In `homelab_compose_standards`, a running container whose live endpoint `GwPriority`
+  differs is a finding of kind `drift` (it never refuses): set the value in the file and
+  recreate the container with `up`.
 
 - `standards:rp_label`, `standards:rp_join`, `standards:rp_unrouted`, `standards:rp_slug`,
   `standards:net_traefik` (errors): a `traefik.enable=true` service has the label

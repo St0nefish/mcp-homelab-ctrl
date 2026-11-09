@@ -25,6 +25,8 @@
 //! numbers), [`rules`] (the checks).
 
 pub mod config;
+pub mod drift;
+pub mod gw;
 pub mod rules;
 pub mod yaml;
 
@@ -37,6 +39,7 @@ pub use config::{
     Cidr, Exception, NodeDatasets, NodeStandards, Replica, SectionError, StandardsConfig,
     TRAEFIK_SERVICE,
 };
+pub use gw::{GwPolicy, GwSource, expected_gw_priority};
 
 use crate::error::{ErrorData, HlError};
 use crate::files::validate::RenderCheck;
@@ -80,9 +83,13 @@ pub enum Rule {
     /// An egress network declared (not `external`) by a project other than
     /// its configured owner.
     EgressOwner,
-    /// A service on an egress network not attached in mapping form with
-    /// `gw_priority: -1`.
-    EgressAttach,
+    /// An attachment to a network that expects a `gw_priority`
+    /// ([`gw::expected_gw_priority`]: its label, or `-1` derived for a
+    /// non-internal bridge) without it, or with another value; as a drift
+    /// finding, a running container whose live endpoint differs.
+    GwPriority,
+    /// A network's `gw_priority` label whose value is not an integer.
+    GwPriorityLabel,
     /// A `traefik.enable=true` service without a valid
     /// `traefik.docker.network=net-rp-<slug>` label.
     RpLabel,
@@ -135,7 +142,8 @@ impl Rule {
         Rule::NetworkDefault,
         Rule::NetworkInternal,
         Rule::EgressOwner,
-        Rule::EgressAttach,
+        Rule::GwPriority,
+        Rule::GwPriorityLabel,
         Rule::RpLabel,
         Rule::RpJoin,
         Rule::RpUnrouted,
@@ -161,7 +169,8 @@ impl Rule {
             Rule::NetworkDefault => "standards:network_default",
             Rule::NetworkInternal => "standards:network_internal",
             Rule::EgressOwner => "standards:egress_owner",
-            Rule::EgressAttach => "standards:egress_attach",
+            Rule::GwPriority => "standards:gw_priority",
+            Rule::GwPriorityLabel => "standards:gw_priority_label",
             Rule::RpLabel => "standards:rp_label",
             Rule::RpJoin => "standards:rp_join",
             Rule::RpUnrouted => "standards:rp_unrouted",
@@ -185,7 +194,9 @@ impl Rule {
     /// The rule's severity for a tenant.
     pub const fn severity(self) -> Severity {
         match self {
-            Rule::AddressComment | Rule::ImageVersionPin => Severity::Warning,
+            Rule::AddressComment | Rule::ImageVersionPin | Rule::GwPriorityLabel => {
+                Severity::Warning
+            }
             _ => Severity::Error,
         }
     }
@@ -223,12 +234,54 @@ pub struct Finding {
     /// never refuses.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub excepted: Option<String>,
+    /// `file`: found in the compose files. `drift`: a running container
+    /// differs from what is expected (only the standards report reads
+    /// containers; drift never refuses).
+    pub kind: FindingKind,
+    /// The `gw_priority` facts of a [`Rule::GwPriority`] or
+    /// [`Rule::GwPriorityLabel`] finding.
+    #[serde(flatten)]
+    pub gw: Option<GwDetail>,
+}
+
+/// What a finding was found in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FindingKind {
+    #[default]
+    File,
+    Drift,
+}
+
+/// The `gw_priority` facts of a finding.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct GwDetail {
+    /// The network's docker name.
+    pub network: String,
+    /// What attachments to it must carry; absent for a bad label.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub expected: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub source: Option<gw::GwSource>,
+    /// The value the compose file sets (`file`) or the live endpoint has
+    /// (`drift`); absent when none is set.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub actual: Option<i64>,
+    /// A drift finding's container.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub container: Option<String>,
+    /// The YAML to add, exactly as it goes in the file (indented), or the
+    /// attachment list converted to the map form that can carry it.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub yaml: Option<String>,
 }
 
 impl Finding {
     /// Whether it refuses a tenant: an error no exception covers.
     pub fn refuses_tenant(&self) -> bool {
-        self.severity == Severity::Error && self.excepted.is_none()
+        self.kind == FindingKind::File
+            && self.severity == Severity::Error
+            && self.excepted.is_none()
     }
 
     /// The finding on one line, for a terminal or a log.
@@ -256,6 +309,10 @@ pub struct StandardsReport {
     pub findings: Vec<Finding>,
     /// One line: the counts, or why nothing was checked.
     pub summary: String,
+    /// Why the running containers could not be read for drift, when they
+    /// could not (the report's own read; its file findings stand).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub drift_error: Option<String>,
 }
 
 impl StandardsReport {
@@ -265,6 +322,7 @@ impl StandardsReport {
             checked: true,
             findings,
             summary,
+            drift_error: None,
         }
     }
 
@@ -275,6 +333,7 @@ impl StandardsReport {
             summary: "compose standards not checked: the node's helper does not report the \
                       project's compose sources; update it with homelab_helper_update"
                 .into(),
+            drift_error: None,
         }
     }
 
@@ -289,14 +348,25 @@ pub fn summary(findings: &[Finding]) -> String {
     if findings.is_empty() {
         return "compose standards: no findings".into();
     }
-    let excepted = findings.iter().filter(|f| f.excepted.is_some()).count();
+    let drift = findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::Drift)
+        .count();
+    let excepted = findings
+        .iter()
+        .filter(|f| f.kind == FindingKind::File && f.excepted.is_some())
+        .count();
     let errors = findings.iter().filter(|f| f.refuses_tenant()).count();
-    let warnings = findings.len() - excepted - errors;
-    format!(
+    let warnings = findings.len() - drift - excepted - errors;
+    let mut out = format!(
         "compose standards: {} finding(s): {errors} error(s) a tenant would be refused for, \
          {warnings} warning(s), {excepted} excepted",
         findings.len()
-    )
+    );
+    if drift > 0 {
+        out.push_str(&format!(", {drift} drift"));
+    }
+    out
 }
 
 /// Where a check runs: the node and project the findings are for.
@@ -385,18 +455,38 @@ pub async fn project_report(
     project: &hlctrl_priv::proto::types::ProjectName,
     role: hlctrl_priv::proto::role::Role,
 ) -> Result<Option<StandardsReport>, HlError> {
-    if !cfg.is_some_and(|c| c.enabled) {
+    let Some(c) = cfg.filter(|c| c.enabled) else {
         return Ok(None);
-    }
-    let check_ = crate::files::validate::dry_run(runner, host, user, project, role, None).await?;
-    Ok(report(
+    };
+    let mut check_ =
+        crate::files::validate::dry_run(runner, host, user, project, role.clone(), None).await?;
+    drift::complete_networks(runner, c, node, host, user, project.as_str(), &mut check_).await;
+    let Some(mut r) = report(
         cfg,
         Target {
             node,
             project: project.as_str(),
         },
         &check_,
-    ))
+    ) else {
+        return Ok(None);
+    };
+    if r.checked {
+        let networks = check_
+            .standards
+            .as_ref()
+            .map(|s| s.networks.clone())
+            .unwrap_or_default();
+        match drift::gw_priority_drift(runner, c, &networks, host, user, project, role).await {
+            Ok(found) if !found.is_empty() => {
+                r.findings.extend(found);
+                r.summary = summary(&r.findings);
+            }
+            Ok(_) => {}
+            Err(e) => r.drift_error = Some(e.to_string()),
+        }
+    }
+    Ok(Some(r))
 }
 
 /// At most this many findings are shown in an approval prompt.

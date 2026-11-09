@@ -1364,6 +1364,70 @@ impl PrivClient {
     }
 }
 
+/// The project-lifecycle reads and writes (`docker.networks`,
+/// `docker.volumes`, `docker.container_labels`, ...): one typed method per
+/// op, each a plain [`call`](PrivClient::call).
+impl PrivClient {
+    /// `docker.networks`: every network of the node with its members. The
+    /// admin's; the helper refuses a tenant `role` (`tenant_scope`).
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call).
+    pub async fn docker_networks(
+        &self,
+        role: &Role,
+    ) -> Result<proto::docker_ops::NetworksResult, HlError> {
+        self.call::<proto::docker_ops::DockerNetworks>(&proto::docker_ops::RoleParams {
+            role: role.clone(),
+        })
+        .await
+    }
+
+    /// `docker.volumes`: the volumes compose created for `project`.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (`tenant_scope`) for a tenant
+    /// outside `project`.
+    pub async fn docker_volumes(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+    ) -> Result<proto::docker_ops::VolumesResult, HlError> {
+        self.call::<proto::docker_ops::DockerVolumes>(&proto::docker_ops::VolumesParams {
+            project: project.clone(),
+            role: role.clone(),
+        })
+        .await
+    }
+
+    /// `docker.container_labels`: the values of `keys` on each container
+    /// (running only unless `include_stopped`), of `project` alone when
+    /// given. A tenant must name a project of its own.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (`tenant_scope`).
+    pub async fn docker_container_labels(
+        &self,
+        keys: proto::docker_ops::LabelKeys,
+        project: Option<&ProjectName>,
+        include_stopped: bool,
+        role: &Role,
+    ) -> Result<proto::docker_ops::ContainerLabelsResult, HlError> {
+        self.call::<proto::docker_ops::DockerContainerLabels>(
+            &proto::docker_ops::ContainerLabelsParams {
+                keys,
+                project: project.cloned(),
+                include_stopped,
+                role: role.clone(),
+            },
+        )
+        .await
+    }
+}
+
 // ---------------------------------------------------------------------------
 // PrivSession
 // ---------------------------------------------------------------------------

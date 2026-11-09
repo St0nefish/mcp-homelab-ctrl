@@ -417,7 +417,7 @@ impl crate::HomelabServer {
         let user = self.cfg.deploy_user.clone();
         let shared = policy.shared_for(&m.node);
         let admin = matches!(principal, Principal::Operator { .. });
-        let check = dry_run(
+        let mut check = dry_run(
             self.runner.as_ref(),
             &entry.ssh_host,
             &user,
@@ -426,6 +426,18 @@ impl crate::HomelabServer {
             admin.then_some(&shared),
         )
         .await?;
+        if let Some(cfg) = policy.standards() {
+            hlctrl_core::standards::drift::complete_networks(
+                self.runner.as_ref(),
+                cfg,
+                &m.node,
+                &entry.ssh_host,
+                &user,
+                &m.project,
+                &mut check,
+            )
+            .await;
+        }
         let report = hlctrl_core::standards::judge(
             policy.standards(),
             caller.kind(),

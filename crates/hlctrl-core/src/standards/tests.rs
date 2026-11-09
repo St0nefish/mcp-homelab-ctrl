@@ -3,7 +3,9 @@
 //! an exception; and the verdict per role.
 
 use hlctrl_priv::baseline::item::Item;
-use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem, StandardsFile, StandardsSources};
+use hlctrl_priv::proto::docker_ops::{
+    ItemStatus, NamedNetwork, NetworkSpec, RenderItem, StandardsFile, StandardsSources,
+};
 use hlctrl_priv::proto::role::CallerKind;
 use serde_json::{Value, json};
 
@@ -18,6 +20,7 @@ fn cfg() -> StandardsConfig {
         "standards:
   enabled: true
   traefik_project: traefik
+  gw_priority_label: com.example.gw-priority
   socket_proxy_images: [wollomatic/socket-proxy]
   nodes:
     charlie:
@@ -41,12 +44,37 @@ fn file(path: &str, text: &str) -> StandardsFile {
     }
 }
 
+/// A live network as `compose.config` reports it: a bridge, internal or
+/// not, with the `gw_priority` label when one is given.
+fn live(name: &str, internal: bool, label: Option<&str>) -> NamedNetwork {
+    NamedNetwork {
+        name: name.into(),
+        spec: NetworkSpec {
+            driver: Some("bridge".into()),
+            internal: Some(internal),
+            labels: label
+                .map(|v| [(LABEL.to_string(), v.to_string())].into())
+                .unwrap_or_default(),
+            ..NetworkSpec::default()
+        },
+        live: true,
+    }
+}
+
+const LABEL: &str = "com.example.gw-priority";
+
+/// The sources of `files` and `render`, with the node's live `net-internet`
+/// (labelled `-1`) and `net-rp-web` (internal).
 fn sources(files: Vec<StandardsFile>, render: Value) -> StandardsSources {
     StandardsSources {
         project_dir: DIR.into(),
         files,
         render,
         omitted: Vec::new(),
+        networks: vec![
+            live("net-internet", false, Some("-1")),
+            live("net-rp-web", true, None),
+        ],
     }
 }
 
@@ -337,9 +365,18 @@ fn an_own_bridge_network_is_internal_unless_it_is_an_owned_egress() {
     let mut render = good_render();
     render["networks"]["net-web"] = json!({"name": "net-web"});
     let f = run(&text, render);
+    // Not internal, so its attachments now need a gw_priority too (derived).
     assert_eq!(
         placed(&f),
-        [("standards:network_internal", Some(19), Some("net-web:"))]
+        [
+            ("standards:network_internal", Some(19), Some("net-web:")),
+            ("standards:gw_priority", Some(8), Some("net-web:")),
+            (
+                "standards:gw_priority",
+                Some(17),
+                Some("networks: [net-web]")
+            ),
+        ]
     );
     // A macvlan is not a bridge.
     let mut render = good_render();
@@ -370,10 +407,16 @@ fn an_own_bridge_network_is_internal_unless_it_is_an_owned_egress() {
     );
 }
 
-// ---- rule 4: egress -----------------------------------------------------------
+// ---- rule 4: gw_priority ---------------------------------------------------------
+
+/// The `gw_priority` facts of `f`: (network, expected, source, actual).
+fn gw_of(f: &Finding) -> (String, Option<i64>, Option<GwSource>, Option<i64>) {
+    let g = f.gw.as_ref().expect("gw detail");
+    (g.network.clone(), g.expected, g.source, g.actual)
+}
 
 #[test]
-fn an_egress_attachment_has_gw_priority_minus_one() {
+fn a_missing_gw_priority_names_the_line_to_add() {
     let text = GOOD.replace(
         "      net-internet:\n        gw_priority: -1\n",
         "      net-internet:\n",
@@ -383,24 +426,173 @@ fn an_egress_attachment_has_gw_priority_minus_one() {
     let f = run(&text, render);
     assert_eq!(
         placed(&f),
-        [("standards:egress_attach", Some(9), Some("net-internet:"))]
+        [("standards:gw_priority", Some(9), Some("net-internet:"))]
+    );
+    assert_eq!(
+        gw_of(&f[0]),
+        ("net-internet".into(), Some(-1), Some(GwSource::Label), None)
+    );
+    assert_eq!(f[0].service.as_deref(), Some("app"));
+    assert_eq!(
+        f[0].message,
+        "service app joins net-internet without gw_priority (expected -1, from \
+         net-internet's label com.example.gw-priority)"
     );
     assert_eq!(
         f[0].fix,
-        "attach in mapping form: `net-internet: {gw_priority: -1}`"
+        "add `gw_priority: -1` under `net-internet:` (line 9), indented as \
+         `        gw_priority: -1`"
     );
-    // The list form cannot carry it.
-    let list = "services:\n  a:\n    image: a:latest\n    networks: [net-internet]\nnetworks:\n  net-internet: {external: true}\n";
-    let render = json!({"services": {"a": {"image": "a:latest", "networks": {"net-internet": null}}},
-                        "networks": {"net-internet": {"name": "net-internet", "external": true}}});
+    assert_eq!(
+        f[0].gw.as_ref().unwrap().yaml.as_deref(),
+        Some("        gw_priority: -1")
+    );
+    let v = serde_json::to_value(&f[0]).unwrap();
+    assert_eq!(
+        (v["kind"].as_str(), v["source"].as_str()),
+        (Some("file"), Some("label"))
+    );
+}
+
+#[test]
+fn a_wrong_gw_priority_is_set_on_its_own_line() {
+    let text = GOOD.replace("gw_priority: -1", "gw_priority: 0");
+    let mut render = good_render();
+    render["services"]["app"]["networks"]["net-internet"] = json!({"gw_priority": 0});
+    let f = run(&text, render);
+    assert_eq!(
+        placed(&f),
+        [("standards:gw_priority", Some(10), Some("gw_priority: 0"))]
+    );
+    assert_eq!(
+        gw_of(&f[0]),
+        (
+            "net-internet".into(),
+            Some(-1),
+            Some(GwSource::Label),
+            Some(0)
+        )
+    );
+    assert_eq!(f[0].fix, "set it under `net-internet:`: `gw_priority: -1`");
+    // A label carries the value, whatever it is.
+    let mut s = sources(vec![file(COMPOSE, &text)], {
+        let mut r = good_render();
+        r["services"]["app"]["networks"]["net-internet"] = json!({"gw_priority": 0});
+        r
+    });
+    s.networks[0] = live("net-internet", false, Some("0"));
+    assert_eq!(check(&cfg(), TARGET, &s, &[]), []);
+}
+
+/// The list form cannot carry it: the fix is the map form, every listed
+/// network kept and each egress one given its value.
+#[test]
+fn the_short_list_form_is_converted_to_the_map_form() {
+    let list = "services:\n  a:\n    image: a:latest\n    networks: [net-web, net-internet]\nnetworks:\n  net-web: {name: net-web, internal: true}\n  net-internet: {external: true}\n";
+    let render = json!({"services": {"a": {"image": "a:latest",
+            "networks": {"net-internet": null, "net-web": null}}},
+        "networks": {"net-internet": {"name": "net-internet", "external": true},
+                     "net-web": {"name": "net-web", "internal": true}}});
     let f = run(list, render);
     assert_eq!(
         placed(&f),
         [(
-            "standards:egress_attach",
+            "standards:gw_priority",
             Some(4),
-            Some("networks: [net-internet]")
+            Some("networks: [net-web, net-internet]")
         )]
+    );
+    assert!(
+        f[0].fix
+            .starts_with("convert the service's networks to the map form"),
+        "{}",
+        f[0].fix
+    );
+    assert_eq!(
+        f[0].gw.as_ref().unwrap().yaml.as_deref(),
+        Some("    networks:\n      net-internet:\n        gw_priority: -1\n      net-web:\n")
+    );
+}
+
+/// Internal networks and other drivers are not checked; an unlabelled
+/// non-internal bridge expects -1, derived; a bad label is a warning on
+/// the network, never a skip.
+#[test]
+fn which_networks_expect_a_gw_priority() {
+    // net-web is internal: nothing to add there (GOOD passes).
+    assert_eq!(run(GOOD, good_render()), []);
+    let mk = |net: NamedNetwork| {
+        let mut s = sources(vec![file(COMPOSE, GOOD)], good_render());
+        s.networks[0] = net;
+        let mut r = good_render();
+        r["services"]["app"]["networks"]["net-internet"] = Value::Null;
+        s.render = r;
+        check(&cfg(), TARGET, &s, &[])
+    };
+    let derived = mk(live("net-internet", false, None));
+    assert_eq!(derived.len(), 1, "{derived:#?}");
+    assert_eq!(
+        gw_of(&derived[0]),
+        (
+            "net-internet".into(),
+            Some(-1),
+            Some(GwSource::Derived),
+            None
+        )
+    );
+    assert!(
+        derived[0]
+            .message
+            .contains("labelling it makes the value explicit"),
+        "{}",
+        derived[0].message
+    );
+    assert_eq!(mk(live("net-internet", true, None)), []);
+    let mut macvlan = live("net-internet", false, None);
+    macvlan.spec.driver = Some("macvlan".into());
+    assert_eq!(mk(macvlan), []);
+    let bad = mk(live("net-internet", false, Some("low")));
+    assert_eq!(bad.len(), 1, "{bad:#?}");
+    assert_eq!(bad[0].rule, Rule::GwPriorityLabel);
+    assert_eq!(bad[0].severity, Severity::Warning);
+    assert_eq!(bad[0].gw.as_ref().unwrap().network, "net-internet");
+}
+
+/// A network that does not exist yet is read from its declaration: this
+/// project's own `networks:` block, or the owner's (added to the sources
+/// by the server, `live: false`).
+#[test]
+fn a_network_not_live_is_read_from_its_declaration() {
+    let text = "services:\n  a:\n    image: a:latest\n    networks:\n      net-out:\nnetworks:\n  net-out:\n    name: net-out\n    labels:\n      com.example.gw-priority: \"5\"\n";
+    let render = json!({"services": {"a": {"image": "a:latest", "networks": {"net-out": null}}},
+        "networks": {"net-out": {"name": "net-out",
+            "labels": {"com.example.gw-priority": "5"}}}});
+    let f: Vec<_> = run(text, render)
+        .into_iter()
+        .filter(|f| f.rule == Rule::GwPriority)
+        .collect();
+    assert_eq!(
+        gw_of(&f[0]),
+        ("net-out".into(), Some(5), Some(GwSource::Label), None)
+    );
+    assert_eq!(
+        f[0].gw.as_ref().unwrap().yaml.as_deref(),
+        Some("        gw_priority: 5")
+    );
+
+    let ext = "services:\n  a:\n    image: a:latest\n    networks:\n      net-vpn:\nnetworks:\n  net-vpn: {external: true}\n";
+    let render = json!({"services": {"a": {"image": "a:latest", "networks": {"net-vpn": null}}},
+        "networks": {"net-vpn": {"name": "net-vpn", "external": true}}});
+    // No facts at all: not judged.
+    assert_eq!(run(ext, render.clone()), []);
+    let mut s = sources(vec![file(COMPOSE, ext)], render);
+    let mut declared = live("net-vpn", false, None);
+    declared.live = false;
+    s.networks.push(declared);
+    let f = check(&cfg(), TARGET, &s, &[]);
+    assert_eq!(
+        gw_of(&f[0]),
+        ("net-vpn".into(), Some(-1), Some(GwSource::Derived), None)
     );
 }
 
@@ -797,6 +989,37 @@ fn a_tenant_is_refused_and_the_admin_warned() {
         .unwrap()
         .unwrap();
     assert_eq!(tenant.findings[0].severity, Severity::Warning);
+}
+
+/// A missing gw_priority refuses a tenant and warns the admin.
+#[test]
+fn a_missing_gw_priority_refuses_a_tenant_and_warns_the_admin() {
+    let text = GOOD.replace(
+        "      net-internet:\n        gw_priority: -1\n",
+        "      net-internet:\n",
+    );
+    let mut render = good_render();
+    render["services"]["app"]["networks"]["net-internet"] = Value::Null;
+    let check_ = RenderCheck {
+        standards: Some(sources(vec![file(COMPOSE, &text)], render)),
+        ..RenderCheck::default()
+    };
+    let c = cfg();
+    let err = judge(Some(&c), CallerKind::Tenant, TARGET, &check_).unwrap_err();
+    let HlError::Denied { data, .. } = &err else {
+        panic!("{err:?}")
+    };
+    assert_eq!(data["findings"][0]["rule"], "standards:gw_priority");
+    assert_eq!(data["findings"][0]["expected"], -1);
+    assert_eq!(data["findings"][0]["yaml"], "        gw_priority: -1");
+    assert_eq!(
+        crate::hints::hints_for(&err)[0].rule,
+        "standards:gw_priority"
+    );
+    let admin = judge(Some(&c), CallerKind::Admin, TARGET, &check_)
+        .unwrap()
+        .unwrap();
+    assert_eq!(admin.findings[0].rule, Rule::GwPriority);
 }
 
 #[test]
