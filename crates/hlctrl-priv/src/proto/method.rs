@@ -125,6 +125,7 @@ methods! {
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
+    ComposeNetworks => "compose.networks",
     // §11.12
     SanoidGet => "sanoid.get",
     SanoidSet => "sanoid.set",
@@ -183,7 +184,8 @@ impl Method {
             | Method::ComposeConfig
             | Method::SanoidGet
             | Method::ComposePs
-            | Method::ComposeBaseline => false,
+            | Method::ComposeBaseline
+            | Method::ComposeNetworks => false,
             Method::PolicySync
             | Method::HelperUpdate
             | Method::DirCreate
@@ -286,7 +288,8 @@ impl Method {
             | Method::ComposeOneshot
             | Method::ComposePs
             | Method::ComposeBaseline
-            | Method::ComposeBaselineAdd => true,
+            | Method::ComposeBaselineAdd
+            | Method::ComposeNetworks => true,
             Method::MetaHello
             | Method::MetaPolicyGet
             | Method::PolicySync

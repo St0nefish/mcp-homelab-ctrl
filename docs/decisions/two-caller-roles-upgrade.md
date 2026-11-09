@@ -740,19 +740,26 @@ On every node: add nothing else (not `compose.pull_budget_secs`) until its new h
 ```yaml
 shared:
   nodes:
-    charlie:  {networks: [net-internet, net-traefik]}
-    alpha: {networks: [net-internet, net-traefik]}
-    delta:  {networks: [net-internet, net-traefik]}
+    charlie:  {networks: [net-internet]}
+    alpha: {networks: [net-internet]}
+    delta:  {networks: [net-internet]}
 approval:
   gate:
     clients:
       dbm-manager: none
+# standards: see setup.md for the standards config and its exceptions (placeholder)
 ```
 
-`net-internet` and `net-traefik` are on every node. charlie's per-project `net-rp-*` networks
-(traefik-owned, internal, joined as external), `net-llm` and its other cross-project
-networks are not shared on purpose: each is granted to the one grant that needs it
-(`networks`), and for the admin each is recorded at the first `up` that uses it.
+`net-internet` is on every node. `net-traefik` is not shared: under the owner's network
+standard (KB `sysadmin/infrastructure/docker-network-isolation.md`) nothing new joins it, and
+alpha and delta have none. A routed tenant project gets its own `net-rp-<slug>`
+(traefik-owned, internal, joined as external) through its grant's `networks` allowance.
+charlie's `net-llm` and its other cross-project networks are not shared either: each is granted
+to the one grant that needs it (`networks`), and for the admin each is recorded at the first
+`up` that uses it.
+
+The `standards:` section of `server.yaml` (a compose standards checker) is documented in
+`setup.md`, with its exceptions; this record does not draft it.
 
 `dbm-manager` is verified (1.9, 2026-11-09): dbm's client-credentials token is a JWT whose
 `client_id` is `dbm-manager`, which the server reads before `azp` (it has none).
@@ -805,3 +812,29 @@ macvlan network. A project no grant runs needs nothing: the admin's own first `u
 once and records it. A project whose out-of-scope items are only binds inside the data roots
 and the shared networks needs no admin `up` even for a grant: the tenant's first run seeds
 them from the running containers.
+
+### A.6 Config drift found 2026-11-09
+
+Fix these in the config repo with the A.1 rewrite (owner's edit; the tools never write it).
+
+- **charlie `fs.block_paths`.** It lists `/fast/docker/data/gitea/runner1` and
+  `/fast/docker/data/gitea/runner2`. The runner data moved to
+  `/fast/docker/data/gitea/runners/1`, `/2` and `/3`: replace the two entries with those
+  three.
+- **charlie `bind.profiles.triage-bazarr`.** It points at the old `arr` path (the project is
+  now `media-tools`). No fix: it goes away with the whole retired `bind:` section (A.1).
+- **`fs.allow_datasets`.** It does not cover `bulk/backup/syncoid`, where the syncoid
+  replicas are. The admin no longer needs it there: an admin's dataset change outside
+  `allow_datasets` asks instead of being refused (destroying a retired service's replica
+  included), held to `block_datasets` and the floor. Add an entry only if a grant must
+  reach a replica.
+- **The `hlctrl` key's alpha `from=`.** It is now `198.19.129.10/32` (plus LAN and
+  tailnet; homelab-ctrl-config #11, nix-config #132). mcp-hl-ctrl is pinned at that address
+  on alpha's `net-internet`, which alpha's traefik project owns. A `down` of traefik, or an
+  `up` that recreates `net-internet`, would cut the server off: with the self variables set
+  (`HLCTRL_MCP_SELF_PROJECT`, `HLCTRL_MCP_SELF_NODE`, `HLCTRL_MCP_SELF_SERVICE`) the server
+  refuses both (`self_network`); do that work over ssh. To move the address, add the new one
+  to the `from=` pins first, move the container, then drop the old one.
+- **`shared` networks.** Per the owner's standard, `shared` is `net-internet` only on all
+  three nodes (A.2); routed tenant projects get `net-rp-<slug>` through a grant `networks`
+  allowance.

@@ -309,8 +309,8 @@ NixOS.
   write access beside `sanoid.conf` for a temporary file that is fsynced and renamed over it
   (owner, group and mode kept); a root-owned, non-group/other-writable `sanoid.defaults.conf`
   in that directory (else `sanoid_defaults_untrusted`); and a private `0700` scratch directory
-  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --take-snapshots --readonly` on the
-  candidate, with sanoid's cache and run directories inside it. The ops serialise on the
+  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --readonly` (no action flag: configuration
+  parse and check only, no snapshot listing) on the candidate, with sanoid's cache and run directories inside it. The ops serialise on the
   helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
   `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
   The mutations need sanoid 2.1.0 or newer (`--cache-dir` and `--run-dir` exist from that
@@ -324,8 +324,11 @@ NixOS.
   validation (real directories named `sanoid-<16 hex>` owned by the helper's user, never
   following a symlink).
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
-  is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
-  in the policy, outside the compiled-in floor.
+  is needed. Which datasets a **tenant** may change is `fs.allow_datasets` minus
+  `fs.block_datasets` in the policy, outside the compiled-in floor. An **admin** may change any
+  dataset outside `fs.block_datasets` and the floor (the controller asks the owner first); a
+  snapshot or a hold, and `sanoid.set`/`sanoid.remove`, still need an `allow_datasets` entry
+  for every caller.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume
   list/show/get-default`, read-only snapshots, and `subvolume create` and `subvolume delete`, all as root. `btrfs filesystem show` needs root to see anything. Which
   subvolumes it may create and delete (and which snapshots it may delete) is the policy's

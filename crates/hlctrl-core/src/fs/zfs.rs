@@ -95,6 +95,14 @@ impl ZfsManager {
         &self.guard
     }
 
+    /// Whether an `fs.allow_datasets` entry of this node covers `dataset`
+    /// ([`PathGuard::lists`]). An admin's mutation of a dataset no entry
+    /// covers is admitted by the helper and asks approval at the server
+    /// (`write_unlisted_dataset`, or the tool's `always`).
+    pub fn lists_dataset(&self, dataset: &crate::fs::path::DatasetName) -> bool {
+        self.guard.lists(crate::fs::guard::Target::Dataset(dataset))
+    }
+
     /// The client for this manager's node helper: the route every read in
     /// `fs::zfs_extras` and every step of `fs::destroy` takes.
     pub(crate) fn client(&self) -> PrivClient {

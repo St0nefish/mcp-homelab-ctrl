@@ -4,7 +4,8 @@
 //! Every handler: decode typed params (the dispatcher), check each dataset
 //! against the policy ([`dataset_check`]: `fs.allow_datasets` minus
 //! `fs.block_datasets` for a mutation, the compiled-in `docker_system` floor
-//! always), take the §9.3 keys, then run `zfs` through [`crate::zfs::args`]
+//! always; [`dataset_check_for`]: an admin's mutation needs no allow
+//! entry), take the §9.3 keys, then run `zfs` through [`crate::zfs::args`]
 //! and parse its output with [`crate::zfs::parse`].
 //!
 //! # Locks (§9.3, §9.4)
@@ -200,9 +201,10 @@ fn deny_rule(
     }
 }
 
-/// The dataset policy (§11.1). A mutation (`Snapshot`, `Mutate`, `Destroy`)
-/// needs an allow entry and no block; a read is refused only by a block or
-/// the floor.
+/// The dataset policy (§11.1) for the strictest caller. A mutation
+/// (`Snapshot`, `Mutate`, `Destroy`) needs an allow entry and no block; a
+/// read is refused only by a block or the floor. An op whose params carry a
+/// `role` and whose admin form is relaxed uses [`dataset_check_for`].
 ///
 /// # Errors
 ///
@@ -219,6 +221,41 @@ pub(crate) fn dataset_check(
         rules.evaluate(Target::Dataset(d), op)
     };
     match decision {
+        Decision::Allow => Ok(()),
+        Decision::Deny(r) => Err(denied(
+            deny_rule(r.source, r.pattern.as_deref(), "block_datasets"),
+            &d.to_string(),
+            r.to_string(),
+        )),
+    }
+}
+
+/// The dataset policy (§11.1) for `caller`. A tenant's op, and any read, is
+/// [`dataset_check`]. An admin's mutation needs no `fs.allow_datasets`
+/// entry ([`RuleSet::evaluate_admin`](crate::guard::RuleSet::evaluate_admin)):
+/// `fs.block_datasets` and the compiled-in `docker/system` floor still refuse
+/// it, and the handler's own floor checks (a pool root, `helper_integrity`)
+/// and rules (a tenant's `pre-` only) are unchanged. The controller asks the
+/// owner before such a mutation of a dataset no allow entry covers: every
+/// tool that reaches one is an `always` tool, or asks `write_unlisted_dataset`.
+///
+/// # Errors
+///
+/// As [`dataset_check`].
+pub(crate) fn dataset_check_for(
+    rt: &Runtime,
+    d: &DatasetName,
+    op: Operation,
+    caller: &Caller,
+) -> Result<(), HelperError> {
+    if caller.kind() != CallerKind::Admin || !op.is_mutating() {
+        return dataset_check(rt, d, op);
+    }
+    match rt
+        .policy
+        .dataset_rules()
+        .evaluate_admin(Target::Dataset(d), op)
+    {
         Decision::Allow => Ok(()),
         Decision::Deny(r) => Err(denied(
             deny_rule(r.source, r.pattern.as_deref(), "block_datasets"),
@@ -856,7 +893,7 @@ fn release_hold(
 ) -> Result<Empty, HelperError> {
     let s = &p.snapshot;
     let d = s.dataset();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
     let zfs = env.zfs();
     if !has_hold(&zfs, s, &p.tag)? {
@@ -1026,7 +1063,7 @@ fn create(
             "a pool root cannot be created",
         ));
     };
-    dataset_check(rt, d, Operation::Mutate)?;
+    dataset_check_for(rt, d, Operation::Mutate, caller)?;
     // A create's properties take the caller's rule, as `zfs.set`'s do: an
     // admin's relaxations (H5.5-H5.7) reach a create, behind the approval its
     // tool asks. A mountpoint is given as `mountpoint`, planned there, for
@@ -1387,7 +1424,7 @@ fn set(
     caller: &Caller,
 ) -> Result<PropChangeResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Mutate)?;
+    dataset_check_for(&env.rt, d, Operation::Mutate, caller)?;
     refuse_unsettable(&p.prop, d, caller)?;
     let assign = PropAssign::new_for(p.prop.clone(), &p.value, caller.kind())
         .map_err(|rule| schema("value", format!("{}: {rule}", p.prop)))?;
@@ -1423,7 +1460,7 @@ fn inherit(
     caller: &Caller,
 ) -> Result<PropChangeResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Mutate)?;
+    dataset_check_for(&env.rt, d, Operation::Mutate, caller)?;
     refuse_unsettable(&p.prop, d, caller)?;
     let zfs = env.zfs();
     if changes_mount(&p.prop) {
@@ -1456,7 +1493,7 @@ fn share(
     p: DatasetParams,
 ) -> Result<ZfsShareResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Mutate)?;
+    dataset_check_for(&env.rt, d, Operation::Mutate, &Caller::of(&p.role))?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
     let zfs = env.zfs();
     let value = sharenfs(&zfs, d)?;
@@ -1521,7 +1558,7 @@ fn rollback(
             format!("{other} is not a snapshot of {d}"),
         ));
     }
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, caller)?;
     refuse_helper_mounts(env, &env.zfs(), std::slice::from_ref(d))?;
     let proc = env.proc()?;
     let topo = topology(env, &proc);
@@ -1615,7 +1652,7 @@ fn destroy_snapshot(
         return Err(schema("snapshot", "only a pre-* snapshot can be destroyed"));
     }
     let d = s.dataset();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, caller)?;
     let _scope = env.rt.locker.scope(ctx, &keys(d, LockMode::Ex))?;
     let zfs = env.zfs();
     let row = snapshot_row(&zfs, s)?;
@@ -1656,7 +1693,7 @@ fn release(
 ) -> Result<Empty, HelperError> {
     let s = &p.snapshot;
     let d = s.dataset();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     in_session(ctx, d)?;
     let zfs = env.zfs();
     if !has_hold(&zfs, s, &p.tag)? {
@@ -1672,7 +1709,7 @@ fn unshare(
     p: DatasetParams,
 ) -> Result<ZfsUnshareResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     in_session(ctx, d)?;
     let zfs = env.zfs();
     let previous = sharenfs(&zfs, d)?;
@@ -1691,7 +1728,7 @@ fn unmount(
     p: DatasetParams,
 ) -> Result<Empty, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     in_session(ctx, d)?;
     let zfs = env.zfs();
     refuse_helper_mounts(env, &zfs, &tree(&zfs, d)?)?;
@@ -1721,7 +1758,8 @@ fn destroy(
             "a pool root is never destroyed",
         ));
     }
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    let caller = Caller::of(&p.role);
+    dataset_check_for(&env.rt, d, Operation::Destroy, &caller)?;
     let proc = env.proc()?;
     let topo = topology(env, &proc);
     let _scope = if p.dry_run {
@@ -1735,7 +1773,7 @@ fn destroy(
     // Every dataset `-r` reaches must be destroyable, hidden ones included.
     let members = tree(&zfs, d)?;
     for m in &members {
-        dataset_check(&env.rt, m, Operation::Destroy)?;
+        dataset_check_for(&env.rt, m, Operation::Destroy, &caller)?;
     }
     refuse_helper_mounts(env, &zfs, &members)?;
     // A clone outside the tree makes `-r` fail part-way (after destroying
@@ -1807,7 +1845,7 @@ fn destroy_keys(
             "a pool root is never destroyed",
         ));
     }
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     let proc = env.proc()?;
     let topo = topology(env, &proc);
     Ok(ZfsDestroyKeysResult {

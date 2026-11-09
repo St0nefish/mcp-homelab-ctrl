@@ -344,7 +344,8 @@ fn set_adds_a_section_validates_it_with_sanoid_and_keeps_owner_and_mode() {
     assert_eq!(argvs.len(), 1);
     assert_eq!(argvs[0][0], "--configdir");
     assert!(argvs[0].contains(&"--readonly".to_string()));
-    assert!(argvs[0].contains(&"--take-snapshots".to_string()));
+    // Only the configuration is checked: no action, so no snapshot listing.
+    assert!(!argvs[0].contains(&"--take-snapshots".to_string()));
     // The helper holds no lock afterwards.
     let r = fx.call("lock.status", json!({}));
     assert_eq!(result(&r).as_array().unwrap().len(), 0, "{r}");

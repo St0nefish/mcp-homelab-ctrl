@@ -166,6 +166,14 @@ pub enum HlError {
     /// operation, so the server refuses instead of attempting it.
     #[error("self_target: {message}")]
     SelfTarget { message: String },
+    /// The compose operation would remove or recreate a docker network the
+    /// MCP server's own container is attached to (`self_network`), or the
+    /// server could not rule that out. The server would lose its connection
+    /// to the node mid-operation, so it refuses for every caller. `data`
+    /// names the node, project, op, `reason` (`removes`, `recreates` or
+    /// `unknown`) and the networks.
+    #[error("self_network: {message}")]
+    SelfNetwork { message: String, data: ErrorData },
     /// The caller is a grant, and `op` on what the call named is not covered
     /// by any of its allow rules — or what the call named does not exist. The
     /// two are deliberately one answer: the error carries no target, so a
@@ -989,6 +997,13 @@ fn body(e: &HlError) -> Value {
             "error": "self_target",
             "message": message,
         }),
+        HlError::SelfNetwork { message, data } => with_data(
+            json!({
+                "error": "self_network",
+                "message": message,
+            }),
+            data,
+        ),
         HlError::ForbiddenByGrant { op } => json!({
             "error": "forbidden_by_grant",
             "op": op,

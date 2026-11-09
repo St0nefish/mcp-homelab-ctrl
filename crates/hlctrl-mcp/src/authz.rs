@@ -1403,6 +1403,7 @@ impl HomelabServer {
         )?;
         self.self_compose_gate(principal, op, &inv, &m, service, services)
             .await?;
+        self.self_network_gate(op, &inv, &m).await?;
         let scope = if permits(principal, op, &project_of(&m)) {
             ComposeScope::Project
         } else if by_container {
@@ -1512,6 +1513,106 @@ impl HomelabServer {
             id.node
         );
         self.approve_self_target(principal, op, target, what).await
+    }
+
+    /// Refuse, for every caller, a compose `op` on project `m` that would
+    /// remove or recreate a docker network this server's own container is
+    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`,
+    /// `rmi` or `rm` of a project declaring one non-external, `up` or `rebuild`
+    /// whose rendered definition of one differs from the live network. Only
+    /// on this server's own node, and only with the self variables set;
+    /// any other op passes. When the server's networks or the project's
+    /// cannot be read, it is refused too (`reason: unknown`): it cannot be
+    /// ruled out.
+    async fn self_network_gate(
+        &self,
+        op: &'static str,
+        inv: &Inventory,
+        m: &ServiceMatch,
+    ) -> Result<(), HlError> {
+        use hlctrl_core::self_network::{self, Effect};
+        let Some(id) = &self.self_identity else {
+            return Ok(());
+        };
+        let Some(effect) = Effect::of_op(op) else {
+            return Ok(());
+        };
+        if m.node != id.node {
+            return Ok(());
+        }
+        let refuse = |reason: &str, networks: Vec<String>, what: String| {
+            let mut data = hlctrl_core::error::ErrorData::new();
+            data.insert("node".into(), json!(m.node));
+            data.insert("project".into(), json!(m.project));
+            data.insert("op".into(), json!(op));
+            data.insert("reason".into(), json!(reason));
+            data.insert("networks".into(), json!(networks));
+            HlError::SelfNetwork {
+                message: format!(
+                    "{op} of '{}' on {}: {what}. This server reaches {} through those \
+                     networks, so the operation would cut it off mid-run. Do it over ssh on \
+                     the node, or with `hlctrl compose` from a workstation; if this server's \
+                     address on the network moves, update the hlctrl key's `from=` pins first",
+                    m.project, m.node, m.node
+                ),
+                data,
+            }
+        };
+        let unknown = |what: &str, e: HlError| {
+            refuse(
+                "unknown",
+                Vec::new(),
+                format!(
+                    "{what} could not be read ({}: {e}), so it cannot be ruled out that it \
+                     removes or recreates a network this server is attached to",
+                    code_of(&e)
+                ),
+            )
+        };
+        let own = self_network::own_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &id.node,
+            &id.project,
+            id.service.as_deref(),
+        )
+        .await
+        .map_err(|e| unknown("this server's own networks", e))?;
+        let report = self_network::project_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &m.node,
+            &m.project,
+        )
+        .await
+        .map_err(|e| unknown("the project's networks", e))?;
+        let hits = self_network::collisions(effect, &m.project, &own, &report);
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let what = hits
+            .iter()
+            .map(|c| match c.effect {
+                Effect::Removes => format!("it removes network {}", c.network),
+                Effect::Recreates => format!(
+                    "it recreates network {} (its {} differ from the live network)",
+                    c.network,
+                    c.differs.join(", ")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let reason = match effect {
+            Effect::Removes => "removes",
+            Effect::Recreates => "recreates",
+        };
+        Err(refuse(
+            reason,
+            hits.into_iter().map(|c| c.network).collect(),
+            what,
+        ))
     }
 
     /// The containers a compose call of `op` on `services` of project `m`

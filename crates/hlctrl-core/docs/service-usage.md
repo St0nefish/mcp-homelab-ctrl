@@ -56,7 +56,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
   privileged container, a call on the server's own project, a change of a policy root's
   own attributes, a change of a path no `allow_paths` entry covers (a host file outside
   every root, or a file in a data root the entries leave out), a secret delete, a dataset
-  create with a property a tenant could not set. The owner's `server.yaml` can change any
+  create with a property a tenant could not set or of a dataset no `allow_datasets` entry
+  covers. The owner's `server.yaml` can change any
   of these. The client shows the question, or the call answers `approval_required`: then
   call `homelab_approve` with its `data.approval_id` and `data.summary` exactly as given
   (the summary is several lines of plain text, a diff among them: pass every line and
@@ -570,12 +571,20 @@ name, judged here.
     argument; it asks approval only when the create gives a property a tenant could not
     set (the `dredge:` properties, `readonly`, `canmount`, a wide `sharenfs`, ...), and a
     create of ordinary properties runs unasked. `encryption` is never settable.
+    No `allow_datasets` entry is needed for any of these, or for a dataset destroy (a
+    syncoid replica of a retired service, say): the tool asks instead, as an `always`
+    tool, or for a create of a dataset no entry covers by `write_unlisted_dataset`. A
+    snapshot create and a hold still need an entry.
   - **tenant:** the properties a grant may set, on a create as on a set (`compression`,
     `recordsize`, `atime`, `relatime`, `quota`, `refquota`, `xattr`, `acltype`); `pre-`
     snapshots only for a rollback or a snapshot destroy; any other property, on a create
-    or a set, is refused (a `dredge:` one with `reserved_property`).
-  - **both:** a dataset mounted where the helper's own files are (`/`, `/etc`,
-    `/var/lib`, ...), or one with a child mounted there, is refused a rollback, a
+    or a set, is refused (a `dredge:` one with `reserved_property`). Every dataset
+    change, snapshot and hold needs an `allow_datasets` entry (`denied`, rule
+    `allow_datasets`); that scope is final.
+  - **both:** `block_datasets` refuses a dataset and everything under it, and dockerd's
+    `docker/system` datasets and a pool root are never changed. A dataset mounted where
+    the helper's own files are (`/`, `/etc`, `/var/lib`, ...), or one with a child
+    mounted there, is refused a rollback, a
     destroy, an unmount and a change of `mountpoint`, `canmount`, `readonly` or
     `sharenfs` (a tuning property such as `compression` or `atime` is allowed), and a
     create whose mountpoint, given or
@@ -692,6 +701,14 @@ name, judged here.
     lifecycle verb that touches only other services of the project asks, and so does `pull`.
   - **tenant:** nothing reaches it (`self_target`); the refusal is final.
   - **both:** its `secrets/` cannot be read (`self_target`).
+- The MCP server's own networks (`self_network`), **both** roles, on the server's node: a
+  compose `down`, `rmi` or `rm` of a project that declares, non-external, a network the
+  server's container is attached to, and an `up` or `rebuild` whose rendered definition of
+  that network differs from the live one (so compose would recreate it), are refused. The
+  server would lose its connection mid-run. `data.reason` is `removes`, `recreates`, or
+  `unknown` when the networks could not be read; `data.networks` names them. Not
+  approvable: tell the user, who does it over ssh or with `hlctrl compose` from a
+  workstation. Without the server's self variables this guard does not apply.
 - For why something is down, look before changing anything.
 
 ### The baseline

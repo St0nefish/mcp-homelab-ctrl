@@ -39,7 +39,8 @@ use crate::compose::hostfs::RealHostFs;
 use crate::lock::ExclusiveProjectLock;
 use crate::proto::docker_ops::{
     BASELINE_ADD_ITEMS_MAX, BaselineAddParams, BaselineAddResult, BaselineOrigin, BaselineParams,
-    BaselineSource, BaselineView, ComposeBaseline, ComposeBaselineAdd,
+    BaselineSource, BaselineView, ComposeBaseline, ComposeBaselineAdd, ComposeNetworks,
+    NetworksParams, NetworksReport,
 };
 use crate::proto::role::{Allowance, ProjectSet, TenantRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -128,6 +129,21 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     });
     let r = rt.clone();
     d.register::<ComposeBaselineAdd, _>(move |ctx, p| baseline_add(&r, ctx, &p));
+    let r = rt.clone();
+    d.register::<ComposeNetworks, _>(move |ctx, p| {
+        let caller = Caller::of(&p.role);
+        if caller.kind() != CallerKind::Admin {
+            return Err(super::denied(
+                ADMIN_ONLY,
+                p.project.as_str(),
+                "compose.networks is the admin's",
+            ));
+        }
+        let set = project_set(&r, &caller, &p.project)?;
+        networks(&r, ctx, &p)
+            .map(|report| scrub_networks(&set, report))
+            .map_err(|e| scrub_error(&set, e))
+    });
 }
 
 /// The rule id of an op a tenant may never call.
@@ -1798,6 +1814,87 @@ fn baseline_view(
             Ok(seed_record(project.name.as_str(), items, None, &roots).view(false, &roots))
         }
     }
+}
+
+/// `compose.networks`: the project's top-level networks as compose renders
+/// them (every profile enabled, after the admin's pre-check, under SH on the
+/// project), each beside the live docker network of its name. A live
+/// network is inspected only when `docker network ls` lists that name, and
+/// by the name docker listed. A render compose or the pre-check refuses is
+/// `ok: false` with why.
+fn networks(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &NetworksParams,
+) -> Result<NetworksReport, HelperError> {
+    let o = compose::open(rt, &p.project)?;
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Sh);
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    let unrendered = |error: String| NetworksReport {
+        ok: false,
+        error: Some(error),
+        networks: Vec::new(),
+        redactions: 0,
+    };
+    let pre = compose::precheck(&o, None)?.decide(&Caller::Admin, &Baseline::empty());
+    if pre.refused() {
+        return Ok(unrendered(pre.yaml_error.clone().unwrap_or_else(|| {
+            "the project's compose files read a path the compose check refuses; compose was \
+             not run"
+                .into()
+        })));
+    }
+    let profiles = match compose::profiles(rt, &o, &Files::Real)? {
+        Ok(all) => all,
+        Err(stderr) => return Ok(unrendered(stderr)),
+    };
+    let rendered = match compose::render(rt, &o, &Files::Real, &profiles)? {
+        Ok(r) => r,
+        Err(stderr) => return Ok(unrendered(stderr)),
+    };
+    let mut networks = compose::extract::project_networks(&rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let listed = docker::network_names(&rt.programs)?;
+    let wanted: Vec<&docker::args::NetworkName> = listed
+        .iter()
+        .filter(|n| networks.iter().any(|d| d.name == n.as_str()))
+        .collect();
+    let live = docker::network_detail(&rt.programs, &wanted)?;
+    for n in &mut networks {
+        n.live = live
+            .iter()
+            .find(|(name, _)| *name == n.name)
+            .map(|(_, l)| l.clone());
+    }
+    Ok(NetworksReport {
+        ok: true,
+        error: None,
+        networks,
+        redactions: 0,
+    })
+}
+
+/// [`networks`]' report with every secret value of the project replaced.
+fn scrub_networks(set: &Arc<SecretSet>, mut report: NetworksReport) -> NetworksReport {
+    if set.is_empty() {
+        return report;
+    }
+    if let Some(e) = &mut report.error {
+        set.scrub_in_place(e);
+    }
+    let spec = |s: &mut crate::proto::docker_ops::NetworkSpec| {
+        for v in s.options.values_mut().chain(s.labels.values_mut()) {
+            set.scrub_in_place(v);
+        }
+    };
+    for n in &mut report.networks {
+        spec(&mut n.rendered);
+        if let Some(l) = &mut n.live {
+            spec(&mut l.spec);
+        }
+    }
+    report.redactions = set.redactions();
+    report
 }
 
 /// `compose.baseline_add`: the admin adds items to the project's record,
