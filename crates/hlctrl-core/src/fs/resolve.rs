@@ -427,6 +427,10 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         HlError::SelfTarget { message } => HlError::SelfTarget {
             message: at(message),
         },
+        HlError::SelfNetwork { message, data } => HlError::SelfNetwork {
+            data,
+            message: at(message),
+        },
         HlError::StaleRead {
             message,
             expected,

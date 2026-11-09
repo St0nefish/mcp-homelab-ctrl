@@ -1129,6 +1129,102 @@ impl NetworkInfo {
     }
 }
 
+/// `docker network inspect --format` for [`network_detail`]: what decides
+/// whether compose would recreate a network.
+pub const NETWORK_DETAIL_FORMAT: &str = r#"{"name":{{json .Name}},"driver":{{json .Driver}},"internal":{{json .Internal}},"attachable":{{json .Attachable}},"enable_ipv6":{{json .EnableIPv6}},"options":{{json .Options}},"labels":{{json .Labels}},"ipam":{{json .IPAM}}}"#;
+
+#[derive(Deserialize)]
+struct NetworkDetailLine {
+    name: String,
+    driver: String,
+    #[serde(default)]
+    internal: bool,
+    #[serde(default)]
+    attachable: bool,
+    #[serde(default)]
+    enable_ipv6: bool,
+    #[serde(default)]
+    options: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    labels: Option<BTreeMap<String, String>>,
+    #[serde(default)]
+    ipam: Option<IpamLine>,
+}
+
+#[derive(Deserialize)]
+struct IpamLine {
+    #[serde(rename = "Driver", default)]
+    driver: String,
+    #[serde(rename = "Config", default)]
+    config: Option<Vec<IpamConfigLine>>,
+}
+
+#[derive(Deserialize)]
+struct IpamConfigLine {
+    #[serde(rename = "Subnet", default)]
+    subnet: String,
+    #[serde(rename = "Gateway", default)]
+    gateway: String,
+    #[serde(rename = "IPRange", default)]
+    ip_range: String,
+}
+
+/// Parse `docker network inspect --format NETWORK_DETAIL_FORMAT`: each
+/// network's name and its definition, compose's own labels set apart (the
+/// `com.docker.compose.project` label becomes
+/// [`LiveNetwork::project`](crate::proto::docker_ops::LiveNetwork)). An empty
+/// IPAM field is absent.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn network_detail(
+    bytes: &[u8],
+) -> Result<Vec<(String, crate::proto::docker_ops::LiveNetwork)>, ParseError> {
+    use crate::proto::docker_ops::{IpamPool, LiveNetwork, NetworkSpec};
+    let lines: Vec<NetworkDetailLine> = json_lines("docker network inspect", bytes)?;
+    let some = |v: String| (!v.is_empty()).then_some(v);
+    Ok(lines
+        .into_iter()
+        .map(|l| {
+            let mut labels = l.labels.unwrap_or_default();
+            let project = labels.get(COMPOSE_PROJECT_LABEL).cloned();
+            labels.retain(|k, _| !k.starts_with("com.docker.compose."));
+            let (ipam_driver, ipam) = match l.ipam {
+                Some(i) => (
+                    some(i.driver),
+                    i.config
+                        .unwrap_or_default()
+                        .into_iter()
+                        .map(|c| IpamPool {
+                            subnet: some(c.subnet),
+                            gateway: some(c.gateway),
+                            ip_range: some(c.ip_range),
+                        })
+                        .collect(),
+                ),
+                None => (None, Vec::new()),
+            };
+            (
+                l.name,
+                LiveNetwork {
+                    spec: NetworkSpec {
+                        driver: Some(l.driver),
+                        internal: Some(l.internal),
+                        attachable: Some(l.attachable),
+                        enable_ipv6: Some(l.enable_ipv6),
+                        options: l.options.unwrap_or_default(),
+                        ipam_driver,
+                        ipam,
+                        labels,
+                    },
+                    project,
+                },
+            )
+        })
+        .collect())
+}
+
 /// Parse `docker network inspect --format NETWORK_INSPECT_FORMAT`.
 ///
 /// # Errors
@@ -1181,6 +1277,39 @@ pub fn compose_ps(bytes: &[u8]) -> Result<Vec<ComposePsRow>, ParseError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn network_detail_sets_compose_labels_apart_and_drops_empty_ipam_fields() {
+        let out = concat!(
+            r#"{"name":"net-internet","driver":"bridge","internal":false,"attachable":false,"enable_ipv6":false,"#,
+            r#""options":{"com.docker.network.bridge.enable_icc":"false"},"#,
+            r#""labels":{"com.docker.compose.project":"traefik","com.docker.compose.network":"net-internet","owner":"traefik"},"#,
+            r#""ipam":{"Driver":"default","Options":null,"Config":[{"Subnet":"198.19.129.0/24","Gateway":"198.19.129.1"}]}}"#,
+            "\n",
+            r#"{"name":"bare","driver":"bridge","internal":true,"attachable":true,"enable_ipv6":false,"options":null,"labels":null,"ipam":{"Driver":"default","Config":[]}}"#,
+            "\n",
+        );
+        let nets = network_detail(out.as_bytes()).unwrap();
+        assert_eq!(nets.len(), 2);
+        let (name, live) = &nets[0];
+        assert_eq!(name, "net-internet");
+        assert_eq!(live.project.as_deref(), Some("traefik"));
+        assert_eq!(live.spec.labels.len(), 1, "{:?}", live.spec.labels);
+        assert_eq!(live.spec.labels["owner"], "traefik");
+        assert_eq!(live.spec.internal, Some(false));
+        assert_eq!(live.spec.ipam.len(), 1);
+        assert_eq!(live.spec.ipam[0].subnet.as_deref(), Some("198.19.129.0/24"));
+        assert_eq!(live.spec.ipam[0].gateway.as_deref(), Some("198.19.129.1"));
+        assert_eq!(live.spec.ipam[0].ip_range, None);
+        assert_eq!(
+            live.spec.options["com.docker.network.bridge.enable_icc"],
+            "false"
+        );
+        let (_, bare) = &nets[1];
+        assert_eq!(bare.project, None);
+        assert!(bare.spec.ipam.is_empty() && bare.spec.options.is_empty());
+        assert_eq!(bare.spec.internal, Some(true));
+    }
 
     fn id(c: char) -> String {
         std::iter::repeat_n(c, 64).collect()

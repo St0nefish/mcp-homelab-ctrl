@@ -701,6 +701,14 @@ name, judged here.
     lifecycle verb that touches only other services of the project asks, and so does `pull`.
   - **tenant:** nothing reaches it (`self_target`); the refusal is final.
   - **both:** its `secrets/` cannot be read (`self_target`).
+- The MCP server's own networks (`self_network`), **both** roles, on the server's node: a
+  compose `down`, `rmi` or `rm` of a project that declares, non-external, a network the
+  server's container is attached to, and an `up` or `rebuild` whose rendered definition of
+  that network differs from the live one (so compose would recreate it), are refused. The
+  server would lose its connection mid-run. `data.reason` is `removes`, `recreates`, or
+  `unknown` when the networks could not be read; `data.networks` names them. Not
+  approvable: tell the user, who does it over ssh or with `hlctrl compose` from a
+  workstation. Without the server's self variables this guard does not apply.
 - For why something is down, look before changing anything.
 
 ### The baseline

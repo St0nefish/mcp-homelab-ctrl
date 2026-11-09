@@ -10924,6 +10924,258 @@ mod tests {
         (h, server)
     }
 
+    /// The `docker.container_detail` of container `name`, attached to
+    /// `networks` (`(name, ip)`).
+    fn self_detail(
+        name: &str,
+        networks: &[(&str, &str)],
+    ) -> hlctrl_priv::proto::docker_ops::ContainerDetail {
+        use hlctrl_priv::proto::docker_ops::{ContainerDetail, DetailNetwork, DetailState};
+        ContainerDetail {
+            id: "0".repeat(64),
+            name: name.into(),
+            image_ref: "img:latest".into(),
+            state: DetailState {
+                status: "running".into(),
+                exit_code: 0,
+                restart_count: 0,
+                started_at: "t".into(),
+                finished_at: "f".into(),
+                oom_killed: false,
+            },
+            health: None,
+            env: vec![],
+            env_withheld: 0,
+            mounts: vec![],
+            networks: networks
+                .iter()
+                .map(|(n, ip)| DetailNetwork {
+                    name: (*n).into(),
+                    ip: (*ip).into(),
+                    aliases: vec![],
+                })
+                .collect(),
+            labels: Default::default(),
+            restart_policy: "always".into(),
+            truncated: false,
+            redactions: 0,
+            scrub_incomplete: false,
+        }
+    }
+
+    /// A node `nodeA` where this server runs as `mcp-hl-ctrl` (service
+    /// `mcp`), attached to `net-internet`, which project `traefik` (service
+    /// `traefik`) declares with `subnet` while the live network has
+    /// 198.19.129.0/24.
+    fn self_network_server(
+        dir: &std::path::Path,
+        subnet: &'static str,
+        external: bool,
+    ) -> (hlctrl_core::priv_client::testing::FakeHelper, HomelabServer) {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeNetworks, DockerContainerDetail, DockerPs, IpamPool, LiveNetwork, NetworkSpec,
+            NetworksReport, ProjectNetwork, PsFilter,
+        };
+        let (h, mut server) = self_target_server(dir, &["nodeA"], vec![]);
+        if let Some(id) = server.self_identity.as_mut() {
+            id.service = Some("mcp".into());
+        }
+        h.on::<DockerPs, _>(|p| {
+            Ok(match &p.filter {
+                PsFilter::Service(s) if s.as_str() == "traefik" => {
+                    vec![compose_row("traefik", "traefik")]
+                }
+                PsFilter::Project(p) if p.as_str() == "mcp-hl-ctrl" => {
+                    vec![compose_row("mcp-hl-ctrl", "mcp")]
+                }
+                _ => vec![],
+            })
+        });
+        h.on::<DockerContainerDetail, _>(|p| {
+            Ok(self_detail(
+                p.container.as_str(),
+                &[
+                    ("net-internet", "198.19.129.10"),
+                    ("net-monitor", "198.19.140.3"),
+                ],
+            ))
+        });
+        let pool = |s: &str| IpamPool {
+            subnet: Some(s.into()),
+            gateway: None,
+            ip_range: None,
+        };
+        h.on::<ComposeNetworks, _>(move |p| {
+            Ok(NetworksReport {
+                ok: true,
+                error: None,
+                networks: vec![ProjectNetwork {
+                    key: "net-internet".into(),
+                    name: "net-internet".into(),
+                    external,
+                    rendered: NetworkSpec {
+                        ipam: vec![pool(subnet)],
+                        ..NetworkSpec::default()
+                    },
+                    live: Some(LiveNetwork {
+                        spec: NetworkSpec {
+                            driver: Some("bridge".into()),
+                            internal: Some(false),
+                            attachable: Some(false),
+                            enable_ipv6: Some(false),
+                            ipam: vec![pool("198.19.129.0/24")],
+                            ..NetworkSpec::default()
+                        },
+                        project: Some(p.project.as_str().into()),
+                    }),
+                }],
+                redactions: 0,
+            })
+        });
+        (h, server)
+    }
+
+    fn traefik(op: ComposeLifecycleOperation) -> ComposeLifecycleParams {
+        ComposeLifecycleParams {
+            service: "traefik".into(),
+            reason: None,
+            ..self_lifecycle(op, &[])
+        }
+    }
+
+    fn traefik_remove(op: ComposeRemoveOperation) -> ComposeRemoveParams {
+        ComposeRemoveParams {
+            service: "traefik".into(),
+            node: None,
+            operation: op,
+            services: vec![],
+            reason: None,
+            changelog: true,
+        }
+    }
+
+    fn assert_self_network(
+        out: &ToolOutput,
+        h: &hlctrl_core::priv_client::testing::FakeHelper,
+        reason: &str,
+    ) {
+        use hlctrl_priv::proto::method::Method;
+        assert_eq!(out.0["error"], "self_network", "{}", out.0);
+        assert_eq!(out.0["data"]["reason"], reason, "{}", out.0);
+        assert_eq!(out.0["data"]["project"], "traefik", "{}", out.0);
+        let msg = out.0["message"].as_str().unwrap();
+        assert!(
+            msg.contains("ssh") && msg.contains("hlctrl compose"),
+            "{msg}"
+        );
+        assert!(msg.contains("from="), "{msg}");
+        assert!(
+            h.calls_of(Method::ComposeRun).is_empty(),
+            "{:?}",
+            h.methods()
+        );
+    }
+
+    /// `down` and `rmi` of the project that owns a network this server is
+    /// attached to are refused for an admin, unasked, and nothing runs.
+    #[tokio::test]
+    async fn a_down_of_the_project_owning_the_servers_network_is_refused() {
+        use approval::elicit::Answer;
+        for op in [ComposeRemoveOperation::Down, ComposeRemoveOperation::Rmi] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+            let (Json(out), asked) = in_asking_session(
+                "homelab_compose_remove",
+                &[Answer::Approved],
+                server.homelab_compose_remove(Parameters(traefik_remove(op))),
+            )
+            .await;
+            assert_self_network(&out, &h, "removes");
+            assert_eq!(out.0["data"]["networks"], json!(["net-internet"]));
+            assert!(asked.is_empty(), "{asked:?}");
+        }
+    }
+
+    /// An `up` that would recreate the network (a changed subnet) is
+    /// refused; one whose definition matches the live network runs; a
+    /// project that declares the network external is never refused.
+    #[tokio::test]
+    async fn an_up_is_refused_only_when_it_would_recreate_the_servers_network() {
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert_self_network(&out, &h, "recreates");
+        assert!(
+            out.0["message"].as_str().unwrap().contains("ipam.config"),
+            "{}",
+            out.0
+        );
+
+        for (subnet, external) in [("198.19.129.0/24", false), ("198.19.130.0/24", true)] {
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), subnet, external);
+            let Json(out) = server
+                .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+                .await;
+            assert!(
+                out.0.get("error").is_none(),
+                "{subnet} {external}: {}",
+                out.0
+            );
+            assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
+            let dir = tempfile::tempdir().expect("tempdir");
+            let (h, server) = self_network_server(dir.path(), subnet, external);
+            let Json(out) = server
+                .homelab_compose_remove(Parameters(traefik_remove(ComposeRemoveOperation::Down)))
+                .await;
+            if external {
+                assert_ne!(out.0["error"], "self_network", "{}", out.0);
+            } else {
+                assert_self_network(&out, &h, "removes");
+            }
+        }
+    }
+
+    /// A verb that never removes or recreates a network is not checked, nor
+    /// is anything without the self variables; when the project's networks
+    /// cannot be read (an older helper), the guard refuses (`unknown`).
+    #[tokio::test]
+    async fn the_self_network_guard_applies_only_where_it_can_matter() {
+        use hlctrl_priv::proto::method::Method;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Restart)))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, mut server) = self_network_server(dir.path(), "198.19.130.0/24", false);
+        server.self_identity = None;
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert!(out.0.get("error").is_none(), "{}", out.0);
+        assert!(h.calls_of(Method::ComposeNetworks).is_empty());
+
+        let dir = tempfile::tempdir().expect("tempdir");
+        let (h, server) = self_network_server(dir.path(), "198.19.129.0/24", false);
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeNetworks, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Unavailable,
+                "unknown method compose.networks",
+            ))
+        });
+        let Json(out) = server
+            .homelab_compose(Parameters(traefik(ComposeLifecycleOperation::Up)))
+            .await;
+        assert_self_network(&out, &h, "unknown");
+    }
+
     /// Lifecycle params of `op` on `services` of the project of `mcp`.
     fn self_lifecycle(op: ComposeLifecycleOperation, services: &[&str]) -> ComposeLifecycleParams {
         ComposeLifecycleParams {
@@ -28584,6 +28836,23 @@ nodes:
                         vec![compose_row("mcp-hl-ctrl", "mcp")],
                     );
                     server.self_identity.as_mut().unwrap().service = Some("mcp".into());
+                    // The self-network guard finds the server's container,
+                    // and a project that declares no network of its.
+                    h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(|_| {
+                        Ok(vec![compose_row("mcp-hl-ctrl", "mcp")])
+                    });
+                    h.on::<hlctrl_priv::proto::docker_ops::DockerContainerDetail, _>(|p| {
+                        Ok(self_detail(
+                            p.container.as_str(),
+                            &[("net-internet", "10.0.0.2")],
+                        ))
+                    });
+                    h.on::<hlctrl_priv::proto::docker_ops::ComposeNetworks, _>(|_| {
+                        Ok(hlctrl_priv::proto::docker_ops::NetworksReport {
+                            ok: true,
+                            ..Default::default()
+                        })
+                    });
                     (h, server)
                 };
                 let runs = |h: &FakeHelper| h.calls_of(Method::ComposeRun).len();

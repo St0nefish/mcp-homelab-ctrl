@@ -2083,6 +2083,115 @@ pub struct OneshotResult {
     pub container_left: bool,
 }
 
+/// `compose.networks`: the project's top-level networks as compose renders
+/// them (every profile enabled), each beside the live docker network of
+/// that name. Reads only; the admin's alone (`denied`, rule `admin_only`,
+/// for a tenant). The MCP server asks it for its own self-network guard,
+/// whatever the caller.
+pub struct ComposeNetworks;
+
+impl Op for ComposeNetworks {
+    const METHOD: Method = Method::ComposeNetworks;
+    type Params = NetworksParams;
+    type Result = NetworksReport;
+}
+
+/// `compose.networks`'s request: the project, and who asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworksParams {
+    pub project: ProjectName,
+    /// Who the request is made for: an admin.
+    pub role: Role,
+}
+
+/// `compose.networks`'s result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworksReport {
+    /// Compose rendered the project.
+    pub ok: bool,
+    /// Why not: compose's bounded stderr, or the pre-check's refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Every top-level network the render declares, by key.
+    #[serde(default)]
+    pub networks: Vec<ProjectNetwork>,
+    /// How many secret values (§8.2) were replaced by `<redacted>`. Omitted
+    /// when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+}
+
+/// One top-level network of a project's render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ProjectNetwork {
+    /// Its key under the render's `networks`.
+    pub key: String,
+    /// The docker name compose gives it: its `name`, else the key when
+    /// external, else `<project>_<key>`.
+    pub name: String,
+    /// `external`: compose never creates, recreates or removes it.
+    pub external: bool,
+    /// What the render sets; a field it leaves out is `None` (or empty).
+    pub rendered: NetworkSpec,
+    /// The docker network of that name, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveNetwork>,
+}
+
+/// A network's definition, as compose renders it or as `docker network
+/// inspect` reports it. In a render, a field compose leaves out is `None`
+/// (or empty); a live network fills every field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_ipv6: Option<bool>,
+    /// `driver_opts` / `.Options`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: std::collections::BTreeMap<String, String>,
+    /// `ipam.driver` / `.IPAM.Driver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipam_driver: Option<String>,
+    /// `ipam.config` / `.IPAM.Config`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipam: Vec<IpamPool>,
+    /// `labels` / `.Labels`, less compose's own `com.docker.compose.*`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// One IPAM pool of a network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct IpamPool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_range: Option<String>,
+}
+
+/// A live docker network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LiveNetwork {
+    pub spec: NetworkSpec,
+    /// Its `com.docker.compose.project` label: the project that created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// `compose.ps`.
 pub struct ComposePs;
 

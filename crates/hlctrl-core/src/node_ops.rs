@@ -599,6 +599,7 @@ pub fn exec_may_have_run(e: &HlError) -> bool {
                 | HlError::InvalidInput { .. }
                 | HlError::Denied { .. }
                 | HlError::SelfTarget { .. }
+                | HlError::SelfNetwork { .. }
                 | HlError::ForbiddenByGrant { .. }
                 | HlError::UnknownNode { .. }
                 | HlError::Locked { .. }
@@ -1031,6 +1032,10 @@ mod tests {
             },
             HlError::SelfTarget {
                 message: "x".into(),
+            },
+            HlError::SelfNetwork {
+                message: "x".into(),
+                data: Default::default(),
             },
             HlError::ForbiddenByGrant { op: "x".into() },
             HlError::UnknownNode { node: "x".into() },

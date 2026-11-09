@@ -723,7 +723,23 @@ Notes:
     would kill itself mid-call and the helper would kill compose half-way. Without
     `HLCTRL_MCP_SELF_SERVICE` every lifecycle verb on the project is refused; `pull` still
     asks. Redeploy the server with `hlctrl compose` from a workstation, or by a release.
-  - **both:** reads of the project's `secrets/` are refused.
+  - **both:** reads of the project's `secrets/` are refused. And a compose operation
+    that would remove or recreate a docker network the server's own container is attached
+    to is refused (`self_network`), on any project of the server's node: `down`, `rmi` or
+    `rm` of the project that declares the network non-external, or `up` or `rebuild`
+    whose rendered definition of it differs from the live network (driver, `internal`,
+    `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what compose would recreate
+    it for). The server reaches its node through that network, so the operation would cut
+    it off mid-run. Do such work over ssh on the node, or with `hlctrl compose` from a
+    workstation. If the server's address on that network moves (for example alpha's
+    `net-internet`, where the server is pinned at an address the `hlctrl` key's `from=`
+    allows), add the new address to the key's `from=` pins first, move the server, then
+    drop the old one. The guard reads the server's networks with
+    `docker.container_detail` and the project's with the helper op `compose.networks`, so
+    the node's helper must be this release's: an older one makes the guard refuse
+    (`reason: unknown`) every `down`, `rmi`, `rm`, `up` and `rebuild` on the server's node
+    until it is updated (`hlctrl privileges --update`). Without the self variables the
+    server does not know its own container, and the guard does not apply.
 - Terminate TLS in front (any reverse proxy). OAuth requires an `https` issuer, resource and
   JWKS URI except on loopback.
 - A tool response is a `text/event-stream` held open for as long as the call runs (minutes

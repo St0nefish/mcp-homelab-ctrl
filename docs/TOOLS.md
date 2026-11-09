@@ -3919,6 +3919,12 @@ the tag. Any of these refuses the operation before compose runs.
   service (`HLCTRL_MCP_SELF_SERVICE`; every lifecycle verb while unset);
   `pull`, and lifecycle verbs on its other services, ask for approval
   instead.
+- **Self-network** — `self_network` (`data` `{node, project, op, reason,
+  networks}`), for every caller, raised after discovery and before any
+  `compose.run`: on the server's own node, an `up` or `rebuild` that would
+  recreate, or a `down`, `rmi` or `rm` that would remove, a network the
+  server's own container is attached to, or one where that cannot be ruled
+  out (`reason: unknown`). See *Self identity*.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
   takes the project's lock itself, before running compose), and split by
   shape:
@@ -5976,6 +5982,34 @@ What is guarded:
   server's own, is refused with `self_target` for both roles, since which
   project encloses the path is not known. A read is not refused for either.
   `homelab_secret_list` (names only) is not guarded.
+
+**The server's own networks (`self_network`, both roles).** On the
+server's own node (`HLCTRL_MCP_SELF_NODE`), `homelab_compose` `up` and
+`rebuild` and `homelab_compose_remove` `down`, `rmi` and `rm` are refused for
+every caller, unasked, when they would remove or recreate a docker network the
+server's own container is attached to: the server reaches its node through it,
+and would lose the connection mid-run. The server's networks are those of the
+containers of `HLCTRL_MCP_SELF_PROJECT` (of `HLCTRL_MCP_SELF_SERVICE` when
+set), read with `docker.container_detail`; the target project's are its
+rendered top-level networks beside the live ones (helper op
+`compose.networks`, asked as the admin). `down`, `rmi` and `rm` are refused
+when the project declares one of them non-external; `up` and `rebuild` when
+the project created it (its `com.docker.compose.project` label) and its
+rendered definition differs from the live network in what the render sets:
+`driver` (default `bridge`), `internal`, `attachable`, `enable_ipv6`,
+`driver_opts` (each rendered option), `ipam.driver`, `ipam.config` (the
+pools, their subnet, gateway and range) or `labels`. This approximates
+compose's own `config-hash` comparison: an option or label the render drops,
+or a field it leaves to the daemon's default, is not seen. A project that
+does not render is not refused (compose cannot run it either). Error
+`self_network`, with `data` `{node, project, op, reason, networks}`;
+`reason` is `removes`, `recreates`, or `unknown` when the server's networks
+or the project's could not be read (an older helper without
+`compose.networks`, no running container of the server's own project), which
+is refused too. The message says to do it over ssh or with `hlctrl compose`
+from a workstation, and to update the `hlctrl` key's `from=` pins before the
+server's address on the network moves. Without the self variables the guard
+does not apply. The CLI has no such guard: it does not run inside the server.
 
 An admin's approval follows the tool's mode: a tool set to `never` in
 `approval.tools` runs unasked, and `approval.triggers.self_target: never`
