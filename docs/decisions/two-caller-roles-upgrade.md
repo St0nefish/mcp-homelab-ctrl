@@ -956,3 +956,23 @@ homelab-ctrl-config `nodes/charlie/policy.yaml` (the tools never write that repo
 - the bind profiles `kopia-sources` and `kopia-repo` (`/bulk/backup/kopia`, `/tmp/kopia`)
   and the image grant `kopia/kopia` go with the A.1 rewrite, which deletes the whole
   `bind:` and `compose.grants` sections on charlie: nothing extra to do for them.
+
+### A.10 Healthchecks: the owner's rule
+
+Every service has a `healthcheck` with a `test`: the app's health endpoint or subcommand,
+else a listen check (`/proc/net/tcp`), else process liveness. Opting out
+(`disable: true` with a comment on its line) is for throwaway test endpoints only: today
+the `traefik/whoami` containers, and nothing else. A commented opt-out is the warning
+`standards:healthcheck_disabled`; an uncommented one, and a service with no `healthcheck`,
+refuse a tenant (`standards:healthcheck`). Running containers that are `unhealthy`, or that
+run with no health and are not an opt-out, show as `drift` in `homelab_compose_standards`.
+
+An image with nothing to probe with (a scratch image) mounts a static probe instead of
+opting out: a `type: image` volume of `busybox:musl` at `/probe` (`image.subpath: bin`),
+with `["CMD", "/probe/busybox", "wget", ...]` as the test (`homelab_usage` section
+`standards` has the snippet). delta `continuwuity` uses it, probing
+`/_matrix/client/versions`. An image mount needs Docker Engine 28 or newer, and Docker
+still marks it experimental: a node below Engine 28 cannot use the pattern, and its
+services need another check (or stay a finding until the engine is updated). The helper
+admits image mounts for both callers; they are no baseline item.
+

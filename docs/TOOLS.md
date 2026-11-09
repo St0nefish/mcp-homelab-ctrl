@@ -304,7 +304,15 @@ and disagree resolve to `required`.
     the image's own HEALTHCHECK (`docker.image_inspect`'s `healthcheck`,
     reported per image in `ConfigReport.standards.image_healthchecks`) as the
     service's `healthcheck:` block to add; it is absent when the node lacks
-    the image or the image has none. `standards:port_bind_address` compares
+    the image or the image has none. Without one, a `standards:healthcheck`
+    or `standards:healthcheck_disabled` suggestion is a check built from
+    what the image's files hold (`ConfigReport.standards.image_tools`:
+    `{shell, curl, wget, busybox}` per image, read by the helper from the
+    image's overlay2 layers, existence only; an image left out is not
+    known and gets no suggestion): curl, wget or busybox wget against
+    `http://127.0.0.1:<port>/<path>`, a shell's `/proc/net/tcp` listen
+    check, or for a scratch-like image the `busybox:musl` image-mount
+    probe. `standards:port_bind_address` compares
     a published port's address with the node's inventory `lan_ip`; without
     one it is not checked. Line comments (several rules' "with a comment")
     are read from the raw file: the item's own line or a comment-only line
@@ -4139,7 +4147,12 @@ Checks compose projects against the homelab compose standards (§Conventions,
   `expected`, `actual`, `source`; read with `docker.container_detail` for
   the caller's role, `hlctrl_core::standards::drift::gw_priority_drift`);
   `drift_error` says why the containers could not be read. An engine older
-  than 28 reports no `GwPriority`, and its endpoints are not judged.
+  than 28 reports no `GwPriority`, and its endpoints are not judged. A
+  running container whose health is `unhealthy`, or that reports no health
+  at all unless its service is a commented `disable: true` opt-out, is a
+  `drift` finding of rule `standards:healthcheck` (from the same
+  `docker.container_detail` read, `drift::container_drift`; one still
+  `starting` is not judged).
   `checked`, `findings` and `summary` are absent while the standards are off
   (`enabled: false`, and then nothing is asked of any node when no `service`
   is named). A project that does not render, or a node that could not be

@@ -10,7 +10,7 @@
 //! is never unjudged in any map this module walks: compose allows extensions
 //! at the top level and in every definition below it (a service, its
 //! `build`, `deploy` and its `resources`, a hook, a network attachment, a
-//! long-form mount and its `bind`/`volume`/`tmpfs`, a top-level volume,
+//! long-form mount and its `bind`/`volume`/`tmpfs`/`image`, a top-level volume,
 //! network, `ipam`, secret or config), and they set nothing.
 //!
 //! Pure: the caller supplies the rendered config.
@@ -200,8 +200,13 @@ const MOUNT: &[&str] = &[
     "bind",
     "volume",
     "tmpfs",
+    "image",
 ];
-const MOUNT_TYPES: &[&str] = &["bind", "volume", "tmpfs"];
+/// `image`: another image's filesystem, mounted read-only (Docker Engine 28
+/// and newer); no host path, so no bind or path rule applies.
+const MOUNT_TYPES: &[&str] = &["bind", "volume", "tmpfs", "image"];
+/// An image mount's options: the directory of the image it mounts.
+const MOUNT_IMAGE: &[&str] = &["subpath"];
 const MOUNT_BIND: &[&str] = &["propagation", "create_host_path", "selinux", "recursive"];
 /// Propagation that never carries a mount made in the container back to
 /// the host.
@@ -450,6 +455,9 @@ impl Walk<'_> {
             }
             if let Some(t) = m.get("tmpfs") {
                 self.keys(&format!("{p}tmpfs."), t, MOUNT_TMPFS);
+            }
+            if let Some(i) = m.get("image") {
+                self.keys(&format!("{p}image."), i, MOUNT_IMAGE);
             }
         }
     }
@@ -737,7 +745,8 @@ mod tests {
                 "pre_stop": "x",
                 "networks": {"lan": {"driver_opts": {"x": "y"}}},
                 "volumes": [
-                    {"type": "image", "source": "alpine", "target": "/i"},
+                    {"type": "image", "source": "alpine", "target": "/i",
+                     "image": {"subpath": "bin", "other": 1}},
                     {"type": "bind", "source": "/x", "target": "/x",
                      "bind": {"propagation": "rshared", "recursive": "writable"}},
                     {"type": "volume", "source": "v", "target": "/v", "extra": 1}
@@ -768,7 +777,7 @@ mod tests {
             svc("post_start[0].cap_add"),
             svc("pre_stop"),
             svc("networks.lan.driver_opts"),
-            svc("volumes[0].type:image"),
+            svc("volumes[0].image.other"),
             svc("volumes[1].bind.propagation:rshared"),
             svc("volumes[1].bind.recursive:writable"),
             svc("volumes[2].extra"),

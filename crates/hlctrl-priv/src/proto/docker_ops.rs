@@ -2091,6 +2091,28 @@ pub struct StandardsSources {
     /// count as the service's own).
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub image_healthchecks: std::collections::BTreeMap<String, ImageHealthcheck>,
+    /// What each image a service with no healthcheck of its own (or a
+    /// disabled one) runs contains to probe with, for the images whose
+    /// files the helper could read (overlay2 layers, existence only):
+    /// which real check the standards suggest. An image left out is not
+    /// known, and gets no tool-based suggestion.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_tools: std::collections::BTreeMap<String, ImageTools>,
+}
+
+/// Which probing tools an image's files hold (literal paths, never
+/// followed through a symlink; existence only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ImageTools {
+    /// `bin/sh` or `usr/bin/sh`.
+    pub shell: bool,
+    /// `usr/bin/curl`, `bin/curl` or `usr/local/bin/curl`.
+    pub curl: bool,
+    /// `usr/bin/wget` or `bin/wget`.
+    pub wget: bool,
+    /// `bin/busybox` or `usr/bin/busybox`.
+    pub busybox: bool,
 }
 
 /// One raw compose file of [`StandardsSources`].
