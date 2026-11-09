@@ -2042,15 +2042,6 @@ dependencies = [
 ]
 
 [[package]]
-name = "markdown"
-version = "1.0.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a5cab8f2cadc416a82d2e783a1946388b31654d391d1c7d92cc1f03e295b1deb"
-dependencies = [
- "unicode-id",
-]
-
-[[package]]
 name = "matchers"
 version = "0.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2623,6 +2614,18 @@ checksum = "1d30c53c26bc5b31a98cd02d20f25a7c8567146caf63ed593a9d87b2775291be"
 dependencies = [
  "base64 0.22.1",
  "serde_core",
+]
+
+[[package]]
+name = "pep440_rs"
+version = "0.7.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "31095ca1f396e3de32745f42b20deef7bc09077f918b085307e8eab6ddd8fb9c"
+dependencies = [
+ "once_cell",
+ "serde",
+ "unicode-width",
+ "unscanny",
 ]
 
 [[package]]
@@ -3333,10 +3336,11 @@ dependencies = [
 
 [[package]]
 name = "rumdl"
-version = "0.2.69"
+version = "0.3.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9649ca0d8f9b071f6dd3ef5ca409c460ee756276cea15e87cc053e553180508d"
+checksum = "9130c2f81f49b4dd17f589d11bf558c95d385e78f2e6241a2b6477b0944b1bfa"
 dependencies = [
+ "aho-corasick",
  "clap",
  "clap_complete",
  "dyn-clone",
@@ -3346,11 +3350,12 @@ dependencies = [
  "indexmap",
  "libc",
  "log",
- "markdown",
+ "memchr",
  "mimalloc",
  "oxc_allocator",
  "oxc_parser",
  "oxc_span",
+ "pep440_rs",
  "percent-encoding",
  "pulldown-cmark",
  "regex",
@@ -3358,10 +3363,13 @@ dependencies = [
  "serde",
  "serde_json",
  "serde_yaml",
+ "similar 3.2.1",
  "thiserror 2.0.21",
  "tikv-jemallocator",
  "toml",
  "toml_edit",
+ "unicase",
+ "unicode-id",
  "unicode-normalization",
  "unicode-width",
  "windows-sys 0.61.2",
@@ -4621,6 +4629,12 @@ name = "unsafe-libyaml"
 version = "0.2.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "673aac59facbab8a9007c7f6108d11f63b603f7cabff99fabf650fea5c32b861"
+
+[[package]]
+name = "unscanny"
+version = "0.1.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "e9df2af067a7953e9c3831320f35c1cc0600c30d44d9f7a12b01db1cd88d6b47"
 
 [[package]]
 name = "untrusted"

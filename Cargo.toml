@@ -94,7 +94,7 @@ openssh      = { version = "0.11", default-features = false, features = ["native
 # `default-features = false` drops the `parallel` (rayon) and `native`
 # (tower-lsp/tokio/notify/...) feature sets, which are for the CLI and LSP
 # server. The library API we use needs neither.
-rumdl        = { version = "=0.2.69", default-features = false }
+rumdl        = { version = "=0.3.2", default-features = false }
 
 # Scratch space *outside* the repository for the changelog's out-of-tree commit
 # path (the rendered entry and a temp index), and throwaway repos in tests.
