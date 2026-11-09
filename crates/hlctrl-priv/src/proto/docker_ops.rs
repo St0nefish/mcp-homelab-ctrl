@@ -881,6 +881,10 @@ pub struct DetailNetwork {
     /// `IPAddress`; empty when the container is not running.
     pub ip: String,
     pub aliases: Vec<String>,
+    /// `GwPriority` (Docker Engine 28 and newer): which network's gateway
+    /// the container's default route uses. Absent from an older engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gw_priority: Option<i64>,
 }
 
 /// `docker.image_inspect`.
@@ -1178,6 +1182,17 @@ pub struct ImageRow {
     pub digest: String,
     pub created_at: String,
     pub size: String,
+}
+
+/// A docker network by name, and its definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NamedNetwork {
+    pub name: String,
+    pub spec: NetworkSpec,
+    /// `true`: the live docker network. `false`: what the compose file
+    /// that declares it says (the network does not exist yet).
+    pub live: bool,
 }
 
 /// `docker.df`.
@@ -2041,6 +2056,11 @@ pub struct StandardsSources {
     /// [`STANDARDS_SOURCES_MAX`] bytes.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub omitted: Vec<String>,
+    /// The live docker network of each network the render names (by its
+    /// docker name), for those that exist: driver, `internal` and labels
+    /// decide the `gw_priority` an attachment to it must carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NamedNetwork>,
 }
 
 /// One raw compose file of [`StandardsSources`].

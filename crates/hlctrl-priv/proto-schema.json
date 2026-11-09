@@ -8467,6 +8467,98 @@
                 },
                 "type": "array"
               },
+              "networks": {
+                "items": {
+                  "properties": {
+                    "live": {
+                      "type": "boolean"
+                    },
+                    "name": {
+                      "type": "string"
+                    },
+                    "spec": {
+                      "properties": {
+                        "attachable": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "driver": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "enable_ipv6": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "internal": {
+                          "type": [
+                            "boolean",
+                            "null"
+                          ]
+                        },
+                        "ipam": {
+                          "items": {
+                            "properties": {
+                              "gateway": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "ip_range": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              },
+                              "subnet": {
+                                "type": [
+                                  "string",
+                                  "null"
+                                ]
+                              }
+                            },
+                            "type": "object"
+                          },
+                          "type": "array"
+                        },
+                        "ipam_driver": {
+                          "type": [
+                            "string",
+                            "null"
+                          ]
+                        },
+                        "labels": {
+                          "additionalProperties": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        },
+                        "options": {
+                          "additionalProperties": {
+                            "type": "string"
+                          },
+                          "type": "object"
+                        }
+                      },
+                      "type": "object"
+                    }
+                  },
+                  "required": [
+                    "live",
+                    "name",
+                    "spec"
+                  ],
+                  "type": "object"
+                },
+                "type": "array"
+              },
               "omitted": {
                 "items": {
                   "type": "string"
@@ -12931,6 +13023,13 @@
                     "type": "string"
                   },
                   "type": "array"
+                },
+                "gw_priority": {
+                  "format": "int64",
+                  "type": [
+                    "integer",
+                    "null"
+                  ]
                 },
                 "ip": {
                   "type": "string"
