@@ -141,7 +141,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "secrets",
             "Point this entry at a regular file, not a directory or special file.",
         ),
-        B::Fixed(F::Interpolated) => h("bind-mounts", "Write this path literally, without `$`."),
+        B::Fixed(F::Interpolated) => h(
+            "env-and-interpolation",
+            "Set this variable as a plain value in the project's own `.env`, or write the path \
+             literally.",
+        ),
         B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
             "Keep `include:` and `extends:` files inside the project directory.",

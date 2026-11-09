@@ -841,10 +841,23 @@ and disagree resolve to `required`.
     that dies after taking a request is `unreachable` with `outcome_unknown`.
     Other kinds seen here: `bind_denied` (`data.violations`: the helper's
     compose check refused the project for the caller's role; each violation
-    is `{service?, kind, path, rule, item?}`, `item` being, on a tenant's
-    refusal of an out-of-scope item, that item tagged by `kind` (`bind`,
-    `cap`, `network`, `volume`, ...), so the refusal can name the grant
-    allowance field that would admit it). The check is the helper's,
+    is `{service?, kind, path, rule, item?, written?, detail?}`, `item` being,
+    on a tenant's refusal of an out-of-scope item, that item tagged by `kind`
+    (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name the
+    grant allowance field that would admit it). A path compose reads before it
+    renders (`env_file`, `label_file`, `include`, `extends`) written with
+    variables is resolved from the project's own `.env` (an `include`d file:
+    the including file's values first, then its own env file) and judged as if
+    written so: `path` is the resolved path and `written` the path as written,
+    and `message` shows both (`env_file ${PROJECT_BASE_PATH}/x.env ->
+    /pool/apps/other/x.env (floor:other_project)`). One the helper cannot
+    resolve (an unset variable, a form other than `${VAR}`, `$VAR`,
+    `${VAR:-default}`, `${VAR-default}` and `$$`, a variable compose takes from
+    its own environment, a value that is not plain) keeps `path` as written,
+    is rule `interpolated`, and `detail` says why, shown in `message` beside
+    the rule (`env_file ${PROJECT_BASE_PATH}/x.env (interpolated:
+    PROJECT_BASE_PATH unset)`). The same `written` and `detail` appear on
+    `compose.config`'s `host_paths` entries. The check is the helper's,
     compiled in and decided by the caller's role. An operator session or the
     CLI (admin) is refused only `invalid_path`, `io`, `secrets_interpolation`
     (interpolation from another directory's `secrets/`; the project's own is

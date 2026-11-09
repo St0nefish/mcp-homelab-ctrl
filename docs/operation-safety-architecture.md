@@ -1643,8 +1643,10 @@ root without `secret_mounts` when the grant is written.
 A symlink component is a finding (`symlink`, Strict) unless only root could
 have made it (the link is root-owned and every directory above it is
 root-owned and not group- or other-writable), in which case it is followed
-and the real path is judged. `$`-interpolated paths cannot be judged
-beforehand and are `interpolated` (Strict). Both are refused to a tenant and
+and the real path is judged. A path compose reads before it renders
+written with variables is resolved from the project's own `.env` and judged
+as the resolved path; one that cannot be resolved the way compose would is
+`interpolated` (Strict). Both Strict findings are refused to a tenant and
 admitted for an admin.
 
 **Exec into a privileged container.** The caller's role decides. For an admin,

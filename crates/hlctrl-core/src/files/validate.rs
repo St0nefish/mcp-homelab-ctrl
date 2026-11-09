@@ -325,6 +325,8 @@ mod tests {
             path: "privileged".into(),
             rule: "capability:privileged".into(),
             item: Some(Item::Privileged),
+            written: None,
+            detail: None,
         };
         h.with_config_report(ConfigReport {
             ok: true,

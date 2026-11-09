@@ -96,21 +96,7 @@ impl ContentGate {
 /// the MCP envelope treat a refusal found by a dry run exactly as one the
 /// helper raised for a run.
 pub fn bind_denied(node: &str, violations: Vec<BindViolation>) -> HlError {
-    let lines: Vec<String> = violations
-        .iter()
-        .map(|v| {
-            format!(
-                "{}{} {} ({})",
-                v.service
-                    .as_deref()
-                    .map(|s| format!("service {s}: "))
-                    .unwrap_or_default(),
-                v.kind,
-                v.path,
-                v.rule
-            )
-        })
-        .collect();
+    let lines: Vec<String> = violations.iter().map(ToString::to_string).collect();
     let value = serde_json::to_value(&violations).unwrap_or_default();
     HlError::Helper {
         node: node.to_string(),
@@ -295,6 +281,8 @@ mod tests {
             item: Some(Item::Network {
                 name: "net-x".into(),
             }),
+            written: None,
+            detail: None,
         };
         let mut c = check(vec![]);
         ContentGate::Tenant.check("n", &c).unwrap();

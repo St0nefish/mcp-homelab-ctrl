@@ -615,6 +615,8 @@ fn refuse_stale(
                 path: r.path,
                 rule: r.rule,
                 item: None,
+                written: r.written,
+                detail: r.detail,
             })
             .collect();
     if v.is_empty() {

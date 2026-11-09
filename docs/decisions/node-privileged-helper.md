@@ -2147,8 +2147,48 @@ it, with that service's allowance for a tenant.
 Root reads them all, so a symlink or `..` among them reads, and with `build` uploads, any
 file on the node. The pre-check (step 1) therefore judges `.env`, the `-f` files and every
 `env_file`, `include` and `extends` path before compose runs, and the full check judges the
-build paths before `up --build`. A raw-YAML value holding `$` is interpolated by compose and
-cannot be judged beforehand: it is refused (`interpolated`).
+build paths before `up --build`.
+
+**Variables in raw paths** (`compose::interp`). A raw-YAML `env_file`, `label_file`,
+`include` (`path`, `project_directory`, `env_file`) or `extends.file` value holding `$` is
+resolved before it is judged, the way compose resolves it, and the resolved path is then
+judged by every rule below exactly as if it had been written so: interpolation never
+admits what the literal path would not, for either role.
+
+- *Values.* A `-f` file, and every file reached from it by `extends`, is interpolated
+  from the project's `.env` (the one compose reads with `--project-directory .`; the
+  helper passes no `--env-file`). An `include`d file is interpolated from the including
+  file's values, then the include's own env files for what those do not set: its
+  `env_file` list (a later file over an earlier one, `/dev/null` skipped) or, without
+  one, the `.env` of its project directory when it exists. This is compose's merge
+  (`compose-go` `loader/include.go`: `environment.Clone().Merge(envFromFile)`, where
+  `Mapping.Merge` keeps a key already set), and `docker compose config` (v2.39) read the
+  same files on a fixture with a parent and a child `.env` setting the same variable.
+- *Reading.* Each env file is read like a compose file (`openat2` beneath the project
+  directory, no symlink, a regular file, `fsops::edit::Verified`), and only from inside
+  the project directory. A value is taken only when `env::env_value` reads it verbatim
+  (bare, `'…'`, or `"…"` with no `$`, `\` or inner quote; no key set twice); an empty
+  one is the empty string. An env file compose would read that the helper cannot (absent
+  where required, outside the project, unreadable, not an env file) leaves every
+  variable it might set unresolved, unless a file above it sets the variable.
+- *Process environment.* Compose's own environment (`exec::base_env` for docker:
+  `PATH`, `LANG`, `HOME`, `DOCKER_CONFIG`; `DOCKER_CLI_HINTS`) wins over every env file,
+  so those names, and every `COMPOSE_*` and `DOCKER_*` name, are never resolved from a
+  file.
+- *Syntax.* `${VAR}`, `$VAR`, `${VAR:-default}` (unset or empty), `${VAR-default}`
+  (unset) and `$$` (a literal `$`). Refused: `${VAR:?…}`, `${VAR?…}`, `${VAR:+…}`,
+  `${VAR+…}`, a `$` or `{` inside a default (nested expansion), a `$` before anything but
+  a name or `{`, an unclosed `${`, and an unset variable with no default (compose would
+  substitute an empty string with a warning).
+- *Refusals.* A path that does not resolve is `interpolated` (`Strict`) with its path as
+  written and `detail` naming why (`PROJECT_BASE_PATH unset`). A resolved path keeps its
+  own rule and reports `path` resolved and `written` as written; `bind_denied`'s message
+  shows `<kind> <written> -> <path> (<rule>)`. An unresolved `include` or `extends` is not
+  followed.
+- *Values in output.* Only these path positions are resolved, and the resolved path is
+  what reports and refusals show, so a value placed in `.env` and used in a path is
+  shown. The scrub covers values from the project's `secrets/` (§11.10), not from
+  `.env`, which an admin reads anyway; secret values do not belong in path variables.
 
 ### 10.3 Host-path rules per caller
 
@@ -2197,17 +2237,22 @@ choosing its class. The decider then gives every path its verdict for the reques
   another mount's source (`writable_contains_mount`): only `secret_mounts` with a `binds`
   entry gets a tenant past those (`decide::tenant::strict_for_tenant`).
 
-**Reports.** Each verdict is `{service?, kind, path, read_only, allowed, rule}`
-(`compose.config`'s `host_paths`), where `path` is the path made absolute against its base.
+**Reports.** Each verdict is `{service?, kind, path, read_only, allowed, rule, written?,
+detail?}` (`compose.config`'s `host_paths`), where `path` is the path made absolute against
+its base; for a raw path written with variables, `written` is the path as written and
+`path` the resolved one, or `path` stays as written and `detail` says why it did not
+resolve (§10.2 *Variables in raw paths*).
 An allowed entry's `rule` is its InScope rule (`project_local`, `secrets_delivery`,
 `socket_proxy:read`) when nothing on its trail reaches outside the project; otherwise
 `admin` for an admin, and `allowance:<field>` (`allowance:binds`, `allowance:networks`,
 ...) for a tenant, naming the first allowance field that admitted it. A refused entry's
-`rule` is the rule id. Each violation is `{service?, kind, path, rule, item?}`; `item` is
+`rule` is the rule id. Each violation is `{service?, kind, path, rule, item?, written?,
+detail?}`; `item` is
 present on a tenant's refusal of an out-of-scope item, so the refusal can name the
 allowance field that would admit it, and absent where no allowance lifts the refusal. The
 `bind_denied` message names the service, the kind, the path and the rule for every
-violation. The unverified-proxy note (`socket_proxy_unverified`) is reported only beside a
+violation (`<kind> <written> -> <path> (<rule>)` for a resolved path, `(<rule>: <detail>)`
+for an unresolved one). The unverified-proxy note (`socket_proxy_unverified`) is reported only beside a
 refused mount of the same service.
 
 **Rules, in order** (`compose::bind::check`). Phase A resolves the path (rules 0 and 1's
@@ -3293,7 +3338,7 @@ container that exits between the two is left out; docker being absent is
 |---|---|---|---|---|---|---|---|
 | `compose.discover` | `root?: RootName` | `{projects: [{project, root, dir: PathRef, files: [rel], from: probe\|label}], skipped: [{root: RootName, name, reason: hidden\|ignored\|not_utf8\|bad_name\|no_project_name\|unopenable}]}`; a `name` that is not UTF-8 is decoded lossily (U+FFFD) | - | - | `discover_on_node` (`crates/hlctrl-compose/src/discovery.rs`), via `build_targets_for_node` and `build_targets_all_nodes` (`crates/hlctrl-cli/src/compose_ops.rs`) | native | Read. This is the enumeration that projects resolve against (§10.1) |
 | `compose.locate` | `project: ProjectName` | `{dir: PathRef, files: [rel], from}` | - | - | `resolve_matched` (`crates/hlctrl-core/src/files/target.rs`) and `fetch_compose_yaml` (`crates/hlctrl-compose/src/discovery.rs`) | native | §10.1 |
-| `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}`; `report_shared?: AllowanceFields` (report only: an item it would admit, matched as a tenant allowance is, is `in_shared`; it admits nothing) | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule}], items: [{service?, item: Item, elevated, rule, status: in_baseline\|in_allowance\|in_shared\|new}], refusals: [BindViolation], baseline: recorded\|seeded\|none, depends_on?: {service: [service]}, redactions?}`; `depends_on` is each rendered service's dependencies, every `depends_on` edge, what a run naming services deploys besides them; `rule` is the rule that allowed or refused the path (§10.3). The project renders with every profile it declares enabled (`config --profiles`). `items` holds every out-of-scope item of the render once per service, `elevated` from `baseline::item::elevated`, its status the first of: the baseline holds it (§10.11), the tenant's allowance admits it, `report_shared` would, nothing does (an item several entries name takes the least admitted). `refusals` is what a run by this role would refuse. When the pre-check refuses, compose is not run: `ok` is false, `host_paths` and `refusals` hold the pre-check's verdicts, and `baseline` is `none` unless a record was read | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --profiles`, then `… --profile <each> config --format json`, cwd `<fd:dir>` (§6.5); with no record, the seed's `docker ps -a` and `docker inspect` (§10.11). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
+| `compose.config` | `project`; `candidate?: {file: rel, content: {stream, length ≤ 1 MiB, sha256}}`; `report_shared?: AllowanceFields` (report only: an item it would admit, matched as a tenant allowance is, is `in_shared`; it admits nothing) | `{ok, error?, services: [ServiceName], host_paths: [{service?, kind, path, read_only, allowed, rule, written?, detail?}], items: [{service?, item: Item, elevated, rule, status: in_baseline\|in_allowance\|in_shared\|new}], refusals: [BindViolation], baseline: recorded\|seeded\|none, depends_on?: {service: [service]}, redactions?}`; `depends_on` is each rendered service's dependencies, every `depends_on` edge, what a run naming services deploys besides them; `rule` is the rule that allowed or refused the path (§10.3). The project renders with every profile it declares enabled (`config --profiles`). `items` holds every out-of-scope item of the render once per service, `elevated` from `baseline::item::elevated`, its status the first of: the baseline holds it (§10.11), the tenant's allowance admits it, `report_shared` would, nothing does (an item several entries name takes the least admitted). `refusals` is what a run by this role would refuse. When the pre-check refuses, compose is not run: `ok` is false, `host_paths` and `refusals` hold the pre-check's verdicts, and `baseline` is `none` unless a record was read | SH P | in (0) | `validate_compose` and `validate_compose_in` (`crates/hlctrl-core/src/files/validate.rs`), via `write_validated` (`crates/hlctrl-mcp/src/main.rs`) | `$DOCKER compose -p <p> --project-directory . -f <file>… config --profiles`, then `… --profile <each> config --format json`, cwd `<fd:dir>` (§6.5); with no record, the seed's `docker ps -a` and `docker inspect` (§10.11). With a candidate (`candidate.file` must be one of the project's files, else `schema`), the project files are copied into a fresh directory `/run/hlctrl-priv/compose-<16 hex>` (mode 0700; the parent must be owned by the helper's uid with no group or other bits), named `<index>-<file name>`, with `candidate.file`'s content replaced; each `-f` is then `<fd:copy dir>/<index>-<file name>`, and the cwd (so `--project-directory`) is still the real directory. The copy directory is removed when the op ends. An `include` or `extends.file` path relative to a compose file resolves against the copy directory and fails validation | Reports and never refuses. **The rendered config is never returned**, because interpolation can expand secrets: only services, host paths and the error text (bounded) leave the helper |
 | `compose.run` | `project`; `verb: up\|rebuild\|start\|stop\|restart\|down\|rm\|rmi\|pull\|{kill: Signal}`, `Signal` one of `KILL`, `TERM`, `HUP`, `INT`, `USR1`, `USR2`, `STOP`, `CONT`; `services?: [ServiceName]` (1..=64; refused for `down` and `rmi`, required for `kill`) | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), via `Scheduler::run` (`crates/hlctrl-compose/src/scheduler.rs`), `homelab_compose`, `homelab_compose_remove` and `run_compose` (`crates/hlctrl-mcp/src/main.rs`) and `run_compose_cmd` (`crates/hlctrl-cli/src/main.rs`) | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] <verb words> [--no-deps] [-- <svc>…]`, cwd `<fd:dir>` (§6.5). Verb words as `ComposeVerb::words` (`crates/hlctrl-priv/src/proto/docker_ops.rs`): `up -d`, `up -d --build`, `start`, `stop`, `restart`, `down`, `rm -f`, `down --rmi all`, `pull`, `kill -s SIG<signal>` (one static fragment per signal; no `--remove-orphans`, nothing removed). `--profile` only with `services`, for the profiles they are gated by (§10.1 "Services"); `--no-deps` only for `restart` with `services` | The pre-check (§10.2 step 1) runs for every verb, and the full bind check and the capability check (§10.10) for `up`, `rebuild`, `start` and `restart`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. Services are resolved per §10.1. The final `{exit_code}` is compose's (or 128 + signal); a non-zero exit is not an error. The self-target check stays on the controller (`run_compose`, `crates/hlctrl-mcp/src/main.rs`): a tenant is refused (`self_target`), an admin is asked once (approval trigger `self_target`) |
 | `compose.build` | `project`; `services?: [ServiceName]` (1..=64); `no_cache?: bool`; `pull?: bool` | streams 1/2; final `{exit_code}` | EX P (session or own) | out (1, 2) | `run_compose_streaming` (`crates/hlctrl-compose/src/dispatch.rs`), before `compose.run`, for a `rebuild` with `no_cache` or `pull`; both calls are made in one `lock.session` holding EX on the project (waiting 30 s, `locked` when busy), keyed on the top-level directory `compose.locate` names, so the ops reuse the held key | `$DOCKER compose --progress json -p <p> --project-directory . -f <file>… [--profile <profile>…] build [--no-cache] [--pull] [--with-dependencies -- <svc>…]`, cwd `<fd:dir>` (§6.5); `--with-dependencies` and the services only when services are named (Docker Compose 2.24.0 or newer) | The same pre-check, service resolution, bind check and capability check as `compose.run` `up`/`rebuild`; a refusal is `bind_denied`, a config compose refuses is `validation_failed`. The final `{exit_code}` is compose's; a non-zero exit is not an error. Killed after 2 hours or 64 MiB of output (`limit_exceeded`) |
 | `compose.oneshot` | `project`; `service: ServiceName`; `argv` (1..=64 `ExecArg`); `user?`; `workdir?`; `timeout_secs?`; `max_output_bytes?` | streams 1/2; final `{exit_code, timed_out?, truncated?, redactions?, container_left?}` | EX P (own) | out (1, 2) | `compose_oneshot` (`crates/hlctrl-core/src/node_ops.rs`), via `homelab_compose_run` (`crates/hlctrl-mcp/src/main.rs`) and `hlctrl compose-run` (`crates/hlctrl-cli/src/node_cmds.rs`) | §10.5.1 | The pre-check, service resolution, bind check and capability check of `compose.run` `up`, then, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; a refusal is `bind_denied`, `validation_failed` or `denied`, and nothing runs. Bounded and scrubbed as `docker.exec`; a killed run's container removed by name. The self-target check stays on the controller, as for `compose.run` |

@@ -125,6 +125,13 @@ pub fn decide(
             Ok(rule) => (true, rule.clone(), None),
             Err(r) => (false, r.rule.id(), r.item.clone()),
         };
+        let (written, detail) = match j.origin() {
+            Origin::Bind { hp, .. } => (
+                hp.written().map(str::to_string),
+                hp.unresolved().map(str::to_string),
+            ),
+            _ => (None, None),
+        };
         reports.push((
             HostPathReport {
                 service: j.service.clone(),
@@ -133,6 +140,8 @@ pub fn decide(
                 read_only: j.read_only,
                 allowed,
                 rule,
+                written,
+                detail,
             },
             item,
         ));
@@ -146,6 +155,8 @@ pub fn decide(
             path: r.path.clone(),
             rule: r.rule.clone(),
             item: item.clone(),
+            written: r.written.clone(),
+            detail: r.detail.clone(),
         })
         .collect();
     Decision {

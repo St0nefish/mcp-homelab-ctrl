@@ -323,6 +323,39 @@ install -d -o root -g root -m 0700 /testpool/hl/apps/interpsrc/secrets
 printf 'TAG=3.21\n' >/testpool/hl/apps/interpsrc/secrets/vars.env
 chmod 0400 /testpool/hl/apps/interpsrc/secrets/vars.env
 
+# Variables in the paths compose reads (§10.3 rule 6): resolved from the project's own
+# .env and judged as if written literally. envinterp's paths are its own (the included
+# file's ${PROJECT_BASE_PATH} is the including project's, not the child .env's);
+# envinterpout's resolve into another project's secrets/ or not at all.
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+project envinterp 'include:
+  - ${PROJECT_BASE_PATH}/child/inc.yaml
+services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ${PROJECT_BASE_PATH}/secrets/app.env
+'
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/envinterp\n' >/testpool/hl/apps/envinterp/.env
+install -d -o root -g root -m 0700 /testpool/hl/apps/envinterp/secrets
+printf 'INTERP_A=1\n' >/testpool/hl/apps/envinterp/secrets/app.env
+chmod 0400 /testpool/hl/apps/envinterp/secrets/app.env
+install -d -o root -g root -m 0755 /testpool/hl/apps/envinterp/child
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/db\n' >/testpool/hl/apps/envinterp/child/.env
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+printf 'services:\n  child:\n    image: alpine:3.21\n    command: ["sleep", "600"]\n    env_file: ${PROJECT_BASE_PATH}/child/x.env\n' >/testpool/hl/apps/envinterp/child/inc.yaml
+printf 'INTERP_B=1\n' >/testpool/hl/apps/envinterp/child/x.env
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+project envinterpout 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file:
+      - ${PROJECT_BASE_PATH}/secrets/x
+      - ${INTERP_UNSET}/x.env
+'
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/db\n' >/testpool/hl/apps/envinterpout/.env
+
 # Bind rules (§10.3): the host-metrics class and vetted socket proxies, judged per
 # caller (a tenant needs an allowance for them, an admin none). Only rendered
 # (compose.config) and refused (compose.run), never started. The suite pulls
