@@ -27,6 +27,7 @@ pub mod compose_step;
 pub mod create;
 pub mod ctx;
 pub mod judge;
+pub mod rename;
 pub mod route;
 pub mod rp;
 pub mod scaffold;

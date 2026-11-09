@@ -15,8 +15,8 @@ never on the host.
 
 ## Tool index
 
-62 tools: 21 base, 32 write, 9 admin. `*` marks an `always` tool
-(§Conventions, *Approval*): the seventeen tools a grant is advertised
+63 tools: 21 base, 33 write, 9 admin. `*` marks an `always` tool
+(§Conventions, *Approval*): the eighteen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
 and that an operator's call asks approval for, by the flag or by the server's
@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -178,7 +178,7 @@ and disagree resolve to `required`.
   approval flags only.
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
-    (the seventeen tools marked `*`); `dynamic` asks when a trigger fires
+    (the eighteen tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
@@ -5976,6 +5976,50 @@ policy entries, kopia policies.
 prints the preflight, then asks for `<node>/<project>` typed unless
 `--yes`.
 
+### `homelab_project_rename`
+
+Move a dataset-backed project to a new directory and dataset name, with
+its replica. Ops `project.rename` and (with `preflight: true`)
+`project.rename_preflight`; mode `always`; not grantable.
+
+**Arguments:** `project`; `node`; `to` (the new directory and dataset
+leaf, `[a-z0-9][a-z0-9_-]*`); `preflight?`; `reason?`; `changelog?`.
+
+**Plan:** the project's directory must be the mountpoint of its own
+dataset (else `unsupported`: rename it by hand); the helper's
+`zfs.rename_keys` must accept the rename (same pool, target absent, its
+mountpoint absent or empty, the dataset policy; the admin needs no
+`allow_datasets` entry). With a `standards.nodes.<node>.replica`, the
+replica `<prefix>/<dataset>` and the source must share a snapshot (the
+newest replica snapshot whose `guid` the source also has), else `denied`,
+rule `lifecycle:no_common_snapshot` (syncoid would send everything again);
+a replica that does not exist is not renamed. The traefik project and the
+server's own (`self_target`) are refused. It records the running services
+and `sharenfs`, and reports the dependents of the old path as teardown
+does.
+
+**Steps:** `stop` (compose `stop`, then `rm`; networks kept);
+`rename_source` (one `lock.session` over the rename keys: `zfs.unshare`
+and `nfsd.unlock_filesystem` when the dataset is shared, then
+`zfs.rename`; when it fails, the share and the services are put back,
+`stop` reads `compensated`, and `left_for_you` names the NFS unmount to do
+on each client); `rename_replica` (on the replica node; a failure leaves
+the exact `zfs rename` and warns that the next syncoid run sends
+everything); `verify_common` (the guid check again under the new names);
+`env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
+on the content read); `sanoid` (each section at or under the old name
+removed and set again under the new one, its keys kept); `start` (`up` of
+the services that ran); `rescan` (`host.ref_scan` of the old path: each
+line still naming it is left for you).
+
+The compose `name:` and the project's own network names are not
+rewritten: with `name:` set nothing changes; without it the project name
+follows the directory, and `left_for_you` says so. **Left for you** also:
+policy entries, grants and kopia policies naming the old path.
+
+**CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
+[--reason R] [--no-changelog]`.
+
 ## Configuration
 
 ### Per-operation policy
@@ -6123,7 +6167,7 @@ grant's changes are always recorded*).
       other: ask
   ```
 
-  `tools` sets a tool's mode over the compiled-in table: the seventeen tools
+  `tools` sets a tool's mode over the compiled-in table: the eighteen tools
   marked `*` in the tool index are `always`, the tools a trigger can fire for
   are `dynamic`, every other tool `never`. A key that names no tool, a
   former tool name (§Tool index; the message names the current one) and

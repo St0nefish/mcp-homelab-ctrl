@@ -32,6 +32,25 @@ pub enum RouteActionArg {
 /// The lifecycle commands.
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
+    /// Rename a dataset-backed compose project (directory, dataset and
+    /// replica): stop, release NFS, zfs rename, rename the replica, rewrite
+    /// PROJECT_BASE_PATH, move the sanoid sections, start again, and list
+    /// what still names the old path. `--preflight` prints the plan only.
+    #[command(name = "project-rename")]
+    Rename {
+        project: String,
+        #[arg(long)]
+        node: String,
+        /// The new directory and dataset leaf.
+        #[arg(long)]
+        to: String,
+        #[arg(long)]
+        preflight: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
     /// Take a compose project off a node whole: compose down, its networks,
     /// its reverse-proxy network on traefik, its dataset (IRREVERSIBLE),
     /// its sanoid sections, its replica. Prints the preflight (dependents,
@@ -218,6 +237,23 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         judge: &AdminCli,
     };
     match cmd {
+        LifecycleCmd::Rename {
+            project,
+            node,
+            to,
+            preflight,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::rename::{self as lc, RenameReq};
+            let req = RenameReq { node, project, to };
+            let r = if preflight {
+                lc::preflight(&ctx(&reason), req).await
+            } else {
+                lc::rename(&ctx(&reason), req).await
+            };
+            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+        }
         LifecycleCmd::Teardown {
             project,
             node,

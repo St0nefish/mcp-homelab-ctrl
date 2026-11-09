@@ -1279,6 +1279,25 @@ struct ProjectTeardownParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectRenameParams {
+    /// The compose project.
+    project: String,
+    /// The node it is on.
+    node: String,
+    /// The new directory and dataset leaf (`[a-z0-9][a-z0-9_-]*`).
+    to: String,
+    /// Report only: dependents and the steps; change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeStandardsParams {
     /// One compose project: a project, service or container name. Omit to
     /// check every project (on `node`, or on every node).
@@ -5425,6 +5444,76 @@ impl HomelabServer {
                 lc::preflight(&ctx, req).await
             } else {
                 lc::teardown(&ctx, req).await
+            }
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_rename",
+        description = "Rename a dataset-backed compose project: its directory and dataset \
+                       leaf become `to`, its syncoid replica is renamed too. Steps: compose \
+                       stop and rm; in one lock session unshare, release NFS state and `zfs \
+                       rename` the source (on failure the share and the services are put \
+                       back); rename the replica; check source and replica still share a \
+                       snapshot; rewrite PROJECT_BASE_PATH in the new `.env`; move the sanoid \
+                       sections; `up` the services that ran; look again for references to \
+                       the old path. `preflight: true` reports the dependents (host units, \
+                       cron, scripts, other projects' joins and binds, policy entries) and \
+                       the steps, changing nothing. Refused before anything runs: a project \
+                       whose directory is not its dataset's mountpoint, the traefik project, \
+                       this server's own (`self_target`), a source and replica without a \
+                       common snapshot (`denied`, rule `lifecycle:no_common_snapshot`). The \
+                       compose `name:` and network names are not rewritten; `left_for_you` \
+                       says what still names the old path. Always asks the owner, listing \
+                       every step. Operators only."
+    )]
+    async fn homelab_project_rename(
+        &self,
+        Parameters(p): Parameters<ProjectRenameParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::rename::{self as lc, RenameReq};
+        const TOOL: &str = "homelab_project_rename";
+        let op: &'static str = if p.preflight {
+            "project.rename_preflight"
+        } else {
+            "project.rename"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: op.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            let req = RenameReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                to: p.to.clone(),
+            };
+            if p.preflight {
+                lc::preflight(&ctx, req).await
+            } else {
+                lc::rename(&ctx, req).await
             }
         }
         .await;

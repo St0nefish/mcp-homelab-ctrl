@@ -358,6 +358,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // other projects' references are beyond any project).
     entry("homelab_project_route", &["project.route"], Node, false),
     entry(
+        "homelab_project_rename",
+        &["project.rename", "project.rename_preflight"],
+        Project,
+        false,
+    ),
+    entry(
         "homelab_project_teardown",
         &["project.teardown", "project.teardown_preflight"],
         Project,
