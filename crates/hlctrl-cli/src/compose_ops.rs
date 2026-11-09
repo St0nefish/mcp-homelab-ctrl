@@ -159,6 +159,9 @@ pub fn standards_body(
                     v["checked"] = serde_json::json!(r.checked);
                     v["findings"] = serde_json::json!(r.findings);
                     v["summary"] = serde_json::json!(r.summary);
+                    if let Some(e) = &r.drift_error {
+                        v["drift_error"] = serde_json::json!(e);
+                    }
                 }
                 projects.push(v);
             }
@@ -180,12 +183,19 @@ pub fn standards_body(
 pub fn standards_lines(key: &str, report: &StandardsReport) -> Vec<String> {
     let mut out = vec![escape_line(&format!("{key}: {}", report.summary)).into_owned()];
     for f in &report.findings {
-        let tag = if f.excepted.is_some() {
+        let tag = if f.kind == hlctrl_core::standards::FindingKind::Drift {
+            "drift"
+        } else if f.excepted.is_some() {
             "excepted"
         } else {
             "warning"
         };
         out.push(escape_line(&format!("  {tag}: {}", f.line_text())).into_owned());
+        if let Some(y) = f.gw.as_ref().and_then(|g| g.yaml.as_deref()) {
+            for l in y.lines() {
+                out.push(escape_line(&format!("      + {l}")).into_owned());
+            }
+        }
         if let Some(q) = &f.quote {
             out.push(escape_line(&format!("      | {q}")).into_owned());
         }
@@ -1755,6 +1765,7 @@ nodes:
                     render: serde_json::json!({"services": {"web": {
                         "image": "nginx@sha256:abc", "network_mode": "host"}}}),
                     omitted: Vec::new(),
+                    networks: Vec::new(),
                 }),
                 ..ConfigReport::default()
             })
@@ -1798,5 +1809,124 @@ nodes:
             h.calls_of(hlctrl_priv::proto::Method::ComposeConfig).len(),
             1
         );
+    }
+
+    /// The report adds running containers whose live `GwPriority` differs
+    /// from what their network expects, as `drift`, printed as such.
+    #[tokio::test]
+    async fn standards_reports_gw_priority_drift() {
+        use hlctrl_priv::proto::docker_ops::{
+            ComposeConfig, ConfigReport, ContainerDetail, DetailNetwork, DetailState,
+            DockerContainerDetail, NamedNetwork, NetworkSpec, StandardsFile, StandardsSources,
+        };
+        let text = "services:\n  web:\n    image: nginx\n    networks:\n      net-internet:\n        gw_priority: -1\nnetworks:\n  net-internet: {external: true}\n";
+        let h = FakeHelper::new();
+        h.on::<ComposeConfig, _>(move |_| {
+            Ok(ConfigReport {
+                ok: true,
+                standards: Some(StandardsSources {
+                    project_dir: "/p/myapp".into(),
+                    files: vec![StandardsFile {
+                        path: "/p/myapp/compose.yaml".into(),
+                        text: text.into(),
+                        included: false,
+                        base_path: Some("/p/myapp".into()),
+                        base_path_unresolved: None,
+                    }],
+                    render: serde_json::json!({
+                        "services": {"web": {"image": "nginx",
+                            "networks": {"net-internet": {"gw_priority": -1}}}},
+                        "networks": {"net-internet": {"name": "net-internet", "external": true}},
+                    }),
+                    omitted: Vec::new(),
+                    networks: vec![NamedNetwork {
+                        name: "net-internet".into(),
+                        spec: NetworkSpec {
+                            driver: Some("bridge".into()),
+                            internal: Some(false),
+                            ..NetworkSpec::default()
+                        },
+                        live: true,
+                    }],
+                }),
+                ..ConfigReport::default()
+            })
+        });
+        h.on::<DockerPs, _>(|_| {
+            Ok(vec![ContainerRow {
+                id: "0".repeat(64),
+                name: "myapp-web-1".into(),
+                state: "running".into(),
+                status: "Up".into(),
+                image: "nginx".into(),
+                project: Some("myapp".into()),
+                service: Some("web".into()),
+                working_dir: None,
+                config_files: None,
+                ports: vec![],
+            }])
+        });
+        h.on::<DockerContainerDetail, _>(|_| {
+            Ok(ContainerDetail {
+                id: "0".repeat(64),
+                name: "myapp-web-1".into(),
+                image_ref: "nginx".into(),
+                state: DetailState {
+                    status: "running".into(),
+                    exit_code: 0,
+                    restart_count: 0,
+                    started_at: String::new(),
+                    finished_at: String::new(),
+                    oom_killed: false,
+                },
+                health: None,
+                env: vec![],
+                env_withheld: 0,
+                mounts: vec![],
+                networks: vec![DetailNetwork {
+                    name: "net-internet".into(),
+                    ip: String::new(),
+                    aliases: vec![],
+                    gw_priority: Some(0),
+                }],
+                labels: Default::default(),
+                restart_policy: String::new(),
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        });
+        let cfg = StandardsConfig::from_server_yaml(
+            "standards: {enabled: true, traefik_project: traefik}\n",
+        )
+        .unwrap();
+        let t = ComposeTarget::new(
+            "box4",
+            "myapp",
+            "box4.lan",
+            "hlctrl",
+            "/p/myapp/compose.yaml",
+            crate::CLI_CALLER,
+        );
+        let r = standards_of(&h, cfg.as_ref(), &t).await.unwrap().unwrap();
+        assert_eq!(r.findings.len(), 1, "{r:#?}");
+        assert_eq!(
+            r.findings[0].kind,
+            hlctrl_core::standards::FindingKind::Drift
+        );
+        let lines = standards_lines(&t.key, &r);
+        assert!(
+            lines[1].starts_with("  drift: standards:gw_priority"),
+            "{lines:?}"
+        );
+        assert!(r.summary.ends_with(", 1 drift"), "{}", r.summary);
+        let results = vec![(&t, Ok(Some(r)))];
+        let (body, _) = standards_body(true, &results);
+        let f = &body["projects"][0]["findings"][0];
+        assert_eq!(
+            (f["kind"].as_str(), f["actual"].as_i64()),
+            (Some("drift"), Some(0))
+        );
+        assert_eq!(f["container"], "myapp-web-1");
     }
 }

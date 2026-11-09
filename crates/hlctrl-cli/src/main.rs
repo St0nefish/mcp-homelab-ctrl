@@ -707,6 +707,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
     // Compiled-in text: needs no configuration, clone or inventory.
     if let Cmd::Usage { section } = &cli.command {
         let doc = hlctrl_core::usage::usage(section.as_deref())?;
+        let doc = with_live_usage(doc).await;
         print!("{}", render_usage(out, &doc)?);
         return Ok(());
     }
@@ -1719,6 +1720,47 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
 
 /// `hlctrl usage`'s output: the Markdown as it is for a human, or the tool's
 /// fields (`section`, `content`, `sections`) with `-o json`.
+/// `doc` with section `standards`'s live per-node `gw_priority` table, as
+/// `homelab_usage` serves it to the admin, when the configuration, the
+/// config clone's `server.yaml` and the inventory can be read and the
+/// standards are on. The compiled-in text needs none of them: anything
+/// missing leaves it alone (a note on stderr says why).
+async fn with_live_usage(doc: hlctrl_core::usage::UsageDoc) -> hlctrl_core::usage::UsageDoc {
+    if !hlctrl_core::usage::shows_gw_section(&doc) {
+        return doc;
+    }
+    let live = async {
+        let cfg = Config::from_env()?;
+        let Some(standards) = load_standards(&cfg)?.filter(|c| c.enabled) else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        let inv = Inventory::load(&cfg.inventory_path())?;
+        let runner = OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())?);
+        Ok(Some(
+            hlctrl_core::standards::drift::gw_tables(
+                &runner,
+                &inv,
+                &cfg.deploy_user,
+                &standards,
+                false,
+            )
+            .await,
+        ))
+    }
+    .await;
+    match live {
+        Ok(Some(tables)) => hlctrl_core::usage::with_gw_tables(doc, tables),
+        Ok(None) => doc,
+        Err(e) => {
+            eprintln!(
+                "note: the live gw_priority table is not shown: {}",
+                escape_line(&format!("{e:#}"))
+            );
+            doc
+        }
+    }
+}
+
 fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result<String> {
     Ok(match out {
         OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(doc)?),

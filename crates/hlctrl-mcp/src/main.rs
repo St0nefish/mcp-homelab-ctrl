@@ -4935,9 +4935,12 @@ impl HomelabServer {
                        refusal. Read-only."
     )]
     async fn homelab_usage(&self, Parameters(p): Parameters<UsageParams>) -> Json<ToolOutput> {
-        let result = Self::caller()
-            .and_then(|principal| self.global(&principal, "usage.read"))
-            .and_then(|auth| self.usage_of(&auth, p.section.as_deref()));
+        let result = async {
+            let principal = Self::caller()?;
+            let auth = self.global(&principal, "usage.read")?;
+            self.usage_of(&auth, p.section.as_deref()).await
+        }
+        .await;
         reply(result)
     }
 
@@ -11036,6 +11039,7 @@ mod tests {
                     name: (*n).into(),
                     ip: (*ip).into(),
                     aliases: vec![],
+                    gw_priority: None,
                 })
                 .collect(),
             labels: Default::default(),
@@ -19833,6 +19837,7 @@ nodes:
                         "networks": {"net-myapp": {"name": "net-myapp", "internal": true}},
                     }),
                     omitted: Vec::new(),
+                    networks: Vec::new(),
                 }),
                 ..ConfigReport::default()
             }
@@ -20214,6 +20219,64 @@ nodes:
             assert!(out.0.get("error").is_none(), "{}", out.0);
             assert_eq!(out.0["projects"].as_array().unwrap().len(), 1, "{}", out.0);
             assert_eq!(out.0["projects"][0]["project"], "myapp", "{}", out.0);
+        }
+
+        /// `homelab_usage` section `standards` carries the live per-node
+        /// gw_priority table: every network for an operator, only those
+        /// that expect a value for a grant; another section has none.
+        #[tokio::test]
+        async fn usage_serves_the_live_gw_priority_table() {
+            use hlctrl_priv::proto::docker_ops::NetworkRow;
+            let (_d, mut server, h) = compose_server_fixture();
+            server.policy = policy::SharedPolicy::new(
+                policy::PolicyConfig::from_yaml(
+                    "standards: {enabled: true, traefik_project: traefik, \
+                     gw_priority_label: com.example.gw-priority}\n",
+                )
+                .unwrap(),
+            );
+            let row = |name: &str, internal: bool, label: Option<&str>| NetworkRow {
+                name: name.into(),
+                driver: "bridge".into(),
+                internal,
+                labels: label
+                    .map(|v| [("com.example.gw-priority".to_string(), v.to_string())].into())
+                    .unwrap_or_default(),
+                ..NetworkRow::default()
+            };
+            h.with_networks(vec![
+                row("net-internet", false, Some("-1")),
+                row("net-legacy", false, None),
+                row("net-myapp", true, None),
+            ]);
+            let usage = |section: &str| {
+                Parameters(UsageParams {
+                    section: Some(section.into()),
+                })
+            };
+            let Json(out) = server.homelab_usage(usage("standards")).await;
+            let content = out.0["content"].as_str().unwrap();
+            assert!(
+                content.contains("| `net-internet` | bridge | false | -1 | label |"),
+                "{content}"
+            );
+            assert!(
+                content.contains("| `net-legacy` | bridge | false | -1 | derived |"),
+                "{content}"
+            );
+            assert!(content.contains("`net-myapp`"), "{content}");
+            assert_eq!(out.0["gw_priority"]["nodeA"].as_array().unwrap().len(), 3);
+            let Json(out) = principal::scope(
+                up_grant("compose.up"),
+                server.homelab_usage(usage("standards")),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            let rows = out.0["gw_priority"]["nodeA"].as_array().unwrap();
+            assert_eq!(rows.len(), 2, "{}", out.0);
+            assert!(!out.0["content"].as_str().unwrap().contains("net-myapp"));
+            let Json(out) = server.homelab_usage(usage("secrets")).await;
+            assert!(out.0.get("gw_priority").is_none(), "{}", out.0);
         }
 
         /// Off: the tool says so and renders nothing.

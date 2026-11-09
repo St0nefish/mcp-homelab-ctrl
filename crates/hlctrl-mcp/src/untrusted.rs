@@ -36,6 +36,8 @@ const WRITE_WITH_STANDARDS: &[&str] = &[
     "/standards/findings/*/message",
     "/standards/findings/*/fix",
     "/standards/findings/*/excepted",
+    "/standards/findings/*/network",
+    "/standards/findings/*/yaml",
 ];
 
 /// Every routed tool with the paths of its result that carry untrusted text.
@@ -181,7 +183,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/entries/*/nodes/*",
         ],
     ),
-    ("homelab_usage", &[]),
+    // The live gw_priority table names the node's networks.
+    ("homelab_usage", &["/content", "/gw_priority"]),
     // Answers what the call it runs answers, marked as that tool's.
     ("homelab_approve", &[]),
     (
@@ -194,6 +197,8 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/standards/findings/*/message",
             "/standards/findings/*/fix",
             "/standards/findings/*/excepted",
+            "/standards/findings/*/network",
+            "/standards/findings/*/yaml",
         ],
     ),
     // Item values come from compose files; service names are the keys.
@@ -206,6 +211,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/projects/*/findings/*/message",
             "/projects/*/findings/*/fix",
             "/projects/*/findings/*/excepted",
+            "/projects/*/findings/*/network",
+            "/projects/*/findings/*/yaml",
+            "/projects/*/findings/*/container",
+            "/projects/*/drift_error",
             "/errors/*/error/message",
         ],
     ),
@@ -858,6 +867,7 @@ mod tests {
                 name: s("net"),
                 ip: s("10.0.0.2"),
                 aliases: vec![s("web")],
+                gw_priority: None,
             }],
             labels: [(s("com.docker.compose.project"), s("p"))].into(),
             restart_policy: s("no"),
@@ -1035,7 +1045,7 @@ mod tests {
         let with_standards = |mut v: Value| {
             v["standards"] = json!({"checked": true, "summary": "s", "findings": [{
                 "rule": "standards:image_digest", "severity": "error", "quote": "image: x@y",
-                "message": "m", "fix": "f", "excepted": "r"}]});
+                "message": "m", "fix": "f", "excepted": "r", "network": "n", "yaml": "y"}]});
             v
         };
         let edit = c.to_edit_value(json!(null));
