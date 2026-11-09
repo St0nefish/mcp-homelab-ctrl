@@ -2922,7 +2922,7 @@ behave, and what each refusal means. The text is
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
-  `standards`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
+  `standards`, `lifecycle`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
   ```json

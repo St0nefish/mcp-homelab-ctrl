@@ -385,6 +385,36 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Work only in the projects your grant names; another project needs a grant that \
              covers it, which only the owner issues.",
         ),
+        "lifecycle:slug_taken" => h(
+            "lifecycle",
+            "Pick another slug: a network of that name exists that traefik does not declare, \
+             or another project joins it.",
+        ),
+        "lifecycle:project_exists" | "lifecycle:dataset_not_empty" => h(
+            "lifecycle",
+            "Pick another project name, or work on the existing project with the file and \
+             compose tools; a create never adopts a directory or dataset it did not make.",
+        ),
+        "lifecycle:file_differs" => h(
+            "lifecycle",
+            "Leave the file as it is and edit it with the file tools; a create writes only a \
+             file that is missing or already holds what it would write.",
+        ),
+        "lifecycle:traefik_project" => h(
+            "lifecycle",
+            "Change the node's traefik project by hand: the lifecycle tools never rename or \
+             tear it down; a project's route is added or removed with `homelab_project_route`.",
+        ),
+        "lifecycle:destroy_blocked" => h(
+            "lifecycle",
+            "Clear every blocker the preflight lists (or pass `release_holds` for a held \
+             snapshot), then run the teardown again.",
+        ),
+        "lifecycle:no_common_snapshot" => h(
+            "lifecycle",
+            "Let the replication job bring the replica up to date so both hold a common \
+             snapshot, then run the rename again.",
+        ),
         "block_paths" | "allow_paths" => h(
             "refusals",
             "Choose a path inside the project; the node policy that refused this one is changed \
@@ -618,6 +648,13 @@ mod tests {
         "block_paths",
         "allow_paths",
         "tenant_scope",
+        "lifecycle:slug_taken",
+        "lifecycle:project_exists",
+        "lifecycle:dataset_not_empty",
+        "lifecycle:file_differs",
+        "lifecycle:traefik_project",
+        "lifecycle:destroy_blocked",
+        "lifecycle:no_common_snapshot",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each

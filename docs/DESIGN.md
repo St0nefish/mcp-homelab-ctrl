@@ -69,7 +69,15 @@ controller (hlctrl-mcp / hlctrl)                         node
 - **`hlctrl-core`** (library) — shared logic: inventory, the SSH session pool
   (`ssh_pool`), `priv_client` (the helper client), `node_policy`, service
   discovery, compose-file reads, the file/secret/dataset tool layers, the
-  changelog, `HlError`. The single source of truth for shared behaviour.
+  compose standards, the project lifecycles (`lifecycle`), the changelog,
+  `HlError`. The single source of truth for shared behaviour.
+  `lifecycle` plans each project lifecycle (create, route, rename,
+  teardown) whole, then runs its steps through a `Run` that keeps the
+  journal; what core cannot do itself comes in through two traits:
+  `ComposeStep` (compose verbs, implemented by `hlctrl-compose`'s
+  `DispatchCompose`) and `LifecycleJudge` (approval and the self-target
+  checks: the MCP server's `McpJudge`, the CLI's `AdminCli`). `drift`
+  reads a node's drift through a list of sources (`STANDARDS_SOURCES`).
 - **`hlctrl-compose`** (library) — parallel compose engine over `hlctrl-core`.
   Dispatch is one `compose.run` call per target to the node helper, preceded by `compose.build` for a `rebuild` with build options (no docker
   contexts, no bind mounts, no remote shell). Streams `RunEvent`s for live

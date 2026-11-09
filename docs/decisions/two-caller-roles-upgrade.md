@@ -649,6 +649,16 @@ Both:
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
 - CI runner isolation (the runners hand the host's Docker socket to every job) is tracked
   in infra issue `infra-tracker#284`, not here.
+- Project lifecycle tools: `homelab_project_create`, `_route`, `_teardown`, `_rename` and
+  `homelab_drift` (`hlctrl project-create`, `project-route`, `project-teardown`,
+  `project-rename`, `drift`). They need the release's helper (ops `zfs.rename`,
+  `zfs.rename_keys`, `docker.networks`, `docker.network_remove`, `docker.volumes`,
+  `docker.container_labels`, `compose.drift`, `host.ref_scan`, `secret.dir_ensure`); an
+  older helper answers `unsupported_operation`. They read the optional `standards` keys
+  `traefik_project`, `traefik_service`, `datasets` and `replica` per node (setup.md);
+  without `datasets` a create sets no extra properties and writes no sanoid section. A
+  new approval trigger, `rp_change` (default `ask`), asks before a route is added or
+  removed. Route, teardown and rename are not grantable; create and drift are.
 
 ## 4. Rollback limits
 

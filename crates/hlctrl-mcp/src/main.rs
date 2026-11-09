@@ -1638,7 +1638,7 @@ struct ChangelogListParams {
 struct UsageParams {
     /// One section only, by slug (case-insensitive): principles, layout, bind-mounts,
     /// capabilities, secrets, env-and-interpolation, editing-files, compose-operations,
-    /// standards, discovery, refusals, limits. Omit for the whole document.
+    /// standards, lifecycle, discovery, refusals, limits. Omit for the whole document.
     #[serde(default)]
     section: Option<String>,
 }
