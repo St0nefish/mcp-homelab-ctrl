@@ -357,6 +357,12 @@ pub const TOOL_OPS: &[ToolOps] = &[
     // Project lifecycles: operator only (traefik, datasets, replicas and
     // other projects' references are beyond any project).
     entry("homelab_project_route", &["project.route"], Node, false),
+    entry(
+        "homelab_project_teardown",
+        &["project.teardown", "project.teardown_preflight"],
+        Project,
+        false,
+    ),
     // A grant creates a project in a root it is granted, or under a
     // project rule naming it; never on a whole node.
     no_node_rule(entry(

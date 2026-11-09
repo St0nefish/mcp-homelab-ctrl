@@ -115,6 +115,7 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_dataset_create",
     "homelab_project_route",
     "homelab_project_create",
+    "homelab_project_teardown",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -184,6 +185,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_audit_list", Never),
         ("homelab_project_route", Dynamic),
         ("homelab_project_create", Dynamic),
+        ("homelab_project_teardown", Always),
         (APPROVE_TOOL, Never),
     ]
 };
@@ -1649,6 +1651,7 @@ mod tests {
                 "homelab_grant_revoke",
                 "homelab_grant_extend",
                 "homelab_grant_update",
+                "homelab_project_teardown",
             ]
         );
     }

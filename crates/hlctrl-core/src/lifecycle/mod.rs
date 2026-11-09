@@ -31,6 +31,7 @@ pub mod route;
 pub mod rp;
 pub mod scaffold;
 pub mod scan;
+pub mod teardown;
 #[cfg(test)]
 pub(crate) mod testing;
 

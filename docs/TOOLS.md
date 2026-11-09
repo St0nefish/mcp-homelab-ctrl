@@ -15,8 +15,8 @@ never on the host.
 
 ## Tool index
 
-61 tools: 21 base, 31 write, 9 admin. `*` marks an `always` tool
-(§Conventions, *Approval*): the sixteen tools a grant is advertised
+62 tools: 21 base, 32 write, 9 admin. `*` marks an `always` tool
+(§Conventions, *Approval*): the seventeen tools a grant is advertised
 `_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
 `approval` map, or an allow rule's, can override it, §Routes and principals),
 and that an operator's call asks approval for, by the flag or by the server's
@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -178,7 +178,7 @@ and disagree resolve to `required`.
   approval flags only.
   - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
     §Configuration, over the compiled-in table): `always` asks on every call
-    (the sixteen tools marked `*`); `dynamic` asks when a trigger fires
+    (the seventeen tools marked `*`); `dynamic` asks when a trigger fires
     (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
     `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
     `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
@@ -5928,6 +5928,54 @@ contents and the first `up`, DNS and authentication rules.
 [--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
 [,egress][,port=N]]... [--preflight] [--reason R] [--no-changelog]`.
 
+### `homelab_project_teardown`
+
+Take a compose project off a node whole. Ops `project.teardown` and (with
+`preflight: true`) `project.teardown_preflight`; mode `always`; not
+grantable.
+
+**Arguments:** `project`; `node`; `release_holds?: [{snapshot, tag}]` (as
+`homelab_dataset_destroy`); `keep_replica?` (default false); `preflight?`;
+`reason?`; `changelog?`.
+
+**Preflight** (also the plan) reports `dependents`, each with an `id`:
+`host_reference` (systemd units, the files their `Exec*=` and
+`EnvironmentFile=` name, systemd-networkd, cron, `/usr/local/{bin,sbin}`
+and `authorized_keys.d` lines naming the project directory:
+`host.ref_scan`), `sanoid_section` (sections at or under the dataset:
+`sanoid.get`), `foreign_attachment` (other projects' containers on its
+networks), `external_network_consumer` (other projects joining one of its
+networks as `external`, with file and line), `bind_into_project` (other
+projects binding a path under its directory), `named_volume`, and
+`policy_entry` (node policy entries naming the directory or dataset, in
+the config repo). Grants, `server.yaml` exceptions, kopia policies and
+application allowlists are not checked (said in `warnings`).
+
+**Refused before anything runs, for every caller:** a destroy blocker the
+call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
+`data.blockers`): a hold not in `release_holds`, a clone, a mount or a
+holder that is not one of the project's own containers (those the
+`compose_down` step resolves); the traefik project
+(`lifecycle:traefik_project`); this server's own project (`self_target`:
+use the CLI).
+
+**Steps:** `compose_down`; `own_networks` (each network labelled with the
+project still present, `docker.network_remove`); the
+`homelab_project_route` remove steps for its `net-rp-*` network when no
+other project joins it; `destroy` (`zfs destroy -r` of the dataset, with
+its own preflight, lock session and NFS release); `sanoid` (every section
+at or under the dataset, removed after the destroy: a failed destroy
+leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
+on the node's `standards.nodes.<node>.replica` node, unless
+`keep_replica`). **Left for you:** every dependent, the named volumes
+(compose `down` keeps them), `systemctl disable` of referencing units,
+policy entries, kopia policies.
+
+**CLI:** `hlctrl project-teardown <project> --node N [--release-holds]
+[--keep-replica] [--preflight] [--yes] [--reason R] [--no-changelog]`:
+prints the preflight, then asks for `<node>/<project>` typed unless
+`--yes`.
+
 ## Configuration
 
 ### Per-operation policy
@@ -6075,7 +6123,7 @@ grant's changes are always recorded*).
       other: ask
   ```
 
-  `tools` sets a tool's mode over the compiled-in table: the sixteen tools
+  `tools` sets a tool's mode over the compiled-in table: the seventeen tools
   marked `*` in the tool index are `always`, the tools a trigger can fire for
   are `dynamic`, every other tool `never`. A key that names no tool, a
   former tool name (§Tool index; the message names the current one) and

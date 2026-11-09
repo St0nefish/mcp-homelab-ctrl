@@ -32,12 +32,38 @@ pub enum RouteActionArg {
 /// The lifecycle commands.
 #[derive(Debug, Subcommand)]
 pub enum LifecycleCmd {
+    /// Take a compose project off a node whole: compose down, its networks,
+    /// its reverse-proxy network on traefik, its dataset (IRREVERSIBLE),
+    /// its sanoid sections, its replica. Prints the preflight (dependents,
+    /// blockers, steps) first; `--preflight` stops there. Otherwise
+    /// `<node>/<project>` must be retyped, unless `--yes`.
+    #[command(name = "project-teardown")]
+    Teardown {
+        project: String,
+        #[arg(long)]
+        node: String,
+        /// Release every user hold the destroy preflight lists.
+        #[arg(long)]
+        release_holds: bool,
+        /// Keep the syncoid replica.
+        #[arg(long)]
+        keep_replica: bool,
+        #[arg(long)]
+        preflight: bool,
+        #[arg(long, short = 'y')]
+        yes: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
     /// Create a compose project on a ZFS node: its dataset (with the node's
     /// standards `datasets.props`), a sanoid section (`sanoid_template`),
     /// `.env` with PROJECT_BASE_PATH, `secrets/`, optionally its own
     /// reverse-proxy network (`--route`) and a first compose file
     /// (`--scaffold`).
-    ProjectCreate {
+    #[command(name = "project-create")]
+    Create {
         /// `[a-z0-9][a-z0-9_-]*`.
         project: String,
         #[arg(long)]
@@ -73,7 +99,8 @@ pub enum LifecycleCmd {
     /// edited (declaration and attachment), traefik's service brought up
     /// (about 2 s without any route), and the network checked or removed.
     /// The traefik project and service are server.yaml `standards`'.
-    ProjectRoute {
+    #[command(name = "project-route")]
+    Route {
         /// `add` or `remove`.
         #[arg(value_enum)]
         action: RouteActionArg,
@@ -191,7 +218,69 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
         judge: &AdminCli,
     };
     match cmd {
-        LifecycleCmd::ProjectCreate {
+        LifecycleCmd::Teardown {
+            project,
+            node,
+            release_holds,
+            keep_replica,
+            preflight,
+            yes,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::teardown::{self as lc, TeardownReq};
+            let c = ctx(&reason);
+            let mut req = TeardownReq {
+                node: node.clone(),
+                project: project.clone(),
+                release_holds: Vec::new(),
+                keep_replica,
+            };
+            if release_holds {
+                let at = lc::locate(&c, &node, &project).await?;
+                if let Some(ds) = &at.dataset {
+                    let zfs = c.zfs(&node, "project.teardown").await?;
+                    let pre = zfs
+                        .dataset_destroy_preflight(ds)
+                        .await
+                        .map_err(HlError::from)?;
+                    req.release_holds = pre
+                        .holds
+                        .iter()
+                        .map(|h| hlctrl_core::fs::destroy::HoldRef {
+                            snapshot: h.snapshot.clone(),
+                            tag: h.tag.clone(),
+                        })
+                        .collect();
+                }
+            }
+            let plan = lc::preflight(&c, req.clone()).await?;
+            if preflight {
+                return finish(env, Ok(plan), reason.as_deref(), false).await;
+            }
+            eprint!(
+                "{}",
+                hlctrl_core::display_escape::escape_text(&plan.render())
+            );
+            if !yes {
+                use std::io::{BufRead, IsTerminal, Write};
+                if !std::io::stdin().is_terminal() {
+                    return Err(anyhow::anyhow!(
+                        "refusing to tear down {node}/{project} without --yes: stdin is not a terminal"
+                    ));
+                }
+                eprint!("type {node}/{project} to tear it down: ");
+                std::io::stderr().flush()?;
+                let mut line = String::new();
+                std::io::stdin().lock().read_line(&mut line)?;
+                if hlctrl_core::line::strip_line_ending(&line) != format!("{node}/{project}") {
+                    return Err(anyhow::anyhow!("not confirmed; nothing was changed"));
+                }
+            }
+            let r = lc::teardown(&c, req).await;
+            finish(env, r, reason.as_deref(), !no_changelog).await
+        }
+        LifecycleCmd::Create {
             project,
             node,
             owner,
@@ -240,7 +329,7 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             };
             finish(env, r, reason.as_deref(), !no_changelog).await
         }
-        LifecycleCmd::ProjectRoute {
+        LifecycleCmd::Route {
             action,
             node,
             slug,

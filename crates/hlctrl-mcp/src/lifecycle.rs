@@ -52,6 +52,18 @@ impl LifecycleJudge for McpJudge<'_> {
             .lifecycle_self_network(self.inv, node, target, op)
             .await
     }
+
+    fn refuse_self(&self, node: &str, project: &str) -> Result<(), HlError> {
+        match &self.server.self_identity {
+            Some(id) if id.node == node && id.project == project => Err(HlError::SelfTarget {
+                message: format!(
+                    "{project} on {node} is this server's own project: tear it down or rename \
+                     it with hlctrl from a workstation"
+                ),
+            }),
+            _ => Ok(()),
+        }
+    }
 }
 
 impl HomelabServer {

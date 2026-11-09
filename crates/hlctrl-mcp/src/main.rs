@@ -1247,6 +1247,37 @@ struct ProjectCreateParams {
     changelog: bool,
 }
 
+/// A hold the teardown releases, as the preflight listed it.
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ReleaseHoldArg {
+    snapshot: String,
+    tag: String,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ProjectTeardownParams {
+    /// The compose project.
+    project: String,
+    /// The node it is on.
+    node: String,
+    /// Holds to release before the destroy, exactly as the preflight lists
+    /// them.
+    #[serde(default)]
+    release_holds: Vec<ReleaseHoldArg>,
+    /// Keep the project's syncoid replica (default: destroy it).
+    #[serde(default)]
+    keep_replica: bool,
+    /// Report only: dependents, blockers and the steps; change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ComposeStandardsParams {
     /// One compose project: a project, service or container name. Omit to
@@ -5316,6 +5347,84 @@ impl HomelabServer {
                 lc_create::preflight(&ctx, req).await
             } else {
                 lc_create::create(&ctx, req).await
+            }
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_project_teardown",
+        description = "Take a compose project off a node whole: compose down, its own \
+                       networks removed, its reverse-proxy network taken off traefik (when no \
+                       other project joins it), its dataset destroyed (zfs destroy -r, \
+                       IRREVERSIBLE), its sanoid sections removed (after the destroy, so a \
+                       failed destroy leaves the data snapshotted) and its syncoid replica \
+                       destroyed (unless `keep_replica`). `preflight: true` reports, changing \
+                       nothing: what depends on the project (host units, cron and scripts \
+                       naming its path, other projects joining its networks or binding into \
+                       it, attached containers, named volumes, policy entries, sanoid \
+                       sections) and what blocks the destroy. Refused for every caller \
+                       before anything runs: a destroy blocker outside the project (holds \
+                       not in `release_holds`, clones, mounts, other holders; `denied`, rule \
+                       `lifecycle:destroy_blocked`), the traefik project, this server's own \
+                       project (`self_target`). Always asks the owner, listing every step. \
+                       Returns the journal with `left_for_you`; a failed step is \
+                       `lifecycle_incomplete`, and re-running finishes it. Operators only."
+    )]
+    async fn homelab_project_teardown(
+        &self,
+        Parameters(p): Parameters<ProjectTeardownParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::teardown::{self as lc, TeardownReq};
+        const TOOL: &str = "homelab_project_teardown";
+        let op: &'static str = if p.preflight {
+            "project.teardown_preflight"
+        } else {
+            "project.teardown"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            if matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::ForbiddenByGrant { op: op.to_string() });
+            }
+            let inv = self.load_inventory().await?;
+            let policy = self.policy.current();
+            let compose = self.lifecycle_compose(&principal, &inv);
+            let judge = lifecycle::McpJudge {
+                server: self,
+                principal: &principal,
+                tool: TOOL,
+                inv: &inv,
+                gate: Self::lifecycle_gate(&principal),
+            };
+            let ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            let req = TeardownReq {
+                node: p.node.clone(),
+                project: p.project.clone(),
+                release_holds: p
+                    .release_holds
+                    .iter()
+                    .map(|h| hlctrl_core::fs::destroy::HoldRef {
+                        snapshot: h.snapshot.clone(),
+                        tag: h.tag.clone(),
+                    })
+                    .collect(),
+                keep_replica: p.keep_replica,
+            };
+            if p.preflight {
+                lc::preflight(&ctx, req).await
+            } else {
+                lc::teardown(&ctx, req).await
             }
         }
         .await;

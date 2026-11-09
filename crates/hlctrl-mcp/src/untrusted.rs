@@ -235,6 +235,16 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         ],
     ),
     (
+        "homelab_project_teardown",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
         "homelab_project_route",
         &[
             "/steps/*/detail",
