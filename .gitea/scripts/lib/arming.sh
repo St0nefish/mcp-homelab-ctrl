@@ -47,7 +47,8 @@ arm_decide() {
   if in_list "$author" "$ARM_AUTHORS"; then
     foreign=$(jq -r --arg a "$ARM_AUTHORS" \
       '($a | split(" ") | map(select(. != ""))) as $ok
-       | [.[] | .user.login // "" | select(. as $u | $ok | index($u) | not)] | unique | join(" ")' \
+       | [.[] | (.user.login // "" | if . == "" then "(unknown pusher)" else . end)
+                | select(. as $u | $ok | index($u) | not)] | unique | join(" ")' \
       <<<"$(jq -c --argjson r "$reopens" '. + $r' <<<"$pushes")")
     if [[ -z "$foreign" ]]; then
       echo "armed: authored by ${author}, and every push to it and every reopen of it was by ARM_AUTHORS (${ARM_AUTHORS})"
