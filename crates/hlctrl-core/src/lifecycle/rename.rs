@@ -12,7 +12,8 @@
 //! session over `zfs.rename_keys`: `zfs.unshare`, `nfsd.unlock_filesystem`,
 //! `zfs.rename`; when it fails, the share and the services are put back and
 //! `stop` reads `compensated`); `rename_replica`; `verify_common`;
-//! `env` (`PROJECT_BASE_PATH` in the new `.env`); `sanoid` (each section
+//! `env` (`PROJECT_BASE_PATH` in the new `.env`, in any form the shared
+//! env parser reads, appended when missing); `sanoid` (each section
 //! at or under the old name moved, keys kept: set under the new name, then
 //! removed under the old); `start` (`up` of the services
 //! that ran); `rescan` (what still names the old path, for the owner).
@@ -584,25 +585,9 @@ async fn rewrite_env(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
         return Ok(StepEnd::Skipped("no .env".into()));
     }
     let read = crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved).await?;
-    let key = format!("{}=", crate::standards::BASE_PATH_VAR);
-    let want = format!("{key}{}", p.new_dir);
-    let mut changed = false;
-    let after: String = read
-        .content
-        .split_inclusive('\n')
-        .map(|l| {
-            let body = crate::line::strip_line_ending(l);
-            if body.starts_with(&key) && body != want {
-                changed = true;
-                format!("{want}{}", &l[body.len()..])
-            } else {
-                l.to_string()
-            }
-        })
-        .collect();
-    if !changed {
+    let Some((after, appended)) = set_base_path(&read.content, &p.new_dir)? else {
         return Ok(StepEnd::Skipped("already set".into()));
-    }
+    };
     let entry = ctx.entry(node)?.clone();
     crate::files::change::write_validated(
         ctx.runner.as_ref(),
@@ -616,7 +601,43 @@ async fn rewrite_env(ctx: &LifecycleCtx<'_>, p: &RenamePlan) -> Result<StepEnd> 
         ctx.judge.write_gate().with_standards(ctx.standards),
     )
     .await?;
-    Ok(StepEnd::Done(json!({"path": resolved.path})))
+    Ok(StepEnd::Done(
+        json!({"path": resolved.path, "appended": appended}),
+    ))
+}
+
+/// `.env` `content` with `PROJECT_BASE_PATH` set to `dir`, and whether the
+/// line was appended; `None` when it already reads `dir`. The assignment is
+/// found by the env parser compose's forms share ([`hlctrl_priv::env`]:
+/// `[export ]KEY=`, whitespace around the key and before the `=`) and its
+/// value replaced; a file that does not assign it gets the line appended.
+/// Written bare as create writes it (`PROJECT_BASE_PATH=<dir>`), quoted
+/// when the path needs it.
+///
+/// # Errors
+///
+/// `invalid_input` when the parser refuses the file (a key assigned twice,
+/// the value spanning lines, a line that is no assignment) or the path
+/// cannot be written as a value.
+fn set_base_path(content: &str, dir: &str) -> Result<Option<(String, bool)>> {
+    use hlctrl_priv::env::{
+        EnvKey, EnvSlot, check_env_value, env_value, locate_env_key, splice_env_plain,
+        splice_env_value,
+    };
+    let key = EnvKey::parse(crate::standards::BASE_PATH_VAR).map_err(|e| invalid(e.to_string()))?;
+    let refuse = |e: hlctrl_priv::env::EnvEditError| {
+        invalid(format!(
+            "cannot set {key} in .env: {e}; set {key}={dir} by hand, then re-run"
+        ))
+    };
+    let slot = locate_env_key(content, &key).map_err(refuse)?;
+    if matches!(env_value(content, &key), Ok(Some(v)) if v == dir) {
+        return Ok(None);
+    }
+    check_env_value(&key, dir).map_err(refuse)?;
+    let after = splice_env_plain(content, &slot, &key, dir)
+        .unwrap_or_else(|| splice_env_value(content, &slot, &key, dir));
+    Ok(Some((after, slot == EnvSlot::Append)))
 }
 
 /// Each sanoid section at or under the old name, moved with its keys: the
@@ -709,4 +730,82 @@ async fn move_sanoid(
         detail["not_removed"] = json!(stale);
     }
     Ok(StepEnd::Done(detail))
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+
+    use super::set_base_path;
+
+    fn set(content: &str) -> Option<String> {
+        set_base_path(content, "/srv/apps/films")
+            .unwrap()
+            .map(|(s, _)| s)
+    }
+
+    /// Every form compose reads the key in is rewritten, the rest of the
+    /// line's bytes kept.
+    #[test]
+    fn every_assignment_form_is_rewritten() {
+        for (before, after) in [
+            (
+                "PROJECT_BASE_PATH=/srv/apps/media\n",
+                "PROJECT_BASE_PATH=/srv/apps/films\n",
+            ),
+            (
+                "export PROJECT_BASE_PATH=/srv/apps/media\n",
+                "export PROJECT_BASE_PATH=/srv/apps/films\n",
+            ),
+            (
+                "PROJECT_BASE_PATH = /srv/apps/media\n",
+                "PROJECT_BASE_PATH =/srv/apps/films\n",
+            ),
+            (
+                "  PROJECT_BASE_PATH='/srv/apps/media'\r\n",
+                "  PROJECT_BASE_PATH=/srv/apps/films\r\n",
+            ),
+            (
+                "PROJECT_BASE_PATH=\nTZ=UTC\n",
+                "PROJECT_BASE_PATH=/srv/apps/films\nTZ=UTC\n",
+            ),
+        ] {
+            assert_eq!(set(before).as_deref(), Some(after), "{before:?}");
+        }
+    }
+
+    /// A file that does not assign the key gets it appended, as create
+    /// writes it; one already set changes nothing.
+    #[test]
+    fn a_missing_line_is_appended_and_a_set_one_is_kept() {
+        assert_eq!(
+            set_base_path("TZ=UTC\n", "/srv/apps/films").unwrap(),
+            Some((
+                "TZ=UTC\nPROJECT_BASE_PATH=/srv/apps/films\n".to_string(),
+                true
+            ))
+        );
+        assert_eq!(
+            set("").as_deref(),
+            Some("PROJECT_BASE_PATH=/srv/apps/films\n")
+        );
+        assert_eq!(set("PROJECT_BASE_PATH=/srv/apps/films\n"), None);
+        assert_eq!(set("export PROJECT_BASE_PATH='/srv/apps/films'\n"), None);
+        // A path a bare value cannot hold is quoted.
+        assert_eq!(
+            set_base_path("", "/srv/my apps/films").unwrap().unwrap().0,
+            "PROJECT_BASE_PATH='/srv/my apps/films'\n"
+        );
+    }
+
+    /// What the parser cannot say which line compose uses is refused.
+    #[test]
+    fn an_ambiguous_file_is_refused() {
+        for bad in [
+            "PROJECT_BASE_PATH=/a\nPROJECT_BASE_PATH=/b\n",
+            "PROJECT_BASE_PATH=\"/a\n/b\"\n",
+        ] {
+            assert!(set_base_path(bad, "/srv/apps/films").is_err(), "{bad:?}");
+        }
+    }
 }

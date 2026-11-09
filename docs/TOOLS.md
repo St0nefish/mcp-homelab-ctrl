@@ -6061,7 +6061,15 @@ on each client); `rename_replica` (on the replica node; a failure leaves
 the exact `zfs rename` and warns that the next syncoid run sends
 everything); `verify_common` (the guid check again under the new names);
 `env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
-on the content read); `sanoid` (each section at or under the old name
+on the content read: the assignment is found in any form the env-file
+parser reads, `export PROJECT_BASE_PATH=`, leading whitespace and
+whitespace before the `=` included, and its value replaced with the new
+directory, bare as create writes it (single-quoted when the path needs
+it); a `.env` that does not assign it gets `PROJECT_BASE_PATH=<new dir>`
+appended (`detail.appended`); one already reading the new directory is
+`skipped`; a file the parser cannot place it in (the key assigned twice,
+a value spanning lines, a line that is no assignment) fails the step,
+`invalid_input`, before `start`; no `.env` at all is `skipped`); `sanoid` (each section at or under the old name
 set under the new one, its keys kept, then the old one removed: a set
 that fails fails the step with the old section intact and a
 `sanoid_section` item saying the new name has no snapshots configured; a

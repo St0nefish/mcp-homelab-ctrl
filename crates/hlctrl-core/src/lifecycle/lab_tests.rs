@@ -433,6 +433,35 @@ async fn a_rename_moves_dataset_replica_env_and_sanoid_and_lists_what_it_left() 
     assert!(asked[0].destructive);
 }
 
+/// The `env` step rewrites `PROJECT_BASE_PATH` in every form compose reads
+/// (here `export`), and adds the line to a `.env` that has none, so `start`
+/// never binds the old path.
+#[tokio::test]
+async fn the_env_step_rewrites_an_export_line_and_adds_a_missing_one() {
+    for (before, after) in [
+        (
+            "export PROJECT_BASE_PATH={old}\n",
+            "export PROJECT_BASE_PATH={new}\n",
+        ),
+        ("TZ=UTC\n", "TZ=UTC\nPROJECT_BASE_PATH={new}\n"),
+    ] {
+        let Some(t) = T::new() else { return };
+        let old = t.lab.apps().join("media").display().to_string();
+        let new = t.lab.apps().join("films").display().to_string();
+        let fill = |s: &str| s.replace("{old}", &old).replace("{new}", &new);
+        std::fs::write(t.lab.apps().join("media/.env"), fill(before)).unwrap();
+        let j = super::rename::rename(&t.ctx(), rename_req()).await.unwrap();
+        assert_eq!(
+            j.step("env").map(|s| s.status),
+            Some(Done),
+            "{before}: {}",
+            j.render()
+        );
+        let env = std::fs::read_to_string(t.lab.apps().join("films/.env")).unwrap();
+        assert_eq!(env, fill(after), "{before}");
+    }
+}
+
 /// The sanoid move sets the new section before it removes the old one: a
 /// set that fails fails the step with the old section intact and says the
 /// new name has no snapshots configured.
