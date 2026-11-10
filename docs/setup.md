@@ -312,7 +312,8 @@ A call asks at most once: every reason it needs (the tool's `always` mode, `self
 `exec_privileged`, `write_unlisted_path`, `root_itself`, `dataset_props`, new compose items) is gathered and
 listed in one prompt, and the tools whose calls can find such a reason of their own are not
 advertised with the approval flag, so Claude Code never asks on the flag beside the server.
-What is approved is added to the project's baseline, so it asks once. A write to a file
+What is approved is added to the project's baseline (the ceiling a tenant works up to),
+so it asks once; `homelab_compose_baseline_set`, `_add` and `_remove` change it on purpose. A write to a file
 compose reads besides the compose files (the root `.env`, an `env_file`, an `include` or
 `extends` source) is not dry-run: the next `up` asks about what it changed. Grants are
 never asked; the same items are refused for them unless their allowance or the baseline

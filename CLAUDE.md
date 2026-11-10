@@ -135,7 +135,8 @@ An image-based safety check is never the answer to a security finding. Contain t
   Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
   admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
-  reads a project's baseline; `standards` is the homelab compose standards check
+  reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
+  changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check
   (`server.yaml` `standards`): a tenant is refused an error finding, the admin warned.
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
@@ -153,7 +154,7 @@ An image-based safety check is never the answer to a security finding. Contain t
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
   `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
-  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`); each tool's *CLI* paragraph
+  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`, `compose-baseline-set|add|remove`); each tool's *CLI* paragraph
   in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema

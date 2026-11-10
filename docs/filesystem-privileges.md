@@ -133,10 +133,11 @@ reboots:
 ```
 
 `baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
-items an admin run established, which a tenant may keep (the baseline ratchet,
+items an admin established, the ceiling a tenant may work up to (the baseline ceiling,
 `docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
-`compose.build` replace the entries of the services they deploy, and `compose.baseline_add`
-(admin only) adds the items the owner approved; a tenant's run only shrinks the record. The helper writes it as root, under the
+`compose.build` replace the entries of the services they deploy, and `compose.baseline_set`,
+`_add` and `_remove` (admin only) replace a service's entry, add and drop items; a tenant's
+run never changes a record that exists (it writes one only to seed a project that has none). The helper writes it as root, under the
 project's EX lock, by a temp file renamed over the record. It needs the directory to be
 reached from `/` without a symlink, owned by root and not writable by group or others, and
 refuses every read and write otherwise (`denied`, rule `baseline_dir_untrusted`); it

@@ -24,8 +24,8 @@ one it applies to.
   update, restart, rebuild, read logs) without asking. Outside them it is confined to the
   grant's allowances (networks, binds, capabilities and the like, per rule) plus the
   server's `shared` set in `server.yaml`. What the admin set up in the project stays
-  usable (the status-quo ratchet): the tenant may remove such an item, a removed item
-  never comes back for it, and it can add nothing new beyond the grant. A tenant never
+  usable (the baseline is the ceiling the admin set): the tenant may run with less and
+  put an item back later, up to the ceiling, and it can add nothing new beyond the grant. A tenant never
   prompts; what is not allowed is refused.
 - **Trusted automation.** An authenticated OAuth client approved upstream, such as
   agent-sandbox's `dbm`, which mints and manages devbox grants with a client-credentials

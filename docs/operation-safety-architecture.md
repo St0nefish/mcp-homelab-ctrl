@@ -27,9 +27,9 @@ There are two callers, and the controls differ by caller (the model is stated in
 - **Tenant**: a grant token (`hlg_`, described below), for a headless agent such as a
   devbox working one project unsupervised. Inside its projects it may do
   anything. Outside them it is contained by its grant's allowance plus the
-  server's `shared` set and the project's baseline (the status-quo ratchet: what
-  the admin set up stays usable, a removed item never returns, nothing new is
-  added beyond the grant). A tenant is never asked: a refusal is final.
+  server's `shared` set and the project's baseline (the ceiling the admin set: what
+  the admin set up stays usable, the tenant may run with less and put an item back
+  up to the ceiling, nothing new is added beyond the grant). A tenant is never asked: a refusal is final.
 - **Trusted automation**: an authenticated operator OAuth client or the static
   token whose approval gate is `none` (§6, *Gates*), such as agent-sandbox's
   `dbm`. It is an admin that asks nothing; every would-be ask is audited
@@ -411,6 +411,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}`; on btrfs `btrfs.destroy_preflight`, then `btrfs.subvolume_delete`, which re-checks under its lock | irreversible; approval |
 | `homelab_compose` | `compose.discover`; for an operator's `up` and `rebuild` the dry run `compose.config` (and `compose.locate` when a bind needs the project directory); `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) and, before a `rebuild` with `no_cache`/`pull`, `compose.build`; after an approval `compose.baseline_add` | recoverable by hand |
 | `homelab_compose_baseline` | `compose.discover`, `compose.baseline` | read |
+| `homelab_compose_baseline_set`, `_add`, `_remove` | `compose.discover`, the preview `compose.baseline_set{dry_run}` / `compose.baseline_add{dry_run}` / `compose.baseline_remove{dry_run}`, then the same op without `dry_run` | recoverable by hand (`add`/`set` the other way); approval, always |
 | `homelab_compose_standards` | `compose.discover`, the dry run `compose.config` per project (and of an owner project for a missing external network), `docker.ps` and `docker.container_detail` per running container (drift) | read |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
@@ -744,8 +745,8 @@ that nothing established yet, read from the helper's dry run (§8.8):
   `crates/hlctrl-mcp/src/approval/triggers.rs` and `approval/content.rs`.
 - **After approval.** The call runs, then the approved items go to
   `compose.baseline_add` (admin only, EX project lock), so the same change
-  never asks again. A failure there is the response's `baseline.error` and
-  does not fail the call. An admin `up` or `rebuild` records its own render
+  never asks again. The response's `baseline` carries the op's structured
+  `changes`; a failure there is `baseline.error` and does not fail the call. An admin `up` or `rebuild` records its own render
   of the services it deploys as well (§8.7); the added items cover what that
   render did not enable (a profile). A one-shot's are recorded only this way.
 - **Declined or cancelled:** nothing runs and nothing is written
@@ -1340,7 +1341,7 @@ no tool returns `meta.policy_get`'s result.
 All mutual exclusion is the helper's `flock`:
 
 - A path mutation inside a project directory, `compose.run`, `compose.build`,
-  `compose.baseline_add` and `file.attrs` take EX on the project key; `compose.config` takes SH.
+  `compose.baseline_add`, `compose.baseline_set`, `compose.baseline_remove` and `file.attrs` take EX on the project key; `compose.config` takes SH.
 - Dataset operations take EX or SH on the dataset key and SH on every proper
   ancestor. Rollback and destroy also take EX on every project whose directory
   lives on the dataset (and, for destroy, every descendant), recomputed after the
@@ -1833,9 +1834,10 @@ a key outside the harmless bridge ones, is one project item (`NetworkDef`,
 admits it, and an attachment to the network docker created for the project
 from that definition is not judged again.
 
-### 8.7 The baseline ratchet
+### 8.7 The baseline ceiling
 
-A tenant keeps what an admin set up, can take it away, and cannot put it back.
+The baseline is the ceiling an admin set for each service: a tenant may work up
+to it (run with less, put an item back later), never beyond it, and never changes it.
 The helper keeps each project's **baseline** on the node
 (`/var/lib/hlctrl-priv/baseline/<project>.json`, root 0700, a record of the
 out-of-scope items per service and per project), because the CLI never goes
@@ -1851,17 +1853,18 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   is never recorded by it. `start` and `restart` run what exists and record
   nothing; nor does `compose.oneshot`, whose container does not outlast its
   command: the server records the items the owner approved for it
-  (`compose.baseline_add`). Only an admin run grows it.
-- **A tenant run only shrinks it.** The record is intersected with the
-  tenant's render, per service and per project, and written back when it
-  changed; the run is then decided with it. An item the render drops is gone
-  for every later tenant run; a writable mount the render makes read-only
-  stays read-only; a renamed service starts with nothing.
+  (`compose.baseline_add`). Only an admin changes it (below).
+- **A tenant run never changes it.** The record is read against the tenant's
+  render, per service and per project (`baseline::ceiling`), and the run is
+  decided with what it admits. An item the render drops stays in the record and
+  may be put back by a later run; a writable mount the render makes read-only
+  may be made writable again; a renamed service has no entry and starts with
+  nothing (the old name's entry stays, unused, until an admin run).
 - **Seeded once.** With no record, a tenant's first run seeds one from the
   project's running containers (whatever the owner built by hand is the
-  status quo for every item that is not elevated), then intersects it. Only
+  status quo for every item that is not elevated). Only
   a run that records what it deploys (`up`, `rebuild`, `compose.build`)
-  writes the seed; a one-shot, `start` and `restart` record nothing, so with
+  writes the seed (whole, not narrowed by the run's render); a one-shot, `start` and `restart` record nothing, so with
   no record they are judged with the seed and leave none.
   Seeding sees only what containers show: no project item (network and volume
   definitions, top-level keys, includes) and no unknown key. It records no
@@ -1873,8 +1876,11 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   and digest, is the one recorded, and the service builds no image (nor runs
   one another service of the project builds): changing `command`,
   `entrypoint`, `user`, `environment` or the image repository on the admin's
-  privileged service, or building its image, loses the item. An allowance
-  that names the item itself admits it anyway. The pin is the definition's,
+  privileged service, or building its image, is refused the item until the
+  definition is the approved one again (the record still holds it, so dropping
+  the item and restoring it in the approved definition passes; restoring it with
+  another field changed is refused). An allowance that names the item itself
+  admits it anyway. The pin is the definition's,
   never the image's: nothing is pulled, inspected or compared to a digest,
   so a new image under the same tag (the next `pull`) keeps the item.
 - **A writable mount over a file compose reads is never admitted** to a
@@ -1883,6 +1889,18 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   the definition pin (§8.8), so an admin's change to an established service
   (an env var, a built image) asks nothing, and the admin's run records the
   new digest.
+- **An admin changes it on purpose.** `compose.baseline_set` makes a service's
+  current rendered definition its ceiling (the render is judged for the admin; the
+  service's entry is replaced, with its definition digest when it holds an elevated
+  item), and `compose.baseline_remove` drops exactly one item the record holds
+  (`not_found` otherwise; nothing is rendered or seeded). Both are admin only (a
+  tenant is `denied`, rule `admin_only`), take the project's EX lock, accept
+  `dry_run` (the changes they would make, nothing written, which the server shows
+  the owner before asking once) and report their changes as structured
+  `BaselineChange`s (project, service, items added and removed with their
+  `elevated` mark, whether the service's definition digest moved). They are served
+  as `homelab_compose_baseline_set`, `_add` and `_remove`, operator-only, always
+  asked.
 - **An admin approval adds to it.** `compose.baseline_add` (admin only; a
   tenant is `denied`, rule `admin_only`) unions items into the record under the
   project's EX lock, so a run after an approved change does not ask again
