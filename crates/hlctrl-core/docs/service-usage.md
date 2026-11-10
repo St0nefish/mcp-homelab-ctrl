@@ -131,7 +131,8 @@ In scope for every caller (the report's `rule` names it):
   or lifecycle hooks, and the socket as its only host mount; its tier is read from its
   environment and command (tecnativa: `POST` unset or false and the default `command`;
   wollomatic: no write method enabled; no custom `entrypoint`), and undetermined counts as
-  the write tier.
+  the write tier. The helper pins a proxy's image only for a tenant's run, so for an admin
+  no proxy is vetted: its socket is out of scope and admitted as `admin`.
 
 Everything else is **out of the project's scope**:
 

@@ -1167,8 +1167,11 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     );
     assert_eq!(project_containers("bindclass"), "", "no container created");
 
-    // The admin needs no allowance: everything is admitted, the read-tier
-    // proxy by its own rule.
+    // The admin needs no allowance: everything is admitted, as `admin`. The
+    // read-tier proxy too: a proxy is vetted only when the helper pinned its
+    // image to the registry's digest, and an admin's run pins nothing
+    // (`compose::pin_candidates`), so its socket bind is out of scope and
+    // admitted for the admin like any other.
     let report = config_as(&client, "bindclass", helper::admin()).await;
     assert!(report.ok, "{:?}", report.error);
     assert_eq!(refusals(&report), Vec::<String>::new());
@@ -1176,7 +1179,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("metrics", "/proc", "ok:admin"),
         ("metrics", "/sys", "ok:admin"),
         ("rwmetrics", "/proc", "ok:admin"),
-        ("readproxy", sock, "ok:socket_proxy:read"),
+        ("readproxy", sock, "ok:admin"),
         ("writeproxy", sock, "ok:admin"),
         ("optedin", sock, "ok:admin"),
         ("privproxy", sock, "ok:admin"),
