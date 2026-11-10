@@ -1,0 +1,22 @@
+Compose up web on box1
+Why it asks: new compose content (6 items, 2 elevated)
+ELEVATED: privileged (web), cap name=SYS_ADMIN (worker)
+
+Reasons:
+  - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+Target (as the server resolved it):
+  node: box1
+  project: web
+  operation: up
+  services: (none)
+New compose items (nothing established them yet):
+  service web:
+    - privileged  [ELEVATED: root-equivalent on the node]
+    - bind source=/srv/media rw=true
+    - network name=proxy
+  service worker:
+    - cap name=SYS_ADMIN  [ELEVATED: root-equivalent on the node]
+    - network name=proxy
+  project-wide:
+    - include path=/srv/shared/base.yaml
+Tool: homelab_compose (compose.up)

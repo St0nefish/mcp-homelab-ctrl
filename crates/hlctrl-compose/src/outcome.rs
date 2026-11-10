@@ -16,6 +16,7 @@
 //! to a closed enum ([`action_of`]) and anything unrecognised is
 //! `ContainerAction::Unknown` with the raw words kept in `reported`.
 
+use hlctrl_core::priv_client::proto::role::Role;
 use std::collections::HashMap;
 
 use hlctrl_core::discovery::ps_on_node;
@@ -158,7 +159,7 @@ pub(crate) async fn attach_state(
         runner,
         &target.ssh_host,
         &target.ssh_user,
-        PsFilter::Project(project),
+        PsFilter::Project(project.clone()),
         true,
     )
     .await
@@ -174,12 +175,13 @@ pub(crate) async fn attach_state(
     };
 
     let client = runner.priv_client(&target.ssh_host, &target.ssh_user);
+    let role = &target.caller.role_for([&project]);
     let lookups = outcomes.iter().map(|o| {
         let row = rows.iter().find(|r| r.name == o.name);
         let client = &client;
         async move {
             let row = row?;
-            Some((row.service.clone(), state_of(client, row).await))
+            Some((row.service.clone(), state_of(client, role, row).await))
         }
     });
     let results = futures::future::join_all(lookups).await;
@@ -200,13 +202,17 @@ pub(crate) async fn attach_state(
 
 async fn state_of(
     client: &hlctrl_core::priv_client::PrivClient,
+    role: &Role,
     row: &ContainerRow,
 ) -> Result<ContainerState, HlError> {
     let container = ContainerRef::parse(&row.name).map_err(|e| HlError::InvalidInput {
         message: e.to_string(),
     })?;
     let d = client
-        .call::<DockerContainerDetail>(&ContainerParams { container })
+        .call::<DockerContainerDetail>(&ContainerParams {
+            container,
+            role: role.clone(),
+        })
         .await?;
     Ok(ContainerState {
         status: d.state.status,

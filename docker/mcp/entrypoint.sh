@@ -59,6 +59,7 @@ state_dir=${HOMELAB_MCP_STATE_DIR:-/var/lib/hlctrl-mcp}
 case $state_dir in
   /) hlctrl_refuse "HOMELAB_MCP_STATE_DIR must not be /"; exit 1 ;;
   /run/secrets | /run/secrets/*) hlctrl_refuse "HOMELAB_MCP_STATE_DIR must not be under /run/secrets"; exit 1 ;;
+  *//* | */. | */./* | */.. | */../*) hlctrl_refuse "HOMELAB_MCP_STATE_DIR must be a normalised path (no '//', '.' or '..' component), got '${state_dir}'"; exit 1 ;;
   /*) ;;
   *) hlctrl_refuse "HOMELAB_MCP_STATE_DIR must be an absolute path, got '${state_dir}'"; exit 1 ;;
 esac

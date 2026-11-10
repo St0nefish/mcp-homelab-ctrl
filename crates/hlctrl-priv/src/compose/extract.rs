@@ -12,7 +12,10 @@ use std::collections::{BTreeMap, BTreeSet};
 use serde_json::Value as Json;
 use serde_yaml_ng::Value as Yaml;
 
+use crate::baseline::item::Item;
 use crate::proto::docker_ops::{FixedBindRule, HostPathKind};
+
+use super::judge::{Class, Judged, Origin};
 
 /// One host path a container gets or compose reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -33,6 +36,20 @@ pub struct HostPath {
     /// An `env_file` with `required: false`: compose skips it when it is
     /// missing, so a missing file is not refused.
     pub optional: bool,
+    /// For a raw path written with variables: whether the pre-check resolved
+    /// them ([`super::interp::resolve`]). `None` for a path written without.
+    pub interp: Option<Interp>,
+}
+
+/// A raw path's variables, resolved or not ([`super::interp`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Interp {
+    /// Resolved from the project's env files: the path as written.
+    /// [`HostPath::path`] is the resolved path, judged as if written so.
+    Resolved { written: String },
+    /// Not resolved: why, naming the variable or form. [`HostPath::path`]
+    /// stays as written, and the check refuses it (`interpolated`).
+    Unresolved { why: String },
 }
 
 impl HostPath {
@@ -45,6 +62,33 @@ impl HostPath {
             read_only,
             raw: false,
             optional: false,
+            interp: None,
+        }
+    }
+
+    /// A raw path compose would interpolate that the helper did not resolve:
+    /// it cannot be judged before compose runs (`interpolated`).
+    pub fn uninterpolated(&self) -> bool {
+        match &self.interp {
+            Some(Interp::Resolved { .. }) => false,
+            Some(Interp::Unresolved { .. }) => true,
+            None => self.raw && self.path.contains('$'),
+        }
+    }
+
+    /// The path as written, when it held variables the helper resolved.
+    pub fn written(&self) -> Option<&str> {
+        match &self.interp {
+            Some(Interp::Resolved { written }) => Some(written),
+            _ => None,
+        }
+    }
+
+    /// Why the path's variables were not resolved.
+    pub fn unresolved(&self) -> Option<&str> {
+        match &self.interp {
+            Some(Interp::Unresolved { why }) => Some(why),
+            _ => None,
         }
     }
 }
@@ -75,12 +119,56 @@ pub struct NamedNetworkUse {
     pub name: String,
     /// The top-level network is `external`: compose never creates it.
     pub external: bool,
+    /// The network's rendered driver and `driver_opts`, when its definition
+    /// is a network definition item ([`network_def_item`]): an existing
+    /// network of this project that has exactly these is the one the item
+    /// judges.
+    pub def: Option<(Option<String>, BTreeMap<String, String>)>,
 }
 
-/// An entry of the rendered config refused outright, whatever the policy:
-/// an [`super::keys::Unjudged`] key (`unjudged_key`, kind
+/// The item a top-level network definition is when its driver or options
+/// are not a plain bridge's: a string `driver` other than
+/// [`super::keys::NET_DRIVERS`], or a string `driver_opts` entry outside
+/// [`super::keys::NET_DRIVER_OPTS`]. `None` for a plain bridge. The item
+/// carries the driver and every string option; what is not a string is an
+/// unjudged key ([`super::keys::unjudged`]). With it, what the refusal path
+/// names (`driver=<d>` or `driver_opts`).
+pub fn network_def_item(name: &str, def: &Json) -> Option<(String, Item)> {
+    let driver = def
+        .get("driver")
+        .and_then(Json::as_str)
+        .filter(|d| !d.is_empty());
+    let opts: BTreeMap<String, String> = def
+        .get("driver_opts")
+        .and_then(Json::as_object)
+        .into_iter()
+        .flatten()
+        .filter_map(|(k, v)| v.as_str().map(|v| (k.clone(), v.to_string())))
+        .collect();
+    let odd_driver = driver.filter(|d| !super::keys::NET_DRIVERS.contains(d));
+    let odd_opts = opts
+        .keys()
+        .any(|k| !super::keys::NET_DRIVER_OPTS.contains(&k.as_str()));
+    let what = match odd_driver {
+        Some(d) => format!("driver={d}"),
+        None if odd_opts => "driver_opts".to_string(),
+        None => return None,
+    };
+    Some((
+        what,
+        Item::NetworkDef {
+            name: name.to_string(),
+            driver: driver.map(str::to_string),
+            opts,
+        },
+    ))
+}
+
+/// An entry of the rendered config that no node-policy entry admits: an
+/// [`super::keys::Unjudged`] key (`unjudged_key`, kind
 /// [`HostPathKind::Capability`]) or a volume whose driver or options are not
-/// judged (`volume_driver`, kind [`HostPathKind::VolumeDriverOpts`]).
+/// judged (`volume_driver`, kind [`HostPathKind::VolumeDriverOpts`]). Its
+/// judged form ([`Refused::judged`]) is `OutOfScope`, naming `item`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Refused {
     pub service: Option<String>,
@@ -88,6 +176,49 @@ pub struct Refused {
     /// What is refused: the key's path, or `<volume name>:<what>`.
     pub path: String,
     pub rule: FixedBindRule,
+    /// What it reaches: an [`Item::UnknownKey`] (a service key) or
+    /// [`Item::TopLevel`] (a top-level one), or an [`Item::VolumeDef`].
+    pub item: Item,
+}
+
+impl Refused {
+    /// The entry judged ([`super::judge`]).
+    pub fn judged(self) -> Judged {
+        Judged::one(
+            self.service,
+            self.kind,
+            self.path,
+            false,
+            Class::of(self.rule, self.item),
+            Origin::Fixed,
+        )
+    }
+}
+
+/// The item an [`super::keys::Unjudged`] key is.
+fn unjudged_item(u: &super::keys::Unjudged) -> Item {
+    let value = crate::proto::digest::canonical_json(&u.value);
+    match u.service {
+        Some(_) => Item::UnknownKey {
+            path: u.key.clone(),
+            value,
+        },
+        None => Item::TopLevel {
+            path: u.key.clone(),
+            value,
+        },
+    }
+}
+
+/// The item a volume of docker name `name` is whose driver or options are
+/// not judged: its `driver` and its `driver_opts.type`, as strings.
+pub fn volume_def_item(name: &str, driver: Option<&Json>, opts: Option<&Json>) -> Item {
+    let text = |v: &Json| v.as_str().map_or_else(|| v.to_string(), str::to_string);
+    Item::VolumeDef {
+        name: name.to_string(),
+        driver: driver.filter(|d| !d.is_null()).map(text),
+        fs_type: opts.and_then(|o| o.get("type")).map(text),
+    }
 }
 
 /// What the rendered config yields.
@@ -101,7 +232,7 @@ pub struct Rendered {
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
     pub facts: BTreeMap<String, ServiceFacts>,
-    /// What the check refuses whatever the policy ([`Refused`]).
+    /// What no node-policy entry admits ([`Refused`]).
     pub refused: Vec<Refused>,
 }
 
@@ -913,13 +1044,23 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
     let top_networks = doc.get("networks").and_then(Json::as_object);
     let mut out = Rendered::default();
     for u in super::keys::unjudged(&doc) {
+        let item = unjudged_item(&u);
         out.refused.push(Refused {
             service: u.service,
             kind: HostPathKind::Capability,
             path: u.key,
             rule: FixedBindRule::UnjudgedKey,
+            item,
         });
     }
+    let volume_def = |key: &str, name: &str| {
+        let top = top_volumes.and_then(|t| t.get(key));
+        volume_def_item(
+            name,
+            top.and_then(|t| t.get("driver")),
+            top.and_then(|t| t.get("driver_opts")),
+        )
+    };
     // Each top-level volume's driver and options, judged once.
     let volume_verdict = |key: &str| -> VolumeOpts {
         let top = top_volumes.and_then(|t| t.get(key));
@@ -959,11 +1100,28 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         if let VolumeOpts::Unjudged(what) = volume_verdict(key)
             && !mounted.contains(key.as_str())
         {
+            let name = volume_name(top_volumes, key, project).0;
             out.refused.push(Refused {
                 service: None,
                 kind: HostPathKind::VolumeDriverOpts,
-                path: format!("{}:{what}", volume_name(top_volumes, key, project).0),
+                path: format!("{name}:{what}"),
                 rule: FixedBindRule::VolumeDriver,
+                item: volume_def(key, &name),
+            });
+        }
+    }
+
+    // A network definition whose driver or options are not a plain bridge's
+    // is a project item, judged once.
+    for (key, def) in top_networks.into_iter().flatten() {
+        let name = network_name(top_networks, key, project);
+        if let Some((what, item)) = network_def_item(&name, def) {
+            out.refused.push(Refused {
+                service: None,
+                kind: HostPathKind::Capability,
+                path: format!("network:{name}:{what}"),
+                rule: FixedBindRule::NetworkDriver,
+                item,
             });
         }
     }
@@ -1031,10 +1189,18 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
         for key in attached_networks(def) {
             let name = network_name(top_networks, key, project);
             if name != "host" && name != "none" {
+                let def = top_networks
+                    .and_then(|t| t.get(key))
+                    .and_then(|d| network_def_item(&name, d))
+                    .and_then(|(_, item)| match item {
+                        Item::NetworkDef { driver, opts, .. } => Some((driver, opts)),
+                        _ => None,
+                    });
                 out.named_networks.push(NamedNetworkUse {
                     service: svc.clone(),
                     name,
                     external: network_external(top_networks, key),
+                    def,
                 });
             }
         }
@@ -1135,6 +1301,7 @@ pub fn rendered(bytes: &[u8], project: &str) -> Result<Rendered, ExtractError> {
                                 kind: HostPathKind::VolumeDriverOpts,
                                 path: format!("{name}:{what}"),
                                 rule: FixedBindRule::VolumeDriver,
+                                item: volume_def(&source, &name),
                             });
                             if let Some(f) = out.facts.get_mut(svc) {
                                 f.unjudged_volumes.push(name.clone());
@@ -1235,6 +1402,21 @@ pub struct RawRef {
     /// relative paths resolve against. `None`: the followed file's own
     /// directory.
     pub follow_base: Option<String>,
+    /// For a followed `include`: the files the included file's variables
+    /// come from beneath the including file's ([`super::interp`]), each as
+    /// written with whether it is optional, and the include's project
+    /// directory as written (`project_directory`, or the directory of its
+    /// first `path`). `None` for anything else.
+    pub include_env: Option<IncludeEnv>,
+}
+
+/// The env files of one `include` entry, as written.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IncludeEnv {
+    /// Its `env_file` list; empty: compose reads `<project_dir>/.env`.
+    pub env_files: Vec<(String, bool)>,
+    /// Its `project_directory`, or the directory of its first `path`.
+    pub project_dir: String,
 }
 
 /// Unwrap compose's YAML tags (`!override`, `!reset`) so the value beneath
@@ -1288,9 +1470,10 @@ fn yaml_paths(v: Option<&Yaml>) -> Vec<(String, bool)> {
 /// `--project-directory .`), the included file's directory or its
 /// `project_directory` for an included one.
 ///
-/// A value holding `$` is interpolated by compose and cannot be judged
-/// before compose runs; it is returned as written with `raw` set, and the
-/// check refuses it. YAML tags are unwrapped ([`untag`]).
+/// Every value is returned as written with `raw` set; one holding `$` is
+/// interpolated by compose, and the caller resolves it
+/// ([`super::interp::resolve`]) or the check refuses it. YAML tags are
+/// unwrapped ([`untag`]).
 ///
 /// # Errors
 ///
@@ -1314,7 +1497,15 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
             path: hp,
             follow,
             follow_base: follow_base.map(str::to_string),
+            include_env: None,
         });
+    };
+    // The directory of an include's first path, as written: compose's
+    // default project directory for it.
+    let dir_of = |p: &str| match p.trim_end_matches('/').rfind('/') {
+        Some(0) => "/".to_string(),
+        Some(i) => p[..i].to_string(),
+        None => ".".to_string(),
     };
 
     for inc in doc
@@ -1324,18 +1515,37 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
         .flatten()
     {
         match inc {
-            Yaml::String(p) => push(
-                &mut out,
-                None,
-                HostPathKind::Include,
-                (p, false),
-                true,
-                None,
-            ),
+            Yaml::String(p) => {
+                push(
+                    &mut out,
+                    None,
+                    HostPathKind::Include,
+                    (p, false),
+                    true,
+                    None,
+                );
+                if let Some(r) = out.last_mut() {
+                    r.include_env = Some(IncludeEnv {
+                        env_files: Vec::new(),
+                        project_dir: dir_of(p),
+                    });
+                }
+            }
             Yaml::Mapping(m) => {
                 let pd = m.get("project_directory").and_then(Yaml::as_str);
-                for (p, _) in yaml_paths(m.get("path")) {
-                    push(&mut out, None, HostPathKind::Include, (&p, false), true, pd);
+                let paths = yaml_paths(m.get("path"));
+                let env = IncludeEnv {
+                    env_files: yaml_paths(m.get("env_file")),
+                    project_dir: pd.map_or_else(
+                        || paths.first().map_or_else(String::new, |(p, _)| dir_of(p)),
+                        str::to_string,
+                    ),
+                };
+                for (p, _) in &paths {
+                    push(&mut out, None, HostPathKind::Include, (p, false), true, pd);
+                    if let Some(r) = out.last_mut() {
+                        r.include_env = Some(env.clone());
+                    }
                 }
                 // Not delivered: compose interpolates the included file
                 // from it.
@@ -1419,10 +1629,107 @@ pub fn raw_refs(text: &str, base: &str) -> Result<Vec<RawRef>, ExtractError> {
     Ok(out)
 }
 
+/// The top-level networks of a rendered project (`docker compose config
+/// --format json`), each with its docker name ([`network_name`]), whether it
+/// is external, and what the render sets of its definition. A field the
+/// render leaves out stays `None` (or empty); `labels` and `driver_opts`
+/// values that are not strings are skipped. Nothing live is read.
+///
+/// # Errors
+///
+/// [`ExtractError`] when the bytes are not a JSON document.
+pub fn project_networks(
+    bytes: &[u8],
+    project: &str,
+) -> Result<Vec<crate::proto::docker_ops::ProjectNetwork>, ExtractError> {
+    use crate::proto::docker_ops::{IpamPool, NetworkSpec, ProjectNetwork};
+    let doc: Json = serde_json::from_slice(bytes).map_err(|e| ExtractError(e.to_string()))?;
+    let top = doc.get("networks").and_then(Json::as_object);
+    let text = |v: Option<&Json>| v.and_then(as_str).map(str::to_string);
+    let strings = |v: Option<&Json>| -> BTreeMap<String, String> {
+        v.and_then(Json::as_object)
+            .map(|m| {
+                m.iter()
+                    .filter_map(|(k, v)| as_str(v).map(|v| (k.clone(), v.to_string())))
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
+    let mut out = Vec::new();
+    for (key, def) in top.into_iter().flatten() {
+        let ipam = def.get("ipam");
+        let mut labels = strings(def.get("labels"));
+        labels.retain(|k, _| !k.starts_with("com.docker.compose."));
+        out.push(ProjectNetwork {
+            key: key.clone(),
+            name: network_name(top, key, project),
+            external: network_external(top, key),
+            rendered: NetworkSpec {
+                driver: text(def.get("driver")),
+                internal: def.get("internal").and_then(Json::as_bool),
+                attachable: def.get("attachable").and_then(Json::as_bool),
+                enable_ipv6: def.get("enable_ipv6").and_then(Json::as_bool),
+                options: strings(def.get("driver_opts")),
+                ipam_driver: text(ipam.and_then(|i| i.get("driver"))),
+                ipam: ipam
+                    .and_then(|i| i.get("config"))
+                    .and_then(Json::as_array)
+                    .map(|pools| {
+                        pools
+                            .iter()
+                            .map(|p| IpamPool {
+                                subnet: text(p.get("subnet")),
+                                gateway: text(p.get("gateway")),
+                                ip_range: text(p.get("ip_range")),
+                            })
+                            .collect()
+                    })
+                    .unwrap_or_default(),
+                labels,
+            },
+            live: None,
+        });
+    }
+    Ok(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+
+    #[test]
+    fn project_networks_name_and_define_each_top_level_network() {
+        let doc = json!({
+            "services": {"app": {"image": "x"}},
+            "networks": {
+                "net-internet": {
+                    "name": "net-internet",
+                    "driver": "bridge",
+                    "driver_opts": {"com.docker.network.bridge.enable_icc": "false"},
+                    "ipam": {"config": [{"subnet": "198.19.129.0/24"}]},
+                    "labels": {"owner": "traefik", "com.docker.compose.network": "x"}
+                },
+                "default": {},
+                "lan": {"external": true}
+            }
+        });
+        let nets = project_networks(doc.to_string().as_bytes(), "traefik").unwrap();
+        let by = |k: &str| nets.iter().find(|n| n.key == k).unwrap();
+        let inet = by("net-internet");
+        assert_eq!(inet.name, "net-internet");
+        assert!(!inet.external);
+        assert_eq!(inet.rendered.driver.as_deref(), Some("bridge"));
+        assert_eq!(
+            inet.rendered.ipam[0].subnet.as_deref(),
+            Some("198.19.129.0/24")
+        );
+        assert_eq!(inet.rendered.labels.len(), 1);
+        assert_eq!(inet.rendered.internal, None);
+        assert_eq!(by("default").name, "traefik_default");
+        assert!(by("lan").external);
+        assert_eq!(by("lan").name, "lan");
+    }
 
     fn kinds(r: &Rendered) -> Vec<(Option<&str>, HostPathKind, &str, bool)> {
         r.host_paths
@@ -1902,6 +2209,60 @@ mod tests {
         assert!(kinds(&r).contains(&(Some("app"), k, "/srv/data", false)));
     }
 
+    /// A network definition whose driver or options are not a plain
+    /// bridge's is one project item, `NetworkDef` with its docker name,
+    /// driver and string options; a plain bridge is none. The attachment
+    /// carries the definition for the existing-network check.
+    #[test]
+    fn a_non_bridge_network_definition_is_a_project_item() {
+        let cfg = json!({
+            "services": {"app": {"image": "x", "networks": ["lan", "plain"]}},
+            "networks": {
+                "lan": {"driver": "macvlan", "driver_opts": {"parent": "eth0"}},
+                "named": {"name": "br-lan", "driver_opts": {"com.docker.network.bridge.name": "br0"}},
+                "plain": {"driver": "bridge", "driver_opts": {"com.docker.network.driver.mtu": "1400"}}
+            }
+        });
+        let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
+        let defs: Vec<(Option<&str>, &str, &Item)> = r
+            .refused
+            .iter()
+            .filter(|x| x.rule == FixedBindRule::NetworkDriver)
+            .map(|x| (x.service.as_deref(), x.path.as_str(), &x.item))
+            .collect();
+        let lan = Item::NetworkDef {
+            name: "web_lan".into(),
+            driver: Some("macvlan".into()),
+            opts: BTreeMap::from([("parent".to_string(), "eth0".to_string())]),
+        };
+        let named = Item::NetworkDef {
+            name: "br-lan".into(),
+            driver: None,
+            opts: BTreeMap::from([(
+                "com.docker.network.bridge.name".to_string(),
+                "br0".to_string(),
+            )]),
+        };
+        assert_eq!(
+            defs,
+            [
+                (None, "network:web_lan:driver=macvlan", &lan),
+                (None, "network:br-lan:driver_opts", &named),
+            ]
+        );
+        assert!(
+            r.refused
+                .iter()
+                .all(|x| x.rule != FixedBindRule::UnjudgedKey)
+        );
+        let uses: Vec<(&str, bool)> = r
+            .named_networks
+            .iter()
+            .map(|u| (u.name.as_str(), u.def.is_some()))
+            .collect();
+        assert_eq!(uses, [("web_lan", true), ("web_plain", false)]);
+    }
+
     /// An attachment to a network whose docker name is `host` is host
     /// networking; one to any other network is not.
     #[test]
@@ -1992,6 +2353,10 @@ mod tests {
                 kind: HostPathKind::Capability,
                 path: "use_api_socket".into(),
                 rule: FixedBindRule::UnjudgedKey,
+                item: Item::UnknownKey {
+                    path: "use_api_socket".into(),
+                    value: "true".into(),
+                },
             }]
         );
     }

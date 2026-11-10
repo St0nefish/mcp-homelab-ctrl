@@ -391,6 +391,9 @@ fn test_compose_down_e2e() {
     );
 
     eprintln!("[test] tool response: {response:#}");
+    // `down` is an `always` operation: the server asked the owner once (the
+    // client's form elicitation, approved) before it ran.
+    assert_eq!(client.asked().len(), 1, "asked once: {response:#}");
 
     let result = McpClient::extract_tool_result(&response)
         .expect("tool response did not contain parseable JSON content");

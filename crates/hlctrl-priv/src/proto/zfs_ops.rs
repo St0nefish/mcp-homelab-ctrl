@@ -14,6 +14,7 @@ use serde::{Deserialize, Serialize};
 
 use super::method::Method;
 use super::ops::Op;
+use super::role::{CallerKind, Role};
 use super::types::{Account, ModeBits, NameError, PathRef, PreOpSlug, Stat};
 use crate::path::{DatasetName, is_dataset_component_char};
 
@@ -410,14 +411,18 @@ native_props!(
         Createtxg => "createtxg",
         Guid => "guid",
         Volsize => "volsize",
+        Sync => "sync",
+        Primarycache => "primarycache",
     }
 );
 
 native_props!(
     /// The native properties `zfs.create`, `zfs.set` and `zfs.inherit` may
-    /// change (§11.6). `mountpoint`, `canmount`, `readonly` and `encryption`
-    /// are not representable. A `sharenfs` value takes the closed grammar of
-    /// [`check_sharenfs`].
+    /// change (§11.6). `encryption` is not representable (it cannot change
+    /// after a create). The ones [`SetNative::admin_only`] names are an
+    /// admin's alone: a tenant is refused them as an unsettable property. A
+    /// `sharenfs` value takes the closed grammar of [`check_sharenfs`] for a
+    /// tenant and the wider one of [`check_sharenfs_admin`] for an admin.
     SetNative {
         Compression => "compression",
         Recordsize => "recordsize",
@@ -430,8 +435,46 @@ native_props!(
         Xattr => "xattr",
         Acltype => "acltype",
         Sharenfs => "sharenfs",
+        Mountpoint => "mountpoint",
+        Readonly => "readonly",
+        Canmount => "canmount",
+        Snapdir => "snapdir",
+        Copies => "copies",
+        Sync => "sync",
+        Primarycache => "primarycache",
+        Volsize => "volsize",
     }
 );
+
+impl SetNative {
+    /// Whether only an admin may set or inherit this property. A
+    /// `mountpoint` moves a mount (the helper keeps it beneath a policy
+    /// root), `readonly` and `canmount` can take a service's data away, and
+    /// the rest change how a dataset stores what it holds.
+    pub const fn admin_only(self) -> bool {
+        match self {
+            SetNative::Mountpoint
+            | SetNative::Readonly
+            | SetNative::Canmount
+            | SetNative::Snapdir
+            | SetNative::Copies
+            | SetNative::Sync
+            | SetNative::Primarycache
+            | SetNative::Volsize => true,
+            SetNative::Compression
+            | SetNative::Recordsize
+            | SetNative::Atime
+            | SetNative::Relatime
+            | SetNative::Quota
+            | SetNative::Refquota
+            | SetNative::Reservation
+            | SetNative::Refreservation
+            | SetNative::Xattr
+            | SetNative::Acltype
+            | SetNative::Sharenfs => false,
+        }
+    }
+}
 
 /// A property `zfs.get` reads: an allow-listed native one or a user one.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -473,14 +516,16 @@ impl fmt::Display for PropName {
 string_serde!(PropName);
 
 /// The user-property namespace `fs-dredge` reads its retention from
-/// (`dredge:ttl`). `zfs.create`, `zfs.set` and `zfs.inherit` refuse every
-/// property in it (`denied`, rule `reserved_property`): a short TTL makes
-/// `fs-dredge` reap every `pre-` recovery point of the dataset and its
-/// children, a snapshot destroy without `zfs.destroy_snapshot`'s approval.
-/// The operator sets it on a dataset with `zfs` directly; the only value the
-/// helper writes in it is a [`SnapshotTtl`] on a pre-op snapshot it creates
-/// (`zfs.snapshot`: the caller's `ttl` or the policy's), never on a dataset.
+/// (`dredge:ttl`). For a tenant, `zfs.create`, `zfs.set` and `zfs.inherit`
+/// refuse every property in it (`denied`, rule `reserved_property`): a short
+/// TTL makes `fs-dredge` reap every `pre-` recovery point of the dataset and
+/// its children, a snapshot destroy without `zfs.destroy_snapshot`'s
+/// approval. An admin may set and inherit them; a `dredge:ttl` value must be
+/// a [`SnapshotTtl`].
 pub const RESERVED_PROP_NS: &str = "dredge:";
+
+/// The retention property in [`RESERVED_PROP_NS`] (`fs-dredge`'s TTL).
+pub const DREDGE_TTL: &str = "dredge:ttl";
 
 /// A property `zfs.create`, `zfs.set` and `zfs.inherit` may name; one in
 /// [`RESERVED_PROP_NS`] parses, and the ops refuse it.
@@ -512,8 +557,8 @@ impl SetProp {
         }
     }
 
-    /// Whether the property is in [`RESERVED_PROP_NS`], which no op may set
-    /// or inherit.
+    /// Whether the property is in [`RESERVED_PROP_NS`], which only an admin
+    /// may set or inherit.
     pub fn is_reserved(&self) -> bool {
         matches!(self, SetProp::User(u) if u.as_str().starts_with(RESERVED_PROP_NS))
     }
@@ -528,7 +573,39 @@ impl SetProp {
         }
     }
 
-    /// Validate `value` for this property (§11.6, "validated per prop").
+    /// Whether a caller of kind `caller` may name this property in
+    /// `zfs.create`, `zfs.set` or `zfs.inherit`: an admin any, a tenant none
+    /// that is [`SetNative::admin_only`] or [`is_reserved`](Self::is_reserved).
+    pub fn settable_by(&self, caller: CallerKind) -> bool {
+        match (caller, self) {
+            (CallerKind::Admin, _) => true,
+            (CallerKind::Tenant, SetProp::Native(n)) => !n.admin_only(),
+            (CallerKind::Tenant, SetProp::User(_)) => !self.is_reserved(),
+        }
+    }
+
+    /// [`check_value`](Self::check_value) for a caller of kind `caller`: an
+    /// admin's `sharenfs` takes [`check_sharenfs_admin`], and a `dredge:ttl`
+    /// a [`SnapshotTtl`]. Whether the caller may name the property at all is
+    /// [`settable_by`](Self::settable_by).
+    ///
+    /// # Errors
+    ///
+    /// The rule the value broke.
+    pub fn check_value_for(&self, value: &str, caller: CallerKind) -> Result<(), &'static str> {
+        match (caller, self) {
+            (CallerKind::Admin, SetProp::Native(SetNative::Sharenfs)) => {
+                check_sharenfs_admin(value)
+            }
+            (CallerKind::Admin, SetProp::User(u)) if u.as_str() == DREDGE_TTL => {
+                SnapshotTtl::parse(value).map(|_| ())
+            }
+            _ => self.check_value(value),
+        }
+    }
+
+    /// Validate `value` for this property (§11.6, "validated per prop"), by
+    /// the strictest caller's rule: a tenant's `sharenfs` grammar.
     /// Numbers are plain decimal bytes; no suffix, no sign.
     ///
     /// # Errors
@@ -571,6 +648,34 @@ impl SetProp {
                 "acltype: off, noacl, posix, posixacl or nfsv4",
             ),
             SetProp::Native(SetNative::Sharenfs) => check_sharenfs(value),
+            SetProp::Native(SetNative::Mountpoint) => {
+                if value == "none" || value == "legacy" || MountpointPath::parse(value).is_ok() {
+                    Ok(())
+                } else {
+                    Err("mountpoint: none, legacy, or a normalized absolute path")
+                }
+            }
+            SetProp::Native(SetNative::Readonly) => one_of(&["on", "off"], "must be on or off"),
+            SetProp::Native(SetNative::Canmount) => {
+                one_of(&["on", "off", "noauto"], "canmount: on, off or noauto")
+            }
+            SetProp::Native(SetNative::Snapdir) => one_of(
+                &["hidden", "visible", "disabled"],
+                "snapdir: hidden, visible or disabled",
+            ),
+            SetProp::Native(SetNative::Copies) => one_of(&["1", "2", "3"], "copies: 1, 2 or 3"),
+            SetProp::Native(SetNative::Sync) => one_of(
+                &["standard", "always", "disabled"],
+                "sync: standard, always or disabled",
+            ),
+            SetProp::Native(SetNative::Primarycache) => one_of(
+                &["all", "none", "metadata"],
+                "primarycache: all, none or metadata",
+            ),
+            SetProp::Native(SetNative::Volsize) => match decimal(value) {
+                Some(n) if n > 0 => Ok(()),
+                _ => Err("volsize: a positive size in bytes"),
+            },
             SetProp::User(_) => {
                 if value.len() > MAX_USER_PROP_VALUE {
                     Err("a user property value is at most 8191 bytes")
@@ -681,6 +786,100 @@ fn check_sharenfs(v: &str) -> Result<(), &'static str> {
             Some(_) => false,
         });
     if ok { Ok(()) } else { Err(SHARENFS_RULE) }
+}
+
+/// The `sharenfs` grammar of an admin (H5.7): [`check_sharenfs`]'s, plus
+/// what exports to every host or to many, which the owner may choose: `on`,
+/// bare `ro`/`rw`, a `/0` network, a host-name wildcard (`*`, `?`) and IPv6
+/// addresses (an optional `/0..=128` prefix). The option set is the same
+/// closed one; nothing outside it, no space and no quote is accepted, and
+/// nothing is altered.
+///
+/// # Errors
+///
+/// The rule the value broke.
+pub fn check_sharenfs_admin(v: &str) -> Result<(), &'static str> {
+    const RULE: &str = "sharenfs: off, on, or comma-separated NFS options from the closed set \
+        (ro, rw, ro=<clients>, rw=<clients>, sec=, anonuid=, anongid= and the flags); clients \
+        are `:`-separated host names (`*` and `?` wildcards allowed), IPv4 addresses with an \
+        optional `/0`..`/32` prefix, or bracket-free IPv6 addresses with an optional \
+        `/0`..`/128` prefix, each optionally `@`-prefixed; at most 1024 bytes";
+    if v == "off" || v == "on" {
+        return Ok(());
+    }
+    if v.is_empty() || v.len() > MAX_SHARENFS {
+        return Err(RULE);
+    }
+    let ok = v.split(',').all(|opt| match opt.split_once('=') {
+        None => opt == "ro" || opt == "rw" || SHARENFS_FLAGS.contains(&opt),
+        Some(("rw" | "ro", clients)) => {
+            !clients.is_empty() && split_clients(clients).iter().all(|c| nfs_client_admin(c))
+        }
+        Some(("sec", flavors)) => flavors.split(':').all(|f| SHARENFS_SEC.contains(&f)),
+        Some(("anonuid" | "anongid", id)) => decimal(id).is_some_and(|n| n <= u64::from(u32::MAX)),
+        Some(_) => false,
+    });
+    if ok { Ok(()) } else { Err(RULE) }
+}
+
+/// A `:`-separated client list, where an IPv6 address keeps its own `:`s:
+/// a run of pieces that each parse as IPv6 hex groups is rejoined when the
+/// joined text is an IPv6 address (with an optional prefix).
+fn split_clients(clients: &str) -> Vec<String> {
+    let pieces: Vec<&str> = clients.split(':').collect();
+    let mut out = Vec::new();
+    let mut i = 0;
+    while i < pieces.len() {
+        // The longest run from `i` that is an IPv6 address.
+        let found = (i + 2..=pieces.len())
+            .rev()
+            .find(|&j| ipv6_client(&pieces[i..j].join(":")));
+        match found {
+            Some(j) => {
+                out.push(pieces[i..j].join(":"));
+                i = j;
+            }
+            None => {
+                out.push(pieces[i].to_string());
+                i += 1;
+            }
+        }
+    }
+    out
+}
+
+/// An IPv6 address, optionally `@`-prefixed, with an optional `/0..=128`.
+fn ipv6_client(c: &str) -> bool {
+    let c = c.strip_prefix('@').unwrap_or(c);
+    let (addr, len) = match c.split_once('/') {
+        Some((a, l)) => (a, Some(l)),
+        None => (c, None),
+    };
+    addr.parse::<std::net::Ipv6Addr>().is_ok()
+        && len.is_none_or(|l| {
+            (l == "0" || decimal(l).is_some()) && l.parse::<u8>().is_ok_and(|n| n <= 128)
+        })
+}
+
+/// One client of an admin's export: [`nfs_client`]'s, a `/0` network, a
+/// host name with `*`/`?` wildcards, or an IPv6 address.
+fn nfs_client_admin(c: &str) -> bool {
+    if nfs_client(c) || ipv6_client(c) {
+        return true;
+    }
+    let bare = c.strip_prefix('@').unwrap_or(c);
+    if let Some((addr, len)) = bare.split_once('/') {
+        return addr.parse::<std::net::Ipv4Addr>().is_ok() && len == "0";
+    }
+    bare == "*"
+        || (bare.len() <= 253
+            && bare.bytes().any(|b| b == b'*' || b == b'?')
+            && bare.split('.').all(|l| {
+                !l.is_empty()
+                    && l.len() <= 63
+                    && l.bytes()
+                        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'*' | b'?'))
+            }))
 }
 
 /// One NFS client: a host name or an IPv4 address, either optionally
@@ -1006,6 +1205,10 @@ pub struct SnapshotRow {
     pub creation: u64,
     /// The transaction group: the creation order.
     pub createtxg: u64,
+    /// The snapshot's `guid`: the same on a source and on every replica
+    /// `zfs send` made of it. Absent from a helper that does not report it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub guid: Option<u64>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1242,6 +1445,8 @@ pub struct ZfsSnapshotParams {
     /// otherwise the policy's `snapshots.pre_ttl`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub ttl: Option<SnapshotTtl>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1288,6 +1493,8 @@ pub struct ZfsCreateParams {
     pub mode: Option<ModeBits>,
     #[serde(default)]
     pub props: BTreeMap<SetProp, String>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1331,6 +1538,8 @@ pub struct ZfsSetParams {
     pub dataset: Dataset,
     pub prop: SetProp,
     pub value: String,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `zfs.set` / `zfs.inherit`: the property before and after.
@@ -1357,6 +1566,8 @@ pub struct ZfsInherit;
 pub struct ZfsInheritParams {
     pub dataset: Dataset,
     pub prop: SetProp,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsInherit {
@@ -1372,6 +1583,8 @@ impl Op for ZfsInherit {
 #[serde(deny_unknown_fields)]
 pub struct DatasetParams {
     pub dataset: Dataset,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `zfs.share`.
@@ -1405,6 +1618,8 @@ pub struct ZfsRollbackParams {
     /// Exactly the snapshots of the same dataset newer than `snapshot`.
     #[serde(default)]
     pub destroy_later: Vec<SnapshotName>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1429,6 +1644,8 @@ pub struct ZfsDestroySnapshot;
 pub struct SnapshotParams {
     /// A `pre-*` snapshot.
     pub snapshot: SnapshotName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsDestroySnapshot {
@@ -1463,6 +1680,8 @@ pub struct ZfsRelease;
 pub struct ZfsReleaseParams {
     pub snapshot: SnapshotName,
     pub tag: HoldTag,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for ZfsRelease {
@@ -1505,6 +1724,8 @@ pub struct ZfsDestroyParams {
     pub dataset: Dataset,
     #[serde(default)]
     pub dry_run: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// A dry run's `{would_destroy, reclaim?, hidden}`; a real destroy's `{}`.
@@ -1541,6 +1762,56 @@ pub struct ZfsDestroyKeysResult {
 impl Op for ZfsDestroyKeys {
     const METHOD: Method = Method::ZfsDestroyKeys;
     type Params = DatasetParams;
+    type Result = ZfsDestroyKeysResult;
+}
+
+/// `zfs.rename`: rename a dataset and its tree within its pool, inside a
+/// `lock.session` holding [`ZfsRenameKeys`]' set. The admin's. Refused
+/// (`conflict`, `held`) while the tree is in real use
+/// ([`MountHolder::blocks_unmount`], or an overlay on it); a namespace that
+/// only has a copy of the mount the host's unmount removes does not block.
+pub struct ZfsRename;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ZfsRenameParams {
+    /// A lookup key: it must exist (`zfs list`).
+    pub from: Dataset,
+    /// The new name: the same pool, absent, its parent present.
+    pub to: Dataset,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ZfsRenameResult {
+    pub from: String,
+    pub to: String,
+    /// `from`'s `mountpoint` before the rename (`none`, `legacy` or a
+    /// path).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint_before: Option<String>,
+    /// `to`'s `mountpoint` after it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub mountpoint_after: Option<String>,
+}
+
+impl Op for ZfsRename {
+    const METHOD: Method = Method::ZfsRename;
+    type Params = ZfsRenameParams;
+    type Result = ZfsRenameResult;
+}
+
+/// `zfs.rename_keys`: exactly the key set a real `zfs.rename` of `from` to
+/// `to` requires its session to hold, computed now (§9.3). It holds every
+/// key `zfs.destroy_keys` gives `from`.
+pub struct ZfsRenameKeys;
+
+impl Op for ZfsRenameKeys {
+    const METHOD: Method = Method::ZfsRenameKeys;
+    type Params = ZfsRenameParams;
     type Result = ZfsDestroyKeysResult;
 }
 
@@ -1657,6 +1928,33 @@ pub struct MountHolder {
     pub mounts: Vec<MountPropagation>,
 }
 
+impl MountHolder {
+    /// The process's cwd, root or executable is on the dataset: the host's
+    /// unmount of it fails busy.
+    pub fn open_reference(&self) -> bool {
+        self.refs
+            .iter()
+            .any(|r| matches!(r, HolderRef::Cwd | HolderRef::Root | HolderRef::Exe))
+    }
+
+    /// The process's namespace has a mount of the dataset the host's unmount
+    /// does not remove ([`MountPropagation::follows_host`]), or one whose
+    /// propagation was not reported.
+    pub fn independent_mount(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        self.refs.contains(&HolderRef::Mount)
+            && (self.mounts.is_empty() || self.mounts.iter().any(|m| !m.follows_host(host_peers)))
+    }
+
+    /// The row keeps the dataset in use past the host's unmount, or makes
+    /// that unmount fail: [`Self::open_reference`] or
+    /// [`Self::independent_mount`]. A namespace that merely has a copy of the
+    /// mount the host's unmount removes (a systemd unit's private namespace,
+    /// a slave of the host's tree) does not block.
+    pub fn blocks_unmount(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        self.open_reference() || self.independent_mount(host_peers)
+    }
+}
+
 /// A mount's propagation, from mountinfo's optional fields (field 7):
 /// `shared:N`, `master:N`, `propagate_from:N`, `unbindable`. No tag at all is
 /// a private mount. A field that is absent is not set.
@@ -1739,6 +2037,43 @@ pub struct HostPeer {
 }
 
 impl MountPropagation {
+    /// Does the host's unmount remove this namespace mount? It is assumed to
+    /// when the mount is a slave (`master:N`), or a peer of one of the host's
+    /// own mounts of the dataset: at that mount's mount point and root, with
+    /// its parent mount in the same `shared:N` group as the host mount's
+    /// parent and at the same mount point and root. The kernel propagates an
+    /// unmount through the parent's peer group at the mountpoint dentry, so
+    /// a mount in the host mount's own group whose parent is elsewhere (a
+    /// bind made inside the namespace from the peer copy, or
+    /// `-v /tank/app:/tank/app:rshared`), or whose parent copy is a bind of
+    /// another subtree, stays. A private mount, a shared mount of another
+    /// place or parent, one with any piece not reported, a host peer missing
+    /// any piece, and any shared mount when the host's peers are not known
+    /// (`None`) are independent.
+    pub fn follows_host(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        if self.master.is_some() {
+            return true;
+        }
+        let (Some(_), Some(mp), Some(root), Some(pg), Some(pmp), Some(proot), Some(peers)) = (
+            self.shared,
+            &self.mount_point,
+            &self.root,
+            self.parent_shared,
+            &self.parent_mount_point,
+            &self.parent_root,
+            host_peers,
+        ) else {
+            return false;
+        };
+        peers.iter().any(|h| {
+            &h.mount_point == mp
+                && &h.root == root
+                && h.parent_shared == Some(pg)
+                && h.parent_mount_point.as_ref() == Some(pmp)
+                && h.parent_root.as_ref() == Some(proot)
+        })
+    }
+
     /// From mountinfo's optional fields. A tag this does not know, or a
     /// number that does not parse, is ignored (it cannot make a mount look
     /// like a slave).
@@ -2079,15 +2414,32 @@ mod tests {
         for bad in ["keylocation", "all", "used,mountpoint", "USED", ""] {
             assert!(PropName::parse(bad).is_err(), "{bad:?}");
         }
-        for bad in [
-            "mountpoint",
-            "canmount",
-            "readonly",
-            "encryption",
-            "sharesmb",
-        ] {
+        for bad in ["encryption", "sharesmb", "keylocation", "Mountpoint"] {
             assert!(SetProp::parse(bad).is_err(), "{bad:?}");
         }
+        // The admin-only ones parse; a tenant is refused them by the op.
+        for name in [
+            "mountpoint",
+            "readonly",
+            "canmount",
+            "snapdir",
+            "copies",
+            "sync",
+            "primarycache",
+            "volsize",
+        ] {
+            let prop = SetProp::parse(name).unwrap();
+            assert!(prop.settable_by(CallerKind::Admin), "{name}");
+            assert!(!prop.settable_by(CallerKind::Tenant), "{name}");
+        }
+        let ttl = SetProp::parse("dredge:ttl").unwrap();
+        assert!(ttl.settable_by(CallerKind::Admin));
+        assert!(!ttl.settable_by(CallerKind::Tenant));
+        assert!(
+            SetProp::parse("atime")
+                .unwrap()
+                .settable_by(CallerKind::Tenant)
+        );
         assert_eq!(
             SetProp::parse("sharenfs").unwrap(),
             SetProp::Native(SetNative::Sharenfs)
@@ -2135,6 +2487,50 @@ mod tests {
         assert!(ok("dredge:ttl", "7d"));
         assert!(!ok("dredge:ttl", "a\nb"));
         assert!(!ok("dredge:ttl", "-x"));
+    }
+
+    /// An admin's `sharenfs` may export to every host or many (H5.7); the
+    /// option set stays closed, and a tenant's grammar is unchanged.
+    #[test]
+    fn an_admins_sharenfs_grammar_is_wider_and_still_closed() {
+        let sharenfs = SetProp::parse("sharenfs").unwrap();
+        let admin = |v: &str| sharenfs.check_value_for(v, CallerKind::Admin).is_ok();
+        let tenant = |v: &str| sharenfs.check_value_for(v, CallerKind::Tenant).is_ok();
+        for v in [
+            "on",
+            "rw",
+            "ro,no_root_squash",
+            "rw=*",
+            "rw=*.lan",
+            "ro=host?.lan",
+            "rw=@0.0.0.0/0",
+            "rw=fd00::1",
+            "rw=@fd00::/8:10.0.0.1",
+            "rw=::/0",
+            "rw=10.0.0.0/8,sec=sys",
+        ] {
+            assert!(admin(v), "admin {v}");
+            if v != "rw=10.0.0.0/8,sec=sys" {
+                assert!(!tenant(v), "tenant {v}");
+            }
+        }
+        assert!(tenant("rw=10.0.0.0/8,sec=sys"));
+        for v in [
+            "",
+            "rw=a b",
+            "rw=\"x\"",
+            "rw=host,evil=1",
+            "rw=",
+            "rw=fd00::/129",
+            "rw=*;x",
+            "mountpoint=/x",
+        ] {
+            assert!(!admin(v), "admin {v:?}");
+            assert!(!tenant(v), "tenant {v:?}");
+        }
+        let ttl = SetProp::parse("dredge:ttl").unwrap();
+        assert!(ttl.check_value_for("14d", CallerKind::Admin).is_ok());
+        assert!(ttl.check_value_for("1 week", CallerKind::Admin).is_err());
     }
 
     #[test]
@@ -2236,13 +2632,21 @@ mod tests {
     #[test]
     fn create_props_decode_as_a_map_of_settable_props() {
         let p: ZfsCreateParams = serde_json::from_value(serde_json::json!({
-            "dataset": "tank/a", "props": {"compression": "lz4", "dredge:ttl": "7d"}
+            "dataset": "tank/a", "props": {"compression": "lz4", "dredge:ttl": "7d"}, "role": "admin"
         }))
         .unwrap();
         assert_eq!(p.props.len(), 2);
+        // `mountpoint` decodes; `zfs.create` refuses it in `props`, where
+        // its own field is the way to give one.
         assert!(
             serde_json::from_value::<ZfsCreateParams>(serde_json::json!({
-                "dataset": "tank/a", "props": {"mountpoint": "/x"}
+                "dataset": "tank/a", "props": {"mountpoint": "/x"}, "role": "admin"
+            }))
+            .is_ok()
+        );
+        assert!(
+            serde_json::from_value::<ZfsCreateParams>(serde_json::json!({
+                "dataset": "tank/a", "props": {"encryption": "on"}, "role": "admin"
             }))
             .is_err()
         );

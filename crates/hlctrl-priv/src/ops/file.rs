@@ -1,14 +1,16 @@
 //! `file.read`, `file.write`, `file.attrs`, `file.remove`, `file.rename`
 //! (§11.4).
 
+use super::caller::Caller;
+use super::scrub::Secrets;
 use std::os::fd::AsFd;
 use std::sync::Arc;
 
 use rustix::fs::{AtFlags, Gid, OFlags, RenameFlags, Uid};
 use rustix::io::Errno;
 
-use super::{Checked, Runtime, check, denied, helper_error, schema};
-use crate::floor::FloorRule;
+use super::{Checked, Runtime, check_fs, denied, helper_error, schema};
+use crate::floor::{FloorRule, holds_private_key};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, default_mode_for, new_object_attrs, validate_mode};
 use crate::fsops::create::create_file;
@@ -54,6 +56,21 @@ fn refuse_read(c: &Checked<'_>, op: &str) -> Result<(), HelperError> {
     Ok(())
 }
 
+/// `denied` with `secret_content` when `bytes` hold a private key (§8). The
+/// rule is judged on the content, whatever the file is called and whichever
+/// role asks; `bytes` are bounded by the read that produced them, never more
+/// than [`crate::floor::SNIFF_MAX_BYTES`].
+fn refuse_key_content(bytes: &[u8], target: &str, why: &str) -> Result<(), HelperError> {
+    if holds_private_key(bytes) {
+        return Err(denied(
+            FloorRule::SecretContent.id(),
+            target,
+            format!("{target} holds a private key: {why}"),
+        ));
+    }
+    Ok(())
+}
+
 // ---------------------------------------------------------------------------
 // file.read
 // ---------------------------------------------------------------------------
@@ -63,10 +80,10 @@ fn read(
     ctx: &mut CallContext<'_>,
     p: FileReadParams,
 ) -> Result<FileReadResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Read)?;
+    let c = check_fs(rt, &p.path, Operation::Read, &Caller::of(&p.role))?;
     refuse_read(&c, "file.read")?;
     let target = c.target();
-    let (fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let kind = kind_of(st.st_mode);
     if kind != Kind::File {
         return Err(helper_error(
@@ -78,6 +95,17 @@ fn read(
                     expected: "regular file",
                     found: kind,
                 }
+            },
+            &target,
+        ));
+    }
+    // A second name for the inode is refused, as for every other file op:
+    // a hard link under a plain name to a floored file (`secrets/db`,
+    // `acme.json`) would otherwise read it past the floor its own name holds.
+    if st.st_nlink > 1 {
+        return Err(helper_error(
+            FsOpError::Hardlinked {
+                nlink: crate::fsops::stat::nlink(&st),
             },
             &target,
         ));
@@ -103,11 +131,30 @@ fn read(
     // Up to max + 1: a file that grew past the bound is refused, never
     // truncated.
     let bytes = read_bounded(io.as_fd(), "max_bytes", max).map_err(|e| helper_error(e, &target))?;
-    ctx.write_output(STREAM_OUT, &bytes)?;
+    // The whole file is in hand (a larger one was refused above), so the
+    // sniff sees every byte that would leave. A file an `fs.redact` rule
+    // covers is exempt: the controller masks it before anything is shown
+    // (an inline key in a service config is what redaction exists for).
+    if !rt.policy.redacts(&c.abs) {
+        refuse_key_content(
+            &bytes,
+            &target,
+            "file.read is refused, its content never leaves the helper",
+        )?;
+    }
+    // No value of the secret set's file-read view leaves (§8.2, F14). Built
+    // before a byte is sent: a set that cannot be established refuses the
+    // read.
+    let secrets = Secrets::path(rt, &Caller::of(&p.role), &c)?;
+    let set = secrets.file_read_set()?;
+    let sent = set.scrub_bytes(&bytes);
+    ctx.write_output(STREAM_OUT, &sent)?;
     Ok(FileReadResult {
         stat: rt.stat(&io_st),
-        sha256: Sha256Hex::of(&bytes),
-        size: bytes.len() as u64,
+        sha256: Sha256Hex::of(&sent),
+        size: sent.len() as u64,
+        redactions: set.redactions(),
+        scrub_incomplete: secrets.is_incomplete(),
     })
 }
 
@@ -124,6 +171,11 @@ pub(super) enum Disclose {
     /// No hash leaves the op: `stale_read.actual` is `present`, and a lost
     /// create race is `conflict`, reason `exists`.
     Never,
+    /// [`Disclose::Hash`] unless the existing file holds a private key
+    /// (`secret_content`): then the write is `denied`, since any comparison
+    /// against it would be a content oracle, and a lost create race reports
+    /// `present`. The plain `file.write`.
+    HashUnlessKey,
 }
 
 /// The outcome of a CAS write, shared by `file.write`, `secret.set` and
@@ -189,7 +241,14 @@ pub(super) fn write_cas(
                         Disclose::Hash => helper_error(
                             FsOpError::StaleRead {
                                 expected: "absent".to_string(),
-                                actual: existing_sha(located, target)?,
+                                actual: existing_sha(located, target, false)?,
+                            },
+                            target,
+                        ),
+                        Disclose::HashUnlessKey => helper_error(
+                            FsOpError::StaleRead {
+                                expected: "absent".to_string(),
+                                actual: existing_sha(located, target, true)?,
                             },
                             target,
                         ),
@@ -227,11 +286,18 @@ pub(super) fn write_cas(
             let _file_lock = verified
                 .lock_exclusive(FILE_LOCK_WAIT)
                 .map_err(|e| helper_error(e, target))?;
-            let (_, current) = verified
+            let (bytes, current) = verified
                 .read_all("the file")
                 .map_err(|e| helper_error(e, target))?;
+            if disclose == Disclose::HashUnlessKey {
+                refuse_key_content(
+                    &bytes,
+                    target,
+                    "file.write cannot replace it, as a comparison against it would be a content oracle",
+                )?;
+            }
             let actual = || match disclose {
-                Disclose::Hash => current.to_string(),
+                Disclose::Hash | Disclose::HashUnlessKey => current.to_string(),
                 Disclose::Never => "present".to_string(),
             };
             match expect {
@@ -270,8 +336,8 @@ pub(super) fn write_cas(
 
 /// The sha256 of whatever regular file is under `located` now, for a
 /// `stale_read` after a create race; `"present"` when it is not a readable
-/// regular file.
-fn existing_sha(located: &Located, target: &str) -> Result<String, HelperError> {
+/// regular file, or, with `unless_key`, when it holds a private key.
+fn existing_sha(located: &Located, target: &str, unless_key: bool) -> Result<String, HelperError> {
     let fd = located
         .open(PATH_NOFOLLOW, "the file")
         .map_err(|e| helper_error(e, target))?;
@@ -282,6 +348,7 @@ fn existing_sha(located: &Located, target: &str) -> Result<String, HelperError> 
     let io =
         crate::fsops::fixed::reopen(&fd, OFlags::RDONLY).map_err(|e| helper_error(e, target))?;
     match read_bounded(io.as_fd(), "the file", MAX_FILE_BYTES) {
+        Ok(bytes) if unless_key && holds_private_key(&bytes) => Ok("present".to_string()),
         Ok(bytes) => Ok(Sha256Hex::of(&bytes).to_string()),
         Err(_) => Ok("present".to_string()),
     }
@@ -292,7 +359,7 @@ fn write(
     ctx: &mut CallContext<'_>,
     p: FileWriteParams,
 ) -> Result<FileWriteResult, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     if c.floor == Some(FloorRule::SecretDir) {
         return Err(denied(
             FloorRule::SecretDir.id(),
@@ -311,8 +378,12 @@ fn write(
             ));
         }
         Disclose::Never
-    } else {
+    } else if rt.policy.redacts(&c.abs) {
+        // A redacted file is read masked and edited through the controller,
+        // which needs its hash: the read exemption above, for the write.
         Disclose::Hash
+    } else {
+        Disclose::HashUnlessKey
     };
     if let Some(m) = p.mode {
         validate_mode(m.bits(), false).map_err(|e| helper_error(e, &c.target()))?;
@@ -321,7 +392,7 @@ fn write(
     // Nothing irreversible before the stream has fully arrived (§4.3).
     let content = ctx.read_input(&p.content)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let requested = Requested {
         owner: p.owner.as_ref(),
         group: p.group.as_ref(),
@@ -353,11 +424,11 @@ fn attrs(
             "at least one of owner, group or mode is required",
         ));
     }
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // The lock first, then the resolution it protects (as file.write).
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
-    let (fd, st) = open_path(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let (fd, st) = open_path(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let kind = kind_of(st.st_mode);
     match kind {
         Kind::File | Kind::Dir => {}
@@ -428,7 +499,7 @@ fn remove(
     ctx: &mut CallContext<'_>,
     p: FileRemoveParams,
 ) -> Result<Mutated, HelperError> {
-    let c = check(rt, &p.path, Operation::Mutate)?;
+    let c = check_fs(rt, &p.path, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     // On a read-floored file, `any` is the only form: a sha256 comparison
     // would be a content oracle.
@@ -441,7 +512,7 @@ fn remove(
             "file.remove on a write-only path accepts expect.any only",
         ));
     }
-    let located = locate(c.root, &p.path.rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, &c.rel).map_err(|e| helper_error(e, &target))?;
     let fd = located
         .open(PATH_NOFOLLOW, "the file")
         .map_err(|e| helper_error(e, &target))?;
@@ -466,9 +537,14 @@ fn remove(
         None
     };
     if let RemoveExpect::Sha256(h) = &p.expect {
-        let (_, current) = verified
+        let (bytes, current) = verified
             .read_all("the file")
             .map_err(|e| helper_error(e, &target))?;
+        refuse_key_content(
+            &bytes,
+            &target,
+            "file.remove accepts expect.any only, as a sha256 comparison would be a content oracle",
+        )?;
         if *h != current {
             return Err(helper_error(
                 FsOpError::StaleRead {
@@ -495,11 +571,13 @@ fn rename(
     ctx: &mut CallContext<'_>,
     p: FileRenameParams,
 ) -> Result<Mutated, HelperError> {
-    if p.from.root != p.to.root {
+    let from = check_fs(rt, &p.from, Operation::Mutate, &Caller::of(&p.role))?;
+    let to = check_fs(rt, &p.to, Operation::Mutate, &Caller::of(&p.role))?;
+    // Judged on where each side resolved: an absolute path inside a root is
+    // that root's path, and the host's `/` is a root of its own.
+    if !std::ptr::eq(from.root, to.root) {
         return Err(schema("to", "from and to must name the same root"));
     }
-    let from = check(rt, &p.from, Operation::Mutate)?;
-    let to = check(rt, &p.to, Operation::Mutate)?;
     let from_target = from.target();
     let to_target = to.target();
     // Secrets are never renamed (§8): a read-floored source must not become
@@ -518,14 +596,14 @@ fn rename(
             ));
         }
     }
-    let src = locate(from.root, &p.from.rel).map_err(|e| helper_error(e, &from_target))?;
+    let src = locate(from.root, &from.rel).map_err(|e| helper_error(e, &from_target))?;
     let fd = src
         .open(PATH_NOFOLLOW, "the file")
         .map_err(|e| helper_error(e, &from_target))?;
     let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &from_target))?;
     let verified =
         Verified::regular(fd, st, "the source").map_err(|e| helper_error(e, &from_target))?;
-    let dst = locate(to.root, &p.to.rel).map_err(|e| helper_error(e, &to_target))?;
+    let dst = locate(to.root, &to.rel).map_err(|e| helper_error(e, &to_target))?;
 
     let mut keys = KeySet::new();
     keys.extend(&from.mutation_keys());
@@ -538,6 +616,20 @@ fn rename(
         .ok_or_else(|| helper_error(FsOpError::NotFound { what: "the file" }, &from_target))?;
     if !same_inode(&now, &verified.st) {
         return Err(helper_error(FsOpError::Changed, &from_target));
+    }
+    // A private key keeps its floor wherever it goes (`secret_content` is
+    // judged on the bytes at every read), but a key is still never renamed:
+    // the rule matches the name floors above. The sniff is bounded by
+    // `SNIFF_MAX_BYTES`; a larger file is one no op ever returns whole, so it
+    // is renamed unjudged.
+    match verified.read_all("the source") {
+        Ok((bytes, _)) => refuse_key_content(
+            &bytes,
+            &from_target,
+            "file.rename is refused; secrets are managed through secret.* and file.remove",
+        )?,
+        Err(FsOpError::TooLarge { .. }) => {}
+        Err(e) => return Err(helper_error(e, &from_target)),
     }
     match rustix::fs::renameat_with(
         &src.parent,

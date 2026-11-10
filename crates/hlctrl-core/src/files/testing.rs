@@ -69,14 +69,47 @@ pub async fn resolve_root(
     rel: &str,
     op: Operation,
 ) -> Result<ResolvedFile> {
+    resolve_root_as(h, crate::caller::CallerRole::Admin, root, rel, op).await
+}
+
+/// [`resolve_root`] for `caller`.
+pub async fn resolve_root_as(
+    h: &FakeHelper,
+    caller: crate::caller::CallerRole,
+    root: &str,
+    rel: &str,
+    op: Operation,
+) -> Result<ResolvedFile> {
     let inv = inventory("/unused", None);
     resolve_root_file(
         h,
         &inv,
         &cfg(),
+        caller,
         "box4",
         &RootName::parse(root).expect("a root name"),
         &FileSelector::Relative(rel.into()),
+        op,
+    )
+    .await
+}
+
+/// Resolve the absolute `path` on `box4` for `caller`, as `homelab_file_*`
+/// with `node` alone does.
+pub async fn resolve_abs_as(
+    h: &FakeHelper,
+    caller: crate::caller::CallerRole,
+    path: &str,
+    op: Operation,
+) -> Result<ResolvedFile> {
+    let inv = inventory("/unused", None);
+    crate::files::target::resolve_absolute_file(
+        h,
+        &inv,
+        &cfg(),
+        caller,
+        "box4",
+        &FileSelector::Relative(path.into()),
         op,
     )
     .await
@@ -124,7 +157,17 @@ pub async fn resolve(
 ) -> Result<ResolvedFile> {
     let root = format!("{}/{APPS}", fx.path().display());
     let inv = inventory(&root, None);
-    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+    resolve_matched(
+        h,
+        &inv,
+        &cfg(),
+        crate::caller::CallerRole::Admin,
+        matched(),
+        selector,
+        op,
+        false,
+    )
+    .await
 }
 
 /// A helper with one `projects = true` root at [`CANNED_ROOT`], every path
@@ -153,7 +196,7 @@ pub fn canned_helper() -> FakeHelper {
         Ok::<_, HelperError>(PathResolveResult {
             exists: true,
             kind: Some(Kind::File),
-            abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+            abs_path: format!("{CANNED_ROOT}/{}", p.path.rel()),
         })
     });
     h
@@ -166,5 +209,15 @@ pub async fn resolve_canned(
     op: Operation,
 ) -> Result<ResolvedFile> {
     let inv = inventory(CANNED_ROOT, None);
-    resolve_matched(h, &inv, &cfg(), matched(), selector, op, false).await
+    resolve_matched(
+        h,
+        &inv,
+        &cfg(),
+        crate::caller::CallerRole::Admin,
+        matched(),
+        selector,
+        op,
+        false,
+    )
+    .await
 }

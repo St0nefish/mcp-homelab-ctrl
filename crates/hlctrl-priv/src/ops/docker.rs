@@ -6,23 +6,37 @@
 //! fragment chosen by the op, every value a validated newtype after the
 //! flag that takes it or after `--`.
 
+use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
+use super::scrub::Secrets;
 use super::{Runtime, denied};
 use crate::docker::args::{LabelFilter, UntilHours};
 use crate::docker::{self, argv_err, bad_output, capture_ok, parse};
+use crate::exec::scrub::{REDACTION_TOKEN, SecretSet};
 use crate::exec::{ChildStatus, Cmd, ExecError, RunOptions, StderrExcerpt};
+use crate::lock::KeySet;
 use crate::proto::docker_ops::{
-    ContainerDetail, ContainerInspect, ContainerParams, ContainerRow, DfResult,
+    BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveParams, NetworkRemoveResult, NetworkRow,
+};
+use crate::proto::docker_ops::{
+    ContainerDetail, ContainerInspect, ContainerParams, ContainerRef, ContainerRow, DfResult,
     DockerContainerDetail, DockerContainerInspect, DockerDf, DockerExec, DockerImageInspect,
     DockerImageLs, DockerImagePrune, DockerLogs, DockerPs, DockerPsParams, EXEC_ARGV_MAX,
     EXEC_SCRUB_ENV_MAX, EnvVar, ExecParams, ExecResult, ImageInspect, ImageInspectParams,
     ImagePruneParams, ImagePruneResult, ImageRow, LogsParams, LogsResult, PruneMode, PsFilter,
 };
+use crate::proto::docker_ops::{
+    ContainerLabelsParams, ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels,
+    DockerNetworks, DockerVolumes, LABEL_ROWS_MAX, NETWORK_MEMBERS_MAX, NETWORKS_MAX,
+    NetworksResult, VOLUMES_MAX, VolumeRow, VolumesParams, VolumesResult, WellKnownLabel,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
+use crate::proto::ops::LockMode;
 use crate::proto::ops::NoParams;
+use crate::proto::types::LockName;
 use crate::proto::types::ProjectName;
 use crate::server::{CallContext, Dispatcher};
 
@@ -33,21 +47,37 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerPs, _>(move |_ctx, p| ps(&r, &p));
     let r = rt.clone();
-    d.register::<DockerContainerInspect, _>(move |_ctx, p| container_inspect(&r, &p));
+    d.register::<DockerContainerInspect, _>(move |_ctx, p| {
+        container_inspect(&r, &Caller::of(&p.role), &p)
+    });
     let r = rt.clone();
-    d.register::<DockerContainerDetail, _>(move |_ctx, p| container_detail(&r, &p));
+    d.register::<DockerContainerDetail, _>(move |_ctx, p| {
+        container_detail(&r, &Caller::of(&p.role), &p)
+    });
     let r = rt.clone();
     d.register::<DockerImageInspect, _>(move |_ctx, p| image_inspect(&r, &p));
     let r = rt.clone();
-    d.register::<DockerLogs, _>(move |ctx, p| logs(&r, ctx, &p));
+    d.register::<DockerLogs, _>(move |ctx, p| logs(&r, ctx, &Caller::of(&p.role), &p));
     let r = rt.clone();
-    d.register::<DockerExec, _>(move |ctx, p| exec(&r, ctx, &p));
+    d.register::<DockerExec, _>(move |ctx, p| exec(&r, ctx, &Caller::of(&p.role), &p));
     let r = rt.clone();
     d.register::<DockerImagePrune, _>(move |_ctx, p| image_prune(&r, &p));
     let r = rt.clone();
     d.register::<DockerImageLs, _>(move |_ctx, NoParams {}| image_ls(&r));
     let r = rt.clone();
     d.register::<DockerDf, _>(move |_ctx, NoParams {}| df(&r));
+    let r = rt.clone();
+    d.register::<DockerNetworks, _>(move |_ctx, p| networks(&r, &Caller::of(&p.role)));
+    let r = rt.clone();
+    d.register::<DockerVolumes, _>(move |_ctx, p| volumes(&r, &Caller::of(&p.role), &p));
+    let r = rt.clone();
+    d.register::<DockerContainerLabels, _>(move |_ctx, p| {
+        container_labels(&r, &Caller::of(&p.role), &p)
+    });
+    let r = rt.clone();
+    d.register::<DockerNetworkRemove, _>(move |ctx, p| {
+        network_remove(&r, ctx, &Caller::of(&p.role), &p)
+    });
 }
 
 fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError> {
@@ -67,25 +97,191 @@ fn ps(rt: &Runtime, p: &DockerPsParams) -> Result<Vec<ContainerRow>, HelperError
         .collect())
 }
 
-fn container_inspect(rt: &Runtime, p: &ContainerParams) -> Result<ContainerInspect, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+/// The container `container` names, resolved, once `caller` may touch it:
+/// a tenant only a container whose compose project label names one of its
+/// projects (`denied`, rule `tenant_scope`).
+fn resolve_for(
+    rt: &Runtime,
+    caller: &Caller,
+    container: &ContainerRef,
+) -> Result<docker::PsEntry, HelperError> {
+    let found = docker::resolve_container(&rt.programs, container)?;
+    caller.require_container_project(found.row.project.as_deref(), found.id.as_str())?;
+    Ok(found)
+}
+
+fn container_inspect(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerParams,
+) -> Result<ContainerInspect, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
     docker::inspect(&rt.programs, &found.id)
 }
 
-fn container_detail(rt: &Runtime, p: &ContainerParams) -> Result<ContainerDetail, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+fn container_detail(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerParams,
+) -> Result<ContainerDetail, HelperError> {
+    let found = resolve_for(rt, caller, &p.container)?;
     let mut detail = docker::inspect_detail(&rt.programs, &found.id)?;
-    if !detail.env.is_empty() {
-        let secret_names = found
-            .row
-            .project
-            .as_deref()
-            .and_then(|p| ProjectName::parse(p).ok())
-            .and_then(|p| super::secret::scan_project_secrets(rt, &p).ok().flatten())
-            .and_then(|scan| scan.names);
-        detail.env_withheld = withhold_secret_env(&mut detail.env, secret_names.as_ref());
+    match container_scrub(rt, caller, &found, &[], Some(&detail)) {
+        Ok(s) => {
+            if !detail.env.is_empty() {
+                detail.env_withheld = withhold_secret_env(&mut detail.env, s.names.as_ref());
+            }
+            scrub_detail(&s.set, &mut detail);
+            detail.redactions = s.set.redactions();
+            detail.scrub_incomplete = s.incomplete;
+        }
+        Err(_) => {
+            // The values are unknown: no env value, health output, label
+            // value or mount source leaves. State and networks carry none.
+            if !detail.env.is_empty() {
+                detail.env_withheld = withhold_secret_env(&mut detail.env, None);
+            }
+            detail.redactions = withhold_detail_text(&mut detail);
+        }
     }
     Ok(detail)
+}
+
+/// Scrub the text of `detail` a value can reach: env values not withheld,
+/// health output, label values, mount sources (§8.2).
+fn scrub_detail(set: &Arc<SecretSet>, detail: &mut ContainerDetail) {
+    if set.is_empty() {
+        return;
+    }
+    for e in detail.env.iter_mut().filter(|e| !e.withheld) {
+        set.scrub_in_place(&mut e.value);
+    }
+    if let Some(h) = &mut detail.health {
+        for probe in &mut h.log {
+            set.scrub_in_place(&mut probe.output);
+        }
+    }
+    for v in detail.labels.values_mut() {
+        set.scrub_in_place(v);
+    }
+    for m in &mut detail.mounts {
+        set.scrub_in_place(&mut m.source);
+    }
+}
+
+/// Replace every non-empty health output, label value and mount source of
+/// `detail` by the redaction token; how many were.
+fn withhold_detail_text(detail: &mut ContainerDetail) -> u32 {
+    let mut n = 0;
+    let mut withhold = |s: &mut String| {
+        if !s.is_empty() {
+            *s = REDACTION_TOKEN.to_string();
+            n += 1;
+        }
+    };
+    if let Some(h) = &mut detail.health {
+        for probe in &mut h.log {
+            withhold(&mut probe.output);
+        }
+    }
+    for v in detail.labels.values_mut() {
+        withhold(v);
+    }
+    for m in &mut detail.mounts {
+        withhold(&mut m.source);
+    }
+    n
+}
+
+/// What an op on a container scrubs with ([`container_scrub`]).
+pub(super) struct ContainerScrub {
+    pub set: Arc<SecretSet>,
+    /// The env names whose values are secret: `None` when they could not
+    /// all be read, or when the container has no project directory of its
+    /// own (no project label, or a project outside every projects root). The
+    /// node-wide set it is then scrubbed with names what other projects'
+    /// files assign, which says nothing of which of its env values are
+    /// secret.
+    pub names: Option<BTreeSet<String>>,
+    /// A lenient part of the set was skipped ([`Secrets::incomplete`]).
+    pub incomplete: bool,
+}
+
+/// The set an op on the container `found` scrubs with (§8.2): its compose
+/// project's ([`Secrets::for_project`]), with what it gets from another
+/// directory's `secrets/` ([`Secrets::delivered`]: its mounts, its env
+/// files), or the node-wide set for a container in no project (the
+/// admin's); plus the container's own values of the env names those files
+/// assign and of `extra`. `detail` is the container's inspect when the
+/// caller already read it. Also returns those names ([`ContainerScrub::names`]).
+///
+/// # Errors
+///
+/// The project's own set cannot be established ([`Secrets`]), or the
+/// node-wide set is refused to a tenant; the inspect's error.
+pub(super) fn container_scrub(
+    rt: &Runtime,
+    caller: &Caller,
+    found: &docker::PsEntry,
+    extra: &[String],
+    detail: Option<&ContainerDetail>,
+) -> Result<ContainerScrub, HelperError> {
+    let project = found
+        .row
+        .project
+        .as_deref()
+        .and_then(|p| ProjectName::parse(p).ok());
+    let own = match &project {
+        Some(p) => Secrets::own(rt, p)?,
+        None => None,
+    };
+    let node_wide = own.is_none();
+    let mut secrets = match (own, &project) {
+        (Some(s), _) => s,
+        (None, Some(p)) => Secrets::node_for(rt, caller, p.as_str())?,
+        (None, None) => Secrets::node_for(rt, caller, found.id.as_str())?,
+    };
+    // The container's mounts and env: read when the caller has not, and
+    // only when something needs them.
+    let needs_detail = project.is_some()
+        || !extra.is_empty()
+        || secrets.names.as_ref().is_some_and(|n| !n.is_empty());
+    let read;
+    let detail = match detail {
+        Some(d) => Some(d),
+        None if needs_detail => {
+            read = docker::inspect_detail(&rt.programs, &found.id)?;
+            Some(&read)
+        }
+        None => None,
+    };
+    let env = detail.map_or(&[][..], |d| d.env.as_slice());
+    if let (Some(p), Some(detail)) = (&project, detail) {
+        let mounts: Vec<&str> = detail
+            .mounts
+            .iter()
+            .map(|m| m.source.as_str())
+            .filter(|s| !s.is_empty())
+            .collect();
+        secrets.merge_lenient(Secrets::delivered(rt, p, &mounts, &detail.env));
+    }
+    // Every env var a file under `secrets/` assigns is secret in the
+    // container too, whatever its name. If the names cannot be established,
+    // the files' content is still scrubbed, and `extra`.
+    let mut names: BTreeSet<String> = secrets.names.clone().unwrap_or_default();
+    names.extend(extra.iter().cloned());
+    if !names.is_empty() {
+        secrets.extend(
+            env.iter()
+                .filter(|e| names.contains(e.name.as_str()))
+                .map(|e| e.value.clone().into_bytes()),
+        );
+    }
+    Ok(ContainerScrub {
+        set: secrets.set()?,
+        incomplete: secrets.is_incomplete(),
+        names: if node_wide { None } else { secrets.names },
+    })
 }
 
 /// Withhold, and count, every env value whose name `secret_names` holds (§8: a
@@ -199,11 +395,22 @@ fn logs_result(
 fn logs(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
+    caller: &Caller,
     p: &LogsParams,
 ) -> Result<LogsResult, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let found = resolve_for(rt, caller, &p.container)?;
     let c = logs_cmd(docker::docker(&rt.programs)?, p, &found.id)?;
-    logs_result(&c, c.stream(ctx, &logs_options()))
+    // Built before the child starts: logs whose secrets cannot all be
+    // matched are not read (§8.2).
+    let s = container_scrub(rt, caller, &found, &[], None)?;
+    let opts = RunOptions {
+        scrub: (!s.set.is_empty()).then(|| s.set.clone()),
+        ..logs_options()
+    };
+    let mut r = logs_result(&c, c.stream(ctx, &opts))?;
+    r.redactions = s.set.redactions();
+    r.scrub_incomplete = s.incomplete;
+    Ok(r)
 }
 
 /// `docker exec [-i] [-u <user>] [-w <workdir>] -- <id> <argv…>` (§10.5).
@@ -239,20 +446,22 @@ pub fn exec_cmd<'a>(
 fn exec(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
+    caller: &Caller,
     p: &ExecParams,
 ) -> Result<ExecResult, HelperError> {
-    let found = docker::resolve_container(&rt.programs, &p.container)?;
+    let found = resolve_for(rt, caller, &p.container)?;
     let program = docker::docker(&rt.programs)?;
     let c = exec_cmd(program, p, &found.id)?;
-    // §10.6: refuse a privileged target unless the policy allows it.
-    if !rt.policy.exec_into_privileged() {
+    // §10.6: a tenant whose allowance lacks `exec_privileged` is refused a
+    // privileged target; an admin is not.
+    if caller.refuses_privileged_exec() {
         let info = docker::inspect(&rt.programs, &found.id)?;
         if info.privileged {
             return Err(denied(
                 "exec_into_privileged",
                 found.id.as_str(),
                 format!(
-                    "container {} is privileged and this node's policy sets exec_into_privileged = false",
+                    "container {} is privileged and this caller's allowance lacks exec_privileged",
                     info.name
                 ),
             ));
@@ -262,7 +471,7 @@ fn exec(
                 "exec_into_privileged",
                 found.id.as_str(),
                 format!(
-                    "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this node's policy sets exec_into_privileged = false",
+                    "container {} has mounts whose reach to the docker socket cannot be judged ({}), and this caller's allowance lacks exec_privileged",
                     info.name,
                     info.unjudged_mounts.join(", ")
                 ),
@@ -273,11 +482,11 @@ fn exec(
     }
     // Known secret values never leave the helper in the output. Built before
     // the child starts: if the set cannot be established nothing runs.
-    let secrets = exec_secrets(rt, &found, p)?;
+    let s = exec_secrets(rt, caller, &found, p)?;
     let opts = RunOptions {
         timeout: Some(p.timeout()),
         output_max: Some(p.output_max()),
-        scrub: (!secrets.is_empty()).then(|| secrets.clone()),
+        scrub: (!s.set.is_empty()).then(|| s.set.clone()),
         ..RunOptions::default()
     };
     let run = if p.stdin {
@@ -285,26 +494,25 @@ fn exec(
     } else {
         c.stream(ctx, &opts)
     };
-    exec_result(run, secrets.redactions())
+    let mut r = exec_result(run, s.set.redactions())?;
+    r.scrub_incomplete = s.incomplete;
+    Ok(r)
 }
 
-/// The values `docker.exec` scrubs from a container's output (§10.5): the
-/// content of the project's `secrets/` files (a compose `secrets:` file
-/// kept elsewhere is not read), and the container's own values of the env
-/// vars those files assign and of the ones `p.scrub_env` names (a name the
-/// container does not have scrubs nothing).
+/// The values `docker.exec` scrubs from a container's output (§10.5, §8.2):
+/// the container's set ([`container_scrub`]), with the container's own values
+/// of the env vars `p.scrub_env` names (a name the container does not have
+/// scrubs nothing).
 ///
 /// # Errors
 ///
-/// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; whatever
-/// [`super::secret::scan_project_secrets`] returns, or holds as its
-/// `values_error`, when an entry directly in a `secrets` directory cannot be
-/// read (nested entries are skipped, not errors); the inspect's error.
+/// `schema` for more than [`EXEC_SCRUB_ENV_MAX`] names; as [`container_scrub`].
 fn exec_secrets(
     rt: &Runtime,
+    caller: &Caller,
     found: &docker::PsEntry,
     p: &ExecParams,
-) -> Result<std::sync::Arc<crate::exec::scrub::SecretSet>, HelperError> {
+) -> Result<ContainerScrub, HelperError> {
     if p.scrub_env.len() > EXEC_SCRUB_ENV_MAX {
         return Err(HelperError::new(
             ErrorKind::Schema,
@@ -312,42 +520,8 @@ fn exec_secrets(
         )
         .with("field", "scrub_env"));
     }
-    let project = found
-        .row
-        .project
-        .as_deref()
-        .and_then(|p| ProjectName::parse(p).ok());
-    // One walk of `secrets/` yields both the files' content and the env names
-    // they assign. A project outside every policy root has no `secrets/`
-    // directory this helper manages: nothing to scrub from files.
-    let scan = project
-        .as_ref()
-        .map(|project| super::secret::scan_project_secrets(rt, project))
-        .transpose()?
-        .flatten()
-        .unwrap_or_else(super::secret::SecretScan::empty);
-    if let Some(e) = scan.values_error {
-        return Err(e);
-    }
-    let mut values = scan.values;
-    // Every env var a file under `secrets/` assigns is secret in the
-    // container too, whatever its name: the same set `container_detail`
-    // withholds. If it cannot be established (a `*.env` file that cannot be
-    // read or parsed, or a walk cut short by a cap), the files' content above
-    // is still scrubbed, and the controller's names below.
-    let mut names: BTreeSet<String> = scan.names.unwrap_or_default();
-    names.extend(p.scrub_env.iter().map(|n| n.as_str().to_string()));
-    if !names.is_empty() {
-        let detail = docker::inspect_detail(&rt.programs, &found.id)?;
-        values.extend(
-            detail
-                .env
-                .iter()
-                .filter(|e| names.contains(e.name.as_str()))
-                .map(|e| e.value.clone().into_bytes()),
-        );
-    }
-    crate::exec::scrub::SecretSet::new(values)
+    let extra: Vec<String> = p.scrub_env.iter().map(|n| n.as_str().to_string()).collect();
+    container_scrub(rt, caller, found, &extra, None)
 }
 
 /// A killed run is still a result: the caller sees how the child ended and
@@ -374,6 +548,7 @@ pub(super) fn exec_result(
         timed_out,
         truncated,
         redactions,
+        scrub_incomplete: false,
     })
 }
 
@@ -420,4 +595,232 @@ fn df(rt: &Runtime) -> Result<DfResult, HelperError> {
     ]);
     let out = capture_ok(&c)?;
     parse::df(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+// ---------------------------------------------------------------------------
+// docker.networks / docker.volumes / docker.container_labels
+// ---------------------------------------------------------------------------
+
+/// `denied` (`tenant_scope`) for a tenant: the op reads the whole node.
+fn require_admin(caller: &Caller, what: &str) -> Result<(), HelperError> {
+    match caller {
+        Caller::Admin => Ok(()),
+        Caller::Tenant(_) => Err(denied(
+            super::caller::TENANT_SCOPE,
+            what,
+            format!("{what} reads every project's objects on the node; it is the admin's"),
+        )),
+    }
+}
+
+/// `docker.networks`: the first [`NETWORKS_MAX`] networks of `docker
+/// network ls`, inspected.
+fn networks(rt: &Runtime, caller: &Caller) -> Result<NetworksResult, HelperError> {
+    require_admin(caller, "docker.networks")?;
+    let names = docker::network_names(&rt.programs)?;
+    let truncated = names.len() > NETWORKS_MAX;
+    let names: Vec<&docker::args::NetworkName> = names.iter().take(NETWORKS_MAX).collect();
+    let networks = docker::networks(&rt.programs, &names, NETWORK_MEMBERS_MAX)?;
+    Ok(NetworksResult {
+        networks,
+        truncated,
+    })
+}
+
+/// `docker.volumes`: the volumes labelled with `p.project`, by name.
+fn volumes(rt: &Runtime, caller: &Caller, p: &VolumesParams) -> Result<VolumesResult, HelperError> {
+    caller.require_project(&p.project)?;
+    let names = docker::project_volume_names(&rt.programs, &p.project)?;
+    let truncated = names.len() > VOLUMES_MAX;
+    let names: Vec<&docker::args::VolumeName> = names.iter().take(VOLUMES_MAX).collect();
+    let infos = docker::volume_inspect(&rt.programs, &names)?;
+    Ok(VolumesResult {
+        volumes: infos
+            .into_iter()
+            // docker's filter is the authority; the label is checked again
+            // so a row can only ever be the project's own.
+            .filter(|v| v.compose_project() == Some(p.project.as_str()))
+            .map(|v| VolumeRow {
+                name: v.name,
+                driver: v.driver,
+            })
+            .collect(),
+        truncated,
+    })
+}
+
+/// `docker.container_labels`.
+fn container_labels(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &ContainerLabelsParams,
+) -> Result<ContainerLabelsResult, HelperError> {
+    let filter = match (&p.project, caller) {
+        (Some(project), _) => {
+            caller.require_project(project)?;
+            Some(LabelFilter::Project(project.clone()))
+        }
+        (None, Caller::Admin) => None,
+        (None, Caller::Tenant(_)) => {
+            return Err(denied(
+                super::caller::TENANT_SCOPE,
+                "docker.container_labels",
+                "name one of this caller's projects: every container of the node is the admin's \
+                 to list",
+            ));
+        }
+    };
+    let rows = docker::container_labels(&rt.programs, filter.as_ref(), p.include_stopped)?;
+    let truncated = rows.len() > LABEL_ROWS_MAX;
+    let containers = rows
+        .into_iter()
+        // docker's filter is the authority; the label is checked again for
+        // a project-scoped listing.
+        .filter(|r| match &p.project {
+            Some(project) => {
+                r.labels
+                    .get(&WellKnownLabel::ComposeProject)
+                    .map(String::as_str)
+                    == Some(project.as_str())
+            }
+            None => true,
+        })
+        .take(LABEL_ROWS_MAX)
+        .map(|r| ContainerLabelsRow {
+            container: r.name,
+            id: r.id.as_str().to_string(),
+            values: p
+                .keys
+                .iter()
+                .filter_map(|k| {
+                    r.labels
+                        .get(&k)
+                        .map(|v| (k.as_str().to_string(), v.clone()))
+                })
+                .collect(),
+        })
+        .collect();
+    Ok(ContainerLabelsResult {
+        containers,
+        truncated,
+    })
+}
+
+// ---------------------------------------------------------------------------
+// docker.network_remove
+// ---------------------------------------------------------------------------
+
+/// The rule id of a refused built-in network.
+pub const BUILTIN_NETWORK: &str = "builtin_network";
+
+/// `docker.network_remove`: `p.name` is resolved against `docker network
+/// ls`; a built-in network is refused, as is (for a tenant) one no project
+/// of its own labels. Under the labelled project's EX lock the network is
+/// inspected again and removed by its id only when nothing is attached.
+fn network_remove(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    caller: &Caller,
+    p: &NetworkRemoveParams,
+) -> Result<NetworkRemoveResult, HelperError> {
+    let wanted = p.name.as_str();
+    if BUILTIN_NETWORKS.contains(&wanted) {
+        return Err(denied(
+            BUILTIN_NETWORK,
+            wanted,
+            format!("{wanted} is one of docker's own networks"),
+        ));
+    }
+    let listed = docker::network_names(&rt.programs)?;
+    let name = listed
+        .into_iter()
+        .find(|n| n.as_str() == wanted)
+        .ok_or_else(|| {
+            HelperError::new(
+                ErrorKind::NotFound,
+                format!("network {wanted:?} does not exist"),
+            )
+            .with("target", wanted)
+        })?;
+    let inspect = || -> Result<NetworkRow, HelperError> {
+        docker::networks(&rt.programs, &[&name], NETWORK_MEMBERS_MAX)?
+            .into_iter()
+            .find(|n| n.name == wanted)
+            .ok_or_else(|| {
+                HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("network {wanted:?} does not exist"),
+                )
+                .with("target", wanted)
+            })
+    };
+    let row = inspect()?;
+    let project = row.compose_project().map(str::to_string);
+    if let Some(expect) = &p.expect_project
+        && project.as_deref() != Some(expect.as_str())
+    {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "network {wanted} belongs to compose project {}, not {expect}",
+                project.as_deref().unwrap_or("(none)")
+            ),
+        )
+        .with("reason", "project_mismatch")
+        .with("target", wanted));
+    }
+    caller.require_container_project(project.as_deref(), wanted)?;
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: the network is no
+        // project's, so only the admin reaches here (a tenant was refused
+        // above), and there is no project lock to take.
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    let row = inspect()?;
+    if row.compose_project() != project.as_deref() {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("network {wanted} changed while it was being removed"),
+        )
+        .with("reason", "changed")
+        .with("target", wanted));
+    }
+    if !row.members.is_empty() {
+        return Err(in_use(wanted, &row));
+    }
+    let id = docker::args::NetworkId::parse(&row.id).ok_or_else(|| {
+        HelperError::internal(format!(
+            "docker printed a network id that is not 64 hex: {:?}",
+            row.id
+        ))
+    })?;
+    let out = docker::network_rm(&rt.programs, &id)?;
+    if !out.status().success() {
+        if out.stderr().text.contains("active endpoints") {
+            return Err(in_use(wanted, &inspect().unwrap_or(row)));
+        }
+        out.success().map_err(HelperError::from)?;
+    }
+    Ok(NetworkRemoveResult {
+        name: row.name,
+        id: row.id,
+        project,
+    })
+}
+
+/// `conflict` (reason `in_use`) naming the containers attached to `row`.
+fn in_use(name: &str, row: &NetworkRow) -> HelperError {
+    let containers: Vec<&str> = row.members.iter().map(|m| m.container.as_str()).collect();
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!(
+            "network {name} has containers attached ({}); detach or remove them first",
+            containers.join(", ")
+        ),
+    )
+    .with("reason", "in_use")
+    .with("target", name)
+    .with("containers", containers)
 }

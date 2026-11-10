@@ -5,20 +5,26 @@
 //! wire shape of `meta.policy_get`, so the controller reads exactly what the
 //! node validated.
 //!
-//! Field-level grammar (names, grant keys) is validated on decode by the
-//! newtypes in [`crate::proto::types`]; cross-field rules (forbidden roots,
-//! overlaps, undefined profiles, patterns) are [`super::Policy::from_file`]'s.
+//! Field-level grammar (names) is validated on decode by the newtypes in
+//! [`crate::proto::types`]; cross-field rules (forbidden roots, overlaps,
+//! patterns) are [`super::Policy::from_file`]'s.
+//!
+//! The keys that held per-project allowlists (`exec_into_privileged`,
+//! `bind`, `compose.grants`, `compose.networks`) are unknown keys like any
+//! other: a policy that sets one fails the load, and [`retired_key`] names
+//! where its content is configured now.
 
 use std::collections::BTreeMap;
-use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, ServiceName};
+use crate::proto::types::RootName;
 
 /// The one policy version this build reads.
 pub const POLICY_VERSION: u32 = 1;
 
+/// A serde default of `true`, for the helper's docker parsers.
+#[cfg(feature = "server")]
 pub(crate) fn default_true() -> bool {
     true
 }
@@ -32,17 +38,11 @@ pub struct PolicyFile {
     pub version: u32,
     /// The `hlctrl` account's uid; not 0.
     pub peer_uid: u32,
-    /// §10.6; default true.
-    #[serde(default = "default_true")]
-    pub exec_into_privileged: bool,
     #[serde(default)]
     pub roots: BTreeMap<RootName, RootEntry>,
     #[serde(default)]
     pub fs: FsSection,
-    #[serde(default)]
-    pub bind: BindSection,
-    /// `compose` (§10.10): what a service's compose definition may set
-    /// beyond an ordinary container. Absent, nothing.
+    /// `compose` (§10.10): the node's compose facts (the pull budget).
     #[serde(default, skip_serializing_if = "ComposeSection::is_empty")]
     pub compose: ComposeSection,
     /// `helper.update` (§11.2): where signed releases of the helper are
@@ -198,250 +198,94 @@ pub struct RedactRule {
     pub inline_secrets: InlineSecrets,
 }
 
-/// `bind` (§10.3). Absent, only project-local host paths are allowed.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BindSection {
-    /// Subtrees any project may bind (not devices). Each passes the
-    /// forbidden-path test of a root.
-    #[serde(default)]
-    pub allow: Vec<String>,
-    /// Profiles applied to every project.
-    #[serde(default)]
-    pub global_profiles: Vec<ProfileName>,
-    #[serde(default)]
-    pub profiles: BTreeMap<ProfileName, BindProfile>,
-    /// `"project"` or `"project/service"` → profiles.
-    #[serde(default)]
-    pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
-    /// Compiled-in bind classes enabled on this node, by name
-    /// ([`super::classes::BindClass`]); every project and service gets them.
-    /// An unknown name fails the load.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub classes: Vec<String>,
-    /// `"project"` or `"project/service"`: the vetted docker-socket proxies
-    /// allowed a write tier (§10.3). A read-tier proxy needs no entry.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub write_proxies: Vec<GrantKey>,
-}
-
-/// `bind.profiles.<name>`.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct BindProfile {
-    /// Host-path entries under `/dev`.
-    #[serde(default)]
-    pub devices: Vec<String>,
-    /// Host-path entries for every other kind.
-    #[serde(default)]
-    pub sources: Vec<String>,
-    /// A `volume_bind` of a source must be `read_only: true`.
-    #[serde(default)]
-    pub read_only: bool,
-    /// A source this profile admits may contain `secrets/` directories and
-    /// other projects' directories (a backup service reading whole pools).
-    /// Read-only or read-write as `read_only` says: read-write lets the
-    /// service write anywhere under the source. May be granted only to
-    /// `project/service` keys, never in `global_profiles`.
-    #[serde(default)]
-    pub contains_secrets: bool,
-    /// The sources are docker's own image or container state (beneath
-    /// `.../docker/system/{image,containers}`), which the `docker_system`
-    /// floor otherwise refuses. Requires `read_only`, no `devices`, and may
-    /// be granted only to `project/service` keys.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub docker_state: bool,
-}
-
-/// `compose` (§10.10). Absent or empty, no service may set any of the
-/// container capabilities the compose content check polices.
+/// `compose` (§10.10): the node's compose facts. Absent or empty, the
+/// defaults.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct ComposeSection {
-    /// `"project/service"` → what that one service may set. A bare
-    /// `project` key fails the load.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub grants: BTreeMap<GrantKey, CapGrant>,
     /// `compose.pull_budget_secs`: the longest, in seconds, all the image
     /// pulls of one compose operation may take together. Absent, 15
     /// minutes; at least 1 and at most 7200 (two hours), else the load
     /// fails.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pull_budget_secs: Option<u64>,
-    /// Existing networks, by docker name, every service on the node may
-    /// attach to, admitted exactly as a grant's
-    /// [`networks`](CapGrant::networks) entry admits one (a shared proxy or
-    /// egress network). Not `host`, `none` or `default`, else the load fails.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub networks: Vec<String>,
 }
 
 impl ComposeSection {
+    /// Nothing is set.
     pub fn is_empty(&self) -> bool {
-        self.grants.is_empty() && self.pull_budget_secs.is_none() && self.networks.is_empty()
+        self.pull_budget_secs.is_none()
     }
 }
 
-/// `compose.grants.<project/service>`: an enumeration of allowances, each
-/// off unless set. There is no flag that allows everything.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct CapGrant {
-    /// When set, the grant applies only while the service's rendered
-    /// `image` is exactly this string and it has no `build` section.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<String>,
-    /// `privileged: true`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub privileged: bool,
-    /// `cap_add` entries, each a capability name without `CAP_`, upper case
-    /// (`NET_ADMIN`); `ALL` is refused (grant `privileged`).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub cap_add: Vec<String>,
-    /// `network_mode: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_network: bool,
-    /// `pid: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_pid: bool,
-    /// `ipc: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_ipc: bool,
-    /// `uts: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_uts: bool,
-    /// `cgroup: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_cgroup: bool,
-    /// `userns_mode: host`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub host_userns: bool,
-    /// A `security_opt` entry that disables confinement (`*unconfined*`,
-    /// `label=disable`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub unconfined: bool,
-    /// `device_cgroup_rules`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub device_cgroup_rules: bool,
-    /// Any device request: `gpus`, `deploy.resources.reservations.devices`
-    /// (GPUs and other CDI devices) and CDI names in `devices`, whatever
-    /// they name or count, and a `runtime` other than `runc`.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub gpu: bool,
-    /// The named devices the service may request, each an exact CDI device
-    /// name (`vendor.com/class=name`, e.g. `nvidia.com/gpu=0`): a CDI name
-    /// in `devices`, or a `device_ids` entry of a `gpus` or
-    /// `deploy.resources.reservations.devices` request with no `count`
-    /// (driver `cdi`: the id itself; driver `nvidia` or none:
-    /// `nvidia.com/gpu=<id>`). Host device nodes (`/dev/...`) are
-    /// `bind.profiles.<name>.devices`, not this.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub devices: Vec<String>,
-    /// `group_add` entries, each a group name or numeric id, matched
-    /// exactly. A YAML integer (`44`) reads as its decimal text.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub group_add: Vec<String>,
-    /// Named volumes, by docker name, the service may mount although they
-    /// are not its project's own: external, created by hand (no compose
-    /// project label) or labelled with another project.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub volumes: Vec<String>,
-    /// Existing networks, by docker name, the service may attach to although
-    /// they are not its project's own (external, created by hand or
-    /// labelled with another project) or although their driver or options
-    /// are not a plain bridge's (`macvlan`, a named host bridge, ...).
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub networks: Vec<String>,
-    /// `annotations`: OCI annotations, which a runtime other than runc can
-    /// act on (CDI device injection included).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub annotations: bool,
-    /// A `logging` driver that sends the log off the node (`syslog`, `gelf`,
-    /// `fluentd`, a plugin, ...), or a logging option outside the local
-    /// drivers' harmless ones (an address, a socket path).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub logging: bool,
-    /// A negative `oom_score_adj` or `oom_kill_disable: true`: the container
-    /// is spared by the OOM killer, so the host kills other processes first.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
-    pub oom: bool,
-}
+/// The keys that held the per-project allowlists node policy no longer
+/// has, dotted (`bind`, `compose.grants`), each with where its content is
+/// configured now. Node policy cannot tell the owner from a grant token, so
+/// it holds only the node's own facts and the floor every caller shares;
+/// what a tenant may use outside its project is its grant's allowance (and
+/// the server's `shared` set), and an admin needs no entry at all.
+///
+/// They are not part of the schema: a policy that sets one fails the load
+/// like any unknown key. The loader only uses this table to say so.
+pub const RETIRED_KEYS: &[(&str, &str)] = &[
+    (
+        "exec_into_privileged",
+        "an admin may exec into a privileged container; a tenant needs \
+         `exec_privileged: true` on its grant's allow rule",
+    ),
+    (
+        "bind",
+        "an admin's binds need no node policy; a tenant's host paths outside its \
+         project go in its grant's compose allowance (`binds`, `bind_classes`, \
+         `devices`, `socket_proxy`, `secret_mounts`) or the `server.yaml` `shared` \
+         section",
+    ),
+    (
+        "compose.grants",
+        "an admin needs no grant; a tenant's capabilities, volumes, networks and \
+         image pin go in its grant's compose allowance (`privileged`, `cap_add`, \
+         `volumes`, `networks`, `image`, ...)",
+    ),
+    (
+        "compose.networks",
+        "an admin attaches to any network; a tenant's shared networks go in the \
+         `server.yaml` `shared` section (`shared.nodes.<node>.networks`) or its \
+         grant's compose allowance (`networks`)",
+    ),
+];
 
-/// A `bind.grants` key: a project, or a service of one.
-#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(try_from = "String", into = "String")]
-pub enum GrantKey {
-    Project(ProjectName),
-    Service(ProjectName, ServiceName),
-}
-
-impl GrantKey {
-    /// Parse `project` or `project/service`.
-    ///
-    /// # Errors
-    ///
-    /// [`NameError`] from either name's grammar, or for a second `/`.
-    pub fn parse(s: &str) -> Result<Self, NameError> {
-        match s.split_once('/') {
-            None => Ok(GrantKey::Project(ProjectName::parse(s)?)),
-            Some((project, service)) => Ok(GrantKey::Service(
-                ProjectName::parse(project)?,
-                ServiceName::parse(service)?,
-            )),
-        }
-    }
-
-    /// The project the key names.
-    pub fn project(&self) -> &ProjectName {
-        match self {
-            GrantKey::Project(p) | GrantKey::Service(p, _) => p,
-        }
-    }
-}
-
-impl TryFrom<String> for GrantKey {
-    type Error = NameError;
-    fn try_from(s: String) -> Result<Self, NameError> {
-        Self::parse(&s)
-    }
-}
-
-impl From<GrantKey> for String {
-    fn from(k: GrantKey) -> String {
-        k.to_string()
-    }
-}
-
-impl fmt::Display for GrantKey {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        match self {
-            GrantKey::Project(p) => write!(f, "{p}"),
-            GrantKey::Service(p, s) => write!(f, "{p}/{s}"),
-        }
-    }
+/// Where the content of retired key `key` (dotted) is configured now, when
+/// it is one of [`RETIRED_KEYS`].
+pub fn retired_key(key: &str) -> Option<&'static str> {
+    RETIRED_KEYS
+        .iter()
+        .find(|(k, _)| *k == key)
+        .map(|(_, moved)| *moved)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
+    /// Every retired key is an unknown key: the typed parse refuses it.
     #[test]
-    fn grant_keys() {
-        assert_eq!(
-            GrantKey::parse("monitoring").unwrap(),
-            GrantKey::Project(ProjectName::parse("monitoring").unwrap())
-        );
-        let k = GrantKey::parse("scrutiny/Scrutiny.1").unwrap();
-        assert!(matches!(k, GrantKey::Service(..)));
-        assert_eq!(k.to_string(), "scrutiny/Scrutiny.1");
-        for bad in ["", "A/b", "a/b/c", "a/", "/b"] {
-            assert!(GrantKey::parse(bad).is_err(), "{bad:?}");
+    fn retired_keys_are_unknown() {
+        for v in [
+            serde_json::json!({"version": 1, "peer_uid": 1000, "exec_into_privileged": false}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "bind": {"allow": ["/srv"]}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"grants": {}}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"networks": []}}),
+        ] {
+            assert!(
+                serde_json::from_value::<PolicyFile>(v.clone()).is_err(),
+                "{v}"
+            );
         }
+        for (key, _) in RETIRED_KEYS {
+            assert!(retired_key(key).is_some());
+        }
+        assert!(retired_key("compose.pull_budget_secs").is_none());
     }
 
     #[test]
@@ -450,13 +294,13 @@ mod tests {
             "allow_paths": [], "alow_paths": ["/x"]
         }));
         assert!(bad.is_err());
-        let bad: Result<BindProfile, _> =
-            serde_json::from_value(serde_json::json!({"source": ["/x"]}));
-        assert!(bad.is_err());
-        let bad: Result<CapGrant, _> = serde_json::from_value(serde_json::json!({"all": true}));
-        assert!(bad.is_err());
         let bad: Result<ComposeSection, _> =
             serde_json::from_value(serde_json::json!({"global": {}}));
+        assert!(bad.is_err());
+        // A retired section's sibling that never existed still fails.
+        let bad: Result<PolicyFile, _> = serde_json::from_value(serde_json::json!({
+            "version": 1, "peer_uid": 1000, "binds": {}
+        }));
         assert!(bad.is_err());
     }
 }

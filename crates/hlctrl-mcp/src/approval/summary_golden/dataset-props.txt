@@ -1,0 +1,15 @@
+Create dataset tank/apps/media on box1
+Why it asks: admin-only dataset properties
+properties: dredge:ttl=off, recordsize=1M, sharenfs=on
+
+Reasons:
+  - it creates dataset tank/apps/media with properties a tenant could not set (listed below)
+Target (as the server resolved it):
+  node: box1
+  dataset: tank/apps/media
+  mountpoint: /tank/apps/media
+Properties:
+  dredge:ttl=off
+  recordsize=1M
+  sharenfs=on
+Tool: homelab_dataset_create (dataset.create)

@@ -209,6 +209,44 @@ pub fn inspect(programs: &Programs, id: &ContainerId) -> Result<ContainerInspect
         .map_err(|e| bad_output(&e))
 }
 
+/// `docker inspect --type container --format BASELINE_FORMAT -- <id>`, for
+/// seeding a baseline: `None` when the container is gone (removed since it
+/// was listed).
+///
+/// # Errors
+///
+/// `command_failed`; `internal` for unparsable output.
+pub fn inspect_baseline(
+    programs: &Programs,
+    id: &ContainerId,
+) -> Result<Option<parse::ContainerBaseline>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "inspect",
+            "--type",
+            "container",
+            "--format",
+            parse::BASELINE_FORMAT,
+        ])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    let out = capture(&c)?;
+    if !out.status().success() && says_not_found(&out) {
+        return Ok(None);
+    }
+    let out = out.success()?;
+    let mut rows = parse::container_baselines(out.stdout_bytes()).map_err(|e| bad_output(&e))?;
+    if rows.len() != 1 {
+        return Err(bad_output(&parse::ParseError {
+            what: "docker inspect",
+            line: rows.len(),
+            detail: "expected exactly one container".into(),
+        }));
+    }
+    Ok(rows.pop())
+}
+
 /// `docker inspect --type container --format DETAIL_FORMAT -- <id>`
 /// (`docker.container_detail`).
 ///
@@ -388,6 +426,113 @@ pub fn network_inspect(
     parse::network_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
+/// `docker network inspect --format NETWORKS_FORMAT` of networks docker
+/// itself listed, each with at most `members_max` members.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn networks(
+    programs: &Programs,
+    names: &[&NetworkName],
+    members_max: usize,
+) -> Result<Vec<crate::proto::docker_ops::NetworkRow>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&["network", "inspect", "--format", parse::NETWORKS_FORMAT])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::networks(out.stdout_bytes(), members_max).map_err(|e| bad_output(&e))
+}
+
+/// The names of the volumes labelled with compose project `project`
+/// (`docker volume ls --filter label=com.docker.compose.project=<p>`).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn project_volume_names(
+    programs: &Programs,
+    project: &crate::proto::types::ProjectName,
+) -> Result<Vec<VolumeName>, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["volume", "ls"])
+        .opt("--filter", &LabelFilter::Project(project.clone()))
+        .map_err(argv_err)?
+        .lits(&["--format", parse::VOLUME_LS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::volume_names(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker ps [-a] [--filter label=…] --no-trunc --format LABELS_FORMAT`:
+/// each container with the well-known labels it carries.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn container_labels(
+    programs: &Programs,
+    filter: Option<&LabelFilter>,
+    include_stopped: bool,
+) -> Result<Vec<parse::LabelsEntry>, HelperError> {
+    let mut c = cmd(docker(programs)?).lit("ps");
+    if include_stopped {
+        c = c.lit("-a");
+    }
+    if let Some(f) = filter {
+        c = c.opt("--filter", f).map_err(argv_err)?;
+    }
+    let c = c.lits(&["--no-trunc", "--format", parse::LABELS_FORMAT]);
+    let out = capture_ok(&c)?;
+    parse::container_labels(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// `docker network rm -- <id>`, of an id `docker network inspect` printed.
+/// The captured run is returned whatever its exit, for the op to classify.
+///
+/// # Errors
+///
+/// `unavailable`, or a spawn or limit failure.
+pub fn network_rm(programs: &Programs, id: &args::NetworkId) -> Result<Captured, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["network", "rm"])
+        .end_of_options()
+        .arg(id)
+        .map_err(argv_err)?;
+    capture(&c)
+}
+
+/// `docker network inspect` of networks docker itself listed, with what
+/// decides whether compose would recreate each ([`parse::network_detail`]).
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn network_detail(
+    programs: &Programs,
+    names: &[&NetworkName],
+) -> Result<Vec<(String, crate::proto::docker_ops::LiveNetwork)>, HelperError> {
+    if names.is_empty() {
+        return Ok(Vec::new());
+    }
+    let c = cmd(docker(programs)?)
+        .lits(&[
+            "network",
+            "inspect",
+            "--format",
+            parse::NETWORK_DETAIL_FORMAT,
+        ])
+        .end_of_options()
+        .args(names.iter().copied())
+        .map_err(argv_err)?;
+    let out = capture_ok(&c)?;
+    parse::network_detail(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
 /// `docker image inspect` of one image: `None` when the node has no image
 /// of that name.
 ///
@@ -411,6 +556,22 @@ pub fn image_inspect(
     parse::image_inspect(out.stdout_bytes())
         .map(Some)
         .map_err(|e| bad_output(&e))
+}
+
+/// The overlay2 layer directories of `image`, top-most first; `None` when
+/// docker stores it another way, has no such image, or the read fails
+/// ([`parse::image_layers`]).
+pub fn image_layers(programs: &Programs, image: &ImageRef) -> Option<Vec<String>> {
+    let c = cmd(docker(programs).ok()?)
+        .lits(&["image", "inspect", "--format", parse::IMAGE_LAYERS_FORMAT])
+        .end_of_options()
+        .arg(image)
+        .ok()?;
+    let out = capture(&c).ok()?;
+    if !out.status().success() {
+        return None;
+    }
+    parse::image_layers(out.stdout_bytes())
 }
 
 /// A value the argv builder refused, as the wire error (`schema`).

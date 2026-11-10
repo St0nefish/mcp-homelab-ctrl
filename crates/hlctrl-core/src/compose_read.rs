@@ -4,6 +4,7 @@
 //! line-range, and YAML-block extraction via [`ComposeTarget`]. A project's
 //! service dependency graph ([`ServiceGraph`]) is read from the same file.
 
+use crate::caller::CallerRole;
 use std::collections::{BTreeMap, BTreeSet};
 
 use crate::config::Config;
@@ -56,13 +57,14 @@ pub async fn compose_read(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
     target: ComposeTarget,
 ) -> Result<ComposeReadResult> {
     let w = which(runner, inv, cfg, service, node).await?;
     let m = resolve_target(w.matches, node)?;
-    compose_read_matched(runner, inv, cfg, m, target).await
+    compose_read_matched(runner, inv, cfg, caller, m, target).await
 }
 
 /// [`compose_read`] from the discovered container on.
@@ -70,6 +72,7 @@ pub(crate) async fn compose_read_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     m: ServiceMatch,
     target: ComposeTarget,
 ) -> Result<ComposeReadResult> {
@@ -77,6 +80,7 @@ pub(crate) async fn compose_read_matched(
         runner,
         inv,
         cfg,
+        caller,
         m,
         &FileSelector::Compose,
         Operation::Read,
@@ -252,12 +256,14 @@ pub async fn service_graph_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     m: ServiceMatch,
 ) -> Result<ServiceGraph> {
     let resolved = resolve_matched(
         runner,
         inv,
         cfg,
+        caller,
         m,
         &FileSelector::Compose,
         Operation::Read,
@@ -481,6 +487,7 @@ volumes:
             h,
             &inv,
             &crate::files::testing::cfg(),
+            crate::caller::CallerRole::Admin,
             crate::files::testing::matched(),
             target,
         )
@@ -646,6 +653,7 @@ services:
             &fx.helper(),
             &inv,
             &crate::files::testing::cfg(),
+            crate::caller::CallerRole::Admin,
             crate::files::testing::matched(),
         )
         .await

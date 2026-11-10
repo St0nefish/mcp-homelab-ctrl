@@ -1,0 +1,13 @@
+Update grant g_7f3a9c
+Why it asks: this tool always asks
+rule changes: +1 -1 ~1
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  id: g_7f3a9c
+Rule changes (stored spec -> new spec):
+  + compose.up on project node=box1 project=media
+  - file.write on project node=box1 project=web
+  ~ approval of homelab_file_write: default -> not_required
+Tool: homelab_grant_update (grant.update)

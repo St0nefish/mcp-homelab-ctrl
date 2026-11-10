@@ -1,12 +1,15 @@
 //! `secret.set`, `secret.env_keys`, `secret.env_set`, `secret.generate`,
-//! `secret.copy` (§8.1, §11.5).
+//! `secret.copy`, `secret.list`, `secret.delete` (§8.1, §11.5).
 //!
 //! The target is always `<project dir>/secrets/<name>`. No value is ever
 //! returned or logged: results carry stats and key names only, and the one
 //! hash that leaves is `stale_read.actual` on `secret.set` (§8.1).
 //! `secret.generate` draws its value here and `secret.copy` reads its value
-//! here, so neither value ever crosses the wire.
+//! here, so neither value ever crosses the wire. `secret.list` reads each
+//! file only to report its kind and lengths, and `secret.delete` removes a
+//! file or one env key without reading anything out.
 
+use super::caller::Caller;
 use std::collections::BTreeSet;
 use std::os::fd::AsFd;
 use std::sync::Arc;
@@ -16,27 +19,31 @@ use rustix::fs::OFlags;
 use super::file::{Disclose, Written, write_cas};
 use super::{Checked, Runtime, check, conflict, helper_error, schema};
 use crate::env::{
-    EnvKey, EnvSlot, check_env_value, env_keys, env_value, locate_env_key, splice_env_value,
+    EnvKey, EnvSlot, check_env_value, env_keys, env_value, env_value_lens, locate_env_key,
+    remove_env_key, splice_env_value,
 };
 use crate::exec::scrub::{SCRUB_MIN_LEN, SCRUB_VALUES_MAX};
-use crate::floor::SECRETS_DIR;
+use crate::floor::{SECRETS_DIR, holds_private_key, is_key_file_name};
 use crate::fsops::FsOpError;
 use crate::fsops::attrs::{Requested, new_object_attrs, validate_mode};
 use crate::fsops::create::create_dir;
-use crate::fsops::dir::read_entries;
+use crate::fsops::dir::{read_entries, unlink};
 use crate::fsops::edit::Verified;
 use crate::fsops::fixed::reopen;
 use crate::fsops::resolve::{Located, PATH_NOFOLLOW, RootFd, fstat, locate, open_path};
-use crate::fsops::stat::kind_of;
+use crate::fsops::stat::{kind_of, same_inode};
 use crate::guard::Operation;
 use crate::lock::KeySet;
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::fs_ops::{
-    SecretAlphabet, SecretBytes, SecretCopy, SecretCopyParams, SecretEnvKeys, SecretEnvKeysParams,
-    SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams, SecretEnvSetResult, SecretGenerate,
-    SecretGenerateParams, SecretPutResult, SecretSet, SecretSetParams, SecretSetResult, SecretSlot,
+    SecretAlphabet, SecretBytes, SecretCopy, SecretCopyParams, SecretDelete, SecretDeleteParams,
+    SecretDirEnsure, SecretDirEnsureParams, SecretDirEnsureResult, SecretEnvKeys,
+    SecretEnvKeysParams, SecretEnvKeysResult, SecretEnvSet, SecretEnvSetParams, SecretEnvSetResult,
+    SecretGenerate, SecretGenerateParams, SecretInfo, SecretKeyLen, SecretKind, SecretList,
+    SecretListParams, SecretListResult, SecretPutResult, SecretSet, SecretSetParams,
+    SecretSetResult, SecretSlot,
 };
-use crate::proto::types::{Expect, Kind, PathRef, ProjectName, RelPath, SecretName};
+use crate::proto::types::{Expect, Kind, Mutated, PathRef, ProjectName, RelPath, SecretName};
 use crate::server::{CallContext, Dispatcher};
 
 /// Mode of a new `secrets/` directory (§8.1).
@@ -47,16 +54,50 @@ const SECRET_FILE_MODE: u32 = 0o400;
 const ENV_FILE_MODE: u32 = 0o600;
 
 pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
+    // A tenant reaches only its own projects' secrets (`tenant_scope`), both
+    // ends of a copy, checked before any path is resolved.
     let r = rt.clone();
-    d.register::<SecretSet, _>(move |ctx, p| set(&r, ctx, p));
+    d.register::<SecretSet, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        set(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretEnvKeys, _>(move |_ctx, p| env_keys_op(&r, p));
+    d.register::<SecretEnvKeys, _>(move |_ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        env_keys_op(&r, p)
+    });
     let r = rt.clone();
-    d.register::<SecretEnvSet, _>(move |ctx, p| env_set(&r, ctx, p));
+    d.register::<SecretEnvSet, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        env_set(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretGenerate, _>(move |ctx, p| generate(&r, ctx, p));
+    d.register::<SecretGenerate, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        generate(&r, ctx, p)
+    });
     let r = rt.clone();
-    d.register::<SecretCopy, _>(move |ctx, p| copy(&r, ctx, p));
+    d.register::<SecretCopy, _>(move |ctx, p| {
+        let caller = Caller::of(&p.role);
+        caller.require_project(&p.from.project)?;
+        caller.require_project(&p.to.project)?;
+        copy(&r, ctx, p)
+    });
+    let r = rt.clone();
+    d.register::<SecretDirEnsure, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        dir_ensure(&r, ctx, p)
+    });
+    let r = rt.clone();
+    d.register::<SecretList, _>(move |_ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        list(&r, p)
+    });
+    let r = rt.clone();
+    d.register::<SecretDelete, _>(move |ctx, p| {
+        Caller::of(&p.role).require_project(&p.project)?;
+        delete(&r, ctx, p)
+    });
 }
 
 /// The secret's path: `<project dir>/secrets/<name>`, checked against the
@@ -66,6 +107,7 @@ fn secret_path<'a>(
     project: &ProjectName,
     name: &SecretName,
     op: Operation,
+    caller: &Caller,
 ) -> Result<(Checked<'a>, PathRef), HelperError> {
     let dir = rt.projects.resolve(&rt.roots, project)?;
     let rel = dir
@@ -77,25 +119,35 @@ fn secret_path<'a>(
         root: dir.root,
         rel,
     };
-    let checked = check(rt, &path, op)?;
+    let checked = check(rt, &path, op, caller)?;
     Ok((checked, path))
 }
 
-/// Ensure `<project dir>/secrets` exists: created at 0700 with the project
-/// directory's ids when missing, left untouched otherwise (§8.1).
+/// Ensure `<project dir>/secrets` exists for the secret at `path`.
 fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>, path: &PathRef) -> Result<(), HelperError> {
     let secrets_rel = path
         .rel
         .parent()
         .ok_or_else(|| HelperError::internal("a secret path has no parent"))?;
+    ensure_secrets_dir_at(rt, c, &secrets_rel).map(drop)
+}
+
+/// Ensure the `secrets` directory at `secrets_rel` beneath `c`'s root
+/// exists: created at 0700 with the project directory's ids when missing
+/// (`true`), left untouched otherwise (§8.1).
+fn ensure_secrets_dir_at(
+    rt: &Runtime,
+    c: &Checked<'_>,
+    secrets_rel: &RelPath,
+) -> Result<bool, HelperError> {
     let target = c
         .root
-        .abs(&secrets_rel)
+        .abs(secrets_rel)
         .map_err(|e| helper_error(e, &c.target()))?
         .to_string();
-    let located = locate(c.root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+    let located = locate(c.root, secrets_rel).map_err(|e| helper_error(e, &target))?;
     match located.stat().map_err(|e| helper_error(e, &target))? {
-        Some(st) if kind_of(st.st_mode) == Kind::Dir => Ok(()),
+        Some(st) if kind_of(st.st_mode) == Kind::Dir => Ok(false),
         Some(st) => Err(helper_error(
             match kind_of(st.st_mode) {
                 Kind::Symlink => FsOpError::Symlink,
@@ -120,13 +172,43 @@ fn ensure_secrets_dir(rt: &Runtime, c: &Checked<'_>, path: &PathRef) -> Result<(
             )
             .map_err(|e| helper_error(e, &target))?;
             match create_dir(&located, attrs) {
-                Ok(_) => Ok(()),
+                Ok(_) => Ok(true),
                 // Raced into existence; the stat above would now find it.
-                Err(FsOpError::Exists { .. }) => Ok(()),
+                Err(FsOpError::Exists { .. }) => Ok(false),
                 Err(e) => Err(helper_error(e, &target)),
             }
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// secret.dir_ensure
+// ---------------------------------------------------------------------------
+
+/// `secret.dir_ensure`: the project's `secrets/` directory, created when
+/// missing, under the project's EX lock.
+fn dir_ensure(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: SecretDirEnsureParams,
+) -> Result<SecretDirEnsureResult, HelperError> {
+    let caller = Caller::of(&p.role);
+    let dir = rt.projects.resolve(&rt.roots, &p.project)?;
+    let rel = dir
+        .rel
+        .join(SECRETS_DIR)
+        .map_err(|e| schema("project", e.to_string()))?;
+    let path = PathRef {
+        root: dir.root,
+        rel,
+    };
+    let c = check(rt, &path, Operation::Mutate, &caller)?;
+    let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
+    let created = ensure_secrets_dir_at(rt, &c, &path.rel)?;
+    Ok(SecretDirEnsureResult {
+        path: c.target(),
+        created,
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -141,7 +223,13 @@ fn set(
     if let Some(m) = p.mode {
         validate_mode(m.bits(), false).map_err(|e| helper_error(e, &p.name.to_string()))?;
     }
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let content = ctx.read_input(&p.content)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
@@ -278,35 +366,70 @@ pub(super) fn scan_project_secrets(
         .abs(&dir.rel)
         .map_err(|e| helper_error(e, dir.root.as_str()))?
         .to_string();
-    let mut walk = Walk {
-        root,
-        target: &target,
-        scan: SecretScan::empty(),
-        files: 0,
-        cap_warned: false,
-        value_bytes: 0,
-        values_full: false,
-        warnings: 0,
-    };
-    for secrets in read_dir_names(root, &dir.rel, &target, "project", NonUtf8::Skip)? {
+    scan_dir_secrets(root, &dir.rel, &target).map(Some)
+}
+
+/// [`scan_project_secrets`] for the directory `dir_rel` beneath `root`
+/// (`target` names it in an error): every `secrets` directory directly in it.
+///
+/// # Errors
+///
+/// As [`scan_project_secrets`], less the resolution.
+pub(super) fn scan_dir_secrets(
+    root: &RootFd,
+    dir_rel: &RelPath,
+    target: &str,
+) -> Result<SecretScan, HelperError> {
+    let mut walk = Walk::new(root, target);
+    for secrets in read_dir_names(root, dir_rel, target, "project", NonUtf8::Skip)? {
         if !secrets.eq_ignore_ascii_case(SECRETS_DIR) {
             continue;
         }
-        let secrets_rel = dir
-            .rel
+        let secrets_rel = dir_rel
             .join(&secrets)
             .map_err(|e| HelperError::internal(e.to_string()))?;
-        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, &target))?;
+        let (_, st) = open_path(root, &secrets_rel).map_err(|e| helper_error(e, target))?;
         if kind_of(st.st_mode) != Kind::Dir {
             // A `secrets` file is no env source; a symlink is refused.
             if kind_of(st.st_mode) == Kind::Symlink {
-                return Err(helper_error(FsOpError::Symlink, &target));
+                return Err(helper_error(FsOpError::Symlink, target));
             }
             continue;
         }
         walk.dir(&secrets_rel, "", 0)?;
     }
-    Ok(Some(walk.scan))
+    Ok(walk.scan)
+}
+
+/// One entry at or beneath a `secrets` directory, `rel` beneath `root`
+/// (`target` names it in an error): a file another project delivers (an
+/// `env_file`, a `secrets:` or `configs:` `file:`, a bind), or a directory
+/// whose whole tree is bound. Read as an entry directly in `secrets/` is
+/// ([`SecretScan`]): a file that cannot be read leaves `values_error` set.
+/// `is_env` reads the file as an env file whatever its name (it is delivered
+/// as one).
+///
+/// # Errors
+///
+/// The entry cannot be opened, or is a symlink.
+pub(super) fn scan_secret_entry(
+    root: &RootFd,
+    rel: &RelPath,
+    target: &str,
+    is_env: bool,
+) -> Result<SecretScan, HelperError> {
+    let mut walk = Walk::new(root, target);
+    let (_, st) = open_path(root, rel).map_err(|e| helper_error(e, target))?;
+    match kind_of(st.st_mode) {
+        Kind::Dir => walk.dir(rel, "", 0)?,
+        Kind::Symlink => return Err(helper_error(FsOpError::Symlink, target)),
+        _ => {
+            let shown = rel.components().last().unwrap_or_default().to_string();
+            let is_env = is_env || shown.to_ascii_lowercase().ends_with(".env");
+            walk.file(rel, target, &shown, is_env, false);
+        }
+    }
+    Ok(walk.scan)
 }
 
 struct Walk<'a> {
@@ -331,7 +454,20 @@ struct Walk<'a> {
 /// The most skip warnings one walk logs; the rest are counted in one line.
 const SECRET_WARN_MAX: usize = 16;
 
-impl Walk<'_> {
+impl<'a> Walk<'a> {
+    fn new(root: &'a RootFd, target: &'a str) -> Self {
+        Self {
+            root,
+            target,
+            scan: SecretScan::empty(),
+            files: 0,
+            cap_warned: false,
+            value_bytes: 0,
+            values_full: false,
+            warnings: 0,
+        }
+    }
+
     /// Walk the directory `dir_rel` (`prefix` is its path under `secrets/`,
     /// empty or ending `/`; `depth` 0 is `secrets/` itself). The files of a
     /// directory are read before its subdirectories.
@@ -546,7 +682,8 @@ fn read_secret_file(located: &Located, file_target: &str) -> Result<Vec<u8>, Hel
 /// ([`crate::line::strip_line_ending_bytes`]), each kept as the splitter
 /// returns it and, where it differs, also without surrounding whitespace.
 /// For an env file (`is_env`) the unquoted text after each line's first `=` is
-/// a candidate too. A comment (`#`) and a PEM armor line (`-----BEGIN …-----`)
+/// a candidate too, and for any file that parses as dotenv each value as
+/// compose would interpolate it. A comment (`#`) and a PEM armor line (`-----BEGIN …-----`)
 /// hold no secret and are not candidates.
 fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
     let whole = bytes.trim_ascii();
@@ -560,11 +697,15 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
         if line.is_empty() || line.starts_with(b"#") || line.starts_with(b"-----") {
             continue;
         }
-        out.push(exact.to_vec());
-        if line != exact {
+        // A one-line file's line is its whole content: counted once.
+        if exact != whole {
+            out.push(exact.to_vec());
+        }
+        if line != exact && line != whole {
             out.push(line.to_vec());
         }
-        // Only an env file's line is `KEY=value`; elsewhere `=` is content.
+        // Only an env file's line is `KEY=value`; elsewhere `=` is content
+        // (a file that parses as dotenv gives its values below).
         if !is_env {
             continue;
         }
@@ -576,6 +717,16 @@ fn secret_candidates(bytes: &[u8], is_env: bool, out: &mut Vec<Vec<u8>>) {
             };
             out.push(unquoted.to_vec());
         }
+    }
+    // Whatever its name, a file that parses as dotenv can be an `env_file`
+    // or an interpolation source: each value as compose reads it (quotes,
+    // escapes and a trailing comment resolved).
+    if let Ok(text) = std::str::from_utf8(bytes) {
+        out.extend(
+            crate::env::assignment_values(text)
+                .into_iter()
+                .map(String::into_bytes),
+        );
     }
 }
 /// How [`read_dir_names`] treats an entry whose name is not UTF-8.
@@ -640,7 +791,13 @@ fn read_dir_names(
 fn env_keys_op(rt: &Runtime, p: SecretEnvKeysParams) -> Result<SecretEnvKeysResult, HelperError> {
     require_env_name(&p.name)?;
     // The floor's read rule does not apply: only key names leave.
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Read)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Read,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
     let (_, text) = read_env(&located, &target)?;
@@ -658,7 +815,13 @@ fn env_set(
     p: SecretEnvSetParams,
 ) -> Result<SecretEnvSetResult, HelperError> {
     require_env_name(&p.name)?;
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let target = c.target();
     let value = ctx.read_input(&p.value)?;
     let value = String::from_utf8(value).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
@@ -866,7 +1029,13 @@ fn generate(
     p: SecretGenerateParams,
 ) -> Result<SecretPutResult, HelperError> {
     check_slot(&p.name, p.key.as_ref(), "key")?;
-    let (c, path) = secret_path(rt, &p.project, &p.name, Operation::Mutate)?;
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
     let value = random_value(p.bytes, p.alphabet)?;
     let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
     put_value(rt, &c, &path, p.key.as_ref(), value.as_bytes(), p.replace)
@@ -877,7 +1046,13 @@ fn copy(
     ctx: &mut CallContext<'_>,
     p: SecretCopyParams,
 ) -> Result<SecretPutResult, HelperError> {
-    let SecretCopyParams { from, to, replace } = p;
+    let SecretCopyParams {
+        from,
+        to,
+        replace,
+        role,
+    } = p;
+    let caller = Caller::of(&role);
     check_slot(&from.name, from.key.as_ref(), "from")?;
     check_slot(&to.name, to.key.as_ref(), "to")?;
     if from.key.is_some() != to.key.is_some() {
@@ -891,8 +1066,8 @@ fn copy(
     }
     // The source is read here and its value never leaves this op, so the
     // floor's read rule (content never leaves the helper) holds.
-    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read)?;
-    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate)?;
+    let (src, src_path) = secret_path(rt, &from.project, &from.name, Operation::Read, &caller)?;
+    let (dst, dst_path) = secret_path(rt, &to.project, &to.name, Operation::Mutate, &caller)?;
     // Both projects EX, taken as one set in the locker's order: the source
     // cannot change between the read and the write.
     let mut keys = KeySet::new();
@@ -919,6 +1094,195 @@ fn read_slot(c: &Checked<'_>, path: &PathRef, slot: &SecretSlot) -> Result<Vec<u
                 .with("target", target.as_str()),
         ),
     }
+}
+
+// ---------------------------------------------------------------------------
+// secret.list, secret.delete
+// ---------------------------------------------------------------------------
+
+/// `secret.list`: every entry directly in `<project dir>/secrets`, with its
+/// stat, its kind and the lengths of what it holds. Each regular file is read
+/// (bounded by the whole-file cap) to tell an env file's keys and a private
+/// key apart; no byte of content, digest or fingerprint is returned. A
+/// project without a `secrets` directory lists empty. An entry whose name is
+/// not UTF-8 cannot be named in the result and is left out.
+fn list(rt: &Runtime, p: SecretListParams) -> Result<SecretListResult, HelperError> {
+    let caller = Caller::of(&p.role);
+    let dir = rt.projects.resolve(&rt.roots, &p.project)?;
+    let rel = dir
+        .rel
+        .join(SECRETS_DIR)
+        .map_err(|e| HelperError::internal(e.to_string()))?;
+    let path = PathRef {
+        root: dir.root,
+        rel,
+    };
+    // Enumerating names is not reading values: the floor's read rule does not
+    // apply, as for `secret.env_keys`.
+    let c = check(rt, &path, Operation::Read, &caller)?;
+    let target = c.target();
+    let names = match read_dir_names(c.root, &path.rel, &target, "secrets", NonUtf8::Skip) {
+        Ok(names) => names,
+        Err(e) if e.kind == ErrorKind::NotFound => {
+            return Ok(SecretListResult {
+                entries: Vec::new(),
+            });
+        }
+        Err(e) => return Err(e),
+    };
+    let mut entries = Vec::with_capacity(names.len());
+    for name in names {
+        let rel = path
+            .rel
+            .join(&name)
+            .map_err(|e| HelperError::internal(e.to_string()))?;
+        let file_target = c
+            .root
+            .abs(&rel)
+            .map_err(|e| helper_error(e, &target))?
+            .to_string();
+        let (fd, st) = open_path(c.root, &rel).map_err(|e| helper_error(e, &file_target))?;
+        entries.push(secret_info(rt, name, fd, st, &file_target));
+    }
+    entries.sort_by(|a, b| a.name.cmp(&b.name));
+    Ok(SecretListResult { entries })
+}
+
+/// One `secret.list` entry from its `O_PATH` fd and stat.
+fn secret_info(
+    rt: &Runtime,
+    name: String,
+    fd: std::os::fd::OwnedFd,
+    st: rustix::fs::Stat,
+    file_target: &str,
+) -> SecretInfo {
+    let stat = rt.stat(&st);
+    let is_env = crate::env::is_env_file_name(&name);
+    let mut info = SecretInfo {
+        name,
+        kind: SecretKind::Other,
+        size: stat.size,
+        mtime_ns: stat.mtime_ns,
+        uid: stat.uid,
+        gid: stat.gid,
+        owner: stat.owner,
+        group: stat.group,
+        mode: stat.mode,
+        value_len: None,
+        keys: None,
+        keys_error: None,
+    };
+    if kind_of(st.st_mode) != Kind::File {
+        return info;
+    }
+    let read = Verified::regular(fd, st, "the secret file")
+        .and_then(|v| v.read_all("the secret file"))
+        .map_err(|e| helper_error(e, file_target));
+    let bytes = match read {
+        Ok((bytes, _)) => bytes,
+        Err(e) => {
+            if is_env {
+                info.kind = SecretKind::Env;
+                info.keys_error = Some(e.message);
+            }
+            return info;
+        }
+    };
+    if is_env {
+        info.kind = SecretKind::Env;
+        match std::str::from_utf8(&bytes) {
+            Ok(text) => match env_value_lens(text) {
+                Ok(lens) => {
+                    info.keys = Some(
+                        lens.into_iter()
+                            .map(|l| SecretKeyLen {
+                                key: l.key,
+                                value_len: l.value_len,
+                            })
+                            .collect(),
+                    );
+                }
+                Err(e) => info.keys_error = Some(e.to_string()),
+            },
+            Err(_) => info.keys_error = Some("the file is not UTF-8".to_string()),
+        }
+        return info;
+    }
+    info.kind = if holds_private_key(&bytes) || is_key_file_name(&info.name) {
+        SecretKind::PrivateKey
+    } else {
+        SecretKind::File
+    };
+    info.value_len = Some(crate::line::strip_line_ending_bytes(&bytes).len() as u64);
+    info
+}
+
+/// `secret.delete`: under the project lock, unlink the whole secret file, or
+/// with `key` rewrite the env file in place without that key's line. The
+/// file must be a regular file with one link: a symlink, a directory and a
+/// hardlinked file are refused, so the unlink cannot reach another name's
+/// content. The pre-write snapshot is the caller's, taken in the same lock
+/// session before this op.
+fn delete(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: SecretDeleteParams,
+) -> Result<Mutated, HelperError> {
+    if p.key.is_some() {
+        require_env_name(&p.name)?;
+    }
+    let (c, path) = secret_path(
+        rt,
+        &p.project,
+        &p.name,
+        Operation::Mutate,
+        &Caller::of(&p.role),
+    )?;
+    let target = c.target();
+    let located = locate(c.root, &path.rel).map_err(|e| helper_error(e, &target))?;
+    let fd = located
+        .open(PATH_NOFOLLOW, "the secret file")
+        .map_err(|e| helper_error(e, &target))?;
+    let st = fstat(fd.as_fd()).map_err(|e| helper_error(e, &target))?;
+    let verified =
+        Verified::regular(fd, st, "the secret file").map_err(|e| helper_error(e, &target))?;
+    let _scope = rt.locker.scope(ctx, &c.mutation_keys())?;
+    // Under the lock: the name must still be the verified inode.
+    let now = located
+        .stat()
+        .map_err(|e| helper_error(e, &target))?
+        .ok_or_else(|| helper_error(FsOpError::NotFound { what: "the secret" }, &target))?;
+    if !same_inode(&now, &verified.st) {
+        return Err(helper_error(FsOpError::Changed, &target));
+    }
+    let before = Some(rt.stat(&verified.st));
+    let Some(key) = &p.key else {
+        unlink(&located.parent, &located.name).map_err(|e| helper_error(e, &target))?;
+        return Ok(Mutated {
+            before,
+            after: None,
+        });
+    };
+    verified
+        .refuse_setid()
+        .map_err(|e| helper_error(e, &target))?;
+    let (bytes, _) = verified
+        .read_all("the env file")
+        .map_err(|e| helper_error(e, &target))?;
+    let text = String::from_utf8(bytes).map_err(|_| helper_error(FsOpError::NotUtf8, &target))?;
+    let content = remove_env_key(&text, key)
+        .map_err(|e| helper_error(FsOpError::Env(e), &target))?
+        .ok_or_else(|| {
+            HelperError::new(ErrorKind::NotFound, format!("{target} does not set {key}"))
+                .with("target", target.as_str())
+        })?;
+    let after = verified
+        .write(content.as_bytes())
+        .map_err(|e| helper_error(e, &target))?;
+    Ok(Mutated {
+        before,
+        after: Some(rt.stat(&after)),
+    })
 }
 
 #[cfg(test)]

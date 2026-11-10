@@ -1,0 +1,9 @@
+Prune unused images on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  node: box1
+  unused_older_than_hours: 168
+Tool: homelab_docker_image_prune (docker.image_prune)

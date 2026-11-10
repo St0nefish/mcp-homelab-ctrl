@@ -28,6 +28,14 @@ The artifacts that provide these requirements are in `packaging/` (see its `READ
   which only root can edit.
 - **Elevation is the helper's alone.** `hlctrl` has no sudo grant and no group that confers
   privilege; it has nothing beyond the relay.
+- **The helper judges by the caller's role.** A request that judges or touches content carries
+  the role the controller asserts: `admin` (operator sessions and the `hlctrl` CLI) or `tenant`
+  (a grant token, with its projects and allowance). The helper trusts it: whoever holds the
+  controller's SSH key is already root-equivalent on the node, so the ceiling for a compromised
+  controller is the floor, not the node policy. An admin is refused only the floor (§4); a
+  tenant is also held to its allowance and the project's baseline. The privileges below are the
+  same for both roles, since the helper is root either way; what differs is what each role may
+  ask it to do.
 
 ## 2. What the helper needs on a node
 
@@ -106,16 +114,52 @@ on both supported platforms. `/run/hlctrl-priv` is also where `compose.config` m
 short-lived candidate copies, which is why it stays root-only. No policy root may lie under
 `/run`.
 
+`compose.config` also reads, for the compose standards' healthcheck suggestion, whether an
+image's overlay2 layer directories (`docker image inspect`'s `GraphDriver.Data`, under
+dockerd's storage) hold a few fixed paths (`bin/sh`, `usr/bin/curl`, `usr/bin/wget`,
+`bin/busybox` and their `/usr` twins): `openat2` beneath each layer with no symlink
+followed, `fstat` and the overlay opaque xattr, existence only. It needs root's read access
+to dockerd's storage and nothing else; no content is read and nothing is written there, and
+no caller names a path.
+
+### 2.3.1 State directory
+
+The same file creates, root 0700, the one directory the helper keeps state in across
+reboots:
+
+```text
+/var/lib/hlctrl-priv
+/var/lib/hlctrl-priv/baseline
+```
+
+`baseline` holds one record per compose project (`<project>.json`, 0600): the out-of-scope
+items an admin run established, which a tenant may keep (the baseline ratchet,
+`docs/decisions/node-privileged-helper.md` §10.11). An admin's `up`, `rebuild` and
+`compose.build` replace the entries of the services they deploy, and `compose.baseline_add`
+(admin only) adds the items the owner approved; a tenant's run only shrinks the record. The helper writes it as root, under the
+project's EX lock, by a temp file renamed over the record. It needs the directory to be
+reached from `/` without a symlink, owned by root and not writable by group or others, and
+refuses every read and write otherwise (`denied`, rule `baseline_dir_untrusted`); it
+creates the directory (and `/var/lib/hlctrl-priv`) at 0700 on its first write when the
+tmpfiles rule has not. It is not on tmpfs and needs no particular filesystem. Nothing else
+reads or writes it; removing a record makes the project's next tenant run seed it again
+from the containers.
+
 ### 2.4 The policy file
 
 `/etc/hlctrl/policy.yaml` (YAML, no anchors or aliases): written by the NixOS module (`services.hlctrl-priv.policy`) or the
 Ansible role (`hlctrl_priv_policy`), never by the helper. It must be a regular file
 (not a symlink) owned by root, not group- or other-writable, at most 1 MiB, in directories
 (`/etc/hlctrl`, `/etc`) that are root-owned, not group/other-writable and not symlinks. Both
-packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`,
-`exec_into_privileged`, `roots`, `fs` allow and block lists and redact rules, `bind`,
-`compose` grants and pull budget, and the optional `update`, `snapshots`, `sanoid` and `btrfs` sections) and the
-rules each field must satisfy are in `node-privileged-helper.md`. Each helper process loads
+packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, `roots`,
+`fs` allow and block lists and redact rules, the compose pull budget, and the optional
+`update`, `snapshots`, `sanoid` and `btrfs` sections) and the rules each field must satisfy
+are in `node-privileged-helper.md`. It holds the node's facts and the floor every caller
+shares, nothing per caller: the compose content rules are compiled into the helper and
+judged by the caller's role (an admin is refused only the floor; a tenant is held to its
+project plus the allowance the server resolved for its grant). The former per-project
+allowlists `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are unknown
+keys: they fail the load, with an error naming where their content goes. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
 
 The helper refuses to serve, answering a root peer with `internal` (reason `policy`) and any
@@ -127,7 +171,7 @@ other peer with `unauthorized`, when:
    symlink, or (for `locks`) not on tmpfs;
 4. a root is `/`, or equals, contains or lies inside `/etc`, `/usr`, `/boot`, `/root`, `/run`,
    `/proc`, `/sys` or `/dev`; or two roots overlap;
-5. any other policy validation fails: an unknown key, an undefined profile, a `peer_uid`
+5. any other policy validation fails: an unknown key (a former allowlist key included), a `peer_uid`
    not in `/etc/passwd`, a root that is not a directory reachable without a symlink.
 
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
@@ -209,7 +253,7 @@ and host check, not an authorization check: a node applies any valid policy that
 branch. Node policy therefore lives in its own repo, `homelab-ctrl-config`, which only the
 human admin writes. The server reads it with a read-only token (`HL_CONFIG_TOKEN`) and
 triggers `policy.sync`, but holds nothing that can push to it, so a compromised server cannot
-widen a node's `roots`, `allow_paths` or `exec_into_privileged` — the boundary is structural
+widen a node's `roots` or `allow_paths` — the boundary is structural
 (which repo a credential is authorized on), not a Gitea path pattern or pre-receive hook.
 The server's other credential, the state token (`HL_STATE_TOKEN`), can push changelog commits
 to `homelab-state`; it **must not be authorized on the config repo** (the server refuses to
@@ -273,8 +317,8 @@ NixOS.
   write access beside `sanoid.conf` for a temporary file that is fsynced and renamed over it
   (owner, group and mode kept); a root-owned, non-group/other-writable `sanoid.defaults.conf`
   in that directory (else `sanoid_defaults_untrusted`); and a private `0700` scratch directory
-  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --take-snapshots --readonly` on the
-  candidate, with sanoid's cache and run directories inside it. The ops serialise on the
+  `/run/hlctrl-priv/sanoid-<id>` in which it runs `sanoid --readonly` (no action flag: configuration
+  parse and check only, no snapshot listing) on the candidate, with sanoid's cache and run directories inside it. The ops serialise on the
   helper lock `.sanoid`. The target dataset must pass `fs.allow_datasets` for `sanoid.set` and
   `sanoid.remove`. NixOS generates sanoid's config, so the ops answer `unavailable`.
   The mutations need sanoid 2.1.0 or newer (`--cache-dir` and `--run-dir` exist from that
@@ -288,8 +332,11 @@ NixOS.
   validation (real directories named `sanoid-<16 hex>` owned by the helper's user, never
   following a symlink).
 - **ZFS** is the primary backend. The helper runs `zfs`/`zpool` as root, so no ZFS delegation
-  is needed. Which datasets it may change is `fs.allow_datasets` minus `fs.block_datasets`
-  in the policy, outside the compiled-in floor.
+  is needed. Which datasets a **tenant** may change is `fs.allow_datasets` minus
+  `fs.block_datasets` in the policy, outside the compiled-in floor. An **admin** may change any
+  dataset outside `fs.block_datasets` and the floor (the controller asks the owner first); a
+  snapshot or a hold, and `sanoid.set`/`sanoid.remove`, still need an `allow_datasets` entry
+  for every caller.
 - **btrfs** is the secondary backend: `filesystem show`, `usage`, `subvolume
   list/show/get-default`, read-only snapshots, and `subvolume create` and `subvolume delete`, all as root. `btrfs filesystem show` needs root to see anything. Which
   subvolumes it may create and delete (and which snapshots it may delete) is the policy's
@@ -389,8 +436,10 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `compose.oneshot` (`homelab_compose_run`) in a new container of a compose service it
   resolved (`docker compose run --rm`). Neither needs a privilege beyond the `docker`
   calls the helper already makes as root. What the command can reach is the container's: in a privileged
-  container that is root on the node. The policy key `exec_into_privileged` (default
-  `true`) decides whether the helper execs into one; with `false` it refuses. The helper
+  container that is root on the node. The caller's role decides whether the helper execs
+  into one: for an admin it does (the server asks the owner first, trigger
+  `exec_privileged`), for a tenant only when its allowance carries
+  `exec_privileged` (otherwise `denied`, rule `exec_into_privileged`). The helper
   judges a container privileged, from `docker inspect`, when it runs in privileged mode,
   with `pid: host` or `network_mode: host`, with an added `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` or `ALL`
   capability, with any mapped device, with any mount of a docker socket or a directory
@@ -408,21 +457,107 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   (a symlink, a special file, a file over 1 MiB, an unreadable one) or a `secrets/` directory
   it cannot list refuses the exec. In a subdirectory such an entry, and anything past the
   depth (16) or file (4096) caps, is skipped with a warning and not scrubbed; a skipped
-  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 4 MiB in all refuse the exec (`limit_exceeded`).
-  It reads no other file for this.
+  `*.env` entry, or a cap hit, only makes `docker.container_detail` withhold every env value. Scrub values past 16 MiB in all refuse the exec (`limit_exceeded`).
+  It reads no other file for this. The same walk, of the op's project (or of every
+  project a filesystem probe of each `projects = true` root finds, for the node-wide set),
+  feeds the scrub of every other op's output: `docker.logs`, `docker.container_detail`,
+  the compose ops, `file.read` and `secret.scrub` (`ops::scrub::Secrets`,
+  `docs/decisions/node-privileged-helper.md` §8.2). No privilege beyond the reads the
+  secret ops already make.
 - `compose.oneshot` runs as `up` does: the helper reads the project's compose files and
   renders them as root under the project's EX lock, the bind and capability checks judge
-  the service, and with `exec_into_privileged: false` the rendered service is judged as
+  the service, and for a tenant without `exec_privileged` the rendered service is judged as
   `docker.exec` judges a container (`ops::compose::refuse_privileged_service`). Its output
   scrub reads the same `secrets/` files as `docker.exec`'s, and takes the values of the
   variables they assign from the rendered service. After a run it killed, the helper
   removes the one-off container by the name it gave it (`docker rm -f`).
+- `docker.networks`, `docker.volumes` and `docker.container_labels` are `docker network
+  ls|inspect`, `docker volume ls|inspect` and `docker ps` with fixed templates, run as root
+  like every other docker call; they need no privilege beyond it. `docker.networks` is the
+  admin's alone, and `docker.container_labels` reads a closed set of five labels, never a
+  container's other labels or env.
+- `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
+  dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
+  as `proc.mount_holders` does) to refuse a tree in real use: an open cwd, root or
+  executable on it, a namespace mount the host's unmount does not remove, or an overlay.
+- `host.ref_scan` reads, as root and for the admin only, files in a fixed set of places
+  outside every policy root: `/etc/systemd/system`, `/usr/local/lib/systemd/system`, the
+  files their units name in `Exec*=` and `EnvironmentFile=`, `/etc/systemd/network`,
+  `/etc/crontab`, `/etc/cron.d`, `/var/spool/cron/crontabs`, `/usr/local/{bin,sbin}`, the
+  policy's `sanoid.conf` and `/etc/ssh/authorized_keys.d`, and `/nix/store` where a symlink
+  there leads. It returns only the lines that name a requested path or address, scrubbed;
+  the floor's and the path policy's read refusals (the helper's own credentials among them)
+  keep a file unread. No privilege beyond root's read.
+- `compose.drift` runs `docker compose config --hash` and `docker ps` as the other compose
+  reads do; `secret.dir_ensure` creates a project's `secrets/` as `secret.set` does before
+  its first write.
+- `docker.network_remove` is `docker network rm -- <id>` of a network the helper resolved
+  from `docker network ls`, run as root like the other docker calls, under the labelled
+  project's lock; nothing beyond that privilege. Docker's own networks and any network with
+  a container attached are refused.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from
   `getrandom`. Both run with the root the other secret ops already have (reading and
   writing beneath a policy root through the resolved fds, the floor's write-only rule
   applied), and need no other privilege. The value read never leaves the helper.
+- `secret.list` reads, as root, each regular file directly in a project's `secrets/` (at
+  most 1 MiB each) to report its kind and value lengths, and stats every entry; nothing
+  read leaves the helper. `secret.delete` unlinks one secret file, or rewrites one env
+  file in place without a key's line, through the resolved fds, under the project lock;
+  it refuses a symlink, a directory and a hardlinked file, so it never removes a name
+  another path shares. Both need only the root the other secret ops have; a tenant is
+  confined to its projects.
+- The file ops judge a private key by its content, for every caller role: `file.read`,
+  and the `file.write`, `file.remove` (with a read token) and `file.rename` that could
+  disclose a file's hash or move it, read the file as root through the resolved fd (at
+  most 1 MiB, the largest file any op returns whole) and refuse one holding a PEM
+  private-key block (`secret_content`). `file.write` and `file.remove` read the content
+  they compare against anyway; `file.rename` reads its source for the sniff, under the
+  project lock, and nothing else. No privilege beyond the file ops' own is needed.
+- The path ops (`path.*`, `dir.*`, `file.*`) read as root, so the caller's role decides
+  what they may read inside the policy roots (`hlctrl_priv::floor::refuses`). A tenant reads
+  only what `fs.allow_paths` admits, never inside a snapshot directory (`.zfs`,
+  `.snapshots`) or dockerd's `docker/system` tree. An admin reads anywhere inside the
+  roots outside `fs.block_paths`, snapshot directories and `docker/system` included:
+  reading a ZFS snapshot through `.zfs/snapshot` or dockerd's layer store needs no
+  privilege beyond the root the helper already has, and changes nothing. Writes there are
+  refused for every caller (a `mkdir` or `rmdir` under `.zfs/snapshot` creates or destroys a
+  snapshot), and so is every op on `/run/secrets` and every read of secret content
+  (`secret_dir`, `secret_name`, `secret_content`). A tenant never changes a policy root
+  itself (`root_itself`); an admin may set its owner, group or mode, and no op creates,
+  renames or removes one. A tenant's write needs an `fs.allow_paths` entry; an admin's
+  does not (`hlctrl_priv::guard::RuleSet::evaluate_admin`): beneath a root the entries
+  leave out (a `projects: false` data root, say) it is refused only by `fs.block_paths`,
+  the compiled-in blocks, the floor and the project rules, and the server asks the user
+  before it (trigger `write_unlisted_path`). No privilege beyond the root the helper
+  already has is involved: the entry scopes what the server lets through unasked.
+- The path ops also take an absolute path outside the roots, from an admin only (a
+  tenant's is `denied`, rule `abs_path`): host files such as `/etc/nginx/nginx.conf`. The
+  helper resolves it beneath `/` with the same `openat2(RESOLVE_BENEATH |
+  RESOLVE_NO_SYMLINKS | RESOLVE_NO_MAGICLINKS)` lookup as a root's, so it follows no
+  symlink and changes no hardlinked or set-id file, and it needs no privilege beyond the
+  root it already runs as. A read needs no `fs.allow_paths` entry; a write is refused by
+  `fs.block_paths`, the compiled-in blocks and the floor, and the server asks the user
+  before it (trigger `write_unlisted_path`). Every op under `/proc`, `/sys` and `/dev` is
+  refused for every caller (`pseudo_fs`): a read there can have side effects or block. A
+  path inside a root sent this way is judged as that root's path.
+- The helper's own files are floor for every caller, approved or not (`helper_integrity`):
+  the helper's binary (its resolved `/proc/self/exe` path and the packaged
+  `/usr/local/libexec/hlctrl-priv`) and the directory it is installed in (which holds the
+  `helper.update` staging files); the policy file and its directory (`/etc/hlctrl/policy.yaml`
+  and the loaded `HLCTRL_POLICY_PATH`), which carries the `update.public_key`; the config
+  clone (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`, and its `.bootstrap`
+  sibling); `/var/lib/hlctrl-priv` (baseline store) and `/run/hlctrl-priv` (locks); the socket,
+  the units and their drop-in directory, the tmpfiles entry, the sysctl file and the sshd
+  drop-in the packaging installs; the `hlctrl` login's `/etc/ssh/authorized_keys.d/hlctrl`; and
+  the credentials the helper fetches with (`/root/.config/hlctrl/registry-token`,
+  `/root/.config/git/credentials-hlctrl-config`).
+  No mutating op changes them, nor a directory above them (renaming or re-owning it would
+  move them); an admin still reads them, except the two credentials. They change through
+  the config repo (`policy.sync`), `helper.update` and the node's own provisioning. The
+  rule is judged on the path the resolver reached, so a root that happens to cover one of
+  them does not lift it.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
 and its grants, where a node still has them, are not part of the ctrl surface and this
@@ -435,7 +570,7 @@ document does not specify them.
 neither every enabled node is addressed. `--status` reads each helper's version (fetched
 now), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
-`update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` runs `helper.update` on each node
+`update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` (no confirmation; `--yes` is accepted and ignored) runs `helper.update` on each node
 whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have
 an `update` section, downloads and installs as in §2.1 (Debian) or starts the upgrade unit
 (NixOS), waits up to 20 minutes for a started update, writes the changelog entry of each
@@ -492,6 +627,3 @@ op that differs, marking the ones the client refuses (`nfsd.clients (params; ref
 refused op does not affect the exit status. Whether a listed op succeeds on the node is not
 checked. The Ansible role asserts the sshd keywords with
 `sshd -T` at install time.
-
-`hlctrl policy audit` drafts the `bind` section of a node's policy from what its projects
-mount; see `TOOLS.md` and `node-privileged-helper.md`.

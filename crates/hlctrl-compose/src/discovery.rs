@@ -8,6 +8,7 @@
 //! root-relative paths; the node's policy (`meta.policy_get`) turns them into
 //! the absolute paths the controller shows.
 
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::error::{HlError, Result};
 use hlctrl_core::node_policy::NodePolicy;
 use hlctrl_core::priv_client::StreamBuffers;
@@ -149,6 +150,7 @@ pub async fn fetch_compose_yaml(
     runner: &dyn SshRunner,
     ssh_host: &str,
     ssh_user: &str,
+    caller: CallerRole,
     project: &str,
 ) -> Result<String> {
     let project = ProjectName::parse(project).map_err(|e| HlError::InvalidInput {
@@ -156,13 +158,16 @@ pub async fn fetch_compose_yaml(
     })?;
     let client = runner.priv_client(ssh_host, ssh_user);
     let located = client
-        .call::<ComposeLocate>(&ProjectParams { project })
+        .call::<ComposeLocate>(&ProjectParams {
+            project: project.clone(),
+        })
         .await?;
     let Some(primary) = located.files.first() else {
         return Ok(String::new());
     };
     let params = FileReadParams {
-        path: file_ref(&located.dir, primary)?,
+        role: caller.role_for([&project]),
+        path: file_ref(&located.dir, primary)?.into(),
         max_bytes: MaxBytes::parse(COMPOSE_FILE_MAX_BYTES).map_err(|e| HlError::InvalidInput {
             message: e.to_string(),
         })?,
@@ -383,9 +388,15 @@ mod tests {
                 from: ProjectSource::Probe,
             })
         });
-        let yaml = fetch_compose_yaml(&h, "box4.lan", "deploy", "web")
-            .await
-            .unwrap();
+        let yaml = fetch_compose_yaml(
+            &h,
+            "box4.lan",
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+            "web",
+        )
+        .await
+        .unwrap();
         // Byte for byte, and the first file, not `other.yaml`: the trailing
         // space and newline are the file's.
         assert_eq!(yaml, YAML);
@@ -395,18 +406,30 @@ mod tests {
     async fn an_unknown_project_is_the_helpers_not_found() {
         let h = FakeHelper::new();
         h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
-        let err = fetch_compose_yaml(&h, "box4.lan", "deploy", "web")
-            .await
-            .unwrap_err();
+        let err = fetch_compose_yaml(
+            &h,
+            "box4.lan",
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+            "web",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::NotFound { .. }), "{err:?}");
     }
 
     #[tokio::test]
     async fn a_project_outside_the_grammar_is_refused_before_any_call() {
         let h = FakeHelper::new();
-        let err = fetch_compose_yaml(&h, "box4.lan", "deploy", "My App")
-            .await
-            .unwrap_err();
+        let err = fetch_compose_yaml(
+            &h,
+            "box4.lan",
+            "deploy",
+            hlctrl_core::caller::CallerRole::Admin,
+            "My App",
+        )
+        .await
+        .unwrap_err();
         assert!(matches!(err, HlError::InvalidInput { .. }), "{err:?}");
         assert!(h.calls().is_empty());
     }

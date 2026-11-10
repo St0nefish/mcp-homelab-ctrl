@@ -9,9 +9,10 @@ use serde::{Deserialize, Serialize};
 use super::frame::limits;
 use super::method::Method;
 use super::ops::Op;
+use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
 use super::types::{
-    Account, Expect, Kind, ModeBits, Mutated, NameError, PathRef, ProjectName, RelPath,
+    Account, Expect, FsPathRef, Kind, ModeBits, Mutated, NameError, ProjectName, RelPath,
     RemoveExpect, SecretName, Stat,
 };
 use crate::env::EnvKey;
@@ -100,7 +101,9 @@ pub struct PathResolve;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathResolveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -128,7 +131,9 @@ pub struct PathStat;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct PathStatParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for PathStat {
@@ -158,11 +163,13 @@ pub enum ListOnly {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirListParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default)]
     pub depth: ListDepth,
     #[serde(default)]
     pub only: ListOnly,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// One listing entry. `uid`, `gid`, `owner`, `group`, `mode`, `nlink` and
@@ -224,7 +231,7 @@ pub struct DirCreate;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirCreateParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -235,6 +242,8 @@ pub struct DirCreateParams {
     /// explicit attributes apply to the last only.
     #[serde(default)]
     pub parents: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +269,9 @@ pub struct DirRemove;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct DirRemoveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for DirRemove {
@@ -280,17 +291,32 @@ pub struct FileRead;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileReadParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub max_bytes: MaxBytes,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct FileReadResult {
     pub stat: Stat,
-    /// Of the whole file.
+    /// Of the content sent: the whole file, or its scrubbed form when
+    /// `redactions` is not 0 (never the real file's hash then).
     pub sha256: Sha256Hex,
+    /// Bytes sent.
     pub size: u64,
+    /// How many secret values (§8.2, the file-read view) were replaced by
+    /// `<redacted>`. A read that replaced any is no base for a write.
+    /// Omitted when 0.
+    #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
+    pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): the path is outside every
+    /// project, and a project or an entry of the node-wide set could not be
+    /// read and was skipped (logged on the node). A value it held may be in
+    /// the content in clear. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 impl Op for FileRead {
@@ -306,7 +332,7 @@ pub struct FileWrite;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileWriteParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub expect: Expect,
     /// Create only; refused (`schema`) with `expect.sha256`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -316,6 +342,8 @@ pub struct FileWriteParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
     pub content: StreamIn,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -345,13 +373,15 @@ pub struct FileAttrs;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileAttrsParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileAttrs {
@@ -367,8 +397,10 @@ pub struct FileRemove;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRemoveParams {
-    pub path: PathRef,
+    pub path: FsPathRef,
     pub expect: RemoveExpect,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileRemove {
@@ -384,8 +416,10 @@ pub struct FileRename;
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(deny_unknown_fields)]
 pub struct FileRenameParams {
-    pub from: PathRef,
-    pub to: PathRef,
+    pub from: FsPathRef,
+    pub to: FsPathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for FileRename {
@@ -417,6 +451,8 @@ pub struct SecretSetParams {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub mode: Option<ModeBits>,
     pub content: StreamIn,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -449,6 +485,8 @@ pub struct SecretEnvKeysParams {
     pub project: ProjectName,
     /// Must end `.env`.
     pub name: SecretName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -480,6 +518,8 @@ pub struct SecretEnvSetParams {
     pub owner: Option<Account>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub group: Option<Account>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -572,6 +612,8 @@ pub struct SecretGenerateParams {
     /// `exists`.
     #[serde(default)]
     pub replace: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for SecretGenerate {
@@ -595,12 +637,215 @@ pub struct SecretCopyParams {
     /// `exists`.
     #[serde(default)]
     pub replace: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl Op for SecretCopy {
     const METHOD: Method = Method::SecretCopy;
     type Params = SecretCopyParams;
     type Result = SecretPutResult;
+}
+
+/// `secret.list`: what a project's `secrets/` directory holds, as metadata.
+/// No value, no digest and no fingerprint of one ever leaves: each file's
+/// content is read inside the helper only to tell its kind and, for an env
+/// file, its keys and their values' lengths.
+pub struct SecretList;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretListParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// What a `secrets/` entry is, judged by the helper.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum SecretKind {
+    /// A regular file whose name ends `.env`: `KEY=value` lines.
+    Env,
+    /// Any other regular file: one value, delivered whole.
+    File,
+    /// A regular file, not an env file, holding a private key: by content
+    /// (`floor::holds_private_key`), or by a key file's name
+    /// (`floor::is_key_file_name`) for the formats no sniff reads.
+    PrivateKey,
+    /// Not a regular file (a directory, a symlink, a special file), or a
+    /// regular file the helper cannot read whole (hardlinked, or over 1 MiB).
+    Other,
+}
+
+/// One key an env secret assigns, with its value's length.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretKeyLen {
+    pub key: String,
+    /// Bytes of the value as written, less one pair of enclosing quotes
+    /// (`env::EnvValueLen`); `None` for a value spanning several lines.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<u64>,
+}
+
+/// One entry of a project's `secrets/` directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretInfo {
+    pub name: String,
+    pub kind: SecretKind,
+    pub size: u64,
+    pub mtime_ns: i128,
+    pub uid: u32,
+    pub gid: u32,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub owner: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub group: Option<String>,
+    /// Including the `0o7000` bits.
+    pub mode: u32,
+    /// For a `file` or `private_key`: the content's length in bytes less one
+    /// trailing line ending (`line::strip_line_ending_bytes`), which is what
+    /// a reader of `/run/secrets/<name>` that drops a final newline sees.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub value_len: Option<u64>,
+    /// For an `env` file: its assignments, in file order.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys: Option<Vec<SecretKeyLen>>,
+    /// For an `env` file whose keys could not be listed: why. Line numbers
+    /// and key names only, never content.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub keys_error: Option<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretListResult {
+    /// Sorted by name. Empty when the project has no `secrets/` directory.
+    pub entries: Vec<SecretInfo>,
+}
+
+impl Op for SecretList {
+    const METHOD: Method = Method::SecretList;
+    type Params = SecretListParams;
+    type Result = SecretListResult;
+}
+
+/// `secret.delete`: remove a whole secret file, or one key's assignment from
+/// an env secret. A separate op from every read: the verb decides that it
+/// destroys.
+pub struct SecretDelete;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretDeleteParams {
+    pub project: ProjectName,
+    pub name: SecretName,
+    /// Remove only this key's assignment from the env file `name` (which
+    /// must then end `.env`). Without it the whole file is unlinked.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub key: Option<EnvKey>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+impl Op for SecretDelete {
+    const METHOD: Method = Method::SecretDelete;
+    type Params = SecretDeleteParams;
+    /// `after` is `None` when the whole file was removed, and the env file's
+    /// stat when one key was.
+    type Result = Mutated;
+}
+
+/// `secret.dir_ensure`: create a project's `secrets/` directory (0700, the
+/// project directory's owner and group) when it is missing; idempotent. A
+/// tenant only for its own projects.
+pub struct SecretDirEnsure;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretDirEnsureParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretDirEnsureResult {
+    /// The directory's absolute path.
+    pub path: String,
+    /// Whether this call created it.
+    pub created: bool,
+}
+
+impl Op for SecretDirEnsure {
+    const METHOD: Method = Method::SecretDirEnsure;
+    type Params = SecretDirEnsureParams;
+    type Result = SecretDirEnsureResult;
+}
+
+/// `secret.scrub`: lines the controller read elsewhere (Loki history, which
+/// never passes through a helper op) scrubbed of the secret values this node
+/// holds, so the values never leave it. With `project`, that project's set;
+/// without, the node-wide set (every probed project's), which only an admin
+/// may ask for. A failure is the caller's to treat as "no lines": the op
+/// never answers with lines it could not scrub.
+pub struct SecretScrub;
+
+/// The most lines one `secret.scrub` takes.
+pub const SECRET_SCRUB_LINES_MAX: usize = 50_000;
+
+/// The most bytes of line text one `secret.scrub` takes, all lines together.
+/// The request line's own cap is above it; the controller splits a longer
+/// read into several calls.
+pub const SECRET_SCRUB_BYTES_MAX: usize = 1024 * 1024;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct SecretScrubParams {
+    /// The project whose secrets apply; absent for the node-wide set.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectName>,
+    /// The container the lines came from: its set (its project's, and what
+    /// it gets from another directory's `secrets/`); when it no longer
+    /// exists, `project`'s, and the result is `scrub_incomplete`. Its
+    /// project must be `project` when both are given.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub container: Option<super::docker_ops::ContainerRef>,
+    /// At most [`SECRET_SCRUB_LINES_MAX`] lines and
+    /// [`SECRET_SCRUB_BYTES_MAX`] bytes.
+    pub lines: Vec<String>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct SecretScrubResult {
+    /// The lines in the same order, each value replaced by `<redacted>`.
+    pub lines: Vec<String>,
+    /// How many values were replaced. Omitted when 0.
+    #[serde(default, skip_serializing_if = "super::docker_ops::is_zero")]
+    pub redactions: u32,
+    /// The set was incomplete: a project or an entry the node-wide set or a
+    /// delivered value needed could not be read and was skipped (logged on
+    /// the node), or the container is gone. A value it held may be in the
+    /// lines in clear. Omitted when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
+}
+
+impl Op for SecretScrub {
+    const METHOD: Method = Method::SecretScrub;
+    type Params = SecretScrubParams;
+    type Result = SecretScrubResult;
 }
 
 #[cfg(test)]
@@ -626,18 +871,22 @@ mod tests {
 
     #[test]
     fn dir_list_defaults_and_bounds() {
-        let p: DirListParams = params(json!({"path": {"root": "docker", "rel": "app"}})).unwrap();
+        let p: DirListParams =
+            params(json!({"path": {"root": "docker", "rel": "app"}, "role": "admin"})).unwrap();
         assert_eq!(p.depth.get(), 1);
         assert_eq!(p.only, ListOnly::Any);
         // A newtype's own refusal is `schema`; serde does not name the member
         // for a `try_from` failure, so the message carries what was refused.
-        let e =
-            params::<DirListParams>(json!({"path": {"root": "docker", "rel": "app"}, "depth": 9}))
-                .unwrap_err();
+        let e = params::<DirListParams>(
+            json!({"path": {"root": "docker", "rel": "app"}, "depth": 9, "role": "admin"}),
+        )
+        .unwrap_err();
         assert_eq!(e.kind, crate::proto::ErrorKind::Schema);
         assert!(e.message.contains("invalid depth"), "{e}");
-        let e = params::<DirListParams>(json!({"path": {"root": "docker", "rel": "/app"}}))
-            .unwrap_err();
+        let e = params::<DirListParams>(
+            json!({"path": {"root": "docker", "rel": "/app"}, "role": "admin"}),
+        )
+        .unwrap_err();
         assert!(e.message.contains("invalid rel path"), "{e}");
     }
 
@@ -648,6 +897,7 @@ mod tests {
             "path": {"root": "docker", "rel": "app/x"},
             "expect": {"absent": true},
             "content": decl,
+            "role": "admin",
         }))
         .unwrap();
         assert_eq!(FileWrite::input_stream(&p), Some(&decl));

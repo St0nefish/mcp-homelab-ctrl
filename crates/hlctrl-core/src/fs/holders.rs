@@ -208,42 +208,6 @@ pub struct HolderScan {
     pub truncated: bool,
 }
 
-/// Does the host's unmount remove `m`? It is assumed to when the mount is a
-/// slave (`master:N`), or a peer of one of the host's own mounts of the
-/// dataset: at that mount's mount point and root, with its parent mount in the
-/// same `shared:N` group as the host mount's parent and at the same mount
-/// point and root. The kernel propagates an unmount through the parent's peer
-/// group at the mountpoint dentry, so a mount in the host mount's own group
-/// whose parent is elsewhere (a bind made inside the namespace from the peer
-/// copy, or `-v /tank/app:/tank/app:rshared`), or whose parent copy is a bind
-/// of another subtree, stays. A private mount, a shared mount of another place
-/// or parent, one with any piece not reported, a host peer missing any piece,
-/// and any shared mount when the host's peers are not known (`None`) are
-/// independent.
-fn follows_host(m: &wire::MountPropagation, host_peers: Option<&[wire::HostPeer]>) -> bool {
-    if m.master.is_some() {
-        return true;
-    }
-    let (Some(_), Some(mp), Some(root), Some(pg), Some(pmp), Some(proot), Some(peers)) = (
-        m.shared,
-        &m.mount_point,
-        &m.root,
-        m.parent_shared,
-        &m.parent_mount_point,
-        &m.parent_root,
-        host_peers,
-    ) else {
-        return false;
-    };
-    peers.iter().any(|h| {
-        &h.mount_point == mp
-            && &h.root == root
-            && h.parent_shared == Some(pg)
-            && h.parent_mount_point.as_ref() == Some(pmp)
-            && h.parent_root.as_ref() == Some(proot)
-    })
-}
-
 impl HolderScan {
     /// Fold the helper's per-process rows into one holder per namespace, in
     /// namespace order.
@@ -256,12 +220,7 @@ impl HolderScan {
             .into_iter()
             .filter_map(|(ns, mut procs)| {
                 procs.sort_by_key(|p| p.pid);
-                let is_open = |p: &wire::MountHolder| {
-                    p.refs
-                        .iter()
-                        .any(|r| matches!(r, HolderRef::Cwd | HolderRef::Root | HolderRef::Exe))
-                };
-                let open = procs.iter().find(|p| is_open(p));
+                let open = procs.iter().find(|p| p.open_reference());
                 let rep = open.or(procs.first())?;
                 let container = procs.iter().find_map(|p| {
                     p.container.as_ref().map(|c| ContainerRef {
@@ -283,12 +242,11 @@ impl HolderScan {
                     .first()
                     .map(|p| p.mounts.clone())
                     .unwrap_or_default();
-                let independent_mount = mount_rows.iter().any(|p| {
-                    p.mounts.is_empty()
-                        || p.mounts
-                            .iter()
-                            .any(|m| !follows_host(m, r.host_peers.as_deref()))
-                });
+                // The rule is the helper's own (`MountHolder::independent_mount`),
+                // so `zfs.rename`'s check and this preflight cannot disagree.
+                let independent_mount = mount_rows
+                    .iter()
+                    .any(|p| p.independent_mount(r.host_peers.as_deref()));
                 Some(MountHolder {
                     class,
                     pid: rep.pid,

@@ -23,6 +23,7 @@
 use crate::files::redact::RedactSpec;
 use crate::fs::error::FsError;
 use crate::fs::path::{DatasetName, NormPath};
+use hlctrl_priv::proto::role::CallerKind;
 
 pub use hlctrl_priv::guard::{
     ALWAYS_BLOCKED, CaseFold, Decision, DenialEffect, DenyReason, DenySource, HardBlock,
@@ -95,12 +96,22 @@ impl PathGuard {
         Self::default()
     }
 
-    /// The redaction that applies to `path`, first configured match wins.
+    /// The redaction that applies to `path`, first configured match wins. A
+    /// path inside a snapshot directory also takes the redaction of a live
+    /// path it may be a copy of (`hlctrl_priv::floor::snapshot_live_paths`):
+    /// an admin reading `.zfs/snapshot/<s>/x` sees `x` masked as it is.
     pub fn redaction_for(&self, path: &NormPath) -> Option<&RedactSpec> {
-        self.redactions
-            .iter()
-            .find(|(pattern, _)| pattern.matches(Target::Path(path), CaseFold::Insensitive))
-            .map(|(_, spec)| spec)
+        let find = |p: &NormPath| {
+            self.redactions
+                .iter()
+                .find(|(pattern, _)| pattern.matches(Target::Path(p), CaseFold::Insensitive))
+                .map(|(_, spec)| spec)
+        };
+        find(path).or_else(|| {
+            hlctrl_priv::floor::snapshot_live_paths(path)
+                .iter()
+                .find_map(find)
+        })
     }
 
     /// Start building a configured guard.
@@ -114,10 +125,55 @@ impl PathGuard {
         self.rules.evaluate(target, op)
     }
 
+    /// [`evaluate`](Self::evaluate) for a caller of kind `caller`, as the
+    /// helper judges it: an admin's op is [`RuleSet::evaluate_admin`] (no
+    /// allow entry needed, every block binding a mutation; a read spared the
+    /// `docker/system` hard block, and a snapshot copy held to the blocks on
+    /// its live path); a tenant's is [`evaluate`](Self::evaluate).
+    ///
+    /// An admin's mutation of a path [`lists`](Self::lists) is false for is
+    /// admitted here, and asks approval at the server (`write_unlisted_path`).
+    pub fn evaluate_for(&self, target: Target<'_>, op: Operation, caller: CallerKind) -> Decision {
+        match caller {
+            CallerKind::Admin => self.rules.evaluate_admin(target, op),
+            CallerKind::Tenant => self.evaluate(target, op),
+        }
+    }
+
+    /// Whether an `fs.allow_paths` entry covers `target`
+    /// ([`RuleSet::lists`]). An admin's mutation of a target no entry covers,
+    /// in a root or outside them, asks approval (`write_unlisted_path`).
+    pub fn lists(&self, target: Target<'_>) -> bool {
+        self.rules.lists(target)
+    }
     /// [`evaluate`](Self::evaluate) with [`Operation::denial_effect`] applied.
     /// This is the entry point callers should use.
     pub fn apply(&self, target: Target<'_>, op: Operation) -> Outcome {
-        match self.evaluate(target, op) {
+        Self::outcome(self.evaluate(target, op), op)
+    }
+
+    /// [`apply`](Self::apply) for a caller of kind `caller`
+    /// ([`evaluate_for`](Self::evaluate_for)): an admin's mutation needs no
+    /// allow entry. A dataset mutation of an admin's that no
+    /// `fs.allow_datasets` entry covers is admitted here and asks at the
+    /// server (an `always` tool, or `write_unlisted_dataset`).
+    pub fn apply_for(&self, target: Target<'_>, op: Operation, caller: CallerKind) -> Outcome {
+        Self::outcome(self.evaluate_for(target, op, caller), op)
+    }
+
+    /// [`permits`](Self::permits) for a caller of kind `caller`
+    /// ([`apply_for`](Self::apply_for)).
+    pub fn permits_for(
+        &self,
+        target: Target<'_>,
+        op: Operation,
+        caller: CallerKind,
+    ) -> Result<bool, FsError> {
+        self.apply_for(target, op, caller).into_result()
+    }
+
+    fn outcome(decision: Decision, op: Operation) -> Outcome {
+        match decision {
             Decision::Allow => Outcome::Allowed,
             Decision::Deny(reason) => match op.denial_effect() {
                 DenialEffect::Skip => Outcome::Skipped(reason),

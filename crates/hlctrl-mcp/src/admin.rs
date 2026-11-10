@@ -3,11 +3,11 @@
 //! (`homelab_audit_list`). A grant has an expiry or none; one without lasts
 //! until it is revoked, and `homelab_grant_extend` refuses it (`no_expiry`).
 //!
-//! Each is served only to an operator principal holding
-//! [`GRANT_SCOPE`](crate::principal::GRANT_SCOPE), and only when the state
-//! directory is configured: `call_tool` refuses everyone else before the tool
-//! runs, and each handler checks the scope again itself. Their bodies live
-//! here; `main.rs` registers them.
+//! Each is served only to an operator signed in with OAuth
+//! ([`crate::principal::Principal::is_oauth_operator`]; the static token is
+//! refused), and only when the state directory is configured: `call_tool`
+//! refuses everyone else before the tool runs, and each handler checks again
+//! itself (`admin_caller`). Their bodies live here; `main.rs` registers them.
 //!
 //! No tool returns token material except `homelab_grant_create`, which
 //! returns the new grant's token exactly once.
@@ -23,6 +23,7 @@
 //! grant's live MCP sessions are sent `notifications/tools/list_changed`
 //! (`sessions.rs`); the answer says how many took it (`sessions_notified`).
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 
 use chrono::{DateTime, Duration, Utc};
@@ -32,8 +33,12 @@ use hlctrl_core::fs::model::Backend;
 use hlctrl_core::fs::path::DatasetName;
 use hlctrl_core::fs::resolve;
 use hlctrl_core::inventory::{Inventory, NodeEntry};
+use hlctrl_core::node_policy::NodePolicy;
 use hlctrl_core::priv_client::proto::docker_ops::{ContainerName, PsFilter};
 use hlctrl_core::priv_client::proto::types::ProjectName;
+use hlctrl_priv::path::NormPath;
+use hlctrl_priv::policy::Root;
+use hlctrl_priv::proto::role::BindGrant;
 use rmcp::schemars;
 use serde::Deserialize;
 use serde_json::{Value, json};
@@ -44,7 +49,7 @@ use crate::grants::{
     self, Grant, GrantError, GrantId, GrantLabel, GrantPatch, GrantSpec, GrantStatus, GrantStore,
     InvalidGrant, NewGrant, SpecHash, SpecRefusal, Target,
 };
-use crate::principal::{self, GRANT_SCOPE, Principal};
+use crate::principal::{self, Principal};
 use crate::{HomelabServer, err_json};
 
 /// Longest lifetime a grant may be created with, or extended to from now.
@@ -72,7 +77,18 @@ pub struct GrantCreateParams {
     /// "pool3/test/devbox-a"}`: that dataset and its descendants), node,
     /// global. `docker.exec` takes a container, project or root target
     /// only, never a node; `compose.oneshot` a project or root target only.
-    /// Every name is exact and must exist now.
+    /// Every name is exact and must exist now, except a project target that
+    /// names its `root` (`{"type": "project", "node": "box4", "project":
+    /// "newapp", "root": "docker"}`): the project need not exist yet, the
+    /// root must be a projects root. A project, root, container or node
+    /// rule may carry `compose`, what a tenant may use outside its projects
+    /// in the compose content of a project the rule covers, whatever ops it
+    /// lists (`{"services": ["web"], "networks": ["net-media"], "binds":
+    /// [{"source": "/mnt/media", "mode": "ro"}]}`; the fields are
+    /// homelab_grant_schema's `compose_fields`, no wildcards); a `binds`
+    /// source at or above a projects root needs `secret_mounts: true`. A
+    /// rule listing `docker.exec` or `compose.oneshot` may set
+    /// `exec_privileged: true` to reach a privileged container.
     pub spec: serde_json::Map<String, Value>,
     /// Lifetime in minutes, 1 to 10080 (7 days). Give exactly one of
     /// `ttl_minutes` and `no_expiry: true`.
@@ -98,7 +114,10 @@ pub struct GrantUpdateParams {
     /// A change to the stored spec, applied by the server: `{"remove_rules":
     /// [target], "add_rules": [{"ops": [...], "target": {...}}],
     /// "remove_approval": [tool], "set_approval": {tool: "required" |
-    /// "not_required"}}`, every field optional, applied in that order.
+    /// "not_required"}}`, every field optional, applied in that order. An
+    /// added rule on a target a rule already names joins it: its `compose`
+    /// allowance is unioned in and `exec_privileged` OR-ed (an allowance
+    /// item is removed by removing the rule and adding it again).
     /// Removing a target no rule names, or an override the spec does not
     /// set, is refused. The patched spec is checked as a whole spec. Give
     /// exactly one of `spec` and `patch`.
@@ -399,13 +418,14 @@ fn lifetime(ttl_minutes: Option<u32>, no_expiry: bool) -> Result<Option<Duration
 // ---------------------------------------------------------------------------
 
 impl HomelabServer {
-    /// The caller, when it is an operator holding [`GRANT_SCOPE`].
+    /// The caller, when it is an operator signed in with OAuth
+    /// ([`Principal::is_oauth_operator`]).
     fn admin_caller() -> Result<Principal, Value> {
         let p = Self::caller().map_err(|e| err_json(&e))?;
-        if !p.has_scope(GRANT_SCOPE) {
-            return Err(err_json(&HlError::denied(format!(
-                "administration tools need an operator OAuth token with scope {GRANT_SCOPE}"
-            ))));
+        if !p.is_oauth_operator() {
+            return Err(err_json(&HlError::denied(
+                "administration tools need an operator signed in with OAuth",
+            )));
         }
         Ok(p)
     }
@@ -435,90 +455,186 @@ impl HomelabServer {
     /// the project of a path rule, and the dataset a dataset rule is scoped
     /// to (listed by its ZFS node's helper under exactly that name). A path
     /// itself is not checked: it is matched against what each call resolves.
-    async fn verify_grant_targets(&self, spec: &GrantSpec) -> Result<(), HlError> {
-        let inv = self.load_inventory().await?;
-        for rule in spec.rules() {
-            match &rule.target {
-                Target::Global {} => {}
-                Target::Node { node } => {
-                    known_node(&inv, node.as_str())?;
-                }
-                Target::Project { node, project } => {
-                    self.project_exists(&inv, node.as_str(), project.as_str())
-                        .await?;
-                }
-                Target::Root { node, root } => {
-                    let entry = helper_node(&inv, node.as_str(), "root")?;
-                    let policy = self
-                        .runner
-                        .priv_client(&entry.ssh_host, &self.cfg.deploy_user)
-                        .policy()
-                        .await?;
-                    match policy.roots().get(root.root_name()) {
-                        None => {
-                            return Err(HlError::not_found(format!(
-                                "policy root '{root}' not found on node {node}"
-                            )));
-                        }
-                        Some(r) if !r.projects => {
-                            return Err(HlError::InvalidInput {
-                                message: format!(
-                                    "policy root '{root}' on node {node} is not a projects root \
-                                     (projects: true); a root rule needs one"
-                                ),
-                            });
-                        }
-                        Some(_) => {}
-                    }
-                }
-                Target::Container { node, container } => {
-                    let entry = helper_node(&inv, node.as_str(), "container")?;
-                    let name = ContainerName::parse(container.as_str()).map_err(|e| {
-                        HlError::InvalidInput {
-                            message: format!("container '{container}': {e}"),
-                        }
-                    })?;
-                    let rows = discovery::ps_on_node(
-                        self.runner.as_ref(),
-                        &entry.ssh_host,
-                        &self.cfg.deploy_user,
-                        PsFilter::Name(name),
-                        true,
-                    )
-                    .await?;
-                    if !rows.iter().any(|r| r.name == container.as_str()) {
-                        return Err(HlError::not_found(format!(
-                            "container '{container}' not found on node {node}"
-                        )));
-                    }
-                }
-                Target::Dataset { node, prefix } => {
-                    let entry = helper_node(&inv, node.as_str(), "dataset")?;
-                    if resolve::backend_for_node(entry) != Some(Backend::Zfs) {
-                        return Err(HlError::InvalidInput {
-                            message: format!(
-                                "node {node} is not a ZFS node; a dataset rule needs one"
-                            ),
-                        });
-                    }
-                    let name =
-                        DatasetName::parse(prefix.as_str()).map_err(|e| HlError::InvalidInput {
-                            message: format!("dataset prefix '{prefix}': {e}"),
-                        })?;
-                    let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user)
-                        .await?;
-                    resolve::lookup_dataset(&mgr, node.as_str(), &name).await?;
-                }
-                Target::Path { node, project, .. } => match project {
-                    Some(project) => {
-                        self.project_exists(&inv, node.as_str(), project.as_str())
-                            .await?;
-                    }
-                    None => {
-                        known_node(&inv, node.as_str())?;
-                    }
-                },
+    ///
+    /// A project rule naming a `root` need not exist: its root is checked
+    /// as a root rule's, and a project of that name the node's helper finds
+    /// in another root is refused (the rule names the wrong root).
+    ///
+    /// R9: a rule whose `compose` allowance admits a bind source equal to or
+    /// above a `projects: true` root of its node (compared lexically) is
+    /// refused unless the allowance sets `secret_mounts`
+    /// ([`InvalidGrant::SecretMountsRequired`]): such a bind reaches every
+    /// project's secrets.
+    async fn verify_grant_targets(&self, spec: &GrantSpec) -> Result<(), Value> {
+        let inv = self.load_inventory().await.map_err(|e| err_json(&e))?;
+        let mut policies: BTreeMap<String, Arc<NodePolicy>> = BTreeMap::new();
+        for (index, rule) in spec.rules().iter().enumerate() {
+            self.verify_rule_target(&inv, &rule.target, &mut policies)
+                .await
+                .map_err(|e| err_json(&e))?;
+            self.check_secret_mounts(&inv, index, rule, &mut policies)
+                .await?;
+        }
+        Ok(())
+    }
+
+    /// The node policy of `node`, as its helper reports it, asked once per
+    /// check.
+    async fn node_policy_once(
+        &self,
+        inv: &Inventory,
+        node: &str,
+        what: &str,
+        policies: &mut BTreeMap<String, Arc<NodePolicy>>,
+    ) -> Result<Arc<NodePolicy>, HlError> {
+        if let Some(p) = policies.get(node) {
+            return Ok(Arc::clone(p));
+        }
+        let entry = helper_node(inv, node, what)?;
+        let policy = self
+            .runner
+            .priv_client(&entry.ssh_host, &self.cfg.deploy_user)
+            .policy()
+            .await?;
+        policies.insert(node.to_string(), Arc::clone(&policy));
+        Ok(policy)
+    }
+
+    /// R9 for rule `index` ([`Self::verify_grant_targets`]).
+    async fn check_secret_mounts(
+        &self,
+        inv: &Inventory,
+        index: usize,
+        rule: &grants::AllowRule,
+        policies: &mut BTreeMap<String, Arc<NodePolicy>>,
+    ) -> Result<(), Value> {
+        let Some(c) = &rule.compose else {
+            return Ok(());
+        };
+        if c.fields.binds.is_empty() || c.fields.secret_mounts {
+            return Ok(());
+        }
+        let Some(node) = rule.target.node() else {
+            return Ok(());
+        };
+        let policy = self
+            .node_policy_once(inv, node, "policy root", policies)
+            .await
+            .map_err(|e| err_json(&e))?;
+        if let Some(bind) = bind_above_projects_root(&c.fields.binds, policy.roots()) {
+            let e = InvalidGrant::SecretMountsRequired { index, bind };
+            return Err(invalid_grant_json(
+                format!("spec: {e}"),
+                e.code(),
+                e.index(),
+            ));
+        }
+        Ok(())
+    }
+
+    /// The existence checks of one rule's target
+    /// ([`Self::verify_grant_targets`]).
+    async fn verify_rule_target(
+        &self,
+        inv: &Inventory,
+        target: &Target,
+        policies: &mut BTreeMap<String, Arc<NodePolicy>>,
+    ) -> Result<(), HlError> {
+        match target {
+            Target::Global {} => {}
+            Target::Node { node } => {
+                known_node(inv, node.as_str())?;
             }
+            Target::Project {
+                node,
+                project,
+                root: None,
+            } => {
+                self.project_exists(inv, node.as_str(), project.as_str())
+                    .await?;
+            }
+            Target::Project {
+                node,
+                project,
+                root: Some(root),
+            } => {
+                ProjectName::parse(project.as_str()).map_err(|e| HlError::InvalidInput {
+                    message: format!("project '{project}': {e}"),
+                })?;
+                let policy = self
+                    .node_policy_once(inv, node.as_str(), "root", policies)
+                    .await?;
+                projects_root(&policy, node.as_str(), root, "a project rule naming a root")?;
+                let roots =
+                    discovery::project_roots(self.runner.as_ref(), inv, &self.cfg, node.as_str())
+                        .await?;
+                if let Some(found) = roots.get(project.as_str())
+                    && found != root.as_str()
+                {
+                    return Err(HlError::InvalidInput {
+                        message: format!(
+                            "compose project '{project}' on node {node} is in policy root \
+                             '{found}', not '{root}': the rule names the wrong root"
+                        ),
+                    });
+                }
+            }
+            Target::Root { node, root } => {
+                let policy = self
+                    .node_policy_once(inv, node.as_str(), "root", policies)
+                    .await?;
+                projects_root(&policy, node.as_str(), root, "a root rule")?;
+            }
+            Target::Container { node, container } => {
+                let entry = helper_node(inv, node.as_str(), "container")?;
+                let name = ContainerName::parse(container.as_str()).map_err(|e| {
+                    HlError::InvalidInput {
+                        message: format!("container '{container}': {e}"),
+                    }
+                })?;
+                let rows = discovery::ps_on_node(
+                    self.runner.as_ref(),
+                    &entry.ssh_host,
+                    &self.cfg.deploy_user,
+                    PsFilter::Name(name),
+                    true,
+                )
+                .await?;
+                if !rows.iter().any(|r| r.name == container.as_str()) {
+                    return Err(HlError::not_found(format!(
+                        "container '{container}' not found on node {node}"
+                    )));
+                }
+            }
+            Target::Dataset { node, prefix } => {
+                let entry = helper_node(inv, node.as_str(), "dataset")?;
+                if resolve::backend_for_node(entry) != Some(Backend::Zfs) {
+                    return Err(HlError::InvalidInput {
+                        message: format!("node {node} is not a ZFS node; a dataset rule needs one"),
+                    });
+                }
+                let name =
+                    DatasetName::parse(prefix.as_str()).map_err(|e| HlError::InvalidInput {
+                        message: format!("dataset prefix '{prefix}': {e}"),
+                    })?;
+                let mgr = resolve::zfs_manager_for(
+                    entry,
+                    &self.runner,
+                    &self.cfg.deploy_user,
+                    crate::principal::current_caller_role(),
+                )
+                .await?;
+                resolve::lookup_dataset(&mgr, node.as_str(), &name).await?;
+            }
+            Target::Path { node, project, .. } => match project {
+                Some(project) => {
+                    self.project_exists(inv, node.as_str(), project.as_str())
+                        .await?;
+                }
+                None => {
+                    known_node(inv, node.as_str())?;
+                }
+            },
         }
         Ok(())
     }
@@ -559,9 +675,7 @@ impl HomelabServer {
         let label = GrantLabel::parse(&p.label).map_err(|e| arg_err_json(&e))?;
         let spec = parse_spec(p.spec)?;
         let lifetime = lifetime(p.ttl_minutes, p.no_expiry)?;
-        self.verify_grant_targets(&spec)
-            .await
-            .map_err(|e| err_json(&e))?;
+        self.verify_grant_targets(&spec).await?;
         let minted = grants
             .create(NewGrant {
                 label,
@@ -722,6 +836,46 @@ impl HomelabServer {
         }))
     }
 
+    /// What the approval of an admin's `tool` call shows beyond its
+    /// arguments, as a target key and value: for `homelab_grant_update`, the
+    /// rule changes ([`grants::diff_specs`]) from the stored spec to the one
+    /// the update would write, by the same path as the write
+    /// ([`Self::update_draft`]), so the prompt shows the update's effect and
+    /// its digest covers it (a replay against a spec changed since is
+    /// `approval_stale`). `Err` is the refusal the update itself would answer,
+    /// returned before anything is asked; `None` for every other tool, and
+    /// for arguments the handler refuses anyway.
+    pub(crate) async fn approval_preview(
+        &self,
+        tool: &str,
+        arguments: Option<&serde_json::Map<String, Value>>,
+    ) -> Result<Option<(&'static str, Value)>, Value> {
+        if tool != "homelab_grant_update" {
+            return Ok(None);
+        }
+        let Some(Ok(p)) = arguments
+            .map(|a| serde_json::from_value::<GrantUpdateParams>(Value::Object(a.clone())))
+        else {
+            return Ok(None);
+        };
+        let grants = self.grant_store()?;
+        let id = parse_id(&p.id)?;
+        let draft = self
+            .update_draft(
+                &grants,
+                &id,
+                SpecChange::of(p.spec, p.patch)?,
+                p.expected_spec_hash.as_deref(),
+                true,
+            )
+            .await?;
+        let diff = grants::diff_specs(Some(&draft.base.spec), &draft.spec);
+        Ok(Some((
+            crate::approval::summary::RULE_CHANGES,
+            serde_json::to_value(diff).unwrap_or_default(),
+        )))
+    }
+
     /// The spec an update of grant `id` would write, and the hash the
     /// write is conditional on: the path `homelab_grant_update` and its
     /// preview (`homelab_grant_validate`) share, so the preview cannot
@@ -773,9 +927,7 @@ impl HomelabServer {
             SpecChange::Spec(s) => parse_spec(s)?,
             SpecChange::Patch(p) => apply_patch(&base.spec, p)?,
         };
-        self.verify_grant_targets(&spec)
-            .await
-            .map_err(|e| err_json(&e))?;
+        self.verify_grant_targets(&spec).await?;
         let expected = match expected {
             Some(h) => h,
             None => SpecHash::parse(&base.spec_hash).map_err(|e| arg_err_json(&e))?,
@@ -787,25 +939,22 @@ impl HomelabServer {
         })
     }
 
-    /// The tools carrying the approval flag by default: the compiled-in
-    /// `_meta` of the tool router, before any grant's overrides.
-    fn default_flagged_tools() -> std::collections::BTreeSet<String> {
+    /// The tools a grant is advertised the approval flag for by default:
+    /// those whose mode (`server.yaml` `approval.tools`, over
+    /// `approval::DEFAULT_MODES`) is `always`, before any grant's overrides.
+    fn default_flagged_tools(&self) -> std::collections::BTreeSet<String> {
+        let policy = self.policy.current();
         Self::tool_router()
             .list_all()
             .into_iter()
-            .filter(|t| {
-                t.meta
-                    .as_ref()
-                    .and_then(|m| m.0.get(crate::REQUIRES_USER_INTERACTION))
-                    == Some(&Value::Bool(true))
-            })
             .map(|t| t.name.to_string())
+            .filter(|t| policy.approval().tool_mode(t) == crate::approval::ToolMode::Always)
             .collect()
     }
 
     pub(crate) async fn grant_schema(&self, _p: GrantSchemaParams) -> Result<Value, Value> {
         Self::admin_caller()?;
-        let flagged = Self::default_flagged_tools();
+        let flagged = self.default_flagged_tools();
         Ok(grants::schema(
             |tool| flagged.contains(tool),
             MAX_TTL_MINUTES,
@@ -859,7 +1008,7 @@ impl HomelabServer {
             }
             Ok((base, spec)) => {
                 let diff = grants::diff_specs(base.as_ref().map(|g| &g.spec), &spec);
-                let flagged = Self::default_flagged_tools();
+                let flagged = self.default_flagged_tools();
                 let advertised =
                     grants::advertised_changes(base.as_ref().map(|g| &g.spec), &spec, |tool| {
                         flagged.contains(tool)
@@ -873,6 +1022,7 @@ impl HomelabServer {
                     "removed": diff.removed,
                     "approval_changes": diff.approval_changes,
                     "rule_approval_changes": diff.rule_approval_changes,
+                    "allowance_changes": diff.allowance_changes,
                     "advertised_approval_changes": advertised,
                     "description": grants::describe(&spec),
                 });
@@ -901,9 +1051,7 @@ impl HomelabServer {
         if ttl_minutes.is_some() || no_expiry {
             lifetime(ttl_minutes, no_expiry)?;
         }
-        self.verify_grant_targets(&spec)
-            .await
-            .map_err(|e| err_json(&e))?;
+        self.verify_grant_targets(&spec).await?;
         Ok(spec)
     }
 
@@ -961,4 +1109,44 @@ fn helper_node<'a>(inv: &'a Inventory, node: &str, what: &str) -> Result<&'a Nod
         )));
     }
     Ok(entry)
+}
+
+/// `root` of `node`'s policy when it is a `projects: true` root; `needs`
+/// names the rule that needs one.
+fn projects_root<'a>(
+    policy: &'a NodePolicy,
+    node: &str,
+    root: &grants::GrantRoot,
+    needs: &str,
+) -> Result<&'a Root, HlError> {
+    match policy.roots().get(root.root_name()) {
+        None => Err(HlError::not_found(format!(
+            "policy root '{root}' not found on node {node}"
+        ))),
+        Some(r) if !r.projects => Err(HlError::InvalidInput {
+            message: format!(
+                "policy root '{root}' on node {node} is not a projects root (projects: true); \
+                 {needs} needs one"
+            ),
+        }),
+        Some(r) => Ok(r),
+    }
+}
+
+/// The first of `binds` whose source is a `projects: true` root of `roots`
+/// or an ancestor of one, compared component-wise on the normal forms
+/// (lexically: a symlinked root is not followed; the helper's secret checks
+/// stay the guarantee for it).
+fn bind_above_projects_root(
+    binds: &[BindGrant],
+    roots: &BTreeMap<hlctrl_core::priv_client::proto::types::RootName, Root>,
+) -> Option<String> {
+    binds.iter().find_map(|b| {
+        let source = NormPath::parse(b.source.as_str()).ok()?;
+        roots
+            .values()
+            .filter(|r| r.projects)
+            .any(|r| r.path.components().starts_with(source.components()))
+            .then(|| b.source.as_str().to_string())
+    })
 }

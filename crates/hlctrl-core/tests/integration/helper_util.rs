@@ -5,12 +5,12 @@
 //! client's typed `call`.
 
 use hlctrl_core::HlError;
-use hlctrl_core::priv_client::proto::Op;
-use hlctrl_core::priv_client::proto::docker_ops::{DockerExec, ExecResult};
+use hlctrl_core::priv_client::proto::docker_ops::{ComposeRun, DockerExec, ExecResult};
 use hlctrl_core::priv_client::proto::fs_ops::{
     FileRead, FileReadResult, FileWrite, FileWriteResult,
 };
 use hlctrl_core::priv_client::proto::stream::StreamIn;
+use hlctrl_core::priv_client::proto::{Method, Op};
 use hlctrl_core::priv_client::{PrivClient, StreamBuffers};
 use serde::de::DeserializeOwned;
 use serde_json::{Value, json};
@@ -22,9 +22,25 @@ pub fn params<P: DeserializeOwned>(v: Value) -> P {
     serde_json::from_value(v.clone()).unwrap_or_else(|e| panic!("params do not decode ({e}): {v}"))
 }
 
+/// `v` with `"role": "admin"` added when `method` takes a role and `v`
+/// names none: the suite runs as the admin unless a test says otherwise.
+pub fn as_admin(method: Method, mut v: Value) -> Value {
+    if let (true, Some(m)) = (method.takes_role(), v.as_object_mut()) {
+        m.entry("role")
+            .or_insert_with(|| json!(crate::common::helper::admin()));
+    }
+    v
+}
+
+/// Decode `v` into `O`'s params, as the admin unless `v` names a role.
+#[track_caller]
+pub fn params_for<O: Op>(v: Value) -> O::Params {
+    params(as_admin(O::METHOD, v))
+}
+
 /// One call with no streams.
 pub async fn call<O: Op>(client: &PrivClient, v: Value) -> Result<O::Result, HlError> {
-    client.call::<O>(&params::<O::Params>(v)).await
+    client.call::<O>(&params_for::<O>(v)).await
 }
 
 /// One call with `input` as its stream 0 (declared in `v` by the caller) and
@@ -37,7 +53,7 @@ pub async fn call_with_input<O: Op>(
     let mut src: &[u8] = input;
     let mut sink = StreamBuffers::default();
     client
-        .call_streaming::<O>(&params::<O::Params>(v), Some(&mut src), &mut sink)
+        .call_streaming::<O>(&params_for::<O>(v), Some(&mut src), &mut sink)
         .await
 }
 
@@ -84,7 +100,9 @@ pub async fn read_file(
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<FileRead>(
-            &params(json!({"path": {"root": root, "rel": rel}, "max_bytes": 1_048_576})),
+            &params_for::<FileRead>(
+                json!({"path": {"root": root, "rel": rel}, "max_bytes": 1_048_576}),
+            ),
             None,
             &mut sink,
         )
@@ -92,8 +110,13 @@ pub async fn read_file(
     Ok((sink.out, r))
 }
 
-/// A JSON-RPC request line.
+/// A JSON-RPC request line, as the admin unless `params` names a role
+/// ([`as_admin`]).
 pub fn request_line(id: u64, method: &str, params: Value) -> Vec<u8> {
+    let params = match Method::from_wire(method) {
+        Some(m) => as_admin(m, params),
+        None => params,
+    };
     let mut line = serde_json::to_vec(&json!({
         "jsonrpc": "2.0", "id": id, "method": method, "params": params
     }))
@@ -157,6 +180,31 @@ impl Drop for GuestContainer {
     }
 }
 
+/// A project directory `/testpool/hl/apps/<name>` (the `apps` projects
+/// root) with a one-service `compose.yaml`, created on the guest as root for
+/// one case and removed when dropped, so a container labelled with the
+/// project resolves to a project the helper manages. Setup only, never the
+/// path under test.
+pub struct GuestProject(pub String);
+
+impl GuestProject {
+    pub fn create(name: &str) -> Self {
+        let dir = format!("/testpool/hl/apps/{name}");
+        crate::common::helper::guest_root_ok(&format!(
+            "install -d -o root -g root -m 0755 {dir} && \
+             printf 'services:\n  app:\n    image: alpine:3.21\n' >{dir}/compose.yaml && \
+             chmod 0644 {dir}/compose.yaml"
+        ));
+        Self(dir)
+    }
+}
+
+impl Drop for GuestProject {
+    fn drop(&mut self) {
+        let _ = crate::common::helper::guest_root(&format!("rm -rf {}", self.0));
+    }
+}
+
 /// `compose.oneshot` with params `v`; its result and the output streams it
 /// wrote, exactly.
 pub async fn oneshot(
@@ -172,7 +220,7 @@ pub async fn oneshot(
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot>(
-            &params(v),
+            &params_for::<hlctrl_core::priv_client::proto::docker_ops::ComposeOneshot>(v),
             None,
             &mut sink,
         )
@@ -185,7 +233,77 @@ pub async fn oneshot(
 pub async fn exec(client: &PrivClient, v: Value) -> Result<(ExecResult, StreamBuffers), HlError> {
     let mut sink = StreamBuffers::default();
     let r = client
-        .call_streaming::<DockerExec>(&params(v), None, &mut sink)
+        .call_streaming::<DockerExec>(&params_for::<DockerExec>(v), None, &mut sink)
         .await?;
     Ok((r, sink))
+}
+
+/// `compose.run` with params `v` (a `role` member in `v` makes the caller a
+/// tenant); its result and the output streams it wrote.
+pub async fn compose_run(
+    client: &PrivClient,
+    v: Value,
+) -> Result<(<ComposeRun as Op>::Result, StreamBuffers), HlError> {
+    let mut sink = StreamBuffers::default();
+    let r = client
+        .call_streaming::<ComposeRun>(&params_for::<ComposeRun>(v), None, &mut sink)
+        .await?;
+    Ok((r, sink))
+}
+
+/// Every refusal a `bind_denied` error carries, as `(service, kind, path,
+/// rule)`, sorted. Panics on any other error.
+#[track_caller]
+pub fn bind_denied(e: &HlError) -> Vec<(String, String, String, String)> {
+    let d = crate::common::helper::expect_kind(e, "bind_denied");
+    let mut v: Vec<(String, String, String, String)> = d
+        .get("violations")
+        .and_then(Value::as_array)
+        .unwrap_or_else(|| panic!("violations: {e:?}"))
+        .iter()
+        .map(|v| {
+            let s = |k: &str| v[k].as_str().unwrap_or_default().to_string();
+            (s("service"), s("kind"), s("path"), s("rule"))
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// The ids of every container (running or not) of compose project
+/// `project`, read on the guest; empty when there is none.
+pub fn project_containers(project: &str) -> String {
+    crate::common::helper::guest_root_ok(&format!(
+        "docker ps -a -q --filter label=com.docker.compose.project={project}"
+    ))
+    .trim()
+    .to_string()
+}
+
+/// The helper's baseline record of `project` on the guest.
+pub fn baseline_file(project: &str) -> String {
+    format!("/var/lib/hlctrl-priv/baseline/{project}.json")
+}
+
+/// Remove the helper's baseline record of `project` on the guest, so a case
+/// starts as if no run had recorded one. Setup only.
+pub fn clear_baseline(project: &str) {
+    let _ = crate::common::helper::guest_root(&format!("rm -f {}", baseline_file(project)));
+}
+
+/// Removes every container of a compose project on the guest, and the
+/// project's baseline record, when dropped, so a failed assertion leaves
+/// nothing a later case would trip over, and an admin run of the case does
+/// not leave a baseline that admits what a later tenant case expects
+/// refused. Setup only, never the path under test.
+pub struct ProjectCleanup(pub &'static str);
+
+impl Drop for ProjectCleanup {
+    fn drop(&mut self) {
+        let _ = crate::common::helper::guest_root(&format!(
+            "docker ps -a -q --filter label=com.docker.compose.project={} | xargs -r docker rm -f",
+            self.0
+        ));
+        clear_baseline(self.0);
+    }
 }

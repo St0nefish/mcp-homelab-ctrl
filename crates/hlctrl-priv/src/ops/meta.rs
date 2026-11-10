@@ -13,10 +13,8 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
         Ok(PolicyGetResult {
             digest: rt.digest.clone(),
             peer_uid: file.peer_uid,
-            exec_into_privileged: file.exec_into_privileged,
             roots: file.roots.clone(),
             fs: file.fs.clone(),
-            bind: file.bind.clone(),
             compose: file.compose.clone(),
         })
     });

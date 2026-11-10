@@ -1,0 +1,10 @@
+Roll back to snapshot tank/apps/web@pre-2026-11-01T10:00 on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  snapshot: tank/apps/web@pre-2026-11-01T10:00
+  node: box1
+  destroy_later: true
+Tool: homelab_dataset_rollback (dataset.rollback)

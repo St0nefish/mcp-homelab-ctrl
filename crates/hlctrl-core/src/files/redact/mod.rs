@@ -302,11 +302,30 @@ pub fn analyze(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<A
 
 /// [`analyze`] then [`mask`]: `content` as it may be shown.
 ///
+/// The helper lets a redacted file's bytes out unsniffed, because the masker
+/// is to hide an inline key; the masker judges value nodes only, so a key in
+/// a comment or a key-shaped string it was not told to mask would pass. The
+/// masked text is therefore sniffed again with the helper's own test
+/// (`hlctrl_priv::floor::holds_private_key`) and refused whole while it still
+/// holds a private key.
+///
 /// # Errors
 ///
-/// As [`analyze`] and [`mask`]; the caller must then show nothing.
+/// As [`analyze`] and [`mask`]; [`HlError::Denied`] (rule `secret_content`)
+/// when the masked text still holds a private key. The caller must then show
+/// nothing.
 pub fn masked(path_for_ext: &str, content: &str, spec: &RedactSpec) -> Result<String, HlError> {
-    mask(content, &analyze(path_for_ext, content, spec)?)
+    let out = mask(content, &analyze(path_for_ext, content, spec)?)?;
+    if hlctrl_priv::floor::holds_private_key(out.as_bytes()) {
+        return Err(HlError::denied_by(
+            hlctrl_priv::floor::FloorRule::SecretContent.id(),
+            format!(
+                "{path_for_ext} still holds a private key once masked (in a comment or an \
+                 unmasked value), so it is not served"
+            ),
+        ));
+    }
+    Ok(out)
 }
 
 /// The node at exactly `path`.
@@ -616,6 +635,30 @@ mod tests {
             REDACTION_TOKEN,
             "unmask_keys never lifts the value test"
         );
+    }
+
+    /// A key the masker does not reach (a comment, an unmasked value) keeps
+    /// the whole file from being served; a masked one does not.
+    #[test]
+    fn a_private_key_left_after_masking_refuses_the_file() {
+        let pem =
+            "-----BEGIN EC PRIVATE KEY-----\n#  MHcCAQEEIA==\n#  -----END EC PRIVATE KEY-----";
+        let commented = format!("site: home\n# old key:\n# {pem}\npassword: hunter2\n");
+        let e = masked("/x/config.yml", &commented, &RedactSpec::default()).unwrap_err();
+        match &e {
+            HlError::Denied { data, .. } => {
+                assert_eq!(
+                    data.get("rule").and_then(|r| r.as_str()),
+                    Some("secret_content")
+                );
+            }
+            other => panic!("{other:?}"),
+        }
+        assert!(!e.to_string().contains("MHcCAQEEIA"), "{e}");
+        // The same key as a masked value is hidden, and the file is served.
+        let inline = "site: home\ntls_key: |\n  -----BEGIN EC PRIVATE KEY-----\n  MHcCAQEEIA==\n  -----END EC PRIVATE KEY-----\n";
+        let out = masked("/x/config.yml", inline, &RedactSpec::default()).unwrap();
+        assert!(!out.contains("MHcCAQEEIA"), "{out}");
     }
 
     #[test]

@@ -137,6 +137,62 @@ impl FakeHelper {
         Self::default()
     }
 
+    /// Answer `docker.container_inspect` for any container with
+    /// `privileged` (§10.6), the read the MCP server's `exec_privileged`
+    /// approval trigger makes before an admin's `docker.exec`.
+    pub fn with_container_privileged(&self, privileged: bool) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{ContainerInspect, DockerContainerInspect};
+        self.on::<DockerContainerInspect, _>(move |p| {
+            Ok(ContainerInspect {
+                id: "0".repeat(64),
+                name: p.container.as_str().into(),
+                image_id: format!("sha256:{}", "1".repeat(64)),
+                image_ref: "img:latest".into(),
+                state: "running".into(),
+                pid: 1,
+                privileged,
+                unjudged_mounts: vec![],
+                labels: Default::default(),
+            })
+        })
+    }
+
+    /// Answer `compose.config` with `report` whatever is asked: the dry run
+    /// the approval gate reads (`items`, `refusals`, `baseline`).
+    pub fn with_config_report(
+        &self,
+        report: hlctrl_priv::proto::docker_ops::ConfigReport,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::ComposeConfig;
+        self.on_ctx::<ComposeConfig, _>(move |ctx, p| {
+            // Drain the candidate, as the helper does.
+            if let Some(c) = &p.candidate {
+                ctx.read_input(&c.content)?;
+            }
+            Ok(report.clone())
+        })
+    }
+
+    /// Answer `compose.baseline_add` as the helper does for the admin:
+    /// every item counted as added to an existing record; a tenant `role`
+    /// is `denied` (rule `admin_only`). The calls are recorded.
+    pub fn with_baseline_add(&self) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{BaselineAddResult, ComposeBaselineAdd};
+        use hlctrl_priv::proto::role::Role;
+        self.on::<ComposeBaselineAdd, _>(|p| match p.role {
+            Role::Admin => Ok(BaselineAddResult {
+                created: false,
+                added: p.items.len(),
+            }),
+            Role::Tenant(_) => Err(HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Denied,
+                "compose.baseline_add is the admin's",
+            )
+            .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+            .with("target", p.project.as_str())),
+        })
+    }
+
     /// Answer `docker.container_detail` with a running container that has
     /// `env` (every value whole, none withheld) and no compose labels, for
     /// code that reads a container's env before it acts on it
@@ -174,6 +230,271 @@ impl FakeHelper {
                 networks: vec![],
                 labels: BTreeMap::new(),
                 restart_policy: "always".into(),
+                truncated: false,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        })
+    }
+
+    /// Answer `docker.networks` with `networks` for the admin; a tenant
+    /// `role` is `denied` (`tenant_scope`), as the helper answers.
+    pub fn with_networks(
+        &self,
+        networks: Vec<hlctrl_priv::proto::docker_ops::NetworkRow>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{DockerNetworks, NetworksResult};
+        use hlctrl_priv::proto::role::Role;
+        self.on::<DockerNetworks, _>(move |p| match p.role {
+            Role::Admin => Ok(NetworksResult {
+                networks: networks.clone(),
+                truncated: false,
+            }),
+            Role::Tenant(_) => Err(tenant_scope("docker.networks")),
+        })
+    }
+
+    /// Answer `docker.network_remove` against `networks`, as the helper
+    /// judges: a built-in is `denied` (`builtin_network`), an unknown name
+    /// `not_found`, a label other than `expect_project` `conflict`
+    /// (`project_mismatch`), a tenant outside the label's project `denied`
+    /// (`tenant_scope`), a network with members `conflict` (`in_use`, with
+    /// `containers`). The calls are recorded; nothing is removed from the
+    /// list.
+    pub fn with_network_remove(
+        &self,
+        networks: Vec<hlctrl_priv::proto::docker_ops::NetworkRow>,
+    ) -> &Self {
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::docker_ops::{
+            BUILTIN_NETWORKS, DockerNetworkRemove, NetworkRemoveResult,
+        };
+        use hlctrl_priv::proto::types::ProjectName;
+        self.on::<DockerNetworkRemove, _>(move |p| {
+            let name = p.name.as_str();
+            if BUILTIN_NETWORKS.contains(&name) {
+                return Err(HelperError::new(ErrorKind::Denied, "built-in network")
+                    .with("rule", hlctrl_priv::ops::docker::BUILTIN_NETWORK)
+                    .with("target", name));
+            }
+            let row = networks.iter().find(|n| n.name == name).ok_or_else(|| {
+                HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("network {name:?} does not exist"),
+                )
+                .with("target", name)
+            })?;
+            let project = row.compose_project();
+            if let Some(expect) = &p.expect_project
+                && project != Some(expect.as_str())
+            {
+                return Err(HelperError::new(ErrorKind::Conflict, "project mismatch")
+                    .with("reason", "project_mismatch")
+                    .with("target", name));
+            }
+            let held = project
+                .and_then(|l| ProjectName::parse(l).ok())
+                .is_some_and(|l| role_holds(&p.role, &l));
+            if !held && !matches!(p.role, hlctrl_priv::proto::role::Role::Admin) {
+                return Err(tenant_scope(name));
+            }
+            if !row.members.is_empty() {
+                let containers: Vec<&str> =
+                    row.members.iter().map(|m| m.container.as_str()).collect();
+                return Err(HelperError::new(ErrorKind::Conflict, "in use")
+                    .with("reason", "in_use")
+                    .with("target", name)
+                    .with("containers", containers));
+            }
+            Ok(NetworkRemoveResult {
+                name: row.name.clone(),
+                id: row.id.clone(),
+                project: project.map(str::to_string),
+            })
+        })
+    }
+
+    /// Answer `zfs.rename_keys` and `zfs.rename` for the admin: the keys are
+    /// EX on `from` and `to` with SH on their ancestors, and the rename
+    /// (recorded) succeeds inside any session, its mountpoints `None`, and
+    /// is `lock_violation` (`not_held`) outside one. A tenant `role` is
+    /// `denied` (`admin_only`) by both.
+    pub fn with_zfs_rename(&self) -> &Self {
+        use hlctrl_priv::lock::KeySet;
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::ops::LockMode;
+        use hlctrl_priv::proto::role::Role;
+        use hlctrl_priv::proto::zfs_ops::{
+            ZfsDestroyKeysResult, ZfsRename, ZfsRenameKeys, ZfsRenameResult,
+        };
+        let admin_only = |target: String| {
+            HelperError::new(ErrorKind::Denied, "zfs.rename is the admin's")
+                .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+                .with("target", target)
+        };
+        self.on::<ZfsRenameKeys, _>(move |p| {
+            if !matches!(p.role, Role::Admin) {
+                return Err(admin_only(p.from.to_string()));
+            }
+            let mut keys = KeySet::dataset(p.from.name(), LockMode::Ex);
+            keys.extend(&KeySet::dataset(p.to.name(), LockMode::Ex));
+            Ok(ZfsDestroyKeysResult {
+                keys: keys.to_wire(),
+            })
+        });
+        self.on_ctx::<ZfsRename, _>(move |ctx, p| {
+            if !matches!(p.role, Role::Admin) {
+                return Err(admin_only(p.from.to_string()));
+            }
+            if ctx.session().is_none() {
+                return Err(HelperError::new(
+                    ErrorKind::LockViolation,
+                    "zfs.rename must run in a session",
+                )
+                .with("reason", "not_held"));
+            }
+            Ok(ZfsRenameResult {
+                from: p.from.to_string(),
+                to: p.to.to_string(),
+                mountpoint_before: None,
+                mountpoint_after: None,
+            })
+        })
+    }
+
+    /// Answer `host.ref_scan` with `result` for the admin; a tenant `role`
+    /// is `denied` (`admin_only`). The calls (needles and scopes) are
+    /// recorded.
+    pub fn with_ref_scan(&self, result: hlctrl_priv::proto::host_ops::RefScanResult) -> &Self {
+        use hlctrl_priv::proto::host_ops::HostRefScan;
+        use hlctrl_priv::proto::role::Role;
+        self.on::<HostRefScan, _>(move |p| match p.role {
+            Role::Admin => Ok(result.clone()),
+            Role::Tenant(_) => Err(HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Denied,
+                "host.ref_scan is the admin's",
+            )
+            .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+            .with("target", "host.ref_scan")),
+        })
+    }
+
+    /// Answer `compose.drift` from `drift` (project name to its result), for
+    /// the admin or a tenant holding the project; an unknown project is
+    /// `not_found`.
+    pub fn with_compose_drift(
+        &self,
+        drift: Vec<(&str, hlctrl_priv::proto::docker_ops::DriftResult)>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::ComposeDrift;
+        let drift: BTreeMap<String, hlctrl_priv::proto::docker_ops::DriftResult> =
+            drift.into_iter().map(|(p, r)| (p.to_string(), r)).collect();
+        self.on::<ComposeDrift, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            drift.get(p.project.as_str()).cloned().ok_or_else(|| {
+                HelperError::new(
+                    hlctrl_priv::proto::ErrorKind::NotFound,
+                    format!("no project {}", p.project),
+                )
+                .with("target", p.project.as_str())
+            })
+        })
+    }
+
+    /// Answer `secret.dir_ensure` for the admin or a tenant holding the
+    /// project: `created` the first time a project is asked for, then not.
+    pub fn with_secret_dir_ensure(&self) -> &Self {
+        use hlctrl_priv::proto::fs_ops::{SecretDirEnsure, SecretDirEnsureResult};
+        let made = Arc::new(Mutex::new(std::collections::BTreeSet::<String>::new()));
+        self.on::<SecretDirEnsure, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            let created = made.lock().unwrap().insert(p.project.to_string());
+            Ok(SecretDirEnsureResult {
+                path: format!("/srv/{}/secrets", p.project),
+                created,
+            })
+        })
+    }
+
+    /// Answer `docker.volumes` from `volumes` (project, volume name): the
+    /// asked project's, for the admin or a tenant holding it.
+    pub fn with_volumes(&self, volumes: &[(&str, &str)]) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{DockerVolumes, VolumeRow, VolumesResult};
+        let volumes: Vec<(String, String)> = volumes
+            .iter()
+            .map(|(p, v)| ((*p).to_string(), (*v).to_string()))
+            .collect();
+        self.on::<DockerVolumes, _>(move |p| {
+            if !role_holds(&p.role, &p.project) {
+                return Err(tenant_scope(p.project.as_str()));
+            }
+            Ok(VolumesResult {
+                volumes: volumes
+                    .iter()
+                    .filter(|(project, _)| project == p.project.as_str())
+                    .map(|(_, name)| VolumeRow {
+                        name: name.clone(),
+                        driver: "local".into(),
+                    })
+                    .collect(),
+                truncated: false,
+            })
+        })
+    }
+
+    /// Answer `docker.container_labels` from `containers` (name and every
+    /// label it carries), as the helper does: only the keys asked for, a
+    /// project's containers by their `com.docker.compose.project` label,
+    /// and a tenant refused (`tenant_scope`) without a project of its own.
+    /// Every container counts as running.
+    pub fn with_container_labels(
+        &self,
+        containers: Vec<(
+            String,
+            BTreeMap<hlctrl_priv::proto::docker_ops::WellKnownLabel, String>,
+        )>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{
+            ContainerLabelsResult, ContainerLabelsRow, DockerContainerLabels, WellKnownLabel,
+        };
+        self.on::<DockerContainerLabels, _>(move |p| {
+            match &p.project {
+                Some(project) if !role_holds(&p.role, project) => {
+                    return Err(tenant_scope(project.as_str()));
+                }
+                None if !matches!(p.role, hlctrl_priv::proto::role::Role::Admin) => {
+                    return Err(tenant_scope("docker.container_labels"));
+                }
+                _ => {}
+            }
+            Ok(ContainerLabelsResult {
+                containers: containers
+                    .iter()
+                    .filter(|(_, labels)| {
+                        p.project.as_ref().is_none_or(|project| {
+                            labels
+                                .get(&WellKnownLabel::ComposeProject)
+                                .map(String::as_str)
+                                == Some(project.as_str())
+                        })
+                    })
+                    .enumerate()
+                    .map(|(i, (name, labels))| ContainerLabelsRow {
+                        container: name.clone(),
+                        id: format!("{i:064x}"),
+                        values: p
+                            .keys
+                            .iter()
+                            .filter_map(|k| {
+                                labels.get(&k).map(|v| (k.as_str().to_string(), v.clone()))
+                            })
+                            .collect(),
+                    })
+                    .collect(),
                 truncated: false,
             })
         })
@@ -480,6 +801,27 @@ impl PrivTransport for Lossy {
     }
 }
 
+/// The helper's `tenant_scope` refusal of `target`.
+pub fn tenant_scope(target: &str) -> HelperError {
+    HelperError::new(
+        hlctrl_priv::proto::ErrorKind::Denied,
+        format!("{target} is outside this caller's projects"),
+    )
+    .with("rule", hlctrl_priv::ops::caller::TENANT_SCOPE)
+    .with("target", target)
+}
+
+/// Whether `role` may touch `project`: the admin always, a tenant holding it.
+pub fn role_holds(
+    role: &hlctrl_priv::proto::role::Role,
+    project: &hlctrl_priv::proto::types::ProjectName,
+) -> bool {
+    match role {
+        hlctrl_priv::proto::role::Role::Admin => true,
+        hlctrl_priv::proto::role::Role::Tenant(t) => t.projects().contains(project),
+    }
+}
+
 /// The `peer_uid` a [`RuntimeFixture`] policy names for a test running as
 /// `uid`: that uid, or for root (as CI runs the tests) [`ROOT_RUN_PEER_UID`].
 ///
@@ -617,7 +959,6 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
     PolicyGetResult {
         digest: "sha256:fake".to_string(),
         peer_uid: 991,
-        exec_into_privileged: true,
         roots: roots
             .iter()
             .map(|(name, path, projects)| {
@@ -631,7 +972,6 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
             })
             .collect(),
         fs,
-        bind: Default::default(),
         compose: Default::default(),
     }
 }
@@ -732,6 +1072,9 @@ impl RuntimeFixture {
             projects: Box::new(ComposeProjectResolver::new(programs.clone())),
             locker,
             programs,
+            // No program runs here (`Programs::none`), so no compose op
+            // reaches the store.
+            baseline: hlctrl_priv::baseline::store::BaselineStore::system(),
         });
         Some(Self {
             dir,
@@ -785,7 +1128,10 @@ mod tests {
         );
         let r = pol.path_ref(&path).unwrap();
         let err = c
-            .call::<PathStat>(&PathStatParams { path: r })
+            .call::<PathStat>(&PathStatParams {
+                role: crate::priv_client::proto::Role::Admin,
+                path: r.into(),
+            })
             .await
             .unwrap_err();
         assert!(matches!(err, crate::HlError::NotFound { .. }), "{err:?}");
@@ -796,6 +1142,45 @@ mod tests {
         // The policy is cached per host, like a pooled session's.
         h.priv_client("box4", "hlctrl").policy().await.unwrap();
         assert_eq!(h.calls_of(Method::MetaPolicyGet).len(), 1);
+    }
+
+    /// `compose_baseline_add` sends the project, the role and the items; a
+    /// tenant role is `denied` with rule `admin_only`.
+    #[tokio::test]
+    async fn compose_baseline_add_sends_its_items_and_a_tenant_is_denied() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::BaselineAddItem;
+        use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+        let h = FakeHelper::new();
+        h.with_baseline_add();
+        let c = h.priv_client("box4", "hlctrl");
+        let project = ProjectName::parse("web").unwrap();
+        let items = vec![BaselineAddItem {
+            service: Some(ServiceName::parse("web").unwrap()),
+            item: Item::Privileged,
+        }];
+        let r = c
+            .compose_baseline_add(&project, &Role::Admin, items.clone())
+            .await
+            .unwrap();
+        assert_eq!((r.created, r.added), (false, 1));
+        let calls = h.calls_of(Method::ComposeBaselineAdd);
+        assert_eq!(calls[0].params["project"], "web");
+        assert_eq!(calls[0].params["role"], "admin");
+        assert_eq!(
+            calls[0].params["items"],
+            serde_json::json!([{"service": "web", "item": {"kind": "privileged"}}])
+        );
+        let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
+        let err = c
+            .compose_baseline_add(&project, &tenant, items)
+            .await
+            .unwrap_err();
+        match err {
+            crate::HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            other => panic!("expected Denied; got {other:?}"),
+        }
     }
 
     /// The policy is re-validated per call against the digest `meta.hello`
@@ -1103,6 +1488,267 @@ mod tests {
         // Production validation is unchanged: 0 is still refused.
         let yaml = "version: 1\npeer_uid: 0\n";
         assert!(hlctrl_priv::policy::load::parse_policy(yaml).is_err());
+    }
+
+    fn tenant_of(project: &str) -> crate::priv_client::proto::Role {
+        use hlctrl_priv::proto::role::{ProjectSet, Role};
+        use hlctrl_priv::proto::types::ProjectName;
+        Role::tenant(ProjectSet::one(ProjectName::parse(project).unwrap()))
+    }
+
+    /// The lifecycle reads: networks for the admin only, a project's
+    /// volumes, and the labels asked for, scoped as the helper scopes them.
+    #[tokio::test]
+    async fn network_volume_and_label_reads() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{LabelKeys, NetworkRow, WellKnownLabel};
+        use hlctrl_priv::proto::types::ProjectName;
+        let h = FakeHelper::new();
+        h.with_networks(vec![NetworkRow {
+            name: "net-web".into(),
+            ..NetworkRow::default()
+        }]);
+        h.with_volumes(&[("web", "web_data"), ("db", "db_data")]);
+        h.with_container_labels(vec![
+            (
+                "web-1".into(),
+                BTreeMap::from([
+                    (WellKnownLabel::ComposeProject, "web".into()),
+                    (WellKnownLabel::TraefikEnable, "true".into()),
+                ]),
+            ),
+            (
+                "db-1".into(),
+                BTreeMap::from([(WellKnownLabel::ComposeProject, "db".into())]),
+            ),
+        ]);
+        let c = h.priv_client("box4", "hlctrl");
+        let web = ProjectName::parse("web").unwrap();
+
+        let n = c.docker_networks(&Role::Admin).await.unwrap();
+        assert_eq!(n.networks[0].name, "net-web");
+        let err = c.docker_networks(&tenant_of("web")).await.unwrap_err();
+        assert!(matches!(err, crate::HlError::Denied { .. }), "{err:?}");
+
+        let v = c.docker_volumes(&web, &tenant_of("web")).await.unwrap();
+        assert_eq!(v.volumes.len(), 1);
+        assert_eq!(v.volumes[0].name, "web_data");
+        assert!(c.docker_volumes(&web, &tenant_of("db")).await.is_err());
+
+        let keys = LabelKeys::new(vec![WellKnownLabel::TraefikEnable]).unwrap();
+        let all = c
+            .docker_container_labels(keys.clone(), None, false, &Role::Admin)
+            .await
+            .unwrap();
+        assert_eq!(all.containers.len(), 2);
+        assert_eq!(all.containers[0].values["traefik.enable"], "true");
+        assert!(all.containers[1].values.is_empty());
+        let own = c
+            .docker_container_labels(keys.clone(), Some(&web), true, &tenant_of("web"))
+            .await
+            .unwrap();
+        assert_eq!(own.containers.len(), 1);
+        assert!(
+            c.docker_container_labels(keys, None, false, &tenant_of("web"))
+                .await
+                .is_err()
+        );
+        let calls = h.calls_of(Method::DockerContainerLabels);
+        assert_eq!(calls[1].params["include_stopped"], true);
+        assert_eq!(calls[1].params["project"], "web");
+    }
+
+    /// `docker_network_remove` sends the name, the expected project and the
+    /// role; the fake refuses as the helper does.
+    #[tokio::test]
+    async fn network_remove_is_judged_as_the_helper_judges() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{NetworkMember, NetworkRow};
+        use hlctrl_priv::proto::role::NetworkName;
+        use hlctrl_priv::proto::types::ProjectName;
+        let label = |p: &str| BTreeMap::from([("com.docker.compose.project".into(), p.into())]);
+        let h = FakeHelper::new();
+        h.with_network_remove(vec![
+            NetworkRow {
+                name: "net-web".into(),
+                id: "1".repeat(64),
+                labels: label("web"),
+                ..NetworkRow::default()
+            },
+            NetworkRow {
+                name: "net-busy".into(),
+                labels: label("web"),
+                members: vec![NetworkMember {
+                    container: "web-1".into(),
+                    ipv4: None,
+                }],
+                ..NetworkRow::default()
+            },
+        ]);
+        let c = h.priv_client("box4", "hlctrl");
+        let n = |s: &str| NetworkName::parse(s).unwrap();
+        let web = ProjectName::parse("web").unwrap();
+        let other = ProjectName::parse("other").unwrap();
+        let done = c
+            .docker_network_remove(&n("net-web"), Some(&web), &tenant_of("web"))
+            .await
+            .unwrap();
+        assert_eq!(done.project.as_deref(), Some("web"));
+        let calls = h.calls_of(Method::DockerNetworkRemove);
+        assert_eq!(calls[0].params["expect_project"], "web");
+        for (name, expect, role, what) in [
+            ("bridge", None, Role::Admin, "denied"),
+            ("net-gone", None, Role::Admin, "not_found"),
+            ("net-web", Some(&other), Role::Admin, "conflict"),
+            ("net-web", None, tenant_of("other"), "denied"),
+            ("net-busy", None, Role::Admin, "conflict"),
+        ] {
+            let err = c
+                .docker_network_remove(&n(name), expect, &role)
+                .await
+                .unwrap_err();
+            let code = match err {
+                crate::HlError::Denied { .. } => "denied",
+                crate::HlError::NotFound { .. } => "not_found",
+                crate::HlError::Helper { error, .. }
+                    if error.kind == hlctrl_priv::proto::ErrorKind::Conflict =>
+                {
+                    "conflict"
+                }
+                e => panic!("{name}: {e:?}"),
+            };
+            assert_eq!(code, what, "{name}");
+        }
+    }
+
+    /// `zfs_rename_keys` then `PrivSession::zfs_rename` in a session on
+    /// those keys; outside one, or for a tenant, the fake refuses.
+    #[tokio::test]
+    async fn zfs_rename_runs_in_a_session_on_its_keys() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::ops::{Holder, HolderTool};
+        use hlctrl_priv::proto::zfs_ops::Dataset;
+        let h = FakeHelper::new();
+        h.with_zfs_rename();
+        let c = h.priv_client("box4", "hlctrl");
+        let from = Dataset::parse("tank/apps/old").unwrap();
+        let to = Dataset::parse("tank/apps/new").unwrap();
+        let keys = c.zfs_rename_keys(&from, &to, &Role::Admin).await.unwrap();
+        assert!(keys.iter().any(|k| k.name == "tank/apps/new"));
+        assert!(
+            c.zfs_rename_keys(&from, &to, &tenant_of("old"))
+                .await
+                .is_err()
+        );
+        let holder = Holder {
+            tool: HolderTool::Cli,
+            op: "project.rename".into(),
+            reason: None,
+        };
+        let mut s = c.session(keys, 0, holder).await.unwrap();
+        let done = s.zfs_rename(&from, &to, &Role::Admin).await.unwrap();
+        assert_eq!(done.to, "tank/apps/new");
+        let calls = h.calls_of(Method::ZfsRename);
+        assert!(calls[0].in_session);
+    }
+
+    /// The ref scan, the drift read and the secrets directory, through the
+    /// typed client methods and the fake's answers.
+    #[tokio::test]
+    async fn ref_scan_drift_and_secret_dir() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::docker_ops::{DriftContainer, DriftResult, DriftStatus};
+        use hlctrl_priv::proto::host_ops::{
+            Needle, NeedlePath, Needles, RefMatch, RefScanResult, RefScope, Scopes,
+        };
+        use hlctrl_priv::proto::types::ProjectName;
+        let h = FakeHelper::new();
+        h.with_ref_scan(RefScanResult {
+            matches: vec![RefMatch {
+                scope: RefScope::Cron,
+                path: "/etc/cron.d/job".into(),
+                line: 1,
+                text: "x /srv/media".into(),
+                needles: vec![0],
+                managed: None,
+            }],
+            ..RefScanResult::default()
+        });
+        h.with_compose_drift(vec![(
+            "web",
+            DriftResult {
+                containers: vec![DriftContainer {
+                    service: "web".into(),
+                    container: "web-web-1".into(),
+                    status: DriftStatus::Stale,
+                }],
+                not_created: vec!["db".into()],
+            },
+        )]);
+        h.with_secret_dir_ensure();
+        let c = h.priv_client("box4", "hlctrl");
+        let needles =
+            Needles::new(vec![Needle::Path(NeedlePath::parse("/srv/media").unwrap())]).unwrap();
+        let scopes = Scopes::new(vec![RefScope::Cron]).unwrap();
+        let r = c
+            .host_ref_scan(needles.clone(), scopes.clone(), &Role::Admin)
+            .await
+            .unwrap();
+        assert_eq!(r.matches[0].path, "/etc/cron.d/job");
+        let calls = h.calls_of(Method::HostRefScan);
+        assert_eq!(calls[0].params["needles"][0]["path"], "/srv/media");
+        assert!(
+            c.host_ref_scan(needles, scopes, &tenant_of("web"))
+                .await
+                .is_err()
+        );
+
+        let web = ProjectName::parse("web").unwrap();
+        let d = c.compose_drift(&web, &tenant_of("web")).await.unwrap();
+        assert_eq!(d.containers[0].status, DriftStatus::Stale);
+        assert!(c.compose_drift(&web, &tenant_of("db")).await.is_err());
+
+        let first = c.secret_dir_ensure(&web, &Role::Admin).await.unwrap();
+        assert!(first.created);
+        let again = c.secret_dir_ensure(&web, &Role::Admin).await.unwrap();
+        assert!(!again.created);
+    }
+
+    /// `secret.dir_ensure` against the real helper op over a tempdir:
+    /// created at 0700 once, then left alone; a tenant only for its own
+    /// project.
+    #[tokio::test]
+    async fn secret_dir_ensure_creates_the_directory_once() {
+        use crate::priv_client::proto::Role;
+        use hlctrl_priv::proto::types::ProjectName;
+        use std::os::unix::fs::PermissionsExt;
+        let Some(fx) = crate::files::testing::fixture(|_| {}) else {
+            return;
+        };
+        let h = fx.helper();
+        let c = h.priv_client("box4", "hlctrl");
+        let app = ProjectName::parse("myapp").unwrap();
+        let dir = fx
+            .path()
+            .join(crate::files::testing::APPS)
+            .join("myapp/secrets");
+        let r = c
+            .secret_dir_ensure(&app, &tenant_of("myapp"))
+            .await
+            .unwrap();
+        assert!(r.created);
+        assert_eq!(r.path, dir.display().to_string());
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o7777,
+            0o700
+        );
+        let again = c.secret_dir_ensure(&app, &Role::Admin).await.unwrap();
+        assert!(!again.created);
+        let err = c
+            .secret_dir_ensure(&app, &tenant_of("other"))
+            .await
+            .unwrap_err();
+        assert!(matches!(err, crate::HlError::Denied { .. }), "{err:?}");
     }
 
     #[tokio::test]

@@ -4,21 +4,122 @@ Rust workspace implementing the control plane for the homelab: SSH-driven
 Docker Compose operations, service discovery, a changelog subsystem, and an
 MCP server that lets agents drive homelab ops.
 
+## Who This Tool Serves (project-wide, non-negotiable; read before adding any restriction)
+
+There are two callers, and the order matters.
+
+- **The admin is the first-class case.** The tool exists to give the owner
+  better sysadmin control than ssh does.
+- **The tenant is a close second, never at the admin's expense.**
+- **Usability is a requirement, not a trade-off.** A design that makes the admin
+  path awkward is wrong even if it is "more secure". Locking things down past
+  the point of usability gets the tool bypassed, which is the least secure
+  outcome there is.
+
+Every change, and every doc, states which caller a behaviour applies to. A
+change that alters either caller's experience updates every doc that describes
+it, in the same PR (see **Docs Stay In Sync With The Code**).
+
+**1. The owner, as sysadmin (primary).** The owner drives the homelab through
+interactive Claude sessions (the OAuth operator tier of `hlctrl-mcp`) and the
+`hlctrl` CLI. This is their main sysadmin tool, and it is the more important of
+the two paths.
+
+- **The baseline is ssh as root, not a locked-down agent.** Even a loosely
+  restricted controller is far safer to hand an agent than ssh. A restriction
+  that blocks the owner doesn't make anything safer: it makes the owner skip the
+  tool and use ssh, where nothing is checked, logged or snapshotted.
+- **Risky operations ask; they don't refuse.** For the operator, the server
+  decides per call from what the change adds, then asks the owner. It asks by
+  elicitation, through a flagged `homelab_approve`, or with an approval link,
+  depending on the client. A change that adds nothing risky just runs.
+- **No hoops.** A normal sysadmin action does not need a node-policy edit, a
+  pre-declared allowlist entry or a grant. Shared networks, bind mounts,
+  devices, capabilities, host networking, other projects' resources and
+  external volumes are all normal sysadmin actions.
+- **Friction is a cost, not a free safety win.** Typed CLI confirmations,
+  mandatory reasons and required config keys each add a little; added together
+  they make the tool unusable. Add friction only where the action is
+  irreversible, and prefer the approval flag.
+
+**2. Grant tokens (`hlg_`, role `tenant`) for headless agents (restrictive).**
+A grant token is handed to an agent, usually on a devbox, that works on one
+project without supervision.
+
+- **Inside its scope, the agent may do everything:** edit, deploy, update,
+  restart, rebuild, read logs and so on, without bothering the owner.
+- **Outside its scope, it is contained.** It must not creep into other projects,
+  attach to their networks, mount their paths or secrets, or widen its own
+  reach. Containment rules exist for this caller.
+- **The status quo stays; nothing new gets added.** What an admin set up in the
+  project (an external network, a capability, a bind) stays usable by the
+  tenant. A tenant may remove such an item, but it can't bring it back, and it
+  can't add a new one outside its grant.
+
+**Where restrictions live.**
+
+- **Scope and permissions belong in the server.** They go in `hlctrl-mcp`'s
+  access control and the grant definition (ops × targets, approval, and any
+  allowance for networks, paths or capabilities a grant needs). That's where the
+  owner can give or change them in one place, and where the caller kind is known.
+- **Node policy is hard to edit and blind to the caller.** The helper's
+  `nodes/<host>/policy.yaml` can't tell the owner from a grant. It holds only the
+  node's own facts and the floor every caller shares: the filesystem layout
+  (datasets, roots), where projects may live, and the update settings.
+- **Don't put per-project or per-caller allowlists in node policy.** Anything
+  there applies to the owner as a refusal, and an onerous one gets opened wide to
+  keep it out of the way, which leaves it protecting nothing.
+- **A hard refusal for every caller is only for host-safety floors.** The floor
+  covers:
+  - writes that escape the filesystem through links;
+  - `/proc`, `/sys` and `/dev`;
+  - writes under `.zfs`/`.snapshots`;
+  - dockerd's own storage;
+  - pool roots;
+  - the helper's own integrity;
+  - the helper running an arbitrary host command (see **Node Operations**).
+
+  The list and its reasons are in `docs/decisions/two-caller-roles.md`.
+  Everything else is either grant-scope containment, which never applies to
+  the operator, or an approval prompt.
+- **Each helper request carries the caller's role** (`hlctrl_priv::proto::Role`,
+  threaded as `hlctrl_core::caller::CallerRole`, with no default). The helper's
+  judging by role is being built on `feature/two-caller-model`. Check the code
+  for what already differs per role. The controller asserts it:
+  `admin` for operator sessions and the CLI, `tenant` with the grant's allowance
+  for grant tokens. Anything that judges per caller judges on that role, never
+  on node policy.
+
+When a change adds a refusal, say in the PR which caller it applies to and why
+the owner needs neither a config edit nor ssh to get past it.
+
 ## Structure
 
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
   helper: runs as root, socket-activated, and serves a closed set of typed
   JSON-RPC ops. Spec: `docs/decisions/node-privileged-helper.md`. `hlctrl-core`
-  depends on its lib, which owns `line` and the path newtypes.
+  depends on its lib, which owns `line` and the path newtypes. Each op that
+  judges or touches content carries the caller's `role` (`proto::role`: `admin`,
+  or `tenant` with its projects and allowance). The helper applies the floor
+  (`floor`, `ops::integrity`) to every role, the compose and path rules and the
+  per-project baseline (`baseline`) to a tenant, and scrubs known secret values
+  from tool output (`ops::scrub`).
 - `crates/hlctrl-validate` (lib) — file-format syntax checks for the file tools (YAML,
   JSON, `.env`, and `.toml` files written through them). The only crate that depends on a
   TOML parser; no other crate may parse TOML. `hlctrl-core` calls it.
 - `crates/hlctrl-core` (lib) — shared logic: inventory, SSH dispatch, service
-  discovery, compose-file reads, changelog, the infra-issue Gitea client
+  discovery, compose-file reads, changelog, the project lifecycles
+  (`lifecycle`: create, route, rename, teardown, drift; plan then journaled
+  steps, compose verbs through the `ComposeStep` trait), the infra-issue Gitea client
   (`infra_issue`, shared by the MCP tools and the CLI), the helper client (`priv_client`),
   and the filesystem layer (`fs`: path guard, ZFS/btrfs handles, dataset
   destroy), the service-usage rules served to agents (`usage`, from
   `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
+  Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
+  admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
+  `approval_gate` is the content gate of a compose-file write; `compose_baseline`
+  reads a project's baseline; `standards` is the homelab compose standards check
+  (`server.yaml` `standards`): a tenant is refused an error finding, the admin warned.
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
   `compose.build` over `SshRunner::priv_client`; the helper runs `docker compose
@@ -30,18 +131,18 @@ MCP server that lets agents drive homelab ops.
 - `crates/hlctrl-tui` (lib) — ratatui TUI driven by `hlctrl-compose`'s
   `RunEvent` stream.
 - `crates/hlctrl-cli` (bin `hlctrl`) — thin CLI over the libraries above.
-  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check>`,
+  Compose surface: `hlctrl compose <up|down|pull|start|restart|stop|kill|rebuild|rm|rmi|check|standards>`,
   with single-service / `--node` / `--all-nodes` targeting and
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
   `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
-  infra-issue commands, `storage`, `usage`, `changelog`); each tool's *CLI* paragraph
+  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`); each tool's *CLI* paragraph
   in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
   digests; `PrivClient` refuses those ops until the helper is updated).
-  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` runs
-  the helper's `helper.update` op (it verifies a signed release and replaces its own
+  `hlctrl privileges --update [--version X.Y.Z] [--node X | --all-nodes]` (no
+  confirmation; `--yes` is accepted and ignored) runs the helper's `helper.update` op (it verifies a signed release and replaces its own
   binary; on NixOS it starts `nixos-upgrade.service`); a node opts in with an `update:`
   policy section. `hlctrl privileges --status [--node X | --all-nodes]` shows each helper's
   version, plan against this build and update state (`homelab_helper_status`).
@@ -64,9 +165,17 @@ MCP server that lets agents drive homelab ops.
   for the tool inventory (naming, auth tiers, error model). Besides operator
   sessions (OAuth), it serves scoped grant tokens (`hlg_`, route `/mcp/grant`,
   state in `HOMELAB_MCP_STATE_DIR`): a whitelist of ops × targets, enforced at
-  one choke point (`authz`, `ops`, `grants`), with per-grant approval flags and
-  an audit log. A new grantable tool needs an `ops::TOOL_OPS` entry and an
+  one choke point (`authz`, `ops`, `grants`), with per-grant approval flags,
+  per-rule compose allowances (resolved into the tenant role in `role`) and an
+  audit log. An operator's (admin's) calls are approved as the server decides
+  (`approval`: gate per session or per call, per-tool modes, content triggers).
+  An operator client or the static token whose gate is `none` in `server.yaml`
+  (`approval.gate.clients.<client_id>`, `approval.gate.static_token`) is trusted
+  automation: asked nothing, every would-be ask audited `approved_upstream`. A
+  grant (tenant) is never asked: what its grant and `shared` do not cover is
+  refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
+  (`require_reason`, `shared`, `approval`, Loki)
   is `server.yaml` in the config clone, which it holds read-only
   (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
   serves both repos, each with its own secret: a config-repo push is applied
@@ -205,6 +314,31 @@ armed PR that touches a code path, on the PR merged onto master
   (`.cargo/config.toml`, registry `gitea`); every member crate sets
   `publish = ["gitea"]` so `cargo publish` can never reach crates.io.
 
+### Dependencies stay current
+
+- **The policy.** The workspace tracks the latest release of every dependency, major
+  versions included. Falling behind is a defect: we went from rmcp 1.8 to 3.x without
+  noticing, and a security advisory (RUSTSEC-2026-0462) only surfaced through another
+  project.
+- **When to update.** Any PR that touches dependencies, and any session that finds an
+  outdated crate, updates it. A major bump is done in its own commit, with the breaking
+  changes handled, not deferred.
+- **How to check.** `cargo deny check advisories` (RustSec; `deny.toml`) and
+  `.gitea/scripts/check-outdated.sh` (every direct dependency against its newest stable
+  crates.io release, majors included; it reads `cargo metadata --locked`, because
+  `cargo outdated` skips `workspace = true` dependencies). CI enforces both: `ci-fast`'s
+  `lint` job runs the advisory check on every PR
+  (`.gitea/scripts/check-advisories.sh`, a pinned, checksum-verified cargo-deny), and
+  `.gitea/workflows/deps-weekly.yml` runs both every Monday and on dispatch. That run fails
+  on any finding and keeps one open issue, "deps: outdated or advised dependencies", in step
+  with the result. The advisory check is a PR gate; the outdated check is not (a release
+  elsewhere must not fail an unrelated PR), so a PR that touches dependencies runs
+  `check-outdated.sh` itself.
+- **Exceptions.** An exception (staying behind deliberately) is recorded in the PR, with
+  the reason and an issue to clear it. A deliberately outdated direct dependency is listed in
+  `.gitea/outdated-exceptions.txt` (crate, reason, issue); an advisory ignore in `deny.toml`
+  carries a `reason` that names its issue the same way.
+
 ## CLI And MCP Share The Capability, Not The Output
 
 `hlctrl` and `hlctrl-mcp` are two ingress paths onto the same code in
@@ -236,8 +370,9 @@ on both edges; each renders it for its reader.
   `hlctrl_core::line`, and only on the terminal sinks: `-o json` and MCP results carry the
   data as it is.
 - **What legitimately differs is the edge, not the capability:** the MCP
-  tool's auth tier, grant op key and approval flag; the CLI's typed-path
-  confirmation, `--yes` and table rendering. Surfaces that exist for only one
+  tool's auth tier, grant op key and approval mode; the CLI's typed
+  confirmation (only on the irreversible `dataset-destroy`, `dataset-rollback`
+  and `snapshot-destroy`), `--yes` and table rendering. Surfaces that exist for only one
   ingress by nature (OAuth sessions and grants are MCP; the TUI and config/state
   sync are CLI) are the exception, and a PR that adds a one-sided capability
   says why in its description.
@@ -350,6 +485,13 @@ behaviour and leaves the docs describing the old behaviour is incomplete.
   definition, and `hints` matches it exhaustively). Other documentation (a
   knowledge base, a deployment's runbooks) points at this tool and does not copy
   its rules.
+
+**Every doc is written for both callers** (see **Who This Tool Serves**). A
+refusal, approval or limit is documented with the role it applies to: `admin`,
+`tenant`, or the floor that binds both. Never write a rule as though every
+caller were an untrusted agent. The usage text served to agents
+(`service-usage.md`) tells an admin session that anything short of the floor
+can be approved, and tells a tenant that its scope is final.
 
 Two rules for how, not just whether:
 
@@ -513,9 +655,13 @@ labeled; concurrency `pr-<n>`), three jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
-  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`), the script tests
+  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
+  release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
   (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check
-  the workspace version rules (`check-workspace-version.sh`) and the flake's
+  the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
+  (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and
+  tarball sha256, configured by `deny.toml`; it needs a toolchain, so `lint` installs the
+  pinned Rust like `rust` does, and no secret) and the flake's
   eval-only `module-policy-modes` check (`docker/dev/nix-check.sh`, a pinned
   `nixos/nix` container; `flake.nix` is not a code path). `rust`: when a code
   path changed (`.gitea/scripts/code-paths.sh`: `crates/`, `docker/`,
@@ -568,6 +714,13 @@ Required checks: exactly `CI / ci-fast (pull_request)` and
 `master` (`block_on_outdated_branch: false`) — do not rebase a branch because
 master moved, and never add a bot that force-pushes PRs. Gitea reads `ci.yml`
 from the PR head, so a PR defines its own gate.
+
+**`.gitea/workflows/deps-weekly.yml`** (`schedule`, Mondays 05:17 UTC, and
+`workflow_dispatch`; runs on the default branch): `deps-weekly.sh` runs the advisory check and
+`check-outdated.sh`, fails on any finding, and with `GIT_PUSH_TOKEN` (as `GITEA_TOKEN`) opens
+or updates the one issue "deps: outdated or advised dependencies" with the list, closing it
+when both are clean. Filing needs the bot token to carry `write:issue`; if the API refuses,
+the run only warns and still fails on the finding.
 
 **`.gitea/workflows/master.yml`** (every push to master; `master-plan.sh`):
 `tag` — `:tree-<tree>` exists (ci-slow tested this tree): add `:sha-<commit>`
@@ -652,7 +805,7 @@ protection `master` with `enable_push=false`, the two required checks,
 | `LABEL_ARMERS` | variable (required) | Space-separated logins whose `automerge` label arms a PR at the head it had when they added it: the owner |
 | `RELEASE_SENDERS` | variable (required) | Space-separated logins allowed to publish a release: the owner. Unset, every release fails closed |
 | `CI_COMMIT_EMAIL` | variable (optional) | Commit e-mail of the roll PR's and the `nixbump` commits (the bot account's address) |
-| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`): merges PRs, posts `verified`, fills release notes, opens the roll PR |
+| `GIT_PUSH_TOKEN` | secret (repo) | CI bot token (`write:repository`, `write:package`; add `write:issue` for the weekly dependency issue): merges PRs, posts `verified`, fills release notes, opens the roll PR, files the "deps: outdated or advised dependencies" issue |
 | `PACKAGE_REGISTRY_TOKEN` | secret (user-level) | owner token: images, cargo registry (`Bearer` prefix), generic packages |
 | `HLCTRL_SIGNING_KEY` | secret | PKCS#8 PEM Ed25519 private key: the release signs `hlctrl-priv` with it; the public half is the `update.public_key` in node policies. An empty key fails the release |
 | `NIX_CONFIG_REPO` | variable (optional) | `owner/name` of a GitHub repo whose `flake.nix` pins `homelab-ctrl.url = "git+<this repo's URL>?ref=refs/tags/vX.Y.Z"`; unset, the `nixbump` job is skipped |

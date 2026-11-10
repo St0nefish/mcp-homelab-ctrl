@@ -267,6 +267,74 @@ pub fn env_keys(content: &str) -> Result<Vec<String>, EnvParseError> {
         .collect())
 }
 
+/// Each assignment's value as a dotenv reader (compose's among them) takes
+/// it, in file order: what compose interpolates when the file is its
+/// `--env-file`, an `include` `env_file`, or a service's `env_file`. For the
+/// helper's secret scrub only; the values never leave it.
+///
+/// - single quotes: the text between them, literally;
+/// - double quotes: the text between them, with `\n`, `\r`, `\t`, `\\` and
+///   `\"` unescaped (any other `\x` kept as written);
+/// - unquoted: the text up to a ` #` comment, without surrounding whitespace
+///   (the value's whitespace is not its own in a dotenv line).
+///
+/// `${VAR}` references inside a value are not expanded: an expanded value is
+/// built from other values the scrub holds anyway. Empty values are left
+/// out. A file that does not parse yields none.
+pub fn assignment_values(content: &str) -> Vec<String> {
+    let Ok(assignments) = parse_env_assignments(content) else {
+        return Vec::new();
+    };
+    let mut out = Vec::new();
+    for a in assignments {
+        let raw = content[a.value_start..]
+            .trim_start_matches([' ', '\t'])
+            .to_string();
+        let value = match raw.chars().next() {
+            Some('\'') => raw[1..].split('\'').next().unwrap_or("").to_string(),
+            Some('"') => unescape_double(&raw[1..]),
+            _ => {
+                let line = &content[a.value_start..a.line_end];
+                let body = match line.find(" #").or_else(|| line.find("\t#")) {
+                    Some(i) => &line[..i],
+                    None => line,
+                };
+                body.trim_matches(|c: char| c.is_ascii_whitespace())
+                    .to_string()
+            }
+        };
+        if !value.is_empty() {
+            out.push(value);
+        }
+    }
+    out
+}
+
+/// The body of a double-quoted value, up to its unescaped closing quote.
+fn unescape_double(rest: &str) -> String {
+    let mut out = String::new();
+    let mut chars = rest.chars();
+    while let Some(c) = chars.next() {
+        match c {
+            '"' => break,
+            '\\' => match chars.next() {
+                Some('n') => out.push('\n'),
+                Some('r') => out.push('\r'),
+                Some('t') => out.push('\t'),
+                Some('\\') => out.push('\\'),
+                Some('"') => out.push('"'),
+                Some(other) => {
+                    out.push('\\');
+                    out.push(other);
+                }
+                None => out.push('\\'),
+            },
+            c => out.push(c),
+        }
+    }
+    out
+}
+
 // ---------------------------------------------------------------------------
 // Editing
 // ---------------------------------------------------------------------------
@@ -382,10 +450,7 @@ pub fn env_value<'a>(content: &'a str, key: &EnvKey) -> Result<Option<&'a str>, 
     let value = match raw.chars().next() {
         Some('\'') => quoted('\'', &['\'']),
         Some('"') => quoted('"', &['"', '\\', '$']),
-        _ => (!raw.contains(|c: char| {
-            c.is_ascii_whitespace() || matches!(c, '#' | '\'' | '"' | '\\' | '$')
-        }))
-        .then_some(raw),
+        _ => (!raw.contains(not_bare)).then_some(raw),
     };
     match value {
         Some("") => Err(EnvEditError::EmptyValue {
@@ -394,6 +459,12 @@ pub fn env_value<'a>(content: &'a str, key: &EnvKey) -> Result<Option<&'a str>, 
         Some(v) => Ok(Some(v)),
         None => Err(uncopyable()),
     }
+}
+
+/// A byte a bare env value cannot hold as it is: whitespace, `#`, a quote,
+/// `\` or `$` (each read differently by some consumer).
+fn not_bare(c: char) -> bool {
+    c.is_ascii_whitespace() || matches!(c, '#' | '\'' | '"' | '\\' | '$')
 }
 
 /// Refuse a value that cannot be written as a single-quoted env value.
@@ -428,13 +499,45 @@ pub fn check_env_value(key: &EnvKey, value: &str) -> Result<(), EnvEditError> {
 /// The caller is responsible for the returned `String`'s lifetime: it holds a
 /// secret, and the controller wraps it in `Zeroizing`.
 pub fn splice_env_value(content: &str, slot: &EnvSlot, key: &EnvKey, value: &str) -> String {
-    let mut out = String::with_capacity(content.len() + key.as_str().len() + value.len() + 6);
+    splice(content, slot, key, value.len() + 2, |out| {
+        out.push('\'');
+        out.push_str(value);
+        out.push('\'');
+    })
+}
+
+/// `content` with `key` set to `value` at `slot`, written bare (`KEY=value`),
+/// as [`splice_env_value`] places it; `None` for a value a bare assignment
+/// does not hold as it is (empty, or holding whitespace, `#`, a quote, `\` or
+/// `$`): [`splice_env_value`] quotes those. For a value that is not a secret,
+/// such as a path, written the way a person would.
+pub fn splice_env_plain(
+    content: &str,
+    slot: &EnvSlot,
+    key: &EnvKey,
+    value: &str,
+) -> Option<String> {
+    if value.is_empty() || value.contains(not_bare) {
+        return None;
+    }
+    Some(splice(content, slot, key, value.len(), |out| {
+        out.push_str(value);
+    }))
+}
+
+/// `content` with the value `write` writes (`len` bytes) at `slot`.
+fn splice(
+    content: &str,
+    slot: &EnvSlot,
+    key: &EnvKey,
+    len: usize,
+    write: impl Fn(&mut String),
+) -> String {
+    let mut out = String::with_capacity(content.len() + key.as_str().len() + len + 4);
     match slot {
         EnvSlot::Replace(range) => {
             out.push_str(&content[..range.start]);
-            out.push('\'');
-            out.push_str(value);
-            out.push('\'');
+            write(&mut out);
             out.push_str(&content[range.end..]);
         }
         EnvSlot::Append => {
@@ -448,13 +551,76 @@ pub fn splice_env_value(content: &str, slot: &EnvSlot, key: &EnvKey, value: &str
                 out.push_str(eol);
             }
             out.push_str(key.as_str());
-            out.push_str("='");
-            out.push_str(value);
-            out.push('\'');
+            out.push('=');
+            write(&mut out);
             out.push_str(eol);
         }
     }
     out
+}
+
+/// One assignment's key and the length of its value, as `secret.list`
+/// reports it. Never the value.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct EnvValueLen {
+    pub key: String,
+    /// The value's length in bytes as written: everything after the `=` to
+    /// the end of its line, less one pair of enclosing matching quotes.
+    /// Nothing is trimmed and no escape is interpreted. `None` for a value
+    /// that spans several lines.
+    pub value_len: Option<u64>,
+}
+
+/// Every assignment of `content`, in file order, with its value's length
+/// ([`EnvValueLen`]). A repeated key is listed once per assignment, as
+/// [`env_keys`] lists it.
+///
+/// # Errors
+///
+/// [`EnvParseError`], as [`parse_env_assignments`].
+pub fn env_value_lens(content: &str) -> Result<Vec<EnvValueLen>, EnvParseError> {
+    Ok(parse_env_assignments(content)?
+        .into_iter()
+        .map(|a| {
+            let value_len = (!a.multi_line).then(|| {
+                let raw = &content.as_bytes()[a.value_start..a.line_end];
+                let inner = match raw {
+                    [q @ (b'\'' | b'"'), inner @ .., end] if q == end => inner,
+                    _ => raw,
+                };
+                inner.len() as u64
+            });
+            EnvValueLen {
+                key: a.key,
+                value_len,
+            }
+        })
+        .collect())
+}
+
+/// `content` without `key`'s assignment: its whole line, line ending
+/// included, and nothing else. `None` when the file does not assign `key`.
+///
+/// # Errors
+///
+/// As [`locate_env_key`]: the file does not parse, assigns some key more than
+/// once, or sets `key` with a value spanning several lines. Each is a refusal
+/// rather than a guess at which line to drop.
+pub fn remove_env_key(content: &str, key: &EnvKey) -> Result<Option<String>, EnvEditError> {
+    let EnvSlot::Replace(range) = locate_env_key(content, key)? else {
+        return Ok(None);
+    };
+    let start = content[..range.start].rfind('\n').map_or(0, |i| i + 1);
+    let rest = &content[range.end..];
+    let eol = if rest.starts_with("\r\n") {
+        2
+    } else {
+        usize::from(rest.starts_with('\n'))
+    };
+    let mut out = String::with_capacity(content.len());
+    out.push_str(&content[..start]);
+    out.push_str(&content[range.end + eol..]);
+    Ok(Some(out))
 }
 
 #[cfg(test)]
@@ -482,6 +648,30 @@ mod tests {
             "$A",
         ] {
             assert!(EnvKey::parse(k).is_err(), "{k:?} must be refused");
+        }
+    }
+
+    /// A plain splice writes the value bare where the quoted one would
+    /// quote it, and declines a value a bare assignment does not hold.
+    #[test]
+    fn a_plain_splice_writes_bare_or_declines() {
+        let k = EnvKey::parse("P").unwrap();
+        let file = "export P=/old # c\r\nQ=1\r\n";
+        let slot = locate_env_key(file, &k).unwrap();
+        assert_eq!(
+            splice_env_plain(file, &slot, &k, "/new").as_deref(),
+            Some("export P=/new\r\nQ=1\r\n")
+        );
+        assert_eq!(
+            splice_env_value(file, &slot, &k, "/new"),
+            "export P='/new'\r\nQ=1\r\n"
+        );
+        assert_eq!(
+            splice_env_plain("Q=1", &EnvSlot::Append, &k, "/new").as_deref(),
+            Some("Q=1\nP=/new\n")
+        );
+        for v in ["", "a b", "a#b", "$x", "a'b", "a\\b"] {
+            assert_eq!(splice_env_plain(file, &slot, &k, v), None, "{v:?}");
         }
     }
 
@@ -765,6 +955,68 @@ AFTER=1
         ));
     }
 
+    #[test]
+    fn value_lengths_drop_one_pair_of_quotes_and_trim_nothing() {
+        let lens = env_value_lens(
+            "# c\nA=abc\nB='hunter2'\nexport C = \"x y\"\nD=\nE='l1\nl2'\nF=a \r\nA=1\n",
+        )
+        .unwrap();
+        let got: Vec<(&str, Option<u64>)> =
+            lens.iter().map(|l| (l.key.as_str(), l.value_len)).collect();
+        assert_eq!(
+            got,
+            [
+                ("A", Some(3)),
+                ("B", Some(7)),
+                // The space after `=` is the value's: nothing is trimmed.
+                ("C", Some(6)),
+                ("D", Some(0)),
+                ("E", None),
+                ("F", Some(2)),
+                ("A", Some(1)),
+            ]
+        );
+        assert!(env_value_lens("A='open\n").is_err());
+    }
+
+    #[test]
+    fn removing_a_key_drops_its_line_and_nothing_else() {
+        let k = key("B");
+        assert_eq!(
+            remove_env_key("A=1\nB=2\nC=3\n", &k).unwrap().as_deref(),
+            Some("A=1\nC=3\n")
+        );
+        assert_eq!(
+            remove_env_key("A=1\r\n  export B = '2'\r\nC=3", &k)
+                .unwrap()
+                .as_deref(),
+            Some("A=1\r\nC=3")
+        );
+        assert_eq!(
+            remove_env_key("A=1\nB=2", &k).unwrap().as_deref(),
+            Some("A=1\n")
+        );
+        assert_eq!(remove_env_key("B=2\n", &k).unwrap().as_deref(), Some(""));
+        // `a\r\r\n` is the value `a\r` and one CRLF: both go with the line.
+        assert_eq!(
+            remove_env_key("B=a\r\r\nC=1\n", &k).unwrap().as_deref(),
+            Some("C=1\n")
+        );
+        assert_eq!(remove_env_key("A=1\n", &k).unwrap(), None);
+        assert!(matches!(
+            remove_env_key("B=1\nB=2\n", &k),
+            Err(EnvEditError::Repeated { .. })
+        ));
+        assert!(matches!(
+            remove_env_key("B='l1\nl2'\nC=1\n", &k),
+            Err(EnvEditError::MultiLine { .. })
+        ));
+        assert!(matches!(
+            remove_env_key("not env\n", &k),
+            Err(EnvEditError::Parse(_))
+        ));
+    }
+
     mod props {
         use proptest::prelude::*;
 
@@ -829,5 +1081,22 @@ AFTER=1
                 }
             }
         }
+    }
+
+    #[test]
+    fn assignment_values_are_read_as_compose_reads_them() {
+        let text = concat!(
+            "# comment\n",
+            "A=plain # trailing\n",
+            "export B='single # kept'\n",
+            "C=\"dq \\\"x\\\"\\nnext\"\n",
+            "D=\n",
+            "E=\"multi\nline\"\n",
+        );
+        assert_eq!(
+            assignment_values(text),
+            vec!["plain", "single # kept", "dq \"x\"\nnext", "multi\nline"]
+        );
+        assert!(assignment_values("not an env file\n").is_empty());
     }
 }

@@ -55,6 +55,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use hlctrl_core::HlError;
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::changelog::{
     ChangelogAddParams, ChangelogFilter, changelog_add, changelog_list, changelog_show,
 };
@@ -66,9 +67,10 @@ use hlctrl_core::files::change::{AttrsChange, FileChange, change_attrs, edit_fil
 use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_file;
 use hlctrl_core::files::remove as file_remove;
+use hlctrl_core::files::secret_check::{SecretCheck, secret_check};
 use hlctrl_core::files::secrets::{
-    CopyRequest, GenerateRequest, SecretWrite, list_secrets, secret_copy_matched,
-    secret_generate_matched, secret_set_matched,
+    CopyRequest, DeleteRequest, EnvKey, GenerateRequest, SecretDeleted, SecretWrite, list_secrets,
+    secret_copy_matched, secret_delete_matched, secret_generate_matched, secret_set_matched,
 };
 use hlctrl_core::files::target::{
     FileAddress, FileSelector, ResolvedFile, resolve_dir_matched, resolve_file_matched,
@@ -93,6 +95,9 @@ use hlctrl_core::priv_client::proto::types::RootName;
 use hlctrl_core::priv_client::proto::zfs_ops::{
     Dataset, HoldTag, SetProp, SnapshotName, ZfsDepthN,
 };
+use hlctrl_core::resolver::OpRef;
+use hlctrl_core::resolver::op_cli::OpResolver;
+use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
 use hlctrl_core::types::ServiceMatch;
 use serde_json::{Value, json};
@@ -100,6 +105,12 @@ use tracing::warn;
 
 use crate::HomelabServer;
 use crate::principal::Principal;
+
+/// Why a lifecycle verb on this server's own service is refused for every
+/// caller (design record F1).
+const SELF_LIFECYCLE_WHY: &str = "stopping or recreating the server's own container kills the \
+     process running the operation, and the node helper then kills compose half-way. Run \
+     `hlctrl compose` from a workstation, or redeploy through a published release";
 use crate::{audit, grants};
 
 // ---------------------------------------------------------------------------
@@ -114,12 +125,21 @@ use crate::{audit, grants};
 pub(crate) struct Authorized<T> {
     op: &'static str,
     subject: T,
+    /// The role of the principal it was authorized for, with the allowance
+    /// resolved for this subject (`crate::role::caller_for`): what every
+    /// helper request the action makes carries.
+    caller: CallerRole,
 }
 
 impl<T> Authorized<T> {
     /// The op this witness authorizes.
     pub(crate) fn op(&self) -> &'static str {
         self.op
+    }
+
+    /// Who the action runs for.
+    pub(crate) fn caller(&self) -> CallerRole {
+        self.caller.clone()
     }
 
     /// Fail unless this witness authorizes `op`: an action takes only the
@@ -177,6 +197,13 @@ pub(crate) trait Subject {
     /// more than the targets do; `None` notes each target.
     fn audit(&self) -> Option<Value> {
         None
+    }
+
+    /// The containers the subject resolved, with their compose services:
+    /// what a grant's container rule allowance is resolved against
+    /// (`crate::role`). None for a subject that names no container.
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        Vec::new()
     }
 }
 
@@ -325,6 +352,10 @@ impl Subject for Container {
     fn targets(&self) -> Vec<OpTarget> {
         vec![container_of(&self.0)]
     }
+
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        vec![&self.0]
+    }
 }
 
 impl Subject for Compose {
@@ -334,6 +365,13 @@ impl Subject for Compose {
             ComposeScope::Containers { containers, .. } => {
                 containers.iter().map(container_of).collect()
             }
+        }
+    }
+
+    fn containers(&self) -> Vec<&ServiceMatch> {
+        match &self.scope {
+            ComposeScope::Project => Vec::new(),
+            ComposeScope::Containers { containers, .. } => containers.iter().collect(),
         }
     }
 
@@ -368,7 +406,8 @@ impl Subject for ResolvedFile {
             node: self.node.clone(),
             project: self.project.as_ref().map(|p| p.as_str().to_string()),
             path: self.path.clone(),
-            root: Some(self.path_ref.root.to_string()),
+            root: self.path_ref.as_root().map(|r| r.root.to_string()),
+            rel_in_root: self.path_ref.as_root().map(|r| r.rel.to_string()),
         }]
     }
 }
@@ -568,7 +607,17 @@ impl HomelabServer {
                 }
             }
         }
-        Ok(Authorized { op, subject })
+        let caller = crate::role::caller_for(
+            principal,
+            &targets,
+            &subject.containers(),
+            &self.policy.current(),
+        );
+        Ok(Authorized {
+            op,
+            subject,
+            caller,
+        })
     }
 
     /// The uniform refusal: note the real reason and what the call named or
@@ -869,46 +918,73 @@ impl HomelabServer {
         }
     }
 
-    /// Refuse `service` (`self_target`) when any of its `matches` is this
-    /// server's own compose project, whoever calls. Called before the
-    /// matches are resolved: every match is checked, so an ambiguous result
-    /// that includes this server's own project cannot be disambiguated into
-    /// it. Compares the discovered compose project label, so a service-name
-    /// alias is covered. `why` says what acting on it would do.
-    fn refuse_self_target(
+    /// This server's own identity when `m` is a match of its own compose
+    /// project.
+    fn own_project(&self, m: &ServiceMatch) -> Option<&crate::SelfIdentity> {
+        self.self_identity.as_ref().filter(|id| id.matches(m))
+    }
+
+    /// The `self_target` refusal of `service`, whose matches include this
+    /// server's own project; `why` says what acting on it would do.
+    fn self_target_error(&self, service: &str, why: &str) -> HlError {
+        let (project, node) = self
+            .self_identity
+            .as_ref()
+            .map_or(("", ""), |id| (id.project.as_str(), id.node.as_str()));
+        HlError::SelfTarget {
+            message: format!(
+                "'{service}' resolves to this server's own compose project '{project}' on \
+                 {node}: {why}"
+            ),
+        }
+    }
+
+    /// Refuse a grant's `service` (`self_target`) when any of its `matches`
+    /// is this server's own compose project; an admin's call passes, to be
+    /// asked about once resolved. Called before the matches are resolved:
+    /// every match is checked, so an ambiguous result that includes this
+    /// server's own project cannot be disambiguated into it. Compares the
+    /// discovered compose project label, so a service-name alias is covered.
+    /// `why` says what acting on it would do.
+    fn refuse_grant_self_target(
         &self,
+        principal: &Principal,
         service: &str,
         matches: &[ServiceMatch],
         why: &str,
     ) -> Result<(), HlError> {
-        match &self.self_identity {
-            Some(id) if matches.iter().any(|m| id.matches(m)) => Err(HlError::SelfTarget {
-                message: format!(
-                    "'{service}' resolves to this server's own compose project '{}' on {}: {why}",
-                    id.project, id.node
-                ),
-            }),
-            _ => Ok(()),
+        if matches!(principal, Principal::Grant(_))
+            && matches.iter().any(|m| self.own_project(m).is_some())
+        {
+            return Err(self.self_target_error(service, why));
         }
+        Ok(())
     }
 
-    /// Refuse a file tool's resolved `target` (`self_target`) when it lies in
-    /// this server's own compose project on its node, whoever calls and
-    /// however it was addressed (the root-addressed form names no service,
-    /// so the check is on the project the path resolved into). Every
-    /// mutating op (`file.edit`, `file.write`, `file.attrs`, `file.remove`,
-    /// `file.rename`, `dir.create`, `dir.remove`) is refused there: the
-    /// project's compose file, `.env` and `secrets/` decide what this server
-    /// runs with. A read (`file.read`, `file.list`) is refused only inside
+    /// Guard a file tool's resolved `target` when it lies in this server's
+    /// own compose project on its node, however it was addressed (the
+    /// root-addressed form names no service, so the check is on the project
+    /// the path resolved into). A mutating op (`file.edit`, `file.write`,
+    /// `file.attrs`, `file.remove`, `file.rename`, `dir.create`,
+    /// `dir.remove`) there is refused for a grant (`self_target`) and asks an
+    /// admin's approval (trigger `self_target`): the project's compose file,
+    /// `.env` and `secrets/` decide what this server runs with. A read
+    /// (`file.read`, `file.list`) is refused, for every caller, only inside
     /// the project's `secrets/`, which hold this server's credentials (the
     /// path guard refuses reading any project's `secrets/` too). A mutation
     /// of a root-addressed path on this server's own node, whose enclosing
     /// project the node could not say (`ResolvedFile::project_unknown`), is
-    /// refused as well, with the helper's `unavailable` error: the project
-    /// cannot be ruled out as this server's own. So is one in a directory that
-    /// several projects claim equally when this server's own project is one of
-    /// them (`ResolvedFile::project_claimants`), with `self_target`.
-    pub(crate) fn refuse_self_file(&self, op: &str, target: &ResolvedFile) -> Result<(), HlError> {
+    /// refused for every caller, with the helper's `unavailable` error: the
+    /// project cannot be ruled out as this server's own, and an approval
+    /// could not say what it approves. So is one in a directory that several
+    /// projects claim equally when this server's own project is one of them
+    /// (`ResolvedFile::project_claimants`), with `self_target`.
+    pub(crate) async fn self_file_gate(
+        &self,
+        principal: &Principal,
+        op: &str,
+        target: &ResolvedFile,
+    ) -> Result<(), HlError> {
         let Some(id) = &self.self_identity else {
             return Ok(());
         };
@@ -971,23 +1047,40 @@ impl HomelabServer {
         if !ours {
             return Ok(());
         }
-        let refuse = if reads {
+        if reads {
             let secrets = format!("{}/secrets", target.service_dir.trim_end_matches('/'));
-            target.path == secrets || target.path.starts_with(&format!("{secrets}/"))
-        } else {
-            true
-        };
-        if !refuse {
+            if target.path == secrets || target.path.starts_with(&format!("{secrets}/")) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} is in the secrets/ of this server's own compose project '{}' on \
+                         {}: they are this server's own credentials, which no tool reads out",
+                        target.path, id.project, id.node
+                    ),
+                });
+            }
             return Ok(());
         }
-        Err(HlError::SelfTarget {
-            message: format!(
-                "{} is in this server's own compose project '{}' on {}: its files decide \
-                 what this server runs with and its secrets are this server's own \
-                 credentials. Change them on the node directly",
-                target.path, id.project, id.node
-            ),
-        })
+        if matches!(principal, Principal::Grant(_)) {
+            return Err(HlError::SelfTarget {
+                message: format!(
+                    "{} is in this server's own compose project '{}' on {}: its files decide \
+                     what this server runs with and its secrets are this server's own \
+                     credentials. A grant cannot change them",
+                    target.path, id.project, id.node
+                ),
+            });
+        }
+        let what = format!(
+            "{op} of {} changes the files that decide what this server runs with",
+            target.path
+        );
+        self.approve_self_target(
+            principal,
+            op,
+            json!({"node": target.node, "project": id.project, "path": target.path}),
+            what,
+        )
+        .await
     }
 
     /// Resolve `service` to one compose project location and authorize `op`
@@ -1004,11 +1097,11 @@ impl HomelabServer {
     }
 
     /// As [`Self::project_target`], for a secret write (`secret.generate`,
-    /// either side of `secret.copy`): a match that is this server's own
-    /// project refuses the call (`self_target`), whoever calls, before
-    /// resolving. Its `secrets/` hold this server's credentials, which no
-    /// tool may read out or overwrite (`homelab_secret_set` resolves through
-    /// this too; the file tools are guarded by [`Self::refuse_self_file`]).
+    /// either side of `secret.copy`, `secret.set`): a match that is this
+    /// server's own project refuses a grant's call (`self_target`) before
+    /// resolving, and an admin's call resolved to it asks for approval
+    /// (trigger `self_target`). Its `secrets/` hold this server's
+    /// credentials (the file tools are guarded by [`Self::self_file_gate`]).
     pub(crate) async fn secret_project_target(
         &self,
         principal: &Principal,
@@ -1021,15 +1114,29 @@ impl HomelabServer {
             op,
             service,
             node,
-            Some(
-                "its secrets are this server's own credentials. \
-                 Manage them on the node directly",
-            ),
+            Some("its secrets are this server's own credentials, which a grant cannot write"),
         )
         .await
     }
 
+    /// Its `self_target` approval is asked when it ends, beside the tool's
+    /// `always` reason, unless the caller gathers itself.
     async fn project_target_guarded(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        refuse_self: Option<&str>,
+    ) -> Result<(Inventory, Authorized<Project>), HlError> {
+        self.gathered(
+            principal,
+            self.project_target_gathering(principal, op, service, node, refuse_self),
+        )
+        .await
+    }
+
+    async fn project_target_gathering(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1048,7 +1155,7 @@ impl HomelabServer {
             project_of,
         )?;
         if let Some(why) = refuse_self {
-            self.refuse_self_target(service, &matches, why)?;
+            self.refuse_grant_self_target(principal, service, &matches, why)?;
         }
         let m = self.resolved(
             principal,
@@ -1056,6 +1163,22 @@ impl HomelabServer {
             &named,
             discovery::resolve_target(matches, node),
         )?;
+        if refuse_self.is_some()
+            && let Some(id) = self.own_project(&m)
+        {
+            let what = format!(
+                "{op} writes the secrets/ of '{}' on {}, which hold this server's own \
+                 credentials",
+                id.project, id.node
+            );
+            self.approve_self_target(
+                principal,
+                op,
+                json!({"node": m.node, "project": m.project}),
+                what,
+            )
+            .await?;
+        }
         Ok((inv, self.authorize(principal, op, Project(m))?))
     }
 
@@ -1151,9 +1274,9 @@ impl HomelabServer {
     /// helper's enumeration. Every match must be in a project a project or
     /// root rule listing `op` covers: a container rule never does, since the
     /// run creates a container no rule names. A match that is this server's
-    /// own project refuses the call (`self_target`), whoever calls, before
-    /// resolving: a container of it runs with this server's credentials and
-    /// secrets.
+    /// own project refuses a grant's call (`self_target`) before resolving:
+    /// a container of it runs with this server's credentials and secrets.
+    /// An admin's run there asks for approval (`approve_oneshot`).
     pub(crate) async fn oneshot_target(
         &self,
         principal: &Principal,
@@ -1179,11 +1302,11 @@ impl HomelabServer {
             |m| permits(principal, op, &project_of(m)),
             project_of,
         )?;
-        self.refuse_self_target(
+        self.refuse_grant_self_target(
+            principal,
             service,
             &matches,
-            "a container of it runs with this server's credentials and secrets. \
-             Use `docker compose run` on the node directly",
+            "a container of it runs with this server's credentials and secrets",
         )?;
         let m = self.resolved(
             principal,
@@ -1211,10 +1334,32 @@ impl HomelabServer {
     /// match is a container of a project a project, root or node rule
     /// covers, a container
     /// a container rule covers, or (when the name is the project's own) a
-    /// container of a project holding a covered container. A match that is
-    /// this server's own project refuses the call (`self_target`), whoever
-    /// calls.
+    /// container of a project holding a covered container.
+    ///
+    /// A match that is this server's own project refuses a grant's call
+    /// (`self_target`). For an admin, [`Self::self_compose_gate`] decides
+    /// once the project resolved to it: a lifecycle verb touching the
+    /// server's own service is refused, anything else asks for approval.
+    ///
+    /// Its `self_target` approval is asked when it ends, beside the tool's
+    /// `always` reason, unless the caller gathers itself (`homelab_compose`
+    /// asks it with its dry run's items).
     pub(crate) async fn compose_target(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        service: &str,
+        node: Option<&str>,
+        services: &[String],
+    ) -> Result<(Inventory, Authorized<Compose>), HlError> {
+        self.gathered(
+            principal,
+            self.compose_target_gathering(principal, op, service, node, services),
+        )
+        .await
+    }
+
+    async fn compose_target_gathering(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1249,23 +1394,21 @@ impl HomelabServer {
             },
             project_of,
         )?;
-        self.refuse_self_target(
-            service,
-            &matches,
-            "recreating or stopping it would kill the process running the operation. \
-             Redeploy through a published release (release.yml, Watchtower), or run \
-             `hlctrl compose` from a workstation",
-        )?;
+        self.refuse_grant_self_target(principal, service, &matches, SELF_LIFECYCLE_WHY)?;
         let m = self.resolved(
             principal,
             op,
             &named,
             discovery::resolve_target(matches, node),
         )?;
+        self.self_compose_gate(principal, op, &inv, &m, service, services)
+            .await?;
+        self.self_network_gate(op, &inv, &m).await?;
         let scope = if permits(principal, op, &project_of(&m)) {
             ComposeScope::Project
         } else if by_container {
-            self.compose_containers(op, &inv, &m, services).await?
+            self.compose_containers(op, &inv, principal.caller_role(), &m, services)
+                .await?
         } else {
             return Err(self.refuse(
                 op,
@@ -1281,6 +1424,197 @@ impl HomelabServer {
         Ok((inv, self.authorize(principal, op, subject)?))
     }
 
+    /// An admin's compose call of `op` on `services` (none: the whole
+    /// project) of `m`, when `m` is this server's own project:
+    ///
+    /// - `pull` asks for approval (trigger `self_target`);
+    /// - every other verb is a lifecycle verb (`down` and `rmi` act on the
+    ///   whole project). One that would stop or recreate the server's own
+    ///   service (`HLCTRL_MCP_SELF_SERVICE`) is refused, as is every one
+    ///   while that service is not configured: the server would be killed
+    ///   mid-call, and the helper kills compose half-way when the server's
+    ///   channel drops. What a verb touches is the named services and, for
+    ///   `up`, `start` and `rebuild`, every service they depend on;
+    /// - a lifecycle verb on other services of the project asks for
+    ///   approval.
+    async fn self_compose_gate(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        inv: &Inventory,
+        m: &ServiceMatch,
+        service: &str,
+        services: &[String],
+    ) -> Result<(), HlError> {
+        let Some(id) = self.own_project(m) else {
+            return Ok(());
+        };
+        let target = json!({"node": m.node, "project": m.project, "services": services});
+        if op == "compose.pull" {
+            let what = format!(
+                "{op} of '{}' on {} pulls new images for this server's own project",
+                id.project, id.node
+            );
+            return self.approve_self_target(principal, op, target, what).await;
+        }
+        let Some(own) = id.service.as_deref() else {
+            return Err(self.self_target_error(
+                service,
+                &format!(
+                    "{SELF_LIFECYCLE_WHY} (HLCTRL_MCP_SELF_SERVICE is not set, so every \
+                     service of the project counts as the server's own)"
+                ),
+            ));
+        };
+        if services.is_empty() {
+            return Err(self.self_target_error(
+                service,
+                &format!(
+                    "{op} on the whole project touches the server's own service '{own}': \
+                     {SELF_LIFECYCLE_WHY}. Name the other services in `services` to act on them"
+                ),
+            ));
+        }
+        let touched: BTreeSet<String> =
+            if matches!(op, "compose.up" | "compose.start" | "compose.rebuild") {
+                compose_read::service_graph_matched(
+                    self.runner.as_ref(),
+                    inv,
+                    &self.cfg,
+                    principal.caller_role(),
+                    m.clone(),
+                )
+                .await
+                .and_then(|g| g.closure(services.iter().map(String::as_str)))
+                .map_err(|e| {
+                    self.self_target_error(
+                        service,
+                        &format!(
+                            "which services {op} would touch is not known ({}: {e}), so it \
+                             cannot be ruled out that it touches the server's own service \
+                             '{own}': {SELF_LIFECYCLE_WHY}",
+                            code_of(&e)
+                        ),
+                    )
+                })?
+            } else {
+                services.iter().cloned().collect()
+            };
+        if touched.contains(own) {
+            return Err(self.self_target_error(
+                service,
+                &format!("{op} touches the server's own service '{own}': {SELF_LIFECYCLE_WHY}"),
+            ));
+        }
+        let what = format!(
+            "{op} of {} in '{}' on {}, beside this server's own service '{own}'",
+            touched.into_iter().collect::<Vec<_>>().join(", "),
+            id.project,
+            id.node
+        );
+        self.approve_self_target(principal, op, target, what).await
+    }
+
+    /// Refuse, for every caller, a compose `op` on project `m` that would
+    /// remove or recreate a docker network this server's own container is
+    /// attached to (`self_network`, [`hlctrl_core::self_network`]): `down`
+    /// or `rmi` of a project declaring one non-external, `up` or `rebuild`
+    /// whose rendered definition of one differs from the live network. Only
+    /// on this server's own node, and only with the self variables set;
+    /// any other op passes. When the server's networks or the project's
+    /// cannot be read, it is refused too (`reason: unknown`): it cannot be
+    /// ruled out.
+    pub(crate) async fn self_network_gate(
+        &self,
+        op: &'static str,
+        inv: &Inventory,
+        m: &ServiceMatch,
+    ) -> Result<(), HlError> {
+        use hlctrl_core::self_network::{self, Effect};
+        let Some(id) = &self.self_identity else {
+            return Ok(());
+        };
+        let Some(effect) = Effect::of_op(op) else {
+            return Ok(());
+        };
+        if m.node != id.node {
+            return Ok(());
+        }
+        let refuse = |reason: &str, networks: Vec<String>, what: String| {
+            let mut data = hlctrl_core::error::ErrorData::new();
+            data.insert("node".into(), json!(m.node));
+            data.insert("project".into(), json!(m.project));
+            data.insert("op".into(), json!(op));
+            data.insert("reason".into(), json!(reason));
+            data.insert("networks".into(), json!(networks));
+            HlError::SelfNetwork {
+                message: format!(
+                    "{op} of '{}' on {}: {what}. This server reaches {} through those \
+                     networks, so the operation would cut it off mid-run. Do it over ssh on \
+                     the node, or with `hlctrl compose` from a workstation; if this server's \
+                     address on the network moves, update the hlctrl key's `from=` pins first",
+                    m.project, m.node, m.node
+                ),
+                data,
+            }
+        };
+        let unknown = |what: &str, e: HlError| {
+            refuse(
+                "unknown",
+                Vec::new(),
+                format!(
+                    "{what} could not be read ({}: {e}), so it cannot be ruled out that it \
+                     removes or recreates a network this server is attached to",
+                    code_of(&e)
+                ),
+            )
+        };
+        let own = self_network::own_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &id.node,
+            &id.project,
+            id.service.as_deref(),
+        )
+        .await
+        .map_err(|e| unknown("this server's own networks", e))?;
+        let report = self_network::project_networks(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            &m.node,
+            &m.project,
+        )
+        .await
+        .map_err(|e| unknown("the project's networks", e))?;
+        let hits = self_network::collisions(effect, &m.project, &own, &report);
+        if hits.is_empty() {
+            return Ok(());
+        }
+        let what = hits
+            .iter()
+            .map(|c| match c.effect {
+                Effect::Removes => format!("it removes network {}", c.network),
+                Effect::Recreates => format!(
+                    "it recreates network {} (its {} differ from the live network)",
+                    c.network,
+                    c.differs.join(", ")
+                ),
+            })
+            .collect::<Vec<_>>()
+            .join("; ");
+        let reason = match effect {
+            Effect::Removes => "removes",
+            Effect::Recreates => "recreates",
+        };
+        Err(refuse(
+            reason,
+            hits.into_iter().map(|c| c.network).collect(),
+            what,
+        ))
+    }
+
     /// The containers a compose call of `op` on `services` of project `m`
     /// acts on: those of each named service and, for `up`, `start` and
     /// `rebuild` (which bring a service's dependencies up with it), of every service
@@ -1292,6 +1626,7 @@ impl HomelabServer {
         &self,
         op: &'static str,
         inv: &Inventory,
+        caller: CallerRole,
         m: &ServiceMatch,
         services: &[String],
     ) -> Result<ComposeScope, HlError> {
@@ -1302,9 +1637,10 @@ impl HomelabServer {
         let runner = self.runner.as_ref();
         let acting: BTreeSet<String> =
             if matches!(op, "compose.up" | "compose.start" | "compose.rebuild") {
-                let graph = compose_read::service_graph_matched(runner, inv, &self.cfg, m.clone())
-                    .await
-                    .and_then(|g| g.closure(services.iter().map(String::as_str)));
+                let graph =
+                    compose_read::service_graph_matched(runner, inv, &self.cfg, caller, m.clone())
+                        .await
+                        .and_then(|g| g.closure(services.iter().map(String::as_str)));
                 self.fail_closed(op, concerned(), graph)?
             } else {
                 services.iter().cloned().collect()
@@ -1391,7 +1727,61 @@ impl HomelabServer {
     /// of the first target's project is then applied once. Any refusal
     /// refuses the whole call. The targets come back in the order of
     /// `selectors`.
+    ///
+    /// Its approvals (a `self_target` per path, `write_unlisted_path` for the
+    /// admin's mutations of paths no `fs.allow_paths` entry covers) are
+    /// gathered and asked once when it ends, beside the tool's `always`
+    /// reason ([`Self::gathered`]); a caller gathering itself
+    /// ([`crate::approval::deferring`]) asks them where it settles.
     pub(crate) async fn file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        address: &FileAddress,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        self.gathered(
+            principal,
+            self.file_targets_gathering(principal, op, address, selectors, guard_op, reason),
+        )
+        .await
+    }
+
+    async fn file_targets_gathering(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        address: &FileAddress,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let (inv, targets) = self
+            .resolve_file_targets(principal, op, address, selectors, guard_op, reason)
+            .await?;
+        // An admin's mutation of a path no `fs.allow_paths` entry covers
+        // (outside every root, or in a root the entries leave out) asks
+        // `write_unlisted_path`, once for every such path of the call.
+        let unlisted: Vec<String> = targets
+            .iter()
+            .filter(|t| t.unlisted())
+            .map(|t| t.path.clone())
+            .collect();
+        if guard_op.is_mutating()
+            && let Some(first) = targets.first()
+            && !unlisted.is_empty()
+        {
+            self.approve_write_unlisted_path(principal, op, &first.node, unlisted)
+                .await?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// The resolution and authorization of [`Self::file_targets_gathering`],
+    /// by the form of `address`.
+    async fn resolve_file_targets(
         &self,
         principal: &Principal,
         op: &'static str,
@@ -1409,6 +1799,11 @@ impl HomelabServer {
             FileAddress::Root { node, root } => {
                 return self
                     .root_file_targets(principal, op, node, root, selectors, guard_op, reason)
+                    .await;
+            }
+            FileAddress::Absolute { node } => {
+                return self
+                    .abs_file_targets(principal, op, node, selectors, guard_op, reason)
                     .await;
             }
         };
@@ -1440,6 +1835,7 @@ impl HomelabServer {
                 self.runner.as_ref(),
                 &inv,
                 &self.cfg,
+                principal.caller_role(),
                 matched.clone(),
                 selector,
                 guard_op,
@@ -1447,7 +1843,7 @@ impl HomelabServer {
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
             let auth = self.authorize(principal, op, resolved)?;
-            self.refuse_self_file(op, &auth.subject)?;
+            self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
         }
         if let Some(first) = targets.first() {
@@ -1490,6 +1886,7 @@ impl HomelabServer {
                 self.runner.as_ref(),
                 &inv,
                 &self.cfg,
+                principal.caller_role(),
                 node,
                 root,
                 selector,
@@ -1498,7 +1895,55 @@ impl HomelabServer {
             .await;
             let resolved = self.conceal(principal, op, &named, resolved)?;
             let auth = self.authorize(principal, op, resolved)?;
-            self.refuse_self_file(op, &auth.subject)?;
+            self.self_file_gate(principal, op, &auth.subject).await?;
+            targets.push(auth);
+        }
+        if let Some(first) = targets.first() {
+            self.enforce_policy(op, first.project.as_ref().map(|p| p.as_str()), reason)?;
+        }
+        Ok((inv, targets))
+    }
+
+    /// [`Self::file_targets`] for absolute paths on `node`, the operator's
+    /// form for host files. A grant is refused before anything is resolved
+    /// (`forbidden_by_grant`): no grant rule covers a path by its absolute
+    /// spelling. A path inside a policy root resolves as that root's path;
+    /// one outside every root, for a mutating `guard_op`, asks approval
+    /// (trigger `write_unlisted_path`, [`Self::approve_write_unlisted_path`])
+    /// as any path no `fs.allow_paths` entry covers does
+    /// ([`Self::file_targets_gathering`]). A read never asks.
+    async fn abs_file_targets(
+        &self,
+        principal: &Principal,
+        op: &'static str,
+        node: &str,
+        selectors: &[FileSelector],
+        guard_op: Operation,
+        reason: Option<&str>,
+    ) -> Result<(Inventory, Vec<Authorized<ResolvedFile>>), HlError> {
+        let selector = match selectors {
+            [one] => format!("{one:?}"),
+            many => format!("{many:?}"),
+        };
+        let named = json!({"type": "absolute", "node": node, "selector": selector});
+        if let Principal::Grant(_) = principal {
+            return Err(self.refuse(op, named, "an absolute path is an operator form"));
+        }
+        let inv = self.load_inventory().await?;
+        let mut targets = Vec::with_capacity(selectors.len());
+        for selector in selectors {
+            let resolved = hlctrl_core::files::target::resolve_absolute_file(
+                self.runner.as_ref(),
+                &inv,
+                &self.cfg,
+                principal.caller_role(),
+                node,
+                selector,
+                guard_op,
+            )
+            .await;
+            let auth = self.authorize(principal, op, resolved?)?;
+            self.self_file_gate(principal, op, &auth.subject).await?;
             targets.push(auth);
         }
         if let Some(first) = targets.first() {
@@ -1744,7 +2189,13 @@ impl HomelabServer {
             node: found.clone(),
         });
         let entry = self.conceal(principal, op, named, entry)?;
-        let mgr = resolve::zfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        let mgr = resolve::zfs_manager_for(
+            entry,
+            &self.runner,
+            &self.cfg.deploy_user,
+            principal.caller_role(),
+        )
+        .await?;
         // `verify` false: the caller resolves the name itself (a stale sanoid
         // section outlives its dataset); the name is still pre-checked and
         // authorized.
@@ -1807,8 +2258,13 @@ impl HomelabServer {
             node: found.clone(),
         });
         let entry = self.conceal(principal, op, &named, entry)?;
-        let mgr =
-            btrfs_target::btrfs_manager_for(entry, &self.runner, &self.cfg.deploy_user).await?;
+        let mgr = btrfs_target::btrfs_manager_for(
+            entry,
+            &self.runner,
+            &self.cfg.deploy_user,
+            principal.caller_role(),
+        )
+        .await?;
         Ok((mgr, found))
     }
 
@@ -1963,6 +2419,7 @@ impl HomelabServer {
             &entry.ssh_host,
             &self.cfg.deploy_user,
             &m.compose_path,
+            auth.caller(),
         )
         .with_services(services);
         let (node, key) = (target.node.clone(), target.key.clone());
@@ -2026,6 +2483,7 @@ impl HomelabServer {
             self.runner.as_ref(),
             inv,
             &self.cfg,
+            auth.caller(),
             loki,
             auth.subject.0,
             plan,
@@ -2035,16 +2493,27 @@ impl HomelabServer {
 
     /// Read the host journal (or one unit's) of the node `auth` authorizes
     /// for [`HOST_LOGS_OP`], from Loki ([`GatedLoki::host`]): the call's snapshot
-    /// `loki` of [`LiveLoki::current`].
+    /// `loki` of [`LiveLoki::current`]. The node's helper scrubs the lines with
+    /// its node-wide secret set, which only an admin may ask for: a grant's
+    /// read ends in `scrub_unavailable`.
     pub(crate) async fn read_node_logs(
         &self,
+        inv: &Inventory,
         auth: &Authorized<Node>,
         plan: &HostLogs,
         loki: Option<&GatedLoki>,
     ) -> Result<hlctrl_core::types::LogsResult, HlError> {
         auth.require(HOST_LOGS_OP)?;
         let loki = loki.map(|l| l.host(auth, plan)).transpose()?;
-        read_host_logs(loki, plan).await
+        read_host_logs(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            loki,
+            plan,
+        )
+        .await
     }
 
     // ---- inspect -----------------------------------------------------------
@@ -2055,7 +2524,14 @@ impl HomelabServer {
         auth: Authorized<Container>,
     ) -> Result<hlctrl_core::types::InspectResult, HlError> {
         auth.require("container.inspect")?;
-        inspect_of(self.runner.as_ref(), inv, &self.cfg, auth.subject.0).await
+        inspect_of(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+        )
+        .await
     }
 
     // ---- exec --------------------------------------------------------------
@@ -2063,9 +2539,10 @@ impl HomelabServer {
     /// Run `req` in the authorized container (`docker.exec`). The container
     /// sent is the name discovery resolved, never the caller's string.
     ///
-    /// A container of this server's own compose project is refused
-    /// (`self_target`), whoever calls, before anything reaches the helper:
-    /// a command inside it runs with the server's credentials and secrets.
+    /// A grant's exec into a container of this server's own compose project
+    /// is refused (`self_target`) before anything reaches the helper: a
+    /// command inside it runs with the server's credentials and secrets. An
+    /// admin's was asked for (`approve_exec`, trigger `self_target`).
     ///
     /// The call's audit row records the container target with the argv
     /// ([`crate::exec_recorded_argv`]: the array, or past 1 KiB its JSON
@@ -2081,14 +2558,14 @@ impl HomelabServer {
     ) -> Result<node_ops::CommandResult, HlError> {
         auth.require("docker.exec")?;
         let m = &auth.subject.0;
-        if let Some(id) = &self.self_identity
-            && id.matches(m)
+        if let CallerRole::Tenant(_) = auth.caller()
+            && let Some(id) = self.own_project(m)
         {
             return Err(HlError::SelfTarget {
                 message: format!(
                     "'{}' is a container of this server's own compose project '{}' on {}: \
-                     a command inside it runs with this server's credentials and secrets. \
-                     Use `docker exec` on the node directly",
+                     a command inside it runs with this server's credentials and secrets, \
+                     which a grant cannot reach",
                     m.container, id.project, id.node
                 ),
             });
@@ -2111,6 +2588,7 @@ impl HomelabServer {
             inv,
             &self.cfg.deploy_user,
             &m.node,
+            auth.caller().role_for_label(&m.project),
             container,
             req,
         )
@@ -2158,6 +2636,7 @@ impl HomelabServer {
             inv,
             &self.cfg.deploy_user,
             &m.node,
+            auth.caller(),
             project,
             service,
             req,
@@ -2194,6 +2673,7 @@ impl HomelabServer {
     }
 
     /// Edit the authorized file (`file.edit`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn edit_file_of(
         &self,
         inv: &Inventory,
@@ -2202,6 +2682,7 @@ impl HomelabServer {
         edit: &FileEdit,
         attrs: &AttrRequest,
         holder: Holder,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
     ) -> Result<FileChange, HlError> {
         auth.require("file.edit")?;
         let entry = node_entry(inv, &auth.node)?;
@@ -2213,11 +2694,13 @@ impl HomelabServer {
             edit,
             attrs,
             holder,
+            gate,
         )
         .await
     }
 
     /// Write the authorized file in full (`file.write`).
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn write_whole_of(
         &self,
         inv: &Inventory,
@@ -2226,6 +2709,7 @@ impl HomelabServer {
         content: &str,
         attrs: &AttrRequest,
         holder: Holder,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
     ) -> Result<FileChange, HlError> {
         auth.require("file.write")?;
         let entry = node_entry(inv, &auth.node)?;
@@ -2237,6 +2721,7 @@ impl HomelabServer {
             content,
             attrs,
             holder,
+            gate,
         )
         .await
     }
@@ -2308,8 +2793,138 @@ impl HomelabServer {
     ) -> Result<hlctrl_core::files::model::SecretListResult, HlError> {
         auth.require("secret.list")?;
         let runner: &dyn SshRunner = self.runner.as_ref();
-        let dir = resolve_dir_matched(runner, inv, &self.cfg, auth.subject.0, None).await?;
+        let dir = resolve_dir_matched(runner, inv, &self.cfg, auth.caller(), auth.subject.0, None)
+            .await?;
         list_secrets(runner, dir).await
+    }
+
+    /// The authorized project's baseline (`compose.baseline`), read for the
+    /// caller's role: a tenant's is confined to the project by the helper
+    /// too.
+    pub(crate) async fn compose_baseline_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::BaselineView, HlError> {
+        auth.require("compose.baseline")?;
+        let m = &auth.subject.0;
+        let entry = node_entry(inv, &m.node)?;
+        let project = node_ops::oneshot_project(m)?;
+        hlctrl_core::compose_baseline::baseline(
+            self.runner.as_ref(),
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &project,
+            auth.caller().role_for([&project]),
+        )
+        .await
+    }
+
+    /// The authorized project's compose standards report
+    /// (`compose.standards`): a dry run judged for the caller, then the
+    /// findings. A read: it refuses no one ([`hlctrl_core::standards::report`]).
+    pub(crate) async fn compose_standards_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+    ) -> Result<Value, HlError> {
+        auth.require("compose.standards")?;
+        let m = &auth.subject.0;
+        let entry = node_entry(inv, &m.node)?;
+        let project = node_ops::oneshot_project(m)?;
+        let policy = self.policy.current();
+        let report = hlctrl_core::standards::project_report(
+            self.runner.as_ref(),
+            policy.standards(),
+            &m.node,
+            entry.lan_ip,
+            &entry.ssh_host,
+            &self.cfg.deploy_user,
+            &project,
+            auth.caller().role_for([&project]),
+        )
+        .await?;
+        Ok(standards_value(&m.node, &m.project, report.as_ref()))
+    }
+
+    /// `homelab_compose_standards` without a service: every compose project
+    /// on `node` (every helper node when `None`) the gate keeps, each with
+    /// its report, and the nodes or projects that could not be read. A
+    /// grant that keeps none is refused like any call outside its scope.
+    pub(crate) async fn standards_listed(
+        &self,
+        gate: &ListGate,
+        node: Option<&str>,
+    ) -> Result<(Vec<Value>, Vec<Value>), HlError> {
+        let principal = gate.principal();
+        let named = json!({"type": "node", "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        if let Some(n) = node
+            && inv.get(n).is_none()
+        {
+            return Err(HlError::UnknownNode {
+                node: n.to_string(),
+            });
+        }
+        let policy = self.policy.current();
+        let caller = principal.caller_role();
+        let runner: &dyn SshRunner = self.runner.as_ref();
+        let mut projects = Vec::new();
+        let mut errors = Vec::new();
+        for (name, entry) in inv.helper_nodes() {
+            if node.is_some_and(|n| n != name) || scope.as_ref().is_some_and(|s| !s.contains(name))
+            {
+                continue;
+            }
+            let roots = match discovery::project_roots(runner, &inv, &self.cfg, name).await {
+                Ok(r) => r,
+                Err(e) => {
+                    errors.push(json!({"node": name, "error": hlctrl_core::error::envelope(&e)}));
+                    continue;
+                }
+            };
+            for (project, root) in roots {
+                let target = OpTarget::Project {
+                    node: name.to_string(),
+                    project: project.clone(),
+                    root: Some(root),
+                };
+                if !gate.keep(&target) {
+                    continue;
+                }
+                let Ok(pn) = hlctrl_core::priv_client::proto::types::ProjectName::parse(&project)
+                else {
+                    continue;
+                };
+                match hlctrl_core::standards::project_report(
+                    runner,
+                    policy.standards(),
+                    name,
+                    entry.lan_ip,
+                    &entry.ssh_host,
+                    &self.cfg.deploy_user,
+                    &pn,
+                    caller.role_for([&pn]),
+                )
+                .await
+                {
+                    Ok(r) => projects.push(standards_value(name, &project, r.as_ref())),
+                    // A directory with no compose file yet has nothing to check.
+                    Err(HlError::Helper { error, .. })
+                        if error.data.get("reason").and_then(Value::as_str)
+                            == Some("no_compose_file") => {}
+                    Err(e) => errors.push(json!({
+                        "node": name, "project": project,
+                        "error": hlctrl_core::error::envelope(&e),
+                    })),
+                }
+            }
+        }
+        if projects.is_empty() && errors.is_empty() && matches!(principal, Principal::Grant(_)) {
+            return Err(self.refuse(gate.op, named, "no project in scope"));
+        }
+        Ok((projects, errors))
     }
 
     pub(crate) async fn secret_set_of(
@@ -2319,7 +2934,29 @@ impl HomelabServer {
         req: SecretWrite<'_>,
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.set")?;
-        secret_set_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+        secret_set_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
+    }
+
+    /// The dry run of `secret.set`: resolves the reference and reports its
+    /// metadata. Reaches no node and writes nothing.
+    pub(crate) async fn secret_check_of(
+        &self,
+        auth: &Authorized<Global>,
+        resolver: &OpResolver,
+        op_ref: &OpRef,
+        key: Option<&EnvKey>,
+        transform: SecretTransform,
+    ) -> Result<SecretCheck, HlError> {
+        auth.require("secret.check")?;
+        secret_check(resolver, op_ref, key, transform).await
     }
 
     pub(crate) async fn secret_generate_of(
@@ -2329,7 +2966,55 @@ impl HomelabServer {
         req: GenerateRequest<'_>,
     ) -> Result<hlctrl_core::files::secrets::SecretWritten, HlError> {
         auth.require("secret.generate")?;
-        secret_generate_matched(self.runner.as_ref(), inv, &self.cfg, auth.subject.0, req).await
+        secret_generate_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
+    }
+
+    /// `secret.wire` in the authorized project: its compose file edited
+    /// through `gate`, the caller's write gate.
+    pub(crate) async fn secret_wire_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: hlctrl_core::files::wire::WireRequest<'_>,
+        gate: hlctrl_core::approval_gate::WriteGate<'_>,
+    ) -> Result<hlctrl_core::files::wire::Wired, HlError> {
+        auth.require("secret.wire")?;
+        hlctrl_core::files::wire::secret_wire_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+            gate,
+        )
+        .await
+    }
+
+    pub(crate) async fn secret_delete_of(
+        &self,
+        inv: &Inventory,
+        auth: Authorized<Project>,
+        req: DeleteRequest<'_>,
+    ) -> Result<SecretDeleted, HlError> {
+        auth.require("secret.delete")?;
+        secret_delete_matched(
+            self.runner.as_ref(),
+            inv,
+            &self.cfg,
+            auth.caller(),
+            auth.subject.0,
+            req,
+        )
+        .await
     }
 
     /// `secret.copy` from `from`'s project to `to`'s: both witnesses must
@@ -2348,6 +3033,7 @@ impl HomelabServer {
             self.runner.as_ref(),
             inv,
             &self.cfg,
+            to.caller(),
             from.subject.0,
             to.subject.0,
             req,
@@ -2534,13 +3220,13 @@ impl HomelabServer {
         auth: &Authorized<ZfsDataset>,
         dataset: &Dataset,
         change: &hlctrl_core::priv_client::proto::sanoid_ops::SanoidChangeResult,
-        reason: &str,
+        reason: Option<&str>,
     ) -> serde_json::Value {
         if !change.changed {
             return serde_json::json!({"logged": false, "reason": "unchanged"});
         }
         let subject = hlctrl_core::fs::sanoid::changelog_subject(dataset, change);
-        self.log_change("zfs", op, &auth.node, &subject, &Some(reason.to_string()))
+        self.log_change("zfs", op, &auth.node, &subject, &reason.map(str::to_string))
             .await
     }
 
@@ -2762,13 +3448,35 @@ impl HomelabServer {
 
     // ---- the service-usage rules -------------------------------------------
 
-    pub(crate) fn usage_of(
+    /// The usage rules, and in section `standards` the live per-node
+    /// `gw_priority` table when the standards are on: read by the server
+    /// itself (`docker.networks` as the admin). A tenant is shown only the
+    /// networks that expect a value.
+    pub(crate) async fn usage_of(
         &self,
         auth: &Authorized<Global>,
         section: Option<&str>,
     ) -> Result<hlctrl_core::usage::UsageDoc, HlError> {
         auth.require("usage.read")?;
-        hlctrl_core::usage::usage(section)
+        let doc = hlctrl_core::usage::usage(section)?;
+        let policy = self.policy.current();
+        let Some(cfg) = policy.standards().filter(|c| c.enabled) else {
+            return Ok(doc);
+        };
+        if !hlctrl_core::usage::shows_gw_section(&doc) {
+            return Ok(doc);
+        }
+        let inv = self.load_inventory().await?;
+        let tenant = matches!(auth.caller(), CallerRole::Tenant(_));
+        let tables = hlctrl_core::standards::drift::gw_tables(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            cfg,
+            tenant,
+        )
+        .await;
+        Ok(hlctrl_core::usage::with_gw_tables(doc, tables))
     }
 
     pub(crate) async fn changelog_add_of(
@@ -3275,7 +3983,12 @@ impl HomelabServer {
             // Unlike the write path this does NOT reject an ambiguous match:
             // checking every node a service runs on is a sensible read, and
             // each result carries its own `node`/`key`.
-            crate::build_check_targets(&found.matches, &inv, &self.cfg.deploy_user)?
+            crate::build_check_targets(
+                &found.matches,
+                &inv,
+                &self.cfg.deploy_user,
+                principal.caller_role(),
+            )?
         };
         Ok(hlctrl_compose::checker::check_targets(
             std::sync::Arc::clone(&self.runner),
@@ -3367,6 +4080,7 @@ impl HomelabServer {
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
+            principal.caller_role(),
             Some(&target_node),
             list_depth,
         )
@@ -3443,6 +4157,49 @@ impl HomelabServer {
     /// The nodes a grant's list call may ask: those its rules list the op
     /// on; a `node` outside them refuses the call before anything is asked.
     /// `None` (every node) for an operator.
+    /// The projects a grant's `homelab_drift` reads, and the nodes they are
+    /// on (`None`: the admin, every project): those the gate keeps on the nodes its rules list. A
+    /// grant whose rules keep none is refused like any call outside its
+    /// scope.
+    pub(crate) async fn drift_scope(
+        &self,
+        gate: &ListGate,
+        inv: &Inventory,
+        node: Option<&str>,
+    ) -> Result<Option<(BTreeSet<String>, Vec<String>)>, HlError> {
+        let named = json!({"type": "node", "node": node});
+        let Some(nodes) = self.list_scope(gate, node, &named)? else {
+            return Ok(None);
+        };
+        let mut seen = Vec::new();
+        let mut keep = BTreeSet::new();
+        for (name, _) in inv.helper_nodes() {
+            if !nodes.contains(name) || node.is_some_and(|n| n != name) {
+                continue;
+            }
+            let roots = discovery::project_roots(self.runner.as_ref(), inv, &self.cfg, name)
+                .await
+                .unwrap_or_default();
+            for (project, root) in roots {
+                let t = OpTarget::Project {
+                    node: name.to_string(),
+                    project: project.clone(),
+                    root: Some(root),
+                };
+                if gate.keep(&t) {
+                    keep.insert(project);
+                    if !seen.iter().any(|n| n == name) {
+                        seen.push(name.to_string());
+                    }
+                }
+            }
+        }
+        if keep.is_empty() {
+            return Err(self.refuse(gate.op, named, "no rule keeps a project there"));
+        }
+        Ok(Some((keep, seen)))
+    }
+
     fn list_scope(
         &self,
         gate: &ListGate,
@@ -3475,11 +4232,29 @@ pub(crate) struct ComposeRun {
 
 /// The inventory entry of `node`, which the call resolved to: a miss means
 /// the inventory changed under the call.
-fn node_entry<'a>(
+pub(crate) fn node_entry<'a>(
     inv: &'a Inventory,
     node: &str,
 ) -> Result<&'a hlctrl_core::inventory::NodeEntry, HlError> {
     inv.get(node).ok_or_else(|| HlError::UnknownNode {
         node: node.to_string(),
     })
+}
+
+/// One project's entry of a `homelab_compose_standards` response.
+pub(crate) fn standards_value(
+    node: &str,
+    project: &str,
+    report: Option<&hlctrl_core::standards::StandardsReport>,
+) -> Value {
+    let mut v = json!({"node": node, "project": project});
+    if let Some(r) = report {
+        v["checked"] = json!(r.checked);
+        v["findings"] = json!(r.findings);
+        v["summary"] = json!(r.summary);
+        if let Some(e) = &r.drift_error {
+            v["drift_error"] = json!(e);
+        }
+    }
+    v
 }

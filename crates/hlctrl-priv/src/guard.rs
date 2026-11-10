@@ -156,6 +156,15 @@
 //! operation: the node helper's path policy is "`allow_paths` minus
 //! `block_paths` governs both reads and writes" (§5.3 of the helper spec), so
 //! a read of an unlisted path is refused there, not permitted.
+//!
+//! [`RuleSet::evaluate_read_admin`] is the helper's evaluation of an admin's
+//! read inside its policy roots: the fallthrough is open (no allow entry is
+//! needed), configured blocks still refuse, and of [`ALWAYS_BLOCKED`] only
+//! the entries whose floor rule binds an admin read
+//! ([`crate::floor::refuses`]: `/run/secrets`) apply; `docker/system` is
+//! lifted. [`RuleSet::evaluate_admin`] is its evaluation of every admin op:
+//! a read as above, and a mutation open too (no allow entry is needed) but
+//! held to every block, compiled-in or configured.
 
 use std::borrow::Cow;
 use std::fmt;
@@ -274,7 +283,7 @@ impl Operation {
     /// This is the one place the operation class enters the decision: a
     /// mutating operation on a target no entry matches is refused, a read is
     /// permitted. See the module docs for why.
-    pub fn is_mutating(self) -> bool {
+    pub const fn is_mutating(self) -> bool {
         match self {
             Operation::Enumerate | Operation::Read => false,
             Operation::Snapshot | Operation::Mutate | Operation::Destroy => true,
@@ -1089,6 +1098,23 @@ pub struct DenyReason {
     pub operation: Operation,
 }
 
+impl DenyReason {
+    /// The wire `rule` id of a path-policy denial: the floor entry a
+    /// compiled-in pattern belongs to, `block_paths` for a configured block,
+    /// `allow_paths` for the closed fallthrough. The helper's `denied` and
+    /// the controller's carry the same id for the same denial.
+    pub fn path_rule_id(&self) -> &'static str {
+        match (self.source, self.pattern.as_deref()) {
+            (DenySource::Hardcoded, Some(pattern)) => {
+                crate::floor::FloorRule::for_hard_block(pattern).id()
+            }
+            (DenySource::Hardcoded, None) => "hard_block",
+            (DenySource::Block, _) => "block_paths",
+            (DenySource::NotAllowed, _) => "allow_paths",
+        }
+    }
+}
+
 impl fmt::Display for DenyReason {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         write!(
@@ -1285,7 +1311,7 @@ impl RuleSet {
     /// 4. If nothing covers `target`, a mutating operation is refused and a
     ///    read is permitted (see the module docs).
     pub fn evaluate(&self, target: Target<'_>, op: Operation) -> Decision {
-        self.evaluate_with(target, op, op.is_mutating())
+        self.evaluate_with(target, op, op.is_mutating(), |_| true)
     }
 
     /// [`evaluate`](Self::evaluate) with a **closed** fallthrough: a target no
@@ -1293,12 +1319,89 @@ impl RuleSet {
     /// helper's path policy (§5.3 of the helper spec), where reads and writes
     /// both require an allow entry. Steps 1–3 are identical.
     pub fn evaluate_closed(&self, target: Target<'_>, op: Operation) -> Decision {
-        self.evaluate_with(target, op, true)
+        self.evaluate_with(target, op, true, |_| true)
     }
 
-    fn evaluate_with(&self, target: Target<'_>, op: Operation, closed: bool) -> Decision {
+    /// An admin's read of `target` inside the policy roots (H4.1, H4.3).
+    ///
+    /// 1. Of [`ALWAYS_BLOCKED`], only an entry whose floor rule binds an
+    ///    admin read ([`crate::floor::refuses`]) refuses: `/run/secrets` does,
+    ///    `docker/system` is lifted.
+    /// 2. Any configured block covering `target` refuses it, as in
+    ///    [`evaluate`](Self::evaluate).
+    /// 3. A path inside a snapshot directory is held to what its original is:
+    ///    steps 1 and 2 refuse it when they refuse any live path it may be a
+    ///    copy of ([`crate::floor::snapshot_live_paths`]), so a block on
+    ///    `<dir>/x` also covers `<dir>/.zfs/snapshot/<s>/x`.
+    /// 4. Otherwise the read is permitted: the closed fallthrough of
+    ///    [`evaluate_closed`](Self::evaluate_closed) (an allow entry required)
+    ///    does not apply.
+    ///
+    /// A mutating `op` is never relaxed: it is evaluated as
+    /// [`evaluate_closed`](Self::evaluate_closed) evaluates it.
+    pub fn evaluate_read_admin(&self, target: Target<'_>, op: Operation) -> Decision {
+        if op.is_mutating() {
+            return self.evaluate_closed(target, op);
+        }
+        let applies = |hard: &Rule| {
+            crate::floor::refuses(
+                crate::floor::FloorRule::for_hard_block(hard.source()),
+                op,
+                crate::proto::role::CallerKind::Admin,
+            )
+        };
+        let decision = self.evaluate_with(target, op, false, applies);
+        if let (Decision::Allow, Target::Path(abs)) = (&decision, target) {
+            for live in crate::floor::snapshot_live_paths(abs) {
+                if let Decision::Deny(mut r) =
+                    self.evaluate_with(Target::Path(&live), op, false, applies)
+                {
+                    r.reason = format!("a snapshot copy of {live}, which is refused: {}", r.reason);
+                    r.target = target.to_string();
+                    return Decision::Deny(r);
+                }
+            }
+        }
+        decision
+    }
+
+    /// An admin's op on `target`, inside a policy root or outside every root
+    /// (D7, the absolute path form).
+    ///
+    /// - A read is [`evaluate_read_admin`](Self::evaluate_read_admin).
+    /// - A mutation is refused by every compiled-in block (`docker/system`
+    ///   and `/run/secrets` both bind it) and by any configured block covering
+    ///   `target`; otherwise it is permitted. An allow entry is not required:
+    ///   a mutation no allow entry covers ([`lists`](Self::lists) is false),
+    ///   in a root or outside them, is one the controller asks approval for
+    ///   (`write_unlisted_path`), and that approval stands in for the entry.
+    pub fn evaluate_admin(&self, target: Target<'_>, op: Operation) -> Decision {
+        if op.is_mutating() {
+            self.evaluate_with(target, op, false, |_| true)
+        } else {
+            self.evaluate_read_admin(target, op)
+        }
+    }
+
+    /// Whether a configured allow entry covers `target`. Says nothing of the
+    /// blocks: a listed target may still be refused.
+    pub fn lists(&self, target: Target<'_>) -> bool {
+        self.rules
+            .iter()
+            .any(|rule| rule.kind == RuleKind::Allow && rule.covers(target))
+    }
+
+    /// Steps 1 to 4, with `applies` deciding which compiled-in blocks take
+    /// part in step 1.
+    fn evaluate_with(
+        &self,
+        target: Target<'_>,
+        op: Operation,
+        closed: bool,
+        applies: impl Fn(&Rule) -> bool,
+    ) -> Decision {
         for rule in hard_blocks() {
-            if rule.covers(target) {
+            if rule.covers(target) && applies(rule) {
                 return Decision::Deny(rule.deny_reason(DenySource::Hardcoded, target, op));
             }
         }
@@ -1415,6 +1518,89 @@ mod tests {
         match rules.evaluate_closed(Target::Path(&p), Operation::Read) {
             Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded),
             Decision::Allow => panic!("hard block lifted"),
+        }
+    }
+
+    #[test]
+    fn an_admin_needs_no_allow_but_meets_every_block() {
+        let rules = set(&["/pool1/docker"], &["/etc/hlctrl", "/bulk/media/private"]);
+        let eval = |s: &str, op| rules.evaluate_admin(Target::Path(&path(s)), op);
+        for op in [Operation::Read, Operation::Mutate, Operation::Destroy] {
+            assert!(eval("/etc/nginx/nginx.conf", op).is_allowed(), "{op}");
+            match eval("/etc/hlctrl/policy.yaml", op) {
+                Decision::Deny(r) => assert_eq!(r.source, DenySource::Block, "{op}"),
+                Decision::Allow => panic!("block_paths lifted outside the roots ({op})"),
+            }
+            match eval("/run/secrets/db", op) {
+                Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded, "{op}"),
+                Decision::Allow => panic!("run_secrets lifted outside the roots ({op})"),
+            }
+        }
+        // dockerd's tree: read lifted, mutation refused.
+        assert!(eval("/var/lib/docker/system/x", Operation::Read).is_allowed());
+        assert!(!eval("/var/lib/docker/system/x", Operation::Mutate).is_allowed());
+        // Inside a root no allow entry covers (a data root): admitted, unlisted.
+        let media = path("/bulk/media/films/a.mkv");
+        assert!(eval("/bulk/media/films/a.mkv", Operation::Mutate).is_allowed());
+        assert!(!rules.lists(Target::Path(&media)));
+        assert!(rules.lists(Target::Path(&path("/pool1/docker/app/x"))));
+        match eval("/bulk/media/private/x", Operation::Mutate) {
+            Decision::Deny(r) => assert_eq!(r.source, DenySource::Block),
+            Decision::Allow => panic!("block_paths lifted in a data root"),
+        }
+        // A tenant's evaluation stays closed.
+        assert!(
+            !rules
+                .evaluate_closed(Target::Path(&media), Operation::Mutate)
+                .is_allowed()
+        );
+    }
+
+    #[test]
+    fn an_admin_read_skips_the_allow_fallthrough_and_docker_system_only() {
+        let rules = set(&["/pool1/docker"], &["/pool1/docker/hl-ctrl"]);
+        let read = |s: &str| rules.evaluate_read_admin(Target::Path(&path(s)), Operation::Read);
+        // No allow entry is needed.
+        assert!(read("/pool3/other").is_allowed());
+        assert!(read("/pool1/docker/app/compose.yaml").is_allowed());
+        // dockerd's tree is lifted for an admin read.
+        assert!(read("/pool1/docker/system/abc").is_allowed());
+        // A configured block still refuses.
+        match read("/pool1/docker/hl-ctrl/x") {
+            Decision::Deny(r) => assert_eq!(r.source, DenySource::Block),
+            Decision::Allow => panic!("block_paths lifted for an admin"),
+        }
+        // `/run/secrets` stays refused.
+        match read("/run/secrets/db") {
+            Decision::Deny(r) => assert_eq!(r.source, DenySource::Hardcoded),
+            Decision::Allow => panic!("run_secrets lifted for an admin"),
+        }
+        // A snapshot copy of a blocked path is blocked.
+        match read("/pool1/docker/.zfs/snapshot/s1/hl-ctrl/x") {
+            Decision::Deny(r) => {
+                assert_eq!(r.source, DenySource::Block);
+                assert_eq!(r.target, "/pool1/docker/.zfs/snapshot/s1/hl-ctrl/x");
+            }
+            Decision::Allow => panic!("a snapshot copy escaped its block"),
+        }
+        assert!(read("/pool1/docker/.zfs/snapshot/s1/app/x").is_allowed());
+        // A listing is a read too.
+        assert!(
+            rules
+                .evaluate_read_admin(
+                    Target::Path(&path("/pool1/docker/system/abc")),
+                    Operation::Enumerate
+                )
+                .is_allowed()
+        );
+        // A mutation is never relaxed.
+        for p in ["/pool3/other", "/pool1/docker/system/abc"] {
+            assert!(
+                !rules
+                    .evaluate_read_admin(Target::Path(&path(p)), Operation::Mutate)
+                    .is_allowed(),
+                "{p}"
+            );
         }
     }
 

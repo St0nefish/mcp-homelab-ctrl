@@ -26,7 +26,7 @@ use super::ops::Op;
 use super::stream::{STREAM_DATA, STREAM_END, STREAM_ERR, STREAM_IN, STREAM_OUT};
 use super::version::PROTOCOL;
 use super::wire::JSONRPC_VERSION;
-use super::{btrfs_ops, docker_ops, fs_ops, ops, sanoid_ops, zfs_ops};
+use super::{btrfs_ops, docker_ops, fs_ops, host_ops, ops, sanoid_ops, zfs_ops};
 
 /// The snapshot, relative to the crate root.
 pub(crate) const SNAPSHOT_FILE: &str = "proto-schema.json";
@@ -83,13 +83,15 @@ fn op_schema(m: Method) -> Value {
         fs_ops::PathResolve, fs_ops::PathStat, fs_ops::DirList, fs_ops::DirCreate,
         fs_ops::DirRemove, fs_ops::FileRead, fs_ops::FileWrite, fs_ops::FileAttrs,
         fs_ops::FileRemove, fs_ops::FileRename, fs_ops::SecretSet, fs_ops::SecretEnvKeys,
-        fs_ops::SecretEnvSet, fs_ops::SecretGenerate, fs_ops::SecretCopy,
+        fs_ops::SecretEnvSet, fs_ops::SecretGenerate, fs_ops::SecretCopy, fs_ops::SecretList,
+        fs_ops::SecretDelete, fs_ops::SecretScrub, fs_ops::SecretDirEnsure,
         zfs_ops::ZfsPools, zfs_ops::ZfsList, zfs_ops::ZfsSnapshots, zfs_ops::ZfsHolds,
         zfs_ops::ZfsDiff, zfs_ops::ZfsGet, zfs_ops::ZfsResolvePath, zfs_ops::ZfsSnapshot, zfs_ops::ZfsHold,
         zfs_ops::ZfsCreate, zfs_ops::ZfsSet, zfs_ops::ZfsInherit, zfs_ops::ZfsShare,
         zfs_ops::ZfsRollback, zfs_ops::ZfsDestroySnapshot, zfs_ops::ZfsReleaseHold,
         zfs_ops::ZfsRelease, zfs_ops::ZfsUnshare,
         zfs_ops::ZfsUnmount, zfs_ops::ZfsDestroy, zfs_ops::ZfsDestroyKeys,
+        zfs_ops::ZfsRename, zfs_ops::ZfsRenameKeys,
         btrfs_ops::BtrfsFilesystems, btrfs_ops::BtrfsUsage, btrfs_ops::BtrfsSubvolumes,
         btrfs_ops::BtrfsSubvolumeShow, btrfs_ops::BtrfsSnapshot, btrfs_ops::BtrfsSnapshots,
         btrfs_ops::BtrfsSubvolumeCreate, btrfs_ops::BtrfsDestroyPreflight,
@@ -100,10 +102,15 @@ fn op_schema(m: Method) -> Value {
         docker_ops::DockerContainerDetail, docker_ops::DockerImageInspect,
         docker_ops::DockerLogs, docker_ops::DockerExec,
         docker_ops::DockerImagePrune, docker_ops::DockerImageLs, docker_ops::DockerDf,
+        docker_ops::DockerNetworks, docker_ops::DockerVolumes, docker_ops::DockerContainerLabels,
+        docker_ops::DockerNetworkRemove,
         docker_ops::ComposeDiscover, docker_ops::ComposeLocate, docker_ops::ComposeConfig,
         docker_ops::ComposeRun, docker_ops::ComposeBuild, docker_ops::ComposeOneshot,
-        docker_ops::ComposePs,
+        docker_ops::ComposePs, docker_ops::ComposeBaseline, docker_ops::ComposeBaselineAdd,
+        docker_ops::ComposeDrift,
+        docker_ops::ComposeNetworks,
         sanoid_ops::SanoidGet, sanoid_ops::SanoidSet, sanoid_ops::SanoidRemove,
+        host_ops::HostRefScan,
     }
 }
 
@@ -490,6 +497,68 @@ mod tests {
                 .collect::<Vec<_>>()
                 .join("\n  - ")
         );
+    }
+
+    /// `Method::takes_role` is exactly the set of ops whose params require
+    /// `role`, so a request of any of them without one fails to decode.
+    #[test]
+    fn role_is_required_exactly_where_takes_role_says() {
+        let doc = catalogue();
+        for m in Method::ALL {
+            let required = doc["ops"][m.as_str()]["params"]["required"]
+                .as_array()
+                .cloned()
+                .unwrap_or_default();
+            assert_eq!(
+                required.contains(&json!("role")),
+                m.takes_role(),
+                "{m}: params require role iff takes_role"
+            );
+        }
+    }
+
+    /// A request that names everything but `role` is a `schema` error with
+    /// field `role`.
+    #[test]
+    fn a_missing_role_is_a_schema_error_naming_role() {
+        use super::super::error::ErrorKind;
+        use super::super::ops::parse_params;
+        fn missing<P: serde::de::DeserializeOwned + std::fmt::Debug>(params: Value) {
+            let Value::Object(mut map) = params else {
+                panic!("params are an object")
+            };
+            map.insert("role".into(), json!("admin"));
+            parse_params::<P>(Some(map.clone())).expect("decodes with a role");
+            map.remove("role");
+            let e = parse_params::<P>(Some(map)).unwrap_err();
+            assert_eq!(e.kind, ErrorKind::Schema);
+            assert_eq!(e.data["field"], json!("role"), "{e:?}");
+        }
+        let path = json!({"root": "data", "rel": "app/compose.yaml"});
+        missing::<docker_ops::PsParams>(json!({"project": "app"}));
+        missing::<docker_ops::RunParams>(json!({"project": "app", "verb": "up"}));
+        missing::<docker_ops::LogsParams>(json!({"container": "app-web-1", "tail": 10}));
+        missing::<docker_ops::ContainerParams>(json!({"container": "app-web-1"}));
+        missing::<fs_ops::FileReadParams>(json!({"path": path, "max_bytes": 1024}));
+        missing::<fs_ops::PathStatParams>(json!({"path": path}));
+        missing::<zfs_ops::ZfsSetParams>(
+            json!({"dataset": "tank/app", "prop": "compression", "value": "lz4"}),
+        );
+        missing::<zfs_ops::DatasetParams>(json!({"dataset": "tank/app"}));
+        missing::<btrfs_ops::BtrfsSubvolumeParams>(json!({"subvolume": path}));
+    }
+
+    /// Every op that takes a role refuses an unknown member beside it.
+    #[test]
+    fn a_role_does_not_open_the_params_to_unknown_members() {
+        let doc = catalogue();
+        for m in Method::ALL.iter().filter(|m| m.takes_role()) {
+            assert_eq!(
+                doc["ops"][m.as_str()]["params"]["additionalProperties"],
+                json!(false),
+                "{m}"
+            );
+        }
     }
 
     #[test]

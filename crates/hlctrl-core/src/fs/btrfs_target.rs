@@ -14,6 +14,7 @@
 //! spelling: absolute, already normalized, no wildcard, and nothing inside a
 //! `.snapshots` directory unless it names a snapshot.
 
+use crate::caller::CallerRole;
 use std::collections::BTreeSet;
 use std::fmt;
 use std::sync::Arc;
@@ -290,17 +291,22 @@ pub async fn btrfs_manager_for(
     entry: &NodeEntry,
     runner: &Arc<dyn SshRunner>,
     user: &str,
+    caller: CallerRole,
 ) -> Result<BtrfsManager, HlError> {
-    Ok(
-        BtrfsManager::new(Arc::clone(runner), entry.ssh_host.clone(), user.to_string()).with_guard(
-            runner
-                .priv_client(&entry.ssh_host, user)
-                .policy()
-                .await?
-                .guard()
-                .clone(),
-        ),
+    Ok(BtrfsManager::new(
+        Arc::clone(runner),
+        entry.ssh_host.clone(),
+        user.to_string(),
+        caller,
     )
+    .with_guard(
+        runner
+            .priv_client(&entry.ssh_host, user)
+            .policy()
+            .await?
+            .guard()
+            .clone(),
+    ))
 }
 
 /// The node and the manager of a btrfs target: [`resolve_btrfs_node`], then
@@ -315,12 +321,13 @@ pub async fn resolve_btrfs_target(
     user: &str,
     node: Option<&str>,
     need: Capability,
+    caller: CallerRole,
 ) -> Result<(BtrfsManager, String), HlError> {
     let node = resolve_btrfs_node(inv, node, need, None)?;
     let entry = inv
         .get(&node)
         .ok_or_else(|| HlError::UnknownNode { node: node.clone() })?;
-    Ok((btrfs_manager_for(entry, runner, user).await?, node))
+    Ok((btrfs_manager_for(entry, runner, user, caller).await?, node))
 }
 
 #[cfg(test)]

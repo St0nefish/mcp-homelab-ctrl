@@ -1,11 +1,12 @@
 //! The secret storage pattern: where a service's Docker secrets live, what is
 //! never readable, listing, write-by-reference, and the drift lint.
 //!
-//! Secrets are separated from configuration by *location*, not by inspection:
-//! a secret is a file under a service's secret directory, declared in compose
-//! under top-level `secrets:` and delivered to the container at
-//! `/run/secrets/<name>`. That makes the deny rule unambiguous — no heuristics
-//! decide whether a given file is sensitive.
+//! Secrets are separated from configuration by *location*: a secret is a
+//! file under a service's secret directory, declared in compose under
+//! top-level `secrets:` and delivered to the container at
+//! `/run/secrets/<name>`. Two narrower floors sit beside it: credential stores
+//! by name (`acme.json`, `.htpasswd`, PKCS#12), and private keys by content,
+//! which the helper alone judges, since only it sees the bytes.
 //!
 //! `.env` is ordinary configuration and is readable. The drift lint exists to
 //! keep it that way.
@@ -16,15 +17,16 @@
 //! listing names its keys, and [`secret_set`] with a key replaces one key's
 //! value at a time.
 
-use futures::future::join_all;
+use crate::caller::CallerRole;
 use hlctrl_priv::floor::FloorRule;
 use hlctrl_priv::proto::fs_ops::{
-    DirList, DirListParams, FileAttrs, FileAttrsParams, ListDepth, ListOnly, PathResolve,
-    PathResolveParams, SecretCopy, SecretCopyParams, SecretEnvKeys, SecretEnvKeysParams,
-    SecretEnvSet, SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretPutResult,
-    SecretSet, SecretSetParams, SecretSlot,
+    FileAttrs, FileAttrsParams, PathResolve, PathResolveParams, SecretCopy, SecretCopyParams,
+    SecretDelete, SecretDeleteParams, SecretEnvKeys, SecretEnvKeysParams, SecretEnvSet,
+    SecretEnvSetParams, SecretGenerate, SecretGenerateParams, SecretList, SecretListParams,
+    SecretPutResult, SecretSet, SecretSetParams, SecretSlot,
 };
 use hlctrl_priv::proto::ops::Holder;
+use hlctrl_priv::proto::role::{CallerKind, Role};
 use hlctrl_priv::proto::stream::{Sha256Hex, StreamIn};
 use hlctrl_priv::proto::types::{Expect, ProjectName, SecretName, Stat};
 
@@ -47,70 +49,65 @@ use crate::resolver::transform::SecretTransform;
 use crate::ssh::SshRunner;
 use crate::types::ServiceMatch;
 
-/// The directory, relative to a service's directory, holding its secrets.
-pub const SECRETS_DIR: &str = "secrets";
+/// The directory, relative to a service's directory, holding its secrets:
+/// the helper's own constant.
+pub const SECRETS_DIR: &str = hlctrl_priv::floor::SECRETS_DIR;
 
-/// File names that are never readable wherever they appear, regardless of the
-/// secret directory: private keys and credential stores that services keep
-/// beside their configuration.
-const SECRET_FILE_NAMES: &[&str] = &[".htpasswd", "acme.json"];
-
-/// Extensions that mark private key material.
-const SECRET_EXTENSIONS: &[&str] = &["key", "pem", "p12", "pfx"];
-
-/// Name prefixes that mark private key material.
-const SECRET_NAME_PREFIXES: &[&str] = &["id_rsa", "id_ecdsa", "id_ed25519"];
-
-/// Path components that open a filesystem's snapshot namespace: ZFS's
-/// `.zfs/snapshot/<snap>/…` and btrfs/snapper's `.snapshots/<n>/…`. A file
-/// reached through one is a past copy of a live file at a different path, so
-/// every per-path rule for the live file — a block, a redaction — misses it.
-/// Matched case-insensitively.
-const SNAPSHOT_DIRS: &[&str] = &[".zfs", ".snapshots"];
-
-/// Why `path` is refused because it reaches into a snapshot namespace, or
-/// `None`.
+/// Why `path` is refused because it reaches into a snapshot namespace
+/// (`.zfs`, `.snapshots`, in any case), or `None`. A file reached through one
+/// is a past copy of a live file at a different path, so every per-path rule
+/// for the live file (a block, a redaction) misses it. The helper's own
+/// component rule.
 pub(crate) fn snapshot_path_denied(path: &str) -> Option<&'static str> {
-    path.split('/')
-        .any(|c| SNAPSHOT_DIRS.iter().any(|d| d.eq_ignore_ascii_case(c)))
+    hlctrl_priv::floor::has_snapshot_component(path.split('/'))
         .then_some("inside a filesystem snapshot directory")
 }
 
-/// Why a path is refused for reading — the floor rule (the helper's own id
-/// for it) and the reason as text — or `None` if it is not secret material.
+/// Why `path`, beneath the policy root at `root_path`, is refused by its
+/// *path* for `op` by a `caller` of this kind — the floor rule (the helper's
+/// own id for it) and the reason as text — or `None`.
 ///
-/// This is the floor that applies to every read by every tool, and to every
-/// entry a listing shows. The path guard separately blocks `/run/secrets/**`
-/// and whatever the node's `fs_rules` block; this covers the per-service
-/// secret directory, well-known secret file names, and snapshot directories
-/// (`.zfs`, `.snapshots`), which the guard cannot express generically.
-pub fn read_denied(path: &str) -> Option<(FloorRule, &'static str)> {
-    if let Some(reason) = snapshot_path_denied(path) {
+/// This is the floor the controller applies to every op of every tool, and
+/// to every entry a listing shows. It is the helper's own rule, by the
+/// helper's own functions and its role table (`hlctrl_priv::floor::refuses`),
+/// so the two cannot drift on case, depth or role: a `secrets` directory
+/// below a project's top-level directory in a projects root (`projects`),
+/// the names of `hlctrl_priv::floor::is_secret_file_name`, for every caller and op;
+/// and snapshot directories, for every mutation and for a tenant's read. A
+/// rule the caller is not bound by gives way to the next, so an admin's read
+/// of a secret inside a snapshot is still `secret_dir`. The path guard
+/// separately blocks `/run/secrets/**` and whatever the node's `fs_rules`
+/// block.
+///
+/// A private key elsewhere (`secret_content`) is judged on its bytes, which
+/// only the helper sees: `file.read` refuses it, `file.write` will not replace
+/// it, `file.remove` takes it with `expect.any` only and `file.rename`
+/// refuses to move it.
+pub fn read_denied(
+    root_path: &str,
+    projects: bool,
+    path: &str,
+    op: Operation,
+    caller: CallerKind,
+) -> Option<(FloorRule, &'static str)> {
+    if let Some(reason) = snapshot_path_denied(path)
+        && hlctrl_priv::floor::refuses(FloorRule::SnapshotDir, op, caller)
+    {
         return Some((FloorRule::SnapshotDir, reason));
     }
-    if path.split('/').any(|c| c == SECRETS_DIR) {
-        return Some((FloorRule::SecretDir, "in a service secret directory"));
+    if projects {
+        let rel = path
+            .strip_prefix(root_path.trim_end_matches('/'))
+            .and_then(|r| r.strip_prefix('/'));
+        if let Some(rel) = rel
+            && hlctrl_priv::floor::in_secrets_dir(&rel.split('/').collect::<Vec<_>>())
+        {
+            return Some((FloorRule::SecretDir, "in a service secret directory"));
+        }
     }
-
     let name = path.rsplit('/').next().unwrap_or(path);
-
-    let reason = if SECRET_FILE_NAMES
-        .iter()
-        .any(|n| n.eq_ignore_ascii_case(name))
-    {
-        "well-known secret file"
-    } else if SECRET_NAME_PREFIXES.iter().any(|p| name.starts_with(p)) {
-        "private key"
-    } else if let Some(ext) = name.rsplit_once('.').map(|(_, e)| e)
-        && SECRET_EXTENSIONS
-            .iter()
-            .any(|s| s.eq_ignore_ascii_case(ext))
-    {
-        "private key material"
-    } else {
-        return None;
-    };
-    Some((FloorRule::SecretName, reason))
+    hlctrl_priv::floor::is_secret_file_name(name)
+        .then_some((FloorRule::SecretName, "well-known secret file"))
 }
 
 /// The secret directory for a service directory.
@@ -146,16 +143,6 @@ const SECRET_KEY_MARKERS: &[&str] = &[
     "_PW",
     "PASSPHRASE",
 ];
-
-/// Shortest value considered for the entropy rule. Below this, high entropy is
-/// indistinguishable from a short opaque identifier.
-const MIN_ENTROPY_LEN: usize = 20;
-
-/// Shannon entropy, in bits per character, above which a value of at least
-/// [`MIN_ENTROPY_LEN`] characters is treated as secret-shaped. Base64 and hex
-/// credentials sit well above it; words, paths, URLs and version strings sit
-/// below.
-const ENTROPY_BITS_PER_CHAR: f64 = 3.5;
 
 /// One key whose value looks like a secret. The value is never carried.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -222,48 +209,9 @@ pub fn key_names_a_secret(key: &str) -> bool {
     SECRET_KEY_MARKERS.iter().any(|m| upper.contains(m))
 }
 
-/// Whether a value's shape says it is a credential rather than configuration.
-///
-/// Values that are plainly structural — a URL, a path, something containing
-/// whitespace, a number, a boolean — are excluded before entropy is measured,
-/// because a long URL can clear the entropy bar on its own.
-pub fn value_looks_random(value: &str) -> bool {
-    let v = value.trim();
-
-    if v.len() < MIN_ENTROPY_LEN
-        || v.contains(char::is_whitespace)
-        || v.contains("://")
-        || v.starts_with('/')
-        || v.starts_with('.')
-        || v.eq_ignore_ascii_case("true")
-        || v.eq_ignore_ascii_case("false")
-        || v.chars().all(|c| c.is_ascii_digit() || c == '.')
-    {
-        return false;
-    }
-
-    shannon_bits_per_char(v) >= ENTROPY_BITS_PER_CHAR
-}
-
-fn shannon_bits_per_char(value: &str) -> f64 {
-    let mut counts = std::collections::HashMap::new();
-    let mut total = 0usize;
-    for c in value.chars() {
-        *counts.entry(c).or_insert(0usize) += 1;
-        total += 1;
-    }
-    if total == 0 {
-        return 0.0;
-    }
-    let total = total as f64;
-    -counts
-        .values()
-        .map(|&n| {
-            let p = n as f64 / total;
-            p * p.log2()
-        })
-        .sum::<f64>()
-}
+/// Whether a value's shape says it is a credential: one definition, shared
+/// with the helper's secret scrub.
+pub use hlctrl_priv::secret_shape::value_looks_random;
 
 /// `KEY=VALUE` lines, tolerating `export `, comments, blank lines, and
 /// surrounding quotes on the value.
@@ -390,21 +338,24 @@ fn secret_name(name: &str) -> Result<SecretName> {
     })
 }
 
-/// List the secrets a service has, by name.
+/// List the secrets a service has: names, kinds, sizes, attributes and value
+/// lengths.
 ///
-/// Names, sizes and timestamps only — never content, and never a hash: a hash
-/// of a low-entropy secret is a guessing oracle. An env file additionally
-/// lists its key names (`secret.env_keys`: only the names leave the node). A
-/// service with no secret directory lists as empty rather than failing, since
-/// "none yet" is an ordinary state.
+/// Never content, and never a hash or fingerprint: a hash of a low-entropy
+/// secret is a guessing oracle. One `secret.list` call: the node's helper
+/// reads each file only to tell its kind (an env file by name, a private key
+/// by content) and, for an env file, its keys and their values' lengths. A
+/// service with no secret directory lists as empty rather than failing,
+/// since "none yet" is an ordinary state.
 pub async fn secret_list(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
 ) -> Result<SecretListResult> {
-    let resolved = resolve_dir(runner, inv, cfg, service, node, None).await?;
+    let resolved = resolve_dir(runner, inv, cfg, caller, service, node, None).await?;
     list_secrets(runner, resolved).await
 }
 
@@ -419,68 +370,48 @@ pub async fn list_secrets(
 
     // Enumerating names is not reading secrets, so this is `Enumerate`, and
     // it goes through the secret-area check: the guard and containment still
-    // apply, the secret floor deliberately does not — this is one of the two
+    // apply, the secret floor deliberately does not — this is one of the
     // callers entitled to look inside that directory at all.
     check_path_in_secret_area(
         resolved.guard(),
         &resolved.project_root,
         &dir,
         Operation::Enumerate,
+        resolved.caller.kind(),
     )?;
 
     let client = runner.priv_client(&resolved.host, &resolved.user);
-    let listed = match client
-        .call::<DirList>(&DirListParams {
-            path: resolved.policy.path_ref_str(&dir)?,
-            depth: ListDepth::default(),
-            only: ListOnly::Files,
+    let listed = client
+        .call::<SecretList>(&SecretListParams {
+            role: resolved.role(),
+            project: resolved.project()?.clone(),
         })
-        .await
-    {
-        Ok(listed) => listed.entries,
-        Err(HlError::NotFound { .. }) => Vec::new(),
-        Err(e) => return Err(e),
-    };
+        .await?
+        .entries;
 
-    // Each env file costs a round trip; they are independent, so they run
-    // together rather than one after another.
-    let client = &client;
-    let project = resolved.project()?;
-    let key_lists = join_all(listed.iter().map(|e| async move {
-        if !is_env_secret_name(&e.rel) {
-            return (None, None);
-        }
-        let keys = match secret_name(&e.rel) {
-            Ok(name) => {
-                client
-                    .call::<SecretEnvKeys>(&SecretEnvKeysParams {
-                        project: project.clone(),
-                        name,
-                    })
-                    .await
-            }
-            Err(e) => Err(e),
-        };
-        match keys {
-            Ok(r) => (Some(r.keys), None),
-            Err(e) => (None, Some(e.to_string())),
-        }
-    }))
-    .await;
-
-    let mut secrets: Vec<SecretEntry> = listed
+    let secrets: Vec<SecretEntry> = listed
         .into_iter()
-        .zip(key_lists)
-        .map(|(e, (keys, keys_error))| SecretEntry {
-            name: e.rel,
-            exists: true,
-            size: e.size,
-            mtime: model::mtime_secs(e.mtime_ns),
-            keys,
-            keys_error,
+        .map(|e| {
+            let keys = e
+                .keys
+                .as_ref()
+                .map(|ks| ks.iter().map(|k| k.key.clone()).collect());
+            SecretEntry {
+                name: e.name,
+                exists: true,
+                kind: e.kind,
+                size: e.size,
+                mtime: model::mtime_secs(e.mtime_ns),
+                owner: e.owner.unwrap_or_else(|| e.uid.to_string()),
+                group: e.group.unwrap_or_else(|| e.gid.to_string()),
+                mode: model::mode_string(e.mode),
+                value_len: e.value_len,
+                keys,
+                key_lengths: e.keys,
+                keys_error: e.keys_error,
+            }
         })
         .collect();
-    secrets.sort_by(|a, b| a.name.cmp(&b.name));
 
     Ok(SecretListResult {
         node: resolved.node,
@@ -576,6 +507,7 @@ pub async fn secret_set(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     service: &str,
     node: Option<&str>,
     req: SecretWrite<'_>,
@@ -583,7 +515,7 @@ pub async fn secret_set(
     validate_secret_set_target(req.name, req.key)?;
     secret_name(req.name)?;
     let matched = resolve_target(which(runner, inv, cfg, service, node).await?.matches, node)?;
-    secret_set_matched(runner, inv, cfg, matched, req).await
+    secret_set_matched(runner, inv, cfg, caller, matched, req).await
 }
 
 /// What [`secret_set`] writes, and from where.
@@ -609,6 +541,7 @@ pub async fn secret_set_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     req: SecretWrite<'_>,
 ) -> Result<SecretWritten> {
@@ -628,6 +561,7 @@ pub async fn secret_set_matched(
         runner,
         inv,
         cfg,
+        caller,
         matched,
         &dir_selector(None),
         Operation::Enumerate,
@@ -653,6 +587,7 @@ pub async fn secret_set_matched(
         &resolved.project_root,
         &path,
         Operation::Mutate,
+        resolved.caller.kind(),
     )?;
     let path_ref = resolved.policy.path_ref_str(&path)?;
     let client = runner.priv_client(&resolved.host, &resolved.user);
@@ -661,7 +596,8 @@ pub async fn secret_set_matched(
     // group apply at a create only. A missing `secrets/` is a missing secret.
     let exists = match client
         .call::<PathResolve>(&PathResolveParams {
-            path: path_ref.clone(),
+            role: resolved.role(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -682,18 +618,20 @@ pub async fn secret_set_matched(
     let mut session = client
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
+    let dir_ref = resolved.root_dir()?;
     let anchor = if exists {
         path_ref.clone()
     } else {
-        resolved.dir_ref.clone()
+        dir_ref.clone()
     };
     let snapshot = capture(
         &mut session,
         &entry,
+        resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
         &anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await?;
 
@@ -706,6 +644,7 @@ pub async fn secret_set_matched(
         None => {
             set_whole(
                 &mut session,
+                &resolved.role(),
                 resolved.project()?,
                 &name_wire,
                 exists,
@@ -719,6 +658,7 @@ pub async fn secret_set_matched(
             session
                 .call_streaming::<SecretEnvSet>(
                     &SecretEnvSetParams {
+                        role: resolved.role(),
                         project: resolved.project()?.clone(),
                         name: name_wire.clone(),
                         key: key.clone(),
@@ -742,7 +682,8 @@ pub async fn secret_set_matched(
             let names = crate::files::apply::fix_names(&fix);
             if let Err(error) = session
                 .call::<FileAttrs>(&FileAttrsParams {
-                    path: path_ref,
+                    role: resolved.role(),
+                    path: path_ref.into(),
                     owner: fix.owner,
                     group: fix.group,
                     mode: fix.mode,
@@ -785,6 +726,7 @@ pub async fn secret_set_matched(
 /// replacement presents — and goes no further than this function.
 async fn set_whole(
     session: &mut PrivSession,
+    role: &Role,
     project: &ProjectName,
     name: &SecretName,
     exists: bool,
@@ -792,6 +734,7 @@ async fn set_whole(
     value: &[u8],
 ) -> Result<Option<Stat>> {
     let params = |expect: Expect, attrs: &ProtoAttrs| SecretSetParams {
+        role: role.clone(),
         project: project.clone(),
         name: name.clone(),
         expect,
@@ -840,6 +783,7 @@ async fn refuse_repeated_keys(
 ) -> Result<()> {
     let keys = client
         .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+            role: resolved.role(),
             project: resolved.project()?.clone(),
             name: name.clone(),
         })
@@ -969,6 +913,7 @@ async fn resolve_secret(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     name: &str,
     op: Operation,
@@ -977,6 +922,7 @@ async fn resolve_secret(
         runner,
         inv,
         cfg,
+        caller,
         matched,
         &dir_selector(None),
         Operation::Enumerate,
@@ -984,7 +930,13 @@ async fn resolve_secret(
     )
     .await?;
     let path = format!("{}/{name}", secrets_dir(&resolved.service_dir));
-    check_path_in_secret_area(resolved.guard(), &resolved.project_root, &path, op)?;
+    check_path_in_secret_area(
+        resolved.guard(),
+        &resolved.project_root,
+        &path,
+        op,
+        resolved.caller.kind(),
+    )?;
     Ok((resolved, path))
 }
 
@@ -1025,6 +977,7 @@ pub async fn secret_generate_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     matched: ServiceMatch,
     req: GenerateRequest<'_>,
 ) -> Result<SecretWritten> {
@@ -1036,12 +989,20 @@ pub async fn secret_generate_matched(
         holder,
     } = req;
     let name_wire = target.check()?;
-    let (resolved, path) =
-        resolve_secret(runner, inv, cfg, matched, target.name, Operation::Mutate).await?;
+    let (resolved, path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller,
+        matched,
+        target.name,
+        Operation::Mutate,
+    )
+    .await?;
     let entry = node_entry(inv, &resolved.node)?;
     let client = runner.priv_client(&resolved.host, &resolved.user);
     let path_ref = resolved.policy.path_ref_str(&path)?;
-    let exists = secret_exists(&client, &path_ref).await?;
+    let exists = secret_exists(&client, &resolved.role(), &path_ref).await?;
     let mut session = client
         .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
         .await?;
@@ -1049,6 +1010,7 @@ pub async fn secret_generate_matched(
     let SecretSlot { project, name, key } = target.slot(resolved.project()?, name_wire);
     let put = session
         .call::<SecretGenerate>(&SecretGenerateParams {
+            role: resolved.role(),
             project,
             name,
             key,
@@ -1058,7 +1020,8 @@ pub async fn secret_generate_matched(
         })
         .await
         .map_err(withhold_digests)?;
-    let warnings = restore_secret_mode(&mut session, target, &path_ref, &put).await;
+    let warnings =
+        restore_secret_mode(&mut session, &resolved.role(), target, &path_ref, &put).await;
     drop(session);
     Ok(written(
         &resolved, &entry, target, path, put, snapshot, warnings, None,
@@ -1088,6 +1051,7 @@ pub async fn secret_copy_matched(
     runner: &dyn SshRunner,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     from_matched: ServiceMatch,
     to_matched: ServiceMatch,
     req: CopyRequest<'_>,
@@ -1109,10 +1073,26 @@ pub async fn secret_copy_matched(
             ),
         });
     }
-    let (src, src_path) =
-        resolve_secret(runner, inv, cfg, from_matched, from.name, Operation::Read).await?;
-    let (dst, dst_path) =
-        resolve_secret(runner, inv, cfg, to_matched, to.name, Operation::Mutate).await?;
+    let (src, src_path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller.clone(),
+        from_matched,
+        from.name,
+        Operation::Read,
+    )
+    .await?;
+    let (dst, dst_path) = resolve_secret(
+        runner,
+        inv,
+        cfg,
+        caller,
+        to_matched,
+        to.name,
+        Operation::Mutate,
+    )
+    .await?;
     if src.project == dst.project && from.name == to.name && from.key == to.key {
         return Err(HlError::InvalidInput {
             message: format!("{dst_path} is both the source and the destination"),
@@ -1121,20 +1101,26 @@ pub async fn secret_copy_matched(
     let entry = node_entry(inv, &dst.node)?;
     let client = runner.priv_client(&dst.host, &dst.user);
     let path_ref = dst.policy.path_ref_str(&dst_path)?;
-    let exists = secret_exists(&client, &path_ref).await?;
+    // The copy reads one project and writes another: a tenant's role names
+    // both ends.
+    let role = dst
+        .caller
+        .role_for(src.project.iter().chain(dst.project.iter()));
+    let exists = secret_exists(&client, &role, &path_ref).await?;
     let mut locks = vec![src.project_lock()?, dst.project_lock()?];
     locks.dedup_by(|a, b| a.name == b.name);
     let mut session = client.session(locks, WRITE_LOCK_WAIT_MS, holder).await?;
     let snapshot = pre_write_snapshot(&mut session, &entry, &dst, &path_ref, exists).await?;
     let put = session
         .call::<SecretCopy>(&SecretCopyParams {
+            role: role.clone(),
             from: from.slot(src.project()?, from_wire),
             to: to.slot(dst.project()?, to_wire),
             replace,
         })
         .await
         .map_err(withhold_digests)?;
-    let warnings = restore_secret_mode(&mut session, to, &path_ref, &put).await;
+    let warnings = restore_secret_mode(&mut session, &role, to, &path_ref, &put).await;
     drop(session);
     let source = SecretSource {
         service: src.service.clone(),
@@ -1154,6 +1140,158 @@ pub async fn secret_copy_matched(
     ))
 }
 
+// ---------------------------------------------------------------------------
+// Delete
+// ---------------------------------------------------------------------------
+
+/// What [`secret_delete_matched`] removes: the whole secret file `name`, or
+/// with `key` that one key's assignment from the env file `name`.
+#[derive(Debug)]
+pub struct DeleteRequest<'a> {
+    pub name: &'a str,
+    pub key: Option<&'a EnvKey>,
+    /// Who holds the project lock while the secret is removed.
+    pub holder: Holder,
+}
+
+/// A secret removed by [`secret_delete_matched`].
+#[derive(Debug)]
+pub struct SecretDeleted {
+    pub result: model::SecretDeleteResult,
+    /// The pre-delete snapshot ids, or `None` when the node takes none.
+    pub snapshot: Option<Vec<String>>,
+    /// `no_snapshot_backend` on a node that takes no snapshot.
+    pub change_warnings: Vec<crate::files::remove::ChangeWarning>,
+}
+
+impl SecretDeleted {
+    /// The changelog subject: the secret's path, with `(key K)` for one
+    /// env-file key. Never a value.
+    pub fn changelog_subject(&self) -> String {
+        match &self.result.key {
+            Some(key) => format!("{} (key {key})", self.result.path),
+            None => self.result.path.clone(),
+        }
+    }
+
+    /// The response of `secret.delete`, for the MCP tool and the CLI alike:
+    /// the result, `snapshot`, any `warnings` and the `changelog` outcome.
+    pub fn to_value(&self, changelog: serde_json::Value) -> serde_json::Value {
+        let mut value =
+            serde_json::to_value(&self.result).unwrap_or_else(|_| serde_json::json!({}));
+        value["snapshot"] = serde_json::json!(self.snapshot);
+        if !self.change_warnings.is_empty() {
+            value["warnings"] = serde_json::json!(self.change_warnings);
+        }
+        value["changelog"] = changelog;
+        value
+    }
+}
+
+/// Refuse, before any node is asked, a delete whose name is not a secret
+/// name or whose `key` names a file that is not an env file. A name ending
+/// `.env` without a key deletes the whole file.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`].
+pub fn check_delete_target(name: &str, key: Option<&EnvKey>) -> Result<()> {
+    secret_name(name)?;
+    if key.is_some() && !is_env_secret_name(name) {
+        return Err(HlError::InvalidInput {
+            message: format!(
+                "secret {name:?} is not an env file: deleting one key needs a name ending \
+                 {ENV_FILE_SUFFIX:?}; without a key the whole file is deleted"
+            ),
+        });
+    }
+    Ok(())
+}
+
+/// Delete a secret on the node (`secret.delete`): the whole secret file, or
+/// with `key` that one key's line of the env file, rewritten in place. No
+/// value is read out, returned or logged.
+///
+/// The secret (and the key) must exist: that is checked before the lock, so
+/// a delete of nothing takes no snapshot, and checked again by the helper
+/// under it. Then one session holding the project lock takes the `pre-`
+/// snapshot, anchored on the secret, and deletes. The caller writes the
+/// changelog after.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a bad name or a key on a file that is not an
+/// env file; [`HlError::NotFound`] for a missing secret or key;
+/// [`HlError::Locked`]; a failed snapshot; the helper's refusals (a symlink,
+/// a directory or a hardlinked file; an env file it cannot edit, such as one
+/// assigning a key twice).
+pub async fn secret_delete_matched(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    matched: ServiceMatch,
+    req: DeleteRequest<'_>,
+) -> Result<SecretDeleted> {
+    let DeleteRequest { name, key, holder } = req;
+    check_delete_target(name, key)?;
+    let name_wire = secret_name(name)?;
+    let (resolved, path) =
+        resolve_secret(runner, inv, cfg, caller, matched, name, Operation::Mutate).await?;
+    let entry = node_entry(inv, &resolved.node)?;
+    let client = runner.priv_client(&resolved.host, &resolved.user);
+    let path_ref = resolved.policy.path_ref_str(&path)?;
+    let missing = |what: String| HlError::NotFound {
+        message: what,
+        data: Default::default(),
+    };
+    if !secret_exists(&client, &resolved.role(), &path_ref).await? {
+        return Err(missing(format!("no secret {path}")));
+    }
+    if let Some(key) = key {
+        let keys = client
+            .call::<SecretEnvKeys>(&SecretEnvKeysParams {
+                role: resolved.role(),
+                project: resolved.project()?.clone(),
+                name: name_wire.clone(),
+            })
+            .await?
+            .keys;
+        if !keys.iter().any(|k| k == key.as_str()) {
+            return Err(missing(format!("{path} does not set {key}")));
+        }
+    }
+    let mut session = client
+        .session(vec![resolved.project_lock()?], WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = pre_write_snapshot(&mut session, &entry, &resolved, &path_ref, true).await?;
+    let done = session
+        .call::<SecretDelete>(&SecretDeleteParams {
+            role: resolved.role(),
+            project: resolved.project()?.clone(),
+            name: name_wire,
+            key: key.cloned(),
+        })
+        .await
+        .map_err(withhold_digests)?;
+    drop(session);
+    Ok(SecretDeleted {
+        result: model::SecretDeleteResult {
+            node: resolved.node.clone(),
+            service: resolved.service.clone(),
+            name: name.to_string(),
+            key: key.map(|k| k.as_str().to_string()),
+            path,
+            size_before: done.before.as_ref().map_or(0, |st| st.size),
+            size: done.after.as_ref().map(|st| st.size),
+        },
+        snapshot,
+        change_warnings: crate::files::snapshot::no_snapshot_warning(&entry)
+            .into_iter()
+            .collect(),
+    })
+}
+
 fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry> {
     inv.get(node).cloned().ok_or_else(|| HlError::UnknownNode {
         node: node.to_string(),
@@ -1163,11 +1301,13 @@ fn node_entry(inv: &Inventory, node: &str) -> Result<crate::inventory::NodeEntry
 /// Whether the secret file exists; a missing `secrets/` is a missing secret.
 async fn secret_exists(
     client: &crate::priv_client::PrivClient,
+    role: &Role,
     path_ref: &hlctrl_priv::proto::types::PathRef,
 ) -> Result<bool> {
     match client
         .call::<PathResolve>(&PathResolveParams {
-            path: path_ref.clone(),
+            role: role.clone(),
+            path: path_ref.clone().into(),
         })
         .await
     {
@@ -1186,14 +1326,16 @@ async fn pre_write_snapshot(
     path_ref: &hlctrl_priv::proto::types::PathRef,
     exists: bool,
 ) -> Result<Option<Vec<String>>> {
-    let anchor = if exists { path_ref } else { &resolved.dir_ref };
+    let dir_ref = resolved.root_dir()?;
+    let anchor = if exists { path_ref } else { dir_ref };
     capture(
         session,
         entry,
+        resolved.caller.clone(),
         &resolved.policy,
         &resolved.service,
         anchor,
-        &resolved.dir_ref,
+        dir_ref,
     )
     .await
 }
@@ -1203,6 +1345,7 @@ async fn pre_write_snapshot(
 /// the value is written.
 async fn restore_secret_mode(
     session: &mut PrivSession,
+    role: &Role,
     target: SecretTarget<'_>,
     path_ref: &hlctrl_priv::proto::types::PathRef,
     put: &SecretPutResult,
@@ -1225,7 +1368,8 @@ async fn restore_secret_mode(
     let names = crate::files::apply::fix_names(&fix);
     match session
         .call::<FileAttrs>(&FileAttrsParams {
-            path: path_ref.clone(),
+            role: role.clone(),
+            path: path_ref.clone().into(),
             owner: None,
             group: None,
             mode: fix.mode,
@@ -1402,17 +1546,72 @@ mod secret_op_tests {
 mod tests {
     use super::*;
 
+    const ROOT: &str = "/pool1/docker/data";
+
+    /// [`read_denied`] beneath the projects root [`ROOT`].
+    fn denied(path: &str) -> Option<(FloorRule, &'static str)> {
+        read_denied(ROOT, true, path, Operation::Read, CallerKind::Tenant)
+    }
+
     #[test]
-    fn secret_directory_is_denied_at_any_depth() {
-        assert!(read_denied("/pool1/docker/data/authentik/secrets/pg-pass").is_some());
-        assert!(read_denied("/pool1/docker/data/app/secrets/nested/token").is_some());
+    fn secret_directory_is_denied_at_any_depth_below_the_project() {
+        assert!(denied("/pool1/docker/data/authentik/secrets/pg-pass").is_some());
+        assert!(denied("/pool1/docker/data/app/secrets/nested/token").is_some());
+        assert!(denied("/pool1/docker/data/games/valheim/secrets/pw").is_some());
+        // The top-level directory itself is not a secrets directory, and a
+        // root that holds no projects has none: the helper's own rule.
+        assert!(denied("/pool1/docker/data/secrets/x").is_none());
+        assert!(
+            read_denied(
+                "/pool3",
+                false,
+                "/pool3/app/secrets/db",
+                Operation::Read,
+                CallerKind::Tenant,
+            )
+            .is_none()
+        );
+    }
+
+    /// The controller's path floor is the helper's, by the helper's own
+    /// functions: every case variant of a component or a name answers the
+    /// same on both sides.
+    #[test]
+    fn case_variants_match_the_helper_floor() {
+        use hlctrl_priv::floor::floor_for;
+        use hlctrl_priv::path::NormPath;
+        for rel in [
+            "app/secrets/x",
+            "app/SECRETS/x",
+            "app/Secrets/nested/x",
+            "app/conf/sEcReTs/x",
+            "secrets/x",
+            "app/ACME.JSON",
+            "app/Acme.Json",
+            "app/.HTPASSWD",
+            "app/store.P12",
+            "app/store.Pfx",
+            "app/.ZFS/snapshot/s/x",
+            "app/.Snapshots/1/x",
+            "app/server.KEY",
+            "app/ID_RSA",
+            "app/id_ed25519.PUB",
+            "app/fullchain.PEM",
+            "app/compose.yaml",
+        ] {
+            let abs = format!("{ROOT}/{rel}");
+            let comps: Vec<&str> = rel.split('/').collect();
+            let helper = floor_for(&NormPath::parse(&abs).unwrap(), Some(&comps));
+            let controller = denied(&abs).map(|(r, _)| r);
+            assert_eq!(controller, helper, "{rel}");
+        }
     }
 
     /// Each refusal names the helper's floor rule, so the controller's
     /// `denied` carries the same `rule` the helper's would.
     #[test]
     fn a_read_denial_names_its_floor_rule() {
-        let rule = |p: &str| read_denied(p).map(|(r, _)| r);
+        let rule = |p: &str| denied(p).map(|(r, _)| r);
         let d = "/pool1/docker/data/app";
         assert_eq!(rule(&format!("{d}/secrets/x")), Some(FloorRule::SecretDir));
         assert_eq!(
@@ -1423,14 +1622,26 @@ mod tests {
             rule(&format!("{d}/secrets/.zfs")),
             Some(FloorRule::SnapshotDir)
         );
-        for name in ["acme.json", "id_rsa", "tls.key"] {
+        for name in [
+            "acme.json",
+            ".htpasswd",
+            "x.p12",
+            "x.pfx",
+            "tls.key",
+            "x.ppk",
+            "x.jks",
+            "x.keystore",
+            "id_ed25519",
+        ] {
             assert_eq!(
                 rule(&format!("{d}/{name}")),
                 Some(FloorRule::SecretName),
                 "{name}"
             );
         }
-        assert_eq!(rule(&format!("{d}/compose.yaml")), None);
+        for name in ["compose.yaml", "id_ed25519.pub", "fullchain.pem"] {
+            assert_eq!(rule(&format!("{d}/{name}")), None, "{name}");
+        }
     }
 
     #[test]
@@ -1442,41 +1653,46 @@ mod tests {
             "/data/app/.snapshots/12/snapshot/config.yml",
             "/data/app/.snapshots",
         ] {
-            assert!(read_denied(p).is_some(), "{p}");
+            assert!(denied(p).is_some(), "{p}");
         }
         // Only whole components: a file merely named like one is ordinary.
-        assert!(read_denied("/pool1/docker/data/app/my.zfs").is_none());
-        assert!(read_denied("/pool1/docker/data/app/.snapshots.yml").is_none());
+        assert!(denied("/pool1/docker/data/app/my.zfs").is_none());
+        assert!(denied("/pool1/docker/data/app/.snapshots.yml").is_none());
     }
 
     #[test]
     fn ordinary_config_is_allowed() {
-        assert!(read_denied("/pool1/docker/data/traefik/compose.yaml").is_none());
-        assert!(read_denied("/pool1/docker/data/traefik/.env").is_none());
-        assert!(read_denied("/pool1/docker/data/homepage/services.yaml").is_none());
+        assert!(denied("/pool1/docker/data/traefik/compose.yaml").is_none());
+        assert!(denied("/pool1/docker/data/traefik/.env").is_none());
+        assert!(denied("/pool1/docker/data/homepage/services.yaml").is_none());
     }
 
     #[test]
     fn well_known_secret_files_are_denied_outside_the_secret_dir() {
         // Traefik's ACME store holds private keys and lives beside the config.
-        assert!(read_denied("/pool1/docker/data/traefik/acme.json").is_some());
-        assert!(read_denied("/pool1/docker/data/app/.htpasswd").is_some());
+        assert!(denied("/pool1/docker/data/traefik/acme.json").is_some());
+        assert!(denied("/pool1/docker/data/app/.htpasswd").is_some());
     }
 
+    /// Certificates and public keys are judged by content, in the helper;
+    /// their names floor nothing here, so public material is reachable. Key
+    /// formats no sniff reads are floored by name on both sides.
     #[test]
-    fn key_material_is_denied_by_name_and_extension() {
-        assert!(read_denied("/pool1/docker/data/app/tls/server.key").is_some());
-        assert!(read_denied("/pool1/docker/data/app/tls/fullchain.pem").is_some());
-        assert!(read_denied("/pool1/docker/data/app/ssh/id_ed25519").is_some());
-        // A near-miss must not be swept up: `.keys` is not `.key`.
-        assert!(read_denied("/pool1/docker/data/app/authorized.keys").is_none());
-    }
-
-    #[test]
-    fn a_directory_merely_named_like_a_secret_file_is_not_matched() {
-        // Matching is on the final component, so a directory called `keys`
-        // does not hide everything beneath it.
-        assert!(read_denied("/pool1/docker/data/app/keys/readme.md").is_none());
+    fn key_and_certificate_names_are_left_to_the_content_floor() {
+        for p in [
+            "/pool1/docker/data/app/tls/fullchain.pem",
+            "/pool1/docker/data/app/tls/server.crt",
+            "/pool1/docker/data/app/ssh/id_ed25519.pub",
+            "/pool1/docker/data/app/authorized.keys",
+        ] {
+            assert!(denied(p).is_none(), "{p}");
+        }
+        for p in [
+            "/pool1/docker/data/app/tls/server.key",
+            "/pool1/docker/data/app/ssh/id_ed25519",
+        ] {
+            assert!(denied(p).is_some(), "{p}");
+        }
     }
 
     #[test]
@@ -1711,6 +1927,7 @@ mod env_file_tests {
             &mock,
             &inv,
             &cfg,
+            crate::caller::CallerRole::Admin,
             "myapp",
             Some("box4"),
             SecretWrite {
@@ -1965,6 +2182,7 @@ mod helper_tests {
     use std::os::unix::fs::PermissionsExt;
 
     use super::*;
+    use crate::files::model::SecretKind;
     use crate::files::target::FileSelector;
     use crate::files::testing::{self, APPS, fixture};
     use crate::priv_client::testing::{FakeHelper, RuntimeFixture};
@@ -1978,21 +2196,8 @@ mod helper_tests {
         t.join(APPS).join("myapp/secrets")
     }
 
-    /// A resolver whose `op` prints `value`, or fails when `None` — so a
-    /// test can tell whether the reference was resolved at all.
     fn resolver(dir: &std::path::Path, value: Option<&str>) -> OpResolver {
-        let body = match value {
-            Some(v) => {
-                let file = dir.join("op-value");
-                std::fs::write(&file, v).unwrap();
-                format!("exec cat '{}'", file.display())
-            }
-            None => "echo 'resolver must not be called' >&2; exit 1".to_string(),
-        };
-        let path = dir.join("op-stub");
-        std::fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
-        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o755)).unwrap();
-        OpResolver::new("token".to_string()).with_program(path)
+        crate::resolver::test_stub::value_resolver(dir, value)
     }
 
     async fn set(
@@ -2011,6 +2216,7 @@ mod helper_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             testing::matched(),
             SecretWrite {
                 name,
@@ -2129,9 +2335,19 @@ mod helper_tests {
     async fn the_listing_names_secrets_and_env_keys_never_values() {
         let Some(fx) = fixture(|t| {
             std::fs::create_dir_all(secrets(t)).unwrap();
-            std::fs::write(secrets(t).join("tok"), "abc").unwrap();
+            std::fs::write(secrets(t).join("tok"), "abc\n").unwrap();
+            std::fs::set_permissions(
+                secrets(t).join("tok"),
+                std::fs::Permissions::from_mode(0o400),
+            )
+            .unwrap();
             std::fs::write(secrets(t).join("app.env"), "A=CANARY\nB=2\n").unwrap();
             std::fs::write(secrets(t).join("bad.env"), "not an assignment\n").unwrap();
+            std::fs::write(
+                secrets(t).join("id_ed25519"),
+                "-----BEGIN OPENSSH PRIVATE KEY-----\nCANARY\n-----END OPENSSH PRIVATE KEY-----\n",
+            )
+            .unwrap();
         }) else {
             return;
         };
@@ -2146,16 +2362,39 @@ mod helper_tests {
         .unwrap();
         let listed = list_secrets(&h, r).await.unwrap();
         let names: Vec<&str> = listed.secrets.iter().map(|s| s.name.as_str()).collect();
-        assert_eq!(names, ["app.env", "bad.env", "tok"]);
+        assert_eq!(names, ["app.env", "bad.env", "id_ed25519", "tok"]);
+        let env = &listed.secrets[0];
+        assert_eq!(env.kind, SecretKind::Env);
         assert_eq!(
-            listed.secrets[0].keys.as_deref(),
+            env.keys.as_deref(),
             Some(&["A".to_string(), "B".to_string()][..])
         );
+        let lens: Vec<(&str, Option<u64>)> = env
+            .key_lengths
+            .as_deref()
+            .unwrap()
+            .iter()
+            .map(|k| (k.key.as_str(), k.value_len))
+            .collect();
+        assert_eq!(lens, [("A", Some(6)), ("B", Some(1))]);
         assert!(listed.secrets[1].keys_error.is_some());
-        assert_eq!(listed.secrets[2].size, 3);
-        assert!(listed.secrets[2].keys.is_none());
-        assert!(!format!("{listed:?}").contains("CANARY"));
-        assert!(h.logged().iter().all(|c| c.op != "file.read"));
+        assert_eq!(listed.secrets[2].kind, SecretKind::PrivateKey);
+        let tok = &listed.secrets[3];
+        assert_eq!(tok.kind, SecretKind::File);
+        assert_eq!((tok.size, tok.value_len), (4, Some(3)));
+        assert_eq!(tok.mode, "0400");
+        assert!(!tok.owner.is_empty() && !tok.group.is_empty());
+        assert!(tok.keys.is_none());
+        let shown = format!("{listed:?} {}", serde_json::to_string(&listed).unwrap());
+        assert!(
+            !shown.contains("CANARY") && !shown.contains("abc"),
+            "{shown}"
+        );
+        assert!(!shown.contains("sha256"), "{shown}");
+        // One call names everything: no file is read out.
+        let ops: Vec<String> = h.logged().iter().map(|c| c.op.clone()).collect();
+        assert!(ops.iter().all(|op| op != "file.read"), "{ops:?}");
+        assert_eq!(ops.iter().filter(|op| *op == "secret.list").count(), 1);
     }
 
     #[tokio::test]
@@ -2226,6 +2465,7 @@ mod generate_copy_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             testing::matched(),
             GenerateRequest {
                 target: SecretTarget { name, key },
@@ -2250,6 +2490,7 @@ mod generate_copy_tests {
             h,
             &inv,
             &testing::cfg(),
+            crate::caller::CallerRole::Admin,
             matched("myapp", "box4"),
             matched("seerr", to_node),
             CopyRequest {
@@ -2441,5 +2682,126 @@ mod generate_copy_tests {
         assert!(h.calls().is_empty());
         assert!(h.logged().is_empty());
         assert!(h.sessions().is_empty());
+    }
+
+    async fn delete(
+        h: &FakeHelper,
+        fx: &RuntimeFixture,
+        caller: crate::caller::CallerRole,
+        name: &str,
+        key: Option<&EnvKey>,
+    ) -> Result<SecretDeleted> {
+        let inv = testing::inventory(&format!("{}/{APPS}", fx.path().display()), None);
+        secret_delete_matched(
+            h,
+            &inv,
+            &testing::cfg(),
+            caller,
+            testing::matched(),
+            DeleteRequest {
+                name,
+                key,
+                holder: holder("secret.delete"),
+            },
+        )
+        .await
+    }
+
+    /// A whole secret is unlinked and one env key's line removed, each in
+    /// one lock session, and nothing of either value is reported.
+    #[tokio::test]
+    async fn a_secret_or_one_env_key_is_deleted_under_the_project_lock() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "CANARY-tok").unwrap();
+            std::fs::write(
+                secrets(t, "myapp").join("app.env"),
+                "A=CANARY-a\nB='CANARY-b'\n",
+            )
+            .unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let key = EnvKey::parse("B").unwrap();
+        let d = delete(&h, &fx, admin.clone(), "app.env", Some(&key))
+            .await
+            .unwrap();
+        assert_eq!(
+            std::fs::read_to_string(secrets(fx.path(), "myapp").join("app.env")).unwrap(),
+            "A=CANARY-a\n"
+        );
+        assert_eq!(d.result.key.as_deref(), Some("B"));
+        assert_eq!((d.result.size_before, d.result.size), (24, Some(11)));
+        assert!(d.changelog_subject().ends_with("/secrets/app.env (key B)"));
+        let d = delete(&h, &fx, admin, "tok", None).await.unwrap();
+        assert!(!secrets(fx.path(), "myapp").join("tok").exists());
+        assert_eq!((d.result.size_before, d.result.size), (10, None));
+        assert!(d.result.path.ends_with("/apps/myapp/secrets/tok"));
+        let shown = format!("{d:?} {}", d.to_value(serde_json::json!(null)));
+        assert!(!shown.contains("CANARY"), "{shown}");
+        assert_eq!(h.sessions().len(), 2);
+        for s in h.sessions() {
+            assert_eq!(s.params.holder.op, "secret.delete");
+            assert_eq!(s.params.keys[0].name, "myapp");
+        }
+        let deletes = h
+            .logged()
+            .iter()
+            .filter(|c| c.op == Method::SecretDelete.as_str())
+            .count();
+        assert_eq!(deletes, 2);
+    }
+
+    /// A missing secret or key is `not_found` before any lock or snapshot; a
+    /// key on a file that is not an env file is refused before any node is
+    /// asked.
+    #[tokio::test]
+    async fn a_delete_of_nothing_takes_no_lock() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("app.env"), "A=1\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let admin = crate::caller::CallerRole::Admin;
+        let key = EnvKey::parse("B").unwrap();
+        for (name, key) in [("gone", None), ("app.env", Some(&key))] {
+            let err = delete(&h, &fx, admin.clone(), name, key).await.unwrap_err();
+            assert!(matches!(err, HlError::NotFound { .. }), "{name}: {err:?}");
+        }
+        assert!(h.sessions().is_empty());
+        let calls = h.logged().len();
+        for (name, key) in [("pw", Some(&key)), ("../compose.yaml", None)] {
+            let err = delete(&h, &fx, admin.clone(), name, key).await.unwrap_err();
+            assert!(
+                matches!(err, HlError::InvalidInput { .. }),
+                "{name}: {err:?}"
+            );
+        }
+        assert_eq!(h.logged().len(), calls, "refused before any node is asked");
+    }
+
+    /// A tenant deletes within its project: the helper, which confines a
+    /// tenant role to its projects, serves it.
+    #[tokio::test]
+    async fn a_tenant_deletes_within_its_project() {
+        let Some(fx) = fixture(|t| {
+            std::fs::create_dir_all(secrets(t, "myapp")).unwrap();
+            std::fs::write(secrets(t, "myapp").join("tok"), "x").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let tenant = crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        delete(&h, &fx, tenant, "tok", None).await.unwrap();
+        assert!(!secrets(fx.path(), "myapp").join("tok").exists());
+        assert!(
+            h.logged()
+                .iter()
+                .any(|c| c.op == "secret.delete" && c.code == 0)
+        );
     }
 }

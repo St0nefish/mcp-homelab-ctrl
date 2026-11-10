@@ -849,7 +849,10 @@ mod tests {
             }
 
             let exit_code = i32::from(self.fail_keys.lock().unwrap().contains(key));
-            Ok(ExitResult { exit_code })
+            Ok(ExitResult {
+                exit_code,
+                redactions: 0,
+            })
         }
     }
 
@@ -961,6 +964,7 @@ mod tests {
             format!("{project}.{node}.lan"),
             "deploy",
             format!("/{}/{}/docker-compose.yml", node, project),
+            hlctrl_core::caller::CallerRole::Admin,
         )
     }
 
@@ -1835,7 +1839,14 @@ mod tests {
         let state = RunnerState::new(5);
         let runner: Arc<dyn SshRunner> = Arc::new(InstrumentedRunner::new(Arc::clone(&state)));
 
-        let target = ComposeTarget::new("box4", "My App", "x.box4.lan", "deploy", "/p");
+        let target = ComposeTarget::new(
+            "box4",
+            "My App",
+            "x.box4.lan",
+            "deploy",
+            "/p",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let graph = empty_graph(&["box4/My App"]);
         let scheduler = Scheduler::new(SchedulerConfig::default());
         let (tx, _rx) = mpsc::channel(64);
@@ -1889,7 +1900,7 @@ mod tests {
         assert_eq!(h.methods(), [Method::ComposeRun]);
         assert_eq!(
             h.calls()[0].params,
-            serde_json::json!({"project": "myapp", "verb": "down"})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "down"})
         );
     }
 

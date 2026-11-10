@@ -526,7 +526,7 @@ fn search_below(
 }
 
 /// Every probed project under `root`, and every directory skipped.
-fn probe(root: &RootFd) -> Result<Probe, HelperError> {
+pub(crate) fn probe(root: &RootFd) -> Result<Probe, HelperError> {
     let rd = crate::fsops::fixed::reopen(&root.fd, OFlags::RDONLY | OFlags::DIRECTORY)
         .map_err(|e| crate::ops::helper_error(e, &root.path.to_string()))?;
     let entries = read_entries(rd.as_fd(), ROOT_ENTRIES_MAX)

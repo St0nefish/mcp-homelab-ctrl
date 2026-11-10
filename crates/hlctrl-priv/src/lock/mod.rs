@@ -45,15 +45,16 @@ use std::time::{Duration, Instant};
 
 pub use file::{LockDirs, MAX_WAIT_MS, POLL_INTERVAL, file_name};
 pub use key::{
-    DatasetTopology, DestroyKeys, KeySet, LockTarget, RollbackKeys, Violation, ancestors,
-    destroy_keys, is_descendant, mode_satisfies, rollback_keys,
+    DatasetTopology, DestroyKeys, KeySet, LockTarget, RenameKeys, RollbackKeys, Violation,
+    ancestors, destroy_keys, is_descendant, mode_satisfies, rename_keys, renamed, rollback_keys,
 };
 pub use record::{HolderRecord, RecordKey};
 pub use status::lock_status;
 
 use file::{TakeError, flock_until, open_lock_file, open_locks_dir};
 use key::violation;
-use record::{Registry, Taken, now_rfc3339};
+pub(crate) use record::now_rfc3339;
+use record::{Registry, Taken};
 
 use crate::path::DatasetName;
 use crate::proto::error::{ErrorKind, HelperError};
@@ -61,6 +62,7 @@ use crate::proto::ops::{
     Holder, LockHolder, LockMode, LockSessionParams, LockSessionResult, LockStatus,
     LockStatusParams,
 };
+use crate::proto::types::LockName;
 use crate::server::{CallContext, Dispatcher, SessionGuard, SessionOpener};
 
 /// How long an op waits for keys it takes itself: the `wait_ms` ceiling.
@@ -122,6 +124,59 @@ impl LockScope {
     /// When this scope was acquired (RFC 3339, UTC).
     pub fn since(&self) -> &str {
         &self.since
+    }
+}
+
+impl LockScope {
+    /// A token that this scope holds project `dir`'s key, in either mode:
+    /// what a read of the project's helper-owned state (its baseline) is
+    /// made under. `None` when the scope does not hold that key.
+    pub fn project_lock(&self, dir: &LockName) -> Option<ProjectLock<'_>> {
+        let target = LockTarget::project(dir);
+        self.keys.get(&target).map(|_| ProjectLock {
+            target,
+            _scope: std::marker::PhantomData,
+        })
+    }
+
+    /// A token that this scope holds project `dir`'s key in EX: what a
+    /// write of the project's helper-owned state is made under. `None` when
+    /// the scope does not hold that key, or holds it only in SH.
+    pub fn exclusive_project_lock(&self, dir: &LockName) -> Option<ExclusiveProjectLock<'_>> {
+        let target = LockTarget::project(dir);
+        (self.keys.get(&target) == Some(LockMode::Ex)).then_some(ExclusiveProjectLock(
+            ProjectLock {
+                target,
+                _scope: std::marker::PhantomData,
+            },
+        ))
+    }
+}
+
+/// Proof that a live [`LockScope`] holds one project's key: only
+/// [`LockScope::project_lock`] makes one, and it cannot outlive the scope.
+#[derive(Debug)]
+pub struct ProjectLock<'s> {
+    target: LockTarget,
+    _scope: std::marker::PhantomData<&'s LockScope>,
+}
+
+impl ProjectLock<'_> {
+    /// The project key held.
+    pub fn target(&self) -> &LockTarget {
+        &self.target
+    }
+}
+
+/// Proof that a live [`LockScope`] holds one project's key in EX: only
+/// [`LockScope::exclusive_project_lock`] makes one.
+#[derive(Debug)]
+pub struct ExclusiveProjectLock<'s>(ProjectLock<'s>);
+
+impl<'s> ExclusiveProjectLock<'s> {
+    /// The same key, as a read token.
+    pub fn shared(&self) -> &ProjectLock<'s> {
+        &self.0
     }
 }
 

@@ -76,8 +76,9 @@ fn fail(argv: &str, err: &str) -> Case {
 
 /// The fake zfs's last cases: the mount properties of any datasets a test
 /// did not answer for are `-` (no mountpoint: nothing by property, as for
-/// a volume); any other argv is an error.
-const FALLBACK_CASES: &str = "get\\ -Hp\\ -o\\ name,property,value\\ --\\ mountpoint,canmount\\ *) shift 6; for d in \"$@\"; do printf '%s\\tmountpoint\\t-\\n%s\\tcanmount\\t-\\n' \"$d\" \"$d\"; done; exit 0;;\n*) printf 'unexpected argv: %s\\n' \"$*\" >&2; exit 99;;\nesac\n";
+/// a volume); a tree a test did not answer for is the dataset alone; any
+/// other argv is an error.
+const FALLBACK_CASES: &str = "get\\ -Hp\\ -o\\ name,property,value\\ --\\ mountpoint,canmount\\ *) shift 6; for d in \"$@\"; do printf '%s\\tmountpoint\\t-\\n%s\\tcanmount\\t-\\n' \"$d\" \"$d\"; done; exit 0;;\nlist\\ -Hp\\ -t\\ filesystem,volume\\ -r\\ -o\\ name\\ --\\ *) shift 8; printf '%s\\n' \"$1\"; exit 0;;\n*) printf 'unexpected argv: %s\\n' \"$*\" >&2; exit 99;;\nesac\n";
 
 fn sq(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
@@ -119,15 +120,26 @@ impl Fx {
     }
 
     fn with_containers(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>) -> Option<Fx> {
-        Self::build(cases, containers, "")
+        Self::build(cases, containers, "", None)
     }
 
     /// [`Fx::new`] with `extra` appended to the fixture policy's YAML.
     fn with_policy(cases: Vec<Case>, extra: &str) -> Option<Fx> {
-        Self::build(cases, None, extra)
+        Self::build(cases, None, extra, None)
     }
 
-    fn build(cases: Vec<Case>, containers: Option<Vec<ContainerInit>>, extra: &str) -> Option<Fx> {
+    /// [`Fx::new`] with the helper's policy file at `policy_rel` beneath the
+    /// fixture directory, so its protected files lie inside a policy root.
+    fn with_policy_file(cases: Vec<Case>, policy_rel: &str) -> Option<Fx> {
+        Self::build(cases, None, "", Some(policy_rel))
+    }
+
+    fn build(
+        cases: Vec<Case>,
+        containers: Option<Vec<ContainerInit>>,
+        extra: &str,
+        policy_rel: Option<&str>,
+    ) -> Option<Fx> {
         let uid = own_uid();
         if uid == 0 {
             crate::test_require::skip(
@@ -158,6 +170,13 @@ impl Fx {
         std::fs::create_dir_all(shm.path().join("holders")).unwrap();
         std::fs::set_permissions(t.join("apps"), std::fs::Permissions::from_mode(0o2755)).unwrap();
         std::fs::write(t.join("proc/self/ns/mnt"), b"").unwrap();
+        // The host's mount table: the root filesystem alone, until a test
+        // writes its own (`Fx::mounts`).
+        std::fs::write(
+            t.join("proc/self/mountinfo"),
+            "1 0 0:1 / / rw shared:1 - ext4 /dev/sda1 rw\n",
+        )
+        .unwrap();
         let dev = DevId::from_dev_t(std::fs::metadata(t).unwrap().dev());
 
         // The fake zfs/pool4.
@@ -223,7 +242,10 @@ fs:
         let rt = Arc::new(Runtime {
             policy,
             digest: "sha256:test".to_string(),
-            policy_path: "/etc/hlctrl/policy.yaml".to_string(),
+            policy_path: policy_rel.map_or_else(
+                || "/etc/hlctrl/policy.yaml".to_string(),
+                |rel| format!("{td}/{rel}"),
+            ),
             roots,
             accounts: AccountDb::system(),
             projects: Box::new(ComposeProjectResolver::new(Arc::new(Programs::none(
@@ -231,6 +253,7 @@ fs:
             )))),
             locker: locker.clone(),
             programs: Arc::new(programs),
+            baseline: crate::baseline::store::BaselineStore::system(),
         });
         let env = Arc::new(ZfsEnv {
             rt,
@@ -406,9 +429,17 @@ fn req(id: u64, method: &str, params: Value) -> Vec<u8> {
     Request {
         id,
         method: method.into(),
-        params: params.as_object().cloned(),
+        params: crate::proto::role::as_admin(method, params)
+            .as_object()
+            .cloned(),
     }
     .to_line()
+}
+
+/// `params` as a tenant's request: confined to no project.
+fn as_tenant(mut params: Value) -> Value {
+    params["role"] = json!({"tenant": {"projects": []}});
+    params
 }
 
 fn kind(v: &Value) -> &str {
@@ -516,9 +547,9 @@ fn output_outside_the_asked_tree_fails_closed() {
 #[test]
 fn snapshots_filter_the_pre_prefix_and_hide_blocked_clones() {
     let Some(fx) = Fx::new(vec![ok(
-        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -d 1 -- tank/data",
-        "tank/data@manual\t0\t-\t1\t5\n\
-tank/data@pre-a-20260101T000000\t1\ttank/data/c,tank/data/blocked/c\t2\t6\n",
+        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg,guid -s createtxg -d 1 -- tank/data",
+        "tank/data@manual\t0\t-\t1\t5\t11\n\
+tank/data@pre-a-20260101T000000\t1\ttank/data/c,tank/data/blocked/c\t2\t6\t12\n",
     )]) else {
         return;
     };
@@ -1286,8 +1317,14 @@ fn create_refusals() {
     );
     let cases = [
         (json!({"dataset": "tank"}), "denied"),
-        (json!({"dataset": "tank/other/x"}), "denied"),
+        // A tenant needs an allow entry; an admin does not (its tool asks),
+        // but a block refuses both.
+        (as_tenant(json!({"dataset": "tank/other/x"})), "denied"),
         (json!({"dataset": "tank/data/blocked/x"}), "denied"),
+        (
+            as_tenant(json!({"dataset": "tank/data/blocked/x"})),
+            "denied",
+        ),
         (
             json!({"dataset": "tank/data/x", "props": {"mountpoint": "/x"}}),
             "schema",
@@ -1297,8 +1334,34 @@ fn create_refusals() {
             "schema",
         ),
         (
-            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "1s"}}),
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "1s"}})),
             "denied",
+        ),
+        (
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"readonly": "on"}})),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"mountpoint": "/x"}}),
+            "schema",
+        ),
+        // An admin's create takes the relaxations of `zfs.set`, so a value
+        // outside their grammar, and a property no one may set, are refused.
+        (
+            json!({"dataset": "tank/data/x", "props": {"dredge:ttl": "soon"}}),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"encryption": "on"}}),
+            "schema",
+        ),
+        (
+            json!({"dataset": "tank/data/x", "props": {"sharenfs": "rw=a b"}}),
+            "schema",
+        ),
+        (
+            as_tenant(json!({"dataset": "tank/data/x", "props": {"sharenfs": "on"}})),
+            "schema",
         ),
         (json!({"dataset": "tank/data/x", "mode": 0o4755}), "denied"),
         (
@@ -1327,6 +1390,169 @@ fn create_refusals() {
         json!({"dataset": "tank/data/x", "mountpoint": format!("{td}/data/link/x")}),
     );
     assert_eq!(data(&r, "rule"), "symlink");
+    assert!(!fx.ran("create"), "{:?}", fx.argvs());
+}
+
+/// An admin's create takes the properties a tenant may not (H5.5-H5.7):
+/// the `dredge:` namespace, the admin-only natives, a wider `sharenfs`. The
+/// same request as a tenant is refused before `zfs` runs.
+#[test]
+fn an_admin_creates_with_the_relaxed_properties() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp = format!("{td}/apps/new");
+    let mut create = ok(
+        "create -o sharenfs=on -o copies=2 -o dredge:ttl=30d -- tank/apps/new",
+        "",
+    );
+    create.run = format!("mkdir {}", sq(&mp));
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                PARENT_PROPS,
+                &format!("type\tfilesystem\t-\nmountpoint\t{td}/apps\tlocal\n"),
+            ),
+            absent("tank/apps/new"),
+            create,
+        ],
+    );
+    fx.mounts(&[("tank/apps/new", &mp, fx.dev)]);
+    let props = json!({"copies": "2", "sharenfs": "on", "dredge:ttl": "30d"});
+    let r = fx.call(
+        "zfs.create",
+        as_tenant(json!({"dataset": "tank/apps/new", "props": props})),
+    );
+    assert!(r.get("error").is_some(), "a tenant is refused: {r}");
+    assert!(!fx.ran("create"), "{:?}", fx.argvs());
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": props}),
+    );
+    assert_eq!(result(&r)["mountpoint"], mp, "{r}");
+    assert!(
+        fx.argvs().iter().any(|a| a
+            == &[
+                "create",
+                "-o",
+                "sharenfs=on",
+                "-o",
+                "copies=2",
+                "-o",
+                "dredge:ttl=30d",
+                "--",
+                "tank/apps/new"
+            ]),
+        "{:?}",
+        fx.argvs()
+    );
+}
+
+/// `readonly=on` is set after the mountpoint directory has its owner and
+/// mode, since a read-only mount takes neither; a dataset that is not to be
+/// mounted (`canmount=off`) has no directory to finish, and refuses the
+/// owner and mode it cannot set.
+#[test]
+fn a_create_with_readonly_or_canmount_off_finishes_the_mount_as_it_can() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp = format!("{td}/apps/new");
+    let mut create = ok("create -- tank/apps/new", "");
+    create.run = format!("mkdir {}", sq(&mp));
+    rewrite_script(
+        &fx,
+        &[
+            ok(
+                PARENT_PROPS,
+                &format!("type\tfilesystem\t-\nmountpoint\t{td}/apps\tlocal\n"),
+            ),
+            absent("tank/apps/new"),
+            create,
+            ok("set -- readonly=on tank/apps/new", ""),
+            ok("create -o canmount=off -- tank/apps/new", ""),
+        ],
+    );
+    fx.mounts(&[("tank/apps/new", &mp, fx.dev)]);
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"readonly": "on"}}),
+    );
+    assert_eq!(result(&r)["mountpoint"], mp, "{r}");
+    let argvs = fx.argvs();
+    let created = argvs.iter().position(|a| a[0] == "create").unwrap();
+    let locked = argvs
+        .iter()
+        .position(|a| a == &["set", "--", "readonly=on", "tank/apps/new"])
+        .unwrap();
+    assert!(created < locked, "{argvs:?}");
+
+    let before = fx.argvs().len();
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"canmount": "off"}, "mode": 0o750}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "not_mounted");
+    assert!(
+        !fx.argvs()[before..].iter().any(|a| a[0] == "create"),
+        "{:?}",
+        fx.argvs()
+    );
+    let r = fx.call(
+        "zfs.create",
+        json!({"dataset": "tank/apps/new", "props": {"canmount": "off"}}),
+    );
+    assert!(result(&r).get("mountpoint").is_none(), "{r}");
+    assert!(result(&r).get("after").is_none_or(|a| a.is_null()), "{r}");
+}
+
+/// A create whose mountpoint, given or inherited, is where the helper's own
+/// files are (its policy file, the directory holding it, a directory above
+/// it) is refused for every role, before `zfs` runs.
+#[test]
+fn a_create_onto_the_helpers_files_is_refused_for_every_role() {
+    let Some(fx) = Fx::with_policy_file(vec![], "data/up/helper/policy.yaml") else {
+        return;
+    };
+    let td = fx.td();
+    std::fs::create_dir_all(fx.path("data/up/helper/sub")).unwrap();
+    std::fs::write(fx.path("data/up/helper/policy.yaml"), b"x").unwrap();
+    let parent = |mp: &str| {
+        ok(
+            "get -Hp -o property,value,source -- type,mountpoint tank/data",
+            &format!("type\tfilesystem\t-\nmountpoint\t{mp}\tlocal\n"),
+        )
+    };
+    rewrite_script(&fx, &[parent(&format!("{td}/data"))]);
+    for mp in [
+        format!("{td}/data/up/helper"),
+        format!("{td}/data/up/helper/sub"),
+        format!("{td}/data/up"),
+    ] {
+        for params in [
+            json!({"dataset": "tank/data/x", "mountpoint": mp}),
+            as_tenant(json!({"dataset": "tank/data/x", "mountpoint": mp})),
+        ] {
+            let r = fx.call("zfs.create", params.clone());
+            assert_eq!(kind(&r), "denied", "{params}: {r}");
+            assert_eq!(data(&r, "rule"), "helper_integrity", "{params}: {r}");
+        }
+    }
+    // Inherited from the parent: `tank/data/helper` mounts at the policy
+    // file's directory.
+    rewrite_script(&fx, &[parent(&format!("{td}/data/up"))]);
+    for params in [
+        json!({"dataset": "tank/data/helper"}),
+        as_tenant(json!({"dataset": "tank/data/helper"})),
+    ] {
+        let r = fx.call("zfs.create", params.clone());
+        assert_eq!(kind(&r), "denied", "{params}: {r}");
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{params}: {r}");
+    }
     assert!(!fx.ran("create"), "{:?}", fx.argvs());
 }
 
@@ -1432,19 +1658,36 @@ fn set_and_inherit_report_before_and_after() {
             .iter()
             .any(|a| a == &["inherit", "--", "com.example:note", "tank/data"])
     );
+    // The admin-only properties are refused to a tenant, as unsettable.
     for (prop, value) in [
         ("mountpoint", "/x"),
         ("readonly", "on"),
         ("canmount", "off"),
+        ("snapdir", "visible"),
+        ("copies", "2"),
+        ("sync", "disabled"),
+        ("primarycache", "metadata"),
+        ("volsize", "1048576"),
     ] {
         let r = fx.call(
             "zfs.set",
-            json!({"dataset": "tank/data", "prop": prop, "value": value}),
+            as_tenant(json!({"dataset": "tank/data", "prop": prop, "value": value})),
         );
-        assert_eq!(kind(&r), "schema", "{prop}");
+        assert_eq!(kind(&r), "schema", "{prop}: {r}");
+        let r = fx.call(
+            "zfs.inherit",
+            as_tenant(json!({"dataset": "tank/data", "prop": prop})),
+        );
+        assert_eq!(kind(&r), "schema", "{prop}: {r}");
     }
-    // The `dredge:` namespace is reserved: neither set nor inherited, and
-    // `zfs` is never run for it.
+    // `encryption` is settable by no one.
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "encryption", "value": "on"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    // The `dredge:` namespace is reserved to the owner: a tenant neither sets
+    // nor inherits it, and `zfs` is never run for it.
     for (method, params) in [
         (
             "zfs.set",
@@ -1455,7 +1698,7 @@ fn set_and_inherit_report_before_and_after() {
             json!({"dataset": "tank/data", "prop": "dredge:ttl"}),
         ),
     ] {
-        let r = fx.call(method, params);
+        let r = fx.call(method, as_tenant(params));
         assert_eq!(kind(&r), "denied", "{method}: {r}");
         assert_eq!(data(&r, "rule"), "reserved_property");
         assert_eq!(data(&r, "prop"), "dredge:ttl");
@@ -1532,8 +1775,12 @@ fn rollback_requires_exactly_the_later_snapshots() {
     assert!(r.get("result").is_some(), "{r}");
     assert_eq!(fx.argvs().last().unwrap(), &["rollback", "--", B]);
 
-    // Only pre-* targets; destroy_later of another dataset is schema.
-    let r = fx.call("zfs.rollback", json!({"snapshot": "tank/data@manual"}));
+    // A tenant names pre-* targets only; destroy_later of another dataset is
+    // schema for every caller.
+    let r = fx.call(
+        "zfs.rollback",
+        as_tenant(json!({"snapshot": "tank/data@manual"})),
+    );
     assert_eq!(kind(&r), "schema");
     let r = fx.call(
         "zfs.rollback",
@@ -1571,7 +1818,7 @@ fn rollback_refuses_held_cloned_foreign_and_bookmarked_later_snapshots() {
         fx.mounts(&[]);
         let r = fx.call(
             "zfs.rollback",
-            json!({"snapshot": A, "destroy_later": [later]}),
+            as_tenant(json!({"snapshot": A, "destroy_later": [later]})),
         );
         assert_eq!(kind(&r), "conflict", "{reason}: {r}");
         assert_eq!(data(&r, "reason"), reason);
@@ -1605,7 +1852,7 @@ fn destroy_snapshot_prechecks_holds_and_clones() {
     assert_eq!(kind(&r), "not_found");
     let r = fx.call(
         "zfs.destroy_snapshot",
-        json!({"snapshot": "tank/data@manual"}),
+        as_tenant(json!({"snapshot": "tank/data@manual"})),
     );
     assert_eq!(kind(&r), "schema");
     for bad in [
@@ -1729,7 +1976,7 @@ fn destroy_refuses_pool_roots_foreign_datasets_and_outside_clones() {
     assert_eq!(data(&r, "rule"), "pool_root");
     let r = fx.call(
         "zfs.destroy",
-        json!({"dataset": "tank/other", "dry_run": true}),
+        as_tenant(json!({"dataset": "tank/other", "dry_run": true})),
     );
     assert_eq!(data(&r, "rule"), "allow_datasets");
     let r = fx.call(
@@ -1757,6 +2004,133 @@ fn destroy_refuses_a_tree_reaching_a_blocked_dataset() {
     assert_eq!(kind(&r), "denied");
     assert_eq!(data(&r, "rule"), "block_datasets");
     assert_eq!(data(&r, "target"), "tank/data/blocked");
+}
+
+const REPLICA: &str = "tank/backup/syncoid/app";
+
+/// An admin's dataset mutations need no `fs.allow_datasets` entry: the
+/// destroy of a syncoid replica outside every entry dry-runs and, in a
+/// session holding its keys, runs. A tenant is refused it (`allow_datasets`),
+/// and a block still refuses an admin.
+#[test]
+fn an_admin_destroys_a_dataset_no_allow_entry_covers() {
+    let Some(fx) = Fx::new(vec![
+        ok(
+            &format!("list -Hp -t filesystem,volume -r -o name -- {REPLICA}"),
+            &format!("{REPLICA}\n"),
+        ),
+        ok(
+            &format!(
+                "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -s createtxg -r -- {REPLICA}"
+            ),
+            &format!("{REPLICA}@syncoid_a\t0\t-\t1\t1\n"),
+        ),
+        ok(
+            &format!("destroy -r -n -v -- {REPLICA}"),
+            &format!(
+                "would destroy {REPLICA}@syncoid_a\nwould destroy {REPLICA}\nwould reclaim 4K\n"
+            ),
+        ),
+        ok(&format!("unmount -- {REPLICA}"), ""),
+        ok(&format!("destroy -r -- {REPLICA}"), ""),
+    ]) else {
+        return;
+    };
+    fx.mounts(&[]);
+
+    let r = fx.call(
+        "zfs.destroy",
+        as_tenant(json!({"dataset": REPLICA, "dry_run": true})),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_datasets");
+    let r = fx.call("zfs.destroy_keys", as_tenant(json!({"dataset": REPLICA})));
+    assert_eq!(data(&r, "rule"), "allow_datasets");
+    assert!(!fx.ran("destroy"));
+
+    let r = fx.call("zfs.destroy", json!({"dataset": REPLICA, "dry_run": true}));
+    assert_eq!(
+        result(&r)["would_destroy"],
+        json!([format!("{REPLICA}@syncoid_a"), REPLICA])
+    );
+    let r = fx.call("zfs.destroy_keys", json!({"dataset": REPLICA}));
+    assert!(r.get("result").is_some(), "{r}");
+
+    let mut c = fx.conn();
+    let keys = [
+        ("dataset", "tank", "sh"),
+        ("dataset", "tank/backup", "sh"),
+        ("dataset", "tank/backup/syncoid", "sh"),
+        ("dataset", REPLICA, "ex"),
+    ];
+    assert!(c.session(&keys).get("result").is_some());
+    let r = c.call("zfs.unmount", json!({"dataset": REPLICA}));
+    assert_eq!(kind(&r), "<none>", "{r}");
+    let r = c.call("zfs.destroy", json!({"dataset": REPLICA}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &["destroy", "-r", "--", REPLICA]
+    );
+    drop(c);
+
+    // A block binds the admin too, and a pool root is never destroyed.
+    let r = fx.call(
+        "zfs.destroy",
+        json!({"dataset": "tank/data/blocked", "dry_run": true}),
+    );
+    assert_eq!(data(&r, "rule"), "block_datasets");
+    let r = fx.call("zfs.destroy", json!({"dataset": "tank", "dry_run": true}));
+    assert_eq!(data(&r, "rule"), "pool_root");
+}
+
+/// An admin sets and inherits a property of a dataset no allow entry
+/// covers, and destroys a non-`pre-` snapshot of it; a tenant is refused
+/// all three by `allow_datasets`; `docker/system` refuses both.
+#[test]
+fn an_admin_changes_a_dataset_no_allow_entry_covers() {
+    let get = "get -Hp -o property,value,source -- com.example:note tank/other";
+    let Some(fx) = Fx::new(vec![
+        ok(get, "com.example:note\t-\t-\n"),
+        ok("set -- com.example:note=x tank/other", ""),
+        ok("inherit -- com.example:note tank/other", ""),
+        ok(
+            "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg -- tank/other@manual",
+            "tank/other@manual\t0\t-\t1\t10\n",
+        ),
+        ok("destroy -- tank/other@manual", ""),
+    ]) else {
+        return;
+    };
+    let set = json!({"dataset": "tank/other", "prop": "com.example:note", "value": "x"});
+    let inherit = json!({"dataset": "tank/other", "prop": "com.example:note"});
+    for (method, params) in [("zfs.set", &set), ("zfs.inherit", &inherit)] {
+        let r = fx.call(method, as_tenant(params.clone()));
+        assert_eq!(data(&r, "rule"), "allow_datasets", "{method}: {r}");
+    }
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        as_tenant(json!({"snapshot": "tank/other@pre-x"})),
+    );
+    assert_eq!(data(&r, "rule"), "allow_datasets", "{r}");
+    assert!(!fx.ran("set") && !fx.ran("inherit") && !fx.ran("destroy"));
+
+    let r = fx.call("zfs.set", set);
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call("zfs.inherit", inherit);
+    assert!(r.get("result").is_some(), "{r}");
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        json!({"snapshot": "tank/other@manual"}),
+    );
+    assert_eq!(kind(&r), "<none>", "{r}");
+    assert!(fx.ran("destroy"), "{:?}", fx.argvs());
+
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/docker/system/x", "prop": "com.example:note", "value": "x"}),
+    );
+    assert_eq!(data(&r, "rule"), "docker_system", "{r}");
 }
 
 #[test]
@@ -2691,7 +3065,7 @@ fn project_dirs_over_the_bound_refuse_the_rollback() {
     );
     assert_eq!(kind(&r), "internal", "{r}");
     assert_eq!(data(&r, "reason"), "project_dirs_max");
-    assert!(fx.argvs().is_empty());
+    assert!(!fx.ran("rollback"), "{:?}", fx.argvs());
 }
 
 // ---------------------------------------------------------------------------
@@ -2931,4 +3305,536 @@ fn a_truncated_holder_scan_says_so() {
     assert_eq!(cut.holders.len(), 2);
     // The bound is far above a real node's process count.
     const { assert!(crate::zfs::holders::MAX_PIDS >= 1 << 20) };
+}
+
+// ---------------------------------------------------------------------------
+// helper_integrity on dataset ops, and the admin's relaxations (H5.5-H5.9)
+// ---------------------------------------------------------------------------
+
+/// `tank/data/x` mounts at `mp` by its property.
+fn mounted_at(mp: &str) -> Case {
+    ok(
+        "get -Hp -o name,property,value -- mountpoint,canmount tank/data/x",
+        &format!("tank/data/x\tmountpoint\t{mp}\ntank/data/x\tcanmount\ton\n"),
+    )
+}
+
+/// An op that changes what a dataset holds is refused, for every role,
+/// when the dataset mounts where the helper's own files are: by its
+/// property, or by a live mount (a `legacy` one) in the host's table. A
+/// property change is one only for the properties that move or expose the
+/// mount (`mountpoint`, `canmount`, `readonly`, `sharenfs`).
+#[test]
+fn dataset_ops_on_a_mount_of_the_helpers_files_are_refused() {
+    let snap = "tank/data/x@pre-a-20260101T000000";
+    let ops = || {
+        [
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "readonly", "value": "on"}),
+            ),
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "canmount", "value": "off"}),
+            ),
+            (
+                "zfs.set",
+                json!({"dataset": "tank/data/x", "prop": "sharenfs",
+                       "value": "rw=10.0.0.5"}),
+            ),
+            (
+                "zfs.inherit",
+                json!({"dataset": "tank/data/x", "prop": "mountpoint"}),
+            ),
+            (
+                "zfs.inherit",
+                json!({"dataset": "tank/data/x", "prop": "readonly"}),
+            ),
+            ("zfs.rollback", json!({"snapshot": snap})),
+            (
+                "zfs.destroy",
+                json!({"dataset": "tank/data/x", "dry_run": true}),
+            ),
+        ]
+    };
+    for mp in ["/var/lib", "/", "/etc/hlctrl", "/var/lib/hlctrl-priv/sub"] {
+        let Some(fx) = Fx::new(vec![mounted_at(mp)]) else {
+            return;
+        };
+        for (method, params) in ops() {
+            // The admin-only properties are refused to a tenant before the
+            // mount is looked at; an admin meets helper_integrity.
+            let r = fx.call(method, params.clone());
+            assert_eq!(kind(&r), "denied", "{mp} {method} {params}: {r}");
+            assert_eq!(data(&r, "rule"), "helper_integrity", "{mp} {method}");
+            let tenant = as_tenant(params.clone());
+            if params["prop"] == "sharenfs" || params.get("prop").is_none() {
+                let r = fx.call(method, tenant.clone());
+                assert_eq!(kind(&r), "denied", "{mp} {method} {tenant}: {r}");
+                assert_eq!(data(&r, "rule"), "helper_integrity", "{mp} {method}");
+            } else {
+                let r = fx.call(method, tenant.clone());
+                assert!(r.get("error").is_some(), "{mp} {method} {tenant}: {r}");
+            }
+        }
+        for verb in ["set", "inherit", "rollback", "destroy"] {
+            assert!(!fx.ran(verb), "{mp}: {verb} ran: {:?}", fx.argvs());
+        }
+        // An unmount in a destroy session too.
+        let mut c = fx.conn();
+        assert!(c.session(DESTROY_KEYS).get("result").is_some());
+        let r = c.call("zfs.unmount", json!({"dataset": "tank/data/x"}));
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{mp}: {r}");
+        assert!(!fx.ran("unmount"));
+    }
+    // A legacy mount, seen in the mount table only.
+    let Some(fx) = Fx::new(vec![mounted_at("legacy")]) else {
+        return;
+    };
+    fx.mounts(&[("tank/data/x", "/etc", fx.dev)]);
+    for (method, params) in ops() {
+        let r = fx.call(method, params);
+        assert_eq!(data(&r, "rule"), "helper_integrity", "{method}: {r}");
+    }
+    // LOW-Z: a tuning property on a tree mounted at the helper's files (a
+    // ZFS-on-root `rpool` holding `/`) is not refused, for either role,
+    // and the mount is not even looked up.
+    for (method, params, argv) in [
+        (
+            "zfs.set",
+            json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+            "set -- atime=off tank/data/x",
+        ),
+        (
+            "zfs.set",
+            json!({"dataset": "tank/data/x", "prop": "compression", "value": "zstd"}),
+            "set -- compression=zstd tank/data/x",
+        ),
+        (
+            "zfs.inherit",
+            json!({"dataset": "tank/data/x", "prop": "atime"}),
+            "inherit -- atime tank/data/x",
+        ),
+    ] {
+        let prop = params["prop"].as_str().unwrap();
+        let Some(fx) = Fx::new(vec![
+            mounted_at("/"),
+            ok(argv, ""),
+            ok(
+                &format!("get -Hp -o property,value,source -- {prop} tank/data/x"),
+                &format!("{prop}\ton\tdefault\n"),
+            ),
+        ]) else {
+            return;
+        };
+        fx.mounts(&[("tank/data/x", "/", fx.dev)]);
+        for params in [params.clone(), as_tenant(params.clone())] {
+            let r = fx.call(method, params.clone());
+            assert!(r.get("result").is_some(), "{method} {params}: {r}");
+        }
+    }
+    // A dataset mounted elsewhere is judged as before.
+    let Some(fx) = Fx::new(vec![
+        mounted_at("/srv/media"),
+        ok("set -- atime=off tank/data/x", ""),
+        ok(
+            "get -Hp -o property,value,source -- atime tank/data/x",
+            "atime\ton\tdefault\n",
+        ),
+    ]) else {
+        return;
+    };
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data/x", "prop": "atime", "value": "off"}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+}
+
+/// An admin sets the properties a tenant may not, behind the approval its
+/// tools ask: the `dredge:` namespace, the admin-only natives, a wider
+/// `sharenfs`. A mountpoint still lands beneath a policy root, empty.
+#[test]
+fn an_admin_sets_reserved_and_admin_only_properties() {
+    let get = |prop: &str, value: &str| {
+        ok(
+            &format!("get -Hp -o property,value,source -- {prop} tank/data"),
+            &format!("{prop}\t{value}\tlocal\n"),
+        )
+    };
+    let Some(fx) = Fx::new(vec![
+        get("dredge:ttl", "-"),
+        get("readonly", "off"),
+        get("sharenfs", "off"),
+        get("snapdir", "hidden"),
+        get("mountpoint", "/old"),
+        ok("set -- dredge:ttl=30d tank/data", ""),
+        ok("inherit -- dredge:ttl tank/data", ""),
+        ok("set -- readonly=on tank/data", ""),
+        ok("set -- sharenfs=on tank/data", ""),
+        ok(
+            "set -- sharenfs=rw=*.lan:@fd00::/8,ro=10.0.0.0/0 tank/data",
+            "",
+        ),
+        ok("set -- snapdir=visible tank/data", ""),
+    ]) else {
+        return;
+    };
+    let td = fx.td();
+    let mp_in_root = format!("{td}/data/new");
+    std::fs::create_dir_all(&mp_in_root).unwrap();
+    for (prop, value) in [
+        ("dredge:ttl", "30d"),
+        ("readonly", "on"),
+        ("sharenfs", "on"),
+        ("sharenfs", "rw=*.lan:@fd00::/8,ro=10.0.0.0/0"),
+        ("snapdir", "visible"),
+    ] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": prop, "value": value}),
+        );
+        assert!(r.get("result").is_some(), "{prop}={value}: {r}");
+        let set = ["set", "--", &format!("{prop}={value}"), "tank/data"];
+        assert!(fx.argvs().iter().any(|a| a == &set), "{:?}", fx.argvs());
+        // The same value is refused to a tenant.
+        let r = fx.call(
+            "zfs.set",
+            as_tenant(json!({"dataset": "tank/data", "prop": prop, "value": value})),
+        );
+        assert!(r.get("error").is_some(), "tenant {prop}={value}: {r}");
+    }
+    let r = fx.call(
+        "zfs.inherit",
+        json!({"dataset": "tank/data", "prop": "dredge:ttl"}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    // A retention that is not a TTL is refused, for an admin too.
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "dredge:ttl", "value": "1 second"}),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    // A mountpoint beneath a root reaches `zfs set` (the fake has no answer
+    // for the tempdir path, so the run itself fails); outside every root it
+    // is refused before `zfs` runs.
+    fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "mountpoint", "value": mp_in_root}),
+    );
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &[
+            "set",
+            "--",
+            &format!("mountpoint={mp_in_root}"),
+            "tank/data"
+        ]
+    );
+    let runs = fx.argvs().len();
+    for outside in ["/etc/x", "/x"] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": "mountpoint", "value": outside}),
+        );
+        assert_eq!(kind(&r), "denied", "{outside}: {r}");
+    }
+    assert!(
+        !fx.argvs()[runs..]
+            .iter()
+            .any(|a| a.first().is_some_and(|v| v == "set")),
+        "{:?}",
+        fx.argvs()
+    );
+    // A mountpoint over a non-empty directory hides it: refused.
+    std::fs::create_dir_all(fx.path("data/busy")).unwrap();
+    std::fs::write(fx.path("data/busy/f"), b"x").unwrap();
+    let r = fx.call(
+        "zfs.set",
+        json!({"dataset": "tank/data", "prop": "mountpoint", "value": format!("{td}/data/busy")}),
+    );
+    assert_eq!(data(&r, "reason"), "mountpoint_not_empty", "{r}");
+    // A sharenfs value outside the option set is refused for an admin too.
+    for bad in ["rw=a b", "rw=host,evil=1", "rw=\"x\""] {
+        let r = fx.call(
+            "zfs.set",
+            json!({"dataset": "tank/data", "prop": "sharenfs", "value": bad}),
+        );
+        assert_eq!(kind(&r), "schema", "{bad}: {r}");
+    }
+}
+
+/// An admin rolls back to, and destroys, any snapshot; a tenant only a
+/// `pre-*` one (H5.8, H5.9).
+#[test]
+fn an_admin_rolls_back_to_and_destroys_any_snapshot() {
+    let manual = "tank/data@manual";
+    let row = "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg --";
+    let Some(fx) = Fx::new(vec![
+        ok(
+            SNAPS_DATA,
+            &format!("{manual}\t0\t-\t1\t10\ntank/data@daily\t0\t-\t2\t20\n"),
+        ),
+        ok(
+            "list -Hp -t bookmark -o name,createtxg -d 1 -- tank/data",
+            "",
+        ),
+        ok(&format!("rollback -r -- {manual}"), ""),
+        ok(
+            &format!("{row} {manual}"),
+            &format!("{manual}\t0\t-\t1\t10\n"),
+        ),
+        ok(&format!("destroy -- {manual}"), ""),
+    ]) else {
+        return;
+    };
+    fx.mounts(&[]);
+    let r = fx.call(
+        "zfs.rollback",
+        as_tenant(json!({"snapshot": manual, "destroy_later": ["tank/data@daily"]})),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call(
+        "zfs.rollback",
+        json!({"snapshot": manual, "destroy_later": ["tank/data@daily"]}),
+    );
+    assert_eq!(result(&r)["destroyed"], json!(["tank/data@daily"]));
+    assert_eq!(
+        fx.argvs().last().unwrap(),
+        &["rollback", "-r", "--", manual]
+    );
+
+    let r = fx.call(
+        "zfs.destroy_snapshot",
+        as_tenant(json!({"snapshot": manual})),
+    );
+    assert_eq!(kind(&r), "schema", "{r}");
+    let r = fx.call("zfs.destroy_snapshot", json!({"snapshot": manual}));
+    assert_eq!(result(&r), &json!({}));
+    assert_eq!(fx.argvs().last().unwrap(), &["destroy", "--", manual]);
+}
+
+// ---------------------------------------------------------------------------
+// zfs.rename / zfs.rename_keys
+// ---------------------------------------------------------------------------
+
+/// The fake zfs's answers for a rename of `tank/data/x` to `tank/data/y`,
+/// `x` inheriting its mountpoint from `tank/data` at `<td>/data`.
+fn rename_cases(td: &str) -> Vec<Case> {
+    vec![
+        ok(
+            "list -Hp -t filesystem,volume -r -o name -- tank/data/x",
+            "tank/data/x\n",
+        ),
+        absent("tank/data/y"),
+        ok(&exists_argv("tank/data"), "tank/data\n"),
+        ok(&exists_argv("tank/data/z"), "tank/data/z\n"),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/data/x",
+            &format!("mountpoint\t{td}/data/x\tinherited from tank/data\n"),
+        ),
+        ok(
+            "get -Hp -o property,value,source -- type,mountpoint tank/data",
+            &format!("type\tfilesystem\t-\nmountpoint\t{td}/data\tlocal\n"),
+        ),
+        ok("rename -- tank/data/x tank/data/y", ""),
+        ok(
+            "get -Hp -o property,value,source -- mountpoint tank/data/y",
+            &format!("mountpoint\t{td}/data/y\tinherited from tank/data\n"),
+        ),
+    ]
+}
+
+const RENAME_KEYS: &[(&str, &str, &str)] = &[
+    ("dataset", "tank", "sh"),
+    ("dataset", "tank/data", "sh"),
+    ("dataset", "tank/data/x", "ex"),
+    ("dataset", "tank/data/y", "ex"),
+];
+
+fn renaming(fx: &Fx) {
+    rewrite_script(fx, &rename_cases(&fx.td()));
+    fx.mounts(&[]);
+}
+
+#[test]
+fn rename_runs_only_in_a_session_holding_its_keys() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    let params = json!({"from": "tank/data/x", "to": "tank/data/y"});
+    let r = fx.call("zfs.rename_keys", params.clone());
+    let keys: Vec<(String, String, String)> = result(&r)["keys"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|k| {
+            (
+                k["kind"].as_str().unwrap().to_string(),
+                k["name"].as_str().unwrap().to_string(),
+                k["mode"].as_str().unwrap().to_string(),
+            )
+        })
+        .collect();
+    let want: Vec<(String, String, String)> = RENAME_KEYS
+        .iter()
+        .map(|(a, b, c)| ((*a).to_string(), (*b).to_string(), (*c).to_string()))
+        .collect();
+    assert_eq!(keys, want);
+
+    let r = fx.call("zfs.rename", params.clone());
+    assert_eq!(kind(&r), "lock_violation");
+    assert_eq!(data(&r, "reason"), "not_held");
+    assert!(!fx.ran("rename"));
+
+    // A session missing the new name: not_held.
+    let mut c = fx.conn();
+    assert!(c.session(&RENAME_KEYS[..3]).get("result").is_some());
+    let r = c.call("zfs.rename", params.clone());
+    assert_eq!(data(&r, "reason"), "not_held");
+    drop(c);
+
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call("zfs.rename", params);
+    let td = fx.td();
+    assert_eq!(
+        result(&r),
+        &json!({
+            "from": "tank/data/x",
+            "to": "tank/data/y",
+            "mountpoint_before": format!("{td}/data/x"),
+            "mountpoint_after": format!("{td}/data/y"),
+        })
+    );
+    assert!(
+        fx.argvs()
+            .iter()
+            .any(|a| a == &["rename", "--", "tank/data/x", "tank/data/y"])
+    );
+}
+
+#[test]
+fn rename_refusals() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    let call = |from: &str, to: &str| fx.call("zfs.rename_keys", json!({"from": from, "to": to}));
+    let rule = |r: &Value| data(r, "rule").as_str().unwrap_or_default().to_string();
+    // A tenant is refused before anything is read.
+    let r = fx.call(
+        "zfs.rename_keys",
+        as_tenant(json!({"from": "tank/data/x", "to": "tank/data/y"})),
+    );
+    assert_eq!(rule(&r), "admin_only");
+    let r = fx.call(
+        "zfs.rename",
+        as_tenant(json!({"from": "tank/data/x", "to": "tank/data/y"})),
+    );
+    assert_eq!(rule(&r), "admin_only");
+    assert_eq!(rule(&call("tank", "tank/data/y")), "pool_root");
+    assert_eq!(rule(&call("tank/data/x", "tank")), "pool_root");
+    assert_eq!(kind(&call("tank/data/x", "other/data/y")), "invalid_input");
+    assert_eq!(kind(&call("tank/data/x", "tank/data/x/y")), "invalid_input");
+    assert_eq!(kind(&call("tank/data/x", "tank/data/x")), "invalid_input");
+    assert_eq!(
+        rule(&call("tank/data/x", "tank/data/blocked/y")),
+        "block_datasets"
+    );
+    // The admin needs no `fs.allow_datasets` entry (the server asks first);
+    // a block still binds.
+    assert_ne!(rule(&call("tank/data/x", "tank/other/y")), "allow_datasets");
+    assert_ne!(rule(&call("tank/other/x", "tank/data/y")), "allow_datasets");
+    for bad in ["tank/data/*", "tank/data/y@s", "tank/data/y#b", "-x/y"] {
+        assert_eq!(kind(&call("tank/data/x", bad)), "schema", "{bad}");
+    }
+    let r = call("tank/data/x", "tank/data/z");
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "exists");
+    assert!(!fx.ran("rename"));
+}
+
+#[test]
+fn rename_refuses_a_mountpoint_that_is_not_empty() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    std::fs::create_dir_all(fx.path("data/y")).unwrap();
+    std::fs::write(fx.path("data/y/left"), "x").unwrap();
+    let r = fx.call(
+        "zfs.rename_keys",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(kind(&r), "conflict");
+    assert_eq!(data(&r, "reason"), "mountpoint_not_empty");
+}
+
+#[test]
+fn rename_refuses_a_tree_another_namespace_holds() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    fake_pid(&fx, 200, None, Path::new("/proc"), "postgres");
+    std::fs::write(
+        fx.path("proc/200/mountinfo"),
+        "1 0 0:77 / / rw - overlay overlay rw\n2 1 0:99 / /var/lib/pg rw - zfs tank/data/x rw\n",
+    )
+    .unwrap();
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call(
+        "zfs.rename",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "held");
+    assert_eq!(data(&r, "pids"), &json!([200]));
+    assert!(!fx.ran("rename"));
+}
+
+/// A namespace that only has a copy of the mount the host's unmount removes
+/// (a slave, as every systemd unit with a private namespace has) is not a
+/// holder: an idle dataset renames.
+#[test]
+fn rename_ignores_a_namespace_copy_that_follows_the_host() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    for pid in [200, 201] {
+        fake_pid(&fx, pid, None, Path::new("/proc"), "systemd-resolve");
+        std::fs::write(
+            fx.path(&format!("proc/{pid}/mountinfo")),
+            "1 0 0:77 / / rw master:1 - ext4 /dev/sda1 rw\n\
+             2 1 0:99 / /tank/data/x rw master:5 - zfs tank/data/x rw\n",
+        )
+        .unwrap();
+    }
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call(
+        "zfs.rename",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(result(&r)["to"], "tank/data/y", "{r}");
+    assert!(fx.ran("rename"));
+}
+
+#[test]
+fn snapshots_report_each_guid() {
+    let Some(fx) = Fx::new(vec![ok(
+        "list -Hp -t snapshot -o name,userrefs,clones,creation,createtxg,guid -s createtxg -d 1 -- tank/data",
+        "tank/data@a\t0\t-\t1\t5\t1234567890123456789\n",
+    )]) else {
+        return;
+    };
+    let r = fx.call("zfs.snapshots", json!({"root": "tank/data"}));
+    assert_eq!(
+        result(&r)["snapshots"][0]["guid"],
+        json!(1_234_567_890_123_456_789_u64)
+    );
 }

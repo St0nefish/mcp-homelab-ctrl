@@ -38,6 +38,7 @@
 //! grows a per-node `reachable`-shaped field by accident — the key itself
 //! is the guard, not just the field set.
 
+use crate::caller::CallerRole;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -409,6 +410,7 @@ pub async fn build_storage_report(
     runner: Arc<dyn SshRunner>,
     inv: &Inventory,
     cfg: &Config,
+    caller: CallerRole,
     node: Option<&str>,
     depth: u32,
 ) -> Result<StorageReport> {
@@ -446,6 +448,7 @@ pub async fn build_storage_report(
             let user = user.clone();
             let docker_root = entry.docker_root.clone();
             let name = name.to_string();
+            let caller = caller.clone();
             // The guard of the node's own policy, as its helper reports it.
             // Reads are broad by default, so what this carries into the
             // report is the node's block list — a blocked subtree is hidden
@@ -462,11 +465,11 @@ pub async fn build_storage_report(
                 let result = match (guard, backend) {
                     (Err(e), _) => Err(e),
                     (Ok(guard), Backend::Zfs) => {
-                        let mgr = ZfsManager::new(runner, host, user).with_guard(guard);
+                        let mgr = ZfsManager::new(runner, host, user, caller).with_guard(guard);
                         zfs_report(&mgr, depth).await
                     }
                     (Ok(guard), Backend::Btrfs) => {
-                        let mgr = BtrfsManager::new(runner, host, user).with_guard(guard);
+                        let mgr = BtrfsManager::new(runner, host, user, caller).with_guard(guard);
                         btrfs_report(&mgr, docker_root.as_deref()).await
                     }
                 };
@@ -696,6 +699,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -710,6 +714,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -724,6 +729,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -777,9 +783,16 @@ mod tests {
             ("nodeB", unsupported_node("hostb")),
         ]);
         let h = helper(&[], &[], &[]);
-        let err = build_storage_report(Arc::new(h.clone()), &inv, &test_cfg(), Some("nodeB"), 1)
-            .await
-            .expect_err("directory");
+        let err = build_storage_report(
+            Arc::new(h.clone()),
+            &inv,
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            Some("nodeB"),
+            1,
+        )
+        .await
+        .expect_err("directory");
         assert!(
             matches!(
                 &err,
@@ -802,7 +815,15 @@ mod tests {
         let cfg = test_cfg();
         let h = helper(&[], &[], &[]);
 
-        let result = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1).await;
+        let result = build_storage_report(
+            Arc::new(h.clone()),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await;
         assert!(result.is_err(), "all-non-capable inventory must error");
         assert!(h.logged().is_empty(), "the helper was never asked");
     }
@@ -816,9 +837,16 @@ mod tests {
         let cfg = test_cfg();
         let runner = Arc::new(FakeHelper::new());
 
-        let err = build_storage_report(runner, &inv, &cfg, None, 1)
-            .await
-            .expect_err("must error on empty capable-node set");
+        let err = build_storage_report(
+            runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect_err("must error on empty capable-node set");
         assert!(
             matches!(err, HlError::Unsupported { node: None, .. }),
             "got {err:?}"
@@ -835,9 +863,16 @@ mod tests {
         let cfg = test_cfg();
         let h = helper(&[], &[], &[]);
 
-        let report = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed: one capable node");
+        let report = build_storage_report(
+            Arc::new(h.clone()),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed: one capable node");
         assert_eq!(report.volumes.len(), 1);
         assert_eq!(report.volumes[0].node, "nodeA");
         // Exactly one op: `zfs.pools` on nodeA. nodeB never touched.
@@ -862,9 +897,16 @@ mod tests {
             ],
         );
 
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         let rendered = serde_json::to_string(&report).expect("must serialise");
         assert!(rendered.contains("tank/docker"), "{rendered}");
         assert!(
@@ -891,9 +933,16 @@ mod tests {
                 ("tank/shared", "/tank/shared"),
             ],
         );
-        let report = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h.clone()),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
             panic!("expected Zfs result, got {:?}", report.volumes[0].result);
         };
@@ -920,9 +969,16 @@ mod tests {
                 "gone",
             ))
         });
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
             panic!("a dataset gone since the listing must not fail the report");
         };
@@ -953,9 +1009,16 @@ mod tests {
         let cfg = test_cfg();
         let h = helper(&[], &["tank"], &[("tank/docker", "/tank/docker")]);
         h.on::<ZfsGet, _>(|_| Ok(Default::default()));
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
             panic!("expected Zfs result, got {:?}", report.volumes[0].result);
         };
@@ -996,9 +1059,16 @@ mod tests {
         let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
         let cfg = test_cfg();
         let h = helper(&[], &["tank"], &[("tank/docker", "/tank/docker")]);
-        let report = build_storage_report(Arc::new(DownAfterList(h)), &inv, &cfg, None, 1)
-            .await
-            .expect("a per-node failure does not fail the run");
+        let report = build_storage_report(
+            Arc::new(DownAfterList(h)),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("a per-node failure does not fail the run");
         match &report.volumes[0].result {
             NodeVolumesResult::Error { message } => {
                 assert!(message.contains("unreachable"), "{message}");
@@ -1042,9 +1112,16 @@ mod tests {
                 })
                 .collect())
         });
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         let NodeVolumesResult::Zfs { pools, .. } = &report.volumes[0].result else {
             panic!("a failed sharenfs read must not fail the report");
         };
@@ -1091,9 +1168,16 @@ mod tests {
         let desk = btrfs_helper(vec![filesystem(Some(1), &[1])], &["docker"]);
         let runner = Hosts::per_host(&h, &[("desk-host", &desk)], &[]);
 
-        let report = build_storage_report(runner, &inv, &cfg, None, 1)
-            .await
-            .expect("mixed fleet must succeed");
+        let report = build_storage_report(
+            runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("mixed fleet must succeed");
         assert_eq!(report.volumes.len(), 2);
 
         let box4 = report
@@ -1146,9 +1230,16 @@ mod tests {
         let cfg = test_cfg();
         let h = btrfs_helper(vec![filesystem(Some(1), &[1])], &[]);
 
-        let report = build_storage_report(Arc::new(h.clone()), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h.clone()),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         match &report.volumes[0].result {
             NodeVolumesResult::Btrfs { filesystems, mount } => {
                 assert_eq!(filesystems.len(), 1);
@@ -1171,9 +1262,16 @@ mod tests {
         // `Total devices 2` and a real `FS bytes used`, with no device rows.
         let h = btrfs_helper(vec![filesystem(Some(2), &[])], &[]);
 
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         match &report.volumes[0].result {
             NodeVolumesResult::Btrfs { filesystems, .. } => {
                 assert_eq!(filesystems.len(), 1, "the filesystem must not be dropped");
@@ -1202,9 +1300,16 @@ mod tests {
         let cfg = test_cfg();
         let h = btrfs_helper(vec![filesystem(Some(2), &[1, 2])], &[]);
 
-        let report = build_storage_report(Arc::new(h), &inv, &cfg, None, 1)
-            .await
-            .expect("must succeed");
+        let report = build_storage_report(
+            Arc::new(h),
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("must succeed");
         match &report.volumes[0].result {
             NodeVolumesResult::Btrfs { filesystems, .. } => {
                 assert_eq!(filesystems[0].device_size_total, Some(21474836480));
@@ -1228,9 +1333,16 @@ mod tests {
         let h = helper(&[], &["tank"], &[]);
         let runner = Hosts::with_down(&h, &["bad-host"]);
 
-        let report = build_storage_report(runner, &inv, &cfg, None, 1)
-            .await
-            .expect("one good node must keep the run succeeding");
+        let report = build_storage_report(
+            runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            None,
+            1,
+        )
+        .await
+        .expect("one good node must keep the run succeeding");
         assert_eq!(report.volumes.len(), 2);
 
         let good = report.volumes.iter().find(|v| v.node == "good").unwrap();
@@ -1257,9 +1369,16 @@ mod tests {
         let cfg = test_cfg();
         let runner = Arc::new(FakeHelper::new());
 
-        let err = build_storage_report(runner, &inv, &cfg, Some("nope"), 1)
-            .await
-            .expect_err("unknown --node must error");
+        let err = build_storage_report(
+            runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            Some("nope"),
+            1,
+        )
+        .await
+        .expect_err("unknown --node must error");
         assert!(matches!(err, HlError::UnknownNode { .. }), "got {err:?}");
     }
 
@@ -1269,9 +1388,16 @@ mod tests {
         let cfg = test_cfg();
         let runner = Arc::new(FakeHelper::new());
 
-        let err = build_storage_report(runner, &inv, &cfg, Some("nodeA"), 1)
-            .await
-            .expect_err("non-capable --node target must error");
+        let err = build_storage_report(
+            runner,
+            &inv,
+            &cfg,
+            crate::caller::CallerRole::Admin,
+            Some("nodeA"),
+            1,
+        )
+        .await
+        .expect_err("non-capable --node target must error");
         assert!(
             matches!(err, HlError::Unsupported { node: Some(_), .. }),
             "got {err:?}"

@@ -1,0 +1,15 @@
+Change the reverse-proxy networks of traefik on charlie
+Why it asks: 4 steps, listed; adds a reverse-proxy network
+
+Steps:
+  1. declare and attach net-rp-media in /tank/apps/traefik/compose.yaml
+  2. check this server keeps its networks across up of traefik/traefik
+  3. compose up traefik traefik on charlie
+  4. check net-rp-media exists, internal
+Reasons:
+  - project.route runs the steps listed above, in order; a failed step stops it, and re-running the same call finishes it
+  - it adds net-rp-media on charlie's traefik, which recreates traefik (about 2 s without any route)
+Target (as the server resolved it):
+  node: charlie
+  project: traefik
+Tool: homelab_project_route (project.route)

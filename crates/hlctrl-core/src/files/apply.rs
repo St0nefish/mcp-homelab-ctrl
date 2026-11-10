@@ -34,10 +34,10 @@ use crate::error::{HlError, Result};
 use crate::files::attrs::{AttrName, AttrRequest, AttrWarning, Attrs, ProtoAttrs};
 use crate::files::edit::{Edit, apply_edits_counted, apply_edits_redacted};
 use crate::files::model::{self, MAX_FILE_BYTES};
-use crate::files::read::{ensure_fresh_served, read_file, served_digest};
+use crate::files::read::{ensure_fresh_served, read_write_base, served_digest};
 use crate::files::snapshot::capture_pre_write;
 use crate::files::target::ResolvedFile;
-use crate::files::validate::{validate_compose, validate_compose_in};
+use crate::files::validate::{validate_compose_in, validate_compose_shared};
 use crate::inventory::NodeEntry;
 use crate::priv_client::{HelperCall, StreamBuffers};
 use crate::ssh::SshRunner;
@@ -115,14 +115,15 @@ fn overwrite_redacted(resolved: &ResolvedFile) -> HlError {
 /// # Errors
 ///
 /// [`HlError::NotFound`] for a file that does not exist; as
-/// [`crate::files::read::read_file`]; [`HlError::StaleRead`] for a token that
+/// [`crate::files::read::read_write_base`] (a scrubbed read is refused);
+/// [`HlError::StaleRead`] for a token that
 /// does not match.
 pub async fn read_fresh(
     runner: &dyn SshRunner,
     resolved: &ResolvedFile,
     read_sha256: &str,
 ) -> Result<String> {
-    let before = read_file(runner, resolved).await?.content;
+    let before = read_write_base(runner, resolved).await?.content;
     ensure_fresh_served(resolved, read_sha256, &before)?;
     Ok(before)
 }
@@ -235,6 +236,7 @@ pub async fn commit(
     let written = session
         .call_streaming::<FileWrite>(
             &FileWriteParams {
+                role: resolved.role(),
                 path: resolved.path_ref.clone(),
                 expect: wire_expect,
                 owner: create_attrs.owner,
@@ -276,6 +278,7 @@ pub async fn commit(
         let names = fix_names(&fix);
         match session
             .call::<FileAttrs>(&FileAttrsParams {
+                role: resolved.role(),
                 path: resolved.path_ref.clone(),
                 owner: fix.owner,
                 group: fix.group,
@@ -328,6 +331,7 @@ pub async fn set_attrs(
     let m = runner
         .priv_client(&resolved.host, &resolved.user)
         .call::<FileAttrs>(&FileAttrsParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             owner: attrs.owner,
             group: attrs.group,
@@ -442,6 +446,10 @@ pub struct WriteOutcome {
     /// snapshot ([`capture_pre_write`]).
     pub snapshot: Option<Vec<String>>,
     pub commit: CommitOutcome,
+    /// The compose standards verdict on the written compose file's render
+    /// ([`crate::approval_gate::WriteGate::standards`]): `None` when the
+    /// standards are off or nothing was rendered.
+    pub standards: Option<crate::standards::StandardsReport>,
 }
 
 /// Who holds a write's lock, for `lock.status`: the surface, the operation,
@@ -490,24 +498,98 @@ pub async fn write_file(
     request: &AttrRequest,
     holder: Holder,
 ) -> Result<WriteOutcome> {
+    write_file_gated(
+        runner,
+        entry,
+        resolved,
+        expect,
+        after,
+        request,
+        holder,
+        crate::approval_gate::ADMIN,
+    )
+    .await
+}
+
+/// [`write_file`], with the compose render of a compose file gated by
+/// `gate` ([`crate::approval_gate`]): the out-of-lock render decides the
+/// gate (the server asks its human there, before any lock is taken), and the
+/// in-lock render must pass it. A file that is not one of the project's
+/// compose files is not rendered: its gate is told so
+/// ([`crate::approval_gate::WriteGate::decide_unrendered`]), at the same
+/// point, before any lock.
+///
+/// # Errors
+///
+/// As [`write_file`]; the gate's refusal (`approval_*`, `bind_denied`).
+#[allow(clippy::too_many_arguments)]
+pub async fn write_file_gated(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    expect: Precondition<'_>,
+    after: &str,
+    request: &AttrRequest,
+    holder: Holder,
+    gate: crate::approval_gate::WriteGate<'_>,
+) -> Result<WriteOutcome> {
     check_size(&resolved.node, after)?;
-    validate_compose(runner, resolved, after).await?;
+    let shared = gate.report_shared();
+    let change = crate::approval_gate::WriteChange {
+        before: match expect {
+            Precondition::Absent => None,
+            Precondition::Content(before) => Some(before),
+        },
+        after,
+        attrs: request,
+    };
+    let (content_gate, standards) =
+        match validate_compose_shared(runner, resolved, after, shared).await? {
+            Some(check) => {
+                // A tenant is refused a standards error before anything is
+                // asked or locked; an admin's findings travel with the write.
+                let standards = gate
+                    .standards(runner, resolved, entry.lan_ip, &check)
+                    .await?;
+                (
+                    Some(gate.decide(resolved, change, &check).await?),
+                    standards,
+                )
+            }
+            None => {
+                gate.decide_unrendered(resolved, change).await?;
+                (None, None)
+            }
+        };
 
     let mut session = resolved
         .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
         .await?;
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
-    validate_compose_in(&mut session, resolved, after).await?;
+    if let Some(check) = validate_compose_in(&mut session, resolved, after, shared).await? {
+        content_gate
+            .as_ref()
+            .unwrap_or(&crate::approval_gate::ContentGate::Admin)
+            .check(&resolved.node, &check)?;
+        // The in-lock render is judged again, so what is written passed.
+        gate.standards(runner, resolved, entry.lan_ip, &check)
+            .await?;
+    }
     let commit = commit(&mut session, resolved, expect, after, request).await?;
     drop(session);
 
-    Ok(WriteOutcome { snapshot, commit })
+    Ok(WriteOutcome {
+        snapshot,
+        commit,
+        standards,
+    })
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use crate::files::model::content_hash;
+    use crate::files::read::read_file;
     use crate::files::target::FileSelector;
     use crate::files::testing::{self, APPS, fixture};
     use crate::fs::guard::Operation;
@@ -764,6 +846,52 @@ mod tests {
         assert!(h.sessions().is_empty());
     }
 
+    /// A read the node scrubbed of a secret value is no base for a write: an
+    /// edit or an overwrite would put `<redacted>` over the secret (F14).
+    #[tokio::test]
+    async fn a_scrubbed_file_cannot_be_written_through_the_file_tools() {
+        const SECRET: &str = "a-long-secret-value-1";
+        let Some(fx) = fixture(|t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::create_dir(app.join("secrets")).unwrap();
+            std::fs::write(app.join("secrets/db.env"), format!("PW={SECRET}\n")).unwrap();
+            std::fs::write(app.join("conf/a.yml"), format!("pw: {SECRET}\nb: 2\n")).unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let r = at(&h, &fx, "conf/a.yml").await;
+        let read = read_file(&h, &r).await.unwrap();
+        assert_eq!(read.content, "pw: <redacted>\nb: 2\n");
+        assert_eq!(read.redactions, 1);
+        for edit in [
+            replace("b: 2", "b: 3"),
+            FileEdit::Overwrite("pw: <redacted>\nb: 3\n".into()),
+        ] {
+            let err = prepare_edit(&h, &r, &read.sha256, &edit).await.unwrap_err();
+            let HlError::Denied { data, .. } = &err else {
+                panic!("{err:?}");
+            };
+            assert_eq!(
+                data.get("rule").and_then(|v| v.as_str()),
+                Some(crate::files::read::SCRUBBED_FILE_RULE),
+                "{err:?}"
+            );
+            assert!(err.to_string().contains("homelab_secret_wire"), "{err}");
+        }
+        assert!(h.sessions().is_empty(), "nothing was written");
+        assert_eq!(
+            on_disk(&fx, "conf/a.yml").unwrap(),
+            format!("pw: {SECRET}\nb: 2\n")
+        );
+        let hints = crate::hints::hints_for(
+            &prepare_edit(&h, &r, &read.sha256, &replace("b", "c"))
+                .await
+                .unwrap_err(),
+        );
+        assert!(hints.iter().any(|h| h.rule == "scrubbed_file"), "{hints:?}");
+    }
+
     #[tokio::test]
     async fn overwriting_a_redacted_file_is_refused_before_reading_it() {
         let h = testing::canned_helper();
@@ -840,8 +968,7 @@ mod tests {
             Ok(ConfigReport {
                 ok: true,
                 error: None,
-                services: vec![],
-                host_paths: vec![],
+                ..ConfigReport::default()
             })
         });
         let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)
@@ -884,8 +1011,7 @@ mod tests {
             Ok(ConfigReport {
                 ok: false,
                 error: Some("services.web.image: field required".into()),
-                services: vec![],
-                host_paths: vec![],
+                ..ConfigReport::default()
             })
         });
         let r = testing::resolve_canned(&h, &FileSelector::Compose, Operation::Mutate)

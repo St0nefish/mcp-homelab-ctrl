@@ -13,15 +13,18 @@
 //! Rollback is the one op with a plan: the helper requires the caller to name
 //! every snapshot newer than the target ([`ZfsManager::rollback_to`]).
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::CallerKind;
 use std::collections::BTreeMap;
 
 use hlctrl_priv::proto::types::PreOpSlug as ProtoSlug;
 use hlctrl_priv::proto::zfs_ops::{
-    Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetProp, SnapshotName,
-    SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult, ZfsDestroySnapshot,
-    ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams, ZfsRollback,
-    ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare, ZfsShareResult,
-    ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots, ZfsSnapshotsParams,
+    Dataset, DatasetParams, HoldTag, MountpointPath, PropChangeResult, SetNative, SetProp,
+    SnapshotName, SnapshotParams, SnapshotTtl, ZfsCreate, ZfsCreateParams, ZfsCreateResult,
+    ZfsDestroySnapshot, ZfsHold, ZfsInherit, ZfsInheritParams, ZfsReleaseHold, ZfsReleaseParams,
+    ZfsRollback, ZfsRollbackParams, ZfsRollbackResult, ZfsSet, ZfsSetParams, ZfsShare,
+    ZfsShareResult, ZfsSnapshot, ZfsSnapshotParams, ZfsSnapshotResult, ZfsSnapshots,
+    ZfsSnapshotsParams,
 };
 
 use hlctrl_priv::proto::{ErrorKind, HelperError};
@@ -217,28 +220,39 @@ impl SnapshotCreateRequest {
     }
 }
 
-/// A settable property with its value checked: the helper's own rule for
-/// that property.
+/// A property a caller of kind `caller` may set, with its value checked:
+/// the helper's own rule for that property and caller
+/// ([`SetProp::check_value_for`]).
 ///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] for a property the helper cannot set
-/// (`mountpoint`, `canmount`, `readonly`, `encryption`, ...) or a value it
-/// refuses (for `sharenfs`, anything outside its option grammar).
-pub fn parse_set(prop: &str, value: &str) -> Result<(SetProp, String)> {
-    let prop = parse_prop(prop)?;
-    prop.check_value(value)
+/// (`encryption`, ...), one the caller may not ([`parse_prop`]), or a value
+/// it refuses (for `sharenfs`, anything outside the caller's option
+/// grammar). A tenant's `dredge:` property is left to the helper, whose
+/// `denied` (`reserved_property`) names it.
+pub fn parse_set(prop: &str, value: &str, caller: CallerKind) -> Result<(SetProp, String)> {
+    let prop = parse_prop(prop, caller)?;
+    prop.check_value_for(value, caller)
         .map_err(|rule| invalid(format!("{prop}: invalid value {value:?}: {rule}")))?;
     Ok((prop, value.to_string()))
 }
 
-/// A settable property name.
+/// A settable property name, for a caller of kind `caller`: an admin-only
+/// native property (`mountpoint`, `readonly`, `canmount`, ...) is refused to
+/// a tenant as the helper refuses it.
 ///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`].
-pub fn parse_prop(prop: &str) -> Result<SetProp> {
-    SetProp::parse(prop).map_err(|e| invalid(e.to_string()))
+pub fn parse_prop(prop: &str, caller: CallerKind) -> Result<SetProp> {
+    let prop = SetProp::parse(prop).map_err(|e| invalid(e.to_string()))?;
+    match &prop {
+        SetProp::Native(_) if !prop.settable_by(caller) => Err(invalid(format!(
+            "{prop} is not a settable property for this caller"
+        ))),
+        _ => Ok(prop),
+    }
 }
 
 /// A `zfs.create` request, every value parsed.
@@ -264,18 +278,29 @@ impl CreateRequest {
         group: Option<&str>,
         mode: Option<&str>,
         props: &BTreeMap<String, String>,
+        caller: CallerRole,
     ) -> Result<Self> {
         let dataset = parse_dataset(dataset)?;
         let mountpoint = mountpoint
             .map(|m| MountpointPath::parse(m).map_err(|e| invalid(e.to_string())))
             .transpose()?;
         let attrs = AttrRequest::parse(owner, group, mode)?.to_proto()?;
+        // A create's properties take the caller's rule, as the helper judges
+        // them and as `parse_set` does for a set: an admin's relaxations
+        // reach a create too. A mountpoint is the `mountpoint` argument, for
+        // every caller: the helper plans it beneath a policy root.
         let props = props
             .iter()
-            .map(|(k, v)| parse_set(k, v))
+            .map(|(k, v)| parse_set(k, v, caller.kind()))
             .collect::<Result<BTreeMap<_, _>>>()?;
+        if props.contains_key(&SetProp::Native(SetNative::Mountpoint)) {
+            return Err(invalid(
+                "mountpoint is given as the `mountpoint` argument, not as a property".to_string(),
+            ));
+        }
         Ok(Self {
             params: ZfsCreateParams {
+                role: caller.role_outside_projects(),
                 dataset: dataset.clone(),
                 mountpoint,
                 owner: attrs.owner,
@@ -291,9 +316,34 @@ impl CreateRequest {
     pub fn params(&self) -> &ZfsCreateParams {
         &self.params
     }
+
+    /// The properties of this create that a tenant could not set as they
+    /// are named: one the helper keeps from a tenant (an admin-only native
+    /// property, the reserved `dredge:` namespace) or a value only an admin's
+    /// grammar admits (a wider `sharenfs`). A create of none of them is an
+    /// ordinary one; each is what the admin's approval of a create is for
+    /// (trigger `dataset_props`).
+    pub fn relaxed_props(&self) -> Vec<String> {
+        self.params
+            .props
+            .iter()
+            .filter(|(prop, value)| {
+                !prop.settable_by(CallerKind::Tenant)
+                    || prop.check_value_for(value, CallerKind::Tenant).is_err()
+            })
+            .map(|(prop, value)| format!("{}={value}", prop.as_str()))
+            .collect()
+    }
 }
 
 impl ZfsManager {
+    /// Whether this manager's caller is held to `pre-*` snapshots in a
+    /// rollback or a snapshot destroy: a tenant is, an admin is not (the
+    /// helper's own rule, H5.8 and H5.9).
+    fn pre_only(&self) -> bool {
+        self.caller_kind() == CallerKind::Tenant
+    }
+
     /// Create a dataset (`zfs.create`).
     ///
     /// # Errors
@@ -329,6 +379,7 @@ impl ZfsManager {
         Self::require_not_pool_root(dataset)?;
         self.client()
             .call::<ZfsSnapshot>(&ZfsSnapshotParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 slug: slug.clone(),
                 hold: hold.cloned(),
@@ -382,6 +433,7 @@ impl ZfsManager {
         let snapshot = self.listed_snapshot(snapshot).await?;
         self.client()
             .call::<ZfsHold>(&ZfsReleaseParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 tag: tag.clone(),
             })
@@ -405,6 +457,7 @@ impl ZfsManager {
         let snapshot = self.listed_snapshot(snapshot).await?;
         self.client()
             .call::<ZfsReleaseHold>(&ZfsReleaseParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 tag: tag.clone(),
             })
@@ -425,6 +478,7 @@ impl ZfsManager {
     ) -> Result<PropChangeResult> {
         self.client()
             .call::<ZfsSet>(&ZfsSetParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 prop,
                 value,
@@ -444,6 +498,7 @@ impl ZfsManager {
     ) -> Result<PropChangeResult> {
         self.client()
             .call::<ZfsInherit>(&ZfsInheritParams {
+                role: self.role(),
                 dataset: dataset.clone(),
                 prop,
             })
@@ -459,6 +514,7 @@ impl ZfsManager {
     pub async fn share_dataset(&self, dataset: &Dataset) -> Result<ZfsShareResult> {
         self.client()
             .call::<ZfsShare>(&DatasetParams {
+                role: self.role(),
                 dataset: dataset.clone(),
             })
             .await
@@ -487,7 +543,7 @@ impl ZfsManager {
         snapshot: &SnapshotName,
         destroy_later: bool,
     ) -> Result<ZfsRollbackResult> {
-        if !snapshot.is_pre() {
+        if self.pre_only() && !snapshot.is_pre() {
             return Err(invalid(format!(
                 "only a pre-* snapshot can be rolled back to; {snapshot} is not one"
             )));
@@ -533,6 +589,7 @@ impl ZfsManager {
         }
         client
             .call::<ZfsRollback>(&ZfsRollbackParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
                 destroy_later: later,
             })
@@ -547,13 +604,14 @@ impl ZfsManager {
     /// helper's refusals, among them `conflict` for a held (`held`) or cloned
     /// (`cloned`) snapshot.
     pub async fn destroy_snapshot(&self, snapshot: &SnapshotName) -> Result<()> {
-        if !snapshot.is_pre() {
+        if self.pre_only() && !snapshot.is_pre() {
             return Err(invalid(format!(
                 "only a pre-* snapshot can be destroyed; {snapshot} is not one"
             )));
         }
         self.client()
             .call::<ZfsDestroySnapshot>(&SnapshotParams {
+                role: self.role(),
                 snapshot: snapshot.clone(),
             })
             .await?;
@@ -572,7 +630,22 @@ mod tests {
     use crate::priv_client::testing::FakeHelper;
 
     fn manager(h: &FakeHelper) -> ZfsManager {
-        ZfsManager::new(Arc::new(h.clone()), "box4", "hlctrl")
+        ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "hlctrl",
+            crate::caller::CallerRole::Admin,
+        )
+    }
+
+    /// A manager for a tenant confined to nothing.
+    fn tenant_manager(h: &FakeHelper) -> ZfsManager {
+        ZfsManager::new(
+            Arc::new(h.clone()),
+            "box4",
+            "hlctrl",
+            crate::caller::CallerRole::Tenant(crate::caller::TenantAllowance::none()),
+        )
     }
 
     fn props(pairs: &[(&str, &str)]) -> BTreeMap<String, String> {
@@ -590,6 +663,7 @@ mod tests {
             clones_hidden: 0,
             creation: txg,
             createtxg: txg,
+            guid: None,
         }
     }
 
@@ -616,6 +690,7 @@ mod tests {
             None,
             Some("0750"),
             &props(&[("compression", "zstd"), ("com.example:note", "x")]),
+            crate::caller::CallerRole::Admin,
         )
         .unwrap();
         assert_eq!(ok.dataset.to_string(), "tank/app");
@@ -629,11 +704,19 @@ mod tests {
             ("tank/app", None, Some("-evil"), None, vec![]),
             ("tank/app", None, None, Some("4755"), vec![]),
             ("tank/app", None, None, None, vec![("mountpoint", "/x")]),
-            ("tank/app", None, None, None, vec![("sharenfs", "rw=*")]),
+            ("tank/app", None, None, None, vec![("sharenfs", "rw=a b")]),
             ("tank/app", None, None, None, vec![("compression", "bogus")]),
         ] {
-            let e = CreateRequest::parse(dataset, mountpoint, owner, None, mode, &props(&p))
-                .unwrap_err();
+            let e = CreateRequest::parse(
+                dataset,
+                mountpoint,
+                owner,
+                None,
+                mode,
+                &props(&p),
+                crate::caller::CallerRole::Admin,
+            )
+            .unwrap_err();
             assert!(
                 matches!(e, HlError::InvalidInput { .. }),
                 "{dataset} {mountpoint:?} {owner:?} {mode:?} {p:?}: {e:?}"
@@ -641,24 +724,93 @@ mod tests {
         }
     }
 
+    /// A create's properties take the caller's rule, as a set's do: an
+    /// admin's relaxations reach it, a tenant's request is refused them, and
+    /// a mountpoint is never a property.
+    #[test]
+    fn create_props_follow_the_callers_rule() {
+        use crate::caller::{CallerRole, TenantAllowance};
+        let parse = |p: &[(&str, &str)], caller: CallerRole| {
+            CreateRequest::parse("tank/app", None, None, None, None, &props(p), caller)
+        };
+        let tenant = || CallerRole::Tenant(TenantAllowance::none());
+        let relaxed = [
+            ("dredge:ttl", "30d"),
+            ("readonly", "on"),
+            ("canmount", "off"),
+            ("copies", "2"),
+            ("sharenfs", "on"),
+            ("sharenfs", "rw=*.lan"),
+        ];
+        for (prop, value) in relaxed {
+            let req = parse(&[(prop, value)], CallerRole::Admin).unwrap();
+            assert_eq!(req.relaxed_props(), [format!("{prop}={value}")]);
+            // A tenant's `dredge:` property is left to the helper, whose `denied`
+            // names it; the rest is refused here.
+            if prop != "dredge:ttl" {
+                assert!(parse(&[(prop, value)], tenant()).is_err(), "{prop}={value}");
+            }
+        }
+        assert!(
+            parse(&[("dredge:ttl", "soon")], CallerRole::Admin).is_err(),
+            "a retention is a TTL"
+        );
+        // Ordinary properties, including a strict `sharenfs`, relax nothing.
+        let ordinary = &[
+            ("compression", "lz4"),
+            ("quota", "1000"),
+            ("com.example:note", "x"),
+            ("sharenfs", "rw=@10.0.0.0/8"),
+        ];
+        for caller in [CallerRole::Admin, tenant()] {
+            assert!(parse(ordinary, caller).unwrap().relaxed_props().is_empty());
+        }
+        // The mountpoint is its own argument, for every caller.
+        for caller in [CallerRole::Admin, tenant()] {
+            let e = parse(&[("mountpoint", "/x")], caller).unwrap_err();
+            assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+        }
+        let req = parse(&[("readonly", "on")], CallerRole::Admin).unwrap();
+        assert_eq!(
+            req.params().role,
+            CallerRole::Admin.role_outside_projects(),
+            "the helper is asked as the admin it is"
+        );
+    }
+
     #[test]
     fn set_values_are_checked_by_the_helpers_rule() {
-        assert!(parse_set("recordsize", "131072").is_ok());
-        assert!(parse_set("sharenfs", "rw=@10.0.0.0/8,no_root_squash").is_ok());
+        use CallerKind::{Admin, Tenant};
+        for caller in [Admin, Tenant] {
+            assert!(parse_set("recordsize", "131072", caller).is_ok());
+            assert!(parse_set("sharenfs", "rw=@10.0.0.0/8,no_root_squash", caller).is_ok());
+            for (prop, value) in [
+                ("sharenfs", "rw=a b"),
+                ("sharesmb", "on"),
+                ("encryption", "on"),
+                ("recordsize", "1000"),
+                ("atime", "maybe"),
+                ("quota", "10G"),
+                ("dredge:ttl", "-1"),
+            ] {
+                assert!(parse_set(prop, value, caller).is_err(), "{prop}={value}");
+            }
+        }
+        // The owner's relaxations (H5.5-H5.7); a tenant is refused them.
         for (prop, value) in [
             ("sharenfs", "rw=*.lan"),
-            ("sharenfs", "rw=a b"),
-            ("sharesmb", "on"),
+            ("sharenfs", "on"),
             ("mountpoint", "/x"),
-            ("recordsize", "1000"),
-            ("atime", "maybe"),
-            ("quota", "10G"),
             ("canmount", "off"),
             ("readonly", "on"),
-            ("dredge:ttl", "-1"),
+            ("copies", "2"),
         ] {
-            assert!(parse_set(prop, value).is_err(), "{prop}={value}");
+            assert!(parse_set(prop, value, Admin).is_ok(), "{prop}={value}");
+            assert!(parse_set(prop, value, Tenant).is_err(), "{prop}={value}");
         }
+        assert!(parse_set("dredge:ttl", "30d", Admin).is_ok());
+        assert!(parse_prop("readonly", Tenant).is_err());
+        assert!(parse_prop("readonly", Admin).is_ok());
     }
 
     #[test]
@@ -702,6 +854,7 @@ mod tests {
             Some("app"),
             Some("0750"),
             &props(&[("compression", "lz4")]),
+            crate::caller::CallerRole::Admin,
         )
         .unwrap();
         let out = manager(&h).create_dataset(&req).await.unwrap();
@@ -712,7 +865,16 @@ mod tests {
     async fn create_denied_and_conflict_keep_their_kinds() {
         let h = FakeHelper::new();
         h.on::<ZfsCreate, _>(|_| Err(HelperError::new(ErrorKind::Denied, "not allowed")));
-        let req = CreateRequest::parse("tank/app", None, None, None, None, &props(&[])).unwrap();
+        let req = CreateRequest::parse(
+            "tank/app",
+            None,
+            None,
+            None,
+            None,
+            &props(&[]),
+            crate::caller::CallerRole::Admin,
+        )
+        .unwrap();
         let e = manager(&h).create_dataset(&req).await.unwrap_err();
         assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
 
@@ -957,7 +1119,7 @@ mod tests {
         });
         let m = manager(&h);
         let d = parse_dataset("tank/app").unwrap();
-        let (prop, value) = parse_set("atime", "off").unwrap();
+        let (prop, value) = parse_set("atime", "off", CallerKind::Admin).unwrap();
         let set = m.set_property(&d, prop.clone(), value).await.unwrap();
         assert_eq!(set.after.value, "off");
         let inh = m.inherit_property(&d, prop).await.unwrap();
@@ -1111,10 +1273,16 @@ mod tests {
     #[tokio::test]
     async fn rollback_refuses_a_non_pre_snapshot_and_a_missing_one() {
         let h = snapshots_helper(vec![row("tank/app@pre-a", 1)]);
+        // A tenant names `pre-*` snapshots only; an admin any (H5.8).
         let manual = parse_snapshot("tank/app@manual").unwrap();
-        let e = manager(&h).rollback_to(&manual, true).await.unwrap_err();
+        let e = tenant_manager(&h)
+            .rollback_to(&manual, true)
+            .await
+            .unwrap_err();
         assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
         assert!(h.calls().is_empty(), "refused before the helper was asked");
+        let e = manager(&h).rollback_to(&manual, true).await.unwrap_err();
+        assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
 
         let missing = parse_snapshot("tank/app@pre-zzz").unwrap();
         let e = manager(&h).rollback_to(&missing, true).await.unwrap_err();
@@ -1138,9 +1306,15 @@ mod tests {
         manager(&h).destroy_snapshot(&s).await.unwrap();
 
         let manual = parse_snapshot("tank/app@manual").unwrap();
-        let e = manager(&h).destroy_snapshot(&manual).await.unwrap_err();
+        let e = tenant_manager(&h)
+            .destroy_snapshot(&manual)
+            .await
+            .unwrap_err();
         assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
         assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 1);
+        // An admin destroys any snapshot (H5.8).
+        manager(&h).destroy_snapshot(&manual).await.unwrap();
+        assert_eq!(h.calls_of(Method::ZfsDestroySnapshot).len(), 2);
 
         h.on::<ZfsDestroySnapshot, _>(|_| {
             Err(HelperError::new(ErrorKind::Conflict, "has holds").with("reason", "held"))

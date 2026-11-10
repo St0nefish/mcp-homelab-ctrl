@@ -15,9 +15,15 @@
 
 mod compose_ops;
 mod dataset_destroy;
+mod lifecycle_cmds;
 mod node_cmds;
-mod policy_audit;
 mod privileges;
+
+/// Who every command runs for: the `hlctrl` CLI is the owner at a terminal,
+/// so each helper request it makes carries the `admin` role. The one place
+/// the CLI chooses it.
+pub(crate) const CLI_CALLER: hlctrl_core::caller::CallerRole =
+    hlctrl_core::caller::CallerRole::Admin;
 
 use std::io::IsTerminal;
 use std::process;
@@ -272,7 +278,7 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Directory to list, relative to the service directory or root
+        /// Directory to list, relative to the service directory or root, or absolute with `--node` alone
         /// (defaults to that directory itself).
         #[arg(long)]
         path: Option<String>,
@@ -292,7 +298,7 @@ enum Cmd {
         /// Limit to a single node.
         #[arg(long)]
         node: Option<String>,
-        /// Path to the file, relative to the service directory or root.
+        /// Path to the file, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long, group = "file_target")]
         path: Option<String>,
         /// Well-known file to read instead of an explicit --path.
@@ -357,16 +363,15 @@ enum Cmd {
         reason: Option<String>,
     },
 
+    /// Project lifecycles (`project-route`, ...): the CLI twins of the
+    /// `homelab_project_*` tools.
+    #[command(flatten)]
+    Lifecycle(lifecycle_cmds::LifecycleCmd),
+
     /// Node-helper file, dataset, docker-image and lock commands
     /// (`file-remove`, `dataset-create`, `lock-status`, ...).
     #[command(flatten)]
     Node(node_cmds::NodeCmd),
-
-    /// Node policy tools.
-    Policy {
-        #[command(subcommand)]
-        subcommand: policy_audit::PolicyCmd,
-    },
 
     /// Check that each node's `hlctrl-priv` helper answers.
     ///
@@ -416,6 +421,10 @@ enum Cmd {
         /// it no entry is written.
         #[arg(long, conflicts_with_all = ["check", "status"])]
         reason: Option<String>,
+        /// Accepted for scripts and ignored: `--update` asks for no
+        /// confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
         /// Act on only this enabled node.
         #[arg(long, conflicts_with = "all_nodes")]
         node: Option<String>,
@@ -538,8 +547,8 @@ enum Cmd {
         #[arg(long)]
         reason: Option<String>,
 
-        /// Write no changelog entry for this run; `--reason` is still
-        /// required where the policy requires one.
+        /// Write no changelog entry for this run. Without `--reason` no entry
+        /// is written either; the CLI requires no reason.
         #[arg(long)]
         no_changelog: bool,
     },
@@ -704,6 +713,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
     // Compiled-in text: needs no configuration, clone or inventory.
     if let Cmd::Usage { section } = &cli.command {
         let doc = hlctrl_core::usage::usage(section.as_deref())?;
+        let doc = with_live_usage(doc).await;
         print!("{}", render_usage(out, &doc)?);
         return Ok(());
     }
@@ -830,6 +840,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                crate::CLI_CALLER,
                 loki.as_ref(),
                 &LogsRequest {
                     service: service.as_deref(),
@@ -862,8 +873,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             lines,
         } => {
             let target = build_compose_target(service_block, network, volume, block, lines)?;
-            let result =
-                compose_read(&runner, &inv, &cfg, &service, node.as_deref(), target).await?;
+            let result = compose_read(
+                &runner,
+                &inv,
+                &cfg,
+                crate::CLI_CALLER,
+                &service,
+                node.as_deref(),
+                target,
+            )
+            .await?;
             emit(out, &result);
         }
 
@@ -878,6 +897,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 &runner,
                 &inv,
                 &cfg,
+                crate::CLI_CALLER,
                 &address,
                 &dir_selector(path.as_deref()),
                 Operation::Enumerate,
@@ -904,9 +924,16 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                     "clap's file_target group enforces exactly one of --path/--target: path={p:?} target={t:?}"
                 ),
             };
-            let resolved =
-                resolve_addressed(&runner, &inv, &cfg, &address, &selector, Operation::Read)
-                    .await?;
+            let resolved = resolve_addressed(
+                &runner,
+                &inv,
+                &cfg,
+                crate::CLI_CALLER,
+                &address,
+                &selector,
+                Operation::Read,
+            )
+            .await?;
             // The same serving path as the MCP server: a redacted file is
             // masked, with an opaque token and masked size, or refused.
             let result = read_served(&runner, &resolved).await?;
@@ -955,6 +982,28 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             }
         }
 
+        Cmd::Lifecycle(cmd) => {
+            let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
+                SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
+            ));
+            let standards = load_standards(&cfg)?;
+            let ok = lifecycle_cmds::run(
+                &lifecycle_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    standards: standards.as_ref(),
+                    json: matches!(out, OutputFormat::Json),
+                    capture: None,
+                },
+                cmd,
+            )
+            .await?;
+            if !ok {
+                process::exit(1);
+            }
+        }
+
         Cmd::Node(cmd) => {
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
@@ -988,15 +1037,6 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 infra_missing,
             };
             node_cmds::run(cmd, &env, out).await?;
-        }
-
-        Cmd::Policy { subcommand } => {
-            let json = matches!(out, OutputFormat::Json);
-            let code =
-                policy_audit::run(&runner, &inv, &cfg.deploy_user, &subcommand, json).await?;
-            if code != 0 {
-                process::exit(code);
-            }
         }
 
         Cmd::Privileges {
@@ -1360,7 +1400,8 @@ async fn run_storage(
         }
         (None, None) => None,
     };
-    let mut result = build_storage_report(runner, inv, cfg, node.as_deref(), depth).await?;
+    let mut result =
+        build_storage_report(runner, inv, cfg, crate::CLI_CALLER, node.as_deref(), depth).await?;
     if let Some(pool) = pool {
         for volume in &mut result.volumes {
             narrow_to_pool(volume, pool)?;
@@ -1411,6 +1452,83 @@ async fn run_compose_cmd(
             process::exit(1);
         }
         return Ok(());
+    }
+
+    // ------------------------------------------------------------------
+    // Step 2b: the compose standards. `standards` reports them; `up` and
+    // `rebuild` print them as warnings first (the admin is never refused).
+    // ------------------------------------------------------------------
+    if matches!(
+        op,
+        ComposeOp::Standards | ComposeOp::Up | ComposeOp::Rebuild
+    ) {
+        let standards = load_standards(cfg)?;
+        let enabled = standards.as_ref().is_some_and(|c| c.enabled);
+        if op == ComposeOp::Standards || enabled {
+            let mut results = Vec::new();
+            for t in &targets {
+                let r = if enabled {
+                    compose_ops::standards_of(
+                        runner.as_ref(),
+                        standards.as_ref(),
+                        t,
+                        inv.get(&t.node).and_then(|e| e.lan_ip),
+                    )
+                    .await
+                } else {
+                    Ok(None)
+                };
+                results.push((t, r));
+            }
+            if op == ComposeOp::Standards {
+                let (body, failed) = compose_ops::standards_body(enabled, &results);
+                match out {
+                    OutputFormat::Json => emit(out, &body),
+                    OutputFormat::Table => {
+                        if !enabled {
+                            println!(
+                                "compose standards are off (no enabled `standards` section in server.yaml)"
+                            );
+                        }
+                        for (t, r) in &results {
+                            match r {
+                                Ok(Some(r)) => {
+                                    for l in compose_ops::standards_lines(&t.key, r) {
+                                        println!("{l}");
+                                    }
+                                }
+                                Ok(None) => {}
+                                Err(e) => eprintln!(
+                                    "{}: {}",
+                                    escape_line(&t.key),
+                                    escape_line(&e.to_string())
+                                ),
+                            }
+                        }
+                    }
+                }
+                if failed {
+                    process::exit(1);
+                }
+                return Ok(());
+            }
+            for (t, r) in &results {
+                match r {
+                    Ok(Some(r)) if !r.findings.is_empty() || !r.checked => {
+                        for l in compose_ops::standards_lines(&t.key, r) {
+                            eprintln!("{l}");
+                        }
+                    }
+                    Ok(_) => {}
+                    // The run's own render reports a project that does not render.
+                    Err(e) => eprintln!(
+                        "warning: {}: compose standards not checked: {}",
+                        escape_line(&t.key),
+                        escape_line(&e.to_string())
+                    ),
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------------------
@@ -1636,6 +1754,47 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
 
 /// `hlctrl usage`'s output: the Markdown as it is for a human, or the tool's
 /// fields (`section`, `content`, `sections`) with `-o json`.
+/// `doc` with section `standards`'s live per-node `gw_priority` table, as
+/// `homelab_usage` serves it to the admin, when the configuration, the
+/// config clone's `server.yaml` and the inventory can be read and the
+/// standards are on. The compiled-in text needs none of them: anything
+/// missing leaves it alone (a note on stderr says why).
+async fn with_live_usage(doc: hlctrl_core::usage::UsageDoc) -> hlctrl_core::usage::UsageDoc {
+    if !hlctrl_core::usage::shows_gw_section(&doc) {
+        return doc;
+    }
+    let live = async {
+        let cfg = Config::from_env()?;
+        let Some(standards) = load_standards(&cfg)?.filter(|c| c.enabled) else {
+            return Ok::<_, anyhow::Error>(None);
+        };
+        let inv = Inventory::load(&cfg.inventory_path())?;
+        let runner = OpenSshRunner::new(SessionPool::new(cfg.ssh_opts())?);
+        Ok(Some(
+            hlctrl_core::standards::drift::gw_tables(
+                &runner,
+                &inv,
+                &cfg.deploy_user,
+                &standards,
+                false,
+            )
+            .await,
+        ))
+    }
+    .await;
+    match live {
+        Ok(Some(tables)) => hlctrl_core::usage::with_gw_tables(doc, tables),
+        Ok(None) => doc,
+        Err(e) => {
+            eprintln!(
+                "note: the live gw_priority table is not shown: {}",
+                escape_line(&format!("{e:#}"))
+            );
+            doc
+        }
+    }
+}
+
 fn render_usage(out: OutputFormat, doc: &hlctrl_core::usage::UsageDoc) -> Result<String> {
     Ok(match out {
         OutputFormat::Json => format!("{}\n", serde_json::to_string_pretty(doc)?),
@@ -1666,6 +1825,25 @@ fn logs_loki(
         }
         Err(e) => Err(e),
     }
+}
+
+/// The compose standards the CLI checks, read as the MCP server reads them:
+/// the `standards` section of `server.yaml` in the config clone
+/// ([`hlctrl_core::standards::StandardsConfig::load`], that key only).
+/// Absent (no clone, no file, no section): the checks are off.
+///
+/// # Errors
+///
+/// A `server.yaml` that cannot be read as a standards setting.
+fn load_standards(cfg: &Config) -> Result<Option<hlctrl_core::standards::StandardsConfig>> {
+    let path = cfg.server_config_path();
+    hlctrl_core::standards::StandardsConfig::load(&path).with_context(|| {
+        format!(
+            "{} in {} could not be read as a compose standards setting",
+            hlctrl_core::config::SERVER_CONFIG_FILE,
+            path.parent().unwrap_or(&path).display()
+        )
+    })
 }
 
 /// The CLI's Loki settings, read as the MCP server reads them: the `loki`
@@ -1819,6 +1997,89 @@ fn write_hidden_note(
     let _ = writeln!(out, "{pad}({n} {noun}{plural} hidden by filesystem rules)");
 }
 
+/// One baseline item as a line: its kind and fields, then `elevated` when
+/// it is root-equivalent on the node.
+fn baseline_item_line(item: &serde_json::Value, elevated: bool) -> String {
+    let kind = str_field(item, "kind");
+    let fields: Vec<String> = item
+        .as_object()
+        .into_iter()
+        .flatten()
+        .filter(|(k, _)| *k != "kind")
+        .map(|(k, v)| match v.as_str() {
+            Some(s) => format!("{k}={s}"),
+            None => format!("{k}={v}"),
+        })
+        .collect();
+    let mut line = kind.to_string();
+    for f in fields {
+        line.push(' ');
+        line.push_str(&f);
+    }
+    if elevated {
+        line.push_str("  (elevated)");
+    }
+    line
+}
+
+/// A compose baseline: where it came from, the project items, then each
+/// service's items.
+fn format_baseline(
+    out: &mut String,
+    v: &serde_json::Value,
+    project_items: &[serde_json::Value],
+    services: &serde_json::Map<String, serde_json::Value>,
+) {
+    use std::fmt::Write as FmtWrite;
+    let exists = v.get("exists").and_then(|e| e.as_bool()).unwrap_or(false);
+    let state = if exists {
+        format!(
+            "recorded ({}, {})",
+            str_field(v, "origin"),
+            v.get("updated").and_then(|u| u.as_str()).unwrap_or("-")
+        )
+    } else {
+        "no record: what seeding it from the containers would record".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "{} on {}: {state}",
+        str_field(v, "project"),
+        str_field(v, "node")
+    );
+    if project_items.is_empty() && services.is_empty() {
+        out.push_str("(no out-of-scope items)\n");
+        return;
+    }
+    if !project_items.is_empty() {
+        out.push_str("project\n");
+        for item in project_items {
+            let _ = writeln!(out, "  {}", baseline_item_line(item, false));
+        }
+    }
+    for (name, svc) in services {
+        let built = svc.get("built").and_then(|b| b.as_bool()).unwrap_or(false);
+        let _ = writeln!(
+            out,
+            "service {name}{}",
+            if built { "  (built)" } else { "" }
+        );
+        let items = svc
+            .get("items")
+            .and_then(|i| i.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[]);
+        for entry in items {
+            let item = entry.get("item").unwrap_or(&serde_json::Value::Null);
+            let elevated = entry
+                .get("elevated")
+                .and_then(|e| e.as_bool())
+                .unwrap_or(false);
+            let _ = writeln!(out, "  {}", baseline_item_line(item, elevated));
+        }
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -1827,6 +2088,16 @@ fn write_hidden_note(
 fn format_table_value_raw(v: &serde_json::Value) -> String {
     use std::fmt::Write as FmtWrite;
     let mut out = String::new();
+
+    // A compose baseline (`hlctrl compose-baseline`): keyed `project_items`
+    // beside a `services` map, which no other result carries.
+    if let (Some(project_items), Some(services)) = (
+        v.get("project_items").and_then(|p| p.as_array()),
+        v.get("services").and_then(|s| s.as_object()),
+    ) {
+        format_baseline(&mut out, v, project_items, services);
+        return out;
+    }
 
     // StorageReport — keyed `volumes`, deliberately distinct from `nodes` so
     // it can never be mistaken for NodesResult/StatusResult below (see the
@@ -2264,6 +2535,46 @@ fn human_bytes(n: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A compose baseline renders its state, project items and each
+    /// service's items, elevated ones marked, with node text escaped.
+    #[test]
+    fn a_compose_baseline_renders_per_service() {
+        let v = serde_json::json!({
+            "node": "box4",
+            "project": "myapp",
+            "exists": true,
+            "origin": "admin_run",
+            "updated": "2026-11-07T00:00:00Z",
+            "project_items": [{"kind": "network_def", "name": "lan", "driver": "macvlan"}],
+            "services": {
+                "web": {"built": false, "items": [
+                    {"item": {"kind": "network", "name": "net-traefik"}, "elevated": false},
+                    {"item": {"kind": "privileged"}, "elevated": true}
+                ]},
+                "x\u{1b}[2J": {"built": true, "items": []}
+            }
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(
+            raw.starts_with("myapp on box4: recorded (admin_run, 2026-11-07T00:00:00Z)\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("project\n  network_def name=lan driver=macvlan\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("service web\n  network name=net-traefik\n"),
+            "{raw}"
+        );
+        assert!(raw.contains("  privileged  (elevated)\n"), "{raw}");
+        let shown = format_table_value(&v);
+        assert!(!shown.contains('\u{1b}'), "{shown}");
+        let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
+            "origin": "seed", "project_items": [], "services": {}});
+        assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
 
     #[test]
     fn storage_parses_pool_with_and_without_node() {
@@ -3520,9 +3831,29 @@ mod tests {
                 "--path",
                 "a",
             ],
-            &["hlctrl", "file-list", "--node", "box4"],
         ] {
             assert!(Cli::try_parse_from(args).is_err(), "{args:?}");
+        }
+        // `--node` alone: the absolute form, which the shared parser names.
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "file-read",
+            "--node",
+            "box4",
+            "--path",
+            "/etc/hosts",
+        ])
+        .expect("--node alone parses");
+        match cli.command {
+            Cmd::FileRead { addr, node, .. } => {
+                assert_eq!(
+                    node_cmds::file_address(&addr, &node).unwrap(),
+                    hlctrl_core::files::target::FileAddress::Absolute {
+                        node: "box4".into()
+                    }
+                );
+            }
+            other => panic!("expected Cmd::FileRead, got {other:?}"),
         }
     }
 
@@ -3638,6 +3969,14 @@ mod tests {
     #[test]
     fn privileges_update_excludes_check_and_version_needs_update() {
         assert!(Cli::try_parse_from(["hlctrl", "privileges", "--update"]).is_ok());
+        // `--yes` is accepted and ignored: the update asks for no confirmation.
+        for yes in ["--yes", "-y"] {
+            assert!(
+                Cli::try_parse_from(["hlctrl", "privileges", "--update", "--all-nodes", yes])
+                    .is_ok(),
+                "{yes}"
+            );
+        }
         assert!(
             Cli::try_parse_from(["hlctrl", "privileges", "--update", "--version", "1.2.3"]).is_ok()
         );
@@ -3989,6 +4328,8 @@ mod tests {
                 vec![]
             },
             truncated,
+            redactions: 0,
+            scrub_incomplete: false,
         }
     }
 

@@ -11,12 +11,13 @@
 //! ([`crate::changelog::log_change`]) once the change is made; its outcome is
 //! passed to the renderers.
 
+use crate::approval_gate::WriteGate;
 use hlctrl_priv::proto::ops::Holder;
 use serde_json::{Value, json};
 
 use crate::error::{HlError, Result, envelope};
 use crate::files::apply::{
-    FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file,
+    FileEdit, Precondition, WriteOutcome, prepare_edit, read_fresh, set_attrs, write_file_gated,
 };
 use crate::files::attrs::{AttrRequest, AttrWarning, Attrs};
 use crate::files::edit::{Edit, unified_diff};
@@ -117,6 +118,9 @@ pub struct FileChange {
     pub change_warnings: Vec<ChangeWarning>,
     /// Replacements an edit made; `None` for a whole-file write.
     pub replacements: Option<usize>,
+    /// The compose standards verdict on a compose file's write (an admin's
+    /// warnings; a tenant's write with an error finding was refused).
+    pub standards: Option<crate::standards::StandardsReport>,
 }
 
 impl FileChange {
@@ -137,6 +141,9 @@ impl FileChange {
         });
         if !self.change_warnings.is_empty() {
             body["warnings"] = json!(self.change_warnings);
+        }
+        if let Some(s) = &self.standards {
+            body["standards"] = s.to_value();
         }
         body
     }
@@ -162,6 +169,23 @@ pub fn attr_warnings_value(warnings: &[AttrWarning]) -> Value {
     )
 }
 
+/// The diff of a write of `resolved` from `before` to `after` as it may be
+/// shown: a redacted file's is between the two masked renderings, and when
+/// either cannot be masked there is no diff at all, never a raw one. What
+/// the write's response and its approval show.
+pub fn shown_diff(resolved: &ResolvedFile, before: &str, after: &str) -> Option<String> {
+    match resolved.redaction.as_ref() {
+        None => Some(unified_diff(&resolved.path, before, after)),
+        Some(spec) => match (
+            redact::masked(&resolved.path, before, spec),
+            redact::masked(&resolved.path, after, spec),
+        ) {
+            (Ok(b), Ok(a)) => Some(unified_diff(&resolved.path, &b, &a)),
+            _ => None,
+        },
+    }
+}
+
 /// Validate `after`, lock, snapshot, write, and describe the change.
 ///
 /// The order is §11.11 item 1 of `docs/decisions/node-privileged-helper.md`
@@ -173,7 +197,7 @@ pub fn attr_warnings_value(warnings: &[AttrWarning]) -> Value {
 /// file's absence), in place, keeping the file's owner, group and mode except
 /// where `attrs` changes them. The caller writes the changelog after.
 #[allow(clippy::too_many_arguments)]
-async fn write_validated(
+pub(crate) async fn write_validated(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
     resolved: &ResolvedFile,
@@ -182,6 +206,7 @@ async fn write_validated(
     attrs: &AttrRequest,
     holder: Holder,
     replacements: Option<usize>,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     // A parser's or `docker compose config`'s message can quote the content
     // it choked on, so for a redacted file only the fact of the failure is
@@ -208,23 +233,15 @@ async fn write_validated(
     } else {
         Precondition::Absent
     };
-    let WriteOutcome { snapshot, commit } =
-        write_file(runner, entry, resolved, expect, after, attrs, holder)
-            .await
-            .map_err(withhold)?;
+    let WriteOutcome {
+        snapshot,
+        commit,
+        standards,
+    } = write_file_gated(runner, entry, resolved, expect, after, attrs, holder, gate)
+        .await
+        .map_err(withhold)?;
 
-    // A redacted file's diff is between the two masked renderings; when
-    // either cannot be masked there is no diff at all, never a raw one.
-    let diff = match redacted {
-        None => Some(unified_diff(&resolved.path, before, after)),
-        Some(spec) => match (
-            redact::masked(&resolved.path, before, spec),
-            redact::masked(&resolved.path, after, spec),
-        ) {
-            (Ok(b), Ok(a)) => Some(unified_diff(&resolved.path, &b, &a)),
-            _ => None,
-        },
-    };
+    let diff = shown_diff(resolved, before, after);
 
     Ok(FileChange {
         node: resolved.node.clone(),
@@ -238,6 +255,7 @@ async fn write_validated(
         snapshot,
         change_warnings: no_snapshot_warning(entry).into_iter().collect(),
         replacements,
+        standards,
     })
 }
 
@@ -258,6 +276,7 @@ pub async fn edit_file(
     edit: &FileEdit,
     attrs: &AttrRequest,
     holder: Holder,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     let prepared = prepare_edit(runner, resolved, read_sha256, edit).await?;
     write_validated(
@@ -269,6 +288,7 @@ pub async fn edit_file(
         attrs,
         holder,
         prepared.replacements,
+        gate,
     )
     .await
 }
@@ -285,6 +305,7 @@ pub async fn edit_file(
 /// carry every secret the caller was never shown);
 /// [`HlError::InvalidInput`] for a missing or superfluous `read_sha256`; as
 /// [`read_fresh`] and [`write_file`].
+#[allow(clippy::too_many_arguments)]
 pub async fn write_whole(
     runner: &dyn SshRunner,
     entry: &NodeEntry,
@@ -293,6 +314,7 @@ pub async fn write_whole(
     content: &str,
     attrs: &AttrRequest,
     holder: Holder,
+    gate: WriteGate<'_>,
 ) -> Result<FileChange> {
     if resolved.redaction.is_some() {
         return Err(HlError::denied_by(
@@ -327,7 +349,7 @@ pub async fn write_whole(
         String::new()
     };
     write_validated(
-        runner, entry, resolved, &before, content, attrs, holder, None,
+        runner, entry, resolved, &before, content, attrs, holder, None, gate,
     )
     .await
 }
@@ -442,6 +464,7 @@ mod tests {
             &edit,
             &no_attrs(),
             holder("file.edit"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap();
@@ -475,6 +498,7 @@ mod tests {
             &FileEdit::Overwrite("a: [unclosed\n".into()),
             &no_attrs(),
             holder("file.edit"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();
@@ -495,6 +519,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();
@@ -507,6 +532,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap();
@@ -523,6 +549,7 @@ mod tests {
             "x\n",
             &no_attrs(),
             holder("file.write"),
+            crate::approval_gate::ADMIN,
         )
         .await
         .unwrap_err();
@@ -631,6 +658,7 @@ mod tests {
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(2),
+            standards: None,
         };
         let log = json!({"logged": false});
         assert!(change.to_value(log.clone()).get("replacements").is_none());
@@ -659,6 +687,7 @@ mod tests {
                 filesystem: crate::fs::capability::Filesystem::Directory,
             }],
             replacements: None,
+            standards: None,
         };
         let body = change.to_value(json!({"logged": false}));
         assert_eq!(body["snapshot"], Value::Null);

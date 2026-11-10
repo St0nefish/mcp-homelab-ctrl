@@ -1,0 +1,13 @@
+Set the sanoid policy of tank/apps/web on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  dataset: tank/apps/web
+  node: box1
+  expected_sha256: 3b1f0c9e2d4a7b6c5e8f9a0b1c2d3e4f5a6b7c8d9e0f1a2b3c4d5e6f7a8b9c0d
+  use_template: production
+  autosnap: true
+  autoprune: true
+Tool: homelab_sanoid_set (sanoid.set)

@@ -62,13 +62,37 @@ pub fn hint(refusal: Refusal, rule: &str) -> Option<Hint> {
     }
 }
 
+/// The hint of a `bind_denied` rule. Per role:
+///
+/// - An **admin** is refused only what no caller gets past (`invalid_path`,
+///   `io`, `secrets_interpolation` from another project's `secrets/`, a
+///   `network_mode: service:` chain that
+///   names no service or loops): those hints say what to change, for every
+///   caller.
+/// - Every other rule refuses only a **tenant** (a grant token). Its hint
+///   says how to stay inside the project, or names the grant allowance field
+///   that would admit the item, which only the owner sets; a tenant's scope
+///   is final.
 fn bind_hint(rule: &str) -> Option<Hint> {
     use BindRule as B;
     use FixedBindRule as F;
     // Exhaustive, no wildcard: a new `BindRule` (or `FloorRule`) fails the
     // build here until it is given a hint or an explicit `None`.
     match BindRule::parse(rule)? {
-        B::ReadOnlyRequired(_) => h("bind-mounts", "Add `:ro` to this mount."),
+        // Every caller.
+        B::Fixed(F::InvalidPath) => h(
+            "bind-mounts",
+            "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
+             resolved.",
+        ),
+        B::Fixed(F::SecretsInterpolation) => h(
+            "secrets",
+            "Interpolate only from a file directly in this project's `secrets/`: copy the \
+             value there with `homelab_secret_copy`.",
+        ),
+        // Not a policy refusal: the helper failed to inspect the path.
+        B::Fixed(F::Io) => None,
+        // A tenant: inside the project, or the grant field that admits it.
         B::Fixed(F::ProjectDir) => h(
             "bind-mounts",
             "Mount a subdirectory of the project (`./data`), never the project directory or a \
@@ -76,17 +100,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::ProjectFile) => h(
             "bind-mounts",
-            "Do not mount the compose file or `.env`; mount a subdirectory that holds only the \
-             service's data.",
+            "Mount the compose file or `.env` read-only (`:ro`), or a subdirectory that holds \
+             only the service's data.",
         ),
         B::Fixed(F::SecretDir) => h(
             "secrets",
-            "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind \
-             mount, and mount no path that contains a `secrets/` directory.",
+            "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding \
+             `secrets/` needs `secret_mounts` in the grant, which the owner sets.",
         ),
         B::Fixed(F::OtherProject) => h(
             "bind-mounts",
-            "Mount only paths inside this project; copy what it needs from the other project.",
+            "Mount only paths inside this project; another project's directory needs a grant \
+             `binds` entry, which only the owner adds.",
         ),
         B::Fixed(F::ForeignSecret) => h(
             "secrets",
@@ -95,22 +120,18 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::ScanLimit) => h(
             "bind-mounts",
-            "Mount a narrower path; this one is too large to prove free of `secrets/` \
-             directories.",
-        ),
-        B::Floor(FloorRule::SnapshotDir) => h(
-            "bind-mounts",
-            "Mount the live path, not a `.zfs` or `.snapshots` directory.",
+            "Mount a narrower path; this one is too large to prove free of `secrets/` unless \
+             the grant's `binds` names it with `secret_mounts`.",
         ),
         B::Floor(FloorRule::DockerSystem) => h(
             "bind-mounts",
-            "Do not mount Docker's own state; only a profile in node policy admits it, so ask \
-             the human admin.",
+            "Do not mount Docker's own state; a read-only mount of its image or container state \
+             needs `docker_state` in the grant's `bind_classes`.",
         ),
         B::Floor(FloorRule::RunSecrets) => h(
             "secrets",
-            "Do not mount the host's `/run/secrets`; deliver the service's secrets with compose \
-             `secrets:`.",
+            "Deliver the service's secrets with compose `secrets:`; no grant admits the host's \
+             `/run/secrets`.",
         ),
         B::Fixed(F::Symlink) => h(
             "bind-mounts",
@@ -120,11 +141,10 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "secrets",
             "Point this entry at a regular file, not a directory or special file.",
         ),
-        B::Fixed(F::Interpolated) => h("bind-mounts", "Write this path literally, without `$`."),
-        B::Fixed(F::SecretsInterpolation) => h(
-            "secrets",
-            "Keep interpolation variables in the project's `.env`; a file in `secrets/` reaches \
-             a container only through `env_file:`, `secrets:` or `configs:`.",
+        B::Fixed(F::Interpolated) => h(
+            "env-and-interpolation",
+            "Set this variable as a plain value in the project's own `.env`, or write the path \
+             literally.",
         ),
         B::Fixed(F::OutsideProject) => h(
             "bind-mounts",
@@ -151,88 +171,81 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NotAllowed) => h(
             "bind-mounts",
-            "Mount a path inside the project instead; a shared host path is allowed only by \
-             node policy, which the human admin changes.",
+            "Mount a path inside the project, or ask the owner to add this source to the \
+             grant's `binds` (`devices` for a device).",
         ),
         B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
-            "Use the socket proxy's read tier; the write tier needs node policy, which the \
-             human admin changes.",
-        ),
-        B::Fixed(F::InvalidPath) => h(
-            "bind-mounts",
-            "Write the source as an absolute or `./` path; an empty path or `~user` cannot be \
-             resolved.",
+            "Use the socket proxy's read tier; the write tier needs `socket_proxy: write` in \
+             the grant, which only the owner sets.",
         ),
         B::Fixed(F::CapPrivileged) => h(
             "capabilities",
-            "Remove `privileged: true`; only a node-policy grant for this service admits it, so \
-             ask the human admin.",
+            "Remove `privileged: true`, or ask the owner for `privileged` in this service's \
+             grant allowance.",
         ),
         B::Fixed(F::CapAdd) => h(
             "capabilities",
-            "Remove this `cap_add` entry; only a node-policy grant naming it for this service \
-             admits it.",
+            "Remove this `cap_add` entry, or ask the owner to name it in the grant's `cap_add`.",
         ),
         B::Fixed(F::CapHostNetwork) => h(
             "capabilities",
-            "Remove `network_mode: host` and publish ports instead; only node policy grants \
-             host networking.",
+            "Remove `network_mode: host` and publish ports, or ask the owner for `host_network`; \
+             a `service:` chain to no service is never admitted.",
         ),
         B::Fixed(F::CapHostNamespace) => h(
             "capabilities",
-            "Remove the `host` namespace setting; only a node-policy grant for this service \
-             admits it.",
+            "Remove the shared namespace setting, or ask the owner to list it in the grant's \
+             `host_namespaces`.",
         ),
         B::Fixed(F::CapUnconfined) => h(
             "capabilities",
-            "Remove the unconfined `security_opt`; only a node-policy grant for this service \
-             admits it.",
+            "Remove the unconfined `security_opt`, or ask the owner to list it in the grant's \
+             `security_opt`.",
         ),
         B::Fixed(F::CapDeviceCgroupRules) => h(
             "capabilities",
-            "Remove `device_cgroup_rules`; only a node-policy grant for this service admits \
-             them.",
+            "Remove `device_cgroup_rules`, or ask the owner to list the rule in the grant's \
+             `device_cgroup_rules`.",
         ),
         B::Fixed(F::CapGpu) => h(
             "capabilities",
-            "Remove the GPU or device request; only a node-policy grant for this service \
-             admits one, so ask the human admin.",
+            "Remove the GPU or device request, or ask the owner for `gpu` in this service's \
+             grant allowance.",
         ),
         B::Fixed(F::CapDevices) => h(
             "capabilities",
-            "Remove this device, or name only devices the node-policy grant for this service \
-             lists in its `devices`; ask the human admin to add one.",
+            "Remove this device, or ask the owner to list it in the grant's `devices`.",
         ),
         B::Fixed(F::CapGroupAdd) => h(
             "capabilities",
-            "Remove this `group_add` entry; only a node-policy grant naming it for this service \
-             admits it.",
+            "Remove this `group_add` entry, or ask the owner to list it in the grant's \
+             `group_add`.",
         ),
         B::Fixed(F::CapAnnotations) => h(
             "capabilities",
-            "Remove `annotations`; only a node-policy grant for this service admits them, so \
-             ask the human admin.",
+            "Remove `annotations`, or ask the owner for `annotations` in this service's grant \
+             allowance.",
         ),
         B::Fixed(F::CapLogging) => h(
             "capabilities",
             "Use logging driver json-file, local, journald or none with size, file, tag and \
-             label options only; anything else needs a grant.",
+             label options, or ask for the driver in `log_drivers`.",
         ),
         B::Fixed(F::CapOom) => h(
             "capabilities",
-            "Remove the negative `oom_score_adj` or `oom_kill_disable`; only a node-policy \
-             grant for this service admits them.",
+            "Remove the negative `oom_score_adj` or `oom_kill_disable`, or ask the owner for \
+             `oom` in the grant.",
         ),
         B::Fixed(F::CapImageMismatch) => h(
             "capabilities",
-            "Set `image` to exactly the one this service's node-policy grant pins, with no \
+            "Set `image` to exactly the one this service's grant allowance pins, with no \
              `build`.",
         ),
         B::Fixed(F::CapImageUnverified) => h(
             "capabilities",
-            "Build no image of the pinned repository in this project: the helper pulls the \
-             pinned tag and runs its registry digest.",
+            "Build no image of that repository on the node: a pinned or baseline-elevated \
+             service runs only a registry image (`pull` it first).",
         ),
         B::Fixed(F::SocketProxyUnverified) => h(
             "bind-mounts",
@@ -241,23 +254,23 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::UnjudgedKey) => h(
             "capabilities",
-            "Remove this compose key or value; the check does not judge it, so no node policy \
-             admits it.",
+            "Remove this compose key or value: the check does not judge it, so a grant cannot \
+             admit it.",
         ),
         B::Fixed(F::VolumeDriver) => h(
             "bind-mounts",
-            "Use a plain named volume or a bind mount; a volume with another driver or non-bind \
-             `driver_opts` is never admitted.",
+            "Use a plain named volume or a bind mount, or ask the owner for `nfs` or `cifs` in \
+             the grant's `volume_drivers`.",
         ),
         B::Fixed(F::OtherProjectVolume) => h(
             "bind-mounts",
-            "Use a volume of this project; another project's volume is admitted only by this \
-             service's node-policy grant, so ask the human admin.",
+            "Use a volume of this project, or ask the owner to list this one in the grant's \
+             `volumes`.",
         ),
         B::Fixed(F::UnownedVolume) => h(
             "bind-mounts",
-            "Let compose create the volume (drop `external` and `name`), or ask the human admin \
-             to grant it in this service's `volumes`.",
+            "Let compose create the volume (drop `external` and `name`), or ask the owner to \
+             list it in the grant's `volumes`.",
         ),
         B::Fixed(F::StaleContainer) => h(
             "compose-operations",
@@ -266,25 +279,31 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::NetworkDriver) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else use a plain bridge of this project or this service's grant `networks`.",
+            "Use a plain bridge, or ask the owner for the driver in `network_drivers` (a \
+             network this project defines) or the network in `networks` or `shared`.",
         ),
         B::Fixed(F::OtherProjectNetwork) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else use a network of this project or this service's grant `networks`.",
+            "Use a network of this project, or ask the owner to list this one in the grant's \
+             `networks` or the server's `shared` set.",
         ),
         B::Fixed(F::UnownedNetwork) => h(
             "capabilities",
-            "A shared network goes in the node's `compose.networks` (ask the human admin); \
-             else let compose create it (drop `external`) or grant it in `networks`.",
+            "Let compose create the network (drop `external`), or ask the owner to list it in \
+             the grant's `networks` or the `shared` set.",
         ),
-        // Not a policy refusal: the helper failed to inspect the path.
-        B::Fixed(F::Io) => None,
-        // Write-only floors: unreachable by construction, as `BindRule::parse`
-        // yields only refuse-everything floors (a `secrets/` refusal is
-        // `F::SecretDir`). Listed so the match stays wildcard-free.
-        B::Floor(FloorRule::SecretDir | FloorRule::SecretName) => None,
+        // Not bind rules: unreachable by construction, as `BindRule::parse`
+        // yields only the bind floors (a `secrets/` refusal is
+        // `F::SecretDir`, and a snapshot path is judged as any other).
+        // Listed so the match stays wildcard-free.
+        B::Floor(
+            FloorRule::SecretDir
+            | FloorRule::SecretName
+            | FloorRule::SecretContent
+            | FloorRule::SnapshotDir
+            | FloorRule::PseudoFs
+            | FloorRule::HelperIntegrity,
+        ) => None,
     }
 }
 
@@ -292,26 +311,27 @@ fn denied_hint(rule: &str) -> Option<Hint> {
     match rule {
         "secret_dir" => h(
             "secrets",
-            "Set secret values with `homelab_secret_set` and list them with \
-             `homelab_secret_list`; the file tools never read `secrets/`.",
+            "Manage secrets with `homelab_secret_set`, `homelab_secret_list` and \
+             `homelab_secret_delete`; the file tools never read or remove `secrets/`.",
         ),
         "secret_name" => h(
             "secrets",
-            "Leave key and credential files to the service; the file tools cannot read, \
+            "Leave credential stores to the service; the file tools cannot read, \
              overwrite or rename them.",
+        ),
+        "secret_content" => h(
+            "secrets",
+            "Leave private keys to the service; the file tools cannot read, overwrite or \
+             rename a file holding one, and remove it only without a read token.",
         ),
         "snapshot_dir" => h(
             "limits",
-            "Use the live path; reach a snapshot with the snapshot and rollback tools.",
+            "Use the live path: a snapshot directory is never written, and only an admin \
+             reads inside one; reach a snapshot with the snapshot and rollback tools.",
         ),
         "symlink" => h(
             "layout",
             "Name the symlink's target; the file tools never follow a symlink.",
-        ),
-        "validated_name" => h(
-            "editing-files",
-            "Write the content to that name with `homelab_file_write` instead of renaming onto \
-             it.",
         ),
         "unvalidated_compose" => h(
             "editing-files",
@@ -320,21 +340,84 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "root_itself" => h(
             "editing-files",
-            "Name a path inside the root; a policy root itself is only read or listed.",
+            "Name a path inside the root; a grant only reads or lists a policy root itself.",
         ),
         "redacted" => h(
             "secrets",
             "Edit a redacted file only with `homelab_file_edit` replacements that keep it valid \
              and leave masked values, their keys and aliases unchanged.",
         ),
+        "scrubbed_file" => h(
+            "secrets",
+            "Keep the secret value out of the file: store it with `homelab_secret_set` and \
+             deliver it with `homelab_secret_wire`.",
+        ),
         "docker_system" => h(
             "principles",
-            "Leave Docker's own state alone; use the compose and docker tools instead.",
+            "Leave Docker's own state alone: it is never written, and only an admin reads it; \
+             use the compose and docker tools instead.",
         ),
         "run_secrets" => h(
             "secrets",
             "Leave the host's `/run/secrets` alone; a project's secrets are in its `secrets/` \
              and set with `homelab_secret_set`.",
+        ),
+        "pseudo_fs" => h(
+            "limits",
+            "Leave `/proc`, `/sys` and `/dev` alone; the file tools never read or write them, \
+             for any caller.",
+        ),
+        "helper_integrity" => h(
+            "limits",
+            "Leave the helper's binary, policy, state and units alone: the config repo and \
+             `helper.update` change them, and no approval lifts this.",
+        ),
+        // Only a tenant (a grant token) is refused this.
+        "abs_path" => h(
+            "editing-files",
+            "Address the file by its service or root; an absolute path outside them is the \
+             owner's alone.",
+        ),
+        // Only a tenant (a grant token) is refused this: an admin is never
+        // confined to projects.
+        "tenant_scope" => h(
+            "refusals",
+            "Work only in the projects your grant names; another project needs a grant that \
+             covers it, which only the owner issues.",
+        ),
+        "lifecycle:healthcheck_required" => h(
+            "standards",
+            "Give each scaffold service a `healthcheck` (a command or an argv array), or \
+             `no_healthcheck` with the reason it has none.",
+        ),
+        "lifecycle:slug_taken" => h(
+            "lifecycle",
+            "Pick another slug: traefik does not declare that network, or another project \
+             joins it.",
+        ),
+        "lifecycle:project_exists" | "lifecycle:dataset_not_empty" => h(
+            "lifecycle",
+            "Pick another project name: a create never adopts a directory or dataset it did not \
+             make.",
+        ),
+        "lifecycle:file_differs" => h(
+            "lifecycle",
+            "Edit the existing file with the file tools; a create writes only a missing file.",
+        ),
+        "lifecycle:traefik_project" => h(
+            "lifecycle",
+            "Change the traefik project by hand; its routes are added or removed with \
+             `homelab_project_route`.",
+        ),
+        "lifecycle:destroy_blocked" => h(
+            "lifecycle",
+            "Clear each blocker in `data.blockers` (`release_holds` covers a hold), then run the \
+             teardown again.",
+        ),
+        "lifecycle:no_common_snapshot" => h(
+            "lifecycle",
+            "Let replication give source and replica a common snapshot, then run the rename \
+             again.",
         ),
         "block_paths" | "allow_paths" => h(
             "refusals",
@@ -350,6 +433,23 @@ fn denied_hint(rule: &str) -> Option<Hint> {
 /// any other error and for rules without a hint.
 pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
     match e {
+        // A tenant refused by the compose standards: one hint per rule of
+        // its findings.
+        HlError::Denied { data, .. }
+            if data.get("rule").and_then(Value::as_str) == Some(crate::standards::REFUSAL_RULE) =>
+        {
+            crate::standards::refusal_rules(data)
+                .into_iter()
+                .map(|r| {
+                    let h = standards_hint(r);
+                    RuleHint {
+                        rule: r.id().to_string(),
+                        usage_section: h.usage_section,
+                        text: h.text,
+                    }
+                })
+                .collect()
+        }
         HlError::Denied { data, .. } => data
             .get("rule")
             .and_then(Value::as_str)
@@ -375,6 +475,17 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
             out
         }
         HlError::Destroy(d) => d.helper_cause().map(hints_for).unwrap_or_default(),
+        // A node whose declared filesystem has no datasets (a project
+        // create on a node without ZFS, a dataset tool on a `directory`
+        // node).
+        HlError::Unsupported {
+            capability: crate::fs::capability::Capability::Datasets,
+            ..
+        } => vec![RuleHint {
+            rule: "unsupported:datasets".to_string(),
+            usage_section: "lifecycle",
+            text: NO_DATASETS_TEXT,
+        }],
         HlError::UnsupportedOperation { op, .. } if op == COMPOSE_BUILD_OP => vec![RuleHint {
             rule: COMPOSE_BUILD_OP.to_string(),
             usage_section: "compose-operations",
@@ -396,6 +507,9 @@ pub fn hints_for(e: &HlError) -> Vec<RuleHint> {
         _ => Vec::new(),
     }
 }
+
+const NO_DATASETS_TEXT: &str = "Use a node whose inventory `filesystem` has datasets (a \
+     project create needs `zfs`), or make the directory with `homelab_file_write` (`kind: dir`).";
 
 /// The op a helper that predates build options does not serve.
 const COMPOSE_BUILD_OP: &str = "compose.build";
@@ -426,6 +540,105 @@ pub fn note_for(e: &HlError) -> &'static str {
     }
 }
 
+/// The hint of a compose standards rule ([`crate::standards::Rule`]).
+/// Exhaustive: a new rule fails the build here until it has one. Only a
+/// tenant is refused a standards finding; the admin gets it as a warning,
+/// with the same fix.
+pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
+    use crate::standards::Rule as R;
+    let text = match rule {
+        R::PathsRelative => {
+            "Write every path absolute: `${PROJECT_BASE_PATH}/...` for binds, secrets and build contexts, a literal absolute path for env_file, include and extends."
+        }
+        R::PathsBaseVar => {
+            "Write a bind, secret or build-context source inside the project as `${PROJECT_BASE_PATH}/...`."
+        }
+        R::BasePathEnv => "Set `PROJECT_BASE_PATH=<project directory>` in the project's `.env`.",
+        R::NetworkName => "Name every network `net-*`: `net-<project>` or `net-<purpose>`.",
+        R::NetworkUnnamed => {
+            "Declare the project's own network with `name: net-<project>`, so compose does not prefix it."
+        }
+        R::NetworkDefault => {
+            "List each service's networks; no service relies on the implicit `default` network."
+        }
+        R::NetworkInternal => {
+            "Declare the project's own networks `internal: true`; egress comes only from the egress networks."
+        }
+        R::EgressOwner => {
+            "Declare an egress network `external: true`; only its configured owner project declares it."
+        }
+        R::GwPriority => {
+            "Give the attachment the `gw_priority` its network expects (the network's label, \
+             else -1 for a non-internal bridge), in the map form: `<network>:` then an \
+             indented `gw_priority: <value>`; recreate the container for a drift finding."
+        }
+        R::GwPriorityLabel => {
+            "Set the network's gw_priority label to an integer where the network is declared \
+             (its owner project), then recreate the network."
+        }
+        R::RpLabel => {
+            "Give every `traefik.enable=true` service the label `traefik.docker.network=net-rp-<slug>`."
+        }
+        R::RpJoin => {
+            "Join the routed service to its `net-rp-<slug>` and declare that network `external: true`."
+        }
+        R::RpUnrouted => "Join `net-rp-*` only from services with `traefik.enable=true`.",
+        R::RpSlug => "Keep a `net-rp-<slug>` slug to at most 16 characters.",
+        R::NetTraefik => {
+            "Do not add services to the legacy `net-traefik`; route through `net-rp-<slug>`."
+        }
+        R::ReservedNetwork => {
+            "Declare `net-rp-*`, `net-socket-proxy` and `net-traefik` `external: true`; the traefik project owns them."
+        }
+        R::AddressRange => {
+            "Pin subnets and addresses only inside the node's pinned range (never 172.x), or drop the pin."
+        }
+        R::AddressComment => {
+            "Put a comment on each pinned subnet or address naming what depends on it."
+        }
+        R::SocketMount => {
+            "Reach the docker API through the vetted socket proxy; no other image mounts `/var/run/docker.sock`."
+        }
+        R::SocketProxy => {
+            "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom` argument."
+        }
+        R::ImageDigest => {
+            "Use `:latest`, or a major tag where a major update can break it; never a digest."
+        }
+        R::ImagePin => {
+            "Use `:latest`, or keep the pin and say why on the `image:` line (`image: x:16 # <why>`)."
+        }
+        R::PortBind => {
+            "Publish each port on the node's LAN address (`- \"<lan_ip>:8080:80\"`), or say on the line why it listens on every interface."
+        }
+        R::PortBindAddress => {
+            "Bind the port to the node's LAN address (or loopback), or say on the line why it uses another one."
+        }
+        R::NoNewPrivileges => {
+            "Add `security_opt: [no-new-privileges:true]`; `:false` needs a comment on its line saying why."
+        }
+        R::CapAddReason => {
+            "Say on each `cap_add` line why the service needs it (`- NET_RAW # <why>`)."
+        }
+        R::CapAddDangerous => {
+            "Drop SYS_ADMIN, NET_ADMIN or SYS_PTRACE where a narrower capability or a device will do."
+        }
+        R::Privileged => {
+            "Drop `privileged: true` for the capabilities and devices the service needs; a tenant is refused it unless its baseline or grant holds it."
+        }
+        R::HealthcheckDisabled => {
+            "Give the service a real check (health endpoint or subcommand, else a listen check, else process liveness; a scratch image gets the busybox:musl probe mount); only a throwaway test endpoint opts out."
+        }
+        R::Healthcheck => {
+            "Give the service its own `healthcheck:` with a `test` (an image's HEALTHCHECK does not count), or `healthcheck: {disable: true}` with a comment saying why."
+        }
+    };
+    Hint {
+        usage_section: "standards",
+        text,
+    }
+}
+
 fn with_rule(refusal: Refusal, rule: &str) -> Option<RuleHint> {
     hint(refusal, rule).map(|h| RuleHint {
         rule: rule.to_string(),
@@ -439,20 +652,31 @@ mod tests {
     use super::*;
 
     /// `denied` rules with a hint: the floor ids, the guard's, and the
-    /// controller's own (`validated_name`, `redacted`).
+    /// controller's own (`redacted`).
     const DENIED_RULES: &[&str] = &[
+        "abs_path",
         "secret_dir",
         "secret_name",
+        "secret_content",
         "snapshot_dir",
         "symlink",
-        "validated_name",
         "unvalidated_compose",
         "root_itself",
         "redacted",
+        "scrubbed_file",
         "docker_system",
         "run_secrets",
         "block_paths",
         "allow_paths",
+        "tenant_scope",
+        "lifecycle:slug_taken",
+        "lifecycle:project_exists",
+        "lifecycle:dataset_not_empty",
+        "lifecycle:file_differs",
+        "lifecycle:traefik_project",
+        "lifecycle:destroy_blocked",
+        "lifecycle:no_common_snapshot",
+        "lifecycle:healthcheck_required",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each
@@ -460,14 +684,13 @@ mod tests {
     fn every_bind_rule() -> Vec<String> {
         let floors = FloorRule::ALL
             .iter()
-            .filter(|r| r.effect() == hlctrl_priv::floor::FloorEffect::Refuse)
+            .filter(|r| hlctrl_priv::proto::docker_ops::is_bind_floor(**r))
             .map(|r| BindRule::Floor(*r));
         FixedBindRule::ALL
             .iter()
             .filter(|r| **r != FixedBindRule::Io)
             .map(|r| BindRule::Fixed(*r))
             .chain(floors)
-            .chain([BindRule::ReadOnlyRequired("gpu".into())])
             .map(|r| r.id())
             .collect()
     }
@@ -478,11 +701,30 @@ mod tests {
             assert!(hint(Refusal::BindDenied, &rule).is_some(), "{rule}");
         }
         assert_eq!(hint(Refusal::BindDenied, FixedBindRule::Io.id()), None);
-        for rule in ["read_only_required:host-metrics", "read_only_required:x"] {
-            assert_eq!(
-                hint(Refusal::BindDenied, rule),
-                hint(Refusal::BindDenied, "read_only_required:gpu")
-            );
+    }
+
+    /// A rule that refuses only a tenant names a way to stay in the project
+    /// or the grant allowance field that admits the item; the rules every
+    /// caller shares do not send an admin to a grant.
+    #[test]
+    fn tenant_hints_name_the_grant_field_and_shared_ones_do_not() {
+        for rule in ["invalid_path", "secrets_interpolation"] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(!h.text.contains("grant"), "{rule}: {}", h.text);
+        }
+        for (rule, field) in [
+            ("not_allowed", "`binds`"),
+            ("capability:privileged", "`privileged`"),
+            ("capability:cap_add", "`cap_add`"),
+            ("unowned_network", "`networks`"),
+            ("other_project_volume", "`volumes`"),
+            ("floor:docker_system", "`bind_classes`"),
+            ("socket_proxy_write_not_allowed", "`socket_proxy: write`"),
+            ("volume_driver", "`volume_drivers`"),
+        ] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(h.text.contains(field), "{rule}: {}", h.text);
+            assert!(!h.text.contains("node policy"), "{rule}: {}", h.text);
         }
     }
 
@@ -519,8 +761,9 @@ mod tests {
             "nope",
             "floor:",
             "floor:nope",
+            "floor:snapshot_dir",
             "read_only_required",
-            "read_only_required:",
+            "read_only_required:gpu",
             "io",
         ] {
             assert_eq!(hint(Refusal::BindDenied, rule), None, "{rule:?}");

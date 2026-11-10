@@ -91,7 +91,7 @@ mod tests {
     use std::sync::Arc;
 
     use axum::Router;
-    use rmcp::model::{CallToolRequestParams, CallToolResult, Content};
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
     use rmcp::service::RequestContext;
     use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
     use serde_json::{Value, json};
@@ -111,12 +111,12 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, rmcp::ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
             let _held = self
                 .keep_alive
                 .map(|every| InFlight::start_every(context.peer.clone(), every));
             tokio::time::sleep(self.hold).await;
-            Ok(CallToolResult::success(vec![Content::text("done")]))
+            Ok(CallToolResult::success(vec![ContentBlock::text("done")]).into())
         }
     }
 

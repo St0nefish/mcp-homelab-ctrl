@@ -15,10 +15,12 @@ never on the host.
 
 ## Tool index
 
-54 tools: 19 base, 26 write, 9 admin. `*` marks
-`_meta["anthropic/requiresUserInteraction"]: true` by default (the fifteen
-tools in Conventions; a grant's `approval` map, or an allow rule's, can
-override it, §Routes and principals). Tier is `base` for reads, `write` for the rest, and `admin` for
+64 tools: 22 base, 33 write, 9 admin. `*` marks an `always` tool
+(§Conventions, *Approval*): the eighteen tools a grant is advertised
+`_meta["anthropic/requiresUserInteraction"]: true` for by default (a grant's
+`approval` map, or an allow rule's, can override it, §Routes and principals),
+and that an operator's call asks approval for, by the flag or by the server's
+gate, per session. Tier is `base` for reads, `write` for the rest, and `admin` for
 the administration tools. The two infra-issue tools are listed only when a
 Gitea repository is configured (§Configuration, *Infrastructure issues*);
 `homelab_report_status` only to a grant, and only with a state directory
@@ -44,8 +46,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status` |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -68,9 +70,9 @@ whether an `id` is given
 flag share a tool, since the flag is the tool's.
 
 **Former tool names.** These names are no longer tools; a call under one is
-an unknown tool. Data naming one is read as the tool that replaced it: a
-grant's `approval` key, whether in a new spec or a stored one, and a
-description-overrides key (§Description overrides). The table is
+an unknown tool. A grant's `approval` key naming one, whether in a new spec
+or a stored one, is read as the tool that replaced it; a description-overrides
+key naming one is refused (§Description overrides). The table is
 `ops::TOOL_ALIASES`. The tool that replaced a former one performs more ops
 than it did, so a former name never relaxes it: `required` under a former
 name carries across, but `not_required` applies only when the former names
@@ -126,25 +128,32 @@ and disagree resolve to `required`.
   session the server has ended gets `404` (the client then initializes a new one),
   including in the few seconds while the session's last responses drain; the server logs
   `request for an ended session` for it.
+- **Protocol version:** the server speaks the MCP revisions that have an
+  `initialize` handshake, 2024-11-05 through 2025-11-25
+  (`HomelabServer::supported_protocol_versions`), and no later one. Approvals are
+  bound to the MCP session and asked by server-initiated elicitation, and
+  2026-07-28 has neither. A 2026-07-28 client's `server/discover` probe, and any
+  request carrying 2026-07-28 `_meta`, is answered `-32022` (unsupported protocol
+  version, `data.supported` listing the revisions above). The client then
+  initializes a session, at 2025-11-25.
 - **Auth tiers** (see the auth model in DESIGN.md):
   - **base** — every call requires the base server auth header (on
     `/mcp/grant`, a grant token instead; §Routes and principals). All read
     tools.
   - **write** — same base auth, plus `require_reason` where the policy table
-    (§Configuration) sets it for that operation. Eleven write tools,
+    (§Configuration) sets it for that operation. Twelve write tools,
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-    `homelab_sanoid_set` and `homelab_sanoid_remove`, additionally carry
-    `_meta["anthropic/requiresUserInteraction"]: true`, which makes Claude
-    Code prompt for approval on every call — see the approval discussion in DESIGN.md for exactly
-    what that does and does not guarantee. Of the other tools, only the
-    admin tools `homelab_grant_create`, `homelab_grant_revoke`,
-    `homelab_grant_extend` and `homelab_grant_update` carry it. These are
-    defaults: the list served to a grant applies its `approval` map, and the
-    `approval` map of each allow rule, on top (§Routes and principals,
-    *Approval overrides*); the operator always gets the defaults.
+    `homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove`,
+    are `always` tools by default, and so are the admin tools
+    `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend`
+    and `homelab_grant_update` (§Conventions, *Approval*: what that means for
+    an operator, per session, and for a grant). A grant's list applies its
+    `approval` map, and the `approval` map of each allow rule, on top
+    (§Routes and principals, *Approval overrides*). `homelab_approve`
+    (§Approval) runs a call the server held for approval.
     `homelab_changelog_add` is write-tier too — it is a **git** write rather
     than an infra mutation, mutating a shared checkout and pushing — but
     carries no approval flag; its entries are append-only, git-tracked and
@@ -157,10 +166,381 @@ and disagree resolve to `required`.
     status report in the server's state database — carries no approval
     flag, and is served to grant principals only (§Grant status report).
   - **admin** — the grant and audit tools (§Administration tools). Listed
-    and callable only on `/mcp` by an operator whose OAuth access token
-    carries the scope `hlctrl:grants`, and only when `HOMELAB_MCP_STATE_DIR`
-    is set. The static token and the unauthenticated mode carry no scope, so
-    they can never use them. Never grantable.
+    and callable only on `/mcp` by an operator signed in with OAuth, whatever
+    its token's scopes, and only when `HOMELAB_MCP_STATE_DIR` is set. The
+    static token and the unauthenticated mode name no one, so they can never
+    use them. Never grantable. The mutating ones (`homelab_grant_create`,
+    `_revoke`, `_extend`, `_update`) are `always` tools (*Approval*).
+- **Approval:** the server decides, per call, whether an operator's call
+  needs the user's approval, and asks through the session's *gate*. Grant
+  principals (tenants) are never asked: their calls are confined by their
+  rules and the node's helper, and their tool list carries the per-grant
+  approval flags only.
+  - **Which calls.** Each tool has a mode (`server.yaml` `approval.tools`,
+    §Configuration, over the compiled-in table): `always` asks on every call
+    (the eighteen tools marked `*`); `dynamic` asks when a trigger fires
+    (`homelab_compose`, `homelab_compose_run`, `homelab_docker_exec`,
+    `homelab_file_write`, `homelab_file_edit`, `homelab_file_attrs`,
+    `homelab_file_rename`, `homelab_secret_generate`, `homelab_secret_copy`,
+    `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`); `never` never asks (every
+    other tool). The
+    triggers in force:
+    `exec_privileged`: `homelab_docker_exec` into a container the node's
+    helper judges privileged (`docker.container_inspect`'s `privileged`)
+    asks, and so does `homelab_compose_run` of a service whose rendered
+    items (baseline or not) make it privileged by the same judgement
+    (`hlctrl_priv::privilege`: `privileged`, a host `pid` or network, a
+    root-equivalent capability, a host device or device cgroup rule, a mount of
+    the daemon socket or a socket proxy, a writable bind of a host system
+    directory). `self_target`: a call on the
+    server's own compose project asks (§Configuration, *Self identity*,
+    which also lists what stays refused). `root_itself`:
+    `homelab_file_attrs` on a policy root itself asks. `write_unlisted_path`:
+    a file tool's write, edit, attrs, remove, directory create or remove, or
+    rename of a path no `fs.allow_paths` entry covers, by any address (an
+    absolute path outside every policy root, §File tools, *Addressing*, or a
+    path in a root the entries leave out, such as a `projects: false` data
+    root), asks, once per call for every such path (reason kind
+    `write_unlisted_path`, one per path; target `{node, paths}`); a read or
+    listing never does, and a write under an `allow_paths` entry never does.
+    `write_unlisted_dataset`: an admin's `homelab_dataset_create` of a dataset
+    no `fs.allow_datasets` entry covers asks (reason kind
+    `write_unlisted_dataset`, naming the dataset; target `{node, dataset}`);
+    the helper admits it, held to `block_datasets` and the floor. The other
+    dataset mutations are `always` tools. `secret_delete`: every `homelab_secret_delete` asks
+    (reason kind `secret_delete`, naming the project and the secret, with
+    `(key K)` for one key; target `{node, project, name, key?}`): the value is
+    gone once deleted, and only the `pre-` snapshot brings it back. `dataset_props`:
+    an admin's `homelab_dataset_create` that gives a property a tenant could not
+    set (a reserved `dredge:` property, an admin-only native property such as
+    `readonly`, `canmount` or `copies`, a `sharenfs` only the owner's grammar
+    admits) asks (reason kind `dataset_props`, naming the dataset and each such
+    property as `name=value`; target `{node, dataset, mountpoint?, props}`); a
+    create of ordinary properties, a strict `sharenfs` included, never asks. The
+    compose-content triggers (`new_network`,
+    `new_bind`, `elevated`, `other`) are *Content approval*, below.
+  - **One call, one prompt.** A call gathers every reason it needs (the
+    tool's `always` mode, `self_target`, `exec_privileged`,
+    `write_unlisted_path`, `write_unlisted_dataset`, `root_itself`,
+    `secret_delete`, `dataset_props`, a
+    render's new items) before it asks, and asks once, the summary listing all of them,
+    before it changes anything: at the end of its target resolution, or, for
+    a compose-file write (a `homelab_secret_wire` included) and a compose op,
+    with the dry run's items (a write that renders nothing asks at the same
+    point, before the lock). An approval covers exactly the reasons and items
+    it listed: every listed item is recorded in the baseline (*Content
+    approval*), and a reason it did not list is asked, never let through.
+    Each side of `homelab_secret_copy`, and each path of
+    `homelab_file_rename`, is part of the one request.
+  - **Content approval.** Before an operator's `homelab_file_write`,
+    `homelab_file_edit` or `homelab_secret_wire` of one of the project's
+    compose files, and before `homelab_compose` `up` and `rebuild` and
+    `homelab_compose_run` (not `start` or `restart`, which deploy nothing
+    new), the server dry-runs the render with the node's
+    helper (`compose.config`: the candidate in place of the file, or the
+    project as it stands; every profile enabled; the server's `shared` set
+    for the node as `report_shared`). Of the render's items nothing admits
+    yet (status `new`: not in the project's baseline, not in `shared`), the
+    triggers pick what asks: `new_network` (`unshared`, default: a network
+    `shared` does not name; `any`: also a shared one; `never`), `new_bind`
+    (`outside_project`, default: a bind source outside the project
+    directory; `any`; `never`), `elevated` (`ask`: an item the helper marks
+    `elevated`, whatever its kind) and `other` (`ask`: every other new
+    item). If any fires, the call asks once, its summary listing exactly
+    those items (each quoted and escaped, an item several services carry
+    once). Only the items of the services the call deploys and the
+    project's count: for `homelab_compose_run` the run's service; for an
+    `up` or `rebuild` naming `services`, those and every service they depend
+    on; for one naming none, every service. The helper's run records the
+    same services' items (a one-shot records none of its own). Approved, the call runs and then sends the items to
+    `compose.baseline_add`, so the same items do not ask again (an
+    operator's dry run reads the baseline without the tenant's definition
+    pin, so an env var or a build on a service with an established elevated
+    item asks nothing either); the response's `baseline` says what that did (`{"added": n, "created":
+    bool}`, or `{"error": <envelope>}`: the call itself succeeded and is not
+    failed by it). It is absent when nothing was asked. Declined or
+    cancelled, nothing runs (`approval_declined`); a dry run that cannot
+    render is the call's error (`validation_failed`). A write renders its
+    candidate again under the project lock: a new item there that was not
+    let through is `approval_stale` and nothing is written. An op's run has
+    no such check: a compose change landing between the dry run and the run
+    is deployed unasked. A write to a file compose reads that is not one of
+    the project's compose files (the root `.env`, an `env_file`, an
+    `include` or `extends` source) and a `homelab_file_rename` onto a
+    compose file are not dry-run; the next `up` asks about what they
+    changed. On the server's own project the `self_target` reason and the
+    new items are asked together, and the items are recorded. A tenant is never asked: its compose-file
+    write is refused when the render's `refusals` are non-empty, as the
+    helper's own `bind_denied` (`error: "helper"`, `kind: "bind_denied"`,
+    `data.violations[]` each with its `item`, and a hint naming the grant
+    allowance field that admits it), and its compose ops are refused the
+    same way by the helper's run. A helper too old to serve `compose.config`
+    fails the gated call `unsupported_operation`.
+  - **Compose standards.** With `server.yaml` `standards.enabled: true`
+    (`hlctrl_core::standards`; rules and examples in `homelab_usage` section
+    `standards`), the same render is checked against the homelab compose
+    standards on `homelab_file_write`, `homelab_file_edit` and
+    `homelab_secret_wire` of a compose file and on `homelab_compose` `up` and
+    `rebuild`. The render comes from `compose.config` with the caller's role;
+    the helper reports the raw compose files (each with its
+    `${PROJECT_BASE_PATH}`) and the render (`ConfigReport.standards`). Each
+    finding is `{ "rule", "severity" ("error" | "warning"), "kind" ("file" |
+    "drift"), "service"?, "file"?, "line"?, "quote"?, "message", "fix",
+    "excepted"? }`; `rule` is a stable `standards:<name>` id; `excepted` is
+    the reason of the `standards.exceptions` entry that covers it (it never
+    refuses). A `standards:gw_priority` or `standards:gw_priority_label`
+    finding also carries `network`, `expected`?, `source` (`label` |
+    `derived`), `actual`? (what the file sets, or the live endpoint for
+    `drift`), `container`? (`drift` only) and `yaml`? (the exact line to add
+    under the attachment, indented, or the service's `networks:` block
+    converted from the list form to the map form). The expected value is the
+    network's label (`standards.gw_priority_label`), read from the live
+    network (`ConfigReport.standards.networks`) or, for a network that does
+    not exist yet, from its declaration (this project's, or its owner
+    project's render, read by the server as the admin); else `-1` derived
+    for a non-internal bridge; internal and non-bridge networks are not
+    checked. `drift` findings come only from `homelab_compose_standards` and
+    never refuse. A `standards:healthcheck` finding may carry `suggestion`:
+    the image's own HEALTHCHECK (`docker.image_inspect`'s `healthcheck`,
+    reported per image in `ConfigReport.standards.image_healthchecks`) as the
+    service's `healthcheck:` block to add; it is absent when the node lacks
+    the image or the image has none. Without one, a `standards:healthcheck`
+    or `standards:healthcheck_disabled` suggestion is a check built from
+    what the image's files hold (`ConfigReport.standards.image_tools`:
+    `{shell, curl, wget, busybox}` per image, read by the helper from the
+    image's overlay2 layers, existence only; an image left out is not
+    known and gets no suggestion): curl, wget or busybox wget against
+    `http://127.0.0.1:<port>/<path>`, a shell's `/proc/net/tcp` listen
+    check, or for a scratch-like image the `busybox:musl` image-mount
+    probe. `standards:port_bind_address` compares
+    a published port's address with the node's inventory `lan_ip`; without
+    one it is not checked. Line comments (several rules' "with a comment")
+    are read from the raw file: the item's own line or a comment-only line
+    directly above, an anchored item's where the anchor is written. Per
+    caller: a **grant** is refused when a finding of severity `error` is not
+    excepted: `denied` with `data.rule: "standards"`, `data.node`,
+    `data.project` and `data.findings`, a hint per rule, and nothing written
+    or run (a write is checked again under the lock). An **operator** is
+    never refused: the response carries `standards`: `{ "checked",
+    "findings", "summary" }` (a one-line count), and when the call asks for
+    approval anyway its summary shows the findings (the first eight, under
+    *Compose standards*); they never make a call ask. `checked: false` means
+    the node's helper does not report the sources yet (nothing was checked,
+    nothing refused). The checks are off, and `standards` absent, without
+    the section.
+  - **Which gate.** Chosen per session, in this order:
+    `approval.gate.clients[<OAuth client_id>]` (the client of the verified
+    access token) for an OAuth operator, or `approval.gate.static_token` for
+    the static token, then `approval.gate.default` unless `auto`, then
+    `auto`: `elicitation` when the client declared form elicitation at
+    `initialize`, else `approve_tool` when its self-declared
+    `clientInfo.name` is in `approval.gate.honours_flag` (default
+    `[claude-code]`), else `link`. The unauthenticated mode has neither key;
+    the static token has no `client_id`, so `clients` never applies to it.
+  - **Per-call choice (D20).** When `auto` picks `elicitation` for a client
+    whose `clientInfo.name` is in `honours_flag` (interactive Claude Code),
+    the session can use both `elicitation` and `approve_tool`, and each ask
+    chooses: `elicitation` when the whole summary fits the client's dialog,
+    at most `approval.gate.elicitation_max_lines` lines (default 3) and no
+    line wider than 76 columns (a non-ASCII character counted as two);
+    otherwise `approve_tool`. Claude Code's elicitation dialog shows only
+    the first three lines of the message, each cut at the terminal width,
+    with no way to expand it, while the `homelab_approve` prompt shows the
+    whole summary: a summary whose detail the dialog would hide is never
+    elicited. The approval summaries the server builds run to more than
+    three lines, so under the default every such ask is an
+    `approval_required`. Such a session lists `homelab_approve`. A call
+    still asks once, through one gate. A gate set by `clients`,
+    `static_token` or `default` is never changed per call, and `auto`'s
+    elicitation for a client outside `honours_flag` (no `approve_tool` to
+    fall back to) stays elicitation.
+  - **`none`:** no gate, for trusted automation whose approval happens
+    upstream, such as agent-sandbox's `dbm`, which mints devbox grants
+    (`homelab_grant_create`, `_update`, `_revoke`, `_show`, `_schema`,
+    `_validate`) once a human approved the devbox's creation and declares no
+    elicitation. Only an authenticated identity selects it:
+    `approval.gate.clients.<client_id>: none` or `approval.gate.static_token:
+    none`. `approval.gate.default: none` refuses the whole file, a grant
+    never has it, and the self-declared `clientInfo.name` can never select
+    it. In a `none` session no call asks, for any reason (an `always` tool,
+    a trigger, new compose items): it runs, with an audit row (op
+    `approval`, decision allow, reason `approved_upstream (client_id <id>)`
+    or `approved_upstream (static_token)`, target `gate: none`,
+    `client_id` and the reasons it would have asked about) and no
+    `approval_warning`. New compose items it ran with are recorded in the
+    project's baseline as approved. The session lists no
+    `homelab_approve` and no tool with `requiresUserInteraction`. For dbm,
+    with the client id its client-credentials token carries:
+
+    ```yaml
+    approval:
+      gate:
+        clients:
+          agent-sandbox-dbm: none    # dbm's OAuth client_id
+    ```
+
+  - **`elicitation`:** the call sends one form elicitation, the server's
+    summary as its message and one required boolean `approve`, and waits up
+    to `pending_ttl` for the answer. Only `accept` with `approve: true` runs
+    the call; anything else is `approval_declined`, final. Claude Code
+    interactive shows the dialog and waits; headless Claude Code declares
+    elicitation but cancels it at once, and denies a flagged call before it
+    reaches the server, so neither `elicitation` nor `approve_tool` can ask
+    in a headless session: a headless operator client is trusted automation,
+    mapped to `none` by its client id (*`none`*, above), or meets *No usable gate*.
+  - **`approve_tool`:** the call answers `approval_required` with
+    `data.approval_id` and `data.summary` and is held, bound to the caller
+    and the MCP session, for `pending_ttl`, used once. `homelab_approve`
+    (§Approval), which carries `requiresUserInteraction` and is listed only in
+    these sessions and the per-call ones, runs it when given the summary
+    byte for byte. A summary that differs is `approval_mismatch` with the
+    stored summary in its `data`, and the call stays held for two such
+    answers; the third discards it (`approval_stale`).
+  - **`link`:** the approval page is not served by this server yet, so a
+    `link` session has no usable gate; nor has a `link` session without an
+    OAuth subject (the static token, the unauthenticated mode).
+  - **No usable gate.** `approval.gate.unavailable` (§Configuration) decides
+    a call that needs approval in a session with no usable gate, by why it
+    asks: `always` decides a call whose reasons include its tool's `always`
+    mode, `dynamic` one that asks only because a trigger fired. Under
+    `allow` the call runs unasked; its audit row (op `approval`, decision
+    allow, reason `no_gate_available (<why>)`, `<why>` `link_unavailable` or
+    `no_subject`) lists the reasons it would have asked about, and the
+    result carries `approval_warning`, a short text saying the owner was not
+    asked and naming the key that let it run
+    (`approval.gate.unavailable.dynamic` or `.always`). Under `refuse` the
+    call is `approval_unavailable`, with `config` naming the gate setting to
+    change and the message naming the `unavailable` key, and nothing runs.
+    The defaults are `dynamic: allow` and `always: refuse`: a trigger's call
+    runs warned, while an `always` tool (`homelab_dataset_destroy`,
+    `homelab_dataset_rollback`, `homelab_snapshot_destroy`,
+    `homelab_grant_create`, `homelab_helper_update` and the rest) is refused
+    rather than run unasked. Static-token and unauthenticated operators
+    follow the same rule.
+  - **The flag on `always` tools.** An `always` tool carries
+    `requiresUserInteraction`, and the server does not gate it, when the
+    session's gate is `approve_tool`, or is `elicitation` chosen by `auto`
+    for a client whose `clientInfo.name` is in `honours_flag` (interactive
+    Claude Code): the client asks on the flag, and a server prompt would ask
+    twice. In every other session the flag is not advertised and the server
+    gates the call before it runs. A tool whose call can find a reason of
+    its own (`homelab_compose`, `homelab_compose_remove`,
+    `homelab_compose_run`, `homelab_docker_exec`, the file tools that
+    change, `homelab_secret_set`, `homelab_secret_generate`,
+    `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`,
+    `homelab_dataset_create`, ZFS and btrfs alike) never carries the flag, in any session: the
+    server asks for its `always` reason together with the others, so the
+    client's flag prompt never comes on top of the server's. Whether a tool
+    is flagged depends only on the tool and the session, never on the call,
+    so `tools/list` stays what the session's calls do. The tool list therefore differs per
+    session; a reload of `server.yaml` that changes `approval` sends every
+    operator session `notifications/tools/list_changed`.
+  - **Summary.** Built by the server from what the call resolved to (an
+    `always` tool: its arguments as given; a gated handler: its resolved
+    target), never from the agent's prose (its `reason` is shown last, as
+    the agent's). Plain text, no markdown: Claude Code renders neither the
+    elicitation message nor a tool input as markdown. The elicitation dialog
+    shows only the first three lines, each cut at the terminal width; the
+    `homelab_approve` prompt shows the whole text, wrapped and scrollable.
+    So:
+    1. line 1, the headline: what happens, to what, on which node;
+    2. line 2, `Why it asks:` and each reason in a few words;
+    3. line 3, when there is one, the gist: the diff's size, the elevated
+       compose items, the command, the owner, group and mode a file write
+       sets, the properties, the grant's rules or rule changes;
+    then a blank line and the details: `Reasons:` (one bullet each, in
+    full), the target as `key: value` lines, and per kind `Command:` (an
+    exec or one-shot argv as one shell-quoted line), `Owner, group and mode
+    it sets:` (a `homelab_file_write` given `owner`, `group` or `mode`,
+    whenever its approval asks: a `$ chown <owner>:<group>` line, or `chown
+    <owner>` / `chown :<group>`, and a `$ chmod <mode>` line, each only for
+    what the write sets; the same commands are in the gist line, and the
+    target's `attrs` key `{owner?, group?, mode?}` is covered by the
+    approval's digest), `Properties:`
+    (`name=value`, as written), `Rules:` and `Approval overrides:`
+    (`homelab_grant_create`: one bullet per rule, its ops, target and
+    allowance), `Rule changes (stored spec -> new spec):`
+    (`homelab_grant_update`: `+` and `-` per target's ops, `~` per approval
+    or allowance change, computed from the stored spec as the update
+    would write it, so a spec changed since is `approval_stale` on replay,
+    and an update the handler would refuse is refused before anything is
+    asked), `New compose items` (grouped per service, elevated ones
+    marked `[ELEVATED: …]`), `Diff (+A -R):` (a file write or edit, a
+    `homelab_secret_wire` included: the unified diff against the file as
+    the write found it, raw lines with three of context; for a redacted
+    file the masked diff, or a plain statement that it cannot be shown) and
+    the tool. Secret tools show names, keys and `op://` references, never
+    values. Every value from a caller or a node has its control, bidi and
+    zero-width characters escaped (a diff line by line); a value that is
+    empty, padded, holds a backslash or a character the escape changes is
+    shown JSON-quoted. The same request always builds the same text, which
+    `homelab_approve` compares byte for byte.
+
+    An approval covers exactly what the summary showed:
+    - New compose items are listed elevated first, the section at most
+      2560 bytes and each line at most 256. One that does not fit is left
+      out of the request, counted in a closing line ("… and N more new
+      item(s)") and not approved: the server records it in no baseline,
+      so a later file write asks about it again. When an elevated item
+      would be left out, the call is `approval_unavailable` with `reason`
+      `too_many_items` and nothing runs: split the change. So an item
+      behind "N more" is never elevated. An admin `up` or `rebuild` that
+      runs still records it: the helper's admin run records every item of
+      the services it deploys (all of them for an `up` naming none), shown
+      or not.
+    - Everything else but the diff (the target, the command, grant rules
+      and rule changes) is shown whole, a long value wrapped onto
+      continuation lines. A summary that would pass 6 KiB without its diff
+      is `approval_unavailable` with `reason` `too_large_to_show`.
+    - A diff is shown up to 40 lines and 2560 bytes (a line over 256 bytes
+      is cut short). Past that, a closing line says how many lines are not
+      shown, how large the change is in all, and that approving approves
+      all of it. The approval's digest covers the whole diff, so a replay
+      that would write anything else is `approval_stale`.
+
+    An example: a compose-file edit that adds an elevated item, as
+    `homelab_approve` shows it (the elicitation dialog shows lines 1 to 3):
+
+    ```text
+    Edit /tank/apps/web/compose.yaml of web on box1
+    Why it asks: new compose content (3 items, 1 elevated)
+    change +4 -1 lines · ELEVATED: privileged (web)
+
+    Reasons:
+      - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+    Target (as the server resolved it):
+      node: box1
+      project: web
+      path: /tank/apps/web/compose.yaml
+    New compose items (nothing established them yet):
+      service web:
+        - privileged  [ELEVATED: root-equivalent on the node]
+        - bind source=/srv/media rw=true
+        - network name=proxy
+    Diff (+4 -1):
+      --- /tank/apps/web/compose.yaml
+      +++ /tank/apps/web/compose.yaml
+      @@ -1,7 +1,10 @@
+       services:
+         web:
+      -    image: nginx:1.25
+      +    image: nginx:1.27
+      +    privileged: true
+           volumes:
+             - ./conf:/etc/nginx/conf.d:ro
+      +      - /srv/media:/media
+           networks:
+             - default
+      +      - proxy
+    Tool: homelab_file_edit (file.edit)
+    ```
+
+  - **Audit.** Every approval asked, approved, declined, expired, mismatched,
+    stale, unavailable, let through with no usable gate
+    (`no_gate_available`) or run under the `none` gate (`approved_upstream`) is an audit row of its own (op `approval`, target
+    `{approval_id?, gate, tool, op, digest, reasons}`), beside the call's own
+    row. Without a state directory they are only logged. Held calls live in
+    memory: a restart loses them.
 - **Server instructions:** `initialize` carries a short orientation: a service
   is a compose project name, to read `homelab_usage` before writing a compose
   file and after a bind or path refusal, the `homelab_which` → `homelab_file_read` →
@@ -168,21 +548,22 @@ and disagree resolve to `required`.
   `pre-` snapshot on file writes (the snapshot when one can be taken: the
   response's `snapshot` is null otherwise; a compose operation takes the lock
   but no snapshot), that a `reason` passed to a tool is recorded in the
-  changelog so `homelab_changelog_add` is for changes no tool made, that approval is a
-  client-side flag with no server-side gate, and preflight before destroy.
+  changelog so `homelab_changelog_add` is for changes no tool made, that a call
+  needing approval asks the user or answers `approval_required` for
+  `homelab_approve`, and preflight before destroy.
   Deployments can override it (§Description overrides).
 - **The `node` parameter** of the service-targeting tools disambiguates a
   service that exists on more than one node; it is needed only then.
 - **`changelog` (opt-out of the automatic entry).** The file tools that change
   something (`homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`,
   `homelab_file_remove`, `homelab_file_rename`, `homelab_secret_set`,
-  `homelab_secret_generate`, `homelab_secret_copy`) and the compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
+  `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`) and the compose tools (`homelab_compose`, `homelab_compose_remove`) take an optional
   boolean `changelog`, default `true`. `false` writes no changelog entry for the
   call, whatever its `reason`, and the response's `changelog` is
   `{"logged": false, "reason": "suppressed"}`: for a change too small to record
   (a comment, a doc line) or one the caller records itself, once, with
   `homelab_changelog_add`. It changes nothing else: a `reason` the policy
-  requires (`up`, `down`) is still required (`reason_required`), and a given
+  requires (an op `server.yaml` opts in) is still required (`reason_required`), and a given
   `reason` still names the lock holder and the audit record. `changelog: false`
   is an operator's alone: a grant principal's call to one of these tools
   carrying it is refused `invalid_input` before anything runs (and audited as
@@ -303,16 +684,60 @@ and disagree resolve to `required`.
     `holders_known` (false when the helper could not read the holders, then
     with `holders_error`), and `reason: "keys_grew"` when the keys an op
     needed kept growing while they were being locked.
-  - `self_target` — the service resolves to the MCP server's own compose project
-    (`homelab_compose` / `homelab_compose_remove`),
-    or to a container of it
-    (`homelab_docker_exec`), or matches it (`homelab_compose_run`,
-    `homelab_secret_generate`, `homelab_secret_set`, either service of
-    `homelab_secret_copy`), or a file tool's resolved path lies in it (every
-    mutating file op; a read only inside its `secrets/`; *Self identity*).
+  - `self_target` — the call acts on the MCP server's own compose project
+    (*Self identity*): for a tenant, any guarded call on it; for an admin, a
+    lifecycle verb touching the server's own service (or any lifecycle verb
+    on the project while `HLCTRL_MCP_SELF_SERVICE` is unset); for both, a
+    read inside its `secrets/` and a file change whose project cannot be
+    ruled out as the server's own. An admin's other calls on it ask for
+    approval instead.
     Refused before any `compose.run`, `docker.exec`, `compose.oneshot`,
-    `secret.generate`, `secret.set`, `secret.copy` or file change is sent; for compose, `message` names the supported path (a published
+    `secret.generate`, `secret.set`, `secret.copy`, `secret.delete`, `secret.wire` or file change is sent; for compose, `message` names the supported path (a published
     release, or the `hlctrl` CLI from a workstation).
+  - `approval_required` (+`data`: `approval_id`, `summary`, `gate`) — an
+    operator's call needs the user's approval and the session's gate is
+    `approve_tool` (§Conventions, *Approval*). Nothing ran; the call is held.
+    Call `homelab_approve` with `data.approval_id` and `data.summary` exactly
+    as given.
+  - `approval_declined` (+`gate`, `answer`) — the user did not approve:
+    `answer` is `declined`, `cancelled`, `no_content` (accepted without the
+    field), `not_approved` (the field false), `timeout` (no answer within
+    `pending_ttl`) or `failed` (the request could not be sent). Final: no
+    other gate is tried. Nothing ran.
+  - `approval_mismatch` (+`data` for a differing summary) —
+    `homelab_approve` named a held call it may not run: the summary differs
+    from the server's by any byte, or the call was held for another caller
+    or MCP session. The held call stays held. When the caller and session
+    are the ones the call was held for and only the summary differs,
+    `data` carries `approval_id`, `summary` (the stored text, byte for
+    byte) and `mismatches_left`: retry `homelab_approve` with `data.summary`
+    exactly. The call stays held for two summary mismatches; the third
+    discards it and answers `approval_stale`, and nothing ran. An altered
+    summary is never accepted. A mismatch of caller or session carries no
+    `data` and does not count. Handing the text back shows the owner
+    nothing new: the owner approves on the `homelab_approve` call's own
+    prompt, which shows the summary the agent sent, and the server runs the
+    call only when that is the stored text.
+  - `approval_expired` — no call is held under that `approval_id`: it
+    expired (`pending_ttl`), was already run, or the server restarted. Redo
+    the call.
+  - `approval_stale` — the held call, replayed, no longer asks what was
+    approved (what it resolves to changed), or `homelab_approve` was given
+    a differing summary a third time and the held call was discarded.
+    Nothing ran; redo the call.
+  - `approval_unavailable` (+`reason`, `config`) — the call needs approval
+    and could not be asked: `reason` is `link_unavailable` (the session's
+    gate is `link`, which this server does not serve yet) or `no_subject`
+    (`link` without an OAuth subject), both only where the
+    `approval.gate.unavailable` key for the call is `refuse` (`always` by
+    default); `too_many_items` (the summary cannot show every new compose item
+    and an elevated one would be left out: split the change);
+    `too_large_to_show` (the summary, its diff aside, would pass 6 KiB: a
+    target, command or grant rule set too large to show whole; split the
+    change); `no_session` (no MCP session to ask
+    in) or `too_many_pending` (64 calls already held for this caller);
+    `config` names the `server.yaml` setting that changes the answer.
+    Nothing ran.
   - `forbidden_by_grant` (+`op`) — the caller is a grant (on `/mcp/grant`)
     and may not perform `op` on what the call named. The envelope is exactly
     `{"error": "forbidden_by_grant", "op", "message": "the grant does not
@@ -358,11 +783,27 @@ and disagree resolve to `required`.
     `allow_paths`, `symlink`) and its `data` (e.g. `target`). The server's
     own refusals name a `rule` too where one applies, with the helper's id
     for it: `secret_dir`, `secret_name` and `snapshot_dir` (the secret-read
-    floor), `symlink` (a target that is a symbolic link), `validated_name`
-    (a rename onto a compose or env file name) and `redacted` (a write to a
-    redacted file that would overwrite it whole or disturb a masked value).
-    A mutation of a path no `allow_paths` entry allows is refused this way
-    too — writes are default-deny.
+    floor; `snapshot_dir` refuses every write and a tenant's read, never an
+    admin's read), `secret_content` (the helper's: a file holding a PEM private-key
+    block, judged on its bytes), `symlink` (a target that is a symbolic link), `redacted` (a write to a
+    redacted file that would overwrite it whole or disturb a masked value) and
+    `scrubbed_file` (a write, edit or secret wiring of a file whose read the node
+    scrubbed of a secret value: the content it would be computed from holds
+    `<redacted>` where the file holds the secret; its hint points at
+    `homelab_secret_wire`).
+    `tenant_scope` is the helper's refusal of a grant token (tenant) outside
+    its projects: the project of a compose operation or a secret op (both
+    ends of a copy), or the compose project label of the container of an
+    exec, logs read or container inspect. An operator session (admin) is
+    never refused it.
+    A grant's mutation beneath a policy root that no `allow_paths` entry
+    allows is refused this way too (rule `allow_paths`): for a tenant, writes
+    are default-deny within the roots. An operator's mutation needs no
+    `allow_paths` entry, beneath a root or outside them: a file tool's asks
+    approval instead (`write_unlisted_path`), and `block_paths` and the floors
+    still refuse it. `homelab_secret_wire` and the secret tools ask no such
+    approval, so their writes keep the `allow_paths` entry required, for an
+    operator too.
   - `stale_read` (+`expected`, `actual`) — the `read_sha256` supplied with an
     edit or overwrite does not match the file's current content, or the file
     changed between that check and the write (the helper's compare-and-swap,
@@ -441,6 +882,12 @@ and disagree resolve to `required`.
   - `loki_unavailable` — the call needs Loki and none is configured (no
     `loki.url` in `server.yaml`, §Loki); nothing was asked of any node or of
     Loki.
+  - `scrub_unavailable` (+`node`, `cause`) — lines read from Loki could not be
+    scrubbed of the node's secret values by its helper (`secret.scrub`), so
+    none are returned. `cause` is the underlying error's body (`unreachable`
+    for a node that is down, `denied` with rule `tenant_scope` for a grant's
+    host-journal read, which would need the node-wide set, `limit_exceeded`
+    for a set past 4 MiB or a line past 1 MiB).
   - `unsupported_operation` (+`node`, `op`) — the node's privileged helper
     (`hlctrl-priv`) does not serve the operation `op`. It carries a `hints`
     entry (rule `op`) saying to update the helper (`homelab_helper_update`,
@@ -458,8 +905,43 @@ and disagree resolve to `required`.
     its kind-specific fields. `kind` `helper_unavailable` means the helper is
     not installed or not listening on that node (never `unreachable`). A helper
     that dies after taking a request is `unreachable` with `outcome_unknown`.
-    Other kinds seen here: `bind_denied` (`data.violations`: a compose
-    project mounts a host path the node's bind policy does not allow),
+    Other kinds seen here: `bind_denied` (`data.violations`: the helper's
+    compose check refused the project for the caller's role; each violation
+    is `{service?, kind, path, rule, item?, written?, detail?}`, `item` being,
+    on a tenant's refusal of an out-of-scope item, that item tagged by `kind`
+    (`bind`, `cap`, `network`, `volume`, ...), so the refusal can name the
+    grant allowance field that would admit it). A path compose reads before it
+    renders (`env_file`, `label_file`, `include`, `extends`) written with
+    variables is resolved from the project's own `.env` (an `include`d file:
+    the including file's values first, then its own env file) and judged as if
+    written so: `path` is the resolved path and `written` the path as written,
+    and `message` shows both (`env_file ${PROJECT_BASE_PATH}/x.env ->
+    /pool/apps/other/x.env (floor:other_project)`). One the helper cannot
+    resolve (an unset variable, a form other than `${VAR}`, `$VAR`,
+    `${VAR:-default}`, `${VAR-default}` and `$$`, a variable compose takes from
+    its own environment, a value that is not plain) keeps `path` as written,
+    is rule `interpolated`, and `detail` says why, shown in `message` beside
+    the rule (`env_file ${PROJECT_BASE_PATH}/x.env (interpolated:
+    PROJECT_BASE_PATH unset)`). The same `written` and `detail` appear on
+    `compose.config`'s `host_paths` entries. The check is the helper's,
+    compiled in and decided by the caller's role. An operator session or the
+    CLI (admin) is refused only `invalid_path`, `io`, `secrets_interpolation`
+    (interpolation from another directory's `secrets/`; the project's own is
+    admitted, `secrets_source`, its values scrubbed from every output)
+    and a `network_mode: service:` chain that names no service or loops;
+    everything else it is admitted. A grant token (tenant) is refused
+    `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
+    `socket_proxy_unverified` whatever its allowance holds, and every other
+    rule unless its allowance admits the item or the project's baseline (what
+    an admin run recorded, or the running containers seeded, elevated items
+    excepted) holds it; a writable mount over a file compose reads
+    (`floor:project_file`, `writable_contains_compose_file`) whatever it
+    holds. In the helper's
+    verdict report (`compose.config`'s `host_paths`), an admitted out-of-scope
+    entry's rule is `admin` for an admin, and `allowance:<field>` or
+    `baseline` for a tenant.
+    The rules and their fixes per role are `homelab_usage` sections
+    `bind-mounts` and `capabilities`;
     `conflict` (`data.reason`), `unavailable` (`data.feature`: zfs, btrfs or
     docker absent on the node), `limit_exceeded` (`data.limit`),
     `command_failed` (`data.program`, `data.exit_code`) and `protocol`.
@@ -488,10 +970,10 @@ and disagree resolve to `required`.
 
     ```json
     { "error": "helper", "node": "box4", "kind": "bind_denied", "code": -32006,
-      "data": { "violations": [ … ] }, "message": "the bind policy refuses: …",
+      "data": { "violations": [ … ] }, "message": "the compose check refuses: …",
       "hints": [
         { "rule": "floor:secret_dir", "usage_section": "secrets",
-          "text": "Deliver secrets with compose `secrets:`, `configs:` or `env_file:`, never a bind mount, and mount no path that contains a `secrets/` directory." },
+          "text": "Deliver secrets with `secrets:`, `configs:` or `env_file:`; a mount holding `secrets/` needs `secret_mounts` in the grant, which the owner sets." },
         { "rule": "not_allowed", "usage_section": "bind-mounts", "text": "…" } ],
       "hints_note": "This is a policy refusal, not a tool fault: apply each hint, then retry once; do not try another route to the same path." }
     ```
@@ -500,19 +982,19 @@ and disagree resolve to `required`.
     (`hlctrl_core::hints`): for `helper` with `kind` `bind_denied`, one entry
     per distinct `data.violations[].rule`, in the order the rules first
     appear; for `denied`, one entry for its `rule`. Each entry's `rule` is
-    the rule as sent (`read_only_required:<class>` whole), `text` one
+    the rule as sent, `text` one
     imperative sentence and `usage_section` the `homelab_usage` section that
     explains it. `hints_note` is said once per error. A rule without a known
     fix contributes no entry (`io` in a violation is the helper failing to
     inspect the path, not a policy refusal); with no entry at all, both
     fields are absent. The same fields travel wherever the envelope does: a
     compose result's `error`, a dataset destroy's cause. Covered: every
-    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|snapshot_dir|docker_system|run_secrets>`,
+    `bind_denied` rule (`floor:<project_dir|project_file|secret_dir|other_project|foreign_secret|scan_limit|docker_system|run_secrets>`,
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
     `socket_proxy_write_not_allowed`, `socket_proxy_unverified`,
-    `read_only_required:<class>`, `invalid_path`, `volume_driver`,
+    `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
     `other_project_network`, `unowned_network`, `stale_container`,
     `unjudged_key`, and the compose
@@ -521,9 +1003,10 @@ and disagree resolve to `required`.
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
     network rules, `stale_container` and
     `socket_proxy_unverified`)
-    and the `denied` rules `secret_dir`, `secret_name`,
-    `snapshot_dir`, `symlink`, `validated_name`, `redacted`,
-    `docker_system`, `run_secrets`, `block_paths` and `allow_paths`; and, for
+    and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
+    `snapshot_dir`, `symlink`, `redacted`,
+    `docker_system`, `run_secrets`, `pseudo_fs`, `helper_integrity`, `abs_path`, `block_paths`,
+    `allow_paths` and `tenant_scope` (usage section `refusals`); and, for
     `unsupported_operation`, the op itself as the rule (every op: the
     node's helper is older than this server, and the hint says to update it
     with `homelab_helper_update` / `hlctrl privileges --update`, except for
@@ -582,7 +1065,11 @@ and disagree resolve to `required`.
   `homelab_sanoid_set` and `homelab_sanoid_remove` `/before`, `/after`,
   `/kept_keys/*`; `homelab_grant_list` `/grants/*/latest_report/message`,
   `/grants/*/latest_report/link`; `homelab_grant_show`
-  `/grant/reports/*/message`, `/grant/reports/*/link`. Every other tool has
+  `/grant/reports/*/message`, `/grant/reports/*/link`; `homelab_file_edit`,
+  `homelab_file_write`, `homelab_secret_wire` and `homelab_compose` also
+  `/standards/findings/*/quote`, `/message`, `/fix` and `/excepted` under the
+  same prefix; `homelab_compose_standards` the same four under
+  `/projects/*/findings/*`, and `/errors/*/error/message`. Every other tool has
   an empty list. *CLI:* unchanged; it prints the raw text for a human.
 - **No generic passthrough:** there is no "run arbitrary docker/compose" verb.
   Only the specific verbs/operations below; args are bounded values, never
@@ -653,8 +1140,9 @@ Locate a service across nodes.
   entry when it reads the label. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
-  resolve internally from `service` (+`node`); neither tool takes an absolute
-  path (see Deferred / candidate tools).
+  resolve internally from `service` (+`node`). `homelab_compose` takes no
+  path; the file tools take an absolute one only in the operator's `node`
+  form (§File tools, *Addressing*).
 - A project defined on a node's disk (a directory directly under a
   `projects = true` policy root, with or without a compose file) that has no
   container is reported as one match with
@@ -780,7 +1268,17 @@ Loki (container history across recreation, and the nodes' host journals).
     that long before now. Default: now.
   - `grep` (string, optional; Loki only) — keep lines containing this text: a
     plain, case-sensitive substring, never a pattern. 1 to 512 bytes, no
-    control character.
+    control character. It is matched on the server, on the lines **after**
+    the node scrubbed them, never sent to Loki: a filter Loki ran on the raw
+    lines would tell, by which lines come back, whether a raw line holds a
+    guessed value, one byte at a time. A `grep` read fetches up to 5000 lines
+    of the window (or `tail`, when larger): the newest ones, or the oldest
+    with `direction=oldest`. It keeps those holding the text, then cuts them
+    to `tail` from the same end. A match outside the fetched lines is not
+    found, and `truncated` says the window held more than was fetched or more
+    than `tail` lines matched: narrow `since`/`until`, `level` or `stream` to
+    see the rest. A value already replaced by `<redacted>` cannot be
+    matched.
   - `level` (optional; Loki only; container logs only) — one of `debug`,
     `info`, `warn` (also matches `warning`), `error`, `fatal`, `critical`,
     `panic`: the level label Alloy assigns a container line.
@@ -788,7 +1286,7 @@ Loki (container history across recreation, and the nodes' host journals).
     `stderr`.
   - `source` (optional, default `auto`) — `auto`, `docker` or `loki`.
 - **Returns:** `{ "service"?, "node", "unit"?, "source": "docker" | "loki",
-  "lines": ["..."], "timestamps"?, "truncated"? }`. `service` is present for
+  "lines": ["..."], "timestamps"?, "truncated"?, "redactions"?, "scrub_incomplete"? }`. `service` is present for
   container logs; `unit` for host logs of one unit (neither for a whole
   journal). `lines` are oldest first, each whole and without its line ending.
   A `docker` result is the container's stdout and stderr in the order the
@@ -842,9 +1340,9 @@ Loki (container history across recreation, and the nodes' host journals).
   (default 168) is `invalid_input`. `tail` is the limit, capped by
   `LOG_TAIL_MAX`. A Loki answer larger than 16 MiB is not parsed: it is
   `loki` with `kind` `bad_query` (no `status`), its message saying to
-  narrow `since`/`until` or `grep`, or lower `tail`. Loki's
-  queries are typed: the caller never supplies LogQL, and each value spliced
-  into one is quoted or refused.
+  narrow `since`/`until`, `level` or `stream`, or lower `tail`. Loki's
+  queries are typed: the caller never supplies LogQL, each value spliced
+  into one is quoted or refused, and the LogQL has no line filter.
 - **Target resolution (container logs) is per container, not per project** —
   logs belong to one container, so a multi-service project cannot collapse to
   a single target the way the location-based tools do (§Conventions). When
@@ -858,10 +1356,37 @@ Loki (container history across recreation, and the nodes' host journals).
 - **Authorization.** Container logs are the op `logs.read` on the resolved
   container; host logs are `logs.host_read` on the node (§Routes and
   principals). A grant with `logs.read` therefore cannot read a host journal.
-- **Note:** logs are runtime output and *can* contain secrets if an image logs
-  them — an **accepted gap** (that's the image's sec-ops failure, not ours);
-  host journals and container history are returned the same way, unfiltered.
-  `tail` is hard-capped to bound transcript size.
+- **Secret scrub.** No line carries a known secret value, for any caller: the
+  node's helper replaces each by `<redacted>` and `redactions` counts the
+  replacements (omitted when 0). A `docker` read is scrubbed as it streams,
+  with the container's set: its compose project's (every file under its
+  `secrets/` trees, the values its dotenv files there assign as compose reads
+  them, and the container's own values of the env names they assign), and
+  what the container gets from another directory's `secrets/` that an admin
+  wired in: everything a mount of it reaches (a `secrets:` or `configs:`
+  `file:` is a bind), and of each `env_file` its compose files name there,
+  the container's own values of the names the file assigns. A container in
+  no project, or in a project outside every projects root, gets the
+  node-wide set (every project's, at most 16 MiB), which is an operator's
+  only: a grant is refused (`denied`, rule `tenant_scope`). A `loki` read
+  never passes through a helper op, so the server sends the lines to the
+  node's `secret.scrub` before returning any: a container's with that
+  container's set (its project's only when the container is gone, then
+  `scrub_incomplete`), a host journal's with the node-wide set, so a grant's
+  host read is `scrub_unavailable`. A project's own set the helper cannot
+  establish (an entry directly in its `secrets` directory unreadable, more
+  than 16 MiB of values) fails the read: `docker.logs` errors before the read
+  starts, a Loki read is `scrub_unavailable`. The node-wide set and the
+  values delivered from another directory are built leniently instead: a
+  project or an entry that cannot be read is skipped (a warning in the
+  helper's log), and `scrub_incomplete: true` (omitted when false) says a
+  value it held may be in `lines` in clear. Each value is also matched in
+  its JSON-escaped forms. The match is otherwise exact: a value the image
+  logs re-encoded (base64, hex, split) is not recognized, and a value no
+  longer in a `secrets/` file (rotated, or removed with
+  `homelab_secret_delete`) is no longer scrubbed, so history from Loki or
+  docker can return it in clear. The scrub narrows what a log shows and is
+  not a boundary. `tail` is hard-capped to bound transcript size.
 - **CLI.** `hlctrl logs [SERVICE] [--node N] [--tail N] [--since S] [--unit U]
   [--until T] [--grep TEXT] [--level L] [--stream S] [--source
   auto|docker|loki] [--timestamps]`: the same core function and the same
@@ -892,8 +1417,8 @@ Never `docker exec`.
   "oom_killed" }, "health"?: { "status", "failing_streak", "log": [{ "start",
   "end", "exit_code", "output", "truncated"? }] }, "env": [{ "name", "value",
   "truncated"?, "withheld"? }], "env_withheld"?, "mounts": [{ "type", "source", "destination",
-  "rw" }], "networks": [{ "name", "ip", "aliases" }], "labels": {
-  "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked" }`.
+  "rw" }], "networks": [{ "name", "ip", "aliases", "gw_priority"? }], "labels": {
+  "com.docker.compose.*" }, "restart_policy", "truncated"?, "env_masked", "redactions"? }`.
   `health` is absent without a healthcheck and keeps the newest 5 probes;
   `env` is in docker's order, each entry split at its first `=`. Each list
   holds at most 256 entries and each string at most 4096 bytes; a cut env
@@ -920,6 +1445,15 @@ Never `docker exec`.
   returns the rest of the detail; no reason is reported for that. The number
   of entries the helper withheld is `env_withheld` (omitted when 0); they are
   also counted in `env_masked`.
+- **Secret scrub.** The helper also replaces every known secret value (its
+  set as for `homelab_logs`) in the env values it returns, the health-probe
+  output, the label values and the mount sources by `<redacted>`;
+  `redactions` counts them (omitted when 0), and `scrub_incomplete` is as for
+  logs. An env var an `env_file` from another project's `secrets/` assigns is
+  withheld like one the project's own `secrets/` assigns. When the set cannot
+  be established it withholds every env value and replaces every non-empty
+  probe output, label value and mount source whole, `redactions` counting
+  those. Best-effort, as for logs.
 - **Env masking.** Every other value arrives unmasked; the server masks it
   before answering, since only it evaluates `fs.redact`. A value is replaced
   by `<redacted>` when its name names a secret (the key test a mapping key of
@@ -938,8 +1472,9 @@ Never `docker exec`.
   counts the masked and withheld values. The masking is a heuristic: a secret
   under an innocuous name with an ordinary-looking value is shown. Mount
   sources are host paths, shown as they are.
-- **Health-probe output is returned unmasked**, like `homelab_logs`: a probe
-  command that prints a secret shows it.
+- **Health-probe output is not env-masked**, like `homelab_logs`: only the
+  scrub above applies to it, so a probe command that prints a secret no
+  `secrets/` file holds shows it.
 - **Errors:** `not_found`, `ambiguous`, `unknown_node`, `forbidden_by_grant`
   (`op` `container.inspect`), `unreachable`, `denied`, `helper`, and
   `unsupported_operation` from a node whose helper does not serve
@@ -956,9 +1491,9 @@ Confinement, the secret floor and the approval gate are described in
 `file-management-design.md`; the guard itself in
 `operation-safety-architecture.md` (path guard).
 
-**Addressing.** Every file tool takes exactly one of two addresses, and a
-path is relative under either (an absolute path or a `..` component is
-`invalid_input`):
+**Addressing.** Every file tool takes one of three addresses. A path is
+relative under the first two (an absolute path or a `..` component is
+`invalid_input` there), and absolute under the third:
 
 - `service` (+`node?`, needed only when the service is on several nodes):
   the path is relative to the service's project directory, found through
@@ -969,10 +1504,49 @@ path is relative under either (an absolute path or a `..` component is
   its helper reports it: a name it does not list is `not_found`, one outside
   the root-name grammar `invalid_input`. The `compose` and `env` targets name
   a service's files and are `invalid_input` with `root`. The root itself is
-  read and listed but never changed (`denied`, rule `root_itself`).
+  read and listed by every caller. A grant never changes it (`denied`, rule
+  `root_itself`); an operator changes its owner, group or mode with
+  `homelab_file_attrs` (`path: "."`), behind approval (trigger
+  `root_itself`), and the node's helper refuses every other change of a root.
+  An operator's change of a path in a root that no `fs.allow_paths` entry
+  covers (a `projects: false` data root with no entry, say) asks approval
+  first (trigger `write_unlisted_path`), as a host file's does; `block_paths`,
+  the floors and the project rules still bind it. A grant's is refused
+  (`denied`, rule `allow_paths`).
+- `node` alone (neither `service` nor `root`), **an operator's form**: `path`
+  is absolute on the node, in its one spelling (a leading `/`; no empty, `.`
+  or `..` component; no trailing `/`, except that a listing names a
+  directory with one, `/etc/`, and `/` lists the top). Anything else is
+  `invalid_input`. A grant is refused before anything is resolved
+  (`forbidden_by_grant`), reads included; a tenant reaching the node's
+  helper another way is `denied`, rule `abs_path`.
+  - A path at or beneath a policy root is that root's path, resolved as with
+    `root` + `node`: its project, lock, validation, snapshot and approvals.
+  - Any other path is a host file (`/etc/nginx/nginx.conf`). An operator
+    reads and lists it outright, with no `fs.allow_paths` entry needed. A
+    write, edit, attrs, remove, directory create or remove, or rename asks
+    approval first (trigger `write_unlisted_path`). It lies in no project,
+    takes no lock, and takes no pre-write snapshot (`snapshot: null`): no
+    dataset the node policy knows holds it. Its change is recorded in the
+    changelog like any other. A rename's two sides must both be outside the
+    roots.
+  - Refused for every caller, on the path the helper resolved: `/proc`,
+    `/sys`, `/dev` (`denied`, rule `pseudo_fs`, metadata included);
+    `/run/secrets` (`run_secrets`); a write under `.zfs`/`.snapshots`
+    (`snapshot_dir`); a mutation of `**/docker/system/**`
+    (`docker_system`); the helper's own files, and a directory above them,
+    for a change (`helper_integrity`: its binary and install directory, the policy
+    file and directory, the config clone, `/var/lib/hlctrl-priv`, the packaged
+    units, socket, tmpfiles entry and sshd drop-in, `authorized_keys.d/hlctrl`,
+    the helper's credentials; reads stay allowed but for the credentials, and
+    the helper alone decides the set); the secret names and private-key content
+    (`secret_name`, `secret_content`); any `fs.block_paths` entry
+    (`block_paths`); a symlink anywhere in the path (`symlink`); a hardlinked
+    file (`conflict`, reason `hardlinked`); a compose file name, for a
+    mutation (`unvalidated_compose`).
 
-Both, neither, or `root` without `node` is `invalid_input`, before anything
-is resolved. A root-addressed path in a projects root belongs to the
+Both `service` and `root`, `root` without `node`, or no address at all is
+`invalid_input`, before anything is resolved. A root-addressed path in a projects root belongs to the
 compose project whose directory holds it (`compose.discover`, the deepest
 such directory): that project's lock, compose-file validation, `require_reason`
 policy and grant rules apply as through its service. A path in no project
@@ -987,12 +1561,17 @@ holds no projects); otherwise `invalid_input`. For a grant, a root-addressed
 call is refused before anything is resolved unless a node rule, a `root` rule
 for that root, or a `path` rule on the node not tied to a project lists the
 op; a `project` rule never covers a path in no project. The CLI file commands
-take the same address: `<service>` or `--root R --node N`.
+take the same address through the same parser: `<service>`, `--root R --node
+N`, or `--node N` alone with an absolute `--path`; the CLI is the admin and
+asks no approval.
 
 Whether an operation needs a `reason` is **configuration** (§Configuration).
 Of the file tools only `homelab_file_remove` (for a file and a directory
-alike) carries the client-enforced approval flag (see the Conventions section above, which
-lists every tool that does).
+alike) is an `always` tool. A grant's tool list carries its approval flag by
+default (the grant's `approval` maps can change that); an operator's never
+does, since the tool finds reasons of its own and the server asks for its
+`always` reason with them (§Conventions, *Approval*, which lists every tool
+of each mode).
 
 **Owner, group and mode.** Wherever a tool takes them, they are checked before
 anything touches a node, and anything else is `invalid_input`:
@@ -1080,9 +1659,15 @@ directory.
   `"redacted": true` (the real length would be a secret-length oracle); the file
   is served masked by `homelab_file_read`. `redacted` is omitted otherwise.
 - Entries the guard or the secret floor denies are **hidden and counted**, never
-  named: naming what was hidden leaks it. The floor includes every path with a
-  `.zfs` or `.snapshots` component (snapshot directories), which every other
-  file tool refuses too. A symlink entry carries `link_target`.
+  named: naming what was hidden leaks it. For a grant the floor includes every
+  path with a `.zfs` or `.snapshots` component (snapshot directories) or a
+  `docker/system` one (dockerd's state), which every other file tool refuses it
+  too. An operator is shown and may read them (writes are refused for every
+  caller); a snapshot copy keeps its live path's `block_paths` and `fs.redact`
+  rules, and the secret floors. An operator's read also needs no `allow_paths`
+  entry beneath a root; a grant's does. A listing judges paths only: a file
+  holding a private key is listed with its metadata, and refused when read. A
+  symlink entry carries `link_target`.
 
 **Reading a file** (op `file.read`):
 
@@ -1093,8 +1678,19 @@ directory.
   `target: "env"` is the `.env` beside it.
 - **Returns:** `{ "node": "...", "path": "...", "content": "...",
   "sha256": "...", "size": 412, "owner": "root", "group": "docker",
-  "mode": "0644" }`. `path` is the **resolved real path**. A path that is a
-  symlink is refused (`denied`). With an extractor (`service_block` = a service
+  "mode": "0644", "redactions"?, "scrub_incomplete"? }`. `path` is the **resolved real path**. A path that is a
+  symlink is refused (`denied`). For every caller role, a path the secret floor
+  covers is `denied`: under a project's `secrets/` (`secret_dir`), named
+  `acme.json`, `.htpasswd`, `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
+  `*.pfx`, or `id_*` other than `id_*.pub`, in any case (`secret_name`), or a
+  file holding a private key in a text format (a PEM or RFC 4716 private-key
+  block of any variant, or a PuTTY key), whatever its name (`secret_content`,
+  judged by the helper on the bytes; a file an `fs.redact` rule covers is
+  served masked instead, and refused when the masked text still holds a key).
+  A path inside a snapshot directory is held to every rule of the live path
+  it is a copy of, above the roots too. A `.pem` or `.crt` holding only
+  certificates and a `.pub` key read normally. A file with a second hard link
+  is refused (`helper`, `conflict`, `data.reason` `hardlinked`). With an extractor (`service_block` = a service
   name, extracting `services.<name>`; `network` = `networks.<name>`;
   `volume` = `volumes.<name>`; `block` = any top-level key; `lines` = `A-B`,
   inclusive and 1-indexed) `content` is the extracted text and the response adds
@@ -1107,6 +1703,24 @@ directory.
   (its line through the line before the next top-level key), masked as a whole
   read is, rather than re-serialized, so bare `{{ secret … }}` templates
   survive.
+- **Scrubbed files.** The node's helper replaces each known secret value in
+  the content by `<redacted>` before it is sent, and `redactions` counts the
+  replacements (omitted when 0): the values of the project directories the
+  path lies in (every directory from the project's top-level one down to the
+  file's), or of every project when the path is in none, as for
+  `homelab_logs`. Unlike logs, a read skips a value shorter than 16 bytes
+  unless it looks random (long enough and high in entropy), so a short plain
+  value such as `postgres` does not scrub every mention of it in a compose
+  file. `sha256` and `size` are then those of the scrubbed content. A scrubbed
+  read is no base for a write: `homelab_file_edit`, `homelab_file_write` and
+  `homelab_secret_wire` refuse the file (`denied`, rule `scrubbed_file`), since
+  an edit would write `<redacted>` over the secret; move the value into
+  `secrets/` and deliver it with `homelab_secret_wire` instead. A project
+  directory's set the helper cannot establish refuses the read. Outside every
+  project the node-wide set is used, which a grant never gets (`denied`,
+  rule `tenant_scope`); a project or an entry of it that cannot be read is
+  skipped, and the result carries `scrub_incomplete: true` (omitted when
+  false).
 - Refuses a file over the 1 MiB cap as `helper` with `kind: limit_exceeded`
   (the helper stops at the cap), and one that is not valid UTF-8 or contains
   NUL bytes as `invalid_input`.
@@ -1158,6 +1772,11 @@ its owner, group and mode.
   described above. `snapshot` is the list of pre-operation snapshot ids
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
+  `baseline` is present after an approved compose-file edit (§Conventions,
+  *Content approval*). `standards` is present on an operator's edit of a
+  compose file while the standards are on (§Conventions, *Compose
+  standards*); a grant's edit with an error finding is refused `denied`
+  (rule `standards`).
   `changelog` is `{"logged": true, "file": "..."}`, `{"logged": false,
   "error": "..."}`, `{"logged": false, "reason": "no reason"}` when
   `reason` was omitted/blank, or `{"logged": false, "reason": "suppressed"}`
@@ -1228,9 +1847,18 @@ Write a file in full, creating it if needed; or create a directory.
 - A grant that gives `owner`, `group` or `mode` must also be allowed
   `file.attrs` on the path; otherwise the call is `forbidden_by_grant`. The
   same holds for `homelab_file_edit`.
-- A compose file of the project is validated with `docker compose config`
-  on the node before the lock is taken and again under it. A compose file
+- A compose file of the project is validated with `docker compose config`,
+  every profile the project declares enabled, on the node before the lock
+  is taken and again under it. A compose file
   name in no project (root form) is `denied` (`unvalidated_compose`).
+- An operator's write of a compose file asks when the render adds new
+  out-of-scope items a trigger fires for, and a tenant's is refused
+  `bind_denied` when the render refuses (§Conventions, *Content approval*;
+  the same holds for `homelab_file_edit`). After an approved write the
+  response carries `baseline` (`{"added", "created"}` or `{"error"}`).
+- The compose standards (§Conventions, *Compose standards*) judge the
+  candidate: an operator's response carries `standards`, a grant with an
+  error finding is refused `denied` (rule `standards`).
 - A redacted file (existing or not) is refused as `denied`: use
   `homelab_file_edit`.
 - Content over the 1 MiB cap is refused before anything is sent, as a read
@@ -1282,6 +1910,11 @@ Change owner, group or mode of an existing file. At least one must be given.
   the top of this section (no setuid or sticky bit).
 - The change is the helper's `file.attrs`, which takes the project lock
   itself and refuses a symlink or a hard-linked file.
+- **A policy root itself** (`root` + `node`, `path: "."`): a grant is refused
+  (`root_itself`, reported to a grant as `forbidden_by_grant`); an operator
+  is asked first (trigger `root_itself`, reason kind `root_itself` naming the
+  root; `root_itself: never` runs it unasked), since a root's owner and mode
+  decide who reaches everything under it. The CLI asks nothing.
 - **Returns:** `{ "node", "path", "owner", "group", "mode", "changelog" }`,
   the attributes as the helper reports them after the change.
 - **CLI.** `hlctrl file-attrs (<service> | --root R) [--node N] --path P
@@ -1302,7 +1935,9 @@ snapshot the response names (restoring from it is manual).
   `changelog?` (as for `homelab_file_edit`).
 - `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
   (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
-  Both carry `_meta["anthropic/requiresUserInteraction"]: true`, the tool's.
+  Both are `always` calls, the tool's (§Conventions, *Approval*), never
+  flagged: the server asks once, with any `self_target` or
+  `write_unlisted_path` reason of the call in the same prompt.
   Tier: write. A grant needs the op of the kind it asks for.
 
 **Removing a file** (kind `file`, op `file.remove`):
@@ -1317,7 +1952,8 @@ snapshot the response names (restoring from it is manual).
   (waiting up to 5 s, else `locked`), after the `pre-` snapshot (a failed
   snapshot fails the call and nothing is removed). A path that does not exist is
   `not_found`; a symlink, a directory, a file with more than one hard link, a
-  secret path (`secrets/…`) and anything outside the node's policy are
+  secret path (`secrets/…`, deleted with `homelab_secret_delete` instead) and
+  anything outside the node's policy are
   `denied` or `helper` (`kind` `conflict`, `data.reason` `hardlinked` / `kind`)
   as the helper answers.
 - **Returns:** `{ "node", "path" (absolute), "before": { "kind", "size",
@@ -1340,8 +1976,9 @@ snapshot the response names (restoring from it is manual).
 - **CLI.** One command per kind, over the same functions: `hlctrl file-remove
   (<service> | --root R) [--node N] --path P [--read-sha256 H] [--reason R]
   [--yes]` and `hlctrl dir-remove (<service> | --root R) [--node N] --path P
-  [--reason R] [--yes]`; each
-  asks for the path to be retyped unless `--yes`.
+  [--reason R] [--yes]`; neither asks for a confirmation (the `pre-`
+  snapshot makes the removal recoverable), and `--yes` is accepted and
+  ignored.
 
 ### `homelab_file_rename`
 
@@ -1356,13 +1993,16 @@ of a policy root a single lock covers. Never replaces.
   secret floor (a `secrets/…` path on either side is `denied`). The helper
   refuses a file with more than one hard link and a move to another filesystem
   (`conflict`, `cross_device`). A missing `from` is `not_found`.
-- A `to` with a name a write validates is `denied` with `rule:
-  validated_name`, before anything is locked: one of the project's compose
-  files, any compose file name (`compose.yaml`, `compose.yml`,
-  `docker-compose.yaml`, `docker-compose.yml`) anywhere in the directory, or
-  an env file name (`.env`, `.env.*`, `*.env`). Content arriving by rename
-  would skip the format check and, for a compose file, `docker compose config`
-  and the bind pre-check; write it with `homelab_file_write` instead.
+- A `to` with a name a write validates gets that validation on the content
+  moved there, for both roles: one of the project's compose files, any
+  compose file name (`compose.yaml`, `compose.yml`, `docker-compose.yaml`,
+  `docker-compose.yml`) anywhere in the directory, or an env file name
+  (`.env`, `.env.*`, `*.env`). The content is read and faces the format check
+  for `to`'s name and, when `to` is one of the project's compose files,
+  `docker compose config` with the bind pre-check; failing content is
+  `validation_failed` and nothing moves. Under the lock the content is read
+  again and must be unchanged (`stale_read` otherwise), and the compose check
+  runs again.
 - Moving one of the project's compose files *away* is allowed; the response
   then carries a `compose_file_removed` entry in `warnings` (shape above;
   `file` is the path relative to the project directory), since the project has
@@ -1381,27 +2021,50 @@ of a policy root a single lock covers. Never replaces.
 
 ### `homelab_secret_list`
 
-Names of a service's docker secrets.
+What a service's `secrets/` directory holds, as metadata: enough to administer
+the secrets without ever seeing a value. Every caller, each in its scope.
 
 - **Args:** `service`, `node?`.
-- **Returns:** `{ "node", "service", "path", "secrets": [{ "name": "...",
-  "exists": true, "size": 44, "mtime": 1757900000 }] }`.
-- An env file (a name ending `.env`) also carries `keys`: the variable names
-  it assigns, in file order, a repeated key once per assignment. Names only,
-  never a value. When the keys cannot be listed (a read failure, a quoted
-  value that never closes, a path outside the secret directory) the entry
-  carries `keys_error` with the reason instead, and no `keys`; the reason
-  never contains file content. Other secrets carry neither field.
-- Never secret content, and deliberately **never a hash** — hashing a
-  low-entropy secret is a guessing oracle. A service with no secret directory
-  lists empty.
+- **Returns:** `{ "node", "service", "path", "secrets": [{ "name", "exists":
+  true, "kind", "size", "mtime", "owner", "group", "mode", "value_len"?,
+  "keys"?, "key_lengths"?, "keys_error"? }] }`, sorted by name. One
+  `secret.list` call to the node's helper, which reads each file (up to
+  1 MiB) only to judge it; no byte of content leaves it.
+  - `kind`: `env` (a regular file whose name ends `.env`), `file` (any other
+    regular file), `private_key` (a regular file, not an env file, holding a
+    private key: judged by content as the `secret_content` floor is, or by
+    a key file's name as the `secret_name` floor is: `*.key`, `*.ppk`,
+    `*.jks`, `*.keystore`, `*.p12`, `*.pfx`, `id_*` other than `id_*.pub`), or `other` (a directory, a symlink, a special file, or a regular file
+    the helper does not read whole: more than one hard link, or over 1 MiB).
+  - `owner` and `group` are names, or the decimal ids when the node has none;
+    `mode` is four octal digits (`0400`).
+  - `value_len` (a `file` or `private_key`): the content's length in bytes
+    less one trailing line ending, which is what a reader of
+    `/run/secrets/<name>` that drops a final newline gets.
+  - An `env` file carries `keys`, the variable names it assigns in file order
+    (a repeated key once per assignment), and `key_lengths`, the same
+    assignments as `{ "key", "value_len"? }`: the value's bytes as written
+    after the `=`, less one pair of enclosing matching quotes, nothing trimmed
+    and no escape interpreted; absent for a value spanning lines. When the
+    keys cannot be listed (not UTF-8, a quoted value that never closes, a line
+    that is not an assignment, an unreadable file) the entry carries
+    `keys_error` instead, naming lines and keys, never content.
+- Never secret content, and **never a hash or fingerprint**: a hash of a
+  low-entropy secret is a guessing oracle. Whether to offer a salted
+  fingerprint is an open question with the owner; none is provided. A
+  service with no secret directory lists empty; an entry whose name is not
+  UTF-8 is left out.
+- **Grantable** (`secret.list`) on a `project`, `root` or `node` rule; a tenant lists
+  only its projects' secrets (the helper confines `secret.list` too).
+- **Errors:** target resolution (`not_found`, `ambiguous`, `unknown_node`,
+  `unreachable`), `forbidden_by_grant`, `helper`.
 - **CLI.** `hlctrl secret-list <service> [--node N]`: the same function and
   `-o json` body.
 
 ### `homelab_secret_set`
 
 Write a docker secret **by reference**, so the plaintext never enters agent
-context. Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+context. An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
 Conventions section and DESIGN.md.
 
 - **Args:** `service`, `node?`, `name` (one file name — separators, traversal,
@@ -1411,6 +2074,8 @@ Conventions section and DESIGN.md.
   `reason?`, `changelog?` (as for `homelab_file_edit`).
 - **Not grantable:** `secret.set` is not a grantable operation key, so a grant
   principal cannot call this tool (§Routes and principals, *Operation keys*).
+- Check the reference first with `homelab_secret_check` (same `op_ref`, `key` and
+  `transform`): it writes nothing, reaches no node and needs no approval.
 - A secret file is always mode `0400`: a new one is created so, and an
   existing one is set back to `0400` after it is replaced (a failure of that
   step is an `attr_warnings` entry). A new one takes the secret directory's
@@ -1468,10 +2133,58 @@ Conventions section and DESIGN.md.
   no read counterpart.
 - **CLI.** `hlctrl secret-set <service> [--node N] --name NAME --op-ref REF
   [--key K] [--transform none|argon2id] [--owner O] [--group G] [--reason R]
-  [--no-changelog] [--yes]`: the same function and rules as the tool; the
-  secret NAME is retyped unless `--yes`. The reference is resolved from
+  [--no-changelog] [--yes]`: the same function and rules as the tool; it asks
+  for no confirmation (`--yes` is accepted and ignored). The reference is resolved from
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]`; without a token the command
   fails `secret_backend_unavailable` before any node is contacted.
+
+### `homelab_secret_check`
+
+Resolve a 1Password reference and report what it is, **without writing
+anything**: the dry run to make before `homelab_secret_set`. It exists so an
+admin session learns that a reference resolves (and that the value suits the
+key and transform of the set to come) before it spends a
+`homelab_secret_set` approval on a write that was going to fail. No approval
+flag, no `reason`, no changelog entry. Tier: base.
+
+- **Admin sessions only.** Role `admin`: an operator route call. `secret.check`
+  is not a grantable operation key (the server's own 1Password account is used,
+  as for `secret.set`), so a grant principal is not served the tool and a call
+  by one is refused `forbidden_by_grant` before the resolver is reached
+  (§Routes and principals, *Operation keys*). Its mode is `never`
+  (§Conventions, *Approval*).
+- **Args:** `op_ref` (`op://vault/item/field`), `key?` (an environment variable
+  name, `[A-Za-z_][A-Za-z0-9_]*`: the env-file key the set will set),
+  `transform?` (`none` | `argon2id`). An unknown argument is refused. No
+  `service`: the tool reaches no node, takes no lock and resolves no project.
+- It validates `op_ref`, `key` and `transform` exactly as `homelab_secret_set`
+  does, and then runs the same steps the set runs between fetching the value and
+  writing it: the transform is applied, and with a `key` the value that would be
+  stored must be one a single-quoted env value holds (not empty, no `'`, `\`,
+  NUL, CR or LF; otherwise `invalid_input`, naming the key and never the value).
+  A check that passes means the set will not fail on the reference, the key or
+  the transform. It does not see the name/key pairing (`name` ending `.env`
+  needs a `key`), the target file or the node: those are the set's own checks.
+- **Returns:** `{ "resolved": true, "length": 32, "single_line": true }`.
+  `length` is the value's byte length as 1Password returned it (before the
+  transform; a whole-secret value of length 0 is reported, as the set would
+  write it). `single_line` is true when the value holds no CR and no LF. Never
+  the value, a hash, a prefix or a fingerprint of it: the response, the logs, the
+  audit row and every error are free of it, and the reference is not echoed in an
+  error. A reference that does not resolve is an error, not `resolved: false`.
+- **Errors:** `invalid_input` (a malformed `op_ref`, a bad `key`, or with a
+  `key` a value that cannot be written as `KEY='value'`),
+  `secret_backend_unavailable` (no service-account token is configured, or `op`
+  rejected it), `secret_backend_timeout`, `secret_backend_failed` (the
+  `homelab_secret_set` rows above apply unchanged), `forbidden_by_grant` (a
+  grant principal).
+- **Audit.** The call's audit row is `secret.check` on the global target. It
+  records no argument: neither the reference nor anything about the value.
+- **CLI.** `hlctrl secret-check --op-ref REF [--key K] [--transform
+  none|argon2id]`: the same function (`secret_check`) and rules, printing the
+  same fields (`-o json` is the tool's body). The reference is resolved from
+  `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` as for `secret-set`; without a
+  token the command fails `secret_backend_unavailable`. It touches no node.
 
 ### `homelab_secret_generate`
 
@@ -1489,7 +2202,8 @@ row or the changelog.
   `reason?`, `changelog?` (as for `homelab_file_edit`). An unknown argument is
   refused.
 - **Grantable** (`secret.generate`), on a `project`, `root` or `node` rule.
-  Policy `require_reason` defaults to true.
+  A grant's call needs a `reason` (§Conventions); an operator's only where
+  `server.yaml` sets `require_reason` for the op or project.
 - A new whole secret is created `0400` in the project's `secrets/` (created
   `0700` when missing), owned as that directory is; a new env file is created
   `0600`, holding `KEY='value'`. Both alphabets are values an env file holds
@@ -1504,14 +2218,16 @@ row or the changelog.
   hash. The changelog subject is the secret's path, with `(key K)` for a key.
 - **Errors:** `invalid_input` (a bad `name`, `key` or pairing, `bytes`
   outside 16..64, all before any node is contacted), `reason_required`,
-  `forbidden_by_grant`, `self_target` (the server's own project, whoever
-  calls, before the helper is asked), `ambiguous`, `not_found`, `locked`,
+  `forbidden_by_grant`, `self_target` (a grant's call on the server's own
+  project, before the helper is asked; an admin's asks for approval,
+  *Self identity*), `ambiguous`, `not_found`, `locked`,
   `helper` (`conflict` `exists`); an env file `homelab_secret_set` would
   refuse to splice is `invalid_input`.
 - **CLI.** `hlctrl secret-generate <service> [--node N] --name NAME [--key K]
   [--bytes N] [--alphabet hex|base64url] [--replace] [--reason R]
   [--no-changelog] [--yes]`: the same function (`secret_generate_matched`)
-  and rules; the secret NAME is retyped unless `--yes`.
+  and rules; it asks for no confirmation (`--replace` gates an overwrite;
+  `--yes` is accepted and ignored).
 
 ### `homelab_secret_copy`
 
@@ -1543,9 +2259,9 @@ already holds.
 - **Grantable** (`secret.copy`), on a `project` or `root` rule covering the
   source's project **and** one covering the destination's: each service is
   resolved and authorized on its own, and either one out of scope is the
-  uniform `forbidden_by_grant`. A `node` rule may not list it. Policy
-  `require_reason` defaults to true, and a per-project override of either
-  side applies.
+  uniform `forbidden_by_grant`. A `node` rule may not list it. A grant's
+  call needs a `reason` (§Conventions); for an operator, `require_reason`
+  defaults to false, and a per-project override of either side applies.
 - One lock session holds both projects' locks; the pre-write snapshot is of
   the destination. The destination is written as `homelab_secret_generate`
   writes (modes, `replace`, `conflict` `exists`).
@@ -1556,7 +2272,8 @@ already holds.
   from <source path> (key K)`.
 - **Errors:** `invalid_input` (including a source value that is not copied),
   `reason_required`, `forbidden_by_grant`, `self_target` (either service is
-  the server's own project, whoever calls, before the helper is asked),
+  the server's own project, for a grant, before the helper is asked; an
+  admin's asks for approval, *Self identity*),
   `ambiguous`, `not_found` (a missing source file or key), `locked`, `helper`
   (`conflict` `exists`).
 - **Audit.** The call's audit row names both projects: `target` is
@@ -1565,7 +2282,134 @@ already holds.
 - **CLI.** `hlctrl secret-copy <from-service> <to-service> [--node N]
   --from-name NAME [--from-key K] --to-name NAME [--to-key K] [--replace]
   [--reason R] [--no-changelog] [--yes]`: the same function
-  (`secret_copy_matched`) and rules; `--to-name` is retyped unless `--yes`.
+  (`secret_copy_matched`) and rules; it asks for no confirmation (`--replace`
+  gates an overwrite; `--yes` is accepted and ignored).
+
+### `homelab_secret_delete`
+
+Delete a docker secret of a service (`secret.delete`): the whole secret file,
+or one key's assignment of an env file. Nothing of the value is read out,
+returned, logged or recorded. With `homelab_secret_list`, `homelab_secret_set`
+(or `_generate`, `_copy`) and `homelab_secret_check`, the admin does every
+secret change without seeing a value.
+
+- **Args:** `service`, `node?`, `name` (one file name in the service's
+  `secrets/`, as for `homelab_secret_set`), `key?` (delete only this key's
+  line of the env file `name`, which must then end `.env`; without `key` the
+  whole file is deleted, an env file included), `reason?`, `changelog?` (as
+  for `homelab_file_edit`). An unknown argument is refused.
+- **Whole file:** the helper opens the name without following a link and
+  unlinks it, under the project lock, only when it is a regular file with one
+  link: a symlink is `denied` (rule `symlink`), a directory and a hardlinked
+  file are `helper` `conflict` (`data.reason` `kind` / `hardlinked`).
+- **One key:** the env file is rewritten in place (same inode, owner and
+  mode) without the assignment's whole line, line ending included; every
+  other byte is kept. A file that does not parse as an env file, assigns any
+  key more than once, or sets `key` with a value spanning lines is
+  `invalid_input` naming lines and keys, never content. Deleting the last key
+  leaves an empty file.
+- The secret, and the key, must exist: `not_found` before any lock or
+  snapshot is taken (and again from the helper, under the lock, if it went
+  meanwhile). Then one session holding the project lock (waiting up to 5 s,
+  else `locked`) takes the `pre-` snapshot, anchored on the secret, and
+  deletes. That snapshot is the only way back (restoring from it is manual);
+  `snapshot` is `null`, with a `no_snapshot_backend` warning, on a node that
+  takes none.
+- **Approval.** Mode `dynamic`: an operator is asked before every delete
+  (trigger `secret_delete`; `secret_delete: never` in `server.yaml` lets it
+  run unasked), and on the server's own project the `self_target` trigger
+  asks too (*Self identity*).
+- **Grantable** (`secret.delete`), on a `project` or `root` rule, never a
+  `node` rule. A grant deletes within the projects its rules cover without
+  being asked; outside them the call is the uniform `forbidden_by_grant`, and
+  the helper confines a tenant role to its projects too.
+- **Returns:** `{ "node", "service", "name", "key"?, "path", "size_before",
+  "size"? (the env file's size after one key was removed), "snapshot":
+  [...] | null, "warnings"?, "changelog" }`. No value, no hash. The changelog
+  subject is the secret's path, with `(key K)` for a key.
+- **Errors:** `invalid_input` (a bad `name` or `key`, a `key` on a name not
+  ending `.env`, all before any node is contacted; an env file the helper
+  will not edit), `reason_required`, `forbidden_by_grant`, `self_target` (a
+  grant's call on the server's own project), `approval_*` (§Conventions,
+  *Error model*), `ambiguous`, `not_found` (the secret or the key), `locked`,
+  `denied`, `helper` (`conflict`).
+- **CLI.** `hlctrl secret-delete <service> [--node N] --name NAME [--key K]
+  [--reason R] [--no-changelog] [--yes]`: the same function
+  (`secret_delete_matched`) and rules; it asks for no confirmation (the
+  `pre-` snapshot makes the delete recoverable; `--yes` is accepted and
+  ignored).
+
+### `homelab_secret_wire`
+
+Deliver a service's docker secret to one of its compose services by editing
+the project's compose file (`secret.wire`), so no value is ever written into
+the file or interpolated by compose. The last step of the admin's secret
+workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
+`_generate` or `_copy`), wire, then `homelab_compose` `up`.
+
+- **Args:** `service`, `node?`, `compose_service?` (a key of the file's
+  `services`; optional when the file defines one), `file?` (one of the
+  project's compose files, relative to its directory; default its main
+  compose file), and one form: `env_file` (an env secret's name, ending
+  `.env`) or `file_var` with `name` (`file_var` is the variable without
+  `_FILE`, `[A-Za-z_][A-Za-z0-9_]*`; `name` a secret that does not end
+  `.env`); `reason?`, `changelog?` (as for `homelab_file_edit`). The secret's
+  name must be `[A-Za-z0-9._-]`, not starting with `-` or `.`. Any other
+  combination is `invalid_input`, before any node is contacted; an unknown
+  argument is refused.
+- **What it adds.** `env_file`: `./secrets/<name>` appended to the service's
+  `env_file` (a list is created, or a one-line `env_file: x` becomes a list
+  holding `x`). `file_var`: `<name>` appended to the service's `secrets`, a
+  top-level `secrets.<name>.file: ./secrets/<name>`, and
+  `<VAR>_FILE: /run/secrets/<name>` in the service's `environment` (a
+  `- <VAR>_FILE=/run/secrets/<name>` item when it is a list). Each part
+  already there is kept; when every part is, nothing is written and the
+  response says `changed: false`.
+- **How.** A textual edit on block-style YAML: lines are inserted at the end
+  of the block they belong to, with the file's own indentation and line
+  endings, so comments and layout stay as they were. Refused as
+  `invalid_input` ("edit it by hand"): flow style (`{...}`, `[...]`) where
+  the edit goes, anchors or aliases, several documents, tab indentation, and
+  any result that, parsed, is not exactly the original plus the additions.
+  Also `invalid_input`: no such service (or several and none named), the
+  service already setting `<VAR>` itself (with `<VAR>_FILE` too the image
+  decides which wins), `<VAR>_FILE` or the top-level secret pointing
+  elsewhere, a redacted compose file, a file that is not one of the
+  project's compose files.
+- **Checks.** The secret must exist in the project's `secrets/`
+  (`not_found` otherwise: set it first). The project is rendered by the
+  node's helper (`compose.config`) as it is and as edited: the edit may add
+  no compose item the original did not have, else `invalid_input` and
+  nothing is written. Then the write runs as `homelab_file_edit`'s does: the
+  out-of-lock render faces the write gate (an operator's content approval,
+  *Content approval*: only items the project already renders as new can
+  ask; a grant's refusals are `bind_denied`), then under the project lock
+  the `pre-` snapshot, the render again and a compare-and-swap on the
+  content read (`stale_read` if the file changed meanwhile).
+- **Grantable** (`secret.wire`), on a `project` or `root` rule, never a
+  `node` rule. On the server's own project a grant is refused
+  (`self_target`) and an operator asked (*Self identity*).
+- **Returns:** the `homelab_file_write` body of the compose file (`node`,
+  `path`, `diff`, `sha256`, `size`, `created`, `attrs`, `attr_warnings`,
+  `snapshot`, `warnings?`, `changelog`, `baseline?`, `standards?`: the
+  edited file faces the compose standards as `homelab_file_edit`'s does)
+  plus `service` (the
+  compose service wired), `wiring` (`{"env_file": NAME}` or `{"file_var":
+  "VAR_FILE", "name", "target": "/run/secrets/NAME"}`) and `changed`. With
+  `changed: false` only `node`, `path`, `service`, `wiring`, `changed` and
+  `changelog: null`. The changelog subject is `<compose path> (service S:
+  env_file ./secrets/NAME)` or `(service S: VAR_FILE=/run/secrets/NAME)`.
+  Recreate the service (`homelab_compose` `up`) for it to take effect.
+- **Errors:** `invalid_input`, `reason_required`, `forbidden_by_grant`,
+  `self_target`, `approval_*`, `ambiguous`, `not_found` (the secret, or the
+  service), `validation_failed` (the project does not render), `stale_read`,
+  `locked`, `bind_denied` (a grant), `denied` (rule `standards`, a grant),
+  `helper`.
+- **CLI.** `hlctrl secret-wire <service> [--node N] [--compose-service S]
+  [--file F] (--env-file NAME | --file-var VAR --name NAME) [--reason R]
+  [--no-changelog] [--yes]`: the same function (`secret_wire_matched`),
+  parser (`Wiring::parse`) and `-o json` body; as every CLI write it has no
+  approval gate, and it asks for no confirmation.
 
 ## Read tools (continued) — tier: base
 
@@ -2024,8 +2868,11 @@ or state rows reach the caller.
   preflight run again.
 
   In the preflight, a destroy the path guard would refuse is a `guard_denied`
-  blocker, not an error: the mutation of a dataset that no `allow_datasets`
-  entry of the node policy's `fs` mapping covers is denied by default.
+  blocker, not an error: for a **tenant**, the mutation of a dataset that no
+  `allow_datasets` entry of the node policy's `fs` mapping covers is denied by
+  default; for **every caller**, a `block_datasets` entry or the floor
+  (`docker/system`) refuses it. An **admin** needs no `allow_datasets` entry:
+  the destroy asks the owner (it is an `always` tool) instead.
 - **Errors:** `invalid_input` (a bad `dataset` or `node`, as above; a node that
   is disabled), `unsupported` (a node that is not ZFS, or no enabled ZFS node
   at all), `unknown_node` (`node` is not in the
@@ -2083,7 +2930,7 @@ behave, and what each refusal means. The text is
 - **Args:** `section` (string, optional) — one section's slug, matched
   exactly but ignoring ASCII case: `principles`, `layout`, `bind-mounts`,
   `capabilities`, `secrets`, `env-and-interpolation`, `editing-files`, `compose-operations`,
-  `discovery`, `refusals`, `limits`. Omit it for the whole document.
+  `standards`, `lifecycle`, `discovery`, `refusals`, `limits`. Omit it for the whole document.
 - **Returns:**
 
   ```json
@@ -2095,7 +2942,15 @@ behave, and what each refusal means. The text is
   verbatim. With it: `section` is the slug as the document spells it, and
   `content` that section's body without its `##` heading and surrounding
   blank lines, ending in one newline. `sections` lists every slug in document
-  order either way.
+  order either way. While the compose standards are on, the whole document
+  and section `standards` end with a live part the server reads from each
+  helper node (`docker.networks`, asked as the admin whoever calls): a
+  `### gw_priority per network (live)` table per node, and the same rows in
+  `gw_priority`: `{ "<node>": [{ "network", "driver", "internal",
+  "expected"?, "source"?, "note"? }] }`. An operator sees every network; a
+  grant only those that expect a value. A node that could not be read says
+  so in the text. The CLI (`hlctrl usage`) adds the same part for the admin
+  when its configuration, config clone and inventory can be read.
 - **Errors:** `invalid_input` for an unknown section; the message names the
   valid slugs.
 - **CLI.** `hlctrl usage [--section <slug>]`: the same core function
@@ -2341,10 +3196,12 @@ so `hlctrl` has no counterpart.
 ## Administration tools — tier: admin
 
 Grants and the audit log (`crates/hlctrl-mcp/src/admin.rs`). Each is listed
-and callable only on `/mcp`, by an operator whose OAuth access token carries
-`hlctrl:grants`, with `HOMELAB_MCP_STATE_DIR` set (§Conventions, *admin*). Any
-other caller gets "tool not found", and each handler checks the scope again
-(`denied`). No tool returns token material except `homelab_grant_create`,
+and callable only on `/mcp`, by an operator signed in with OAuth (any scope),
+with `HOMELAB_MCP_STATE_DIR` set (§Conventions, *admin*). Any other caller
+(a grant, the static token, the unauthenticated mode) gets "tool not found",
+and each handler checks the credential again (`denied`). The mutating tools
+(`homelab_grant_create`, `_revoke`, `_extend`, `_update`) are `always` tools
+(§Conventions, *Approval*). No tool returns token material except `homelab_grant_create`,
 once. MCP-only: grants and OAuth sessions have no CLI twin, so none of these
 tools has an `hlctrl` command. A grant, as every tool shows it:
 
@@ -2386,11 +3243,12 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   grant has no expiry and lasts until it is revoked). Neither, or both, is
   `invalid_input`; nothing defaults.
 - **Spec:** `{"allow": [{"ops": [<op key>, …], "target": <target>,
-  "approval": {<key>: "required" | "not_required"}}, …],
-  "approval": {<tool>: "required" | "not_required"}}`. At least one rule,
-  each with at least one op; unknown fields anywhere are refused. Op keys are
+  "approval": {<key>: "required" | "not_required"}, "compose": <allowance>,
+  "exec_privileged": <bool>}, …], "approval": {<tool>: "required" |
+  "not_required"}}`. At least one rule, each with at least one op; unknown
+  fields anywhere are refused. Op keys are
   the grantable keys of §Routes and principals, *Operation keys*. A target is
-  exactly one of `{"type": "project", "node", "project"}`, `{"type": "root",
+  exactly one of `{"type": "project", "node", "project", "root"?}`, `{"type": "root",
   "node", "root"}` (a policy root's name: `[a-z][a-z0-9_-]{0,31}`), `{"type":
   "container", "node", "container"}`, `{"type": "path", "node", "path",
   "project"?}` (an absolute path in normal form, not `/`), `{"type":
@@ -2416,6 +3274,64 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   overrides*. A stored spec is not checked for this again, so a grant stored
   with such a key still loads. A server build without rule-level `approval`
   rejects a stored spec whose rule carries one.
+- **Allowances (what the grant's tenant may use outside its projects).** A
+  grant's calls run as a tenant: inside a project its rules cover it may put
+  anything in the compose content, and what a service uses outside its
+  projects is admitted only by the grant's allowance or the project's
+  baseline (`docs/decisions/two-caller-roles.md`). A rule on a `project`,
+  `root`, `container` or `node` target may carry `compose`, an object of the
+  allowance fields (`homelab_grant_schema` `compose_fields`: `networks`,
+  `volumes` `{name, mode}`, `binds` `{source, mode}`, `bind_classes`,
+  `devices`, `gpu`, `cap_add`, `group_add`, `privileged`, `host_network`,
+  `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
+  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
+  `secret_mounts`, `image`), each optional, plus `services`, the compose
+  services the fields apply to (omitted: every service). Every value is
+  validated by the helper's own types: no wildcard, at most 256 entries per
+  list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
+  absolute path in normal form; anything else is `malformed_spec`. A
+  `compose` on a `path`, `dataset` or `global` rule is
+  `allowance_target_mismatch`; `services` on a `container` rule (its service
+  is its container's) is `allowance_services_on_container`; one that allows
+  nothing is `allowance_empty`. The allowance applies to the compose content
+  of every project the rule covers, whatever ops the rule lists: the grant's
+  call on a project carries one allowance entry per rule covering it (a
+  node rule on its node, a root rule on the project's root, the project's
+  rule, a container rule for the container the call resolved, narrowed to
+  that container's service), each for the rule's own `services`, plus the
+  server's `shared` set for the node as an entry for every service
+  (§Configuration, *Per-operation policy*); a rule on another project adds
+  nothing. Rules never merge and never widen each other: the helper judges
+  each entry on its own, an item is admitted by one entry that applies to
+  its service and admits it, and an entry's `image` pin and
+  `secret_mounts` bind only that entry's own items. A pinned entry admits
+  its items only while the service runs that entry's image as written,
+  builds nothing and the image qualifies (else `capability:image_mismatch`
+  or `capability:image_unverified`); an unpinned entry's items hold for any
+  image. So two rules may name different `image`s for one service: the
+  service running one of them gets that rule's items, and the other rule's
+  pinned items are refused. `secret_mounts` widens only a bind its own
+  rule's `binds` grants; on another rule, even one for the same services,
+  it lifts no secret check. Identical entries are sent once; a call whose
+  resolved entries exceed 256 is refused by the helper (`schema`).
+  `exec_privileged: true` on a rule listing `docker.exec` or
+  `compose.oneshot` lets those ops reach a privileged container (default
+  `false`); on any other rule it is `exec_privileged_unused`. Each of these
+  is omitted from the stored spec when unset, so a spec written without them
+  is stored, and hashed, as it always was. The server resolves the
+  allowance and sends it in the tenant role of every helper request, and the
+  node helper judges the tenant's compose content by it (an out-of-scope item
+  the allowance admits reports `allowance:<field>`, one the project's
+  baseline holds `baseline`; any other is refused with the item, see Errors,
+  `bind_denied`); node policy holds no
+  per-caller rule. Operator sessions (admin) need no allowance. At startup
+  the server logs at `warn` each rule of an active grant that lists
+  `docker.exec` or `compose.oneshot` without `exec_privileged`.
+- **Project target with a root.** `{"type": "project", "node", "project",
+  "root"}` covers the project only while it is in that policy root, and also
+  the root's paths whose first component is the project's name, so the
+  grant's tenant can create the project's directory and files before compose
+  knows the project. Without `root` it covers the project in whatever root.
 - **Behavior:** the spec is validated whole, then everything it names is
   looked up now: each node in the inventory (exact name); each `project` (and
   a path rule's `project`) and `container` on its node, asked of the node's
@@ -2423,15 +3339,24 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   of its node's policy (as the node's helper reports it, `meta.policy_get`)
   with `projects: true`; each dataset rule's `prefix`, which must be a
   dataset its node (an enabled ZFS node with a helper) lists under exactly
-  that name. A path is not checked; it is matched against what each call
-  resolves. Then the grant is stored with only the SHA-256 of its token,
+  that name. A project rule with a `root` is not looked up as a running
+  project: its root is checked as a root rule's, and a project of that name
+  the node's helper finds in another root (`compose.discover`) is refused
+  (`invalid_input`, the rule names the wrong root). A path is not checked;
+  it is matched against what each call resolves. A rule whose `compose`
+  admits a `binds` source equal to or above a `projects: true` root of its
+  node (compared component-wise on the normal forms, symlinks not followed)
+  is refused unless the allowance also sets `secret_mounts: true`
+  (`secret_mounts_required`, with the rule's `index`): such a bind reaches
+  every project's secrets. Then the grant is stored with only the SHA-256 of its token,
   expiring `ttl_minutes` from now (to the second), or with no expiry.
 - **Returns:** `{ "grant": <grant>, "token": "hlg_<64 hex>", "endpoint":
   "/mcp/grant", "note": "…" }`. The token is not retrievable again.
 - **Errors:** `invalid_input` (label, spec, approval maps, `ttl_minutes`, or
   not exactly one of `ttl_minutes` and `no_expiry`; a
-  dataset rule on a node that is not ZFS; a `root` rule naming a root
-  without `projects: true`), `unknown_node`, `not_found` (a
+  dataset rule on a node that is not ZFS; a `root` rule, or a project rule
+  with a `root`, naming a root without `projects: true`; a project rule's
+  `root` that is not the project's), `unknown_node`, `not_found` (a
   project, container, root or dataset that does not exist, or a disabled or
   helper-less node), `unreachable` and the other helper errors of the lookup,
   `state_store_failed`. An `invalid_input` for the label, the id or the spec
@@ -2440,10 +3365,13 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   for a spec that does not deserialize: an unknown or missing field, a
   wildcard, a malformed name, an ungrantable op; `no_rules`, `no_ops`,
   `unknown_op`, `op_target_mismatch`, `node_rule_refused`, `unknown_tool`,
-  `approval_for_hidden_tool`, `rule_approval_not_in_rule` for one the spec
-  checks refuse; `malformed` for
-  a label or id), and `index` when it names a rule (0-based, in `allow`).
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+  `approval_for_hidden_tool`, `rule_approval_not_in_rule`,
+  `allowance_target_mismatch`, `allowance_services_on_container`,
+  `allowance_empty`, `exec_privileged_unused`
+  for one the spec checks refuse; `secret_mounts_required` for the bind
+  check; `malformed` for a label or id), and `index` when it names a rule
+  (0-based, in `allow`).
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_list`
 
@@ -2478,7 +3406,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   how many of the grant's sessions took the notification.
 - **Errors:** `invalid_input` (malformed id; `reason` over 512 characters or
   with a control character), `not_found`, `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_extend`
 
@@ -2491,7 +3419,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
 - **Errors:** `invalid_input` (malformed id, `by_minutes` out of range, the
   new expiry too far out), `not_found`, `grant_inactive` (revoked or
   expired), `no_expiry`, `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_update`
 
@@ -2513,7 +3441,14 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   that rule's, keeping `required` where both set a key (a patch cannot loosen
   an entry the rule already has; to replace one, name its target in
   `remove_rules` and add the rule again in the same patch) and adding a key
-  only the patch sets as written, any other is appended (a rule with
+  only the patch sets as written, has its `compose` allowance unioned
+  field by field into that rule's (lists keep each entry once, flags are
+  OR-ed, `socket_proxy` keeps the wider tier; a second, different `image` is
+  `patch_allowance_image_conflict`, `index` into `add_rules`) and its
+  `exec_privileged` OR-ed in, so a patch cannot remove an allowance item (to
+  remove one, name the target in `remove_rules` and add the rule again); a
+  rule whose `compose` names other `services` than the existing rule's is
+  appended as its own rule; any other is appended (a rule with
   no ops is `patch_rule_no_ops`); each tool of `remove_approval` loses its override (one
   the spec does not set is `patch_approval_not_found`; one also in
   `set_approval` is `patch_approval_conflict`); then `set_approval` is
@@ -2545,7 +3480,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `not_found` (the grant, or a name in the spec), `unreachable` and the other
   helper errors of the lookup, `grant_inactive` (revoked or expired),
   `spec_changed` (+`current_spec_hash`), `state_store_failed`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere).
 
 ### `homelab_grant_schema`
 
@@ -2555,11 +3490,16 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   - `spec`, `patch`: the shape of a spec and of a patch, and the order a
     patch is applied in. `spec.rule_approval` describes a rule's `approval`
     map: its keys, and how it resolves into the tool's flag (the stricter
-    setting wins, and the flag cannot differ by target).
+    setting wins, and the flag cannot differ by target). `spec.compose` and
+    `spec.exec_privileged` describe a rule's allowance and its refusals.
+  - `compose_fields`: every key a rule's `compose` may hold beside
+    `services`, each with what it admits (the helper's `AllowanceFields`).
   - `target_types`: each of `project`, `root`, `container`, `path`,
     `dataset`, `node`, `global`, with its `fields` (each with a value
-    `type` from `values` and whether it is `required`), what a rule of it
-    `covers`, and what must exist when the spec is written (`must_exist`).
+    `type` from `values` and whether it is `required`; `project` has the
+    optional `root`), what a rule of it `covers`, what must exist when the
+    spec is written (`must_exist`), and `allowance: true` on the types whose
+    rule may carry `compose`.
   - `values`: the grammar of each value type: `name` (`max_len` 255),
     `root` (`pattern`), `path` (`max_len` 4096), `dataset`, `op`
     (`pattern`).
@@ -2604,6 +3544,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   stored>, "spec_hash": "<64 hex>", "added": [<rule>, …], "removed":
   [<rule>, …], "approval_changes": [{"tool", "before", "after"}, …],
   "rule_approval_changes": [{"target", "key", "before", "after"}, …],
+  "allowance_changes": [{"target", "before", "after"}, …],
   "advertised_approval_changes": [{"tool", "before", "after"}, …],
   "description": "<plain language>", "base_spec_hash": "<64 hex>" }`:
   `added` and `removed` are, per target, the ops the new spec allows that
@@ -2614,14 +3555,22 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `rule_approval_changes` lists each rule-level override that differs, per
   target (rules on one target count as one, the stricter setting kept) and
   `key` (an op key or tool name as written in the rule), with `before` and
-  `after` as for `approval_changes` and `[]` for none; `added` and `removed`
-  list ops only, not rule approval; `advertised_approval_changes` is the
+  `after` as for `approval_changes` and `[]` for none;
+  `allowance_changes` lists each target whose rules allow something
+  different beyond their ops, `before` and `after` each `{"compose":
+  [<allowance>, …], "exec_privileged": true}` (the rules' allowances on that
+  target in rule order, either member omitted when empty; `{}` for none),
+  `[]` for none; `added` and `removed` list ops only, not rule approval or
+  allowances; `advertised_approval_changes` is the
   resolved effect: each tool the new spec shows the grant whose approval flag
   the grant's `tools/list` carries differently from the stored spec's (for a
   create, from the tool's default), as `{"tool", "before", "after"}` with
   booleans (`[]` for none) — it covers every override, rule-level and
   grant-level, and the ops added or removed; `description` is the rendering of
-  `sandbox_plan` (`grants::describe`), with one line per rule-level entry; `base_spec_hash` (update only) is the hash of the
+  `sandbox_plan` (`grants::describe`), with one line per rule-level entry
+  and per allowance (`Rule n: + compose: networks [net-a]; binds
+  [/mnt/media:ro] (services web)`, `Rule n: + exec into privileged
+  containers`); `base_spec_hash` (update only) is the hash of the
   spec the preview was made against. An update made with the same `id`,
   `patch` and that hash as `expected_spec_hash` stores exactly `spec`.
 - **Errors:** `invalid_input` for a call that is no draft: neither or both
@@ -2708,6 +3657,41 @@ Prompt arguments are strings.
 
 ---
 
+## Approval — tier: write (operators)
+
+### `homelab_approve`
+
+Runs a call that answered `approval_required` (§Conventions, *Approval*),
+once the user approves it.
+
+- Arguments: `approval_id` and `summary`, both required, no other: the
+  `approval_required` answer's `data.approval_id` and `data.summary`, exactly
+  as given.
+- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the client
+  shows the user this call's input, the summary, and the user approves it.
+  Listed, and callable, only in an operator's session that can use
+  `approve_tool`: its gate is `approve_tool`, or `auto` chose elicitation for
+  a client in `honours_flag` and asks a summary the dialog cannot show
+  whole through `approve_tool` (D20). Anywhere else it does not exist for
+  the caller (`tool not found`).
+- The held call must have been made by the same caller (audit name and OAuth
+  client) in the same MCP session, and `summary` must equal the server's byte
+  for byte; otherwise `approval_mismatch`, and the call stays held. For a
+  summary that differs, the answer's `data.summary` is the stored text and
+  `data.mismatches_left` how many more mismatches the call survives: retry
+  with `data.summary` exactly. The third summary mismatch discards the held
+  call (`approval_stale`); a caller or session mismatch neither counts nor
+  tells anything of the held call. An id
+  that is not held (expired after `pending_ttl`, already used, or lost to a
+  restart) is `approval_expired`.
+- The held call then runs as it was made: its target is resolved again, and
+  if it no longer asks what was approved it is `approval_stale` and nothing
+  runs. The answer is the held call's own, with its tool's `untrusted`
+  fields; its audit row is the held tool's, beside the `approved by
+  homelab_approve` approval row.
+- Not grantable (op `approval.approve`, category `approval`). MCP only: the
+  CLI has no approval gate, as a human typed the command.
+
 ## Write tools — tier: write
 
 Compose mutation goes through two tools, both backed by `hlctrl-compose`'s
@@ -2715,10 +3699,11 @@ scheduler (the engine powering `hlctrl compose`), which sends `compose.run`
 (and, for a `rebuild` with build options, `compose.build` before it) to
 the node's helper, and both fixed-shape: a bounded `operation` — no per-container verbs, no passthrough. The destructive
 verbs are split into their own tool, `homelab_compose_remove` (`down`, `rm`,
-`rmi`), so they alone carry the client-enforced
-approval flag — Claude Code's permission rules match tool names only, so
-`down` and `restart` sharing one tool would mean sharing one approval
-treatment.
+`rmi`), so they alone are an `always` tool: an operator's call of them
+always asks (with any other reason the call finds, in one prompt), and a
+grant's tool list flags them by default — Claude Code's permission rules
+match tool names only, so `down` and `restart` sharing one tool would mean
+sharing one approval treatment.
 
 ### `homelab_compose`
 
@@ -2726,18 +3711,21 @@ Run a compose lifecycle operation against a service's stack through the target
 node's helper (`compose.run` with the project and the operation's verb; the
 helper locates the project's compose files and runs `docker compose`).
 Every verb that creates or starts containers (`up`, `rebuild`, `start`,
-`restart`) first renders the project and applies the node's bind policy and
-compose content check (`bind_denied`), since docker resolves bind sources again
-at each start; so `start` and `restart` also need a project that renders.
-`start` and `restart` also refuse, as `stale_container` (path
-`container:<name>`), an existing container whose compose config hash differs
+`restart`) first renders the project and applies the helper's compose check
+for the caller's role (`bind_denied`, see Errors), since docker resolves bind sources again at each
+start; so `start` and `restart` also need a project that renders.
+For a grant token (tenant), `start` and `restart` also refuse, as
+`stale_container` (path `container:<name>`), an existing container whose
+compose config hash differs
 from the judged render's: it was created from another config, which they
 would start unjudged; `up` recreates it. With `services`, `start` compares
 the containers of the named services and of every service they depend on
 (compose starts those too); `restart` runs `--no-deps` and compares only the
 named services'.
-For a service whose image qualifies it for something (a vetted socket proxy,
-or the image a node-policy grant pins) that the verb starts, those verbs
+An operator session's (admin's) `start` and `restart` start the containers
+that exist, and an admin's run pins and pulls no image.
+For a tenant, for a service whose image qualifies it for something (a vetted
+socket proxy, or the image the grant's allowance pins) that the verb starts, those verbs
 first run `docker pull` of the tag the compose file names and pin the run to
 the digest that pull printed: the helper renders, judges and runs the project
 with an extra helper-owned `-f` override setting
@@ -2746,7 +3734,7 @@ runs what the registry served for the tag. The services a verb starts are,
 with `services`, the named ones for `restart` and `compose.oneshot` (`--no-deps`) and the named ones
 plus every service they depend on for `up`, `rebuild` and `start`; without,
 every service. Such a service the verb does not start is pulled by nothing and
-judged as `homelab_compose_config` judges it. After an upstream tag moves, the
+judged as `compose.config` judges it. After an upstream tag moves, the
 pin names the new digest, so `start`/`restart` of that service (a
 whole-project one included) is `stale_container` until `up` recreates it.
 Compose records that override in the containers'
@@ -2779,7 +3767,7 @@ the tag. Any of these refuses the operation before compose runs.
     none is named. `rebuild` runs `docker compose up -d --build`: it rebuilds
     the images of services with a `build` section (layer cache in use, base
     images not refreshed) and recreates changed containers; like `up` it
-    renders the project and applies the node's bind policy first (the build
+    renders the project and applies the helper's compose check first (the build
     context included), and it brings the dependencies of the named services up
     with them. With `no_cache` and/or `pull` it first runs `docker compose
     build [--no-cache] [--pull]` (the named services with
@@ -2837,8 +3825,8 @@ the tag. Any of these refuses the operation before compose runs.
     operation they are `invalid_input` before anything is resolved, naming the
     option that was set. The response echoes each that was set, on success and on
     every failure body.
-  - `reason` (string, optional unless `require_reason` is set for the op —
-    `up` requires one by default; `pull`, `rebuild` and `kill` do not) — when present
+  - `reason` (string, optional unless `server.yaml` sets `require_reason` for
+    the op, and always for a grant; no op requires one by default) — when present
     and non-blank, auto-writes a changelog entry (below), whatever the
     operation.
   - `changelog` (bool, optional, default `true`) — `false` writes no entry for
@@ -2976,6 +3964,24 @@ the tag. Any of these refuses the operation before compose runs.
   `compose.kill`); a rule names a `project`, `root` or `node` target, or a
   `container` target when the call names `services` (§Routes and principals,
   *Compose: a project or its services*). The tool carries no approval flag.
+- **Content approval.** An operator's `up` and `rebuild` dry-run the project
+  first and ask about new out-of-scope items a trigger fires for
+  (§Conventions, *Content approval*); declined, nothing runs
+  (`approval_declined`). `start` and `restart` run the containers that exist
+  and deploy nothing new: they ask nothing, and neither they nor the helper
+  record anything in the baseline. An operator's `up` or `rebuild` (admin)
+  records in the baseline the items of the services it deploys; the approved
+  items are then added on top (`compose.baseline_add`, which also covers a
+  profiled service the run did not enable), and the success body carries
+  `baseline` (`{"added", "created"}` or `{"error"}`) when something was
+  asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
+  by the helper alone and never grows the baseline: it narrows it to what
+  the current render still holds.
+- **Compose standards.** While the standards are on, `up` and `rebuild`
+  dry-run the project for the caller's role first (§Conventions, *Compose
+  standards*; an operator's content approval reuses that render): a grant
+  with an error finding is refused `denied` (rule `standards`) and nothing
+  runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
   [--reason <text>] [--no-changelog]`. It takes the same `operation`,
@@ -2983,14 +3989,26 @@ the tag. Any of these refuses the operation before compose runs.
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
   glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
-  `RunEvent`s) exist only on the CLI, which also runs `check`. `--services`
+  `RunEvent`s) exist only on the CLI, which also runs `check` and
+  `standards` (`homelab_compose_standards`); `up` and `rebuild` print the
+  standards findings to stderr first and are never refused one. `--services`
   needs a `<service>` target. The CLI prints the run's real output rather than
   the tool's `containers` body.
-- **Self-target refusal** — `self_target`, same envelope, raised after discovery
-  and before any `compose.run` is sent, when any discovered match is the project named
-  by `HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE` (see *Self identity*).
-  Applies to every `operation`, including `down`, `rm` and `rmi` via
-  `homelab_compose_remove`.
+- **Self-target** — `self_target`, same envelope, raised after discovery and
+  before any `compose.run` is sent (see *Self identity*). Tenant: any
+  discovered match is the project named by `HLCTRL_MCP_SELF_PROJECT` on
+  `HLCTRL_MCP_SELF_NODE`, for every `operation`, including `down`, `rm` and
+  `rmi` via `homelab_compose_remove`. Admin: the resolved project is the
+  server's own and the operation is a lifecycle verb that touches its own
+  service (`HLCTRL_MCP_SELF_SERVICE`; every lifecycle verb while unset);
+  `pull`, and lifecycle verbs on its other services, ask for approval
+  instead.
+- **Self-network** — `self_network` (`data` `{node, project, op, reason,
+  networks}`), for every caller, raised after discovery and before any
+  `compose.run`: on the server's own node, an `up` or `rebuild` that would
+  recreate, or a `down` or `rmi` that would remove, a network the
+  server's own container is attached to, or one where that cannot be ruled
+  out (`reason: unknown`). See *Self identity*.
 - **Helper-call failures** mean compose never ran (the helper's `compose.run`
   takes the project's lock itself, before running compose), and split by
   shape:
@@ -3007,9 +4025,10 @@ the tag. Any of these refuses the operation before compose runs.
     `helper` with `kind: helper_unavailable` when the node has no helper
     listening; `denied` (+`rule`) when the helper's policy refuses the
     project; `not_found` for a project the helper does not know; `helper`
-    with its `kind` for anything else — notably `bind_denied` (the project
-    mounts a host path the node's bind policy refuses, `data.violations`
-    naming each service, path and rule); `validation_failed` when
+    with its `kind` for anything else — notably `bind_denied` (the helper's
+    compose check refused the project for the caller's role, `data.violations`
+    naming each service, path and rule, and for a tenant the refused `item`;
+    see Errors); `validation_failed` when
     `docker compose config` refuses the project. Compose-command output remains
     redacted to the server log; these are hlctrl's own diagnostics and are
     not.
@@ -3029,6 +4048,24 @@ the tag. Any of these refuses the operation before compose runs.
   without a separate build. The call-failure shapes above (the standard
   envelope and `lock_acquire_failed`) carry `stage` and the echoed options
   as well.
+- **Secret scrub.** The helper replaces every known secret value of the
+  project (its set as for `homelab_logs`) by `<redacted>` in compose's stdout
+  and stderr as they stream (after its stderr redaction of dotenv parse
+  errors), and in the errors it returns (`validation_failed` stderr,
+  `bind_denied` paths and items); `compose.config`, behind the compose
+  validation of the file tools, scrubs its `error`, host paths, refusals and
+  items the same way and reports `redactions`; `homelab_compose_baseline`'s
+  items are scrubbed the same way, each value also matched in the
+  JSON-escaped form the baseline store keeps an unjudged key's value in. For
+  an operator the set also holds every `env_file` the compose files name in
+  another directory's `secrets/` (compose's own errors can quote a line of
+  one). A grant's compose files are its own to write, so of such a file its
+  set holds only what the project's containers hold, as for `homelab_logs`
+  (naming a file adds none of its other values); its compose check refuses
+  the file before compose reads it in any case. The CLI shows the scrubbed
+  output. A project whose set cannot be established (an entry directly in a
+  `secrets` directory unreadable, more than 16 MiB of values) is refused before
+  compose runs. Best-effort against re-encoded output.
 - **Limits.** Every compose child the helper runs is killed after a time
   limit and an output cap: `build` (`compose.build`), `up`, `pull` and
   `rebuild` (they may build or pull images) after 2 hours, every other
@@ -3041,12 +4078,103 @@ the tag. Any of these refuses the operation before compose runs.
   number of older lines left out, when it is not zero); the CLI event stream
   carries every line.
 
+### `homelab_compose_baseline`
+
+Reads a compose project's baseline: the out-of-scope items the owner
+established, which a tenant may keep and which an operator is not asked about
+again (§Conventions, *Content approval*). Never writes.
+
+- Arguments: `service` (a project, service or container name, resolved as for
+  `homelab_secret_list`), `node?`.
+- The node's helper answers `compose.baseline` for the caller's role: the
+  admin for an operator, a tenant confined to the resolved project for a grant
+  (the helper refuses any other project too).
+- **Returns:** `{ "node", "project", "exists", "origin", "updated"?,
+  "project_items", "services" }`. `exists: false` is a preview: no record yet,
+  and the view is what seeding it from the project's running containers would
+  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`,
+  `seed` or `tenant_narrow`; `updated` is RFC 3339 UTC, absent for a preview.
+  `project_items` are the project-level items (network and volume
+  definitions, top-level keys, include and extends files); `services` maps
+  each compose service to `{ "definition_digest"?, "built", "items": [{ "item",
+  "elevated" }] }`, each `item` tagged by `kind` (`bind`, `network`, `cap`,
+  `privileged`, ...), `elevated` when it is root-equivalent on the node or
+  reaches the host (a bind outside the node's roots included), and
+  `definition_digest` present when the service holds an elevated item (it
+  stays the tenant's only while the definition keeps that digest and the
+  service runs a registry image; an admin is not held to it).
+- **Secret scrub.** Every text the items carry (an unjudged key's value, a
+  definition's options, a bind source) is scrubbed by the helper with the
+  project's set, as `homelab_compose`'s output is; an unjudged key's value is
+  stored as canonical JSON, so each value is also matched in its JSON-escaped
+  forms. A set the helper cannot establish refuses the read.
+- **Errors:** `not_found` for a project the node does not define; a grant
+  outside its rules is `forbidden_by_grant`; the helper's `conflict`
+  (`baseline_unreadable`) for a record it cannot read.
+- Tier: base, read. Mode `never` (no approval). Op `compose.baseline`,
+  grantable on a `project`, `root` or `node` target. Policy key
+  `compose.baseline`, no reason required.
+- There is no tool that adds to a baseline: an operator grows it by running
+  the project or approving a change, and an item meant for a tenant belongs
+  in its grant's allowance.
+- **CLI.** `hlctrl compose-baseline <SERVICE> [--node <name>] [-o json]`, over
+  the same `hlctrl_core::compose_baseline::baseline`, for the admin. The table
+  prints the record's state, then the project items and each service's items
+  (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
+
+### `homelab_compose_standards`
+
+Checks compose projects against the homelab compose standards (§Conventions,
+*Compose standards*) as they stand on the node. A read: it refuses no one.
+
+- Arguments: `service?` (a project, service or container name, resolved as
+  for `homelab_compose_baseline`), `node?`. With `service`: that one project
+  (`node` only to pick among nodes). Without: every compose project on
+  `node`, or on every helper node; for a grant, only the projects its
+  `compose.standards` rules cover, on the nodes they name.
+- Each project is dry-run by its node's helper (`compose.config`, every
+  profile enabled) with the caller's role, then checked
+  (`hlctrl_core::standards::project_report`).
+- **Returns:** `{ "enabled", "projects": [{ "node", "project", "checked"?,
+  "findings"?, "summary"?, "drift_error"? }], "errors": [{ "node",
+  "project"?, "error" }] }`. Besides the file findings, each running
+  container whose live endpoint `GwPriority` on a network differs from what
+  the network expects is a finding of kind `drift` (`container`, `network`,
+  `expected`, `actual`, `source`; read with `docker.container_detail` for
+  the caller's role, `hlctrl_core::standards::drift::gw_priority_drift`);
+  `drift_error` says why the containers could not be read. An engine older
+  than 28 reports no `GwPriority`, and its endpoints are not judged. A
+  running container whose health is `unhealthy`, or that reports no health
+  at all unless its service is a commented `disable: true` opt-out, is a
+  `drift` finding of rule `standards:healthcheck` (from the same
+  `docker.container_detail` read, `drift::container_drift`; one still
+  `starting` is not judged).
+  `checked`, `findings` and `summary` are absent while the standards are off
+  (`enabled: false`, and then nothing is asked of any node when no `service`
+  is named). A project that does not render, or a node that could not be
+  asked, is an `errors` entry; a project directory with no compose file yet
+  is skipped.
+- **Errors:** target resolution (`not_found`, `ambiguous`) with `service`;
+  `unknown_node`; a grant outside its rules is `forbidden_by_grant`.
+- Tier: base, read. Mode `never` (no approval). Op `compose.standards`,
+  grantable on a `project`, `root` or `node` target. Policy key
+  `compose.standards`, no reason required.
+- **CLI.** `hlctrl compose standards [<SERVICE> [--node N] | --node N |
+  --all-nodes] [-o json]`, over the same `project_report`, for the admin. The
+  table prints each project's summary, then one `warning:` (or `excepted:`)
+  line per finding with its quoted line, escaped for the terminal; `-o json`
+  is the tool's body. It exits 1 when a project could not be checked, never
+  for a finding. `hlctrl compose up` and `rebuild` print the same lines to
+  stderr before they run, and `hlctrl file-write`, `file-edit` and
+  `secret-wire` print a compose file's findings to stderr (their `-o json`
+  body carries `standards`); none of them is refused a finding.
+
 ### `homelab_compose_remove`
 
 Take down a service's compose project, or remove its containers or its
 containers and images, through its node's helper. Shares its implementation with `homelab_compose`
 (same target resolution, lock handling, progress notifications, auto-changelog and error shapes above)
-except for its verbs and its approval flag. The helper locates the project's
+except for its verbs and its approval mode (`always`). The helper locates the project's
 compose files and runs `docker compose`.
 
 - **Args:**
@@ -3069,15 +4197,13 @@ compose files and runs `docker compose`.
     either with a non-empty `services` is `invalid_input`, refused before any
     node is asked, any lock taken or anything run. The response echoes
     `services` when given.
-  - `reason` (string, schema-optional) — required for `down` by the default
-    policy (`compose.down`'s `require_reason` defaults to `true`, as
-    `compose.up`'s); `compose.rm` and `compose.rmi` default to `false`. When
-    present and non-blank, auto-writes a changelog entry on success, tagged
+  - `reason` (string, optional) — required only where `server.yaml` sets
+    `require_reason` for the op, and for a grant. When present and non-blank, auto-writes a changelog entry on success, tagged
     `["docker", <operation>]`.
   - `changelog` (bool, optional, default `true`) — as on `homelab_compose`
     (operator principals only: a grant's call with `false` is
     `invalid_input`).
-- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+- An `always` tool (§Conventions, *Approval*), never flagged: the server asks for it, with any `self_target` reason in the same prompt — see the
   Conventions section and DESIGN.md. Claude Code prompts for it on every
   call, in every permission mode, and no allow rule suppresses that.
 - **Grants:** the op is `compose.<operation>` (`compose.down`, `compose.rm`,
@@ -3092,7 +4218,7 @@ compose files and runs `docker compose`.
   runs these over several projects, with `--node <name>` and no service,
   `--all-nodes`, and `--include` / `--exclude` globs (an invalid glob is
   refused before any node is asked); the tool takes one project. The CLI asks
-  for no confirmation: approval is the tool's approval flag, on the MCP edge.
+  for no confirmation: approval is the MCP edge's (the CLI is the admin).
 - **Returns, gate errors, target-resolution errors, helper-call failures and
   compose-command failure:** identical in shape to `homelab_compose` above,
   with `"operation"` the one requested.
@@ -3130,7 +4256,7 @@ emitted.
   delegation (observed on one deployment, not covered by a test). No client is ever expired. The helper
   writes a mount point no other mount covers; a filesystem with NFS state all
   of whose mounts are covered is the `mount_covered` blocker.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true` — see the
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere) — see the
   Conventions section and DESIGN.md.
 - **Policy:** `dataset.destroy` (§Configuration). `reason_required` before any
   SSH call.
@@ -3142,15 +4268,21 @@ emitted.
   the destroy (it already happened) — it is reported in the `changelog` field of
   the result.
 - **Guard:** the node policy's `fs` mapping must let the caller name the
-  dataset and allow `Destroy` on it and on every descendant. Mutations are
-  default-deny, so a node needs an `allow_datasets` entry covering the target; an entry admits the
-  dataset it names and everything under it (e.g. `pool4/backup/syncoid` for a
-  replica hierarchy). A dataset the guard will not let be named, or will not let
+  dataset and allow `Destroy` on it and on every descendant. For a **tenant**,
+  mutations are default-deny, so a node needs an `allow_datasets` entry
+  covering the target; an entry admits the dataset it names and everything
+  under it (e.g. `pool4/backup/syncoid` for a replica hierarchy). For an
+  **admin**, no allow entry is needed (the tool's `always` approval stands in
+  for it); `block_datasets`, the floor (`docker/system`, a pool root,
+  `helper_integrity`) and the preflight's blockers bind every caller. A dataset the guard will not let be named, or will not let
   be destroyed, fails the call `denied`: after the pool has been resolved (a
   read-only `zfs.pools`), before the preflight reads anything, and before
   anything is changed. A *descendant* the guard refuses or hides is a
   `guard_denied` blocker no remediation covers, so the call is refused with `fs`
-  and that blocker.
+  and that blocker. A hierarchy any of whose datasets is mounted where the
+  helper's own files are (`/`, `/etc`, `/var/lib`, the helper's state, policy or
+  binary directory) is refused by the helper's dry run, unmount and destroy with
+  `denied`, `rule: helper_integrity`, for every caller.
 - **Sequence** (the order of `steps`; the server logs the request, each step as
   it runs and the outcome at `info` level, a failure at `warn`):
   1. The guard is asked for `Destroy` on the dataset (`denied` if it refuses);
@@ -3254,8 +4386,8 @@ emitted.
   - Listing one client in `sharenfs` by both IP address and hostname produces
     duplicate-export warnings that make unsharing unreliable; use one.
   - A syncoid replica is not pruned with its source. Destroy it with a second
-    call against the replica's node and pool (an `allow_datasets` entry in
-    that node's policy is needed there).
+    call against the replica's node and pool. An admin needs no
+    `allow_datasets` entry there; a grant does.
   - After destroying a dataset that had a `zfs-mount-generator` systemd mount
     unit, run `systemctl daemon-reload` on the node; the tool does not.
   - A dataset reported orphaned may still be bind-mounted by another compose
@@ -3367,7 +4499,13 @@ emitted.
 
 Each is served by the node's helper (`hlctrl-priv`), which checks its policy
 (`allow_datasets` / `block_datasets` for datasets, the roots for paths) and
-takes the locks it needs itself. A dataset argument is a lookup key: the node is
+takes the locks it needs itself. A **tenant**'s dataset mutation needs an
+`allow_datasets` entry. An **admin**'s does not (create, set, inherit, share,
+rollback, snapshot destroy and a hold release, destroy): the tool asks the
+owner instead, as an `always` tool, or for `homelab_dataset_create` by the
+trigger `write_unlisted_dataset`. `block_datasets` and the floor bind every
+caller. A snapshot or a hold (`homelab_snapshot_create`, which asks nothing)
+still needs an `allow_datasets` entry for every caller. A dataset argument is a lookup key: the node is
 the one hosting the dataset's pool (`node` names it when more than one does;
 `ambiguous`, `not_found` otherwise), and the helper's own validation applies at
 the handler — a name with a wildcard (`* ? [`), an empty or `.` component, a
@@ -3495,29 +4633,56 @@ Create a ZFS dataset (`zfs create`, never `-p`: the parent must exist).
   `acltype`, `sharenfs` or a user property `ns:name`; each value checked by that
   property's rule — sizes are plain decimal bytes, `none` where the property
   takes it, `sharenfs` as in `homelab_dataset_set`), `reason?`.
-- A property outside that set (`mountpoint`, `canmount`,
-  `readonly`, `encryption`, …) is `invalid_input`. A user property in the
-  reserved `dredge:` namespace is `denied` with `rule: reserved_property`
-  (`fs-dredge` reaps `pre-` snapshots by `dredge:ttl`; the operator sets a
-  dataset's with `zfs` directly). A mountpoint that already exists must be an empty
-  directory, otherwise `helper` with `kind: conflict`, `data.reason:
-  mountpoint_not_empty` and `data.path`; the check runs under the lock of the
-  project the mountpoint lies in, if any. If a step after the create
-  fails, the helper destroys the dataset again (never `-r`) and says so in the
-  error (`data.undo = "failed"` when that fails too).
+- **Properties by role.** Every value is checked by that property's rule.
+  - *Admin* (an operator session, the CLI): the set above, and what
+    `homelab_dataset_set` lets the owner set: a `dredge:*` property (a
+    `dredge:ttl` is a retention such as `30d`), `readonly`, `canmount`,
+    `snapdir`, `copies`, `sync`, `primarycache`, `volsize`, and the owner's
+    `sharenfs` grammar. `mountpoint` is the `mountpoint` argument, never a
+    property (`invalid_input`), so it is planned beneath a policy root; and
+    `encryption` is settable by no one. A create with a property beyond the
+    tenant's set (the helper's `settable_by` and `check_value_for`: one a
+    tenant may not name, or a value only the owner's grammar admits) asks
+    the owner's approval (trigger `dataset_props`, §Conventions,
+    *Approval*); a create of ordinary properties, a strict `sharenfs`
+    included, runs unasked. `readonly=on` is applied after the mountpoint
+    directory has its owner and mode (a read-only mount takes neither), and a
+    dataset created with `canmount=off` or `noauto` is not mounted, so it has
+    no mountpoint directory: `owner`, `group` and `mode` are then `conflict`
+    (`data.reason: not_mounted`).
+  - *Grant (tenant):* an admin-only native property is `invalid_input` and a
+    `dredge:` property is `forbidden_by_grant` (`fs-dredge` reaps `pre-`
+    snapshots by `dredge:ttl`; the helper itself answers a tenant's `dredge:`
+    property `denied`, `rule: reserved_property`); `sharenfs` is an
+    operator's alone (`forbidden_by_grant`, below; the helper keeps a
+    tenant's strict grammar of `homelab_dataset_set` behind it). A grant is
+    never asked.
+  - *Every caller:* a mountpoint, given or inherited, where the helper's own
+    files are is `denied` with `rule: helper_integrity` (the mountpoint is
+    checked as a mutation of that path). A mountpoint that already exists
+    must be an empty directory, otherwise `helper` with `kind: conflict`,
+    `data.reason: mountpoint_not_empty` and `data.path`; the check runs under
+    the lock of the project the mountpoint lies in, if any. If a step after
+    the create fails, the helper destroys the dataset again (never `-r`) and
+    says so in the error (`data.undo = "failed"` when that fails too).
 - A grant may name a `mountpoint` only at or beneath a `path` rule (no
   `project`) listing `dataset.create` on the node, or under a `node` rule, and
   set only `compression`, `recordsize`, `atime`, `relatime`, `quota`,
   `refquota`, `xattr` and `acltype`; anything else is `forbidden_by_grant`,
   checked before the node is asked (§Routes and principals, *Grant
   enforcement*).
-- Tier: write; no approval flag. Policy key `dataset.create`.
+- Tier: write; `dynamic` approval (`dataset_props` above, and
+  `write_unlisted_dataset`: an admin's create of a dataset no
+  `fs.allow_datasets` entry covers asks, in the same prompt; a grant's is
+  `denied`, rule `allow_datasets`; no approval flag). Policy key `dataset.create`.
 - **Returns:** `{ "node", "dataset", "mountpoint"?, "after": <the mountpoint
   root's stat: kind, size, mtime_ns, uid, gid, owner?, group?, mode, nlink,
   dev, ino> | null, "warnings"?: ["not_shared"], "changelog" }`. `mountpoint`
   is absent when the dataset is not mounted.
 - **CLI.** `hlctrl dataset-create DATASET [--node N] [--mountpoint P]
-  [--owner O] [--group G] [--mode M] [--prop NAME=VALUE]... [--reason R]`.
+  [--owner O] [--group G] [--mode M] [--prop NAME=VALUE]... [--reason R]`. `--prop` takes the same
+  properties as an admin's `props`; the CLI is the owner at a terminal and
+  asks nothing.
 
 ### `homelab_dataset_set`
 
@@ -3533,6 +4698,19 @@ node.
   `false`), `reason?` — `prop` one of the properties `homelab_dataset_create`
   takes (`sharenfs` included), `value` checked by its rule and required
   unless `inherit` is true.
+- The owner (an operator session, the CLI) may also name, behind this
+  tool's approval: a `dredge:*` property (a `dredge:ttl` value is a retention,
+  1 to 6 digits and one unit of `s`, `m`, `h`, `d`, `w` or `y`, e.g. `30d`);
+  `mountpoint` (`none`, `legacy`, or a normalized absolute path that must lie
+  strictly beneath a policy root, be allowed by `fs.allow_paths`, and be absent
+  or an empty directory: otherwise `denied` or `helper` with `kind: conflict`,
+  `data.reason: mountpoint_not_empty`; an inherit is checked against the
+  mountpoint it would inherit; the check runs under the lock of the project the
+  new mountpoint lies in); `readonly` (`on`/`off`); `canmount`
+  (`on`/`off`/`noauto`); `snapdir` (`hidden`/`visible`/`disabled`); `copies`
+  (`1`..`3`); `sync` (`standard`/`always`/`disabled`); `primarycache`
+  (`all`/`none`/`metadata`); `volsize` (plain decimal bytes); and the wider
+  `sharenfs` grammar below. `encryption` is settable by no one.
 - A `sharenfs` value is `off`, or comma-separated options that name their
   clients: at least one `ro=`/`rw=` with `:`-separated clients (each a host
   name, an IPv4 address or an IPv4 network `a.b.c.d/1`..`/32`, optionally
@@ -3548,9 +4726,23 @@ node.
   rewritten. `no_root_squash` with an explicit client list (as in
   `rw=192.0.2.5:192.0.2.10,no_root_squash`) is accepted. The node's helper applies the same grammar. Setting
   `sharenfs` shares (or unshares) the dataset at once.
-- A `dredge:*` property is `denied` (`rule: reserved_property`), as for
-  `homelab_dataset_create`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`: a native
+- The owner's `sharenfs` grammar adds what exports to every host or many: `on`,
+  a bare `ro` or `rw`, a `/0` network, a host name with `*`/`?` wildcards (`*`
+  alone among them), and IPv6 clients (bracket-free, an optional `/0`..`/128`
+  prefix). The option set is the same closed one; a space, a quote or an
+  unknown option is `invalid_input` for every caller.
+- For a grant, a `dredge:*` property is `denied` (`rule: reserved_property`),
+  and the owner-only properties above are `invalid_input`.
+- A dataset that is mounted (by its `mountpoint`, or by a live `legacy`
+  mount) where the helper's own files are — `/`, `/etc`, `/var/lib`,
+  `/var/lib/hlctrl-priv`, the policy directory, the binary's directory, … — or
+  that has a child mounted there, is `denied` with `rule: helper_integrity`
+  for every caller when the property can change what is mounted there or who
+  reaches it (`mountpoint`, `canmount`, `readonly`, `sharenfs`): those files
+  change only through the config repo and `helper.update`. A tuning property
+  (`compression`, `atime`, a quota, ...) is not refused, so it can be set on
+  a ZFS-on-root pool.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): a native
   property (`reservation`, `quota`) can starve other datasets, and a user
   property (`com.sun:auto-snapshot`) can switch off other tooling;
   `sharenfs` exports data to the network. Tier: write. Policy key
@@ -3562,8 +4754,8 @@ node.
   `inherited from <ds>`, `received`, `temporary` or `-`.
 - **CLI.** `hlctrl dataset-set DATASET PROP VALUE [--node N] [--reason R]
   [--yes]`; `hlctrl dataset-inherit DATASET PROP [--node N] [--reason R]
-  [--yes]` is the `inherit: true` form. The dataset name is retyped unless
-  `--yes`.
+  [--yes]` is the `inherit: true` form. Neither asks for a confirmation (the
+  change is reversible); `--yes` is accepted and ignored.
 
 ### `homelab_dataset_share`
 
@@ -3573,7 +4765,8 @@ after a reboot left it unshared; set the property with `homelab_dataset_set`.
 - **Args:** `dataset`, `node?`, `reason?`.
 - A dataset with `sharenfs=off` is `helper`, `kind: conflict`, `data.reason:
   sharenfs_off`.
-- Tier: write; no approval flag. Policy key `dataset.share`.
+- Tier: write. An `always` tool (§Conventions, *Approval*): exporting a
+  dataset over NFS reaches beyond the node. Policy key `dataset.share`.
 - **Returns:** `{ "node", "sharenfs", "changelog" }`.
 - **CLI.** `hlctrl dataset-share DATASET [--node N] [--reason R]`.
 
@@ -3633,13 +4826,13 @@ the file.
 - **Args:** `dataset`, `node?`, `expected_sha256`, `use_template?` (list of
   `[template_NAME]` names without the prefix, at most 8, each `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`),
   `autosnap?`, `autoprune?`, `recursive?` (`yes`, `zfs` or `no`),
-  `process_children_only?`, `reason`. At least one managed key is required. A
+  `process_children_only?`, `reason?`. At least one managed key is required. A
   managed key left out is removed from the section; any other key the section
   carries is kept as it is (`kept_keys` in the result). A wildcard, a value the
   helper's grammar refuses, a `use_template` list with a name containing a
   comma, an empty list or more than 8 names are `invalid_input` before any
-  node is asked; a blank `reason` is `reason_required` (policy key
-  `sanoid.set`, `require_reason` true).
+  node is asked. A `reason` is required only where `server.yaml` opts
+  `sanoid.set` in, and for a grant (`reason_required`).
 - **The dataset must exist.** Both ingress paths resolve it against the node's
   own ZFS listing first (`ZfsManager::sanoid_set`) and send the helper the
   listed name; a dataset the node does not list is `not_found`.
@@ -3664,8 +4857,10 @@ the file.
   or the program is not found); see `docs/filesystem-privileges.md`.
 - **Write.** The candidate file is checked by sanoid itself in a private
   scratch directory (`sanoid --configdir … --cache-dir … --run-dir …
-  --take-snapshots --readonly`, which takes no snapshot and runs no script;
-  sanoid has no check-only flag). A rejection is `helper` with `kind:
+  --readonly`, with no action flag: sanoid only parses and checks the
+  configuration, lists no snapshot, takes none and runs no script, so the
+  check is quick however many snapshots the node has; sanoid has no
+  check-only flag). A rejection is `helper` with `kind:
   command_failed`, `data.reason: sanoid_check`, sanoid's exit code and its
   stderr in `data.stderr`, and the file is untouched; without sanoid installed
   the op is `unavailable`. Then the candidate is written beside the file,
@@ -3682,9 +4877,8 @@ the file.
 - The changelog entry (area `zfs`, op `sanoid.set`, node, `reason` as the
   summary) has the subject `<dataset> sanoid section: <before> -> <after>`,
   each side on one line.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`: the dataset may
-  stop being snapshotted or pruned. Tier: write. Policy key `sanoid.set`,
-  `require_reason` true.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): the dataset may
+  stop being snapshotted or pruned. Tier: write. Policy key `sanoid.set`.
 - **Errors:** `invalid_input`, `reason_required`, `unknown_node`, `not_found`,
   `ambiguous`, `denied`, `locked`, `unreachable`, `stale_read`, `helper`;
   `forbidden_by_grant`.
@@ -3700,10 +4894,11 @@ the file.
   compared against, so what was checked is what is changed.
 - **CLI.** `hlctrl sanoid set DATASET --expected-sha256 SHA [--use-template T]…
   [--autosnap true|false] [--autoprune true|false] [--recursive yes|zfs|no]
-  [--process-children-only true|false] --reason R [--node N] [--yes]`: the
+  [--process-children-only true|false] [--reason R] [--node N] [--yes]`: the
   arguments go through the tool's parser (`fs::sanoid::SetRequest`) with the
-  same refusals, the dataset name must be retyped unless `--yes`, and the
-  changelog entry is written after the change succeeded.
+  same refusals, nothing is asked (`--yes` is accepted and ignored;
+  `--expected-sha256` guards the change), and the changelog entry is written
+  after the change succeeded when a reason was given.
 
 ### `homelab_sanoid_remove`
 
@@ -3711,7 +4906,7 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
 §11.12). The same lock, compare-and-swap, sanoid check and atomic replace as
 `homelab_sanoid_set`.
 
-- **Args:** `dataset`, `node?`, `expected_sha256`, `reason`.
+- **Args:** `dataset`, `node?`, `expected_sha256`, `reason?`.
 - The name is resolved by the shared function (`ZfsManager::sanoid_remove`):
   against the node's ZFS listing, or, for a dataset the node no longer lists,
   against the sections of the file, so a stale section can be removed. A name
@@ -3721,35 +4916,40 @@ Remove one dataset's section from the node's sanoid.conf (`sanoid.remove`,
   section stay where they are.
 - **Returns:** as `homelab_sanoid_set`, with `after` empty. The changelog
   subject is `<dataset> sanoid section: <removed text> -> (none)`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
-  Policy key `sanoid.remove`, `require_reason` true.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
+  Policy key `sanoid.remove`.
 - **Errors:** as `homelab_sanoid_set`.
 - Grantable, on a `dataset` or `node` rule. A grant may not remove a section
   that carries `recursive`, `process_children_only` or `skip_children`
   (`forbidden_by_grant`).
-- **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA --reason R
-  [--node N] [--yes]`.
+- **CLI.** `hlctrl sanoid remove DATASET --expected-sha256 SHA [--reason R]
+  [--node N] [--yes]`; nothing is asked (`--yes` is accepted and ignored).
 
 ### `homelab_dataset_rollback`
 
-Roll a dataset back to one of its `pre-*` snapshots (`zfs rollback`).
+Roll a dataset back to one of its snapshots (`zfs rollback`): a `pre-*` one
+for a grant, any for the owner.
 **IRREVERSIBLE**: everything written to the dataset since the snapshot is lost
 and every newer snapshot is destroyed. Containers using the dataset are not
 stopped or restarted; that is the caller's decision.
 
-- **Args:** `snapshot` (`pool/ds@pre-…`; a snapshot that is not `pre-*` is
-  `invalid_input`), `node?`, `destroy_later` (bool, default `false`), `reason?`.
+- **Args:** `snapshot` (`pool/ds@…`; for a grant, a snapshot that is not
+  `pre-*` is `invalid_input`; the owner may roll back to any snapshot, behind
+  this tool's approval), `node?`, `destroy_later` (bool, default `false`),
+  `reason?`.
 - The tool lists the dataset's snapshots and takes those newer than the target
   (by `createtxg`). If there are any and `destroy_later` is false the call is
   `helper` with `kind: conflict`, `data.reason: later_snapshots` and
   `data.later` naming them, and nothing is sent; the helper answers the same
   when the set changed between the listing and the call (re-issue). With
   `destroy_later` it sends exactly that set; the helper destroys them only if
-  all are `pre-*`, unheld and uncloned, and no bookmark is newer than the
-  target — otherwise `helper` with `kind: conflict` and `data.reason` `held`,
-  `cloned`, `later_not_pre` or `later_bookmarks`. A target the dataset
-  does not have is `not_found`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+  all are unheld and uncloned (and, for a grant, `pre-*`), and no bookmark is
+  newer than the target — otherwise `helper` with `kind: conflict` and
+  `data.reason` `held`, `cloned`, `later_not_pre` (a grant only) or
+  `later_bookmarks`. A target the dataset does not have is `not_found`. A
+  dataset mounted where the helper's own files are is `denied` with `rule:
+  helper_integrity`, for every caller (as in `homelab_dataset_set`).
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `dataset.rollback`.
 - **Returns:** `{ "node", "rolled_back_to", "destroyed": ["pool/ds@…", …],
   "changelog" }`.
@@ -3978,8 +5178,9 @@ destroy, nor `fs-dredge` — until every hold on it is released
 
 On a btrfs node it takes a snapshot path instead (§btrfs subvolumes).
 
-Destroy one `pre-*` snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or
-`-d`). **IRREVERSIBLE**.
+Destroy one snapshot (`zfs destroy pool/ds@snap`, never `-r`, `-R` or `-d`): a
+`pre-*` one for a grant, any for the owner, behind this tool's approval.
+**IRREVERSIBLE**.
 
 With `release_hold` it destroys nothing: it releases one user hold from the
 snapshot (`zfs release`, never `-r`), so a snapshot with no other hold can then
@@ -3988,8 +5189,8 @@ be destroyed, and reaped by `fs-dredge`.
 - **Args:** `snapshot`, `release_hold?`, `node?`, `reason?`. The op is picked
   from `release_hold` before policy and grant are checked: absent,
   `snapshot.destroy`; present, `snapshot.release`.
-  - Destroy: a snapshot that is not `pre-*` is `invalid_input`; one with a
-    user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
+  - Destroy: for a grant, a snapshot that is not `pre-*` is `invalid_input`;
+    one with a user hold is `helper`, `kind: conflict`, `data.reason: held`; one with
     clones `data.reason: cloned`.
   - Release: `release_hold` is the tag to release, with the rules of
     `homelab_snapshot_create`'s `hold` (`invalid_input` otherwise).
@@ -3997,7 +5198,7 @@ be destroyed, and reaped by `fs-dredge`.
     and authorized as for the other dataset tools, and the snapshot is looked
     up in that dataset's listing (`not_found` when absent). A tag the
     snapshot does not carry is `not_found`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`, for a release
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere), for a release
   too. Tier: write. Policy keys `snapshot.destroy` and `snapshot.release`.
 - **Returns:** destroy: `{ "node", "snapshot", "destroyed": true,
   "changelog" }`; release: `{ "node", "snapshot", "hold", "released": true,
@@ -4042,14 +5243,15 @@ volumes or networks.
 - **Args:** `node` (required), `unused_older_than_hours?` (1 to 8760; absent
   removes dangling images only, present removes every unused image older than
   that; anything else is `invalid_input`), `reason?`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `docker.image_prune`.
 - **Returns:** `{ "node", "deleted": [ids], "untagged": [references],
   "space_reclaimed": "<docker's text>", "changelog" }`.
 - **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `not_found`
   (`no_helper`), `unreachable`, `denied`, `helper`.
 - **CLI.** `hlctrl docker-image-prune NODE [--unused-older-than-hours N]
-  [--reason R] [--yes]`; the node name is retyped unless `--yes`.
+  [--reason R] [--yes]`; nothing is asked (the images can be pulled again);
+  `--yes` is accepted and ignored.
 
 ### `homelab_helper_update`
 
@@ -4073,7 +5275,7 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `helper: false` is `not_found` with `data.reason: no_helper`, and is not contacted),
   `version?` (`X.Y.Z`, strict numeric; absent means this server's own version; anything else
   is `invalid_input`), `reason?`.
-- Carries `_meta["anthropic/requiresUserInteraction"]: true`. Tier: write.
+- An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere). Tier: write.
   Policy key `helper.update`; grant op key `helper.update` (target kind node).
 - **Returns**, `status` one of:
   - `updated`: `{ "node", "status", "platform": "debian"|"nixos", "action": "installed"|"started",
@@ -4111,7 +5313,8 @@ tool: a helper newer than the version is left alone, and rolling back is done on
   `unit_state`, `not_upgraded`, or a failed `curl`). A failed call changes nothing on the
   node.
 - **CLI:** `hlctrl privileges --update [--version X.Y.Z] [--reason R] [--node X |
-  --all-nodes]`, on the same `node_ops::helper_update`. It updates every enabled helper node
+  --all-nodes]`, on the same `node_ops::helper_update`. It asks for no confirmation
+  (`--yes` is accepted and ignored). It updates every enabled helper node
   by default (a node marked `helper: false` is listed `skipped` in that scan, and refused as
   here when named with `--node`); `--reason` writes the same changelog entry for each node
   changed. Its `-o json` body carries this tool's fields per node (`node`, `host`, `status`,
@@ -4171,9 +5374,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   -u`: `[A-Za-z0-9_.-]{1,32}(:[A-Za-z0-9_.-]{1,32})?`, no leading `-`),
   `workdir?` (`docker exec -w`: an absolute path, at most 4096 bytes, no NUL),
   `timeout_secs?` (1 to 3600; default 60), `max_output_bytes?` (1 to 16777216,
-  16 MiB; default 1048576, 1 MiB), `reason` (required by default: policy key
-  `docker.exec` has `require_reason` true; a blank or missing one is
-  `reason_required`). A value outside these
+  16 MiB; default 1048576, 1 MiB), `reason?` (required only where
+  `server.yaml` sets `require_reason` for `docker.exec`, and for a grant; a
+  blank or missing one is then `reason_required`). A value outside these
   rules is `invalid_input`, refused whole (nothing is stripped), before any
   node is asked. An argv element may start with `-`: it runs after the
   container, as the command's own argument, never as a `docker exec` option.
@@ -4215,7 +5418,7 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   grant only when every candidate is in scope, and is otherwise
   `forbidden_by_grant`, as is `not_found`.
 - **Returns:** `{ "node", "service", "container", "exit_code", "stdout",
-  "stderr", "timed_out", "truncated", "duration_ms", "redactions",
+  "stderr", "timed_out", "truncated", "duration_ms", "redactions", "scrub_incomplete"?,
   "changelog" }`, plus
   `"note"` when `timed_out` or `truncated` is true. A command that exits
   non-zero is a successful call with that `exit_code` (128 + signal for a
@@ -4236,9 +5439,11 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   process dockerd started in the container, and `note` says so. A killed client
   whose status could not be reaped is an error (`helper`, kind
   `limit_exceeded`) rather than a result.
-- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default, so an
-  operator is not prompted; a grant's `approval` map can set it for that grant
-  (`"homelab_docker_exec": "required"`). Tier: write. Policy key `docker.exec`, with `require_reason = true` by default; the
+- Mode `dynamic` by default (§Conventions, *Approval*): it carries no
+  `_meta["anthropic/requiresUserInteraction"]` flag, and a grant's `approval`
+  map can set it for that grant (`"homelab_docker_exec": "required"`). Tier:
+  write. Policy key `docker.exec` (`require_reason` false by default for an
+  operator; a grant always needs a `reason`); the
   project the policy is resolved for is the resolved container's compose
   project, and the check runs after resolution, so a missing reason on a
   service that does not resolve is that resolution's error.
@@ -4256,20 +5461,27 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   every container of the projects in its root. A grant may
   name the `hlctrl-mcp` container or its project in a rule, but the call is
   still refused (below).
-- **Self-target refusal.** A resolved container of the server's own compose
-  project (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self
-  identity*) is refused with `self_target`, whoever calls, before any
-  `docker.exec` is sent: a command there would run beside the server's
-  credentials and secrets. The refusal exists only when both variables are
-  set: without them the server's own containers are exec-able, and startup
-  logs a warning saying so. See `docs/operation-safety-architecture.md` §6,
-  *Reach of `homelab_docker_exec`*.
-- **Approval.** The tool is unflagged by default; a grant's `approval` map can
-  flag it for that grant, and an interactive client then prompts on every call.
-  A grant principal has no interactive client: for it the map is advertised
-  metadata only, and nothing acts on it. The server has no approval gate of its
-  own (§Routes and principals, *Approval overrides*;
-  `docs/decisions/docker-exec-without-plan-binding.md`).
+- **Self-target.** A resolved container of the server's own compose project
+  (`HLCTRL_MCP_SELF_PROJECT` on `HLCTRL_MCP_SELF_NODE`, see *Self identity*):
+  a command there would run beside the server's credentials and secrets. A
+  grant's call is refused with `self_target` before any `docker.exec` is
+  sent; an admin's asks for approval (trigger `self_target`), in the same
+  request as `exec_privileged` when both fire. The guard exists only when
+  both variables are set: without them the server's own containers are
+  exec-able, and startup logs a warning saying so. See
+  `docs/operation-safety-architecture.md` §6, *Reach of
+  `homelab_docker_exec`*.
+- **Approval.** An operator's call into a container the node's helper judges
+  privileged (`docker.container_inspect`'s `privileged`: `--privileged`, a
+  root-equivalent capability, a host namespace, a device or a mount reaching
+  the daemon socket) asks for approval through the session's gate (trigger
+  `exec_privileged`), after the target resolves and the reason is checked and
+  before anything runs; the summary names the node, project, service,
+  container and argv. The inspection is made only when the trigger can fire
+  (an operator, mode not `never`, `exec_privileged: ask`). A grant is never asked: whether it may exec into a
+  privileged container is its rule's `exec_privileged` and the node's
+  helper. A grant's `approval` map is advertised metadata only (§Routes and
+  principals, *Approval overrides*).
 - **Output scrub, no argv allowlist.** The helper replaces known secret values
   in `stdout` and `stderr` with `<redacted>` before the output leaves the node
   (`redactions` counts the replacements). The scrubbed values are: the content
@@ -4277,8 +5489,14 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   case-insensitively) of the container's compose project directory, as the
   whole trimmed content, each line, and, for a `*.env` file only, the unquoted
   text after the first `=` of each line, leaving out comment lines (`#`) and
-  PEM armor lines (`-----`) (a compose `secrets:` file kept outside `secrets/`
-  is not read); the container's own values of every environment variable a
+  PEM armor lines (`-----`), and, for any file that parses as dotenv, each
+  assignment's value as compose reads it (a compose `secrets:` file kept outside
+  `secrets/` is not read; a container in no compose project, or in one outside
+  every projects root, gets every project's, the node-wide set, which a grant
+  is refused); what the container gets from another directory's `secrets/`
+  that an admin wired in (everything its mounts reach, a `secrets:` or
+  `configs:` `file:` among them, and the container's values of the names an
+  `env_file` there assigns); the container's own values of every environment variable a
   dotenv file under `secrets/` assigns, whatever its name; and the values of the
   container's environment variables whose names the server sends (names only,
   never values). The server picks
@@ -4297,8 +5515,10 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   symlink, a special file, a file over 1 MiB, an unreadable file), refuses the
   call before the command starts (`helper`). In a subdirectory such an entry,
   and anything past the depth (16) or file (4096) caps, is skipped with a
-  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 4 MiB refuse the
-  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. It does **not** catch output the
+  warning in the helper's log and not scrubbed. Secrets whose scrub values total more than 16 MiB refuse the
+  call before the command starts (`limit_exceeded`) rather than run partly unscrubbed. The node-wide set and the values
+  delivered from another directory are lenient: what cannot be read is skipped with a warning, and the result
+  carries `scrub_incomplete: true`. Each value is also matched in its JSON-escaped forms. It does **not** catch output the
   command transformed (base64, hex, reversed, a hash, a character at a time),
   a secret held only in a file outside the project's `secrets/` directory, or an
   environment variable the server did not name (a secret under an innocuous
@@ -4306,13 +5526,17 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   is scrubbed only as the first 4096 bytes. It is best-effort, not a boundary. The
   argv is not filtered. Helper design `docs/decisions/node-privileged-helper.md`
   §10.5.
-- **Node policy.** `exec_into_privileged` defaults to **`true`**: unless a
-  node's policy sets it to `false`, the helper execs into a privileged
-  container as into any other, and a privileged container is root on the
-  host. With `exec_into_privileged = false` the helper refuses an exec into a
-  privileged container (`denied`, `rule: exec_into_privileged`), and one with
-  a mount whose reach to the docker socket cannot be judged the same way, with
-  `reason: unjudgeable_mount` and the `mounts`. A container is privileged when
+- **Privileged containers, by role.** An operator session (admin) execs into
+  a privileged container once the user approves it (*Approval* above), and a
+  privileged container is root on the host. A grant token (tenant) is refused an exec into a
+  privileged container (`denied`, `rule: exec_into_privileged`) unless its
+  allowance carries `exec_privileged`, and one with a mount whose reach to the
+  docker socket cannot be judged the same way, with `reason:
+  unjudgeable_mount` and the `mounts`. The node policy's `exec_into_privileged`
+  key is not read for this decision. A tenant is also confined to its
+  projects: a container whose `com.docker.compose.project` label names none of
+  them (or that has no label) is `denied`, `rule: tenant_scope`, before
+  anything runs; the same holds for `homelab_logs` and `homelab_inspect`. A container is privileged when
   any of these holds: `HostConfig.Privileged`; `pid: host`; `network_mode:
   host`; an added capability among `SYS_ADMIN`, `SYS_PTRACE`, `SYS_MODULE`,
   `SYS_RAWIO`, `SYS_BOOT`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF` and `ALL`
@@ -4347,10 +5571,12 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   failed)` appended.
 - **Errors:** `invalid_input`, `not_found`, `ambiguous` (+`candidates`),
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
-  `unreachable`, `denied` (+`rule: exec_into_privileged`, `target`), `helper`
-  (e.g. kind `helper_unavailable`, `limit_exceeded`).
+  `unreachable`, `denied` (+`rule: exec_into_privileged` or `tenant_scope`,
+  `target`), `helper` (e.g. kind `helper_unavailable`, `limit_exceeded`), and
+  for an operator the approval codes (`approval_required`, `approval_declined`,
+  `approval_unavailable`, `approval_stale`).
 - **CLI.** `hlctrl docker-exec <service> [--node N] [--user U] [--workdir W]
-  [--timeout-secs N] [--max-output-bytes N] --reason R [--yes] -- <argv...>`.
+  [--timeout-secs N] [--max-output-bytes N] [--reason R] [--yes] -- <argv...>`.
   It runs the same core function as the tool (`node_ops::run_recorded_exec`
   over `node_ops::exec_request` and `node_ops::docker_exec`), so the same input
   is refused for the same reason, the service resolves to one running
@@ -4359,11 +5585,9 @@ that is. `hlctrl docker-exec` is the CLI counterpart (see *CLI* below).
   (including the entry for a failed call that may have run) are the tool's. The
   argv is whatever follows `--`, verbatim, and is never a shell string; the
   command has no TTY, stdin, `--privileged`, detach or environment flag.
-  `--reason` is required (clap refuses its absence, and a blank one is
-  `reason_required`, before any node is asked) and is the changelog summary. The
-  resolved container name (printed with its node and the argv's first word on
-  stderr, not the service typed) must be retyped to confirm, or `--yes`; with
-  no terminal and no `--yes` it refuses. A command that exits non-zero is a successful call: the
+  `--reason` is optional; given, it is the changelog summary, and without it
+  no entry is written. Nothing is asked (`--yes` is accepted and ignored). A
+  command that exits non-zero is a successful call: the
   JSON carries its `exit_code` (and `redactions`) and the process exits 0. The
   output goes through the same scrub. The self-target refusal
   and the policy engine are the server's; the CLI has neither. The CLI keeps
@@ -4389,9 +5613,9 @@ node whose helper predates it is `unsupported_operation` until it is updated
   service of that project to run in; the helper's service-name grammar
   `[A-Za-z0-9][A-Za-z0-9_.-]{0,63}`, no wildcard), `node?`, `argv`, `user?`,
   `workdir?`, `timeout_secs?`, `max_output_bytes?` as for
-  `homelab_docker_exec` (`-u`, `-w` of `docker compose run`), `reason`
-  (required by default: policy key `compose.oneshot` has `require_reason`
-  true). A value outside these rules is `invalid_input`, refused whole, before
+  `homelab_docker_exec` (`-u`, `-w` of `docker compose run`), `reason?`
+  (required only where `server.yaml` sets `require_reason` for
+  `compose.oneshot`, and for a grant). A value outside these rules is `invalid_input`, refused whole, before
   any node is asked. An argv element may start with `-`: it follows the
   service, as the command's own argument. An argument the tool does not take
   (`env`, `volumes`, `ports`, `entrypoint`, `tty`, `privileged`, any other) is
@@ -4410,12 +5634,13 @@ node whose helper predates it is `unsupported_operation` until it is updated
   have is `not_found`.
 - **What runs.** Under the project's EX lock (held for the whole run), the
   helper runs the pre-check of what compose reads, renders the project as this
-  run renders it (with the image pins `up` makes, pulled first: see
+  run renders it (for a tenant, with the image pins `up` makes, pulled first: see
   `homelab_compose`), and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
-  the `violations`, and nothing runs. With the node policy's
-  `exec_into_privileged: false`, the rendered service is judged as
-  `homelab_docker_exec` judges a container (*Node policy* there: privileged,
+  the `violations`, and nothing runs. For a tenant whose allowance lacks
+  `exec_privileged` (an admin is never judged; the node policy's
+  `exec_into_privileged` is not read), the rendered service is judged as
+  `homelab_docker_exec` judges a container (*Privileged containers, by role* there: privileged,
   `pid`/`network_mode: host`, a listed capability, a host device (a `devices`
   host path or a `device_cgroup_rules` entry; a CDI device is not one), a
   mount reaching the docker socket (a bind, a device-binding volume, or a
@@ -4448,16 +5673,26 @@ node whose helper predates it is `unsupported_operation` until it is updated
   container may still be running, under the name in `note`'s pattern.
 - **Output scrub.** As `homelab_docker_exec`'s, over the project's `secrets/`
   files (the same walk, the same refusal of a `secrets` directory or entry that
-  cannot be read, before the command starts), plus the service's rendered
-  values of every variable a dotenv file under `secrets/` assigns. There is no
+  cannot be read, before the command starts), plus what the service's render
+  (the one the bind check passed for this run) delivers from another
+  directory's `secrets/` (refused, not flagged, when it cannot be read), plus
+  the service's rendered values of every variable those files assign. There is no
   container to read before the run, so no secret-looking variable is named by
   the server: a secret the service gets from anywhere but `secrets/` (an
   inline `environment:` value, a `.env` interpolation) is not scrubbed.
   Best-effort, not a boundary; the argv is not filtered.
-- Carries no `_meta["anthropic/requiresUserInteraction"]` flag by default; a
-  grant's `approval` map can set it (`"homelab_compose_run": "required"`).
-  Tier: write. Policy key `compose.oneshot`, `require_reason = true` by
-  default, resolved for the resolved project after resolution.
+- Mode `dynamic` by default (§Conventions, *Approval*): no
+  `_meta["anthropic/requiresUserInteraction"]` flag; a grant's `approval` map
+  can set it (`"homelab_compose_run": "required"`). An operator's call asks
+  for approval when the tool's mode is `always`, and otherwise from the
+  project's dry run (§Conventions, *Content approval*): the service's (and
+  the project's) new items a trigger fires for, and `exec_privileged` when
+  the service's rendered items make it privileged (the judgement
+  `homelab_docker_exec` meets, §Conventions *Approval*), in one request. After an
+  approved run with new items the body carries `baseline`. A grant is
+  never asked. Tier: write. Policy key
+  `compose.oneshot` (`require_reason` false by default for an operator; a
+  grant always needs a `reason`), resolved for the resolved project after resolution.
 - **Grants.** Grantable on a project or root target only: a container rule
   never covers it (the run creates a container no rule names), and a node rule
   listing `compose.oneshot` is refused when a spec is created or replaced (a
@@ -4465,10 +5700,10 @@ node whose helper predates it is `unsupported_operation` until it is updated
   `service` must be in a project the grant covers; a project rule reaches every
   service of its project, a root rule every service of the projects in its
   root, one defined after the grant included.
-- **Self-target refusal.** When any match of `service` is the server's own
-  compose project on its node (*Self identity*), the call is `self_target`,
-  whoever calls, before the helper is asked: its services mount the server's
-  secrets.
+- **Self-target.** When any match of `service` is the server's own compose
+  project on its node (*Self identity*), a grant's call is `self_target`
+  before the helper is asked: its services mount the server's secrets. An
+  admin's run there asks for approval (trigger `self_target`).
 - **Audit and changelog.** The audit row has the project as its target
   (`{type: project, node, project, root?}`) with `compose_service` and `argv`
   (cut as for `homelab_docker_exec`), and once the run returns `exit_code`,
@@ -4483,19 +5718,19 @@ node whose helper predates it is `unsupported_operation` until it is updated
   `unknown_node`, `reason_required`, `forbidden_by_grant`, `self_target`,
   `locked`, `validation_failed` (compose refused to render the project),
   `unreachable`, `unsupported_operation` (a helper that does not serve
-  `compose.oneshot`), `denied` (+`rule: exec_into_privileged`), `helper` (kind
+  `compose.oneshot`), `denied` (+`rule: exec_into_privileged` or
+  `tenant_scope`), `helper` (kind
   `bind_denied` + `violations`, `helper_unavailable`, `limit_exceeded`).
 - **CLI.** `hlctrl compose-run <service> <compose_service> [--node N] [--user
-  U] [--workdir W] [--timeout-secs N] [--max-output-bytes N] --reason R
+  U] [--workdir W] [--timeout-secs N] [--max-output-bytes N] [--reason R]
   [--yes] -- <argv...>`. It runs the same core function as the tool
   (`node_ops::run_recorded_exec` over `node_ops::exec_request`,
   `node_ops::oneshot_service` and `node_ops::compose_oneshot`), resolves the
   project by exact name as the tool does (`discovery::which_with`, `Exact`, then
   `resolve_target`), and prints the tool's fields and writes its changelog
-  entry. `--reason` is required. The compose service's name (printed on stderr
-  with the node, the project and argv[0]) must be retyped to confirm, or
-  `--yes`. The self-target refusal and the policy engine are the server's; the
-  CLI has neither, and keeps no audit log.
+  entry when `--reason` is given (it is optional). Nothing is asked (`--yes`
+  is accepted and ignored). The self-target guard and the policy engine are
+  the server's; the CLI has neither, and keeps no audit log.
 
 ### `homelab_lock_status`
 
@@ -4516,23 +5751,21 @@ lock.
   `unreachable`, `helper`.
 - **CLI.** `hlctrl lock-status NODE [--project P]... [--dataset D]...`.
 
-**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `dataset-create`,
+**CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
 `docker-df`, `docker-image-prune`, `docker-exec`, `compose-run`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
-<command> --help`). The irreversible ones (`file-remove`, `dir-remove`,
-`dataset-rollback`, `snapshot-destroy`, `docker-image-prune`), the property
-changes (`dataset-set`, `dataset-inherit`, `sanoid set`, `sanoid remove`), `docker-exec` (retype the resolved container),
-`compose-run` (retype the compose service)
-`secret-set` and `secret-generate` (retype the secret's `--name`) and `secret-copy`
-(retype `--to-name`) need the target retyped, or `--yes`;
-with no terminal and no `--yes` they refuse. With `-o json` a failure is printed
+<command> --help`). The irreversible ones (`dataset-destroy`,
+`dataset-rollback`, `snapshot-destroy`) need the target retyped, or `--yes`;
+with no terminal and no `--yes` they refuse. Every other command asks
+nothing: a human typed it, and the CLI has no approval gate. Those that took
+`--yes` before still accept it, and ignore it. With `-o json` a failure is printed
 on stdout as the tool error envelope (`error`, and for a helper error `kind`,
 `code` and `data`), and the command exits non-zero. Every command that
 changes something takes `--reason` (`file-edit`, `file-write`, `file-attrs`,
 `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-set`,
-`secret-generate`, `secret-copy`, `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
+`secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`, `dataset-create`, `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid set`, `sanoid remove`,
 `dataset-rollback`, `dataset-destroy`, `snapshot-create`, `snapshot-destroy`,
 `docker-image-prune` and `hlctrl compose`) and, when it is given, writes the
 changelog entry the tool of the same name writes (same area, op, node and
@@ -4542,7 +5775,7 @@ subject), only after the change succeeded; the result carries it as
 already existed writes none (`changelog` is `null`), and a changelog failure
 never fails the change. The file commands that change something (`file-edit`,
 `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`,
-`file-rename`, `secret-set`, `secret-generate`, `secret-copy`) and `hlctrl compose`
+`file-rename`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`) and `hlctrl compose`
 also take `--no-changelog`,
 the tools' `changelog: false`: no entry, `changelog` is `{"logged": false,
 "reason": "suppressed"}`, and `--reason` is still required where the policy
@@ -4556,7 +5789,8 @@ CLI has no grant to narrow it); `secret-set` takes `--op-ref`, `--name`,
 reference with the same `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN[_FILE]` and
 `HOMELAB_MCP_OP_TIMEOUT_SECS` environment the server reads, and without a token
 fails `secret_backend_unavailable` before touching a node; neither the
-reference nor the value is printed or recorded. `hlctrl compose <op> <service> --services a,b` limits the
+reference nor the value is printed or recorded. `secret-check` takes `--op-ref`, `--key` and `--transform` and the same
+environment, and prints the length and line shape only. `hlctrl compose <op> <service> --services a,b` limits the
 operation to those services, as `homelab_compose`'s `services`.
 `hlctrl compose kill <service> --services a,b [--signal SIG]` is
 `homelab_compose`'s `kill`: the same signal names and default, `--services`
@@ -4578,6 +5812,308 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ---
 
+## Project lifecycle tools — tier: write (operators)
+
+Create, tear down, rename and route compose projects, as one call each.
+The logic is `hlctrl_core::lifecycle`, shared with the `hlctrl project-*`
+commands.
+
+**Plan, then execute.** A call first plans: every read and dry run, and
+every check that could stop it. A refusal at plan time changes nothing. The
+plan's steps are then run in order, each recorded in the result's journal:
+
+```json
+{ "lifecycle": "route", "node": "charlie", "project": "traefik",
+  "outcome": "planned|complete|partial", "run_id": "lc-20261109-153012-ab12",
+  "steps": [ { "id": "edit", "action": "declare and attach net-rp-media in ...",
+               "status": "done|skipped|failed|not_run|compensated",
+               "detail": {}, "error": {} } ],
+  "dependents": [], "left_for_you": [ {"kind", "where", "what", "why"} ],
+  "warnings": [], "changelog": {} }
+```
+
+A step that is already in place is `skipped` with `detail.why`, so
+re-running a call that stopped part-way finishes it. A failed step stops the
+call: the later steps are `not_run`, and the error is
+`lifecycle_incomplete`, with the whole journal in `data` and the failed
+step's own error in `cause`.
+
+**Approval.** One prompt per call, listing every step (reason kind
+`lifecycle_steps`), together with whatever the plan fires: `rp_change`,
+`write_unlisted_dataset`, `dataset_props`, `self_target`. A `dynamic`
+lifecycle tool whose plan fires none runs unasked.
+
+**Changelog.** Each call that ran writes one entry, tags `[project,
+<op>]`, with the run id, a step table and what is left; even without a
+`reason`. `changelog: false` suppresses it. The sub-steps write none.
+
+**Grants.** The lifecycle ops that reach beyond one project
+(`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
+
+### `homelab_project_route`
+
+Give a project its own reverse-proxy network on a node's traefik, or take
+one away. Op `project.route`, mode `dynamic` (trigger `rp_change`).
+
+**Arguments:** `node`; `slug` (the network is `net-rp-<slug>`,
+`[a-z0-9][a-z0-9-]*`, at most 16 characters, else `invalid_input`); `action`
+(`add` | `remove`); `project?` (the project the network is for: its own
+compose joining it does not make the slug taken); `reason?`; `changelog?`.
+
+The traefik project and service are server.yaml's `standards`
+(`nodes.<node>.traefik_project` over `traefik_project`, `traefik_service`,
+default `traefik`); a node without one is `not_found`.
+
+**Plan.** Reads traefik's compose file and plans the textual edit: under
+the top-level `networks`, `net-rp-<slug>` with `name` and `internal: true`
+(the key order and `driver` of an existing `net-rp-*` declaration copied),
+and the network added to traefik's service (`- net-rp-<slug>` in list
+form, a `net-rp-<slug>:` key in mapping form); `remove` takes both out, a
+comment above the declaration kept with a warning. Anchors, flow style at
+the edit point, several documents and tabs are `invalid_input` ("edit by
+hand"); the result must parse to exactly the original plus or minus the
+two, or nothing is written. Refused (`denied`, rule `lifecycle:slug_taken`):
+a docker network of that name traefik does not declare, or another
+project's compose joining it. The compose standards run on the file before
+and after: an error finding the edit would add is `invalid_input`.
+
+**Steps:** `edit` (the compose write path: traefik's lock, the `pre-`
+snapshot, compare-and-swap); `self_network` (the server's self-network
+guard on traefik's `up`); `up` (`compose up` of traefik's service, which
+creates the network; traefik restarts, about 2 s for every route; on the
+server's own node the response may be lost, and the changelog entry's run
+id finds the outcome); then for `add` `confirm` (the network exists,
+internal, labelled with the traefik project), for `remove`
+`network_remove` (`docker.network_remove`, refused while a container is
+attached: `lifecycle_incomplete` with the cause `conflict`, reason
+`in_use`).
+
+**CLI:** `hlctrl project-route add|remove --node N --slug S [--project P]
+[--reason R] [--no-changelog]`; `-o json` prints the journal.
+
+### `homelab_project_create`
+
+A new compose project on a ZFS node, in the homelab's layout. Ops
+`project.create` and (with `preflight: true`) `project.create_preflight`;
+mode `dynamic`. Grantable on a root rule, or a project rule naming the new
+project; never on a node rule.
+
+**Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
+derives from the directory); `owner?`, `group?`, `mode?` (of the project
+directory, as `homelab_dataset_create`); `props?` (properties beyond the
+node's configured ones); `route?: {slug?}` (slug default the project's
+name, at most 16 characters); `scaffold?: {services: [{name, image,
+pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
+container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
+scaffold service gives `healthcheck` (a string, run by the container's
+shell as `CMD-SHELL`; or an array, exec'd as `CMD` for an image without a
+shell, such as `["/probe/busybox", "wget", "-qO-", "http://127.0.0.1/"]`)
+or `no_healthcheck` (the reason it has none); neither is `denied`, rule
+`lifecycle:healthcheck_required`, with a hint to **standards**. `probe:
+true` mounts the static busybox of `busybox:musl` at `/probe` (an image
+mount, Docker Engine 28 or newer), for an argv healthcheck of an image
+without a shell or HTTP client (**standards**).
+
+The node needs exactly one projects root, mounted from a ZFS dataset
+(else `invalid_input`; a node without ZFS is `unsupported`). The node's
+`standards.nodes.<node>.datasets` give the properties (`props`) and the
+sanoid template (`sanoid_template`) of every create; they never ask.
+
+**Steps:** `dataset` (`<the root's dataset>/<project>`, its mountpoint
+inherited; skipped when it exists holding only what a create writes);
+`sanoid` (a section `use_template = <sanoid_template>`; skipped without a
+template, a sanoid section in the node policy, or when a recursive
+ancestor covers it; on NixOS left for you as a nix-config edit); `env`
+(`.env` holding `PROJECT_BASE_PATH=<project dir>`, through the file write
+path; another content is `denied`, rule `lifecycle:file_differs`);
+`secrets_dir` (`secret.dir_ensure`); with `route` the
+`homelab_project_route` add steps; with `scaffold` `scaffold`
+(`compose.yaml`: `name: <project>`, each service on `net-<project>`
+(`internal: true`), a routed one also on `net-rp-<slug>` with
+`traefik.enable`, `traefik.docker.network` and the loadbalancer port, an
+egress one on `net-internet` in mapping form with `gw_priority: -1`;
+every service with `security_opt: [no-new-privileges:true]`; a
+`healthcheck:` with `test: ["CMD-SHELL", ...]` or `["CMD", ...]` and
+`interval: 30s`, or `healthcheck: {disable: true}` with `no_healthcheck`
+as the comment on its line; `publish` ports as
+`"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
+image tag other than `latest` with `pin_reason` as the comment on its
+line (required for such a tag; a digest is refused); no relative path; it
+passes `homelab_compose_standards` with no error finding). The scaffold is rendered for the caller once
+written; a grant's render with a refusal fails the step.
+
+**Refused before anything runs:** a bad name, slug or scaffold
+(`invalid_input`), a scaffold service with neither `healthcheck` nor
+`no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); a node
+without ZFS (`unsupported`, with a hint); a directory that exists and is
+not the project's
+dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
+files (`lifecycle:dataset_not_empty`); a grant's `route`
+(`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
+run `homelab_project_route`) or a property it may not set.
+
+**Approval:** the owner is asked once, every step listed, when the dataset
+is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
+beyond a grant's is given (`dataset_props`), or a route is added
+(`rp_change`); an unrouted create with the configured properties runs
+unasked. **Left for you:** router rules and host labels, the services'
+contents and the first `up`, DNS and authentication rules.
+
+**CLI:** `hlctrl project-create <project> --node N [--owner O] [--group G]
+[--mode M] [--prop k=v]... [--route [SLUG]] [--service name=image[,routed]
+[,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
+[--health service=command]... [--health-exec 'service=["argv",...]']...
+[--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
+
+### `homelab_project_teardown`
+
+Take a compose project off a node whole. Ops `project.teardown` and (with
+`preflight: true`) `project.teardown_preflight`; mode `always`; not
+grantable.
+
+**Arguments:** `project`; `node`; `release_holds?: [{snapshot, tag}]` (as
+`homelab_dataset_destroy`); `keep_replica?` (default false); `preflight?`;
+`reason?`; `changelog?`.
+
+**Preflight** (also the plan) reports `dependents`, each with an `id`:
+`host_reference` (systemd units, the files their `Exec*=` and
+`EnvironmentFile=` name, systemd-networkd, cron, `/usr/local/{bin,sbin}`
+and `authorized_keys.d` lines naming the project directory:
+`host.ref_scan`), `sanoid_section` (sections at or under the dataset:
+`sanoid.get`), `foreign_attachment` (other projects' containers on its
+networks), `external_network_consumer` (other projects joining one of its
+networks as `external`, with file and line), `bind_into_project` (other
+projects binding a path under its directory), `named_volume`, and
+`policy_entry` (node policy entries naming the directory or dataset, in
+the config repo). Grants, `server.yaml` exceptions, kopia policies and
+application allowlists are not checked (said in `warnings`).
+
+**Refused before anything runs, for every caller:** a destroy blocker the
+call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
+`data.blockers`): a hold not in `release_holds`, a clone, a mount or a
+holder that is not one of the project's own containers (those the
+`compose_down` step resolves); the traefik project
+(`lifecycle:traefik_project`); this server's own project (`self_target`:
+use the CLI).
+
+**Steps:** `compose_down`; `own_networks` (each network labelled with the
+project still present, `docker.network_remove`); the
+`homelab_project_route` remove steps for its `net-rp-*` network when no
+other project joins it (the network its compose files join as `external`;
+when compose cannot render the project, read from the files as written,
+without includes or interpolation, plus any `net-rp-*` one of its
+containers is attached to now, and `warnings` names the render error;
+when the files cannot be read either, only the attached one, and
+`left_for_you` has an `rp_network` item for one it could not see);
+`destroy` (`zfs destroy -r` of the dataset, with
+its own preflight, lock session and NFS release); `sanoid` (every section
+at or under the dataset, removed after the destroy: a failed destroy
+leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
+on the node's `standards.nodes.<node>.replica` node, unless
+`keep_replica`). **Left for you:** every dependent, the named volumes
+(compose `down` keeps them), `systemctl disable` of referencing units,
+policy entries, kopia policies.
+
+**CLI:** `hlctrl project-teardown <project> --node N [--release-holds]
+[--keep-replica] [--preflight] [--yes] [--reason R] [--no-changelog]`:
+prints the preflight, then asks for `<node>/<project>` typed unless
+`--yes`.
+
+### `homelab_project_rename`
+
+Move a dataset-backed project to a new directory and dataset name, with
+its replica. Ops `project.rename` and (with `preflight: true`)
+`project.rename_preflight`; mode `always`; not grantable.
+
+**Arguments:** `project`; `node`; `to` (the new directory and dataset
+leaf, `[a-z0-9][a-z0-9_-]*`); `preflight?`; `reason?`; `changelog?`.
+
+**Plan:** the project's directory must be the mountpoint of its own
+dataset (else `unsupported`: rename it by hand); the helper's
+`zfs.rename_keys` must accept the rename (same pool, target absent, its
+mountpoint absent or empty, the dataset policy; the admin needs no
+`allow_datasets` entry). With a `standards.nodes.<node>.replica`, the
+replica `<prefix>/<dataset>` and the source must share a snapshot (the
+newest replica snapshot whose `guid` the source also has), else `denied`,
+rule `lifecycle:no_common_snapshot` (syncoid would send everything again);
+a replica that does not exist is not renamed. The traefik project and the
+server's own (`self_target`) are refused. It records the running services
+and `sharenfs`, and reports the dependents of the old path as teardown
+does.
+
+**Steps:** `stop` (compose `stop`, then `rm`; networks kept);
+`rename_source` (one `lock.session` over the rename keys: `zfs.unshare`
+and `nfsd.unlock_filesystem` when the dataset is shared, then
+`zfs.rename`; when it fails, the share and the services are put back,
+`stop` reads `compensated`, and `left_for_you` names the NFS unmount to do
+on each client); `rename_replica` (on the replica node; a failure leaves
+the exact `zfs rename` and warns that the next syncoid run sends
+everything); `verify_common` (the guid check again under the new names);
+`env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
+on the content read: the assignment is found in any form the env-file
+parser reads, `export PROJECT_BASE_PATH=`, leading whitespace and
+whitespace before the `=` included, and its value replaced with the new
+directory, bare as create writes it (single-quoted when the path needs
+it); a `.env` that does not assign it gets `PROJECT_BASE_PATH=<new dir>`
+appended (`detail.appended`); one already reading the new directory is
+`skipped`; a file the parser cannot place it in (the key assigned twice,
+a value spanning lines, a line that is no assignment) fails the step,
+`invalid_input`, before `start`; no `.env` at all is `skipped`); `sanoid` (each section at or under the old name
+set under the new one, its keys kept, then the old one removed: a set
+that fails fails the step with the old section intact and a
+`sanoid_section` item saying the new name has no snapshots configured; a
+remove that fails after it leaves the step done, its `not_removed` listing
+the old section, and a `sanoid_section` item naming it); `start` (`up` of
+the services that ran); `rescan` (`host.ref_scan` of the old path: each
+line still naming it is left for you).
+
+The compose `name:` and the project's own network names are not
+rewritten: with `name:` set nothing changes; without it the project name
+follows the directory, and `left_for_you` says so. Whether `name:` is set
+is read from the render's compose files, else (compose cannot render the
+project) from the `-f` files as written, with a warning naming the render
+error; when neither can be read, the plan takes the directory's name, warns,
+and the `compose_name` item says it is not known. **Left for you** also:
+every dependent the rename does not change itself (all but the sanoid
+sections it moves and the host references the rescan reports), and policy
+entries, grants and kopia policies naming the old path.
+
+**CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
+[--reason R] [--no-changelog]`.
+
+### `homelab_drift`
+
+What on a node no longer matches what it should be. Op `drift.read`, mode
+`never`, read-only; grantable on project or root rules.
+
+**Arguments:** `node?` (default every enabled node); `checks?` (default
+all): `policy_paths`, `orphan_networks`, `rp_networks`, `routed_labels`,
+`container_config`, `standards`.
+
+**Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
+why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
+/ `fs.block_paths` entry `path.stat` does not find (`{entry, path,
+exists: false}`); `orphan_networks`: networks labelled with a compose
+project that no discovered project and no container has; `rp_networks`:
+each `net-rp-*` only the traefik project's containers are on;
+`routed_labels`: a `traefik.enable=true` container without
+`traefik.docker.network`, or naming a network it is not on;
+`container_config`: per project, the containers `compose.drift` finds
+`stale` or `orphan_service`, and the services `not_created`; `standards`:
+per project, the compose standards findings of every drift source
+(`lifecycle::drift::STANDARDS_SOURCES`: the report of its render, and
+`standards::drift::container_drift`, which reads each running container
+once for its endpoint `gw_priority` and its health, findings of kind
+`drift`, as `homelab_compose_standards` adds them; a project whose
+containers could not be read has `drift_error`). An
+unreachable node, or a check that could not be read, is in `skipped`.
+
+**Grants:** `container_config` and `standards` for the grant's own
+projects; the node-wide checks are skipped (`why: tenant_scope`).
+
+**CLI:** `hlctrl drift [--node N] [--check C]...`; `-o json` prints the
+result.
+
 ## Configuration
 
 ### Per-operation policy
@@ -4585,39 +6121,21 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 Operations are keyed `<category>.<action>`; every tool's keys are in the
 operation-key table of §Routes and principals. Defaults:
 
-| operation | `require_reason` |
-| --- | --- |
-| `compose.up` | yes (structural → changelog-worthy) |
-| `compose.down` | yes |
-| `compose.restart` / `.start` / `.stop` | no |
-| `compose.pull`, `compose.rebuild`, `compose.kill`, `compose.rm`, `compose.rmi` | no |
-| `changelog.add` | no |
-| `file.edit` | no |
-| `file.write` | no |
-| `file.attrs` | no |
-| `secret.set` | no |
-| `secret.generate`, `secret.copy` | yes |
-| `dataset.destroy` | no |
-| `file.remove`, `dir.create`, `dir.remove`, `file.rename` | no |
-| `dataset.create`, `dataset.set`, `dataset.inherit`, `dataset.share`, `dataset.rollback` | no |
-| `sanoid.set`, `sanoid.remove` | yes |
-| `snapshot.create`, `snapshot.hold`, `snapshot.destroy`, `snapshot.release`, `docker.image_prune`, `helper.update` | no |
-| `docker.exec` | yes |
-| `compose.oneshot` | yes |
-| everything else (`file.read`, `file.list`, `secret.list`, `docker.image_ls`, `docker.df`, `helper.status`, `lock.status`, `issue.infra_file`, `issue.infra_search`, and the ops that are never gated, below; unknown keys) | no |
+Every op defaults to `require_reason: false`, for every caller: an admin's
+change needs no reason unless `server.yaml` opts its op (or its project) in.
+A grant's change needs a reason whatever this file says (§Conventions, *A
+grant's changes are always recorded*).
 
 - **`require_reason`** — when true the op must carry `reason` (→ auto-changelog),
-  else `reason_required`. This is the only thing the policy engine governs;
-  approval (whether a human is prompted before a write runs) is a separate,
-  client-enforced mechanism on specific tools and is not configurable
-  through this file — see the Conventions section and DESIGN.md.
+  else `reason_required`. Approval (whether the owner is asked before an
+  operator's call runs) is not part of this resolution: it is the file's
+  separate `approval` section, below (§Conventions, *Approval*).
 - **`require_reason` is enforced on** every file, dir, secret, compose,
   dataset (except `dataset.list`, `dataset.diff` and
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`. The table
-  above is the default, not the boundary: `server.yaml` in the config clone can
+  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`: `server.yaml` in the config clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -4650,10 +6168,8 @@ operation-key table of §Routes and principals. Defaults:
   commit an empty file. Without `HOMELAB_MCP_STATE_DIR` there is no copy, so
   a restart with the file absent starts on the defaults. A copy that cannot
   be read or parsed stops the server. `HOMELAB_MCP_POLICY_FILE` and
-  `HOMELAB_MCP_POLICY_FILE_FILE` are not read. If either is set to a non-blank
-  value and the built-in defaults would be in force (`server_config:
-  defaults`), the server refuses to start; otherwise it logs at `error` that
-  the variable is ignored. Settings
+  `HOMELAB_MCP_POLICY_FILE_FILE` are not read: if either is set to a non-blank
+  value, the server refuses to start, naming the variable. Settings
   that need a restart are not in this file: authentication, the bind address,
   OAuth and secrets (the Loki token included) stay environment-only.
 
@@ -4676,8 +6192,107 @@ operation-key table of §Routes and principals. Defaults:
 
   loki:
     url: http://loki:3100
+
+  shared:
+    nodes:
+      nas: {networks: [net-traefik, net-internet]}
+
+  approval:
+    gate:
+      clients: {agent-sandbox-dbm: none}
   ```
 
+- **`shared`: what every grant may use outside its projects.** Optional:
+  `shared.all` for every node and `shared.nodes.<node>` for one, each an
+  object of the allowance fields of a grant rule's `compose`
+  (`homelab_grant_create`, *Allowances*; no `services`). A grant's call on a
+  project of a node carries `all` ∪ `nodes[<node>]` in its allowance besides
+  its own rules', without the spec naming them: the items most tenants need,
+  such as the reverse proxy's network. Networks are what it is for; the
+  other non-elevated kinds (volumes, binds, log drivers, a `cap_add` that is
+  not root-equivalent such as `NET_ADMIN`, `socket_proxy: read`) are accepted
+  the same way. Because it widens every grant at once, an elevated key
+  refuses the whole file, judged by the helper's one definition (the items
+  each key admits, `elevated`): `privileged`, `host_network`, any
+  `host_namespaces`, `security_opt`, `devices` or `device_cgroup_rules`,
+  `socket_proxy: write`, a root-equivalent capability in `cap_add` (`ALL`,
+  `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
+  `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
+  `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`), a
+  bind or bind class of the docker socket, of a host directory (`/`, `/etc`,
+  `/proc`, `/sys`, ...: `bind_classes` `gpu`, `host-metrics` and
+  `docker-state` among them) or a writable one of a benign host path
+  (`/etc/localtime`, ...), and `secret_mounts` and `image`. The server does
+  not know a node's roots, so a bind grant is judged only by what is elevated
+  wherever they lie. An unknown key or a wildcard refuses it too. A node name the
+  inventory does not have is logged at `warn` at each load and reload, not
+  refused. It is reloaded with the rest of the file. An operator (admin)
+  call carries no allowance and is not limited by it.
+- **`approval`: how an operator's call is approved** (§Conventions,
+  *Approval*). Optional; every key has a default, and every level refuses an
+  unknown key:
+
+  ```yaml
+  approval:
+    gate:
+      default: auto              # auto | elicitation | approve_tool | link; `none` refused
+      honours_flag: [claude-code]
+      clients: {}                # OAuth client_id -> elicitation | approve_tool | link | none
+      static_token:              # unset, or elicitation | approve_tool | link | none
+      pending_ttl: 5m            # <n>s | <n>m | <n>h, 30s to 1h
+      link_ttl: 10m              # may not be shorter than pending_ttl
+      unavailable:               # a call no gate can ask for; a map, a scalar is refused
+        dynamic: allow           # allow | refuse: a call a trigger made ask
+        always: refuse           # allow | refuse: a call of an `always` tool
+      elicitation_max_lines: 3   # lines the elicitation dialog shows (D20); 0: never elicit there
+    tools: {}                    # tool -> always | dynamic | never
+    triggers:
+      new_network: unshared      # unshared | any | never
+      new_bind: outside_project  # outside_project | any | never
+      elevated: ask              # ask | never (and so on)
+      write_unlisted_path: ask
+      write_unlisted_dataset: ask
+      exec_privileged: ask
+      self_target: ask
+      root_itself: ask
+      secret_delete: ask
+      dataset_props: ask
+      rp_change: ask
+      other: ask
+  ```
+
+  `tools` sets a tool's mode over the compiled-in table: the eighteen tools
+  marked `*` in the tool index are `always`, the tools a trigger can fire for
+  are `dynamic`, every other tool `never`. A key that names no tool, a
+  former tool name (§Tool index; the message names the current one) and
+  `homelab_approve` refuse the whole file. A mode applies to operators;
+  for a grant it is the base of its advertised approval flag (flagged when
+  `always`), under its `approval` maps. `triggers` decide what a `dynamic`
+  tool asks about; `exec_privileged`, `self_target` (*Self identity*),
+  `root_itself` (`homelab_file_attrs` on a policy root itself),
+  `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
+  entry covers: outside every root, or in a root the entries leave out),
+  `write_unlisted_dataset` (an admin's `homelab_dataset_create` of a dataset
+  no `fs.allow_datasets` entry covers), `secret_delete` (every `homelab_secret_delete`), `dataset_props` (an admin's `homelab_dataset_create` with a property beyond a tenant's), `rp_change` (a project lifecycle call that adds or removes a `net-rp-*` network on a node's traefik, which recreates traefik) and the compose-content triggers `new_network`, `new_bind`,
+  `elevated` and `other` (*Content approval*) are the ones in force
+  (§Conventions, *Approval*); `self_target` asks on any tool not set to
+  `never`, an `always` one included. A reload that changes the section sends
+  every operator session `notifications/tools/list_changed`; a held call
+  keeps the `pending_ttl` it was held with. `gate.unavailable` decides a
+  call that needs approval in a session with no usable gate (*No usable
+  gate*), `dynamic` for a trigger's call and `always` for a call of an
+  `always` tool: `allow` runs it, audited `no_gate_available` and warned in
+  the result; `refuse` answers `approval_unavailable`. `unavailable` is
+  always the map: a scalar `unavailable: allow` or `unavailable: refuse`
+  refuses the whole file, its message naming the map form.
+  `gate.default: none` refuses the whole file too: `none` is set per
+  identity, under `clients` or `static_token` (*`none`*, §Conventions,
+  *Approval*). `gate.elicitation_max_lines` is the most lines the client's
+  elicitation dialog shows (Claude Code: 3): where `auto` chose elicitation
+  for a client in `honours_flag`, a summary longer than that, or with a
+  line wider than 76 columns, asks through `approve_tool` (*Per-call
+  choice*); `0` sends every such ask there. Change it only when the
+  client's dialog changes.
 - **Per-project overrides.** Resolution walks
   `projects[<project>].ops[<op>]` → `projects[<project>].default` →
   `ops[<op>]` → global `default`, each field independently. `<project>` is the
@@ -4739,63 +6354,134 @@ params:
   the server refuses to start (`failed to load HOMELAB_MCP_DESCRIPTIONS_FILE`).
   An override therefore cannot go stale silently after a rename. Parameters
   reached through a nested schema type are not addressable.
-- **Former tool names.** A key naming a former tool (§Tool index, *Former tool
-  names*) is applied to the tool that replaced it, with a warning in the
-  server log; `params.homelab_changelog_show.file` applies to
-  `homelab_changelog_list`'s `id`. Entries for one tool under several names
-  are all applied, the current name's first, the rest in the order of
-  `ops::TOOL_ALIASES`.
+- **Former tool names.** A key under `tools` or `params` naming a former tool
+  (§Tool index, *Former tool names*) is refused at startup with an error naming
+  the tool that replaced it; key the override by the current tool and its
+  parameter names.
 - **Applied once.** The file is read at startup; a change takes effect on
   restart. The effective text is what `initialize` and `tools/list` return.
 
 ### Self identity
 
 Environment variables read once at startup (`crates/hlctrl-mcp/src/main.rs`,
-`main()`) that tell the server which compose project hosts it, so
-`homelab_compose` / `homelab_compose_remove` can
-refuse to act on it, `homelab_docker_exec` can refuse to run a command in
-any of its containers, `homelab_compose_run` in any of its services,
-`homelab_secret_generate`, `homelab_secret_set` and `homelab_secret_copy`
-(either side) to write or read its secrets, and the file tools to change a
-file in it (`self_target`). A file tool checks the path it resolved, whether
-addressed by `service` or by `root` + `node`: every mutating op
-(`homelab_file_edit`, `homelab_file_write` of a file or a directory,
-`homelab_file_attrs`, `homelab_file_remove` of either kind,
-`homelab_file_rename` on either side) is refused anywhere in the project, and
-`homelab_file_read` (a read or a listing) only inside its `secrets/`.
-A mutating op on a `root` + `node` path on the server's own node, for which
-the node could not say which project encloses the path (`compose.discover`
-answered `unavailable`), is refused too, because the path cannot be ruled out
-as the server's own: the error is the helper's `unavailable` (`error: "helper"`,
-`kind: "unavailable"`), its message names the path and the cause, and the call
-can be retried once the node can discover its projects. A mutating op on such
-a path in a directory that several projects claim equally, one of them the
-server's own, is refused with `self_target` as well, since which project
-encloses the path is not known. A read is not refused for either. `homelab_secret_list` (names only) is not guarded. The variables:
+`main()`) that tell the server which compose project hosts it. What a call on
+that project gets depends on the caller:
+
+- **Tenant (grant):** every call acting on it is refused with `self_target`
+  before the helper is asked, whatever its rules cover.
+- **Admin (operator):** the call asks for approval through the session's gate
+  (trigger `self_target`, §Conventions, *Approval*), except the lifecycle
+  carve-out below, which is refused.
+- **Both:** a read inside its `secrets/` is refused (`self_target`), and so is
+  a mutating file op whose project cannot be ruled out as the server's own
+  (below).
+
+What is guarded:
+
+- `homelab_compose` / `homelab_compose_remove`. `pull` asks an admin. Every
+  other operation is a lifecycle verb (`up`, `start`, `stop`, `restart`,
+  `rebuild`, `kill`, `rm`, and `down` and `rmi`, which act on the whole
+  project). A lifecycle verb that touches the server's own service
+  (`HLCTRL_MCP_SELF_SERVICE`) is refused for every caller, as is every
+  lifecycle verb on the project while that variable is unset: stopping or
+  recreating the server's own container kills the process carrying out the
+  call, and the node helper then kills compose half-way when the server's
+  channel drops, which can leave the container removed. The message points at
+  `hlctrl compose` from a workstation (or a published release). A verb
+  touches the services it names and, for `up`, `start` and `rebuild`, every
+  service they depend on; with no `services` it touches the whole project. A
+  lifecycle verb on other services of the project asks an admin. An admin who
+  approves a write to the server's own compose file redeploys it with the CLI
+  or by release, since `up` of the server's own service is refused.
+- `homelab_docker_exec` into one of its containers and `homelab_compose_run`
+  in one of its services: the command runs with the server's credentials and
+  secrets. For an admin this is one approval with the `exec_privileged`
+  reason when that fires too.
+- `homelab_secret_generate`, `homelab_secret_set`, `homelab_secret_delete`,
+  `homelab_secret_wire` and `homelab_secret_copy` (either side) on it.
+- The file tools, on the path they resolved, whether addressed by `service`
+  or by `root` + `node`: every mutating op (`homelab_file_edit`,
+  `homelab_file_write` of a file or a directory, `homelab_file_attrs`,
+  `homelab_file_remove` of either kind, `homelab_file_rename` on either side)
+  anywhere in the project; `homelab_file_read` (a read or a listing) only
+  inside its `secrets/`, refused for both roles. A mutating op on a
+  `root` + `node` path on the server's own node, for which the node could not
+  say which project encloses the path (`compose.discover` answered
+  `unavailable`), is refused for both roles, because the path cannot be ruled
+  out as the server's own and an approval could not say what it approves: the
+  error is the helper's `unavailable` (`error: "helper"`, `kind:
+  "unavailable"`), its message names the path and the cause, and the call can
+  be retried once the node can discover its projects. A mutating op on such a
+  path in a directory that several projects claim equally, one of them the
+  server's own, is refused with `self_target` for both roles, since which
+  project encloses the path is not known. A read is not refused for either.
+  `homelab_secret_list` (names only) is not guarded.
+
+**The server's own networks (`self_network`, both roles).** On the
+server's own node (`HLCTRL_MCP_SELF_NODE`), `homelab_compose` `up` and
+`rebuild` and `homelab_compose_remove` `down` and `rmi` are refused for
+every caller, unasked, when they would remove or recreate a docker network the
+server's own container is attached to: the server reaches its node through it,
+and would lose the connection mid-run. The server's networks are those of the
+containers of `HLCTRL_MCP_SELF_PROJECT` (of `HLCTRL_MCP_SELF_SERVICE` when
+set), read with `docker.container_detail`; the target project's are its
+rendered top-level networks beside the live ones (helper op
+`compose.networks`, asked as the admin). `down` and `rmi` are refused when
+the project declares one of them non-external (`rm` removes stopped containers
+and no network, and is not checked); `up` and `rebuild` when
+the project created it (its `com.docker.compose.project` label) and its
+rendered definition differs from the live network in what the render sets:
+`driver` (default `bridge`), `internal`, `attachable`, `enable_ipv6`,
+`driver_opts` (each rendered option), `ipam.driver`, `ipam.config` (the
+pools, their subnet, gateway and range) or `labels`. This approximates
+compose's own `config-hash` comparison: an option or label the render drops,
+or a field it leaves to the daemon's default, is not seen. A project that
+does not render is not refused (compose cannot run it either). Error
+`self_network`, with `data` `{node, project, op, reason, networks}`;
+`reason` is `removes`, `recreates`, or `unknown` when the server's networks
+or the project's could not be read (an older helper without
+`compose.networks`, no running container of the server's own project), which
+is refused too. The message says to do it over ssh or with `hlctrl compose`
+from a workstation, and to update the `hlctrl` key's `from=` pins before the
+server's address on the network moves. Without the self variables the guard
+does not apply. The CLI has no such guard: it does not run inside the server.
+
+An admin's approval follows the tool's mode: a tool set to `never` in
+`approval.tools` runs unasked, and `approval.triggers.self_target: never`
+lets every guarded admin call run unasked (the carve-out and the two-role
+refusals stay). Outside an MCP session the call is `approval_unavailable`
+(`no_session`), never run; in a session with no usable gate,
+`approval.gate.unavailable.dynamic` decides (`.always` for an `always` tool) (§Conventions, *Approval*). The `hlctrl` CLI is not guarded: it is not
+the server.
+
+The variables:
 
 - **`HLCTRL_MCP_SELF_PROJECT`** — the compose project name (the
   `com.docker.compose.project` label) this server runs in, e.g. `mcp-hl-ctrl`.
 - **`HLCTRL_MCP_SELF_NODE`** — the inventory name of the node it runs on.
+- **`HLCTRL_MCP_SELF_SERVICE`** (optional) — the compose service of that
+  project the server runs as, e.g. `mcp`. Set, an admin may (with approval)
+  run lifecycle verbs on the project's other services; unset, every lifecycle
+  verb on the project is refused, and `pull` still asks.
 
-Set both or neither; setting one alone aborts startup. Surrounding whitespace
-is trimmed and a blank value counts as unset. With neither set the guard is off
-for every guarded tool (`homelab_compose`, `homelab_compose_remove`,
-`homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_generate`,
-`homelab_secret_set`, `homelab_secret_copy` and the file tools alike reach the
-server's own project) and startup logs a warning naming both; startup is
-not refused. The match is on both project and node: the same
-project name on another node is not refused.
+Set project and node both or neither; setting one alone, or the service
+without them, aborts startup. Surrounding whitespace is trimmed and a blank
+value counts as unset. With neither set the guard is off for every guarded
+tool (the tools above reach the server's own project like any other) and
+startup logs a warning naming both; startup is not refused. The match is on
+both project and node: the same project name on another node is not this
+server.
 
 ### Secret backend
 
 Environment variables read once at startup
 (`crates/hlctrl-mcp/src/main.rs`, `main()`) that configure how
-`homelab_secret_set` resolves `op://` references, and the startup fetch below:
+`homelab_secret_set` and `homelab_secret_check` resolve `op://` references, and the startup fetch below:
 
 - **`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`** (or `_FILE`) — the 1Password
   service-account token the server passes to the `op` CLI subprocess. Unset
-  means `homelab_secret_set` reports `secret_backend_unavailable` on every
-  call; every other tool works normally.
+  means `homelab_secret_set` and `homelab_secret_check` report
+  `secret_backend_unavailable` on every call; every other tool works normally.
 - **`HOMELAB_MCP_OP_TIMEOUT_SECS`** (default `15`) — wall-clock bound on one
   `op read` subprocess; a slower response is `secret_backend_timeout`. A
   value that is not a positive whole number of seconds (including `0`) is
@@ -5160,13 +6846,12 @@ Each admitted request carries its **principal**:
 | operator, unauthenticated (no auth configured, loopback only: bound to loopback, and a loopback `Host` and browser `Origin` only) | `/mcp` | none | none |
 | grant | `/mcp/grant` (and the forge log beneath it) | — | — (the grant's id, label, spec and expiry, if any, instead) |
 
-A static-token or unauthenticated operator holds no scope, so it satisfies no
-per-tool scope requirement; only an OAuth access token carrying a scope does.
-The one per-tool scope is `hlctrl:grants`, which the administration tools
-require (§Administration tools).
+No tool needs a scope of its own. The administration tools need an operator
+signed in with OAuth (§Administration tools); a static-token or
+unauthenticated operator names no one and never sees them.
 
 **Grant enforcement.** An operator principal sees and calls every tool except
-the administration tools, which need `hlctrl:grants`, and
+the administration tools, which need an OAuth sign-in, and
 `homelab_report_status`, which only a grant can call. A grant's spec is a
 whitelist: what no rule names is neither allowed nor discoverable. It is
 enforced at the tool list (`tools/list`, `tools/call` in `ServerHandler` for
@@ -5179,7 +6864,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   without a rule listing `usage.read` (§Service usage). `tools/call` of any
   other tool is refused as an unknown tool (JSON-RPC `invalid_params`, "tool
   not found") before anything resolves. The same answer is given to an
-  operator calling an administration tool without `hlctrl:grants`.
+  operator calling an administration tool with the static token or
+  unauthenticated.
 - **By name first.** Before any node is asked, the call is checked against
   the names it gives: a node, a dataset or pool, a service is looked up only
   on the nodes some rule listing the operation names, a mountpoint must lie
@@ -5209,7 +6895,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   target, or `ambiguous` with the operator's `candidates`, all of them in
   scope. In scope means, per match: `homelab_logs` with a `service` and
   `homelab_inspect` — its container is covered (a read of that container from
-  Loki needs the same `logs.read`); `homelab_secret_list` and `homelab_secret_generate` — its project is covered; `homelab_secret_copy` — the project of each of its two services is covered, each resolved and authorized on its own, and a `node` rule never covers it; `homelab_compose_run` — its project is covered by a `project` or `root` rule (never a `container` or `node` rule); the file tools —
+  Loki needs the same `logs.read`); `homelab_secret_list`, `homelab_secret_generate`, `homelab_secret_delete` and `homelab_secret_wire` — its project is covered (for the delete and the wire, by a `project` or `root` rule only); `homelab_secret_copy` — the project of each of its two services is covered, each resolved and authorized on its own, and a `node` rule never covers it; `homelab_compose_run` — its project is covered by a `project` or `root` rule (never a `container` or `node` rule); the file tools —
   a rule listing the operation could cover a path in its project (a `node`
   rule, its `project` rule, a `root` rule on its node, or a `path` rule on its
   node not tied to another project; the resolved path then decides), and for
@@ -5269,7 +6955,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
 
   | rule target | covers |
   | --- | --- |
-  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `compose.oneshot` or `secret.copy` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
+  | `node` | every target on that node, every dataset on it included; a `node` rule may not list `docker.exec`, `compose.oneshot`, `secret.copy`, `secret.delete` or `secret.wire` (refused when a spec is created or replaced; one a stored grant carries authorizes nothing) |
   | `project` | that project, every one of its containers and compose services, and paths inside its directory (never a path in no project) |
   | `root` | what a `project` rule covers, for every project on that node whose policy root is the named one, as the node's helper reports it (`compose.discover`; for a project with no container, `compose.locate`; for a path, the root the helper resolved the project's directory in), projects created after the grant included, and every path the helper resolves in that root, inside a project or not (a root-addressed file tool call). A project the helper reports in more than one root is in none. Never a dataset or a mountpoint |
   | `container` | that container only: never its project, another container of the project, or a path |
@@ -5286,6 +6972,8 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
   | `homelab_secret_generate` | the project | never |
+  | `homelab_secret_delete` | the project | never |
+  | `homelab_secret_wire` | the project's compose file | never |
   | `homelab_secret_copy` | the project, on each side: a call needs the source's and the destination's project covered | never |
   | `homelab_compose_run` | any service of the project | never (refused when the grant is created) |
   | file tools | paths inside the project's directory | never |
@@ -5357,12 +7045,14 @@ The `require_reason` policy (§Per-operation policy) applies to every
 principal, keyed on the resolved project.
 
 **Approval overrides.** The tool list is built per request from the caller's
-principal. For each tool it serves, `_meta["anthropic/requiresUserInteraction"]`
-is the tool's compiled-in default (§Conventions) unless the caller is a grant
-whose spec sets an approval for the tool, in its `approval` map or in the
-`approval` map of an allow rule: `required` sets the flag, `not_required`
-removes it. A grant can be given `homelab_compose_remove` with no prompt, or
-`homelab_logs` with one, while the operator's list keeps the defaults.
+principal. For a grant, each tool's `_meta["anthropic/requiresUserInteraction"]`
+starts from its mode (`server.yaml` `approval.tools` over the compiled-in
+table: flagged when `always`, §Conventions, *Approval*) unless its spec sets
+an approval for the tool, in its `approval` map or in the `approval` map of an
+allow rule: `required` sets the flag, `not_required` removes it. A grant can
+be given `homelab_compose_remove` with no prompt, or `homelab_logs` with one.
+An operator's flags follow its session's gate instead (§Conventions,
+*Approval*), never a grant's overrides.
 Overrides are validated when the grant is created (§Administration tools,
 `homelab_grant_create`).
 
@@ -5382,10 +7072,9 @@ default; with no rule-level entry anywhere, so does every tool. A rule-level
 `not_required` therefore removes the flag only when no other rule or op of the
 tool resolves to `required`.
 
-The flag is honoured by the client; whether a call is let through never
-depends on it. For a grant it is advertised metadata only, and a prompt that
-differs by target would need a server-side gate, which the server does not
-have.
+The flag is honoured by the client; whether a grant's call is let through
+never depends on it. For a grant it is advertised metadata only: the server
+never asks a tenant's approval, and confines its calls instead.
 A grant's `tools/call` is checked, in order: the tool is one it is served
 (else `tool not found`), it does not carry `changelog: false`, it gives the
 `reason` the tool declares (`reason_required`), then the tool authorizes the
@@ -5398,7 +7087,11 @@ advertises `capabilities.tools.listChanged: true` (and `prompts`, §Prompts).
 Each `tools/list` and `tools/call` a grant principal makes on `/mcp/grant`
 records that request's MCP session (`Mcp-Session-Id`) under the grant
 (`crates/hlctrl-mcp/src/sessions.rs`); a request without a session id is not
-recorded, and operator sessions never are. Once `homelab_grant_update` or
+recorded. An operator's requests on `/mcp` record its session apart (at most
+64, the oldest dropped), for one change only: a reload of `server.yaml` whose
+`approval` section changed sends every recorded operator session the
+notification, since its flags and `homelab_approve`'s listing follow that
+section. Once `homelab_grant_update` or
 `homelab_grant_revoke` has written its change, every recorded session of that
 grant, and no other, is sent `notifications/tools/list_changed` on the
 session's standalone stream (the `GET` of the streamable HTTP transport). A
@@ -5416,7 +7109,10 @@ changes which dataset, snapshot and sanoid tools every caller sees.
 every principal, leaves one row, written by `call_tool` after the tool ran
 (or was refused before running), and every line of `POST
 /mcp/grant/sandbox-agent/log` leaves one (`crates/hlctrl-mcp/src/audit.rs`).
-A liveness poll leaves none. A row:
+A liveness poll leaves none. Approval outcomes add rows of their own (op
+`approval`, §Conventions, *Approval*); a call the server's up-front gate did
+not let through is a `deny` row with reason `not approved: the call did not
+run`. A row:
 
 ```json
 { "id": 42, "at": "2026-10-13T12:00:00Z",
@@ -5555,14 +7251,19 @@ registered tool has no entry or an entry names no tool.
 | `homelab_inspect` | `container.inspect` | container | yes |
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
+| `homelab_compose_baseline` | `compose.baseline` | project | yes |
+| `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
 | `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
+| `homelab_secret_check` | `secret.check` | global | **no** (operators) |
 | `homelab_secret_generate` | `secret.generate` | project | yes |
 | `homelab_secret_copy` | `secret.copy` | project (both the source's and the destination's) | yes (never on a `node` rule) |
+| `homelab_secret_delete` | `secret.delete` | project | yes (never on a `node` rule) |
+| `homelab_secret_wire` | `secret.wire` | project | yes (never on a `node` rule) |
 | `homelab_dataset_list` | `dataset.list` | dataset | yes |
 | `homelab_dataset_destroy_preflight` | `dataset.destroy_preflight` | dataset | yes |
 | `homelab_dataset_set` | `dataset.set`, `dataset.inherit` | dataset | yes |
@@ -5584,14 +7285,15 @@ registered tool has no entry or an entry names no tool.
 | `homelab_changelog_list` | `changelog.list`, `changelog.show` | global | yes |
 | `homelab_changelog_add` | `changelog.add` | global | yes |
 | `homelab_usage` | `usage.read` | global | yes (every grant, listed or not) |
+| `homelab_approve` | `approval.approve` | global | **no** (operators) |
 | `homelab_infra_issue_file`, `_search` | `issue.infra_file`, `issue.infra_search` | global | yes |
 | `homelab_report_status` | `report.status` | global | yes (grant only) |
 | `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`, `_update`, `_schema`, `_validate` | `grant.create`, `grant.list`, `grant.show`, `grant.revoke`, `grant.extend`, `grant.update`, `grant.schema`, `grant.validate` | global | **no** (admin) |
 | `homelab_audit_list` | `audit.list` | global | **no** (admin) |
 
 The list tools (`homelab_which`, `homelab_status`, `homelab_nodes`,
-`homelab_dataset_list`) have the target kind of the items they list. Besides `secret.set`, every key in the
-`grant`, `sandbox` and `audit` categories is ungrantable.
+`homelab_dataset_list`) have the target kind of the items they list. Besides `secret.set` and `secret.check`, every key in the
+`grant`, `sandbox`, `audit` and `approval` categories is ungrantable.
 
 ### OAuth
 
@@ -5621,7 +7323,7 @@ Gitea access tokens; DESIGN.md §11).
 | `HOMELAB_MCP_OAUTH_JWKS_URI` | no | Where to fetch the signing keys (JWKS). When unset, discovered from the issuer. |
 | `HOMELAB_MCP_OAUTH_AUDIENCE` | yes (or `AUDIENCES`) | The value each token's `aud` claim must contain: whatever the identity provider actually stamps into `aud`. For an Authelia client (e.g. `mcp-hl-ctrl`) that is the resource URL (e.g. `https://hl-ctrl.example.org/mcp`, the same value as `RESOURCE`), set through the client's `audience` list with `requested_audience_mode: implicit`. Providers that put the OAuth client ID in `aud` and ignore RFC 8707 resource indicators (e.g. Authentik, Keycloak) need `AUDIENCE` set to the client ID and a dedicated client per server, so one server's tokens are not valid at another. `aud` may be a string or an array; a match on any element is accepted. |
 | `HOMELAB_MCP_OAUTH_RESOURCE` | yes | This resource server's canonical identifier, published verbatim as `resource` in the RFC 9728 metadata and used to derive the metadata URL advertised in `WWW-Authenticate`. |
-| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every route behind the operator auth layer (all routes except `/healthz`, `/webhook/gitea`, `/mcp/grant`, `/mcp/grant/sandbox-agent/liveness`, `/mcp/grant/sandbox-agent/log` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Gates the whole endpoint; there is no per-tool scope check except `hlctrl:grants` for the administration tools (below). |
+| `HOMELAB_MCP_OAUTH_REQUIRED_SCOPE` | no | The scope every token must carry; gates every route behind the operator auth layer (all routes except `/healthz`, `/webhook/gitea`, `/mcp/grant`, `/mcp/grant/sandbox-agent/liveness`, `/mcp/grant/sandbox-agent/log` and the RFC 9728 metadata). A valid token missing it is rejected (403, `insufficient_scope`). A required scope is always in force: when neither this nor `REQUIRED_SCOPES` is set the server uses `mcp:read`. Gates the whole endpoint; there is no per-tool scope check. |
 | `HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` | no | Whitespace-separated. Declarative only: advertised in the metadata document's `scopes_supported` and the 401 challenge. Defaults to the required scope. If set without the required scope the server still starts but logs a warning, and clients requesting exactly the advertised scopes get 403 `insufficient_scope`. |
 | `HOMELAB_MCP_OAUTH_ENABLED` | no | `true` forces OAuth on, `false` forces it off; unset infers it (below). |
 | `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER` | no | Default `true`. `false` makes `HOMELAB_MCP_TOKEN` ignored: only OAuth access tokens are accepted. |
@@ -5643,14 +7345,12 @@ opaque and refused), grant the required scope (`mcp:read` by default) and
 which the crate's default `SCOPE_CLAIMS` reads. Provider detail:
 [`mcp-oauth-design.md`](mcp-oauth-design.md).
 
-**`hlctrl:grants`.** The administration tools (§Administration tools) need an
-access token carrying the scope `hlctrl:grants`, checked by the server on top
-of the required scope. Issue it only to the OAuth client meant to mint grants,
-never to a personal operator session's client: the identity provider's client
-must be allowed to grant it, and that client must request it; list it in
-`HOMELAB_MCP_OAUTH_SCOPES_SUPPORTED` so the metadata advertises it. Do not
-make it a required scope: a token without it is an ordinary operator token.
-No other scope (`hlctrl:admin` included) unlocks the administration tools.
+**Administration tools.** The administration tools (§Administration tools)
+are served to every operator signed in with OAuth, whatever its token's
+scopes: the owner's own interactive session mints and adjusts grants. The
+mutating ones are `always` tools, so each call asks the owner
+(§Conventions, *Approval*). The static token and the unauthenticated mode
+never reach them.
 
 **`HOMELAB_MCP_OAUTH_ALLOWED_CLIENT_IDS`.** Whitespace-separated OAuth client
 IDs whose tokens are admitted. A token's client is its `client_id` claim, else
@@ -5752,7 +7452,11 @@ the status code. Any other method gets axum's 405. Body:
   server's version; each node adds one `helper_update` step (`target` is the
   node) to the startup report, and only while it is still the last apply. A
   node whose policy has no `update` section, or whose helper predates
-  `helper.update`, is `skipped` with no `error`.
+  `helper.update`, is `skipped` with no `error`. Each node whose update is
+  `ok` is then compared and synced again, and its new `policy_sync` step
+  replaces the reconcile's in the startup report (a helper too old for this
+  server's `policy.sync` is refused it with `helper_schema_mismatch` before
+  its update, and synced after).
   `outcome` is `ok` when every step was `ok` or `skipped`. A node step is
   `unreachable` when the node could not be reached, or when the connection
   was lost after the request was sent (whether the node applied it is then
@@ -5823,14 +7527,6 @@ the sections above so the shipped tool contract stays unambiguous.
 
 - `homelab_conventions` — **not built**; durable conventions live in the
   **kb-search** MCP (see DESIGN.md). Agents query that, not homelab-ctrl.
-- Targeting a file by an **absolute** path — not implemented, and
-  deliberately so. The file tools take `path` only as a *relative* location:
-  relative to a service's directory (resolved through `service` +`node?`) or
-  to a policy root the node's policy names (`root` + `node`, see File
-  tools); the resolved path is then confined to that root by the guard.
-  `homelab_which` and `homelab_compose` take no path at all. Handing a tool
-  an absolute path would move the confinement decision from the server to
-  the caller.
 - Rolling back a single file, or a btrfs subvolume, from a pre-operation
   snapshot. The write tools return the snapshot's id; a ZFS dataset can be
   rolled back to it with `homelab_dataset_rollback`, but there is no

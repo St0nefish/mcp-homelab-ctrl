@@ -9,7 +9,7 @@ publish     = false
 [dependencies]
 hlctrl-core = { workspace = true }
 hlctrl-compose = { workspace = true }
-base64        = "0.22"
+base64        = "0.23"
 serde_json    = { workspace = true }
-serial_test   = "3"
+serial_test   = "4"
 tokio         = { workspace = true, features = ["rt-multi-thread", "macros"] }

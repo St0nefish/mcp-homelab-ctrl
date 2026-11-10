@@ -8,9 +8,9 @@
 //! The helper refuses what it must: a directory that is not empty, a root, a
 //! project directory holding a compose file, a mountpoint, a file with more
 //! than one link, a rename onto an existing name. Those refusals reach the
-//! caller as the helper's own typed errors. This layer refuses one more: a
-//! rename onto a name a write would validate
-//! ([`refuse_validated_destination`]).
+//! caller as the helper's own typed errors. This layer adds one check: a
+//! rename onto a name a write would validate faces the validation that
+//! write would ([`validate_destination`]).
 //!
 //! [`write_file`]: crate::files::apply::write_file
 
@@ -23,13 +23,16 @@ use hlctrl_priv::proto::stream::Sha256Hex;
 use hlctrl_priv::proto::types::{Mutated, RemoveExpect, Stat};
 use serde::Serialize;
 
-use crate::error::{ErrorData, HlError, Result};
+use crate::error::{HlError, Result};
 use crate::files::apply::WRITE_LOCK_WAIT_MS;
 use crate::files::attrs::AttrRequest;
 use crate::files::model::{self, EntryKind};
+use crate::files::read::read_file;
 use crate::files::snapshot::{capture_pre_write, no_snapshot_warning};
 use crate::files::target::ResolvedFile;
-use crate::files::validate::{ContentKind, kind_for};
+use crate::files::validate::{
+    ContentKind, kind_for, validate_compose, validate_compose_in, validate_local,
+};
 use crate::inventory::NodeEntry;
 use crate::priv_client::HelperCall;
 use crate::ssh::SshRunner;
@@ -153,6 +156,7 @@ pub async fn remove_file(
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
         .call::<FileRemove>(&FileRemoveParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             expect,
         })
@@ -179,6 +183,7 @@ pub async fn remove_dir(
     let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
     let removed = session
         .call::<DirRemove>(&DirRemoveParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
         })
         .await?;
@@ -220,6 +225,7 @@ pub async fn create_dir(
     };
     let made = session
         .call::<DirCreate>(&DirCreateParams {
+            role: resolved.role(),
             path: resolved.path_ref.clone(),
             owner: attrs.owner,
             group: attrs.group,
@@ -240,49 +246,62 @@ pub async fn create_dir(
     Ok((change, created))
 }
 
-/// Refuse a rename onto a name a write validates (§11.11): one of the
-/// project's compose files, any name Docker Compose loads by itself
-/// (`compose.yaml`, `docker-compose.yml`, ...), or an env file (`.env`,
-/// `.env.*`, `*.env`). Content that arrives by rename would skip the checks
-/// a write of the same content faces — the format check, and for a compose
-/// file `compose.config` with the bind pre-check — so the rename is refused
-/// rather than validated after the fact; the content can be written there
-/// with a file write instead.
+/// Whether a write to `to` is validated (§11.11): one of the project's
+/// compose files, any name Docker Compose loads by itself (`compose.yaml`,
+/// `docker-compose.yml`, ...), or an env file (`.env`, `.env.*`, `*.env`).
+fn validated_destination(to: &ResolvedFile) -> bool {
+    to.compose_file().is_some()
+        || matches!(kind_for(&to.path), ContentKind::Compose | ContentKind::Env)
+}
+
+/// The validation a write of `content` to `to` faces, for content that
+/// arrives there by rename: the format check for `to`'s name and, when `to`
+/// is one of the project's compose files, `compose.config` with `content` in
+/// its place. For a redacted side, a failure says only that it failed: a
+/// parser's message can quote the content.
 ///
 /// # Errors
 ///
-/// [`HlError::Denied`] with `rule: validated_name` and `target`.
-pub fn refuse_validated_destination(to: &ResolvedFile) -> Result<()> {
-    let validated = to.compose_file().is_some()
-        || matches!(kind_for(&to.path), ContentKind::Compose | ContentKind::Env);
-    if !validated {
-        return Ok(());
-    }
-    let mut data = ErrorData::new();
-    data.insert("rule".into(), "validated_name".into());
-    data.insert("target".into(), to.path.clone().into());
-    Err(HlError::Denied {
-        message: format!(
-            "{} is a compose or env file name, which a write validates and a rename cannot; \
-             write the content there instead",
-            to.path
-        ),
-        data,
-    })
+/// [`HlError::ValidationFailed`]; the helper's error as it came.
+pub async fn validate_destination(
+    runner: &dyn SshRunner,
+    from: &ResolvedFile,
+    to: &ResolvedFile,
+    content: &str,
+) -> Result<()> {
+    let withhold = |e: HlError| match e {
+        HlError::ValidationFailed { .. } if from.redaction.is_some() || to.redaction.is_some() => {
+            HlError::ValidationFailed {
+                message: format!(
+                    "{} would fail validation as {}; details withheld because the file is \
+                     redacted",
+                    from.path, to.path
+                ),
+            }
+        }
+        e => e,
+    };
+    validate_local(kind_for(&to.path), content).map_err(withhold)?;
+    validate_compose(runner, to, content)
+        .await
+        .map(drop)
+        .map_err(withhold)
 }
 
 /// Rename the regular file `from` to the not-yet-existing `to`, within the
 /// project directory both were resolved against.
 ///
-/// A destination with a validated name is refused
-/// ([`refuse_validated_destination`]). Moving one of the project's compose
-/// files away is allowed, and reported as
-/// [`ChangeWarning::ComposeFileRemoved`].
+/// A destination a write would validate (a compose or env file name) gets
+/// that validation on the content moved there ([`validate_destination`]),
+/// before any lock and again under it, where the content is read once more
+/// and must not have changed. Moving one of the project's compose files away
+/// is allowed, and reported as [`ChangeWarning::ComposeFileRemoved`].
 ///
 /// # Errors
 ///
-/// As [`remove_file`]; [`refuse_validated_destination`]'s refusal; the
-/// helper refuses a destination that exists (`conflict`, `exists`) and a
+/// As [`remove_file`]; [`validate_destination`]'s refusal, and
+/// [`HlError::StaleRead`] when the content changed while it was validated;
+/// the helper refuses a destination that exists (`conflict`, `exists`) and a
 /// move to another filesystem (`cross_device`).
 pub async fn rename_file(
     runner: &dyn SshRunner,
@@ -302,12 +321,36 @@ pub async fn rename_file(
             ),
         });
     }
-    refuse_validated_destination(to)?;
+    let candidate = if validated_destination(to) {
+        let content = read_file(runner, from).await?.content;
+        validate_destination(runner, from, to, &content).await?;
+        Some(content)
+    } else {
+        None
+    };
     let removed_compose = from.compose_file();
     let mut session = from.write_conn(runner, WRITE_LOCK_WAIT_MS, holder).await?;
     let snapshot = capture_pre_write(&mut session, entry, from).await?;
+    if let Some(content) = &candidate {
+        // Under the lock: the content moved is the content validated.
+        let now = read_file(runner, from).await?.content;
+        if now != *content {
+            return Err(HlError::StaleRead {
+                message: format!(
+                    "{} changed while it was validated as {}; nothing was renamed",
+                    from.path, to.path
+                ),
+                expected: model::content_hash(content),
+                actual: model::content_hash(&now),
+            });
+        }
+        validate_compose_in(&mut session, to, content, None).await?;
+    }
     let moved = session
         .call::<FileRename>(&FileRenameParams {
+            role: from
+                .caller
+                .role_for(from.project.iter().chain(to.project.iter())),
             from: from.path_ref.clone(),
             to: to.path_ref.clone(),
         })
@@ -384,7 +427,7 @@ mod tests {
     async fn remove_file_holds_the_project_lock_and_reports_the_stat() {
         let h = canned_helper();
         h.on::<FileRemove, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.path.rel().as_str(), "myapp/conf/a.yml");
             assert_eq!(p.expect, RemoveExpect::Any);
             Ok(Mutated {
                 before: Some(stat(Kind::File, 7)),
@@ -451,7 +494,7 @@ mod tests {
             Ok(hlctrl_priv::proto::fs_ops::PathResolveResult {
                 exists: false,
                 kind: None,
-                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel),
+                abs_path: format!("{CANNED_ROOT}/{}", p.path.rel()),
             })
         });
         let r = at(&h, "conf/missing.yml").await;
@@ -486,12 +529,12 @@ mod tests {
     async fn create_dir_sends_the_attrs_without_parents_in_one_lock_session() {
         let h = canned_helper();
         h.on::<DirCreate, _>(|p| {
-            assert_eq!(p.path.rel.as_str(), "myapp/build");
+            assert_eq!(p.path.rel().as_str(), "myapp/build");
             assert!(!p.parents, "parents is never sent");
             assert_eq!(p.mode.map(|m| m.bits()), Some(0o750));
             assert!(p.owner.is_none() && p.group.is_none());
             Ok(DirCreateResult {
-                created: vec![p.path.rel.clone()],
+                created: vec![p.path.rel().clone()],
                 before: None,
                 after: Some(stat(Kind::Dir, 4096)),
             })
@@ -556,8 +599,8 @@ mod tests {
     async fn rename_sends_both_paths_in_one_session() {
         let h = canned_helper();
         h.on::<FileRename, _>(|p| {
-            assert_eq!(p.from.rel.as_str(), "myapp/conf/a.yml");
-            assert_eq!(p.to.rel.as_str(), "myapp/conf/b.yml");
+            assert_eq!(p.from.rel().as_str(), "myapp/conf/a.yml");
+            assert_eq!(p.to.rel().as_str(), "myapp/conf/b.yml");
             Ok(Mutated {
                 before: Some(stat(Kind::File, 3)),
                 after: Some(stat(Kind::File, 3)),
@@ -607,31 +650,54 @@ mod tests {
         assert!(c.warnings.is_empty(), "{:?}", c.warnings);
     }
 
-    /// Content renamed onto a compose or env file name would skip the
-    /// validation a write faces: refused before any session.
+    /// Content renamed onto a compose or env file name faces the validation
+    /// a write of it there would: content that fails is not moved; content
+    /// that passes is.
     #[tokio::test]
-    async fn rename_onto_a_validated_name_is_refused_before_any_session() {
-        let h = canned_helper();
-        h.on::<FileRename, _>(|_| panic!("renamed onto a validated name"));
-        let from = at(&h, "conf/a.yml").await;
-        for dest in [
-            "compose.yaml",
-            "docker-compose.yml",
-            "sub/compose.yml",
-            ".env",
-            "conf/.env.local",
-            "conf/prod.env",
-        ] {
-            let to = at(&h, dest).await;
-            match rename_file(&h, &entry(), &from, &to, holder()).await {
-                Err(HlError::Denied { data, .. }) => {
-                    assert_eq!(data["rule"], "validated_name", "{dest}");
-                    assert_eq!(data["target"], to.path.as_str(), "{dest}");
-                }
+    async fn rename_onto_a_validated_name_validates_the_content() {
+        use crate::files::testing::{APPS, fixture, resolve};
+        let Some(fx) = fixture(|t| {
+            let app = t.join(APPS).join("myapp");
+            std::fs::write(app.join("conf/a.yml"), "a: [1\n").unwrap();
+            std::fs::write(app.join("conf/vars"), "A=1\n").unwrap();
+        }) else {
+            return;
+        };
+        let h = fx.helper();
+        let app = fx.path().join(APPS).join("myapp");
+        let at = |rel: &'static str| {
+            let h = &h;
+            let fx = &fx;
+            async move {
+                resolve(
+                    h,
+                    fx,
+                    &FileSelector::Relative(rel.into()),
+                    Operation::Mutate,
+                )
+                .await
+                .unwrap()
+            }
+        };
+        let entry = inventory("/unused", None).get("box4").unwrap().clone();
+        let from = at("conf/a.yml").await;
+        for dest in [".env", "conf/prod.env", "docker-compose.yml"] {
+            let to = at(dest).await;
+            match rename_file(&h, &entry, &from, &to, holder()).await {
+                Err(HlError::ValidationFailed { .. }) => {}
                 other => panic!("{dest}: {other:?}"),
             }
+            assert!(!app.join(dest).exists(), "{dest}");
         }
-        assert!(h.sessions().is_empty());
+        assert!(app.join("conf/a.yml").exists());
+        assert!(h.calls_of(Method::FileRename).is_empty());
+
+        let (from, to) = (at("conf/vars").await, at("conf/prod.env").await);
+        rename_file(&h, &entry, &from, &to, holder()).await.unwrap();
+        assert_eq!(
+            std::fs::read_to_string(app.join("conf/prod.env")).unwrap(),
+            "A=1\n"
+        );
     }
 
     /// Moving the project's compose file away is allowed, and said.

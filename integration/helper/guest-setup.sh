@@ -227,6 +227,26 @@ install -d -o root -g root -m 0700 /testpool/hl/apps/oneshot/secrets
 printf 'ONESHOT_TOKEN=oneshot-secret-value\n' >/testpool/hl/apps/oneshot/secrets/app.env
 chmod 0400 /testpool/hl/apps/oneshot/secrets/app.env
 
+# A one-shot into a privileged service: a tenant needs the allowance's `privileged` to
+# run it at all and `exec_privileged` to run anything in it; an admin needs neither.
+project privshot 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    privileged: true
+'
+
+# The baseline ratchet (helper_baseline_ratchet): a privileged service binding /etc
+# read-only. The test rewrites its compose file and restores it.
+project ratchet 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    privileged: true
+    volumes:
+      - /etc:/host-etc:ro
+'
+
 # Bind-check refusals (§10.3): a host /etc, and the project's own secrets/.
 project etcbind 'services:
   app:
@@ -291,12 +311,57 @@ project remotescp 'services:
       file: deploy@git.example.org:infra/stack.yml
       service: base
 '
+# A value compose interpolates from another directory's secrets/ (secrets_interpolation):
+# outside the project's scrub set, so refused for every caller, the admin included.
+project keepinterp 'include:
+  - path: ./inc.yml
+    env_file: ../interpsrc/secrets/vars.env
+'
+printf 'services:\n  app:\n    image: alpine:3.21\n    command: ["sleep", "600"]\n' >/testpool/hl/apps/keepinterp/inc.yml
+install -d -o root -g root -m 0755 /testpool/hl/apps/interpsrc
+install -d -o root -g root -m 0700 /testpool/hl/apps/interpsrc/secrets
+printf 'TAG=3.21\n' >/testpool/hl/apps/interpsrc/secrets/vars.env
+chmod 0400 /testpool/hl/apps/interpsrc/secrets/vars.env
 
-# Node-level bind rules (§10.3): the host-metrics class and vetted socket
-# proxies. Only rendered (compose.config) and refused (compose.run), never
-# started. The suite pulls tecnativa/docker-socket-proxy:latest and tags a
-# local alpine as tecnativa/docker-socket-proxy:hlctrl-local before it
-# judges them; hlctrl-absent never exists.
+# Variables in the paths compose reads (§10.3 rule 6): resolved from the project's own
+# .env and judged as if written literally. envinterp's paths are its own (the included
+# file's ${PROJECT_BASE_PATH} is the including project's, not the child .env's);
+# envinterpout's resolve into another project's secrets/ or not at all.
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+project envinterp 'include:
+  - ${PROJECT_BASE_PATH}/child/inc.yaml
+services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file: ${PROJECT_BASE_PATH}/secrets/app.env
+'
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/envinterp\n' >/testpool/hl/apps/envinterp/.env
+install -d -o root -g root -m 0700 /testpool/hl/apps/envinterp/secrets
+printf 'INTERP_A=1\n' >/testpool/hl/apps/envinterp/secrets/app.env
+chmod 0400 /testpool/hl/apps/envinterp/secrets/app.env
+install -d -o root -g root -m 0755 /testpool/hl/apps/envinterp/child
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/db\n' >/testpool/hl/apps/envinterp/child/.env
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+printf 'services:\n  child:\n    image: alpine:3.21\n    command: ["sleep", "600"]\n    env_file: ${PROJECT_BASE_PATH}/child/x.env\n' >/testpool/hl/apps/envinterp/child/inc.yaml
+printf 'INTERP_B=1\n' >/testpool/hl/apps/envinterp/child/x.env
+# shellcheck disable=SC2016 # ${...} is compose's, written literally
+project envinterpout 'services:
+  app:
+    image: alpine:3.21
+    command: ["sleep", "600"]
+    env_file:
+      - ${PROJECT_BASE_PATH}/secrets/x
+      - ${INTERP_UNSET}/x.env
+'
+printf 'PROJECT_BASE_PATH=/testpool/hl/apps/db\n' >/testpool/hl/apps/envinterpout/.env
+
+# Bind rules (§10.3): the host-metrics class and vetted socket proxies, judged per
+# caller (a tenant needs an allowance for them, an admin none). Only rendered
+# (compose.config) and refused (compose.run), never started. The suite pulls
+# tecnativa/docker-socket-proxy:latest and tags a local alpine as
+# tecnativa/docker-socket-proxy:hlctrl-local before it judges them; hlctrl-absent never
+# exists.
 project bindclass 'services:
   metrics:
     image: alpine:3.21
@@ -338,7 +403,8 @@ project bindclass 'services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
-# A read-tier proxy the helper pins: up pulls the tag and runs the digest.
+# A read-tier proxy the helper pins for a tenant: up pulls the tag and runs the digest
+# (an admin run pins nothing and runs the tag).
 project proxypin 'services:
   readproxy:
     image: tecnativa/docker-socket-proxy:latest
@@ -348,8 +414,8 @@ project proxypin 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 # A read-tier proxy whose tag exists only as a local tag (the suite tags
-# alpine with it): the registry has no such tag, so the helper pull fails and
-# up is refused.
+# alpine with it): the registry has no such tag, so a tenant run's helper pull fails and
+# up is refused (an admin run pulls nothing and runs the local tag).
 project proxylocal 'services:
   localproxy:
     image: tecnativa/docker-socket-proxy:hlctrl-local
@@ -357,11 +423,12 @@ project proxylocal 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 
-# Compose capabilities (§10.10), against the policy's compose.grants. capdeny
-# is only rendered and refused (the suite creates the hand-made bridge
-# network hlctrl-loose that loosenet attaches to); capok, whose only service is granted exactly
-# what it sets, is brought up and down (alpine:3.21, the image its grant pins:
-# each run pulls it and pins the run to the digest the registry serves).
+# Compose capabilities (§10.10), judged per caller: a tenant needs an allowance for each,
+# an admin none. capdeny is only rendered and refused (the suite creates the hand-made
+# bridge network hlctrl-loose that loosenet attaches to); capok, whose only service sets
+# one capability, is brought up and down (alpine:3.21, the image a tenant allowance pins:
+# a tenant run pulls it and pins the run to the digest the registry serves; an admin run
+# pins nothing).
 project capdeny 'networks:
   hostnet:
     external: true
@@ -431,13 +498,25 @@ if ! command -v exportfs >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# sanoid, for the sanoid.* ops (optional: the base image may lack it)
+# sanoid, for the sanoid.* ops (required)
 # ---------------------------------------------------------------------------
+# The base image carries sanoid (packer/scripts/provision.sh). An image built before it did
+# gets the Ubuntu package here, with retries; when that fails too, provisioning fails: a
+# guest without sanoid cannot run the sanoid case, and must not get as far as the suite.
 if ! command -v sanoid >/dev/null 2>&1; then
-  step "sanoid (not in the base image; installing)"
-  if ! timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
-      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
-    echo "WARNING: sanoid could not be installed; the sanoid case will fail" >&2
+  step "sanoid (not in this older base image; installing)"
+  for attempt in 1 2 3; do
+    if timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
+        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
+      break
+    fi
+    echo "sanoid install attempt ${attempt}/3 failed" >&2
+    if [[ "${attempt}" -lt 3 ]]; then sleep $((attempt * 15)); fi
+  done
+  if ! command -v sanoid >/dev/null 2>&1; then
+    echo "ERROR: sanoid is not in the base image and could not be installed from the archive;" >&2
+    echo "       rebuild the VM base image (integration/packer/scripts/provision.sh installs it)" >&2
+    exit 1
   fi
 fi
 # The policy's sanoid.config. The package may ship no sanoid.conf: then a minimal one

@@ -46,6 +46,7 @@
 //! inventory, and this resolver's whole job is to answer from current
 //! reality.
 
+use crate::caller::CallerRole;
 use std::sync::Arc;
 
 use futures::future::join_all;
@@ -205,17 +206,22 @@ pub async fn zfs_manager_for(
     entry: &NodeEntry,
     runner: &Arc<dyn SshRunner>,
     user: &str,
+    caller: CallerRole,
 ) -> Result<ZfsManager, HlError> {
-    Ok(
-        ZfsManager::new(Arc::clone(runner), entry.ssh_host.clone(), user.to_string()).with_guard(
-            runner
-                .priv_client(&entry.ssh_host, user)
-                .policy()
-                .await?
-                .guard()
-                .clone(),
-        ),
+    Ok(ZfsManager::new(
+        Arc::clone(runner),
+        entry.ssh_host.clone(),
+        user.to_string(),
+        caller,
     )
+    .with_guard(
+        runner
+            .priv_client(&entry.ssh_host, user)
+            .policy()
+            .await?
+            .guard()
+            .clone(),
+    ))
 }
 
 /// Does `entry`'s node report a pool named `pool` among those its node
@@ -232,10 +238,9 @@ async fn hosts_pool(
     user: &str,
     pool: &str,
 ) -> Result<bool, HlError> {
-    let pools = zfs_manager_for(entry, runner, user)
-        .await?
-        .list_pools()
-        .await?;
+    let client = runner.priv_client(&entry.ssh_host, user);
+    let guard = client.policy().await?.guard().clone();
+    let pools = crate::fs::zfs_extras::list_pools_with(&client, &guard).await?;
     Ok(pools.entries.iter().any(|p| p.name == pool))
 }
 
@@ -422,6 +427,10 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         HlError::SelfTarget { message } => HlError::SelfTarget {
             message: at(message),
         },
+        HlError::SelfNetwork { message, data } => HlError::SelfNetwork {
+            data,
+            message: at(message),
+        },
         HlError::StaleRead {
             message,
             expected,
@@ -468,8 +477,16 @@ fn unaskable(node: &str, pool: &str, e: HlError) -> HlError {
         | HlError::NodePolicy { .. }
         | HlError::InputStream { .. }
         | HlError::Destroy(_)
+        | HlError::Lifecycle(_)
         | HlError::Loki { .. }
-        | HlError::LokiUnavailable { .. }) => other,
+        | HlError::LokiUnavailable { .. }
+        | HlError::ScrubUnavailable { .. }
+        | HlError::ApprovalRequired { .. }
+        | HlError::ApprovalDeclined { .. }
+        | HlError::ApprovalExpired { .. }
+        | HlError::ApprovalStale { .. }
+        | HlError::ApprovalMismatch { .. }
+        | HlError::ApprovalUnavailable { .. }) => other,
     }
 }
 
@@ -510,6 +527,7 @@ pub async fn resolve_destroy_target(
     dataset: &str,
     node: Option<&str>,
     need: Capability,
+    caller: CallerRole,
 ) -> Result<(DatasetName, ZfsManager, String), HlError> {
     if crate::fs::btrfs_target::is_btrfs_name(dataset) {
         // A btrfs path reaching a ZFS-named operation: the operations btrfs
@@ -524,7 +542,7 @@ pub async fn resolve_destroy_target(
     let entry = inv
         .get(&node)
         .ok_or_else(|| HlError::UnknownNode { node: node.clone() })?;
-    let mgr = zfs_manager_for(entry, runner, user).await?;
+    let mgr = zfs_manager_for(entry, runner, user, caller).await?;
     Ok((name, mgr, node))
 }
 
@@ -591,6 +609,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -605,6 +624,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -619,6 +639,7 @@ mod tests {
             roles: vec![],
             enabled: true,
             helper: true,
+            lan_ip: None,
         }
     }
 
@@ -741,6 +762,7 @@ mod tests {
             "/srv/data/web",
             None,
             Capability::Rollback,
+            crate::caller::CallerRole::Admin,
         )
         .await
         .err()
@@ -1320,6 +1342,7 @@ mod tests {
                 dataset,
                 node,
                 Capability::Datasets,
+                crate::caller::CallerRole::Admin,
             )
             .await
             .err()
@@ -1337,6 +1360,7 @@ mod tests {
             "tank/a",
             Some("nope"),
             Capability::Datasets,
+            crate::caller::CallerRole::Admin,
         )
         .await
         .err()
@@ -1358,6 +1382,7 @@ mod tests {
             "tank/app/db",
             None,
             Capability::Datasets,
+            crate::caller::CallerRole::Admin,
         )
         .await
         .unwrap();
@@ -1412,6 +1437,7 @@ mod tests {
             "tank",
             None,
             Capability::Datasets,
+            crate::caller::CallerRole::Admin,
         )
         .await
         .unwrap();

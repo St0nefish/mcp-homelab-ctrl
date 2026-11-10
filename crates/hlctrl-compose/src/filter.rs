@@ -107,7 +107,14 @@ mod tests {
 
     /// Build a minimal `ComposeTarget` with the given key parts.
     fn make_target(node: &str, project: &str) -> ComposeTarget {
-        ComposeTarget::new(node, project, "host", "user", "/path/compose.yml")
+        ComposeTarget::new(
+            node,
+            project,
+            "host",
+            "user",
+            "/path/compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        )
     }
 
     fn keys(targets: &[ComposeTarget]) -> Vec<String> {

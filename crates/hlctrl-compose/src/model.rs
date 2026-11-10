@@ -1,5 +1,6 @@
 //! Compose command vocabulary and the target an operation runs against.
 
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::error::HlError;
 use hlctrl_core::fs::resolve::reject_wildcard;
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, RUN_SERVICES_MAX, Signal};
@@ -195,6 +196,9 @@ pub struct ComposeTarget {
     /// the project lock a two-step run holds across its steps. The CLI unless
     /// set otherwise.
     pub holder_tool: HolderTool,
+    /// Who the op runs for: every helper request about the project carries
+    /// that caller's role.
+    pub caller: CallerRole,
 }
 
 impl ComposeTarget {
@@ -204,6 +208,7 @@ impl ComposeTarget {
         ssh_host: impl Into<String>,
         ssh_user: impl Into<String>,
         compose_path: impl Into<String>,
+        caller: CallerRole,
     ) -> Self {
         let node = node.into();
         let project = project.into();
@@ -217,6 +222,7 @@ impl ComposeTarget {
             compose_path: compose_path.into(),
             services: Vec::new(),
             holder_tool: HolderTool::Cli,
+            caller,
         }
     }
 
@@ -429,6 +435,7 @@ mod tests {
             "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         );
         assert_eq!(t.key, "box4/myapp");
         assert_eq!(t.node, "box4");
@@ -440,7 +447,14 @@ mod tests {
 
     #[test]
     fn compose_target_key_is_node_slash_project() {
-        let t = ComposeTarget::new("node1", "proj2", "h", "u", "/p");
+        let t = ComposeTarget::new(
+            "node1",
+            "proj2",
+            "h",
+            "u",
+            "/p",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         assert_eq!(t.key, format!("{}/{}", t.node, t.project));
     }
 }

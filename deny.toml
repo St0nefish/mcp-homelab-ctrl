@@ -1,0 +1,25 @@
+# cargo-deny configuration. CI runs only the advisories check (.gitea/scripts/check-advisories.sh,
+# from ci-fast's lint job and the weekly deps-weekly.yml). The licenses, bans and sources
+# checks are not enabled.
+#
+# Every `ignore` entry carries a `reason` and names the issue that clears it
+# (see "Dependencies stay current" in CLAUDE.md).
+
+[graph]
+# The node helper builds for Linux only; the other targets pull platform crates we never ship.
+targets = ["x86_64-unknown-linux-gnu", "x86_64-unknown-linux-musl"]
+
+[advisories]
+# Vulnerabilities are always denied. Everything else RustSec reports is denied too:
+# unmaintained and unsound crates anywhere in the dependency tree, and yanked versions.
+unmaintained = "all"
+unsound = "all"
+yanked = "deny"
+ignore = [
+  # unsafe-libyaml has no maintained release. It is reached through serde_yaml_ng (the YAML
+  # layer of hlctrl-core, -compose, -priv, -validate and -mcp, ~70 call sites) and through
+  # serde_yaml, which rumdl 0.3.2 still depends on. Only the maintenance status is flagged,
+  # no vulnerability. Replace: move the five crates to a YAML crate that does not link
+  # unsafe-libyaml (e.g. serde-saphyr) and bump rumdl once it drops serde_yaml.
+  { id = "RUSTSEC-2024-0449", reason = "unmaintained, no vulnerability; replace serde_yaml_ng and bump rumdl once it drops serde_yaml" },
+]

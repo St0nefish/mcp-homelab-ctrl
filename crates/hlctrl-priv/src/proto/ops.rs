@@ -165,11 +165,9 @@ pub struct PolicyGetResult {
     /// `sha256:<hex of the policy file bytes>`.
     pub digest: String,
     pub peer_uid: u32,
-    pub exec_into_privileged: bool,
     pub roots: std::collections::BTreeMap<super::types::RootName, crate::policy::schema::RootEntry>,
     pub fs: crate::policy::schema::FsSection,
-    pub bind: crate::policy::schema::BindSection,
-    /// Omitted when the node grants no compose capability.
+    /// The pull budget; omitted when the node sets none.
     #[serde(
         default,
         skip_serializing_if = "crate::policy::schema::ComposeSection::is_empty"
@@ -183,10 +181,8 @@ impl PolicyGetResult {
         crate::policy::schema::PolicyFile {
             version: crate::policy::POLICY_VERSION,
             peer_uid: self.peer_uid,
-            exec_into_privileged: self.exec_into_privileged,
             roots: self.roots.clone(),
             fs: self.fs.clone(),
-            bind: self.bind.clone(),
             compose: self.compose.clone(),
             update: None,
             snapshots: None,

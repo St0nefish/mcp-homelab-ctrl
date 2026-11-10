@@ -97,6 +97,18 @@ pub use hlctrl_priv::proto::ops::LockHolder;
 
 use serde_json::{Value, json};
 
+/// What an `approval_mismatch` for a differing summary hands back, so the
+/// agent can retry `homelab_approve` with the server's own text.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MismatchRetry {
+    pub approval_id: String,
+    /// The summary the server built, byte for byte.
+    pub summary: String,
+    /// How many more mismatches the held call survives; the next one past
+    /// that discards it (`approval_stale`).
+    pub mismatches_left: u32,
+}
+
 #[derive(Debug, thiserror::Error)]
 pub enum HlError {
     #[error("not_found: {message}")]
@@ -154,6 +166,14 @@ pub enum HlError {
     /// operation, so the server refuses instead of attempting it.
     #[error("self_target: {message}")]
     SelfTarget { message: String },
+    /// The compose operation would remove or recreate a docker network the
+    /// MCP server's own container is attached to (`self_network`), or the
+    /// server could not rule that out. The server would lose its connection
+    /// to the node mid-operation, so it refuses for every caller. `data`
+    /// names the node, project, op, `reason` (`removes`, `recreates` or
+    /// `unknown`) and the networks.
+    #[error("self_network: {message}")]
+    SelfNetwork { message: String, data: ErrorData },
     /// The caller is a grant, and `op` on what the call named is not covered
     /// by any of its allow rules — or what the call named does not exist. The
     /// two are deliberately one answer: the error carries no target, so a
@@ -222,6 +242,17 @@ pub enum HlError {
     /// (no `loki.url` in `server.yaml`). Nothing was asked of any node or of Loki.
     #[error("loki_unavailable: {message}")]
     LokiUnavailable { message: String },
+    /// Lines read from Loki could not be scrubbed of the node's secret values
+    /// (the helper's `secret.scrub` failed), so none are returned. `source`
+    /// is why, kept whole: an unreachable node, a set the helper could not
+    /// establish, a tenant refused the node-wide set.
+    #[error("scrub_unavailable: {node}: {message}: {source}")]
+    ScrubUnavailable {
+        node: String,
+        message: String,
+        #[source]
+        source: Box<HlError>,
+    },
     #[error("git: {0}")]
     Git(String),
     #[error("config: {0}")]
@@ -329,6 +360,63 @@ pub enum HlError {
     /// step that failed. Its code is its cause's (`From<DestroyError>`).
     #[error("{0}")]
     Destroy(#[source] Box<crate::fs::destroy::DestroyError>),
+    /// A project lifecycle (`homelab_project_*`, `hlctrl project-*`) that
+    /// stopped at a failed step: the whole journal (what ran, what did not,
+    /// what is left) and the failed step's typed cause. Code
+    /// `lifecycle_incomplete`, the journal in `data`, the cause's own
+    /// envelope in `cause`.
+    #[error("lifecycle_incomplete: {0}")]
+    Lifecycle(#[source] Box<crate::lifecycle::LifecycleError>),
+    /// An admin call needs the human's approval before it runs, and the
+    /// session's gate is `approve_tool`: nothing ran. The call is held
+    /// under `approval_id` until it expires; `homelab_approve` with this id
+    /// and `summary` (byte for byte) runs it. `gate` names the gate; `url`
+    /// is the approval page of a `link` gate.
+    #[error("approval_required: {approval_id}: {summary}")]
+    ApprovalRequired {
+        approval_id: String,
+        summary: String,
+        gate: &'static str,
+        url: Option<String>,
+    },
+    /// The human did not approve the call: `answer` is how (`declined`,
+    /// `cancelled`, `no_content`, `not_approved`, `timeout`, `failed`). The
+    /// answer is final: no other gate is tried. Nothing ran.
+    #[error("approval_declined: {gate}: {answer}")]
+    ApprovalDeclined {
+        gate: &'static str,
+        answer: &'static str,
+    },
+    /// The held call is gone: it expired, was used, or the server restarted
+    /// since it was held. Nothing ran; redo the call.
+    #[error("approval_expired: {message}")]
+    ApprovalExpired { message: String },
+    /// The approved call no longer asks the same thing (what it would act on
+    /// changed between the approval and its run). Nothing ran; redo the call.
+    #[error("approval_stale: {message}")]
+    ApprovalStale { message: String },
+    /// `homelab_approve` named a held call it may not run: the summary
+    /// differs from the one the server built, or the call was held for
+    /// another caller or session. The held call stays held. For a summary
+    /// that differs, `retry` carries the held call's id and the summary the
+    /// server built, to pass back verbatim, and how many more mismatches the
+    /// call stays held for; for another caller or session it is `None`.
+    #[error("approval_mismatch: {message}")]
+    ApprovalMismatch {
+        message: String,
+        retry: Option<MismatchRetry>,
+    },
+    /// The call needs approval and this session has no gate that can ask
+    /// for it. `reason` is a code (`link_unavailable`, `no_subject`,
+    /// `no_session`, `too_many_pending`, `too_many_items`: the summary cannot
+    /// show an elevated new item); `config` names the setting that
+    /// changes the answer, when one does. Nothing ran.
+    #[error("approval_unavailable: {reason}: {message}")]
+    ApprovalUnavailable {
+        reason: &'static str,
+        message: String,
+        config: Option<String>,
+    },
 }
 
 impl HlError {
@@ -783,6 +871,82 @@ fn body(e: &HlError) -> Value {
             "error": "loki_unavailable",
             "message": message,
         }),
+        HlError::ScrubUnavailable {
+            node,
+            message,
+            source,
+        } => json!({
+            "error": "scrub_unavailable",
+            "message": format!("{node}: {message}: {source}"),
+            "node": node,
+            "cause": body(source),
+        }),
+        HlError::ApprovalRequired {
+            approval_id,
+            summary,
+            gate,
+            url,
+        } => {
+            let mut data = json!({
+                "approval_id": approval_id,
+                "summary": summary,
+                "gate": gate,
+            });
+            if let Some(url) = url {
+                data["url"] = json!(url);
+            }
+            json!({
+                "error": "approval_required",
+                "message": "this call needs the human's approval: call homelab_approve with \
+                            data.approval_id and data.summary exactly as given",
+                "data": data,
+            })
+        }
+        HlError::ApprovalDeclined { gate, answer } => json!({
+            "error": "approval_declined",
+            "gate": gate,
+            "answer": answer,
+            "message": format!(
+                "the approval asked by {gate} was not given ({answer}); nothing ran"
+            ),
+        }),
+        HlError::ApprovalExpired { message } => json!({
+            "error": "approval_expired",
+            "message": message,
+        }),
+        HlError::ApprovalStale { message } => json!({
+            "error": "approval_stale",
+            "message": message,
+        }),
+        HlError::ApprovalMismatch { message, retry } => {
+            let mut body = json!({
+                "error": "approval_mismatch",
+                "message": message,
+            });
+            if let Some(r) = retry {
+                body["data"] = json!({
+                    "approval_id": r.approval_id,
+                    "summary": r.summary,
+                    "mismatches_left": r.mismatches_left,
+                });
+            }
+            body
+        }
+        HlError::ApprovalUnavailable {
+            reason,
+            message,
+            config,
+        } => {
+            let mut body = json!({
+                "error": "approval_unavailable",
+                "reason": reason,
+                "message": message,
+            });
+            if let Some(config) = config {
+                body["config"] = json!(config);
+            }
+            body
+        }
         HlError::Git(msg) => json!({
             "error": "git",
             "message": msg,
@@ -840,6 +1004,13 @@ fn body(e: &HlError) -> Value {
             "error": "self_target",
             "message": message,
         }),
+        HlError::SelfNetwork { message, data } => with_data(
+            json!({
+                "error": "self_network",
+                "message": message,
+            }),
+            data,
+        ),
         HlError::ForbiddenByGrant { op } => json!({
             "error": "forbidden_by_grant",
             "op": op,
@@ -932,6 +1103,12 @@ fn body(e: &HlError) -> Value {
         }),
         // The cause's own code and data, with the destroy's whole message
         // (what completed, what may be gone) in place of the cause's.
+        HlError::Lifecycle(l) => json!({
+            "error": "lifecycle_incomplete",
+            "message": e.to_string(),
+            "data": l.journal.to_value(),
+            "cause": envelope(&l.source),
+        }),
         HlError::Destroy(d) => {
             let mut body = match d.helper_cause() {
                 Some(cause) => body(cause),
@@ -1223,7 +1400,7 @@ mod tests {
             "not_allowed",
             "floor:secret_dir",
             "io",
-            "read_only_required:gpu",
+            "capability:privileged",
             "not_allowed",
         ]);
         let body = envelope(&e);
@@ -1241,7 +1418,7 @@ mod tests {
         // `io` has no hint; repeats collapse onto their first appearance.
         assert_eq!(
             rules,
-            ["floor:secret_dir", "not_allowed", "read_only_required:gpu"]
+            ["floor:secret_dir", "not_allowed", "capability:privileged"]
         );
         assert_eq!(body["hints"][0]["usage_section"], "secrets");
         assert_eq!(

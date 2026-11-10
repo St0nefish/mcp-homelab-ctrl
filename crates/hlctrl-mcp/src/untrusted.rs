@@ -27,6 +27,19 @@ const SANOID_CHANGE: &[&str] = &["/before", "/after", "/kept_keys/*"];
 /// `ambiguous` candidates are names this server enumerated.
 const ENVELOPE: &[&str] = &["/message", "/data", "/holders/*/holder/reason"];
 
+/// A compose-file write's result: its diff, a failed baseline record, and
+/// the compose standards findings (they quote and name the file's content).
+const WRITE_WITH_STANDARDS: &[&str] = &[
+    "/diff",
+    "/baseline/error",
+    "/standards/findings/*/quote",
+    "/standards/findings/*/message",
+    "/standards/findings/*/fix",
+    "/standards/findings/*/excepted",
+    "/standards/findings/*/network",
+    "/standards/findings/*/yaml",
+];
+
 /// Every routed tool with the paths of its result that carry untrusted text.
 /// `&[]` means the result holds only this server's own structured data. A new
 /// tool fails `table_covers_exactly_the_registered_tools` until it has an
@@ -115,13 +128,18 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
         "homelab_file_read",
         &["/content", "/entries/*/path", "/entries/*/link_target"],
     ),
-    ("homelab_file_edit", &["/diff"]),
-    ("homelab_file_write", &["/diff"]),
+    // `baseline.error`: a failed `compose.baseline_add` after an approval
+    // (`approval::content`), whose envelope quotes the helper.
+    ("homelab_file_edit", WRITE_WITH_STANDARDS),
+    ("homelab_file_write", WRITE_WITH_STANDARDS),
     ("homelab_file_attrs", &[]),
     ("homelab_secret_list", &[]),
     ("homelab_secret_set", &[]),
+    ("homelab_secret_check", &[]),
     ("homelab_secret_generate", &[]),
     ("homelab_secret_copy", &[]),
+    ("homelab_secret_delete", &[]),
+    ("homelab_secret_wire", WRITE_WITH_STANDARDS),
     ("homelab_file_remove", &[]),
     ("homelab_file_rename", &[]),
     ("homelab_dataset_create", &[]),
@@ -151,7 +169,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_helper_update", &[]),
     ("homelab_helper_status", &[]),
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
-    ("homelab_compose_run", &["/stdout", "/stderr"]),
+    (
+        "homelab_compose_run",
+        &["/stdout", "/stderr", "/baseline/error"],
+    ),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
         "homelab_changelog_list",
@@ -162,11 +183,98 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/entries/*/nodes/*",
         ],
     ),
-    ("homelab_usage", &[]),
-    ("homelab_compose", &["/stdout", "/containers/*/reported"]),
+    // The live gw_priority table names the node's networks.
+    ("homelab_usage", &["/content", "/gw_priority"]),
+    // Answers what the call it runs answers, marked as that tool's.
+    ("homelab_approve", &[]),
+    (
+        "homelab_compose",
+        &[
+            "/stdout",
+            "/containers/*/reported",
+            "/baseline/error",
+            "/standards/findings/*/quote",
+            "/standards/findings/*/message",
+            "/standards/findings/*/fix",
+            "/standards/findings/*/excepted",
+            "/standards/findings/*/network",
+            "/standards/findings/*/yaml",
+        ],
+    ),
+    // Item values come from compose files; service names are the keys.
+    ("homelab_compose_baseline", &["/project_items", "/services"]),
+    // A finding quotes and names what a compose file holds.
+    (
+        "homelab_compose_standards",
+        &[
+            "/projects/*/findings/*/quote",
+            "/projects/*/findings/*/message",
+            "/projects/*/findings/*/fix",
+            "/projects/*/findings/*/excepted",
+            "/projects/*/findings/*/network",
+            "/projects/*/findings/*/yaml",
+            "/projects/*/findings/*/container",
+            "/projects/*/drift_error",
+            "/errors/*/error/message",
+        ],
+    ),
     (
         "homelab_compose_remove",
         &["/stdout", "/containers/*/reported"],
+    ),
+    // A lifecycle journal: step details and errors carry compose output,
+    // file diffs and helper messages; dependents quote host files.
+    (
+        "homelab_project_create",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
+        "homelab_project_teardown",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    (
+        "homelab_project_rename",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
+    ),
+    // Findings quote compose files; errors carry helper messages.
+    (
+        "homelab_drift",
+        &[
+            "/nodes/*/checks/standards/*/findings/*/quote",
+            "/nodes/*/checks/standards/*/findings/*/message",
+            "/nodes/*/checks/standards/*/findings/*/fix",
+            "/nodes/*/checks/standards/*/findings/*/excepted",
+            "/nodes/*/checks/*/*/error/message",
+            "/nodes/*/skipped/*/why",
+        ],
+    ),
+    (
+        "homelab_project_route",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+        ],
     ),
     ("homelab_changelog_add", &[]),
     (
@@ -244,7 +352,7 @@ pub fn mark_result(tool: &str, r: &mut rmcp::model::CallToolResult) {
         return;
     };
     if mark(tool, value) {
-        r.content = vec![rmcp::model::Content::text(value.to_string())];
+        r.content = vec![rmcp::model::ContentBlock::text(value.to_string())];
     }
 }
 
@@ -699,6 +807,8 @@ mod tests {
             lines: vec![s("a line")],
             timestamps: vec![],
             truncated: false,
+            redactions: 1,
+            scrub_incomplete: false,
         };
         assert_paths_resolve("homelab_logs", &serde_json::to_value(r).unwrap());
     }
@@ -715,6 +825,8 @@ mod tests {
             owner: s("root"),
             group: s("root"),
             mode: s("0644"),
+            redactions: 1,
+            scrub_incomplete: false,
         };
         let list = ListResult {
             node: s("n1"),
@@ -809,9 +921,12 @@ mod tests {
                 name: s("net"),
                 ip: s("10.0.0.2"),
                 aliases: vec![s("web")],
+                gw_priority: None,
             }],
             labels: [(s("com.docker.compose.project"), s("p"))].into(),
             restart_policy: s("no"),
+            redactions: 0,
+            scrub_incomplete: false,
             truncated: false,
         };
         let r = InspectResult {
@@ -972,8 +1087,38 @@ mod tests {
             snapshot: None,
             change_warnings: vec![],
             replacements: Some(1),
+            standards: None,
         };
-        assert_paths_resolve("homelab_file_edit", &c.to_edit_value(json!(null)));
-        assert_paths_resolve("homelab_file_write", &c.to_value(json!(null)));
+        // After an approval whose `compose.baseline_add` failed, the
+        // handler adds `baseline: {error: <envelope>}`.
+        let with_baseline = |mut v: Value| {
+            v["baseline"] = json!({"error": {"error": "helper", "message": "m"}});
+            v
+        };
+        // An admin's write with an excepted standards finding.
+        let with_standards = |mut v: Value| {
+            v["standards"] = json!({"checked": true, "summary": "s", "findings": [{
+                "rule": "standards:image_digest", "severity": "error", "quote": "image: x@y",
+                "message": "m", "fix": "f", "excepted": "r", "network": "n", "yaml": "y"}]});
+            v
+        };
+        let edit = c.to_edit_value(json!(null));
+        assert_paths_resolve_in(
+            "homelab_file_edit",
+            &[
+                edit.clone(),
+                with_baseline(edit.clone()),
+                with_standards(edit),
+            ],
+        );
+        let write = c.to_value(json!(null));
+        assert_paths_resolve_in(
+            "homelab_file_write",
+            &[
+                write.clone(),
+                with_baseline(write.clone()),
+                with_standards(write),
+            ],
+        );
     }
 }

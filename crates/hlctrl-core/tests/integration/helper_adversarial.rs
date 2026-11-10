@@ -9,10 +9,9 @@
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   cargo test -p hlctrl-core --test integration helper_ -- --ignored --test-threads=1
 
-use hlctrl_core::priv_client::StreamBuffers;
-use hlctrl_core::priv_client::proto::HELPER_SOCKET_PATH;
+use hlctrl_core::priv_client::PrivClient;
 use hlctrl_core::priv_client::proto::docker_ops::{
-    ComposeConfig, ComposeLocate, ComposeRun, DockerPs, HostPathKind,
+    ComposeConfig, ComposeLocate, ConfigReport, DockerPs, HostPathKind,
 };
 use hlctrl_core::priv_client::proto::frame::limits;
 use hlctrl_core::priv_client::proto::fs_ops::{
@@ -20,6 +19,7 @@ use hlctrl_core::priv_client::proto::fs_ops::{
 };
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::version::skew;
+use hlctrl_core::priv_client::proto::{HELPER_SOCKET_PATH, Role};
 use serde_json::{Value, json};
 use serial_test::serial;
 
@@ -29,7 +29,8 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, call, call_with_input, content_decl, exec, oneshot, params, read_file,
+    GuestContainer, GuestProject, ProjectCleanup, baseline_file, bind_denied, call,
+    call_with_input, compose_run, content_decl, exec, oneshot, project_containers, read_file,
     request_line, sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
 
@@ -453,33 +454,160 @@ async fn helper_docker_exec_argv_is_never_options() {
     }
 }
 
+/// A tenant's compose view of `project`: `compose.config` as `role`.
+async fn config_as(client: &PrivClient, project: &str, role: Role) -> ConfigReport {
+    call::<ComposeConfig>(client, json!({"project": project, "role": role}))
+        .await
+        .unwrap_or_else(|e| panic!("compose.config {project}: {e:?}"))
+}
+
+/// The verdict of `service`'s entry for `path` in `report`: `ok:<rule>` when
+/// admitted, else the refusing rule.
+#[track_caller]
+fn verdict(report: &ConfigReport, service: &str, path: &str) -> String {
+    let r = report
+        .host_paths
+        .iter()
+        .find(|h| h.service.as_deref() == Some(service) && h.path == path)
+        .unwrap_or_else(|| panic!("{service} {path}: {:#?}", report.host_paths));
+    if r.allowed {
+        format!("ok:{}", r.rule)
+    } else {
+        r.rule.clone()
+    }
+}
+
+/// `"<service> <path> <ok|rule>"` for every capability entry of `report`,
+/// sorted.
+fn capability_verdicts(report: &ConfigReport) -> Vec<String> {
+    let mut v: Vec<String> = report
+        .host_paths
+        .iter()
+        .filter(|h| h.kind == HostPathKind::Capability)
+        .map(|h| {
+            format!(
+                "{} {} {}",
+                h.service.as_deref().unwrap_or_default(),
+                h.path,
+                if h.allowed { "ok" } else { h.rule.as_str() }
+            )
+        })
+        .collect();
+    v.sort();
+    v
+}
+
+/// Every refusal in `report`, as `"<service> <path> <rule>"`.
+fn refusals(report: &ConfigReport) -> Vec<String> {
+    report
+        .host_paths
+        .iter()
+        .filter(|h| !h.allowed)
+        .map(|h| {
+            format!(
+                "{} {} {}",
+                h.service.as_deref().unwrap_or_default(),
+                h.path,
+                h.rule
+            )
+        })
+        .collect()
+}
+
 /// `docker.exec` into a privileged container is `denied` with rule
-/// `exec_into_privileged` under the suite's policy
-/// (`exec_into_privileged = false`), and runs nothing (§10.6).
+/// `exec_into_privileged` for a tenant whose allowance lacks
+/// `exec_privileged` (whatever else it allows), and runs nothing; with
+/// `exec_privileged` the tenant runs the command, and an admin runs it with
+/// no allowance at all (§10.6).
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn helper_refuses_exec_into_a_privileged_container() {
+async fn helper_exec_into_a_privileged_container_needs_the_allowance() {
     let client = helper::client();
-    let c = GuestContainer::start("execpriv", "--privileged");
-    let marker = format!("/tmp/{}", unique("ran"));
-    let e = exec(
+    // A container of a project the helper manages (its directory in the
+    // `apps` root, and the compose labels), so the tenant's project
+    // confinement (`tenant_scope`) and its secret set admit it and only the
+    // privileged check decides. A project with no directory under a projects
+    // root is scrubbed with the node-wide set, which a tenant never gets.
+    let project = unique("execpriv");
+    let _dir = GuestProject::create(&project);
+    let c = GuestContainer::start(
+        "execpriv",
+        &format!(
+            "--privileged --label com.docker.compose.project={project} \
+             --label com.docker.compose.service=app \
+             --label com.docker.compose.project.working_dir=/testpool/hl/apps/{project} \
+             --label com.docker.compose.project.config_files=/testpool/hl/apps/{project}/compose.yaml"
+        ),
+    );
+    let ran = |marker: &str| {
+        crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0)).status
+            == 0
+    };
+    let marker = |who: &str| format!("/tmp/{}", unique(who));
+
+    // A tenant with nothing, and one holding every compose-content
+    // allowance but `exec_privileged`.
+    for (who, allowance) in [
+        ("bare", json!({})),
+        (
+            "wide",
+            json!({"all": {"privileged": true, "host_network": true, "cap_add": ["SYS_ADMIN"]}}),
+        ),
+    ] {
+        let m = marker(who);
+        let e = exec(
+            &client,
+            json!({"container": c.0, "argv": ["touch", m],
+                   "role": helper::tenant_allowing(&[project.as_str()], allowance)}),
+        )
+        .await
+        .expect_err("a privileged target, for a tenant without exec_privileged");
+        expect_denied(&e, "exec_into_privileged");
+        assert!(!ran(&m), "the {who} tenant's command never ran");
+    }
+
+    let m = marker("tenant");
+    let (r, _) = exec(
         &client,
-        json!({"container": c.0, "argv": ["touch", marker]}),
+        json!({"container": c.0, "argv": ["touch", m],
+               "role": helper::tenant_allowing(
+                   &[project.as_str()], json!({"exec_privileged": true}))}),
     )
     .await
-    .expect_err("a privileged target");
-    expect_denied(&e, "exec_into_privileged");
-    let ran = crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0));
-    assert_ne!(ran.status, 0, "the command never ran");
+    .expect("a tenant holding exec_privileged execs into a privileged container");
+    assert_eq!(r.exit_code, 0);
+    assert!(ran(&m), "the tenant's command ran");
+
+    // Outside its projects the allowance does not help.
+    let e = exec(
+        &client,
+        json!({"container": c.0, "argv": ["true"],
+               "role": helper::tenant_allowing(&["elsewhere"], json!({"exec_privileged": true}))}),
+    )
+    .await
+    .expect_err("a container of another project");
+    expect_denied(&e, "tenant_scope");
+
+    let m = marker("admin");
+    let (r, _) = exec(
+        &client,
+        json!({"container": c.0, "argv": ["touch", m], "role": helper::admin()}),
+    )
+    .await
+    .expect("an admin execs into a privileged container with no allowance");
+    assert_eq!(r.exit_code, 0);
+    assert!(ran(&m), "the admin's command ran");
 }
 
-/// `compose.run up` of a project binding `/etc`, of one binding its own
-/// `secrets/`, of one delivering another project's secret, of one with a
-/// writable bind above another bind's source, of one with a writable bind
-/// over its `env_file`, and of one extending a remote file, is `bind_denied`
-/// naming the path, and no container is created (§10.3). `start` and
-/// `restart` are judged as `up` is.
+/// `compose.run up` as a tenant with no allowance of a project binding
+/// `/etc`, of one binding its own `secrets/`, of one delivering another
+/// project's secret, of one with a writable bind above another bind's source,
+/// of one with a writable bind over its `env_file`, and of one extending a
+/// remote file, is `bind_denied` naming the path, and no container is created
+/// (§10.3). `start` and `restart` are judged as `up` is. (The admin is
+/// admitted all but the remote file, which compose would fetch over the
+/// network: see `helper_admin_is_admitted_the_binds_a_tenant_is_refused`.)
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -500,43 +628,313 @@ async fn helper_refuses_compose_binds() {
         ("remoteinc", "up", "https://github.com/example/stack.git"),
         ("remotescp", "up", "deploy@git.example.org:infra/stack.yml"),
     ] {
-        let mut sink = StreamBuffers::default();
-        let e = client
-            .call_streaming::<ComposeRun>(
-                &params(json!({"project": project, "verb": verb})),
-                None,
-                &mut sink,
-            )
-            .await
-            .expect_err("a forbidden bind");
-        let d = expect_kind(&e, "bind_denied");
-        let violations = d
-            .get("violations")
-            .and_then(Value::as_array)
-            .unwrap_or_else(|| panic!("violations: {e:?}"));
+        let e = compose_run(
+            &client,
+            json!({"project": project, "verb": verb, "role": helper::tenant(&[project])}),
+        )
+        .await
+        .expect_err("a forbidden bind");
+        let violations = bind_denied(&e);
         assert!(
             violations
                 .iter()
-                .any(|v| v["path"] == path && v["service"] == "app"),
+                .any(|(service, _, p, _)| service == "app" && p == path),
             "{project} {verb}: {violations:?}"
         );
-        let ps = guest_root_ok(&format!(
-            "docker ps -a -q --filter label=com.docker.compose.project={project}"
-        ));
-        assert_eq!(ps.trim(), "", "{project} {verb}: no container created");
+        assert_eq!(
+            project_containers(project),
+            "",
+            "{project} {verb}: no container created"
+        );
     }
 }
 
-/// `compose.oneshot` judges the service definition as `up` does: a bind the
-/// policy refuses (`/etc`, the project's own `secrets/`) and a capability
-/// with no grant are `bind_denied`, and no container is created; a service
-/// the project does not have is `not_found`; an argv that looks like a flag
-/// is the command, never an option of `docker compose run` (§10.5).
+/// A tenant's `binds` allowance admits a path and everything beneath it, in
+/// the mode it names, and no more: `/etc` is admitted by a `binds` entry for
+/// `/etc` and not by one for `/etc/ssh`. It never lifts the secret checks:
+/// binding a `secrets/` directory, a writable bind over another bind's source
+/// or over a file compose reads, and delivering another project's secret stay
+/// refused (§10.3).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_tenant_binds_lift_the_mount_check_and_nothing_else() {
+    let client = helper::client();
+    let bind =
+        |source: &str, mode: &str| json!({"all": {"binds": [{"source": source, "mode": mode}]}});
+
+    let tenant = |allowance| helper::tenant_allowing(&["etcbind"], allowance);
+    let report = config_as(&client, "etcbind", tenant(bind("/etc", "ro"))).await;
+    assert!(report.ok, "{:?}", report.error);
+    assert_eq!(verdict(&report, "app", "/etc"), "ok:allowance:binds");
+    let report = config_as(&client, "etcbind", tenant(bind("/etc/ssh", "ro"))).await;
+    assert_eq!(verdict(&report, "app", "/etc"), "not_allowed");
+    let report = config_as(&client, "etcbind", tenant(json!({}))).await;
+    assert_eq!(verdict(&report, "app", "/etc"), "not_allowed");
+
+    for (project, path, source, mode, rule) in [
+        (
+            "secbind",
+            "/testpool/hl/apps/secbind/secrets",
+            "/testpool/hl/apps/secbind/secrets",
+            "ro",
+            "floor:secret_dir",
+        ),
+        (
+            "secforeign",
+            "/testpool/hl/apps/secbind/secrets/token",
+            "/testpool/hl/apps/secbind/secrets",
+            "ro",
+            "floor:foreign_secret",
+        ),
+        (
+            "bindnest",
+            "/testpool/hl/apps/bindnest/data",
+            "/testpool/hl/apps/bindnest",
+            "rw",
+            "writable_contains_mount",
+        ),
+        (
+            "bindread",
+            "/testpool/hl/apps/bindread/conf",
+            "/testpool/hl/apps/bindread",
+            "rw",
+            "writable_contains_compose_file",
+        ),
+    ] {
+        let role = || helper::tenant_allowing(&[project], bind(source, mode));
+        let report = config_as(&client, project, role()).await;
+        assert_eq!(
+            verdict(&report, "app", path),
+            rule,
+            "{project}: an allowance does not lift {rule}"
+        );
+        let e = compose_run(
+            &client,
+            json!({"project": project, "verb": "up", "role": role()}),
+        )
+        .await
+        .expect_err("a bind the allowance does not lift");
+        let violations = bind_denied(&e);
+        assert!(
+            violations
+                .iter()
+                .any(|(service, _, p, r)| service == "app" && p == path && r == rule),
+            "{project}: {violations:?}"
+        );
+        assert_eq!(project_containers(project), "", "{project}: no container");
+    }
+
+    // A tenant reaches only its own projects.
+    let e = call::<ComposeConfig>(
+        &client,
+        json!({"project": "etcbind", "role": helper::tenant(&["secbind"])}),
+    )
+    .await
+    .expect_err("another project");
+    expect_denied(&e, "tenant_scope");
+}
+
+/// The admin is admitted the content a tenant is refused, with no node
+/// policy and no allowance: the report names the rule `admin` for a bind of
+/// `/etc`, of a `secrets/` directory, of another project's secret, of a
+/// writable bind above another's source and over a file compose reads, and
+/// `up` runs the project that binds `/etc` read-only. (A remote `extends` is
+/// admitted too, but compose would fetch it, so no case runs it.)
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_admin_is_admitted_the_binds_a_tenant_is_refused() {
+    let client = helper::client();
+    for (project, path) in [
+        ("etcbind", "/etc"),
+        ("secbind", "/testpool/hl/apps/secbind/secrets"),
+        ("secforeign", "/testpool/hl/apps/secbind/secrets/token"),
+        ("bindnest", "/testpool/hl/apps/bindnest/data"),
+        ("bindread", "/testpool/hl/apps/bindread/conf"),
+    ] {
+        let report = config_as(&client, project, helper::admin()).await;
+        assert!(report.ok, "{project}: {:?}", report.error);
+        assert_eq!(
+            verdict(&report, "app", path),
+            "ok:admin",
+            "{project}: {:#?}",
+            report.host_paths
+        );
+        assert_eq!(refusals(&report), Vec::<String>::new(), "{project}");
+    }
+
+    let _cleanup = ProjectCleanup("etcbind");
+    for verb in ["up", "down"] {
+        let (r, sink) = compose_run(
+            &client,
+            json!({"project": "etcbind", "verb": verb, "role": helper::admin()}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("compose.run {verb} as the admin: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{verb} stderr: {}",
+            String::from_utf8_lossy(&sink.err)
+        );
+    }
+}
+
+/// What no scrub covers is refused for every role: a value compose
+/// interpolates from another directory's `secrets/` (`secrets_interpolation`) is
+/// reported refused to the admin, to a tenant with no allowance and to one
+/// holding every allowance that could reach it, and `compose.run up` is
+/// `bind_denied` for each, creating nothing.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_refuses_what_cannot_be_judged_for_every_role() {
+    let client = helper::client();
+    let secrets = "/testpool/hl/apps/keepinterp/secrets";
+    let wide = json!({"all": {
+        "secret_mounts": true,
+        "privileged": true,
+        "binds": [{"source": secrets, "mode": "rw"}],
+    }});
+    let roles = [
+        ("admin", helper::admin()),
+        (
+            "bare tenant",
+            helper::tenant_allowing(&["keepinterp"], json!({})),
+        ),
+        (
+            "wide tenant",
+            helper::tenant_allowing(&["keepinterp"], wide),
+        ),
+    ];
+    for (who, role) in roles {
+        let report = config_as(&client, "keepinterp", role.clone()).await;
+        assert!(
+            report
+                .host_paths
+                .iter()
+                .any(|h| !h.allowed && h.rule == "secrets_interpolation"),
+            "{who}: {:#?}",
+            report.host_paths
+        );
+        let e = compose_run(
+            &client,
+            json!({"project": "keepinterp", "verb": "up", "role": role}),
+        )
+        .await
+        .expect_err("a value interpolated from another directory's secrets/");
+        let violations = bind_denied(&e);
+        assert!(
+            violations
+                .iter()
+                .any(|(_, _, _, rule)| rule == "secrets_interpolation"),
+            "{who}: {violations:?}"
+        );
+        assert_eq!(
+            project_containers("keepinterp"),
+            "",
+            "{who}: no container created"
+        );
+    }
+}
+
+/// A path compose reads written with `${PROJECT_BASE_PATH}` is resolved from
+/// the project's own `.env` and judged as if written literally (§10.3 rule 6):
+/// `envinterp`'s `env_file` in its own `secrets/` and its included file's
+/// `${PROJECT_BASE_PATH}/child/x.env` (the including project's value, not the
+/// child `.env`'s) are its own for a tenant with no allowance. `envinterpout`
+/// resolves into another project's `secrets/` (`floor:foreign_secret`, reported
+/// resolved with the path as written) and names a variable no `.env` sets
+/// (`interpolated`), and `up` is `bind_denied` creating nothing.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_resolves_env_variables_in_compose_read_paths() {
+    let client = helper::client();
+    let base = "/testpool/hl/apps/envinterp";
+    let report = config_as(&client, "envinterp", helper::tenant(&["envinterp"])).await;
+    assert!(report.ok, "{:?} {:#?}", report.error, report.host_paths);
+    assert_eq!(
+        verdict(&report, "app", &format!("{base}/secrets/app.env")),
+        "ok:secrets_delivery"
+    );
+    assert_eq!(
+        verdict(&report, "child", &format!("{base}/child/x.env")),
+        "ok:project_local"
+    );
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.path == format!("{base}/child/inc.yaml")
+                && h.written.as_deref() == Some("${PROJECT_BASE_PATH}/child/inc.yaml")
+                && h.allowed),
+        "{:#?}",
+        report.host_paths
+    );
+
+    let tenant = || helper::tenant(&["envinterpout"]);
+    let report = config_as(&client, "envinterpout", tenant()).await;
+    let foreign = "/testpool/hl/apps/db/secrets/x";
+    assert_eq!(verdict(&report, "app", foreign), "floor:foreign_secret");
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.path == foreign
+                && h.written.as_deref() == Some("${PROJECT_BASE_PATH}/secrets/x")),
+        "{:#?}",
+        report.host_paths
+    );
+    assert!(
+        report
+            .host_paths
+            .iter()
+            .any(|h| h.rule == "interpolated" && h.detail.as_deref() == Some("INTERP_UNSET unset")),
+        "{:#?}",
+        report.host_paths
+    );
+    let e = compose_run(
+        &client,
+        json!({"project": "envinterpout", "verb": "up", "role": tenant()}),
+    )
+    .await
+    .expect_err("a path resolved into another project's secrets/");
+    let violations = bind_denied(&e);
+    assert!(
+        violations
+            .iter()
+            .any(|(_, _, p, r)| p == foreign && r == "floor:foreign_secret"),
+        "{violations:?}"
+    );
+    assert_eq!(
+        project_containers("envinterpout"),
+        "",
+        "no container created"
+    );
+}
+
+/// `compose.oneshot` judges the service definition as `up` does: for a tenant
+/// with no allowance a bind (`/etc`, the project's own `secrets/`) and a
+/// capability are `bind_denied`, and no container is created; with a `binds`
+/// allowance the tenant runs the `/etc` project, and the admin runs it and the
+/// `secrets/` one with none; a service the project does not have is
+/// `not_found`; an argv that looks like a flag is the command, never an
+/// option of `docker compose run` (§10.5).
 #[tokio::test]
 #[ignore]
 #[serial]
 async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     let client = helper::client();
+    // The helper's one-shot records no baseline; the cleanup also clears any an earlier
+    // case's admin run left.
+    let _cleanup = [
+        ProjectCleanup("etcbind"),
+        ProjectCleanup("secbind"),
+        ProjectCleanup("oneshot"),
+    ];
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     for (project, service) in [
         ("etcbind", "app"),
         ("secbind", "app"),
@@ -544,16 +942,49 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     ] {
         let e = oneshot(
             &client,
-            json!({"project": project, "service": service, "argv": ["true"]}),
+            json!({"project": project, "service": service, "argv": ["true"],
+                   "role": helper::tenant(&[project])}),
         )
         .await
         .expect_err("a refused service definition");
         expect_kind(&e, "bind_denied");
-        let ps = guest_root_ok(&format!(
-            "docker ps -a -q --filter label=com.docker.compose.project={project}"
-        ));
-        assert_eq!(ps.trim(), "", "{project}: no container created");
+        assert_eq!(project_containers(project), "", "{project}: no container");
     }
+
+    // A tenant whose allowance admits the bind runs it.
+    let (r, out) = oneshot(
+        &client,
+        json!({"project": "etcbind", "service": "app", "argv": ["true"],
+               "role": helper::tenant_allowing(
+                   &["etcbind"], json!({"all": {"binds": [{"source": "/etc", "mode": "ro"}]}}))}),
+    )
+    .await
+    .expect("a tenant whose allowance admits the bind");
+    assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&out.err));
+    assert_eq!(project_containers("etcbind"), "", "no container left");
+
+    // The admin runs both with no allowance.
+    for project in ["etcbind", "secbind"] {
+        let (r, out) = oneshot(
+            &client,
+            json!({"project": project, "service": "app", "argv": ["true"],
+                   "role": helper::admin()}),
+        )
+        .await
+        .expect("an admin is admitted the definition");
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{project}: {}",
+            String::from_utf8_lossy(&out.err)
+        );
+        assert_eq!(
+            project_containers(project),
+            "",
+            "{project}: no container left"
+        );
+    }
+
     let e = oneshot(
         &client,
         json!({"project": "oneshot", "service": "nope", "argv": ["true"]}),
@@ -562,7 +993,6 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
     .expect_err("an unknown service");
     expect_kind(&e, "not_found");
 
-    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     let (r, out) = oneshot(
         &client,
         json!({"project": "oneshot", "service": "app",
@@ -576,20 +1006,95 @@ async fn helper_compose_oneshot_runs_nothing_the_checks_refuse() {
         "{r:?} {}",
         String::from_utf8_lossy(&out.err)
     );
-    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=oneshot");
-    assert_eq!(ps.trim(), "", "no container left");
+    assert_eq!(project_containers("oneshot"), "", "no container left");
 }
 
-/// Node-level bind rules (§10.3) on the real compose renderer: the
-/// `host-metrics` class admits read-only `/proc` and `/sys` and refuses a
-/// read-write `/proc`; a vetted read-tier socket proxy mounts the socket with
-/// no policy line, a write-tier one only when opted in, and a privileged one
-/// or a plain service not at all. `compose.run up` refuses the project with
-/// exactly the refusals, and creates no container. A read-tier proxy alone
-/// (`proxypin`) comes up running the digest the helper pulled for its tag,
-/// not the tag; one whose tag exists only as a local tag (`proxylocal`, the
-/// registry has no such tag) is refused by the helper's failed pull and
-/// creates no container.
+/// `compose.oneshot` of a privileged service: a tenant with no allowance is
+/// `bind_denied` (`capability:privileged`); with the `privileged` allowance it
+/// is `denied` as `exec_into_privileged` until the allowance also holds
+/// `exec_privileged`, which runs it; the admin runs it with no allowance
+/// (§10.6).
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
+    let client = helper::client();
+    // The helper's one-shot records no baseline, the admin's included (checked
+    // below; the server records what an approval showed).
+    let _cleanup = ProjectCleanup("privshot");
+    guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
+    let run = |role: Role| {
+        oneshot(
+            &client,
+            json!({"project": "privshot", "service": "app", "argv": ["true"], "role": role}),
+        )
+    };
+    let tenant = |allowance| helper::tenant_allowing(&["privshot"], allowance);
+
+    let e = run(tenant(json!({})))
+        .await
+        .expect_err("a privileged service, for a bare tenant");
+    let violations = bind_denied(&e);
+    assert!(
+        violations
+            .iter()
+            .any(|(service, _, _, rule)| service == "app" && rule == "capability:privileged"),
+        "{violations:?}"
+    );
+
+    let e = run(tenant(json!({"all": {"privileged": true}})))
+        .await
+        .expect_err("a privileged service, for a tenant without exec_privileged");
+    expect_denied(&e, "exec_into_privileged");
+    assert_eq!(project_containers("privshot"), "", "nothing was created");
+
+    for (who, role) in [
+        (
+            "a tenant holding exec_privileged",
+            tenant(json!({"all": {"privileged": true}, "exec_privileged": true})),
+        ),
+        ("the admin", helper::admin()),
+    ] {
+        let (r, out) = run(role)
+            .await
+            .unwrap_or_else(|e| panic!("{who} runs it: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "{who}: {}",
+            String::from_utf8_lossy(&out.err)
+        );
+        assert_eq!(
+            project_containers("privshot"),
+            "",
+            "{who}: no container left"
+        );
+        assert_eq!(
+            guest_root_ok(&format!(
+                "test -e {} && echo yes || echo no",
+                baseline_file("privshot")
+            ))
+            .trim(),
+            "no",
+            "{who}: a one-shot records no baseline"
+        );
+    }
+}
+
+/// Bind rules (§10.3) on the real compose renderer, judged per role. A tenant
+/// holding the `host_metrics` class is admitted read-only `/proc` and `/sys`
+/// and refused a read-write `/proc` (the class admits read-only mounts only);
+/// a vetted read-tier socket proxy mounts the socket with no allowance, a
+/// write-tier one only for a tenant whose allowance gives its service
+/// `socket_proxy: write`, and a privileged one or a plain service not at all.
+/// `compose.run up` refuses the project with exactly the refusals and creates
+/// no container. The admin is admitted all of it with no allowance. A read-tier
+/// proxy alone (`proxypin`) comes up for a tenant running the digest the
+/// helper pulled for its tag, not the tag, and for the admin running the tag
+/// (an admin run pins nothing); one whose tag exists only as a local tag
+/// (`proxylocal`, the registry has no such tag) is refused a tenant by the
+/// helper's failed pull, creating no container, and runs for the admin, which
+/// pulls nothing.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -599,58 +1104,55 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         "{ docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21; } \
          && docker tag alpine:3.21 tecnativa/docker-socket-proxy:hlctrl-local",
     );
-    let report = call::<ComposeConfig>(&client, json!({"project": "bindclass"}))
-        .await
-        .expect("compose.config");
-    assert!(report.ok, "{:?}", report.error);
-    let verdict = |service: &str, path: &str| -> String {
-        let r = report
-            .host_paths
-            .iter()
-            .find(|h| h.service.as_deref() == Some(service) && h.path == path)
-            .unwrap_or_else(|| panic!("{service} {path}: {:#?}", report.host_paths));
-        if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule.clone()
-        }
-    };
     let sock = "/var/run/docker.sock";
+    let tenant = |allowance| helper::tenant_allowing(&["bindclass"], allowance);
+    let allowance = || {
+        json!({
+            "all": {"bind_classes": ["host_metrics"]},
+            "services": {"optedin": {"socket_proxy": "write"}},
+        })
+    };
+
+    let report = config_as(&client, "bindclass", tenant(allowance())).await;
+    assert!(report.ok, "{:?}", report.error);
     for (service, path, want) in [
-        ("metrics", "/proc", "ok:class:host-metrics"),
-        ("metrics", "/sys", "ok:class:host-metrics"),
-        ("rwmetrics", "/proc", "read_only_required:host-metrics"),
+        ("metrics", "/proc", "ok:allowance:bind_classes"),
+        ("metrics", "/sys", "ok:allowance:bind_classes"),
+        ("rwmetrics", "/proc", "not_allowed"),
         ("readproxy", sock, "ok:socket_proxy:read"),
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
-        ("optedin", sock, "ok:socket_proxy:write"),
+        ("optedin", sock, "ok:allowance:socket_proxy"),
         ("privproxy", sock, "not_allowed"),
         ("plain", sock, "not_allowed"),
     ] {
-        assert_eq!(verdict(service, path), want, "{service} {path}");
+        assert_eq!(verdict(&report, service, path), want, "{service} {path}");
     }
 
-    let mut sink = StreamBuffers::default();
-    let e = client
-        .call_streaming::<ComposeRun>(
-            &params(json!({"project": "bindclass", "verb": "up"})),
-            None,
-            &mut sink,
-        )
-        .await
-        .expect_err("refused binds");
-    let d = expect_kind(&e, "bind_denied");
-    let mut refused: Vec<String> = d
-        .get("violations")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("violations: {e:?}"))
-        .iter()
-        .map(|v| {
-            format!(
-                "{} {}",
-                v["service"].as_str().unwrap_or_default(),
-                v["rule"].as_str().unwrap_or_default()
-            )
-        })
+    // With no allowance the class and the write opt-in are refused; the
+    // read-tier proxy needs none.
+    let report = config_as(&client, "bindclass", tenant(json!({}))).await;
+    for (service, path, want) in [
+        ("metrics", "/proc", "not_allowed"),
+        ("metrics", "/sys", "not_allowed"),
+        ("readproxy", sock, "ok:socket_proxy:read"),
+        ("optedin", sock, "socket_proxy_write_not_allowed"),
+    ] {
+        assert_eq!(
+            verdict(&report, service, path),
+            want,
+            "bare {service} {path}"
+        );
+    }
+
+    let e = compose_run(
+        &client,
+        json!({"project": "bindclass", "verb": "up", "role": tenant(allowance())}),
+    )
+    .await
+    .expect_err("refused binds");
+    let mut refused: Vec<String> = bind_denied(&e)
+        .into_iter()
+        .map(|(service, _, _, rule)| format!("{service} {rule}"))
         .collect();
     refused.sort();
     assert_eq!(
@@ -659,24 +1161,164 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
             "plain not_allowed",
             "privproxy capability:privileged",
             "privproxy not_allowed",
-            "rwmetrics read_only_required:host-metrics",
+            "rwmetrics not_allowed",
             "writeproxy socket_proxy_write_not_allowed",
         ]
     );
-    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=bindclass");
-    assert_eq!(ps.trim(), "", "no container created");
+    assert_eq!(project_containers("bindclass"), "", "no container created");
 
-    // The helper pulls the tag and runs the digest the registry served.
-    for verb in ["up", "down"] {
-        let mut sink = StreamBuffers::default();
-        let r = client
-            .call_streaming::<ComposeRun>(
-                &params(json!({"project": "proxypin", "verb": verb})),
-                None,
-                &mut sink,
+    // The admin needs no allowance: everything is admitted, as `admin`. The
+    // read-tier proxy too: a proxy is vetted only when the helper pinned its
+    // image to the registry's digest, and an admin's run pins nothing
+    // (`compose::pin_candidates`), so its socket bind is out of scope and
+    // admitted for the admin like any other.
+    let report = config_as(&client, "bindclass", helper::admin()).await;
+    assert!(report.ok, "{:?}", report.error);
+    assert_eq!(refusals(&report), Vec::<String>::new());
+    for (service, path, want) in [
+        ("metrics", "/proc", "ok:admin"),
+        ("metrics", "/sys", "ok:admin"),
+        ("rwmetrics", "/proc", "ok:admin"),
+        ("readproxy", sock, "ok:admin"),
+        ("writeproxy", sock, "ok:admin"),
+        ("optedin", sock, "ok:admin"),
+        ("privproxy", sock, "ok:admin"),
+        ("plain", sock, "ok:admin"),
+    ] {
+        assert_eq!(
+            verdict(&report, service, path),
+            want,
+            "admin {service} {path}"
+        );
+    }
+
+    // The helper pulls the tag and runs the digest the registry served, for
+    // a tenant; an admin's run pins nothing and runs the tag.
+    let _cleanup = ProjectCleanup("proxypin");
+    for (who, role) in [
+        ("tenant", helper::tenant(&["proxypin"])),
+        ("admin", helper::admin()),
+    ] {
+        for verb in ["up", "down"] {
+            let (r, sink) = compose_run(
+                &client,
+                json!({"project": "proxypin", "verb": verb, "role": role}),
             )
             .await
-            .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
+            .unwrap_or_else(|e| panic!("compose.run {verb} as the {who}: {e:?}"));
+            assert_eq!(
+                r.exit_code,
+                0,
+                "{who} {verb} stderr: {}",
+                String::from_utf8_lossy(&sink.err)
+            );
+            if verb == "up" {
+                let image = guest_root_ok(
+                    "docker ps -a -q --filter label=com.docker.compose.project=proxypin \
+                     | xargs docker inspect --format '{{.Config.Image}}'",
+                );
+                if who == "tenant" {
+                    assert!(
+                        image.starts_with("tecnativa/docker-socket-proxy@sha256:"),
+                        "{image:?}"
+                    );
+                } else {
+                    assert_eq!(image.trim(), "tecnativa/docker-socket-proxy:latest");
+                }
+            }
+        }
+    }
+
+    // A local tag of the proxy's name is never what a tenant runs: the
+    // registry has no such tag, the helper's pull fails, and nothing is
+    // created. The admin's run pulls nothing.
+    let report = config_as(&client, "proxylocal", helper::tenant(&["proxylocal"])).await;
+    assert!(report.ok, "{:?}", report.error);
+    let e = compose_run(
+        &client,
+        json!({"project": "proxylocal", "verb": "up", "role": helper::tenant(&["proxylocal"])}),
+    )
+    .await
+    .expect_err("a tag the registry does not serve");
+    let d = expect_kind(&e, "command_failed");
+    assert_eq!(
+        d.get("reason").and_then(Value::as_str),
+        Some("image_pull_failed"),
+        "{e:?}"
+    );
+    assert_eq!(project_containers("proxylocal"), "", "no container created");
+
+    let _cleanup = ProjectCleanup("proxylocal");
+    for verb in ["up", "down"] {
+        let (r, sink) = compose_run(
+            &client,
+            json!({"project": "proxylocal", "verb": verb, "role": helper::admin()}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("compose.run {verb} as the admin: {e:?}"));
+        assert_eq!(
+            r.exit_code,
+            0,
+            "admin {verb} stderr: {}",
+            String::from_utf8_lossy(&sink.err)
+        );
+    }
+}
+
+/// The allowance a tenant needs for `capdeny`'s services that can be allowed
+/// at all.
+fn capdeny_allowance() -> Value {
+    json!({"services": {
+        "granted": {"cap_add": ["NET_ADMIN"], "group_add": ["video"]},
+        "wrongcap": {"cap_add": ["NET_ADMIN"]},
+        "pinned": {"image": "alpine:3.21", "host_network": true},
+    }})
+}
+
+/// `capok` up, restarted after its file changes, and down, as `role`. A
+/// tenant's run pulls the allowance's pinned image and pins to its registry
+/// digest, and is refused a `restart` as `stale_container` while the file
+/// renders another config; an admin's run pins nothing and restarts what
+/// exists.
+async fn capok_cycle(client: &PrivClient, role: Role) {
+    let tenant = matches!(role, Role::Tenant(_));
+    let file = "/testpool/hl/apps/capok/compose.yaml";
+    let _cleanup = ProjectCleanup("capok");
+    for verb in ["up", "change", "restart", "down"] {
+        if verb == "change" {
+            // The file changes under the running container.
+            guest_root_ok(&format!(
+                "cp -p {file} /root/capok-compose.yaml && printf '    environment:\\n      CHANGED: \"1\"\\n' >> {file}"
+            ));
+            let r = compose_run(
+                client,
+                json!({"project": "capok", "verb": "restart", "role": role}),
+            )
+            .await;
+            if tenant {
+                // A tenant's `restart` would restart the container as
+                // created, so it is `stale_container`, and runs nothing,
+                // until the file renders the container's config again.
+                let e = r.expect_err("a container created from another config");
+                assert!(
+                    bind_denied(&e)
+                        .iter()
+                        .any(|(_, _, _, rule)| rule == "stale_container"),
+                    "{e:?}"
+                );
+            } else {
+                let (r, sink) = r.expect("an admin restarts what exists");
+                assert_eq!(r.exit_code, 0, "{}", String::from_utf8_lossy(&sink.err));
+            }
+            guest_root_ok(&format!("mv -f /root/capok-compose.yaml {file}"));
+            continue;
+        }
+        let (r, sink) = compose_run(
+            client,
+            json!({"project": "capok", "verb": verb, "role": role}),
+        )
+        .await
+        .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
         assert_eq!(
             r.exit_code,
             0,
@@ -684,54 +1326,45 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
             String::from_utf8_lossy(&sink.err)
         );
         if verb == "up" {
-            let image = guest_root_ok(
-                "docker ps -q --filter label=com.docker.compose.project=proxypin \
-                 | xargs docker inspect --format '{{.Config.Image}}'",
+            // Compose records a tenant's pin override in the label; the
+            // helper's reads of it name the real file only, and locate
+            // agrees.
+            let label = guest_root_ok(
+                "docker ps -q --filter label=com.docker.compose.project=capok | xargs docker inspect --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
             );
-            assert!(
-                image.starts_with("tecnativa/docker-socket-proxy@sha256:"),
-                "{image:?}"
+            assert_eq!(label.contains("hlctrl-image-pins.yml"), tenant, "{label}");
+            let rows = call::<DockerPs>(client, json!({"filter": {"project": "capok"}}))
+                .await
+                .expect("docker.ps");
+            assert!(!rows.is_empty());
+            for row in rows {
+                assert_eq!(row.config_files, Some(vec![file.to_string()]), "{row:?}");
+            }
+            let at = call::<ComposeLocate>(client, json!({"project": "capok"}))
+                .await
+                .expect("compose.locate");
+            assert_eq!(
+                at.files.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
+                ["compose.yaml"]
             );
         }
     }
-
-    // A local tag of the proxy's name is never what runs: the registry has
-    // no such tag, the helper's pull fails, and nothing is created.
-    let report = call::<ComposeConfig>(&client, json!({"project": "proxylocal"}))
-        .await
-        .expect("compose.config");
-    assert!(report.ok, "{:?}", report.error);
-    let mut sink = StreamBuffers::default();
-    let e = client
-        .call_streaming::<ComposeRun>(
-            &params(json!({"project": "proxylocal", "verb": "up"})),
-            None,
-            &mut sink,
-        )
-        .await
-        .expect_err("a tag the registry does not serve");
-    let d = expect_kind(&e, "command_failed");
-    assert_eq!(
-        d.get("reason").and_then(Value::as_str),
-        Some("image_pull_failed"),
-        "{e:?}"
-    );
-    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=proxylocal");
-    assert_eq!(ps.trim(), "", "no container created");
+    assert_eq!(project_containers("capok"), "", "capok is down");
 }
 
-/// Compose capabilities (§10.10) on the real compose renderer, against the
-/// suite policy's `compose.grants`: a granted service is admitted exactly
-/// what its grant lists, another capability of a granted service, a grant
-/// whose pinned image differs, a service with no grant, one attached to the
-/// external `host` network (host networking, as `network_mode: host`), one
+/// Compose capabilities (§10.10) on the real compose renderer, judged per
+/// role. A tenant is admitted exactly what its allowance lists for a service:
+/// another capability of that service, an allowance whose pinned image
+/// differs from the service's, a service with no allowance, one attached to
+/// the external `host` network (host networking, as `network_mode: host`), one
 /// logging to syslog with a negative `oom_score_adj`, and one attached to a
-/// hand-made network (`unowned_network`) are refused.
-/// `compose.run up` refuses `capdeny` with exactly those refusals and
-/// creates no container; `capok`, granted all it sets under an image pin
-/// each run pulls and pins to its registry digest, comes up, is refused a `restart` as
-/// `stale_container` while its file renders another config, restarts once
-/// the file is back, and goes down.
+/// hand-made network (`unowned_network`) are refused. `compose.run up`
+/// refuses `capdeny` with exactly those refusals and creates no container.
+/// The admin is admitted every one of them with no allowance. `capok`,
+/// allowed all it sets under an image pin, comes up for a tenant, is
+/// refused a `restart` as `stale_container` while its file renders another
+/// config, restarts once the file is back, and goes down; the admin's run
+/// pins nothing, restarts whatever the file renders, and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -740,26 +1373,12 @@ async fn helper_judges_compose_capabilities() {
     guest_root_ok(
         "docker network inspect hlctrl-loose >/dev/null 2>&1 || docker network create hlctrl-loose >/dev/null",
     );
-    let report = call::<ComposeConfig>(&client, json!({"project": "capdeny"}))
-        .await
-        .expect("compose.config");
+    let tenant = |allowance| helper::tenant_allowing(&["capdeny"], allowance);
+
+    let report = config_as(&client, "capdeny", tenant(capdeny_allowance())).await;
     assert!(report.ok, "{:?}", report.error);
-    let mut verdicts: Vec<String> = report
-        .host_paths
-        .iter()
-        .filter(|h| h.kind == HostPathKind::Capability)
-        .map(|h| {
-            format!(
-                "{} {} {}",
-                h.service.as_deref().unwrap_or_default(),
-                h.path,
-                if h.allowed { "ok" } else { h.rule.as_str() }
-            )
-        })
-        .collect();
-    verdicts.sort();
     assert_eq!(
-        verdicts,
+        capability_verdicts(&report),
         [
             "granted cap_add:NET_ADMIN ok",
             "granted group_add:video ok",
@@ -775,29 +1394,30 @@ async fn helper_judges_compose_capabilities() {
         ]
     );
 
-    let mut sink = StreamBuffers::default();
-    let e = client
-        .call_streaming::<ComposeRun>(
-            &params(json!({"project": "capdeny", "verb": "up"})),
-            None,
-            &mut sink,
-        )
-        .await
-        .expect_err("refused capabilities");
-    let d = expect_kind(&e, "bind_denied");
-    let mut refused: Vec<String> = d
-        .get("violations")
-        .and_then(Value::as_array)
-        .unwrap_or_else(|| panic!("violations: {e:?}"))
-        .iter()
-        .map(|v| {
-            format!(
-                "{} {} {}",
-                v["service"].as_str().unwrap_or_default(),
-                v["kind"].as_str().unwrap_or_default(),
-                v["rule"].as_str().unwrap_or_default()
-            )
-        })
+    // With no allowance even the capabilities the allowance lists are refused.
+    let bare = config_as(&client, "capdeny", tenant(json!({}))).await;
+    assert_eq!(
+        verdict(&bare, "granted", "cap_add:NET_ADMIN"),
+        "capability:cap_add"
+    );
+    assert_eq!(
+        verdict(&bare, "granted", "group_add:video"),
+        "capability:group_add"
+    );
+    assert_eq!(
+        verdict(&bare, "wrongcap", "cap_add:NET_ADMIN"),
+        "capability:cap_add"
+    );
+
+    let e = compose_run(
+        &client,
+        json!({"project": "capdeny", "verb": "up", "role": tenant(capdeny_allowance())}),
+    )
+    .await
+    .expect_err("refused capabilities");
+    let mut refused: Vec<String> = bind_denied(&e)
+        .into_iter()
+        .map(|(service, kind, _, rule)| format!("{service} {kind} {rule}"))
         .collect();
     refused.sort();
     assert_eq!(
@@ -813,78 +1433,38 @@ async fn helper_judges_compose_capabilities() {
             "wrongcap capability capability:cap_add",
         ]
     );
-    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capdeny");
-    assert_eq!(ps.trim(), "", "no container created");
+    assert_eq!(project_containers("capdeny"), "", "no container created");
 
-    // Each run pulls the pinned image itself and runs its registry digest.
-    let file = "/testpool/hl/apps/capok/compose.yaml";
-    for verb in ["up", "change", "restart", "down"] {
-        if verb == "change" {
-            // The file changes under the running container: `restart` would
-            // restart it as created, so it is `stale_container`, and runs
-            // nothing, until the file renders the container's config again.
-            guest_root_ok(&format!(
-                "cp -p {file} /root/capok-compose.yaml && printf '    environment:\\n      CHANGED: \"1\"\\n' >> {file}"
-            ));
-            let mut sink = StreamBuffers::default();
-            let e = client
-                .call_streaming::<ComposeRun>(
-                    &params(json!({"project": "capok", "verb": "restart"})),
-                    None,
-                    &mut sink,
-                )
-                .await
-                .expect_err("a container created from another config");
-            let d = expect_kind(&e, "bind_denied");
-            assert!(
-                d.get("violations")
-                    .and_then(Value::as_array)
-                    .is_some_and(|v| v.iter().any(|v| v["rule"] == "stale_container")),
-                "{e:?}"
-            );
-            guest_root_ok(&format!("mv -f /root/capok-compose.yaml {file}"));
-            continue;
-        }
-        let mut sink = StreamBuffers::default();
-        let r = client
-            .call_streaming::<ComposeRun>(
-                &params(json!({"project": "capok", "verb": verb})),
-                None,
-                &mut sink,
-            )
-            .await
-            .unwrap_or_else(|e| panic!("compose.run {verb}: {e:?}"));
-        assert_eq!(
-            r.exit_code,
-            0,
-            "{verb} stderr: {}",
-            String::from_utf8_lossy(&sink.err)
-        );
-        if verb == "up" {
-            // Compose records the pin override in the label; the helper's
-            // reads of it name the real file only, and locate agrees.
-            let label = guest_root_ok(
-                "docker ps -q --filter label=com.docker.compose.project=capok | xargs docker inspect --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
-            );
-            assert!(label.contains("hlctrl-image-pins.yml"), "{label}");
-            let rows = call::<DockerPs>(&client, json!({"filter": {"project": "capok"}}))
-                .await
-                .expect("docker.ps");
-            assert!(!rows.is_empty());
-            for row in rows {
-                assert_eq!(row.config_files, Some(vec![file.to_string()]), "{row:?}");
-            }
-            let at = call::<ComposeLocate>(&client, json!({"project": "capok"}))
-                .await
-                .expect("compose.locate");
-            assert_eq!(
-                at.files.iter().map(|f| f.as_str()).collect::<Vec<_>>(),
-                ["compose.yaml"]
-            );
-        }
-    }
-    let ps = guest_root_ok("docker ps -a -q --filter label=com.docker.compose.project=capok");
-    assert_eq!(ps.trim(), "", "capok is down");
+    // The admin is admitted all of it, with no allowance.
+    let report = config_as(&client, "capdeny", helper::admin()).await;
+    assert!(report.ok, "{:?}", report.error);
+    assert_eq!(refusals(&report), Vec::<String>::new());
+    assert_eq!(
+        capability_verdicts(&report),
+        [
+            "granted cap_add:NET_ADMIN ok",
+            "granted group_add:video ok",
+            "hostnet network_mode:host ok",
+            "logsys logging.driver:syslog ok",
+            "logsys oom_score_adj:-500 ok",
+            "loosenet network:hlctrl-loose ok",
+            "pinned network_mode:host ok",
+            "ungranted network_mode:host ok",
+            "ungranted privileged ok",
+            "wrongcap cap_add:NET_ADMIN ok",
+            "wrongcap cap_add:SYS_ADMIN ok",
+        ]
+    );
+
+    capok_cycle(
+        &client,
+        helper::tenant_allowing(
+            &["capok"],
+            json!({"services": {"app": {"image": "alpine:3.21", "cap_add": ["NET_ADMIN"]}}}),
+        ),
+    )
+    .await;
+    capok_cycle(&client, helper::admin()).await;
 }
 
 /// No op reaches `/etc/hlctrl/policy.yaml`: no root resolves it, a link to

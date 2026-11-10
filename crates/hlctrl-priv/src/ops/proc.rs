@@ -5,7 +5,8 @@
 use std::collections::BTreeSet;
 use std::sync::Arc;
 
-use super::zfs::{ZfsEnv, conflict, dataset_check, readable};
+use super::caller::Caller;
+use super::zfs::{ZfsEnv, conflict, dataset_check, dataset_check_for, readable};
 use super::{helper_error, schema};
 use crate::guard::Operation;
 use crate::lock::KeySet;
@@ -55,6 +56,10 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<ZfsEnv>) {
         }};
     }
     reg!(ProcMounts, mounts);
+    // `proc.mount_holders` and `nfsd.unlock_filesystem` carry a `role`, but
+    // no rule of theirs differs by role (H5.17 keeps the feature probe for
+    // every caller): both are judged by the dataset policy and the destroy
+    // session alone.
     reg!(ProcMountHolders, mount_holders);
     reg!(NfsdClients, clients);
     reg!(NfsdUnlockFilesystem, unlock_filesystem);
@@ -252,7 +257,7 @@ fn unlock_filesystem(
     p: DatasetParams,
 ) -> Result<UnlockResult, HelperError> {
     let d = p.dataset.name();
-    dataset_check(&env.rt, d, Operation::Destroy)?;
+    dataset_check_for(&env.rt, d, Operation::Destroy, &Caller::of(&p.role))?;
     let proc = env.proc()?;
     crate::lock::Locker::session_only_destroy(ctx, &super::zfs::topology(env, &proc), d)?;
     if proc

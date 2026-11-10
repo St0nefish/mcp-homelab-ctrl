@@ -746,15 +746,12 @@ proptest! {
         ), "{yaml}");
     }
 
-    /// Unknown keys in the `fs` and `bind` sections are a parse error, never
-    /// ignored (the top level and `roots` are `unknown_yaml_fields_are_refused`).
+    /// Unknown keys in the `fs` section are a parse error, never ignored (the
+    /// top level and `roots` are `unknown_yaml_fields_are_refused`).
     #[test]
     fn unknown_section_fields_are_refused(key in "[a-z_]{1,14}") {
         prop_assume!(!["allow_paths", "block_paths", "allow_datasets", "block_datasets", "redact"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\nfs:\n  {key}: 1\n");
-        prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
-        prop_assume!(!["allow", "global_profiles", "profiles", "grants", "classes", "write_proxies"].contains(&key.as_str()));
-        let yaml = format!("version: 1\npeer_uid: 1000\nbind:\n  {key}: 1\n");
         prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
     }
 }
@@ -913,7 +910,6 @@ fn a_policy_using_every_section_parses() {
     let yaml = r#"
 version: 1
 peer_uid: 1000
-exec_into_privileged: false
 roots:
   srv:
     path: /srv
@@ -926,16 +922,6 @@ fs:
     - "/srv/**/secrets/**"
   allow_datasets: [tank/srv]
   block_datasets: [tank/srv/keep]
-bind:
-  classes: [gpu]
-  allow: [/data/media]
-  profiles:
-    backup-src:
-      sources: [/srv, /data]
-      read_only: true
-      contains_secrets: true
-  grants:
-    backup/restic: [backup-src]
 snapshots:
   pre_ttl: 30d
 "#;
@@ -946,9 +932,6 @@ snapshots:
     assert_eq!(file.roots.len(), 2);
     assert_eq!(file.fs.block_paths, ["/srv/**/secrets/**"]);
     assert_eq!(file.fs.block_datasets, ["tank/srv/keep"]);
-    assert_eq!(file.bind.classes, ["gpu"]);
-    assert_eq!(file.bind.profiles.len(), 1);
-    assert_eq!(file.bind.grants.len(), 1);
 }
 
 /// The repository's YAML policies parse.
@@ -968,45 +951,41 @@ fn the_repository_yaml_policies_parse() {
     }
 }
 
-/// A compose grant's `group_add` takes a numeric gid quoted or as a YAML
-/// integer, and its `devices` exact CDI names.
+/// A key node policy no longer has fails the load, whatever it holds, with
+/// an error that names the key and where its content goes now; a key that
+/// never existed stays a plain parse error.
 #[test]
-fn compose_grant_devices_and_numeric_groups_in_yaml() {
-    let yaml = |grant: &str| {
-        format!("version: 1\npeer_uid: 1000\ncompose:\n  grants:\n    box/app:\n      {grant}\n")
-    };
-    for grant in ["group_add: [video, \"44\"]", "group_add: [video, 44]"] {
-        let p = parse_policy(&yaml(grant)).unwrap_or_else(|e| panic!("{grant}: {e}"));
-        let g = p
-            .compose()
-            .grant(
-                &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
-                &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
-            )
-            .unwrap();
-        assert_eq!(g.group_add, ["video", "44"], "{grant}");
+fn a_retired_key_fails_the_load_and_says_where_it_moved() {
+    for (body, key, moved) in [
+        (
+            "exec_into_privileged: false\n",
+            "exec_into_privileged",
+            "exec_privileged",
+        ),
+        ("bind:\n  allow: [/srv]\n", "bind", "`shared` section"),
+        (
+            "compose:\n  grants:\n    box/app:\n      group_add: [-1]\n",
+            "compose.grants",
+            "compose allowance",
+        ),
+        (
+            "compose:\n  pull_budget_secs: 60\n  networks: [host]\n",
+            "compose.networks",
+            "`shared` section",
+        ),
+    ] {
+        let yaml = format!("version: 1\npeer_uid: 1000\n{body}");
+        let e = parse_policy(&yaml).expect_err(body);
+        assert!(
+            matches!(&e, LoadError::RetiredKey { key: k, .. } if k == key),
+            "{body}: {e:?}"
+        );
+        let text = e.to_string();
+        assert!(text.contains(&format!("`{key}`")), "{text}");
+        assert!(text.contains(moved), "{text}");
     }
-    let p = parse_policy(&yaml(
-        "devices: [nvidia.com/gpu=0, \"vendor.example/class=a:1\"]",
-    ))
-    .unwrap();
-    let g = p
-        .compose()
-        .grant(
-            &hlctrl_priv::proto::types::ProjectName::parse("box").unwrap(),
-            &hlctrl_priv::proto::types::ServiceName::parse("app").unwrap(),
-        )
-        .unwrap();
-    assert_eq!(g.devices, ["nvidia.com/gpu=0", "vendor.example/class=a:1"]);
-    // A negative id fails the group grammar; a nested list is no entry.
     assert!(matches!(
-        parse_policy(&yaml("group_add: [-1]")),
-        Err(LoadError::Policy {
-            source: PolicyError::ComposeGrant { .. }
-        })
-    ));
-    assert!(matches!(
-        parse_policy(&yaml("group_add: [[x]]")),
+        parse_policy("version: 1\npeer_uid: 1000\ncompose:\n  grant: {}\n"),
         Err(LoadError::Parse { .. })
     ));
 }
@@ -1046,7 +1025,7 @@ proptest! {
     /// Unknown keys anywhere in YAML are a parse error, never ignored.
     #[test]
     fn unknown_yaml_fields_are_refused(key in "[a-z_]{1,10}") {
-        prop_assume!(!["version", "peer_uid", "exec_into_privileged", "roots", "fs", "bind"].contains(&key.as_str()));
+        prop_assume!(!["version", "peer_uid", "roots", "fs", "bind"].contains(&key.as_str()));
         let yaml = format!("version: 1\npeer_uid: 1000\n{key}: 1\n");
         prop_assert!(matches!(parse_policy(&yaml), Err(LoadError::Parse { .. })), "{yaml}");
         prop_assume!(!["path", "projects"].contains(&key.as_str()));

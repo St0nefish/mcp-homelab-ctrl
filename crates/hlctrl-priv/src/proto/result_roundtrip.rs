@@ -15,7 +15,8 @@ use super::btrfs_ops::{BtrfsSnapshot, BtrfsSnapshotResult};
 use super::fs_ops::{
     DirCreate, DirCreateResult, DirEntry, DirList, DirListResult, FileAttrs, FileRead,
     FileReadResult, FileRemove, FileRename, FileWrite, FileWriteResult, PathStat, SecretCopy,
-    SecretGenerate, SecretPutResult, SecretSet, SecretSetResult,
+    SecretDelete, SecretGenerate, SecretInfo, SecretKeyLen, SecretKind, SecretList,
+    SecretListResult, SecretPutResult, SecretSet, SecretSetResult,
 };
 use super::ops::{Op, result_value};
 use super::stream::Sha256Hex;
@@ -130,6 +131,8 @@ fn fs_results_with_stats_round_trip() {
             stat: stat(m),
             sha256: Sha256Hex::of(b"content"),
             size: 7,
+            redactions: 2,
+            scrub_incomplete: true,
         });
         round_trip::<DirCreate>(&DirCreateResult {
             created: vec![RelPath::parse("a/b").unwrap()],
@@ -154,6 +157,29 @@ fn fs_results_with_stats_round_trip() {
         };
         round_trip::<SecretGenerate>(&put);
         round_trip::<SecretCopy>(&put);
+        round_trip::<SecretDelete>(&Mutated {
+            before: Some(stat(m)),
+            after: None,
+        });
+        round_trip::<SecretList>(&SecretListResult {
+            entries: vec![SecretInfo {
+                name: "app.env".into(),
+                kind: SecretKind::Env,
+                size: 9,
+                mtime_ns: m,
+                uid: 1,
+                gid: 2,
+                owner: Some("app".into()),
+                group: None,
+                mode: 0o100600,
+                value_len: None,
+                keys: Some(vec![SecretKeyLen {
+                    key: "A".into(),
+                    value_len: Some(3),
+                }]),
+                keys_error: None,
+            }],
+        });
         round_trip::<DirList>(&DirListResult {
             entries: vec![DirEntry {
                 rel: "x".into(),

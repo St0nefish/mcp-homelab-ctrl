@@ -1,7 +1,7 @@
 //! Linux capability names, as docker's `cap_add` takes them (§10.4, §10.6).
 //!
-//! The one vocabulary the `compose.grants` load check, the compose content
-//! check and the `exec_into_privileged` definition all read, so a capability
+//! The one vocabulary the tenant allowance's `cap_add` validation, the compose
+//! content check and the privileged-container definition all read, so a capability
 //! is spelled and judged the same way by each.
 
 /// Every Linux capability, without docker's `CAP_` prefix.

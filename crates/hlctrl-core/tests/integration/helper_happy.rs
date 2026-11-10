@@ -9,6 +9,10 @@
 //! the guest itself (as root, over the login user's SSH), never only against
 //! what the helper reported.
 //!
+//! Requests that take a role are sent as the admin (`helper_util::as_admin`): the
+//! admin is admitted every compose project and exec the node policy does not forbid,
+//! with no policy entry or allowance. Tenant cases are in `helper_adversarial`.
+//!
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   cargo test -p hlctrl-core --test integration helper_ -- --ignored --test-threads=1
 
@@ -22,7 +26,8 @@ use hlctrl_core::priv_client::StreamBuffers;
 use hlctrl_core::priv_client::proto::btrfs_ops::BtrfsSnapshot;
 use hlctrl_core::priv_client::proto::docker_ops::{ComposePs, ComposeRun, DockerContainerDetail};
 use hlctrl_core::priv_client::proto::fs_ops::{
-    DirCreate, DirList, FileRemove, SecretCopy, SecretEnvKeys, SecretGenerate, SecretSet,
+    DirCreate, DirList, FileRemove, SecretCopy, SecretDelete, SecretEnvKeys, SecretGenerate,
+    SecretKind, SecretList, SecretSet,
 };
 use hlctrl_core::priv_client::proto::ops::{Holder, HolderTool, LockKey, LockKind, LockMode};
 use hlctrl_core::priv_client::proto::zfs_ops::{
@@ -346,6 +351,67 @@ async fn helper_secret_generate_and_copy() {
     ));
 }
 
+/// `secret.list` reports a generated secret's kind, mode and length and an
+/// env file's keys with their lengths, never a value; `secret.delete` then
+/// removes one key's line and the whole file on the guest.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_secret_list_and_delete() {
+    let client = helper::client();
+    let name = unique("del");
+    let env = format!("{}.env", unique("del"));
+    call::<SecretGenerate>(&client, json!({"project": "db", "name": name, "bytes": 16}))
+        .await
+        .expect("secret.generate");
+    for key in ["A", "B"] {
+        call::<SecretGenerate>(
+            &client,
+            json!({"project": "db", "name": env, "key": key, "bytes": 16}),
+        )
+        .await
+        .expect("secret.generate of a key");
+    }
+    let path = format!("/testpool/hl/apps/db/secrets/{name}");
+    let env_path = format!("/testpool/hl/apps/db/secrets/{env}");
+    let value = guest_root_ok(&format!("cat '{path}'"));
+
+    let listed = call::<SecretList>(&client, json!({"project": "db"}))
+        .await
+        .expect("secret.list");
+    assert!(!format!("{listed:?}").contains(&value));
+    let whole = listed
+        .entries
+        .iter()
+        .find(|e| e.name == name)
+        .expect("the generated secret is listed");
+    assert_eq!(whole.kind, SecretKind::File);
+    assert_eq!(whole.mode & 0o7777, 0o400);
+    assert_eq!(whole.value_len, Some(32));
+    let listed_env = listed
+        .entries
+        .iter()
+        .find(|e| e.name == env)
+        .expect("the env file is listed");
+    assert_eq!(listed_env.kind, SecretKind::Env);
+    let keys = listed_env.keys.as_ref().expect("keys");
+    assert_eq!(keys.len(), 2);
+    assert!(keys.iter().all(|k| k.value_len == Some(32)), "{keys:?}");
+
+    let r = call::<SecretDelete>(&client, json!({"project": "db", "name": env, "key": "A"}))
+        .await
+        .expect("secret.delete of a key");
+    assert!(r.after.is_some(), "{r:?}");
+    let text = guest_root_ok(&format!("cat '{env_path}'"));
+    assert!(text.starts_with("B='") && !text.contains("A="), "{text:?}");
+    let r = call::<SecretDelete>(&client, json!({"project": "db", "name": name}))
+        .await
+        .expect("secret.delete");
+    assert!(r.after.is_none(), "{r:?}");
+    assert!(!guest_exists(&path));
+    guest_root_ok(&format!("rm -f '{env_path}'"));
+}
+
 fn compose_containers(project: &str) -> String {
     guest_root_ok(&format!(
         "docker ps -a --filter label=com.docker.compose.project={project} --format '{{{{.Names}}}} {{{{.State}}}}'"
@@ -362,7 +428,7 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": "up"})),
+            &crate::helper_util::params_for::<ComposeRun>(json!({"project": "web", "verb": "up"})),
             None,
             &mut sink,
         )
@@ -394,7 +460,7 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(
+            &crate::helper_util::params_for::<ComposeRun>(
                 json!({"project": "web", "verb": {"kill": "KILL"}, "services": ["app"]}),
             ),
             None,
@@ -419,7 +485,9 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let e = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": {"kill": "KILL"}})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "web", "verb": {"kill": "KILL"}}),
+            ),
             None,
             &mut sink,
         )
@@ -430,7 +498,9 @@ async fn helper_compose_up_down() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "web", "verb": "down"})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "web", "verb": "down"}),
+            ),
             None,
             &mut sink,
         )
@@ -535,8 +605,13 @@ async fn helper_zfs_create_snapshot_rollback_destroy() {
 async fn zfs_manager(client: &hlctrl_core::priv_client::PrivClient) -> ZfsManager {
     let policy = client.policy().await.expect("meta.policy_get");
     let runner: Arc<dyn SshRunner> = helper::runner();
-    ZfsManager::new(runner, vm_node().host.clone(), helper::helper_user())
-        .with_guard(policy.guard().clone())
+    ZfsManager::new(
+        runner,
+        vm_node().host.clone(),
+        helper::helper_user(),
+        hlctrl_core::caller::CallerRole::Admin,
+    )
+    .with_guard(policy.guard().clone())
 }
 
 /// Destroys the dataset (forcibly, by `zfs`) on drop, so a failed assertion
@@ -554,7 +629,7 @@ impl Drop for DatasetCleanup {
 /// the same path, receives the dataset's mount as a shared peer of the
 /// host's: same mount point, same root, parent in the host parent's peer
 /// group. The destroy preflight classifies that copy as following the host
-/// (`follows_host`), so it must not block, and the kernel must then drop the
+/// (`MountPropagation::follows_host`), so it must not block, and the kernel must then drop the
 /// copy when the host unmounts the dataset, or `zfs destroy` would hit a busy
 /// dataset (the destroy's post-unmount re-read stops it if the copy survives).
 #[tokio::test]
@@ -720,7 +795,9 @@ async fn helper_zfs_nfs_share_unshare_destroy_under_the_unit() {
             .await
             .expect("lock.session on the dataset");
         let r = session
-            .call::<ZfsUnshare>(&crate::helper_util::params(json!({"dataset": ds})))
+            .call::<ZfsUnshare>(&crate::helper_util::params_for::<ZfsUnshare>(
+                json!({"dataset": ds}),
+            ))
             .await
             .unwrap_or_else(|e| panic!("zfs.unshare under the unit: {e:?}"));
         assert_eq!(r.previous_sharenfs, "on");
@@ -1216,7 +1293,9 @@ async fn helper_docker_container_detail_withholds_secret_env() {
     let mut sink = StreamBuffers::default();
     let r = client
         .call_streaming::<ComposeRun>(
-            &crate::helper_util::params(json!({"project": "envdetail", "verb": "up"})),
+            &crate::helper_util::params_for::<ComposeRun>(
+                json!({"project": "envdetail", "verb": "up"}),
+            ),
             None,
             &mut sink,
         )

@@ -62,7 +62,11 @@
 //! policy has no `update` section has not opted in and is skipped. There is no
 //! update retry: a node not updated then (unreachable, or the update failed)
 //! stays as it is until the next server start or `hlctrl privileges
-//! --update`, and a failed update step never enters the retry set.
+//! --update`, and a failed update step never enters the retry set. Each
+//! node it updated is then reconciled again (`policy_sync` steps, the
+//! reconcile's replaced in the startup report): an older helper is refused
+//! a `policy.sync` whose schema changed since its release, so a node whose
+//! policy changed with the release converges in the same startup.
 //!
 //! The outcome of each step is logged (structured `tracing` fields:
 //! `delivery`, `old_head`, `new_head`, `action`, `target`, `outcome`),
@@ -94,7 +98,7 @@ use crate::audit::{
 };
 use crate::fleet::LiveFleet;
 use crate::policy::{SERVER_CONFIG_PATH, SharedPolicy};
-use crate::sessions::GrantSessions;
+use crate::sessions::{GrantSessions, OperatorSessions};
 use hlctrl_core::helper_update::{NodeUpdate, UpdateOpts, update_node};
 use hlctrl_core::priv_client::proto::method::Method;
 use hlctrl_core::priv_client::proto::ops::HelperVersion;
@@ -335,6 +339,10 @@ pub struct Propagator {
     /// every config pull, and the grant sessions told when they change
     /// (`notifications/tools/list_changed`). `None` refreshes nothing.
     fleet: Option<(LiveFleet, GrantSessions)>,
+    /// The operator sessions told (`notifications/tools/list_changed`)
+    /// when a reload of the server policy changes its `approval` section.
+    /// `None` tells no one.
+    operator_sessions: Option<OperatorSessions>,
 }
 
 /// What a node step works on: the node's name and its helper client.
@@ -366,7 +374,15 @@ impl Propagator {
             helper_target: hlctrl_core::helper_update::parse_target(None).ok(),
             update_opts: UpdateOpts::default(),
             fleet: None,
+            operator_sessions: None,
         }
+    }
+
+    /// This propagator telling `sessions` when a reload changes the
+    /// server policy's `approval` section.
+    pub fn with_operator_sessions(mut self, sessions: OperatorSessions) -> Self {
+        self.operator_sessions = Some(sessions);
+        self
     }
 
     /// This propagator refreshing `fleet` from the inventory after every
@@ -400,6 +416,29 @@ impl Propagator {
                 "fleet storage capabilities changed; grant sessions notified"
             );
         }
+    }
+
+    /// When the policy in force has another `approval` section than
+    /// `before`, send every recorded operator session
+    /// `notifications/tools/list_changed`: which tools carry the approval
+    /// flag, and whether `homelab_approve` is listed, follow it. Sent from a
+    /// task of its own, so a slow peer never holds the data guard.
+    fn notify_if_approval_changed(&self, before: &crate::approval::config::ApprovalSection) {
+        let Some(sessions) = &self.operator_sessions else {
+            return;
+        };
+        if self.policy.current().approval() == before {
+            return;
+        }
+        let sessions = sessions.clone();
+        tokio::spawn(async move {
+            let notified = sessions.notify_tools_changed().await;
+            info!(
+                sent = notified.sent,
+                pruned = notified.pruned,
+                "server.yaml approval section changed; operator sessions notified"
+            );
+        });
     }
 
     /// The last apply's report, shared with `/healthz`.
@@ -557,11 +596,39 @@ impl Propagator {
     /// appended to the startup report `/healthz` serves, logged, and audited
     /// ([`HELPER_UPDATE_TOOL`]). A node that failed or was unreachable is not
     /// retried: it is updated at the next server start or by hand.
+    ///
+    /// Every node whose helper was updated is then reconciled again, under
+    /// the node-sync lock (`policy_sync` steps after the `helper_update`
+    /// ones, audited as the reconcile). An older helper may have been
+    /// refused the reconcile's `policy.sync` (an op whose schema changed
+    /// since its release is refused before it is sent,
+    /// `helper_schema_mismatch`); the updated one serves it, so the node's
+    /// policy converges in the same startup instead of waiting for the next
+    /// push. In the startup report each such node's new `policy_sync` step
+    /// replaces the reconcile's, and the retry set is updated from it.
     pub async fn update_helpers(&self) -> ApplyReport {
         let at = Utc::now();
         let mut actions = self.update_steps().await;
         actions.sort_by(|a, b| a.target.cmp(&b.target));
         self.record(HELPER_UPDATE_TOOL, &actions, None).await;
+        let updated: BTreeSet<String> = actions
+            .iter()
+            .filter(|s| s.action == "helper_update" && s.outcome == Outcome::Ok)
+            .filter_map(|s| s.target.clone())
+            .collect();
+        let resynced = if updated.is_empty() {
+            Vec::new()
+        } else {
+            let _nodes = self.node_sync.lock().await;
+            let steps = match self.reconcile_steps(Some(&updated)).await {
+                Ok(steps) => steps,
+                Err(inventory) => vec![inventory],
+            };
+            self.remember_failures(&steps);
+            steps
+        };
+        self.record(CONFIG_RECONCILE_TOOL, &resynced, None).await;
+        actions.extend(resynced);
         let report = ApplyReport {
             delivery: STARTUP_DELIVERY.to_string(),
             at,
@@ -577,6 +644,18 @@ impl Propagator {
             .get()
             .filter(|r| r.delivery == STARTUP_DELIVERY)
         {
+            // A node reconciled again after its update: its new step
+            // replaces the one the reconcile reported.
+            let resynced: BTreeSet<&str> = report
+                .actions
+                .iter()
+                .filter(|s| s.action == "policy_sync")
+                .filter_map(|s| s.target.as_deref())
+                .collect();
+            startup.actions.retain(|s| {
+                s.action != "policy_sync"
+                    || s.target.as_deref().is_none_or(|t| !resynced.contains(t))
+            });
             startup.actions.extend(report.actions.iter().cloned());
             startup.outcome = ApplyReport::overall(&startup.actions);
             self.last_apply.set(startup);
@@ -642,7 +721,7 @@ impl Propagator {
     /// that does not load is one `inventory` step, unless `steps` already
     /// reports it.
     async fn extend_with_reconcile(&self, steps: &mut Vec<StepReport>) {
-        match self.reconcile_steps().await {
+        match self.reconcile_steps(None).await {
             Ok(more) => steps.extend(more),
             Err(inventory) => {
                 if steps.iter().all(|s| s.action != "inventory") {
@@ -678,8 +757,12 @@ impl Propagator {
         // Checked after every pull, whatever the diff says: a broken file
         // stays reported until it is fixed.
         let path = self.cfg.server_config_path();
+        let approval_before = self.policy.current().approval().clone();
         match self.policy.reload_if_changed(&path) {
-            Ok(true) => steps.push(StepReport::new("server_config", None, Outcome::Ok)),
+            Ok(true) => {
+                steps.push(StepReport::new("server_config", None, Outcome::Ok));
+                self.notify_if_approval_changed(&approval_before);
+            }
             Ok(false) => {}
             Err(e) => {
                 steps.push(
@@ -695,8 +778,9 @@ impl Propagator {
             }
         }
         let inventory = Inventory::load(&self.cfg.inventory_path());
-        if let Err(e) = &inventory {
-            steps.push(StepReport::from_error("inventory", None, e));
+        match &inventory {
+            Err(e) => steps.push(StepReport::from_error("inventory", None, e)),
+            Ok(inv) => crate::policy::warn_unknown_shared_nodes(&self.policy.current(), inv),
         }
         if !route_nodes {
             return (Some(old), Some(new), steps, vec![]);
@@ -802,10 +886,14 @@ impl Propagator {
         })
     }
 
-    /// Compare every helper node's policy digest with its file in the clone
-    /// and sync the ones that differ; `Err` is the `inventory` step when the
-    /// inventory does not load.
-    async fn reconcile_steps(&self) -> Result<Vec<StepReport>, StepReport> {
+    /// Compare every helper node's policy digest (or, with `only`, every one
+    /// of those nodes) with its file in the clone and sync the ones that
+    /// differ; `Err` is the `inventory` step when the inventory does not
+    /// load.
+    async fn reconcile_steps(
+        &self,
+        only: Option<&BTreeSet<String>>,
+    ) -> Result<Vec<StepReport>, StepReport> {
         let mut steps = Vec::new();
         let mut checks = Vec::new();
         {
@@ -813,7 +901,11 @@ impl Propagator {
             let _guard = self.state_guard.read().await;
             let inv = Inventory::load(&self.cfg.inventory_path())
                 .map_err(|e| StepReport::from_error("inventory", None, &e))?;
-            let hosts: Vec<String> = inv.helper_nodes().map(|(n, _)| n.to_string()).collect();
+            let hosts: Vec<String> = inv
+                .helper_nodes()
+                .map(|(n, _)| n.to_string())
+                .filter(|n| only.is_none_or(|o| o.contains(n)))
+                .collect();
             for host in hosts {
                 match self.expected_digest(&host) {
                     Ok(expected) => match self.node_target(&inv, &host) {

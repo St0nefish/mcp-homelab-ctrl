@@ -19,13 +19,12 @@ pub mod schema;
 #[cfg(feature = "server")]
 pub mod load;
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 
 use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
-use crate::proto::types::{NameError, ProfileName, ProjectName, RootName, ServiceName};
-use classes::BindClass;
-use schema::{BindSection, CapGrant, ComposeSection, FsSection, GrantKey, PolicyFile, RedactRule};
+use crate::proto::types::{NameError, RootName};
+use schema::{ComposeSection, FsSection, PolicyFile, RedactRule};
 
 pub use schema::POLICY_VERSION;
 
@@ -76,56 +75,9 @@ pub enum PolicyError {
         #[source]
         source: PatternError,
     },
-    #[error("bind.allow entry {entry:?} {rule}")]
-    BindAllow { entry: String, rule: &'static str },
-    #[error("bind.allow entry {entry} is forbidden: it equals, contains or lies under {forbidden}")]
-    BindAllowForbidden {
-        entry: String,
-        forbidden: &'static str,
-    },
-    #[error("bind.profiles.{profile}.{field} entry {entry:?} {rule}")]
-    HostPath {
-        profile: ProfileName,
-        field: &'static str,
-        entry: String,
-        rule: &'static str,
-    },
-    #[error("bind.{location}: profile {name} is not defined")]
-    UndefinedProfile { location: String, name: ProfileName },
-    /// A `contains_secrets` profile in `global_profiles`, or granted to a
-    /// bare project.
-    #[error("bind: contains_secrets profile {name} {rule}")]
-    ContainsSecrets {
-        name: ProfileName,
-        rule: &'static str,
-    },
-    /// A `docker_state` profile without `read_only`, with `devices`, with
-    /// `contains_secrets`, with a source outside docker's image or container
-    /// state, in `global_profiles`, or granted to a bare project.
-    #[error("bind: docker_state profile {name} {rule}")]
-    DockerState {
-        name: ProfileName,
-        rule: &'static str,
-    },
-    #[error("bind.classes: {name:?} is not a bind class (known: gpu, host-logs, host-metrics)")]
-    UnknownClass { name: String },
     /// `compose.pull_budget_secs` is zero or above [`MAX_PULL_BUDGET_SECS`].
     #[error("compose.pull_budget_secs {value}: must be from 1 to {MAX_PULL_BUDGET_SECS} (seconds)")]
     PullBudget { value: u64 },
-    /// A `compose.grants` entry: a bare-project key, or an allowance that is
-    /// not well formed (`field` names it).
-    #[error("compose.grants[{key}]{field}: {rule}")]
-    ComposeGrant {
-        key: GrantKey,
-        /// `""` for the key itself, else `.<field>` or `.<field> entry "<v>"`.
-        field: String,
-        rule: &'static str,
-    },
-    /// A `compose.networks` entry that is not a docker network name, is
-    /// listed twice, or is one of the reserved names (`host`, `none`,
-    /// `default`).
-    #[error("compose.networks entry {entry:?}: {rule}")]
-    ComposeNetwork { entry: String, rule: &'static str },
     #[error("{what}: {source}")]
     Name {
         what: &'static str,
@@ -365,23 +317,6 @@ impl HostPathEntry {
     }
 }
 
-/// A bind profile, validated.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Profile {
-    pub devices: Vec<HostPathEntry>,
-    pub sources: Vec<HostPathEntry>,
-    pub read_only: bool,
-    /// What it admits may contain `secrets/` directories and other projects'
-    /// directories. Read-only or read-write as `read_only` says; never
-    /// global, granted only to `project/service`.
-    pub contains_secrets: bool,
-    /// Its sources are docker's image or container state
-    /// ([`is_docker_state_path`]), mountable read-only despite the
-    /// `docker_system` floor. Always `read_only`, no devices, never global,
-    /// granted only to `project/service`.
-    pub docker_state: bool,
-}
-
 /// The subtrees of a docker data root's `system/` directory a
 /// `docker_state` profile may admit: image metadata and per-container state
 /// (container log files, and the metadata a container-metrics collector
@@ -411,38 +346,10 @@ pub fn is_docker_state_path(path: &NormPath) -> bool {
     seen
 }
 
-/// The `bind` section, validated (§10.3). Enforcement is the compose
-/// segment's; this is the parsed, checked form it reads.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Bind {
-    pub allow: Vec<NormPath>,
-    pub global_profiles: Vec<ProfileName>,
-    pub profiles: BTreeMap<ProfileName, Profile>,
-    pub grants: BTreeMap<GrantKey, Vec<ProfileName>>,
-    /// Enabled bind classes, sorted, no duplicates.
-    pub classes: Vec<BindClass>,
-    /// The vetted socket proxies allowed a write tier.
-    pub write_proxies: Vec<GrantKey>,
-}
-
-impl Bind {
-    /// Whether `project`'s `service` is opted in to a write-tier socket proxy.
-    pub fn write_proxy_allowed(&self, project: &ProjectName, service: &ServiceName) -> bool {
-        self.write_proxies.iter().any(|k| match k {
-            GrantKey::Project(p) => p == project,
-            GrantKey::Service(p, s) => p == project && s == service,
-        })
-    }
-}
-
-/// The `compose` section, validated (§10.10): every key names a
-/// `project/service`, every capability is a known name, every image and
-/// group is well formed. Enforcement is the compose segment's.
+/// The `compose` section, validated (§10.10): the node's compose facts.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Compose {
-    grants: BTreeMap<(ProjectName, ServiceName), CapGrant>,
     pull_budget: Option<std::time::Duration>,
-    networks: BTreeSet<String>,
 }
 
 /// The pull budget of a compose operation when the policy sets no
@@ -460,23 +367,7 @@ impl Compose {
     pub fn pull_budget(&self) -> std::time::Duration {
         self.pull_budget.unwrap_or(DEFAULT_PULL_BUDGET)
     }
-
-    /// The grant for exactly this `project/service`, if any. Nothing else
-    /// applies to a service: there is no project-wide or global grant.
-    pub fn grant(&self, project: &ProjectName, service: &ServiceName) -> Option<&CapGrant> {
-        self.grants.get(&(project.clone(), service.clone()))
-    }
-
-    /// `compose.networks`: the existing networks, by docker name, every
-    /// service on the node may attach to, admitted as a grant's `networks`
-    /// entry admits one. Never `host`, `none` or `default`.
-    pub fn networks(&self) -> &BTreeSet<String> {
-        &self.networks
-    }
 }
-
-/// The longest pinned `image` a grant may name.
-const GRANT_IMAGE_MAX: usize = 512;
 
 fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
     let pull_budget = compose
@@ -486,182 +377,7 @@ fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
             value => Err(PolicyError::PullBudget { value }),
         })
         .transpose()?;
-    let mut grants = BTreeMap::new();
-    for (key, g) in &compose.grants {
-        let refuse = |field: String, rule| PolicyError::ComposeGrant {
-            key: key.clone(),
-            field,
-            rule,
-        };
-        let GrantKey::Service(project, service) = key else {
-            return Err(refuse(
-                String::new(),
-                "a compose grant names one project/service, never a whole project",
-            ));
-        };
-        if let Some(image) = &g.image
-            && (image.is_empty()
-                || image.len() > GRANT_IMAGE_MAX
-                || image.starts_with('-')
-                || image
-                    .chars()
-                    .any(|c| c.is_whitespace() || c.is_control() || c == '$'))
-        {
-            return Err(refuse(
-                ".image".into(),
-                "must be 1 to 512 bytes with no whitespace, control character or `$`, not starting with `-`",
-            ));
-        }
-        for cap in &g.cap_add {
-            if cap == "ALL" {
-                return Err(refuse(
-                    format!(".cap_add entry {cap:?}"),
-                    "is every capability: grant privileged instead",
-                ));
-            }
-            if !caps::CAPABILITIES.contains(&cap.as_str()) {
-                return Err(refuse(
-                    format!(".cap_add entry {cap:?}"),
-                    "is not a capability name (upper case, without CAP_, e.g. NET_ADMIN)",
-                ));
-            }
-        }
-        for group in &g.group_add {
-            let ok = !group.is_empty()
-                && group.len() <= 32
-                && !group.starts_with('-')
-                && group
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'.' | b'-'));
-            if !ok {
-                return Err(refuse(
-                    format!(".group_add entry {group:?}"),
-                    "must be a group name or id: 1 to 32 of [A-Za-z0-9_.-], not starting with `-`",
-                ));
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for device in &g.devices {
-            let field = format!(".devices entry {device:?}");
-            if device.starts_with('/') {
-                return Err(refuse(
-                    field,
-                    "is a host path: a host device node is a bind.profiles.<name>.devices entry \
-                     granted in bind.grants",
-                ));
-            }
-            if !is_cdi_name(device) {
-                return Err(refuse(
-                    field,
-                    "must be an exact CDI device name vendor.com/class=name (e.g. nvidia.com/gpu=0), \
-                     at most 255 bytes, no wildcard",
-                ));
-            }
-            if !seen.insert(device) {
-                return Err(refuse(field, "is listed twice"));
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for volume in &g.volumes {
-            let field = format!(".volumes entry {volume:?}");
-            if !crate::proto::types::is_docker_object_name(volume) {
-                return Err(refuse(
-                    field,
-                    "must be a docker volume name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
-                     letter or digit, no wildcard",
-                ));
-            }
-            if !seen.insert(volume) {
-                return Err(refuse(field, "is listed twice"));
-            }
-        }
-        let mut seen = BTreeSet::new();
-        for network in &g.networks {
-            let field = format!(".networks entry {network:?}");
-            if !crate::proto::types::is_docker_object_name(network) {
-                return Err(refuse(
-                    field,
-                    "must be a docker network name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
-                     letter or digit, no wildcard",
-                ));
-            }
-            if !seen.insert(network) {
-                return Err(refuse(field, "is listed twice"));
-            }
-        }
-        grants.insert((project.clone(), service.clone()), g.clone());
-    }
-    let mut networks = BTreeSet::new();
-    for network in &compose.networks {
-        let refuse = |rule| PolicyError::ComposeNetwork {
-            entry: network.clone(),
-            rule,
-        };
-        if !crate::proto::types::is_docker_object_name(network) {
-            return Err(refuse(
-                "must be a docker network name: 1 to 255 of [A-Za-z0-9_.-], starting with a \
-                 letter or digit, no wildcard",
-            ));
-        }
-        match network.as_str() {
-            "host" => {
-                return Err(refuse(
-                    "is host networking, not an attachment: grant capability host_network \
-                     to the one service instead",
-                ));
-            }
-            "none" => return Err(refuse("is no networking, which needs no allowance")),
-            "default" => {
-                return Err(refuse(
-                    "is a compose network key, not a docker name: a project's own default \
-                     network is <project>_default and needs no allowance",
-                ));
-            }
-            _ => {}
-        }
-        if !networks.insert(network.clone()) {
-            return Err(refuse("is listed twice"));
-        }
-    }
-    Ok(Compose {
-        grants,
-        pull_budget,
-        networks,
-    })
-}
-
-/// The longest CDI device name a grant may list.
-const CDI_NAME_MAX: usize = 255;
-
-/// Whether `s` is a fully qualified CDI device name, `vendor/class=name`:
-/// the vendor of `[A-Za-z0-9_.-]` and the class of `[A-Za-z0-9_-]`, each
-/// starting with a letter; the name of `[A-Za-z0-9_.:-]`, starting with a
-/// letter or digit; each ending with a letter or digit. No wildcard is
-/// representable.
-fn is_cdi_name(s: &str) -> bool {
-    fn part(p: &str, extra: &[u8], first_letter: bool) -> bool {
-        let b = p.as_bytes();
-        let (Some(&first), Some(&last)) = (b.first(), b.last()) else {
-            return false;
-        };
-        (if first_letter {
-            first.is_ascii_alphabetic()
-        } else {
-            first.is_ascii_alphanumeric()
-        }) && last.is_ascii_alphanumeric()
-            && b.iter()
-                .all(|c| c.is_ascii_alphanumeric() || extra.contains(c))
-    }
-    let Some((vendor, rest)) = s.split_once('/') else {
-        return false;
-    };
-    let Some((class, name)) = rest.split_once('=') else {
-        return false;
-    };
-    s.len() <= CDI_NAME_MAX
-        && part(vendor, b"_.-", true)
-        && part(class, b"_-", true)
-        && part(name, b"_.:-", false)
+    Ok(Compose { pull_budget })
 }
 
 /// A validated policy.
@@ -672,7 +388,6 @@ pub struct Policy {
     path_rules: RuleSet,
     dataset_rules: RuleSet,
     redact: Vec<(Pattern, RedactRule)>,
-    bind: Bind,
     compose: Compose,
     update: Option<Update>,
     sanoid: Option<Sanoid>,
@@ -739,7 +454,6 @@ impl Policy {
         // fs: the guard grammar, allow entries beneath a root.
         let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
 
-        let bind = validate_bind(&file.bind)?;
         let compose = validate_compose(&file.compose)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
         let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
@@ -764,7 +478,6 @@ impl Policy {
             path_rules,
             dataset_rules,
             redact,
-            bind,
             compose,
             update,
             sanoid,
@@ -803,10 +516,6 @@ impl Policy {
         self.file.peer_uid
     }
 
-    pub fn exec_into_privileged(&self) -> bool {
-        self.file.exec_into_privileged
-    }
-
     pub fn roots(&self) -> &BTreeMap<RootName, Root> {
         &self.roots
     }
@@ -831,11 +540,25 @@ impl Policy {
         &self.redact
     }
 
-    pub fn bind(&self) -> &Bind {
-        &self.bind
+    /// Whether an `fs.redact` rule covers `abs`: a file the controller serves
+    /// masked, never as it is.
+    /// Matched as the controller matches it
+    /// (`PathGuard::redaction_for`), case-insensitively, and so for a path
+    /// inside a snapshot directory also on each live path it may be a copy
+    /// of ([`crate::floor::snapshot_live_paths`]).
+    pub fn redacts(&self, abs: &NormPath) -> bool {
+        let covers = |p: &NormPath| {
+            self.redact.iter().any(|(pattern, _)| {
+                pattern.matches(
+                    crate::guard::Target::Path(p),
+                    crate::guard::CaseFold::Insensitive,
+                )
+            })
+        };
+        covers(abs) || crate::floor::snapshot_live_paths(abs).iter().any(covers)
     }
 
-    /// The `compose` section's grants (§10.10).
+    /// The `compose` section: the pull budget.
     pub fn compose(&self) -> &Compose {
         &self.compose
     }
@@ -952,147 +675,6 @@ fn pattern_under(pattern: &Pattern, root: &NormPath) -> bool {
         .all(|(s, c)| matches!(s, Segment::Literal(l) if l == c))
 }
 
-fn validate_bind(bind: &BindSection) -> Result<Bind, PolicyError> {
-    let mut allow = Vec::new();
-    for entry in &bind.allow {
-        let path = normalized_abs(entry).map_err(|rule| PolicyError::BindAllow {
-            entry: entry.clone(),
-            rule,
-        })?;
-        if let Some(forbidden) = forbidden_root(&path) {
-            return Err(PolicyError::BindAllowForbidden {
-                entry: entry.clone(),
-                forbidden,
-            });
-        }
-        allow.push(path);
-    }
-
-    let mut profiles = BTreeMap::new();
-    for (name, profile) in &bind.profiles {
-        let parse = |field: &'static str, entries: &[String]| {
-            entries
-                .iter()
-                .map(|e| {
-                    HostPathEntry::parse(e).map_err(|rule| PolicyError::HostPath {
-                        profile: name.clone(),
-                        field,
-                        entry: e.clone(),
-                        rule,
-                    })
-                })
-                .collect::<Result<Vec<_>, _>>()
-        };
-        let devices = parse("devices", &profile.devices)?;
-        let dev = NormPath::parse("/dev").expect("valid");
-        for (entry, raw) in devices.iter().zip(&profile.devices) {
-            if !is_at_or_beneath(entry.path(), &dev)
-                || entry.path().depth() == 1 && matches!(entry, HostPathEntry::Exact(_))
-            {
-                return Err(PolicyError::HostPath {
-                    profile: name.clone(),
-                    field: "devices",
-                    entry: raw.clone(),
-                    rule: "must be under /dev",
-                });
-            }
-        }
-        let sources = parse("sources", &profile.sources)?;
-        if profile.docker_state {
-            let refuse = |rule| PolicyError::DockerState {
-                name: name.clone(),
-                rule,
-            };
-            if !profile.read_only {
-                return Err(refuse("must also set read_only = true"));
-            }
-            if !devices.is_empty() {
-                return Err(refuse("may not have devices"));
-            }
-            if profile.contains_secrets {
-                return Err(refuse("may not also set contains_secrets"));
-            }
-            if !sources.iter().all(|e| is_docker_state_path(e.path())) {
-                return Err(refuse(
-                    "sources must each lie beneath .../docker/system/image or .../docker/system/containers",
-                ));
-            }
-        }
-        profiles.insert(
-            name.clone(),
-            Profile {
-                devices,
-                sources,
-                read_only: profile.read_only,
-                contains_secrets: profile.contains_secrets,
-                docker_state: profile.docker_state,
-            },
-        );
-    }
-
-    for name in &bind.global_profiles {
-        let Some(p) = profiles.get(name) else {
-            return Err(PolicyError::UndefinedProfile {
-                location: "global_profiles".to_string(),
-                name: name.clone(),
-            });
-        };
-        if p.contains_secrets {
-            return Err(PolicyError::ContainsSecrets {
-                name: name.clone(),
-                rule: "may not be in global_profiles",
-            });
-        }
-        if p.docker_state {
-            return Err(PolicyError::DockerState {
-                name: name.clone(),
-                rule: "may not be in global_profiles",
-            });
-        }
-    }
-    for (key, names) in &bind.grants {
-        for name in names {
-            let Some(p) = profiles.get(name) else {
-                return Err(PolicyError::UndefinedProfile {
-                    location: format!("grants[{key:?}]"),
-                    name: name.clone(),
-                });
-            };
-            if p.contains_secrets && matches!(key, GrantKey::Project(_)) {
-                return Err(PolicyError::ContainsSecrets {
-                    name: name.clone(),
-                    rule: "may be granted only to a project/service key",
-                });
-            }
-            if p.docker_state && matches!(key, GrantKey::Project(_)) {
-                return Err(PolicyError::DockerState {
-                    name: name.clone(),
-                    rule: "may be granted only to a project/service key",
-                });
-            }
-        }
-    }
-
-    let mut classes = Vec::new();
-    for name in &bind.classes {
-        classes.push(
-            BindClass::parse(name)
-                .ok_or_else(|| PolicyError::UnknownClass { name: name.clone() })?,
-        );
-    }
-    classes.sort();
-    classes.dedup();
-
-    Ok(Bind {
-        allow,
-        global_profiles: bind.global_profiles.clone(),
-        profiles,
-        grants: bind.grants.clone(),
-        classes,
-        write_proxies: bind.write_proxies.clone(),
-    })
-}
-
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
@@ -1123,7 +705,6 @@ pub(crate) mod tests {
     fn a_minimal_policy_validates() {
         let p = policy(base()).unwrap();
         assert_eq!(p.peer_uid(), 991);
-        assert!(p.exec_into_privileged());
         let docker = p.root(&RootName::parse("docker").unwrap()).unwrap();
         assert_eq!(docker.path.to_string(), "/pool1/docker");
         assert!(docker.projects);
@@ -1337,7 +918,19 @@ pub(crate) mod tests {
         ));
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "/pool1/docker/*/config.xml"}]);
-        assert_eq!(policy(v).unwrap().redact().len(), 1);
+        let p = policy(v).unwrap();
+        assert_eq!(p.redact().len(), 1);
+        // `redacts` matches as the controller does: the file exactly, any case.
+        let at = |s: &str| p.redacts(&NormPath::parse(s).unwrap());
+        assert!(at("/pool1/docker/app/config.xml"));
+        assert!(at("/pool1/docker/app/CONFIG.XML"));
+        assert!(!at("/pool1/docker/app/other.xml"));
+        assert!(!at("/pool1/docker/app/config.xml/x"));
+        // A snapshot's copy is redacted as its live file, above the root too.
+        assert!(at("/pool1/docker/.zfs/snapshot/s/app/config.xml"));
+        assert!(at("/.zfs/snapshot/s/pool1/docker/app/config.xml"));
+        assert!(at("/pool1/.snapshots/3/snapshot/docker/app/config.xml"));
+        assert!(!at("/.zfs/snapshot/s/pool1/docker/app/other.xml"));
         let mut v = base();
         v["fs"]["redact"] = serde_json::json!([{"path": "relative"}]);
         assert!(matches!(
@@ -1359,150 +952,42 @@ pub(crate) mod tests {
         );
     }
 
-    fn with_bind(bind: serde_json::Value) -> Result<Policy, PolicyError> {
-        let mut v = base();
-        v["bind"] = bind;
-        policy(v)
-    }
-
+    /// The retired keys are unknown keys: a file that sets one does not
+    /// parse, whatever the key holds.
     #[test]
-    fn bind_section_validates() {
-        let p = with_bind(serde_json::json!({
-            "allow": ["/pool1", "/pool3"],
-            "global_profiles": ["hw-transcode"],
-            "profiles": {
-                "hw-transcode": {"devices": ["/dev/dri", "/dev/kfd/**"]},
-                "host-metrics": {"sources": ["/", "/proc", "/sys/**", "/var/lib/docker"], "read_only": true}
-            },
-            "grants": {"monitoring": ["host-metrics"], "scrutiny/scrutiny": ["hw-transcode"]}
-        }))
-        .unwrap();
-        let b = p.bind();
-        assert_eq!(b.allow.len(), 2);
-        let metrics = &b.profiles[&ProfileName::parse("host-metrics").unwrap()];
-        assert!(metrics.read_only);
-        assert!(metrics.sources[0].matches(&NormPath::parse("/").unwrap()));
-        assert!(!metrics.sources[0].matches(&NormPath::parse("/x").unwrap()));
-        assert!(metrics.sources[2].matches(&NormPath::parse("/sys/class").unwrap()));
-        assert!(metrics.sources[2].matches(&NormPath::parse("/sys").unwrap()));
-        assert!(!metrics.sources[1].matches(&NormPath::parse("/proc/1").unwrap()));
-        assert_eq!(b.grants.len(), 2);
-    }
-
-    #[test]
-    fn contains_secrets_profiles() {
-        let backup = |read_only: bool| {
-            serde_json::json!({
-                "sources": ["/pool1", "/pool4", "/pool3"],
-                "read_only": read_only,
-                "contains_secrets": true
-            })
-        };
-        let p = with_bind(serde_json::json!({
-            "profiles": {"backup": backup(true)},
-            "grants": {"kopia/kopia": ["backup"]}
-        }))
-        .unwrap();
-        assert!(p.bind().profiles[&ProfileName::parse("backup").unwrap()].contains_secrets);
-        // Read-write is accepted, granted to a project/service.
-        let p = with_bind(serde_json::json!({
-            "profiles": {"backup": backup(false)},
-            "grants": {"kopia/kopia": ["backup"]}
-        }))
-        .unwrap();
-        let rw = &p.bind().profiles[&ProfileName::parse("backup").unwrap()];
-        assert!(rw.contains_secrets && !rw.read_only);
-        // So is one that omits read_only.
-        let p = with_bind(serde_json::json!({
-            "profiles": {"backup": {"sources": ["/pool1"], "contains_secrets": true}},
-            "grants": {"kopia/kopia": ["backup"]}
-        }))
-        .unwrap();
-        assert!(!p.bind().profiles[&ProfileName::parse("backup").unwrap()].read_only);
-        let refused = [
-            // Global, read-only or not.
-            serde_json::json!({
-                "global_profiles": ["backup"],
-                "profiles": {"backup": backup(false)}
-            }),
-            // Granted to a bare project, read-only or not.
-            serde_json::json!({
-                "profiles": {"backup": backup(false)},
-                "grants": {"kopia": ["backup"]}
-            }),
-            // Global.
-            serde_json::json!({
-                "global_profiles": ["backup"],
-                "profiles": {"backup": backup(true)}
-            }),
-            // Granted to a bare project.
-            serde_json::json!({
-                "profiles": {"backup": backup(true)},
-                "grants": {"kopia": ["backup"]}
-            }),
-        ];
-        for b in refused {
-            let e = with_bind(b.clone()).unwrap_err();
-            assert!(
-                matches!(e, PolicyError::ContainsSecrets { .. }),
-                "{b}: {e:?}"
-            );
+    fn retired_keys_do_not_parse() {
+        for (key, value) in [
+            ("exec_into_privileged", serde_json::json!(false)),
+            ("bind", serde_json::json!({"allow": ["/pool1/media"]})),
+        ] {
+            let mut v = base();
+            v[key] = value;
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{key}");
+        }
+        for compose in [
+            serde_json::json!({"grants": {"app/web": {"privileged": true}}}),
+            serde_json::json!({"networks": ["net-traefik"], "pull_budget_secs": 60}),
+        ] {
+            let mut v = base();
+            v["compose"] = compose;
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err());
         }
     }
 
+    /// A key that never existed still fails the load.
     #[test]
-    fn bind_refusals() {
-        let e = with_bind(serde_json::json!({"global_profiles": ["nope"]})).unwrap_err();
-        assert!(matches!(e, PolicyError::UndefinedProfile { .. }), "{e:?}");
-        let e = with_bind(serde_json::json!({"grants": {"app": ["nope"]}})).unwrap_err();
-        assert!(matches!(e, PolicyError::UndefinedProfile { .. }), "{e:?}");
-        let e = with_bind(serde_json::json!({"allow": ["/etc"]})).unwrap_err();
-        assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
-        let e = with_bind(serde_json::json!({"allow": ["/"]})).unwrap_err();
-        assert!(matches!(e, PolicyError::BindAllowForbidden { .. }), "{e:?}");
-        let e = with_bind(serde_json::json!({"allow": ["pool1"]})).unwrap_err();
-        assert!(matches!(e, PolicyError::BindAllow { .. }), "{e:?}");
-        let e =
-            with_bind(serde_json::json!({"profiles": {"p": {"devices": ["/sys/x"]}}})).unwrap_err();
-        assert!(
-            matches!(
-                e,
-                PolicyError::HostPath {
-                    field: "devices",
-                    ..
-                }
-            ),
-            "{e:?}"
-        );
-        let e =
-            with_bind(serde_json::json!({"profiles": {"p": {"devices": ["/dev"]}}})).unwrap_err();
-        assert!(
-            matches!(
-                e,
-                PolicyError::HostPath {
-                    field: "devices",
-                    ..
-                }
-            ),
-            "{e:?}"
-        );
-        let e = with_bind(serde_json::json!({"profiles": {"p": {"sources": ["x"]}}})).unwrap_err();
-        assert!(
-            matches!(
-                e,
-                PolicyError::HostPath {
-                    field: "sources",
-                    ..
-                }
-            ),
-            "{e:?}"
-        );
-        let bad_key: Result<PolicyFile, _> = serde_json::from_value({
+    fn a_still_unknown_key_fails_the_load() {
+        for (key, value) in [
+            ("binds", serde_json::json!({})),
+            ("exec_privileged", serde_json::json!(true)),
+        ] {
             let mut v = base();
-            v["bind"] = serde_json::json!({"grants": {"A/b": []}});
-            v
-        });
-        assert!(bad_key.is_err());
+            v[key] = value;
+            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{key}");
+        }
+        let mut v = base();
+        v["compose"] = serde_json::json!({"grant": {}});
+        assert!(serde_json::from_value::<PolicyFile>(v).is_err());
     }
 
     #[test]
@@ -1527,338 +1012,6 @@ pub(crate) mod tests {
             "/pool1/media",
         ] {
             assert!(!is_docker_state_path(&p(no)), "{no}");
-        }
-    }
-
-    #[test]
-    fn docker_state_profiles() {
-        let state = |extra: serde_json::Value| {
-            let mut p = serde_json::json!({
-                "sources": ["/pool1/docker/system/image/**", "/pool1/docker/system/containers"],
-                "read_only": true,
-                "docker_state": true
-            });
-            for (k, v) in extra.as_object().unwrap() {
-                p[k] = v.clone();
-            }
-            p
-        };
-        let p = with_bind(serde_json::json!({
-            "profiles": {"cadvisor": state(serde_json::json!({}))},
-            "grants": {"monitoring/cadvisor": ["cadvisor"]}
-        }))
-        .unwrap();
-        assert!(p.bind().profiles[&ProfileName::parse("cadvisor").unwrap()].docker_state);
-        let refused = [
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"read_only": false}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "read_only",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"devices": ["/dev/dri"]}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "devices",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"contains_secrets": true}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "contains_secrets",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/pool1/docker/system/volumes/x"]}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "beneath",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/pool1/docker/system/**"]}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "beneath",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({"sources": ["/proc"]}))},
-                                   "grants": {"m/c": ["s"]}}),
-                "beneath",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({}))},
-                                   "global_profiles": ["s"]}),
-                "global_profiles",
-            ),
-            (
-                serde_json::json!({"profiles": {"s": state(serde_json::json!({}))},
-                                   "grants": {"m": ["s"]}}),
-                "project/service",
-            ),
-        ];
-        for (b, why) in refused {
-            let e = with_bind(b.clone()).unwrap_err();
-            assert!(
-                matches!(&e, PolicyError::DockerState { rule, .. } if rule.contains(why)),
-                "{b}: {e:?}"
-            );
-        }
-        // Unset, the field is not serialized.
-        let v = serde_json::to_value(
-            &with_bind(serde_json::json!({"profiles": {"p": {"sources": ["/x"]}}}))
-                .unwrap()
-                .file()
-                .bind,
-        )
-        .unwrap();
-        assert!(v["profiles"]["p"].get("docker_state").is_none());
-    }
-
-    #[test]
-    fn classes_and_write_proxies() {
-        let p = with_bind(serde_json::json!({
-            "classes": ["host-metrics", "gpu", "gpu"],
-            "write_proxies": ["portainer/socket-proxy", "traefik"]
-        }))
-        .unwrap();
-        let b = p.bind();
-        assert_eq!(b.classes, [BindClass::Gpu, BindClass::HostMetrics]);
-        let proj = |s| ProjectName::parse(s).unwrap();
-        let svc = |s| ServiceName::parse(s).unwrap();
-        assert!(b.write_proxy_allowed(&proj("portainer"), &svc("socket-proxy")));
-        assert!(!b.write_proxy_allowed(&proj("portainer"), &svc("agent")));
-        assert!(b.write_proxy_allowed(&proj("traefik"), &svc("anything")));
-        assert!(!b.write_proxy_allowed(&proj("other"), &svc("socket-proxy")));
-
-        for bad in ["docker-socket", "GPU", "", "raw-disk"] {
-            let e = with_bind(serde_json::json!({"classes": [bad]})).unwrap_err();
-            assert_eq!(
-                e,
-                PolicyError::UnknownClass {
-                    name: bad.to_string()
-                }
-            );
-        }
-        for bad in ["A/b", "a/b/c", "a/", ""] {
-            let mut v = base();
-            v["bind"] = serde_json::json!({"write_proxies": [bad]});
-            assert!(
-                serde_json::from_value::<PolicyFile>(v).is_err(),
-                "write_proxies {bad:?}"
-            );
-        }
-        // Unused, the fields are not serialized: the wire shape is unchanged.
-        let v = serde_json::to_value(&policy(base()).unwrap().file().bind).unwrap();
-        assert!(v.get("classes").is_none() && v.get("write_proxies").is_none());
-    }
-
-    fn with_compose(compose: serde_json::Value) -> Result<Policy, PolicyError> {
-        let mut v = base();
-        v["compose"] = compose;
-        policy(v)
-    }
-
-    #[test]
-    fn compose_grants() {
-        let p = with_compose(serde_json::json!({"grants": {
-            "media-curator/whisper": {
-                "image": "ghcr.io/x/whisper@sha256:00",
-                "gpu": true,
-                "group_add": ["video", "44"],
-                "volumes": ["media-library", "models_cache"]
-            },
-            "net/vpn": {"cap_add": ["NET_ADMIN"], "host_network": true}
-        }}))
-        .unwrap();
-        let proj = |s| ProjectName::parse(s).unwrap();
-        let svc = |s| ServiceName::parse(s).unwrap();
-        let c = p.compose();
-        let w = c.grant(&proj("media-curator"), &svc("whisper")).unwrap();
-        assert!(w.gpu && !w.privileged && w.cap_add.is_empty());
-        assert_eq!(w.group_add, ["video", "44"]);
-        assert_eq!(w.volumes, ["media-library", "models_cache"]);
-        assert_eq!(
-            c.grant(&proj("net"), &svc("vpn")).unwrap().cap_add,
-            ["NET_ADMIN"]
-        );
-        assert!(w.devices.is_empty());
-        let p = with_compose(serde_json::json!({"grants": {"box/app": {"devices": [
-            "nvidia.com/gpu=0",
-            "nvidia.com/gpu=GPU-8f6c1a2b-0d1e",
-            "amd.com/gpu=all",
-            "vendor.example/class_a=dev:1.2"
-        ]}}}))
-        .unwrap();
-        assert_eq!(
-            p.compose()
-                .grant(&proj("box"), &svc("app"))
-                .unwrap()
-                .devices
-                .len(),
-            4
-        );
-        assert!(c.grant(&proj("media-curator"), &svc("api")).is_none());
-        assert!(c.grant(&proj("other"), &svc("whisper")).is_none());
-        // Absent, the section is empty and not serialized.
-        let p = policy(base()).unwrap();
-        assert_eq!(p.compose(), &Compose::default());
-        let v = serde_json::to_value(p.file()).unwrap();
-        assert!(v.get("compose").is_none());
-
-        let refused = [
-            // A bare project.
-            (serde_json::json!({"media-curator": {"gpu": true}}), ""),
-            (
-                serde_json::json!({"a/b": {"cap_add": ["ALL"]}}),
-                ".cap_add entry \"ALL\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"cap_add": ["CAP_NET_ADMIN"]}}),
-                ".cap_add entry \"CAP_NET_ADMIN\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"cap_add": ["net_admin"]}}),
-                ".cap_add entry \"net_admin\"",
-            ),
-            (serde_json::json!({"a/b": {"image": ""}}), ".image"),
-            (serde_json::json!({"a/b": {"image": "x:$TAG"}}), ".image"),
-            (serde_json::json!({"a/b": {"image": "x y"}}), ".image"),
-            (
-                serde_json::json!({"a/b": {"group_add": ["-x"]}}),
-                ".group_add entry \"-x\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"volumes": ["shared*"]}}),
-                ".volumes entry \"shared*\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"volumes": ["-v"]}}),
-                ".volumes entry \"-v\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"volumes": ["media", "media"]}}),
-                ".volumes entry \"media\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"networks": ["lan*"]}}),
-                ".networks entry \"lan*\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"networks": ["lan", "lan"]}}),
-                ".networks entry \"lan\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"group_add": ["a b"]}}),
-                ".group_add entry \"a b\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["/dev/dri/renderD128"]}}),
-                ".devices entry \"/dev/dri/renderD128\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=*"]}}),
-                ".devices entry \"nvidia.com/gpu=*\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/*=0"]}}),
-                ".devices entry \"nvidia.com/*=0\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu"]}}),
-                ".devices entry \"nvidia.com/gpu\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["gpu=0"]}}),
-                ".devices entry \"gpu=0\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["cdi:nvidia.com/gpu=0"]}}),
-                ".devices entry \"cdi:nvidia.com/gpu=0\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu="]}}),
-                ".devices entry \"nvidia.com/gpu=\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=0,1"]}}),
-                ".devices entry \"nvidia.com/gpu=0,1\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": ["nvidia.com/gpu=0", "nvidia.com/gpu=0"]}}),
-                ".devices entry \"nvidia.com/gpu=0\"",
-            ),
-            (
-                serde_json::json!({"a/b": {"devices": [""]}}),
-                ".devices entry \"\"",
-            ),
-        ];
-        for (grants, want) in refused {
-            let e = with_compose(serde_json::json!({"grants": grants})).unwrap_err();
-            assert!(
-                matches!(&e, PolicyError::ComposeGrant { field, .. } if field == want),
-                "{grants}: {e:?}"
-            );
-        }
-        // No wildcard or global key parses, and no unknown allowance.
-        for bad in [
-            serde_json::json!({"grants": {"*/x": {}}}),
-            serde_json::json!({"grants": {"a/*": {}}}),
-            serde_json::json!({"grants": {"*": {}}}),
-            serde_json::json!({"grants": {"": {}}}),
-            serde_json::json!({"global": {"privileged": true}}),
-            serde_json::json!({"grants": {"a/b": {"everything": true}}}),
-        ] {
-            let mut v = base();
-            v["compose"] = bad.clone();
-            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
-        }
-    }
-
-    #[test]
-    fn the_node_network_list() {
-        // Absent: empty, and nothing serialized.
-        let p = policy(base()).unwrap();
-        assert!(p.compose().networks().is_empty());
-        let v = serde_json::to_value(p.file()).unwrap();
-        assert!(v.get("compose").is_none());
-        // A list alone is a section: it is kept and serialized.
-        let p = with_compose(
-            serde_json::json!({"networks": ["net-traefik", "net-internet", "bridge"]}),
-        )
-        .unwrap();
-        let got: Vec<&str> = p.compose().networks().iter().map(String::as_str).collect();
-        assert_eq!(got, ["bridge", "net-internet", "net-traefik"]);
-        let v = serde_json::to_value(p.file()).unwrap();
-        assert_eq!(
-            v["compose"]["networks"],
-            serde_json::json!(["net-traefik", "net-internet", "bridge"])
-        );
-        // A bad name, a duplicate and the reserved names fail the load.
-        for (bad, why) in [
-            ("net*", "docker network name"),
-            ("-net", "docker network name"),
-            ("", "docker network name"),
-            ("a b", "docker network name"),
-            ("host", "host_network"),
-            ("none", "no networking"),
-            ("default", "<project>_default"),
-        ] {
-            let e = with_compose(serde_json::json!({"networks": [bad]})).unwrap_err();
-            assert!(
-                matches!(&e, PolicyError::ComposeNetwork { entry, rule } if entry == bad && rule.contains(why)),
-                "{bad}: {e:?}"
-            );
-            assert!(e.to_string().starts_with("compose.networks entry"), "{e}");
-        }
-        let e = with_compose(serde_json::json!({"networks": ["lan", "wan", "lan"]})).unwrap_err();
-        assert!(
-            matches!(&e, PolicyError::ComposeNetwork { entry, rule } if entry == "lan" && *rule == "is listed twice"),
-            "{e:?}"
-        );
-        // Not a list of names.
-        for bad in [
-            serde_json::json!("lan"),
-            serde_json::json!([1]),
-            serde_json::json!({"lan": true}),
-        ] {
-            let mut v = base();
-            v["compose"] = serde_json::json!({"networks": bad});
-            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
         }
     }
 
@@ -1900,15 +1053,12 @@ pub(crate) mod tests {
             v["compose"] = serde_json::json!({"pull_budget_secs": bad});
             assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
         }
-        // The budget travels with the grants through `meta.policy_get`.
-        let p = with_compose(serde_json::json!({
-            "pull_budget_secs": 60,
-            "grants": {"net/vpn": {"host_network": true}}
-        }))
-        .unwrap();
-        let v = serde_json::to_value(p.file()).unwrap();
-        assert_eq!(v["compose"]["pull_budget_secs"], 60);
-        assert!(v["compose"]["grants"]["net/vpn"].is_object());
+    }
+
+    fn with_compose(compose: serde_json::Value) -> Result<Policy, PolicyError> {
+        let mut v = base();
+        v["compose"] = compose;
+        policy(v)
     }
 
     #[test]
@@ -2071,10 +1221,8 @@ pub(crate) mod tests {
         let get = crate::proto::ops::PolicyGetResult {
             digest: "sha256:00".into(),
             peer_uid: p.peer_uid(),
-            exec_into_privileged: p.exec_into_privileged(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            bind: p.file().bind.clone(),
             compose: p.file().compose.clone(),
         };
         let file = get.to_file();
@@ -2124,10 +1272,8 @@ pub(crate) mod tests {
         let get = crate::proto::ops::PolicyGetResult {
             digest: "sha256:00".into(),
             peer_uid: p.peer_uid(),
-            exec_into_privileged: p.exec_into_privileged(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            bind: p.file().bind.clone(),
             compose: p.file().compose.clone(),
         };
         assert!(get.to_file().sanoid.is_none());
@@ -2179,10 +1325,8 @@ pub(crate) mod tests {
         let get = crate::proto::ops::PolicyGetResult {
             digest: "sha256:00".into(),
             peer_uid: p.peer_uid(),
-            exec_into_privileged: p.exec_into_privileged(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            bind: p.file().bind.clone(),
             compose: p.file().compose.clone(),
         };
         assert!(get.to_file().snapshots.is_none());

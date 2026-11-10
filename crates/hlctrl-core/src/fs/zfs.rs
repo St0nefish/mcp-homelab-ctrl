@@ -6,6 +6,8 @@
 //! impl) and destroy in `fs::destroy`, and both reach the node through
 //! [`ZfsManager::client`], the node's helper.
 
+use crate::caller::CallerRole;
+use hlctrl_priv::proto::role::Role;
 use std::sync::Arc;
 
 use crate::fs::guard::PathGuard;
@@ -27,6 +29,8 @@ pub struct ZfsManager {
     guard: PathGuard,
     /// Who a destroy's `lock.session` is held for, as `lock.status` shows it.
     lock_holder: Holder,
+    /// Who this manager's mutations are made for.
+    caller: CallerRole,
 }
 
 impl ZfsManager {
@@ -34,11 +38,13 @@ impl ZfsManager {
         runner: Arc<dyn SshRunner>,
         host: impl Into<String>,
         user: impl Into<String>,
+        caller: CallerRole,
     ) -> Self {
         Self {
             runner,
             host: host.into(),
             user: user.into(),
+            caller,
             observer: None,
             guard: PathGuard::new(),
             lock_holder: Holder {
@@ -89,6 +95,14 @@ impl ZfsManager {
         &self.guard
     }
 
+    /// Whether an `fs.allow_datasets` entry of this node covers `dataset`
+    /// ([`PathGuard::lists`]). An admin's mutation of a dataset no entry
+    /// covers is admitted by the helper and asks approval at the server
+    /// (`write_unlisted_dataset`, or the tool's `always`).
+    pub fn lists_dataset(&self, dataset: &crate::fs::path::DatasetName) -> bool {
+        self.guard.lists(crate::fs::guard::Target::Dataset(dataset))
+    }
+
     /// The client for this manager's node helper: the route every read in
     /// `fs::zfs_extras` and every step of `fs::destroy` takes.
     pub(crate) fn client(&self) -> PrivClient {
@@ -98,6 +112,17 @@ impl ZfsManager {
     /// The SSH host of this manager's node, for messages.
     pub(crate) fn host(&self) -> &str {
         &self.host
+    }
+
+    /// The wire role of this manager's mutations: no dataset lies in a
+    /// project, so a tenant is confined to none.
+    /// The kind of caller this manager's mutations are made for.
+    pub(crate) fn caller_kind(&self) -> hlctrl_priv::proto::role::CallerKind {
+        self.caller.kind()
+    }
+
+    pub(crate) fn role(&self) -> Role {
+        self.caller.role_outside_projects()
     }
 
     /// Who a destroy's `lock.session` is held for.
@@ -128,7 +153,12 @@ mod tests {
 
     #[test]
     fn manager_has_no_observer_by_default() {
-        let m = ZfsManager::new(Arc::new(MockSshRunner::new(vec![])), "host", "deploy");
+        let m = ZfsManager::new(
+            Arc::new(MockSshRunner::new(vec![])),
+            "host",
+            "deploy",
+            crate::caller::CallerRole::Admin,
+        );
         assert!(
             m.observer.is_none(),
             "a freshly constructed manager must narrate to nobody"

@@ -101,7 +101,7 @@ pub enum EnvExtra {
 }
 
 impl EnvExtra {
-    fn pair(self) -> (&'static str, &'static str) {
+    pub(crate) fn pair(self) -> (&'static str, &'static str) {
         match self {
             EnvExtra::DockerCliHintsOff => ("DOCKER_CLI_HINTS", "false"),
         }

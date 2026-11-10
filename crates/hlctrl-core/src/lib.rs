@@ -19,7 +19,10 @@ pub mod stream_lines;
 pub mod test_nodes;
 
 // Wave 3 — feature modules
+pub mod approval_gate;
+pub mod caller;
 pub mod changelog;
+pub mod compose_baseline;
 pub mod compose_read;
 pub mod discovery;
 pub mod files;
@@ -28,11 +31,14 @@ pub mod helper_update;
 pub mod hints;
 pub mod infra_issue;
 pub mod inspect;
+pub mod lifecycle;
 pub mod logs;
 pub mod loki;
 pub mod node_ops;
 pub mod op_target;
 pub mod resolver;
+pub mod self_network;
+pub mod standards;
 pub mod usage;
 
 pub use error::{HlError, Result, SshError};

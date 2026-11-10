@@ -3,16 +3,24 @@
 //!
 //! - [`project`] — the enumeration project names resolve against (§10.1).
 //! - [`extract`] — host paths from the rendered config and the raw YAML.
+//! - [`interp`] — the variables in raw paths, resolved from the project's
+//!   env files as compose resolves them.
 //! - [`hostfs`] — walking a host path from `/` without following an
 //!   untrusted symlink.
-//! - [`bind`] — the bind check (§10.3), one function for `compose.run`,
-//!   `compose.config` and `hlctrl policy audit`.
+//! - [`bind`] — the bind check (§10.3), one function for `compose.run` and
+//!   `compose.config`.
 //! - [`proxy`] — the service-level half of recognizing a vetted
 //!   docker-socket proxy.
 //! - [`content`] — the compose content check (§10.10): container
-//!   capabilities a service sets, against the node's `compose.grants`.
+//!   capabilities a service sets.
+//! - [`judge`] — what the checks find ([`judge::Findings`]), apart from
+//!   what any caller is allowed.
+//! - [`decide`] — the verdicts on those findings for the caller: the
+//!   compiled-in admin and tenant rules ([`decide::decide`]).
 //! - [`keys`] — the rendered keys the checks judge or know to be harmless;
 //!   any other is refused (`unjudged_key`).
+//! - [`standards`] — the sources `compose.config` reports for the
+//!   controller's compose standards checks: the raw files and the render.
 //!
 //! Every compose invocation, whatever the verb, is preceded by
 //! [`precheck`]: compose runs as root and opens `.env`, every `-f` file,
@@ -23,14 +31,18 @@
 
 pub mod bind;
 pub mod content;
+pub mod decide;
 pub mod extract;
 pub mod hlctrl;
 pub mod hostfs;
 pub mod image;
+pub mod interp;
+pub mod judge;
 pub mod keys;
 pub mod project;
 pub mod proxy;
 pub mod redact;
+pub mod standards;
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::os::fd::{AsFd, OwnedFd};
@@ -38,6 +50,7 @@ use std::path::Path;
 
 use rustix::fs::{AtFlags, Mode, OFlags};
 
+use crate::baseline::Baseline;
 use crate::docker::{
     self,
     args::{ComposeFileArg, ProfileName},
@@ -47,13 +60,16 @@ use crate::exec::{Cmd, ResolvedProgram};
 use crate::fsops::edit::Verified;
 use crate::fsops::resolve::{DIR_RDONLY, PATH_NOFOLLOW, RootFd, fstat, open_beneath};
 use crate::ops::Runtime;
+use crate::ops::caller::Caller;
 use crate::path::NormPath;
 use crate::proto::docker_ops::{HostPathKind, HostPathReport};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::types::RelPath;
 
+use decide::Decision;
 use extract::HostPath;
 use hostfs::RealHostFs;
+use judge::{Class, Findings, ImageFacts, Judged, Origin};
 use project::Project;
 
 /// How deep `include` / `extends` files are followed (§10.2 step 2).
@@ -170,9 +186,9 @@ fn read_project_file(o: &Opened<'_>, rel: &str) -> Result<Option<Vec<u8>>, Helpe
     Ok(Some(bytes))
 }
 
-/// The pre-check's outcome.
+/// The pre-check's findings.
 pub struct Precheck {
-    pub reports: Vec<HostPathReport>,
+    pub findings: Findings,
     /// A compose file the helper could not parse as YAML.
     pub yaml_error: Option<String>,
     /// The real path of every file the pre-check found compose reading
@@ -183,8 +199,31 @@ pub struct Precheck {
 }
 
 impl Precheck {
+    /// The pre-check decided for `caller`.
+    pub fn decide(self, caller: &Caller, baseline: &Baseline) -> Prechecked {
+        let d = decide::decide(&self.findings, caller, baseline, &RealHostFs);
+        Prechecked {
+            reports: d.reports,
+            refusals: d.refusals,
+            yaml_error: self.yaml_error,
+            read_files: self.read_files,
+        }
+    }
+}
+
+/// The pre-check's outcome: [`Precheck`] decided.
+pub struct Prechecked {
+    pub reports: Vec<HostPathReport>,
+    pub refusals: Vec<crate::proto::docker_ops::BindViolation>,
+    /// As [`Precheck::yaml_error`].
+    pub yaml_error: Option<String>,
+    /// As [`Precheck::read_files`].
+    pub read_files: Vec<NormPath>,
+}
+
+impl Prechecked {
     pub fn refused(&self) -> bool {
-        self.yaml_error.is_some() || self.reports.iter().any(|r| !r.allowed)
+        self.yaml_error.is_some() || !self.refusals.is_empty()
     }
 
     /// The refusal a compose invocation fails with: `bind_denied` for any
@@ -196,9 +235,8 @@ impl Precheck {
     ///
     /// As described.
     pub fn into_result(self) -> Result<Vec<NormPath>, HelperError> {
-        let v = bind::violations(&self.reports);
-        if !v.is_empty() {
-            return Err(bind::denied(v));
+        if !self.refusals.is_empty() {
+            return Err(bind::denied(self.refusals));
         }
         match self.yaml_error {
             Some(e) => Err(validation_failed(
@@ -213,14 +251,14 @@ impl Precheck {
 /// The paths compose reads before rendering (§10.2): `.env`, each `-f`
 /// file, and — from their raw YAML, following `include` and `extends`
 /// inside the project directory up to [`FOLLOW_DEPTH`] — every `env_file`,
-/// `include` and `extends` path. `candidate` replaces one `-f` file's
-/// content.
+/// `include` and `extends` path, judged. `candidate` replaces one `-f`
+/// file's content. The findings are the same for every caller; what is
+/// refused is decided from them for the caller ([`Precheck::decide`]).
 ///
 /// # Errors
 ///
 /// A filesystem error reading a project file.
 pub fn precheck(
-    rt: &Runtime,
     o: &Opened<'_>,
     candidate: Option<(&RelPath, &[u8])>,
 ) -> Result<Precheck, HelperError> {
@@ -246,13 +284,104 @@ pub fn precheck(
     });
     paths.append(&mut refs);
     let scope = o.scope();
-    let reports = dedup(bind::check(&scope, rt.policy.bind(), &paths, &RealHostFs));
+    let findings = Findings::new(bind::check(&scope, &paths, &RealHostFs));
     let read_files = bind::compose_read(&scope, &paths, &RealHostFs);
     Ok(Precheck {
-        reports,
+        findings,
         yaml_error,
         read_files,
     })
+}
+
+/// What the project's raw compose files name to be read into an
+/// environment or interpolated from (`env_file`, include `env_file`, an
+/// include's `.env`), each resolved against its base as compose resolves it,
+/// and whether some such path is interpolated (it holds `$`: known only once
+/// compose renders it). Nothing is judged: the secret scrub
+/// ([`crate::ops::scrub`]) reads what these reach.
+pub fn raw_env_sources(o: &Opened<'_>) -> (Vec<(NormPath, HostPathKind)>, bool) {
+    let dir = &o.project.abs_dir;
+    let mut start = Vec::new();
+    for f in &o.project.files {
+        if let Ok(p) = join(dir, f.as_str()) {
+            start.push((p, None));
+        }
+    }
+    let (refs, _) = collect_refs(dir, start, &mut |abs| {
+        let rel = abs.components()[dir.depth()..].join("/");
+        read_project_file(o, &rel).map_err(|e| e.message)
+    });
+    let mut out = Vec::new();
+    let mut interpolated = false;
+    for hp in refs {
+        if !matches!(
+            hp.kind,
+            HostPathKind::EnvFile | HostPathKind::IncludeEnvFile | HostPathKind::Dotenv
+        ) {
+            continue;
+        }
+        // Resolved or not, the rendered config says where compose read it.
+        if hp.interp.is_some() || hp.uninterpolated() {
+            interpolated = true;
+            continue;
+        }
+        let base = hp
+            .base
+            .as_deref()
+            .and_then(|b| NormPath::parse(b).ok())
+            .unwrap_or_else(|| dir.clone());
+        if let Some(p) = bind::lexical(&hp.path, &base) {
+            out.push((p, hp.kind));
+        }
+    }
+    (out, interpolated)
+}
+
+/// [`raw_env_sources`], and when one is interpolated, every `env_file` of
+/// the config compose renders with every profile enabled, after the
+/// pre-check the admin's run makes ([`precheck`]).
+///
+/// # Errors
+///
+/// An interpolated source, and the pre-check refuses the project or
+/// compose does not render it; as [`service_graph`].
+pub fn env_sources(
+    rt: &Runtime,
+    o: &Opened<'_>,
+) -> Result<Vec<(NormPath, HostPathKind)>, HelperError> {
+    let (mut out, interpolated) = raw_env_sources(o);
+    if !interpolated {
+        return Ok(out);
+    }
+    precheck(o, None)?
+        .decide(&Caller::Admin, &Baseline::empty())
+        .into_result()?;
+    let graph = service_graph(rt, o)?.map_err(|stderr| {
+        validation_failed("docker compose config refused the project", &stderr)
+    })?;
+    let r = extract::rendered(&graph.rendered, o.project.name.as_str())
+        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
+    let dir = &o.project.abs_dir;
+    for hp in r.host_paths {
+        if hp.kind != HostPathKind::EnvFile {
+            continue;
+        }
+        let base = hp
+            .base
+            .as_deref()
+            .and_then(|b| NormPath::parse(b).ok())
+            .unwrap_or_else(|| dir.clone());
+        if let Some(p) = bind::lexical(&hp.path, &base) {
+            out.push((p, hp.kind));
+        }
+    }
+    Ok(out)
+}
+
+/// `findings` decided for `caller`: one report per entry, each
+/// `(service, kind, path)` once (the first), and the refusals among them.
+pub fn decide_for(caller: &Caller, baseline: &Baseline, findings: &Findings) -> Decision {
+    decide::decide(findings, caller, baseline, &RealHostFs)
 }
 
 /// Reads one compose file: `Ok(None)` when it does not exist, `Err` with
@@ -267,22 +396,70 @@ pub type ReadFile<'a> = dyn FnMut(&NormPath) -> Result<Option<Vec<u8>>, String> 
 /// the project directory (`--project-directory .`), in an included file
 /// against that file's directory or the include's `project_directory`, in
 /// an extended file against its own directory.
+///
+/// A path written with variables is resolved ([`interp::resolve`]) from
+/// the project's `.env` (`<dir>/.env`, read with `read`), and in an included
+/// file from the including file's variables over the include's own env
+/// files, as compose merges them. A followed `include` or `extends` is the
+/// resolved path; one that did not resolve is not followed (the check
+/// refuses it).
 pub fn collect_refs(
     dir: &NormPath,
     start: Vec<(NormPath, Option<Vec<u8>>)>,
     read: &mut ReadFile<'_>,
 ) -> (Vec<HostPath>, Option<String>) {
+    collect_refs_visiting(dir, start, read, &mut |_| {})
+}
+
+/// One compose file [`collect_refs_visiting`] parsed: its real path, its
+/// text, the variables it is interpolated with, and whether it was reached
+/// through an `include`.
+pub struct Visited<'a> {
+    pub path: &'a NormPath,
+    pub text: &'a str,
+    pub env: &'a interp::Env,
+    pub included: bool,
+}
+
+/// [`collect_refs`], calling `visit` for each compose file it parsed, in
+/// the order it read them (the `-f` files first).
+pub fn collect_refs_visiting(
+    dir: &NormPath,
+    start: Vec<(NormPath, Option<Vec<u8>>)>,
+    read: &mut ReadFile<'_>,
+    visit: &mut dyn FnMut(Visited<'_>),
+) -> (Vec<HostPath>, Option<String>) {
     let mut paths = Vec::new();
     let mut yaml_error = None;
-    // (file, content if already known, depth, the base its paths resolve against)
-    let mut queue: Vec<(NormPath, Option<Vec<u8>>, usize, NormPath)> = start
+    let project_env = interp::Env::project(match join(dir, ".env") {
+        Ok(f) => match read(&f) {
+            Ok(Some(b)) => String::from_utf8(b)
+                .map(Some)
+                .map_err(|_| format!("{f} is not UTF-8")),
+            Ok(None) => Ok(None),
+            Err(_) => Err(format!("{f} cannot be read")),
+        },
+        Err(_) => Err("the project's .env has no path".to_string()),
+    });
+    // (file, content if already known, depth, the base its paths resolve
+    // against, the variables it is interpolated with, reached through an
+    // include)
+    type Entry = (
+        NormPath,
+        Option<Vec<u8>>,
+        usize,
+        NormPath,
+        interp::Env,
+        bool,
+    );
+    let mut queue: Vec<Entry> = start
         .into_iter()
         .rev()
-        .map(|(f, c)| (f, c, 0, dir.clone()))
+        .map(|(f, c)| (f, c, 0, dir.clone(), project_env.clone(), false))
         .collect();
-    let mut seen: BTreeSet<(NormPath, NormPath)> = BTreeSet::new();
-    while let Some((abs, content, depth, base)) = queue.pop() {
-        if !seen.insert((abs.clone(), base.clone())) {
+    let mut seen: BTreeSet<(NormPath, NormPath, interp::Env)> = BTreeSet::new();
+    while let Some((abs, content, depth, base, env, included)) = queue.pop() {
+        if !seen.insert((abs.clone(), base.clone(), env.clone())) {
             continue;
         }
         let bytes = match content {
@@ -305,6 +482,12 @@ pub fn collect_refs(
             yaml_error = Some(format!("{abs} is not UTF-8"));
             continue;
         };
+        visit(Visited {
+            path: &abs,
+            text: &text,
+            env: &env,
+            included,
+        });
         let refs = match extract::raw_refs(&text, &base.to_string()) {
             Ok(r) => r,
             Err(e) => {
@@ -313,33 +496,89 @@ pub fn collect_refs(
             }
         };
         for r in refs {
+            let mut hp = r.path;
+            interp::resolve(&mut hp, &env);
             if r.follow
                 && depth < FOLLOW_DEPTH
-                && !r.path.path.contains('$')
-                && let Some(target) = bind::lexical(&r.path.path, &base)
+                && !hp.uninterpolated()
+                && let Some(target) = bind::lexical(&hp.path, &base)
                 && target.depth() > dir.depth()
                 && crate::policy::is_at_or_beneath(&target, dir)
             {
                 let next_base = match &r.follow_base {
-                    Some(pd) => bind::lexical(pd, &base),
+                    Some(pd) => interp::substitute(pd, &env)
+                        .ok()
+                        .and_then(|pd| bind::lexical(&pd, &base)),
                     None => target.parent(),
                 };
+                let next_env = match &r.include_env {
+                    Some(inc) => include_env(dir, &base, &env, inc, read),
+                    None => env.clone(),
+                };
+                let next_included = included || r.include_env.is_some();
                 if let Some(next_base) = next_base {
-                    queue.push((target, None, depth + 1, next_base));
+                    queue.push((target, None, depth + 1, next_base, next_env, next_included));
                 }
             }
-            paths.push(r.path);
+            paths.push(hp);
         }
     }
     (paths, yaml_error)
 }
 
-fn dedup(reports: Vec<HostPathReport>) -> Vec<HostPathReport> {
-    let mut seen = BTreeSet::new();
-    reports
-        .into_iter()
-        .filter(|r| seen.insert((r.service.clone(), r.kind, r.path.clone())))
-        .collect()
+/// The variables of a file `include`d from a file at `base` interpolated
+/// with `parent`: `parent`'s, then the include's env files for what
+/// `parent` does not set (compose's `include`: the including file's
+/// environment merged over the include's `env_file`s, later files winning
+/// among those, or by default its project directory's `.env` when that
+/// exists; `/dev/null` is skipped). An env file outside `dir`, or one the
+/// helper cannot read, leaves what it might set unknown.
+fn include_env(
+    dir: &NormPath,
+    base: &NormPath,
+    parent: &interp::Env,
+    inc: &extract::IncludeEnv,
+    read: &mut ReadFile<'_>,
+) -> interp::Env {
+    use interp::Layer;
+    let mut read_layer = |written: &str, optional: bool| -> Option<Layer> {
+        let unreadable = |why: String| Some(Layer::Unreadable(why));
+        let resolved = match interp::substitute(written, parent) {
+            Ok(p) => p,
+            Err(e) => return unreadable(format!("include env file {written}: {e}")),
+        };
+        if resolved == "/dev/null" {
+            return None;
+        }
+        let Some(abs) = bind::lexical(&resolved, base) else {
+            return unreadable(format!("include env file {resolved} is not a path"));
+        };
+        if !(abs.depth() > dir.depth() && crate::policy::is_at_or_beneath(&abs, dir)) {
+            return unreadable(format!(
+                "include env file {abs} is outside the project directory"
+            ));
+        }
+        match read(&abs) {
+            Ok(Some(b)) => match String::from_utf8(b) {
+                Ok(t) => Some(Layer::Text(t)),
+                Err(_) => unreadable(format!("include env file {abs} is not UTF-8")),
+            },
+            Ok(None) if optional => None,
+            Ok(None) => unreadable(format!("include env file {abs} is missing")),
+            Err(_) => unreadable(format!("include env file {abs} cannot be read")),
+        }
+    };
+    let lower: Vec<Layer> = if inc.env_files.is_empty() {
+        let dotenv = format!("{}/.env", inc.project_dir.trim_end_matches('/'));
+        read_layer(&dotenv, true).into_iter().collect()
+    } else {
+        inc.env_files
+            .iter()
+            .rev()
+            .filter_map(|(f, optional)| read_layer(f, *optional))
+            .collect()
+    };
+    parent.beneath(lower)
 }
 
 /// A private copy of the project's compose files, one replaced by a
@@ -731,13 +970,16 @@ fn parse_config_hashes(text: &str) -> Result<BTreeMap<String, String>, HelperErr
 /// from another config than the one judged (§10.3 "Bind sources at every
 /// start"): a container of a rendered service (one of `services` when the
 /// run is limited to some; not a `compose run` one-off) whose
-/// `com.docker.compose.config-hash` label differs from the service's hash
-/// in `hashes`. A container of a service the render does not hold (a
-/// profile not enabled, an orphan) is one compose does not start, and is
-/// not listed. Reports are `stale_container`, kind `capability`, path
-/// `container:<name>`.
+/// `com.docker.compose.config-hash` label is none of the service's hashes
+/// in `hashes`. Each map is one rendering of the same files (the run's
+/// pinned render, and the render without the helper's pins, which an
+/// admin's run creates its containers from); a container matching any of
+/// them was created from the config judged. A container of a service no
+/// map holds (a profile not enabled, an orphan) is one compose does not
+/// start, and is not listed. Reports are `stale_container`, kind
+/// `capability`, path `container:<name>`.
 pub fn stale_containers(
-    hashes: &BTreeMap<String, String>,
+    hashes: &[&BTreeMap<String, String>],
     containers: &[docker::parse::ContainerHash],
     services: Option<&BTreeSet<String>>,
 ) -> Vec<HostPathReport> {
@@ -747,14 +989,19 @@ pub fn stale_containers(
         .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
         .filter(|c| services.is_none_or(|s| s.contains(&c.service)))
         .filter_map(|c| {
-            let want = hashes.get(&c.service)?;
-            (want != &c.config_hash).then(|| HostPathReport {
+            let wanted: Vec<&String> = hashes.iter().filter_map(|h| h.get(&c.service)).collect();
+            if wanted.is_empty() {
+                return None;
+            }
+            (!wanted.contains(&&c.config_hash)).then(|| HostPathReport {
                 service: Some(c.service.clone()),
                 kind: HostPathKind::Capability,
                 path: format!("container:{}", c.names),
                 read_only: false,
                 allowed: false,
                 rule: Fixed::StaleContainer.id().to_string(),
+                written: None,
+                detail: None,
             })
         })
         .collect()
@@ -773,18 +1020,30 @@ pub fn dependency_closure(
     rendered: &[u8],
     services: &[crate::proto::types::ServiceName],
 ) -> Result<BTreeSet<String>, HelperError> {
-    let graph = parse_service_graph(rendered)?;
-    let mut out = BTreeSet::new();
-    let mut todo: Vec<String> = services.iter().map(|s| s.as_str().to_string()).collect();
-    while let Some(s) = todo.pop() {
-        if !out.insert(s.clone()) {
-            continue;
-        }
-        if let Some(n) = graph.get(&s) {
-            todo.extend(n.depends_on.iter().chain(&n.optional).cloned());
-        }
-    }
-    Ok(out)
+    Ok(crate::proto::docker_ops::dependency_closure(
+        &dependency_edges(rendered)?,
+        services
+            .iter()
+            .map(crate::proto::types::ServiceName::as_str),
+    ))
+}
+
+/// Each rendered service and every service it depends on directly, every
+/// `depends_on` edge counted, `required: false` ones included
+/// ([`crate::proto::docker_ops::ConfigReport::depends_on`]).
+///
+/// # Errors
+///
+/// `internal` for a render that does not parse.
+pub fn dependency_edges(rendered: &[u8]) -> Result<BTreeMap<String, Vec<String>>, HelperError> {
+    Ok(parse_service_graph(rendered)?
+        .into_iter()
+        .map(|(s, n)| {
+            let mut deps = n.depends_on;
+            deps.extend(n.optional);
+            (s, deps)
+        })
+        .collect())
 }
 
 /// One service of a [`ServiceGraph`].
@@ -827,8 +1086,36 @@ pub fn service_graph(
     rt: &Runtime,
     o: &Opened<'_>,
 ) -> Result<Result<ServiceGraph, String>, HelperError> {
+    let all = match profiles(rt, o, &Files::Real)? {
+        Ok(all) => all,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    let rendered = match render(rt, o, &Files::Real, &all)? {
+        Ok(r) => r,
+        Err(stderr) => return Ok(Err(stderr)),
+    };
+    let services = parse_service_graph(&rendered)?;
+    Ok(Ok(ServiceGraph {
+        services,
+        profiles: all,
+        rendered,
+    }))
+}
+
+/// Every profile the project declares, read from `files`
+/// (`config --profiles`), in compose's order: compose's own output, never a
+/// caller's. `Err` holds compose's stderr when it refused the project.
+///
+/// # Errors
+///
+/// As [`render`]; `internal` for a line that is not a profile name.
+pub fn profiles(
+    rt: &Runtime,
+    o: &Opened<'_>,
+    files: &Files<'_>,
+) -> Result<Result<Vec<ProfileName>, String>, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let c = compose_cmd(program, o, &Files::Real, false)?.lits(&["config", "--profiles"]);
+    let c = compose_cmd(program, o, files, false)?.lits(&["config", "--profiles"]);
     let out = docker::capture(&c)?;
     if !out.status().success() {
         return Ok(Err(redacted_stderr(&out)));
@@ -844,16 +1131,7 @@ pub fn service_graph(
             })
         })
         .collect::<Result<Vec<_>, _>>()?;
-    let rendered = match render(rt, o, &Files::Real, &all)? {
-        Ok(r) => r,
-        Err(stderr) => return Ok(Err(stderr)),
-    };
-    let services = parse_service_graph(&rendered)?;
-    Ok(Ok(ServiceGraph {
-        services,
-        profiles: all,
-        rendered,
-    }))
+    Ok(Ok(all))
 }
 
 /// The `services` of a rendered config, each with its `profiles` and the
@@ -909,7 +1187,7 @@ fn parse_service_graph(rendered: &[u8]) -> Result<BTreeMap<String, ServiceNode>,
 #[derive(Debug, Default)]
 pub struct ExistingVolumes {
     pub host_paths: Vec<HostPath>,
-    pub refused: Vec<HostPathReport>,
+    pub refused: Vec<Judged>,
     pub foreign: Vec<content::ForeignVolume>,
 }
 
@@ -943,14 +1221,28 @@ pub fn existing_volumes(
                 &device,
                 u.read_only || read_only,
             )),
-            extract::VolumeOpts::Unjudged(what) => out.refused.push(HostPathReport {
-                service: Some(u.service.clone()),
-                kind: HostPathKind::VolumeExisting,
-                path: format!("{}:{what}", u.name),
-                read_only: u.read_only,
-                allowed: false,
-                rule: Fixed::VolumeDriver.id().to_string(),
-            }),
+            extract::VolumeOpts::Unjudged(what) => {
+                let opts = info.options.as_ref().map(|m| {
+                    serde_json::Value::Object(
+                        m.iter()
+                            .map(|(k, v)| (k.clone(), serde_json::Value::String(v.clone())))
+                            .collect(),
+                    )
+                });
+                let item = extract::volume_def_item(
+                    &u.name,
+                    Some(&serde_json::Value::String(info.driver.clone())),
+                    opts.as_ref(),
+                );
+                out.refused.push(Judged::one(
+                    Some(u.service.clone()),
+                    HostPathKind::VolumeExisting,
+                    format!("{}:{what}", u.name),
+                    u.read_only,
+                    Class::of(Fixed::VolumeDriver, item),
+                    Origin::Fixed,
+                ));
+            }
         }
         let refusal = match info.compose_project() {
             Some(p) if p == project => continue,
@@ -970,7 +1262,10 @@ pub fn existing_volumes(
 /// Judge the networks the project's services attach to against the networks
 /// docker reports (`existing`, inspected): a missing non-external one is
 /// created by compose, labelled with this project, and needs nothing; a
-/// missing external one is `unowned_network`; an existing one is
+/// missing external one is `unowned_network`; an existing non-external one
+/// labelled with this project whose driver and options are exactly those of
+/// the render's network definition item needs nothing more (the item judges
+/// it); any other existing one is
 /// `network_driver` unless its driver is `bridge` and its options are the
 /// harmless bridge ones ([`keys::NET_DRIVER_OPTS`]), else
 /// `other_project_network` when labelled with another compose project, else
@@ -995,6 +1290,17 @@ pub fn existing_networks(
             }
             continue;
         };
+        // This project's own network, created as the render defines it: its
+        // definition is judged once as the project item `NetworkDef`
+        // (`extract::network_def_item`), not again per attachment.
+        if let Some((driver, opts)) = &u.def
+            && !u.external
+            && info.compose_project() == Some(project)
+            && info.driver == driver.as_deref().unwrap_or("bridge")
+            && info.options.clone().unwrap_or_default() == *opts
+        {
+            continue;
+        }
         if info.driver != "bridge" {
             out.push(foreign(
                 format!("driver={}", info.driver),
@@ -1020,14 +1326,12 @@ pub fn existing_networks(
     out
 }
 
-/// The `socket_proxy_unverified` refusal: a service whose image is a
+/// The `socket_proxy_unverified` findings: each service whose image is a
 /// recognized socket proxy ([`proxy::image_kind`]) that does not qualify
-/// ([`image::qualifies`]) and that has a mount refused. It is no vetted
-/// proxy (§10.3); this says why beside the mount's own refusal.
-fn unverified_proxies(
-    facts: &BTreeMap<String, extract::ServiceFacts>,
-    reports: &[HostPathReport],
-) -> Vec<HostPathReport> {
+/// ([`image::qualifies`]). It is no vetted proxy (§10.3); for a tenant, the
+/// decision reports why beside a refused mount of the service
+/// ([`Origin::UnverifiedProxy`]).
+fn unverified_proxies(facts: &BTreeMap<String, extract::ServiceFacts>) -> Vec<Judged> {
     use crate::proto::docker_ops::FixedBindRule as Fixed;
     facts
         .iter()
@@ -1037,43 +1341,51 @@ fn unverified_proxies(
             if image::qualifies(f) {
                 return None;
             }
-            let refused_mount = reports.iter().any(|r| {
-                r.service.as_deref() == Some(svc.as_str()) && !r.allowed && r.kind.is_mount()
-            });
-            refused_mount.then(|| HostPathReport {
-                service: Some(svc.clone()),
-                kind: HostPathKind::Capability,
-                path: format!("image:{image}"),
-                read_only: false,
-                allowed: false,
-                rule: Fixed::SocketProxyUnverified.id().to_string(),
-            })
+            let item = crate::baseline::item::Item::SocketProxy {
+                repo: image.to_string(),
+                tier: crate::proto::role::ProxyTier::None,
+            };
+            Some(Judged::one(
+                Some(svc.clone()),
+                HostPathKind::Capability,
+                format!("image:{image}"),
+                false,
+                Class::of(Fixed::SocketProxyUnverified, item),
+                Origin::UnverifiedProxy,
+            ))
         })
         .collect()
 }
 
 /// The services of a render whose image the helper pins for a run
-/// ([`image`]), each with the image the project names: a recognized socket
-/// proxy's, and one a grant pins and the service runs as written. A service
-/// that runs an image of a repository the project builds is not pinned (it
-/// never qualifies), nor is one whose image is no
+/// ([`image`]), each with the image the project names. Only a tenant's run
+/// pins: a recognized socket proxy's image, and one an entry of the tenant's
+/// allowance for the service (`all` or its own) pins (its `image`) and the
+/// service runs as written. An admin's run pins
+/// and pulls nothing: an admin is not held to a vetted proxy or a pin. A
+/// service that runs an image of a repository the project builds is not
+/// pinned (it never qualifies), nor is one whose image is no
 /// [`ImageRef`](crate::proto::docker_ops::ImageRef).
 pub fn pin_candidates(
-    rt: &Runtime,
-    project: &crate::proto::types::ProjectName,
+    caller: &Caller,
     facts: &BTreeMap<String, extract::ServiceFacts>,
 ) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
-    let compose = rt.policy.compose();
     let mut out = BTreeMap::new();
+    let Caller::Tenant(_) = caller else {
+        return out;
+    };
     for (svc, f) in facts {
         let Some(name) = f.image.as_deref() else {
             continue;
         };
         let pinned = crate::proto::types::ServiceName::parse(svc)
             .ok()
-            .and_then(|s| compose.grant(project, &s))
-            .and_then(|g| g.image.as_deref())
-            == Some(name);
+            .and_then(|s| caller.allowance_for(&s))
+            .is_some_and(|fields| {
+                fields
+                    .iter()
+                    .any(|a| a.image.as_ref().is_some_and(|i| i.as_str() == name))
+            });
         if f.image_built || !(pinned || proxy::image_kind(name).is_some()) {
             continue;
         }
@@ -1120,8 +1432,23 @@ pub fn pull_pins(
     candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
     budget: std::time::Duration,
 ) -> Result<image::Pins, HelperError> {
+    pull_pins_by(rt, candidates, budget, std::time::Instant::now() + budget)
+}
+
+/// [`pull_pins`] against the `deadline` of a run's whole `budget`: what a
+/// run that pulls in two passes (the allowance and proxy pins, then the
+/// images of its baseline's elevated services) shares between them.
+///
+/// # Errors
+///
+/// As [`pull_pins`].
+pub fn pull_pins_by(
+    rt: &Runtime,
+    candidates: &BTreeMap<String, crate::proto::docker_ops::ImageRef>,
+    budget: std::time::Duration,
+    deadline: std::time::Instant,
+) -> Result<image::Pins, HelperError> {
     let program = docker::docker(&rt.programs)?;
-    let deadline = std::time::Instant::now() + budget;
     let mut digests: BTreeMap<&str, String> = BTreeMap::new();
     let mut pins = image::Pins::new();
     for (svc, r) in candidates {
@@ -1224,17 +1551,19 @@ pub fn pin_dir(rt: &Runtime, pins: &image::Pins) -> Result<Option<CandidateDir>,
     .map(Some)
 }
 
-/// The rendered config's services and every verdict on it: each host path's
-/// (the bind check), including named volumes that already exist with bind
-/// options (`volume_existing`); every service capability's
+/// The rendered config's services and every finding on it: each host
+/// path's (the bind check), including named volumes that already exist with
+/// bind options (`volume_existing`); every service capability's
 /// ([`content::check`]); the volumes that are not the project's own
 /// ([`content::volumes`]) and the existing networks that are not its own
-/// plain bridges ([`content::networks`]); whether each image a socket proxy or a
-/// grant's pin needs is pinned (`pins`, [`image::apply`]); and what is refused
-/// whatever the policy
-/// ([`extract::Refused`]: unjudged keys and volume drivers). `read_files` are
-/// the files the pre-check found compose reading ([`Precheck::read_files`]);
-/// no writable mount may cover one.
+/// plain bridges ([`content::networks`]); each socket proxy whose image does
+/// not qualify; and the keys and volume drivers the judge does not know
+/// ([`extract::Refused`]). `pins` are the run's image pins
+/// ([`image::apply`]), and each service's image facts are recorded for the
+/// tenant's image gate. `read_files` are the files the pre-check found
+/// compose reading ([`Precheck::read_files`]); no writable mount may cover
+/// one. The findings are the same for every caller; what is refused is
+/// decided from them for the caller ([`decide_for`]).
 ///
 /// # Errors
 ///
@@ -1246,7 +1575,7 @@ pub fn full_check(
     rendered: &[u8],
     read_files: &[NormPath],
     pins: &image::Pins,
-) -> Result<(Vec<String>, Vec<HostPathReport>), HelperError> {
+) -> Result<(Vec<String>, Findings), HelperError> {
     let mut r = extract::rendered(rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     image::apply(&mut r.facts, pins);
@@ -1266,21 +1595,12 @@ pub fn full_check(
         compose_read: read_files,
         ..o.scope()
     };
-    let mut reports = bind::check_with(&scope, rt.policy.bind(), &paths, &r.facts, &RealHostFs);
-    let unverified = unverified_proxies(&r.facts, &reports);
-    reports.extend(unverified);
-    reports.extend(content::check(
-        &o.project.name,
-        rt.policy.compose(),
-        &r.facts,
-    ));
-    reports.extend(content::volumes(
-        &o.project.name,
-        rt.policy.compose(),
-        &r.facts,
-        &existing.foreign,
-    ));
-    reports.extend(existing.refused);
+    let mut findings = Findings::new(bind::check_with(&scope, &paths, &r.facts, &RealHostFs))
+        .with_images(ImageFacts::all(&r.facts));
+    findings.extend(unverified_proxies(&r.facts));
+    findings.extend(content::check(&r.facts));
+    findings.extend(content::volumes(&existing.foreign));
+    findings.extend(existing.refused);
     if !r.named_networks.is_empty() {
         let names = docker::network_names(&rt.programs)?;
         let used: Vec<&docker::args::NetworkName> = names
@@ -1289,22 +1609,10 @@ pub fn full_check(
             .collect();
         let infos = docker::network_inspect(&rt.programs, &used)?;
         let foreign = existing_networks(o.project.name.as_str(), &r.named_networks, &infos);
-        reports.extend(content::networks(
-            &o.project.name,
-            rt.policy.compose(),
-            &r.facts,
-            &foreign,
-        ));
+        findings.extend(content::networks(&foreign));
     }
-    reports.extend(r.refused.into_iter().map(|x| HostPathReport {
-        service: x.service,
-        kind: x.kind,
-        path: x.path,
-        read_only: false,
-        allowed: false,
-        rule: x.rule.id().to_string(),
-    }));
-    Ok((r.services, dedup(reports)))
+    findings.extend(r.refused.into_iter().map(extract::Refused::judged));
+    Ok((r.services, findings))
 }
 
 #[cfg(test)]
@@ -1338,6 +1646,60 @@ mod tests {
                 (h.kind, bind::lexical(&h.path, &base).unwrap().to_string())
             })
             .collect()
+    }
+
+    /// The visitor sees each parsed file once per environment, the `-f`
+    /// file first, with the variables it is interpolated with: an included
+    /// file the including project's `PROJECT_BASE_PATH`, over its own `.env`.
+    #[test]
+    fn the_visitor_sees_each_file_with_its_variables() {
+        let files: BTreeMap<String, String> = [
+            ("/p/web/.env", "PROJECT_BASE_PATH=/p/web\n"),
+            (
+                "/p/web/compose.yml",
+                "include:\n  - child/compose.yml\nservices:\n  web:\n    image: x\n",
+            ),
+            (
+                "/p/web/child/.env",
+                "PROJECT_BASE_PATH=/p/web/child\nOWN=1\n",
+            ),
+            (
+                "/p/web/child/compose.yml",
+                "services:\n  c:\n    image: y\n",
+            ),
+        ]
+        .into_iter()
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .collect();
+        let mut seen = Vec::new();
+        let (_, err) = collect_refs_visiting(
+            &np("/p/web"),
+            vec![(np("/p/web/compose.yml"), None)],
+            &mut |abs| Ok(files.get(&abs.to_string()).map(|s| s.as_bytes().to_vec())),
+            &mut |v| {
+                seen.push((
+                    v.path.to_string(),
+                    v.included,
+                    interp::substitute("${PROJECT_BASE_PATH}", v.env).ok(),
+                ));
+            },
+        );
+        assert_eq!(err, None);
+        assert_eq!(
+            seen,
+            [
+                (
+                    "/p/web/compose.yml".to_string(),
+                    false,
+                    Some("/p/web".to_string())
+                ),
+                (
+                    "/p/web/child/compose.yml".to_string(),
+                    true,
+                    Some("/p/web".to_string())
+                ),
+            ]
+        );
     }
 
     /// A `-f sub/override.yml` resolves against the project directory, as
@@ -1398,6 +1760,159 @@ mod tests {
         }
     }
 
+    /// Each path's kind, as resolved, and as written when it held variables.
+    fn interpolated(paths: &[HostPath]) -> Vec<(HostPathKind, String, Option<String>)> {
+        paths
+            .iter()
+            .map(|h| (h.kind, h.path.clone(), h.written().map(str::to_string)))
+            .collect()
+    }
+
+    /// The project's `.env` resolves `${PROJECT_BASE_PATH}` in a `-f` file,
+    /// and in an included file the including file's values win over the
+    /// included one's `.env`, which supplies only what the including file
+    /// does not set; an empty value takes the `:-` default. The same project
+    /// rendered by `docker compose config` (v2.39) read exactly these files.
+    #[test]
+    fn an_included_file_takes_the_including_file_s_variables_first() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "PROJECT_BASE_PATH=/p/web\nONLYP=/p/p\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - ${PROJECT_BASE_PATH}/child/compose.yaml\nservices:\n  app:\n    env_file: ${PROJECT_BASE_PATH}/secrets/app.env\n",
+                ),
+                (
+                    "/p/web/child/.env",
+                    "PROJECT_BASE_PATH=/elsewhere\nONLYC=/c\nONLYP=/wrongp\nE=\n",
+                ),
+                (
+                    "/p/web/child/compose.yaml",
+                    "services:\n  child:\n    env_file:\n      - ${PROJECT_BASE_PATH}/child/x.env\n      - ${ONLYC}/c.env\n      - ${ONLYP}/p.env\n      - ${E:-/empty}/e.env\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let s = |x: &str| x.to_string();
+        let w = |x: &str| Some(x.to_string());
+        assert_eq!(
+            interpolated(&paths),
+            [
+                (
+                    HostPathKind::Include,
+                    s("/p/web/child/compose.yaml"),
+                    w("${PROJECT_BASE_PATH}/child/compose.yaml")
+                ),
+                (
+                    HostPathKind::EnvFile,
+                    s("/p/web/secrets/app.env"),
+                    w("${PROJECT_BASE_PATH}/secrets/app.env")
+                ),
+                (
+                    HostPathKind::EnvFile,
+                    s("/p/web/child/x.env"),
+                    w("${PROJECT_BASE_PATH}/child/x.env")
+                ),
+                (HostPathKind::EnvFile, s("/c/c.env"), w("${ONLYC}/c.env")),
+                (HostPathKind::EnvFile, s("/p/p/p.env"), w("${ONLYP}/p.env")),
+                (
+                    HostPathKind::EnvFile,
+                    s("/empty/e.env"),
+                    w("${E:-/empty}/e.env")
+                ),
+            ]
+        );
+    }
+
+    /// An include's own `env_file` list replaces its `.env`: later files
+    /// win among them, and the including file's values over all of them.
+    /// One outside the project directory is not read: what it might set
+    /// stays unresolved, what the including file sets still resolves.
+    #[test]
+    fn an_include_s_env_files_supply_what_the_including_file_does_not_set() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "BASE=/p/web\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - path: inc/a.yml\n    env_file: [inc/one.env, inc/two.env]\n  - path: inc/b.yml\n    env_file: ../outside.env\n",
+                ),
+                ("/p/web/inc/.env", "X=/dotenv\n"),
+                ("/p/web/inc/one.env", "X=/one\nY=/y\nBASE=/wrong\n"),
+                ("/p/web/inc/two.env", "X=/two\n"),
+                (
+                    "/p/web/inc/a.yml",
+                    "services:\n  a:\n    env_file: [\"${X}/x.env\", \"${Y}/y.env\", \"${BASE}/b.env\"]\n",
+                ),
+                (
+                    "/p/web/inc/b.yml",
+                    "services:\n  b:\n    env_file: [\"${BASE}/b.env\", \"${X}/x.env\"]\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let got: Vec<(String, Option<String>)> = paths
+            .iter()
+            .filter(|h| h.kind == HostPathKind::EnvFile)
+            .map(|h| (h.path.clone(), h.unresolved().map(str::to_string)))
+            .collect();
+        let s = |x: &str| x.to_string();
+        assert_eq!(
+            got,
+            [
+                (s("/p/web/b.env"), None),
+                (
+                    s("${X}/x.env"),
+                    Some(s(
+                        "X unknown: include env file /p/outside.env is outside the project directory"
+                    ))
+                ),
+                (s("/two/x.env"), None),
+                (s("/y/y.env"), None),
+                (s("/p/web/b.env"), None),
+            ]
+        );
+    }
+
+    /// A followed `include` or `extends` that does not resolve is not
+    /// followed: the check refuses it (`interpolated`), naming the variable.
+    /// An `extends` file is interpolated with the extending file's values.
+    #[test]
+    fn an_unresolved_include_is_not_followed() {
+        let (paths, err) = run(
+            &["/p/web/compose.yml"],
+            &[
+                ("/p/web/.env", "BASE=/p/web\n"),
+                (
+                    "/p/web/compose.yml",
+                    "include:\n  - ${MISSING}/inc.yml\nservices:\n  web:\n    extends:\n      file: ${BASE}/ext/base.yml\n      service: base\n",
+                ),
+                (
+                    "/p/web/inc.yml",
+                    "services:\n  i:\n    env_file: never.env\n",
+                ),
+                (
+                    "/p/web/ext/base.yml",
+                    "services:\n  base:\n    env_file: ${BASE}/ext/base.env\n",
+                ),
+            ],
+        );
+        assert_eq!(err, None);
+        let inc = &paths[0];
+        assert_eq!(inc.kind, HostPathKind::Include);
+        assert!(inc.uninterpolated());
+        assert_eq!(inc.unresolved(), Some("MISSING unset"));
+        assert!(!paths.iter().any(|h| h.path == "never.env"));
+        assert!(
+            paths
+                .iter()
+                .any(|h| h.kind == HostPathKind::EnvFile && h.path == "/p/web/ext/base.env"),
+            "{paths:#?}"
+        );
+    }
+
     /// `required: false` edges are kept, apart from the required ones (an
     /// implicit dependency renders as required).
     #[test]
@@ -1424,6 +1939,7 @@ mod tests {
             service: service.into(),
             oneoff: oneoff.into(),
             config_hash: hash.into(),
+            image: String::new(),
         }
     }
 
@@ -1439,7 +1955,7 @@ mod tests {
             hashed("app", "True", "old"),
             hashed("gone", "False", "x"),
         ];
-        let got: Vec<(String, String)> = stale_containers(&hashes, &containers, None)
+        let got: Vec<(String, String)> = stale_containers(&[&hashes], &containers, None)
             .into_iter()
             .map(|r| (r.path, r.rule))
             .collect();
@@ -1451,9 +1967,34 @@ mod tests {
             )]
         );
         let app: BTreeSet<String> = ["app".to_string()].into();
-        assert!(stale_containers(&hashes, &containers, Some(&app)).is_empty());
+        assert!(stale_containers(&[&hashes], &containers, Some(&app)).is_empty());
         assert!(parse_config_hashes("app\n").is_err());
         assert!(parse_config_hashes("app a b\n").is_err());
+    }
+
+    /// A container an admin's `up` created from the render without the
+    /// helper's pins is not stale to a tenant's run, which judges the pinned
+    /// render: either rendering of the same files is the config judged. One
+    /// matching neither is.
+    #[test]
+    fn a_container_from_the_unpinned_render_is_not_stale() {
+        let pinned = parse_config_hashes("app pinned\ndb same\n").unwrap();
+        let unpinned = parse_config_hashes("app tagged\ndb same\n").unwrap();
+        let containers = [
+            hashed("app", "False", "tagged"),
+            hashed("db", "False", "same"),
+        ];
+        assert_eq!(
+            stale_containers(&[&pinned], &containers, None).len(),
+            1,
+            "judged against the pinned render alone, the admin's container is stale"
+        );
+        assert!(stale_containers(&[&pinned, &unpinned], &containers, None).is_empty());
+        let other = [hashed("app", "False", "edited")];
+        assert_eq!(
+            stale_containers(&[&pinned, &unpinned], &other, None).len(),
+            1
+        );
     }
 
     /// `start <service>` starts what it depends on, transitively and
@@ -1478,7 +2019,7 @@ mod tests {
             hashed("vol", "False", "old"),
             hashed("other", "False", "old"),
         ];
-        let got: Vec<String> = stale_containers(&hashes, &containers, Some(&closure))
+        let got: Vec<String> = stale_containers(&[&hashes], &containers, Some(&closure))
             .into_iter()
             .map(|r| r.path)
             .collect();

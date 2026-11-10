@@ -149,7 +149,8 @@ mod tests {
             .unwrap()
             .guard()
             .clone();
-        ZfsManager::new(runner, "host", "deploy").with_guard(guard)
+        ZfsManager::new(runner, "host", "deploy", crate::caller::CallerRole::Admin)
+            .with_guard(guard)
     }
 
     fn snap(name: &str, txg: u64, userrefs: u64) -> SnapshotRow {
@@ -160,6 +161,7 @@ mod tests {
             clones_hidden: 0,
             creation: 1_700_000_000 + txg,
             createtxg: txg,
+            guid: None,
         }
     }
 

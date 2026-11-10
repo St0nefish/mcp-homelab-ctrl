@@ -1,0 +1,11 @@
+Change owner, group or mode of /tank/apps on box1
+Why it asks: changes a policy root itself
+
+Reasons:
+  - it changes policy root /tank/apps itself: its owner, group and mode decide who reaches everything under it
+Target (as the server resolved it):
+  node: box1
+  path: /tank/apps
+  mode: 0777
+  owner: 1000
+Tool: homelab_file_attrs (file.attrs)

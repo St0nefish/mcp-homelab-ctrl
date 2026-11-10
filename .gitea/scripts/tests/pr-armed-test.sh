@@ -54,6 +54,8 @@ check armed "owner's PR, pushes by the owner and the CI bot" \
   owner "$NO_LABEL" "$(timeline "$(push 1 owner 10)" "$(push 2 ci-bot 20)")" "$((T0 + 20))"
 check refused "owner's PR, a collaborator pushed, no label" \
   owner "$NO_LABEL" "$(timeline "$(push 1 owner 10)" "$(push 2 collab 20)")" "$((T0 + 20))"
+check refused "owner's PR, a push with no recorded pusher, no label" \
+  owner "$NO_LABEL" "$(timeline "$(push 1 owner 10)" '{"id":2,"type":"pull_push","user":null}')" "$((T0 + 20))"
 check armed "owner's PR, a collaborator pushed, then the owner labelled" \
   owner "$WITH_LABEL" "$(timeline "$(push 1 collab 10)" "$(label 2 owner 20)")" "$((T0 + 5))"
 check refused "owner's PR, labelled, then a collaborator pushed" \

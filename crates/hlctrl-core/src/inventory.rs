@@ -81,6 +81,13 @@ pub struct NodeEntry {
     /// optional on a docker node and only feeds the compose-path fallback.
     #[serde(default = "default_true")]
     pub helper: bool,
+    /// The node's LAN address: what the compose standards expect a
+    /// published port to bind (rule `standards:port_bind`). Optional, no
+    /// default: absent, a port's address is not compared with it (a port
+    /// on every interface is still a finding). Must parse as an IPv4 or
+    /// IPv6 address.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub lan_ip: Option<std::net::IpAddr>,
 }
 
 /// The `fs_rules` key with its separators stripped — what [`normalize_key`]
@@ -171,6 +178,8 @@ struct NodeEntryDe {
     enabled: bool,
     #[serde(default = "default_true")]
     helper: bool,
+    #[serde(default)]
+    lan_ip: Option<String>,
     /// Every key above that is not one of the above. Tolerated, except for
     /// `fs_rules` and a near-miss of it (see [`is_fs_rules_typo`]) and the
     /// legacy `zfs` boolean.
@@ -215,6 +224,16 @@ impl<'de> Deserialize<'de> for NodeEntry {
             .transpose()
             .map_err(serde::de::Error::custom)?
             .unwrap_or_default();
+        let lan_ip = de
+            .lan_ip
+            .as_deref()
+            .map(|v| {
+                v.parse::<std::net::IpAddr>().map_err(|_| {
+                    format!("lan_ip {v:?} is not an IP address (write the node's LAN address, e.g. 192.168.1.10)")
+                })
+            })
+            .transpose()
+            .map_err(serde::de::Error::custom)?;
         check_ssh_field("ssh_host", &de.ssh_host, &['@', '/'], true)
             .map_err(serde::de::Error::custom)?;
         check_ssh_field("ssh_user", &de.ssh_user, &['@', '/', ':'], false)
@@ -229,6 +248,7 @@ impl<'de> Deserialize<'de> for NodeEntry {
             roles: de.roles,
             enabled: de.enabled,
             helper: de.helper,
+            lan_ip,
         })
     }
 }
@@ -454,6 +474,27 @@ nodes:
     #[test]
     fn parse_succeeds() {
         let _ = load_fixture();
+    }
+
+    /// `lan_ip` is optional with no default, and must be an address.
+    #[test]
+    fn lan_ip_is_an_address_or_absent() {
+        let inv = Inventory::from_str(
+            "nodes:\n  a:\n    ssh_host: a\n    ssh_user: u\n    lan_ip: 198.18.1.10\n  \
+             b:\n    ssh_host: b\n    ssh_user: u\n",
+        )
+        .unwrap();
+        assert_eq!(
+            inv.get("a").unwrap().lan_ip,
+            Some("198.18.1.10".parse().unwrap())
+        );
+        assert_eq!(inv.get("b").unwrap().lan_ip, None);
+        let Err(e) = Inventory::from_str(
+            "nodes:\n  a:\n    ssh_host: a\n    ssh_user: u\n    lan_ip: charlie.lan\n",
+        ) else {
+            panic!("a host name is not an address")
+        };
+        assert!(e.to_string().contains("lan_ip"), "{e}");
     }
 
     #[test]

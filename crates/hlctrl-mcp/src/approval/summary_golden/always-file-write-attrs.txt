@@ -1,0 +1,20 @@
+Write /tank/apps/web/conf/site.conf of web on box1
+Why it asks: this tool always asks
+change +1 -1 lines · chown www-data:media, chmod 0640
+
+Reasons:
+  - every call of this tool asks for approval
+Target (as the server resolved it):
+  node: box1
+  project: web
+  path: /tank/apps/web/conf/site.conf
+Owner, group and mode it sets:
+  $ chown www-data:media
+  $ chmod 0640
+Diff (+1 -1):
+  --- /tank/apps/web/conf/site.conf
+  +++ /tank/apps/web/conf/site.conf
+  @@ -1 +1 @@
+  -listen 80;
+  +listen 8080;
+Tool: homelab_file_write (file.write)

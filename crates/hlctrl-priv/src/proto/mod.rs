@@ -15,7 +15,9 @@
 //!   detection compares (§4.6).
 //! - [`zfs_ops`] — the `zfs.*`, `proc.*` and `nfsd.*` ops.
 //! - [`docker_ops`] — the `docker.*` and `compose.*` ops.
+//! - [`role`] — the caller's role every content op carries.
 //! - [`sanoid_ops`] — the `sanoid.*` ops.
+//! - [`host_ops`] — the `host.*` ops.
 //! - `schema` (tests only) — the protocol schema snapshot and its
 //!   breaking-change check (§4.6).
 
@@ -25,8 +27,10 @@ pub mod docker_ops;
 pub mod error;
 pub mod frame;
 pub mod fs_ops;
+pub mod host_ops;
 pub mod method;
 pub mod ops;
+pub mod role;
 pub mod sanoid_ops;
 pub mod stream;
 pub mod types;
@@ -43,6 +47,7 @@ mod result_roundtrip;
 pub use error::{ErrorKind, HelperError};
 pub use method::Method;
 pub use ops::Op;
+pub use role::{Allowance, AllowanceFields, ProjectSet, Role, TenantRole};
 
 /// The helper's socket (§3.3): the one fixed path the relay connects to.
 /// root:hlctrl 0660, so only root and the `hlctrl` group can connect; the

@@ -87,7 +87,7 @@ mod tests {
 
     use axum::Router;
     use axum::routing::any;
-    use rmcp::model::{CallToolRequestParams, CallToolResult, Content};
+    use rmcp::model::{CallToolRequestParams, CallToolResult, ContentBlock};
     use rmcp::service::{RequestContext, RoleServer};
     use rmcp::transport::{StreamableHttpServerConfig, StreamableHttpService};
     use serde_json::{Value, json};
@@ -106,9 +106,9 @@ mod tests {
             &self,
             _request: CallToolRequestParams,
             _context: RequestContext<RoleServer>,
-        ) -> Result<CallToolResult, rmcp::ErrorData> {
+        ) -> Result<rmcp::model::CallToolResponse, rmcp::ErrorData> {
             tokio::time::sleep(self.hold).await;
-            Ok(CallToolResult::success(vec![Content::text("done")]))
+            Ok(CallToolResult::success(vec![ContentBlock::text("done")]).into())
         }
     }
 

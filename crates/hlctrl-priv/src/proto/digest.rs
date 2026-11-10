@@ -103,9 +103,14 @@ pub fn result_is_strict(m: Method) -> bool {
 
 /// SHA-256 hex of `v`'s canonical JSON.
 pub fn digest_of(v: &Value) -> String {
+    Sha256Hex::of(canonical_json(v).as_bytes()).to_string()
+}
+
+/// `v` as canonical JSON: compact, every object's keys in byte order.
+pub fn canonical_json(v: &Value) -> String {
     let mut s = String::new();
     write_canonical(v, &mut s);
-    Sha256Hex::of(s.as_bytes()).to_string()
+    s
 }
 
 /// `v` as compact JSON with every object's keys in byte order, whatever

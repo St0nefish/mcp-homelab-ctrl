@@ -255,6 +255,7 @@ pub async fn run(
         req.dataset,
         req.node,
         hlctrl_core::fs::capability::Capability::Datasets,
+        crate::CLI_CALLER,
     )
     .await?;
     let mgr = mgr
@@ -465,6 +466,7 @@ async fn run_btrfs(
         &cfg.deploy_user,
         req.node,
         hlctrl_core::fs::capability::Capability::Datasets,
+        crate::CLI_CALLER,
     )
     .await?;
     let pre = mgr.destroy_preflight(&path).await?;

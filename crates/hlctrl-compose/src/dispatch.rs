@@ -109,6 +109,7 @@ pub fn run_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<RunParams> 
         )
     };
     Ok(RunParams {
+        role: target.caller.role_for([&project]),
         project,
         verb,
         services,
@@ -186,6 +187,7 @@ pub fn build_params(target: &ComposeTarget, cmd: ComposeCmd) -> Result<Option<Bu
         services: run.services,
         no_cache: opts.no_cache,
         pull: opts.pull,
+        role: run.role,
     }))
 }
 
@@ -516,6 +518,7 @@ mod tests {
             "box4.lan",
             "deploy",
             "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
         )
     }
 
@@ -530,7 +533,10 @@ mod tests {
             if !err.is_empty() {
                 ctx.write_output(STREAM_ERR, err.as_bytes())?;
             }
-            Ok(ExitResult { exit_code: code })
+            Ok(ExitResult {
+                exit_code: code,
+                redactions: 0,
+            })
         });
         h
     }
@@ -602,7 +608,14 @@ mod tests {
     #[test]
     fn run_params_project_outside_the_grammar_is_invalid_input() {
         for bad in ["My App", "-x", "a;b", "", "bad\0name"] {
-            let t = ComposeTarget::new("n", bad, "h", "u", "/p");
+            let t = ComposeTarget::new(
+                "n",
+                bad,
+                "h",
+                "u",
+                "/p",
+                hlctrl_core::caller::CallerRole::Admin,
+            );
             let r = run_params(&t, ComposeCmd::Up);
             assert!(
                 matches!(r, Err(HlError::InvalidInput { .. })),
@@ -659,7 +672,7 @@ mod tests {
         assert_eq!(calls[0].host, "box4.lan");
         assert_eq!(
             calls[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild"})
         );
     }
 
@@ -692,12 +705,14 @@ mod tests {
             ctx.write_output(STREAM_ERR, b"build output\n")?;
             Ok(ExitResult {
                 exit_code: build_code,
+                redactions: 0,
             })
         });
         h.on_ctx::<ComposeRun, _>(move |ctx, _p| {
             ctx.write_output(STREAM_ERR, b"up output\n")?;
             Ok(ExitResult {
                 exit_code: run_code,
+                redactions: 0,
             })
         });
         h
@@ -712,7 +727,7 @@ mod tests {
         assert_eq!(r.stage, None);
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild"})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild"})
         );
     }
 
@@ -734,14 +749,14 @@ mod tests {
         );
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
-            serde_json::json!({
+            serde_json::json!({"role": "admin",
                 "project": "myapp", "services": ["web"], "no_cache": true, "pull": true
             })
         );
         // The run carries no options: its params are master's shape.
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": "rebuild", "services": ["web"]})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": "rebuild", "services": ["web"]})
         );
         assert!(r.success);
         assert_eq!(r.stage, Some(ComposeStage::Up));
@@ -766,7 +781,7 @@ mod tests {
         run(&h, ComposeCmd::Rebuild(opts)).await.0.unwrap();
         assert_eq!(
             h.calls_of(Method::ComposeBuild)[0].params,
-            serde_json::json!({"project": "myapp", "pull": true})
+            serde_json::json!({"role": "admin", "project": "myapp", "pull": true})
         );
         assert!(
             build_params(&make_target(), ComposeCmd::Up)
@@ -854,7 +869,10 @@ mod tests {
             let out: String = (0..total).map(|i| format!("o{i}\n")).collect();
             ctx.write_output(STREAM_OUT, out.as_bytes())?;
             ctx.write_output(STREAM_ERR, b"e0\ne1\n")?;
-            Ok(ExitResult { exit_code: 1 })
+            Ok(ExitResult {
+                exit_code: 1,
+                redactions: 0,
+            })
         });
         let (tx, rx) = mpsc::channel(total + 16);
         let r = run_compose_streaming(&h, &make_target(), ComposeCmd::Up, tx)
@@ -1129,7 +1147,14 @@ mod tests {
     #[tokio::test]
     async fn test_invalid_project_returns_err_without_a_call() {
         let h = helper("", "", 0);
-        let target = ComposeTarget::new("n", "Bad Project", "h", "u", "/p");
+        let target = ComposeTarget::new(
+            "n",
+            "Bad Project",
+            "h",
+            "u",
+            "/p",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
         let (tx, _rx) = mpsc::channel(64);
         let result = run_compose_streaming(&h, &target, ComposeCmd::Up, tx).await;
         assert!(
@@ -1414,6 +1439,8 @@ mod tests {
             labels: Default::default(),
             restart_policy: "no".into(),
             truncated: false,
+            redactions: 0,
+            scrub_incomplete: false,
         }
     }
 
@@ -1537,7 +1564,7 @@ mod tests {
         drain(rx).await;
         assert_eq!(
             h.calls_of(Method::ComposeRun)[0].params,
-            serde_json::json!({"project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]})
+            serde_json::json!({"role": "admin", "project": "myapp", "verb": {"kill": "KILL"}, "services": ["web"]})
         );
         assert_eq!(r.containers.len(), 1);
         let c = &r.containers[0];
@@ -1651,6 +1678,7 @@ mod tests {
                 os: "linux".into(),
                 arch: "amd64".into(),
                 variant: None,
+                healthcheck: None,
             })
         });
         h
@@ -1788,7 +1816,10 @@ mod tests {
                 std::thread::sleep(std::time::Duration::from_millis(LIVENESS_INTER_LINE_MS));
             }
             std::thread::sleep(std::time::Duration::from_millis(LIVENESS_TAIL_DELAY_MS));
-            Ok(ExitResult { exit_code: 0 })
+            Ok(ExitResult {
+                exit_code: 0,
+                redactions: 0,
+            })
         });
         h
     }

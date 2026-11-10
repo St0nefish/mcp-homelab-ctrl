@@ -11,11 +11,12 @@ use std::fmt;
 
 use serde::{Deserialize, Serialize};
 
-use crate::floor::{FloorEffect, FloorRule};
+use crate::floor::FloorRule;
 
 use super::frame::limits;
 use super::method::Method;
 use super::ops::{NoParams, Op};
+use super::role::Role;
 use super::stream::StreamIn;
 use super::types::{NameError, PathRef, ProjectName, RelPath, RootName, ServiceName};
 
@@ -696,6 +697,8 @@ impl Op for DockerContainerInspect {
 #[serde(deny_unknown_fields)]
 pub struct ContainerParams {
     pub container: ContainerRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -715,8 +718,8 @@ pub struct ContainerInspect {
     pub privileged: bool,
     /// Mount sources whose reach to the daemon socket could not be judged
     /// (an untrusted symlink on the way, an I/O error), §10.6. Not counted
-    /// as privileged; `docker.exec` refuses them under
-    /// `exec_into_privileged = false`.
+    /// as privileged; `docker.exec` refuses them to a tenant whose allowance
+    /// lacks `exec_privileged`.
     #[serde(default)]
     pub unjudged_mounts: Vec<String>,
     /// The `com.docker.compose.*` labels only.
@@ -789,6 +792,19 @@ pub struct ContainerDetail {
     /// string passed [`DETAIL_VALUE_MAX`]. Omitted when false.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// health output, label values and mount sources; or, when the set
+    /// could not be established, how many of those were withheld whole.
+    /// Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 /// `.State`, and `.RestartCount`.
@@ -865,6 +881,10 @@ pub struct DetailNetwork {
     /// `IPAddress`; empty when the container is not running.
     pub ip: String,
     pub aliases: Vec<String>,
+    /// `GwPriority` (Docker Engine 28 and newer): which network's gateway
+    /// the container's default route uses. Absent from an older engine.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gw_priority: Option<i64>,
 }
 
 /// `docker.image_inspect`.
@@ -892,6 +912,30 @@ pub struct ImageInspect {
     pub arch: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub variant: Option<String>,
+    /// `.Config.Healthcheck`: the image's own HEALTHCHECK, when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub healthcheck: Option<ImageHealthcheck>,
+}
+
+/// An image's HEALTHCHECK (`.Config.Healthcheck`), durations in
+/// nanoseconds as docker reports them; zero is unset.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ImageHealthcheck {
+    /// `Test`: `["CMD", ...]`, `["CMD-SHELL", "..."]` or `["NONE"]`.
+    pub test: Vec<String>,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub interval: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub timeout: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub start_period: i64,
+    #[serde(default, skip_serializing_if = "is_zero_i64")]
+    pub retries: i64,
+}
+
+fn is_zero_i64(n: &i64) -> bool {
+    *n == 0
 }
 
 // ---------------------------------------------------------------------------
@@ -921,6 +965,17 @@ pub struct LogsResult {
     /// bytes were streamed.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub truncated: bool,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// streamed output. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -933,6 +988,8 @@ pub struct LogsParams {
     pub since: Option<Since>,
     #[serde(default)]
     pub follow: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// An empty result object, `{}`.
@@ -981,6 +1038,8 @@ pub struct ExecParams {
     /// content. At most [`EXEC_SCRUB_ENV_MAX`]. Names only, never values.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub scrub_env: Vec<ExecScrubEnvName>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// The most names `docker.exec`'s `scrub_env` may carry.
@@ -1027,9 +1086,16 @@ pub struct ExecResult {
     /// in the output. Omitted when 0.
     #[serde(default, skip_serializing_if = "is_zero")]
     pub redactions: u32,
+    /// The scrub set was incomplete (§8.2): a project or an entry of the
+    /// node-wide set, or of what the container gets from another
+    /// directory's `secrets/`, could not be read and was skipped (logged on
+    /// the node). A value it held may be in the output in clear. Omitted
+    /// when false.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub scrub_incomplete: bool,
 }
 
-fn is_zero(n: &u32) -> bool {
+pub(crate) fn is_zero(n: &u32) -> bool {
     *n == 0
 }
 
@@ -1038,6 +1104,10 @@ fn is_zero(n: &u32) -> bool {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ExitResult {
     pub exit_code: i32,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in the
+    /// streamed output. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
 }
 
 // ---------------------------------------------------------------------------
@@ -1138,6 +1208,17 @@ pub struct ImageRow {
     pub size: String,
 }
 
+/// A docker network by name, and its definition.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NamedNetwork {
+    pub name: String,
+    pub spec: NetworkSpec,
+    /// `true`: the live docker network. `false`: what the compose file
+    /// that declares it says (the network does not exist yet).
+    pub live: bool,
+}
+
 /// `docker.df`.
 pub struct DockerDf;
 
@@ -1164,6 +1245,298 @@ pub struct DfResult {
     pub containers: DfRow,
     pub volumes: DfRow,
     pub build_cache: DfRow,
+}
+
+// ---------------------------------------------------------------------------
+// docker.networks / docker.volumes / docker.container_labels
+// ---------------------------------------------------------------------------
+
+/// The most networks `docker.networks` reports.
+pub const NETWORKS_MAX: usize = 1000;
+/// The most members `docker.networks` reports per network.
+pub const NETWORK_MEMBERS_MAX: usize = 1000;
+/// The most volumes `docker.volumes` reports.
+pub const VOLUMES_MAX: usize = 1000;
+/// The most containers `docker.container_labels` reports.
+pub const LABEL_ROWS_MAX: usize = 1000;
+
+/// `docker.networks`: every network of the node (`docker network ls`, the
+/// helper's own list), with what it is and who is attached. The admin's;
+/// a tenant is `denied` (`tenant_scope`): other projects' networks are
+/// outside its scope.
+pub struct DockerNetworks;
+
+impl Op for DockerNetworks {
+    const METHOD: Method = Method::DockerNetworks;
+    type Params = RoleParams;
+    type Result = NetworksResult;
+}
+
+/// The params of an op that takes nothing but the caller's role.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct RoleParams {
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworksResult {
+    /// At most [`NETWORKS_MAX`], in `docker network ls` order.
+    pub networks: Vec<NetworkRow>,
+    /// More networks exist than were reported.
+    pub truncated: bool,
+}
+
+/// One network, as `docker network inspect` describes it.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkRow {
+    pub name: String,
+    /// The full id.
+    pub id: String,
+    pub driver: String,
+    pub internal: bool,
+    /// `.IPAM.Config[].Subnet`, in docker's order.
+    pub subnets: Vec<String>,
+    pub labels: std::collections::BTreeMap<String, String>,
+    /// The containers attached (`.Containers`), at most
+    /// [`NETWORK_MEMBERS_MAX`], by container name.
+    pub members: Vec<NetworkMember>,
+    /// More members exist than were reported.
+    pub members_truncated: bool,
+}
+
+impl NetworkRow {
+    /// The compose project that created the network, by its
+    /// `com.docker.compose.project` label.
+    pub fn compose_project(&self) -> Option<&str> {
+        self.labels
+            .get(WellKnownLabel::ComposeProject.as_str())
+            .map(String::as_str)
+    }
+}
+
+/// A container attached to a network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkMember {
+    /// The container's name, without docker's leading `/`.
+    pub container: String,
+    /// The endpoint's IPv4 address with its prefix length
+    /// (`172.18.0.2/16`), when it has one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipv4: Option<String>,
+}
+
+/// `docker.network_remove`: remove one network docker lists, by the id the
+/// helper resolved, once nothing is attached to it.
+pub struct DockerNetworkRemove;
+
+impl Op for DockerNetworkRemove {
+    const METHOD: Method = Method::DockerNetworkRemove;
+    type Params = NetworkRemoveParams;
+    type Result = NetworkRemoveResult;
+}
+
+/// The networks docker itself maintains, which `docker.network_remove`
+/// never removes.
+pub const BUILTIN_NETWORKS: &[&str] = &["bridge", "host", "none", "ingress", "docker_gwbridge"];
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworkRemoveParams {
+    /// A lookup key into `docker network ls`.
+    pub name: super::role::NetworkName,
+    /// When given, the network's `com.docker.compose.project` label must
+    /// name this project (`conflict`, reason `project_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_project: Option<ProjectName>,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkRemoveResult {
+    pub name: String,
+    /// The full id removed.
+    pub id: String,
+    /// The network's compose project label, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
+/// `docker.volumes`: the volumes compose created for a project (labelled
+/// `com.docker.compose.project=<project>`), by name. A read: nothing is
+/// deleted. A tenant only for its own projects (`tenant_scope`).
+pub struct DockerVolumes;
+
+impl Op for DockerVolumes {
+    const METHOD: Method = Method::DockerVolumes;
+    type Params = VolumesParams;
+    type Result = VolumesResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumesParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumesResult {
+    /// At most [`VOLUMES_MAX`].
+    pub volumes: Vec<VolumeRow>,
+    /// More volumes exist than were reported.
+    pub truncated: bool,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeRow {
+    pub name: String,
+    pub driver: String,
+}
+
+/// A container label `docker.container_labels` may read: a closed set, so
+/// no other label (and no value a label might carry for an app) is
+/// representable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub enum WellKnownLabel {
+    #[serde(rename = "traefik.enable")]
+    TraefikEnable,
+    #[serde(rename = "traefik.docker.network")]
+    TraefikDockerNetwork,
+    #[serde(rename = "com.docker.compose.project")]
+    ComposeProject,
+    #[serde(rename = "com.docker.compose.service")]
+    ComposeService,
+    #[serde(rename = "com.docker.compose.config-hash")]
+    ComposeConfigHash,
+}
+
+impl WellKnownLabel {
+    pub const ALL: &'static [WellKnownLabel] = &[
+        WellKnownLabel::TraefikEnable,
+        WellKnownLabel::TraefikDockerNetwork,
+        WellKnownLabel::ComposeProject,
+        WellKnownLabel::ComposeService,
+        WellKnownLabel::ComposeConfigHash,
+    ];
+
+    /// The label key.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            WellKnownLabel::TraefikEnable => "traefik.enable",
+            WellKnownLabel::TraefikDockerNetwork => "traefik.docker.network",
+            WellKnownLabel::ComposeProject => "com.docker.compose.project",
+            WellKnownLabel::ComposeService => "com.docker.compose.service",
+            WellKnownLabel::ComposeConfigHash => "com.docker.compose.config-hash",
+        }
+    }
+}
+
+impl fmt::Display for WellKnownLabel {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// `docker.container_labels`: the values of some [`WellKnownLabel`]s on
+/// each container. Running containers only unless `include_stopped`. The
+/// admin may list every container, or one project's; a tenant must name a
+/// project of its own (`tenant_scope`).
+pub struct DockerContainerLabels;
+
+impl Op for DockerContainerLabels {
+    const METHOD: Method = Method::DockerContainerLabels;
+    type Params = ContainerLabelsParams;
+    type Result = ContainerLabelsResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct ContainerLabelsParams {
+    /// The labels to read: at least one, no duplicate.
+    pub keys: LabelKeys,
+    /// Only this project's containers (`com.docker.compose.project`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<ProjectName>,
+    #[serde(default)]
+    pub include_stopped: bool,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// A non-empty, duplicate-free list of [`WellKnownLabel`]s.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(try_from = "Vec<WellKnownLabel>", into = "Vec<WellKnownLabel>")]
+pub struct LabelKeys(Vec<WellKnownLabel>);
+
+impl LabelKeys {
+    /// # Errors
+    ///
+    /// [`NameError`] for an empty list or a duplicate.
+    pub fn new(keys: Vec<WellKnownLabel>) -> Result<Self, NameError> {
+        if keys.is_empty() {
+            return Err(name_error("keys", "", "must name at least one label"));
+        }
+        let mut seen = std::collections::BTreeSet::new();
+        if let Some(dup) = keys.iter().find(|k| !seen.insert(**k)) {
+            return Err(name_error("keys", dup.as_str(), "is named twice"));
+        }
+        Ok(Self(keys))
+    }
+
+    pub fn iter(&self) -> impl Iterator<Item = WellKnownLabel> + '_ {
+        self.0.iter().copied()
+    }
+}
+
+impl TryFrom<Vec<WellKnownLabel>> for LabelKeys {
+    type Error = NameError;
+    fn try_from(v: Vec<WellKnownLabel>) -> Result<Self, NameError> {
+        Self::new(v)
+    }
+}
+
+impl From<LabelKeys> for Vec<WellKnownLabel> {
+    fn from(k: LabelKeys) -> Self {
+        k.0
+    }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerLabelsResult {
+    /// At most [`LABEL_ROWS_MAX`].
+    pub containers: Vec<ContainerLabelsRow>,
+    /// More containers exist than were reported.
+    pub truncated: bool,
+}
+
+/// One container's values of the labels asked for. A label the container
+/// does not carry (or carries empty) is absent from `values`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ContainerLabelsRow {
+    /// The container's name.
+    pub container: String,
+    /// The full 64-hex id.
+    pub id: String,
+    /// Keyed by the label ([`WellKnownLabel::as_str`]).
+    pub values: std::collections::BTreeMap<String, String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -1320,12 +1693,13 @@ pub enum HostPathKind {
     /// `docker inspect` shows to anyone who can list containers.
     LabelFile,
     /// `services.*.volumes_from[]` naming `container:<name>`: every mount of
-    /// a container outside the project. Always refused (`container_ref`).
+    /// a container outside the project (`container_ref`): admitted for an
+    /// admin; for a tenant, refused unless its baseline holds it.
     VolumesFrom,
     /// Not a path: a container capability a service sets (§10.10). The
     /// report's `path` names it (`privileged`, `cap_add:NET_ADMIN`,
-    /// `network_mode:host`, `gpus`, ...), and only the `compose.grants`
-    /// entry for that `project/service` admits it.
+    /// `network_mode:host`, `gpus`, ...). Admitted for an admin; for a tenant,
+    /// only by its allowance (or the project's baseline).
     Capability,
 }
 
@@ -1385,13 +1759,23 @@ pub struct HostPathReport {
     pub path: String,
     pub read_only: bool,
     pub allowed: bool,
-    /// The rule that allowed (`project_local`, `bind_allow`,
-    /// `socket_proxy:<read|write>`, `class:<name>`, `profile:<name>`,
-    /// `secrets_delivery`; `compose_grant` for a [`HostPathKind::Capability`],
-    /// `compose_network` for an existing network the node-level
-    /// `compose.networks` list admits)
-    /// or refused it (§10.3, §10.10).
+    /// The rule that allowed it or refused it (§10.3, §10.10). Allowed: what
+    /// the project may use on its own (`project_local`, `secrets_delivery`,
+    /// `socket_proxy:read`); for an admin, `admin` for anything else short of
+    /// the floor; for a tenant, `allowance:<field>` for what its grant's
+    /// allowance admits (`allowance:binds`, `allowance:networks`, ...).
+    /// Refused: a [`BindRule`] id.
     pub rule: String,
+    /// A path compose reads written with variables (`${VAR}`) that the
+    /// helper resolved from the project's env files: the path as written.
+    /// `path` is then the resolved path, judged as if written so.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
+    /// A path whose variables the helper could not resolve: why, naming the
+    /// variable or form (`PROJECT_BASE_PATH unset`). `path` is then as
+    /// written, and the rule `interpolated` for a tenant.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
 }
 
 /// One refusal in a `bind_denied` error's `data.violations` (§4.5).
@@ -1403,6 +1787,38 @@ pub struct BindViolation {
     pub kind: HostPathKind,
     pub path: String,
     pub rule: String,
+    /// For a tenant refused an item outside its project: the item, so the
+    /// refusal can name the grant allowance field that would admit it.
+    /// Absent for a refusal no allowance lifts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub item: Option<crate::baseline::item::Item>,
+    /// As [`HostPathReport::written`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub written: Option<String>,
+    /// As [`HostPathReport::detail`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+}
+
+/// One line of a `bind_denied` message: `[service <s>: ]<kind> <path>
+/// (<rule>)`, the path as written first when it was resolved
+/// (`env_file ${BASE}/x.env -> /p/x.env (floor:other_project)`), and why it
+/// was not beside the rule (`(interpolated: BASE unset)`).
+impl fmt::Display for BindViolation {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        if let Some(s) = &self.service {
+            write!(f, "service {s}: ")?;
+        }
+        write!(f, "{} ", self.kind)?;
+        if let Some(w) = &self.written {
+            write!(f, "{w} -> ")?;
+        }
+        write!(f, "{} ({}", self.path, self.rule)?;
+        if let Some(d) = &self.detail {
+            write!(f, ": {d}")?;
+        }
+        f.write_str(")")
+    }
 }
 
 /// A bind-policy refusal (§10.3): the one definition of every rule id a
@@ -1411,20 +1827,23 @@ pub struct BindViolation {
 /// it back with [`BindRule::parse`].
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub enum BindRule {
-    /// A refuse-everything floor (`floor:<id>`): only a [`FloorRule`] whose
-    /// effect is [`FloorEffect::Refuse`]. The write-only floors are never a
-    /// bind refusal of their own; a path holding a `secrets/` directory is
-    /// [`FixedBindRule::SecretDir`].
+    /// A floor path a bind may not reach without an allowance (`floor:<id>`):
+    /// only a [`FloorRule`] for which [`is_bind_floor`] holds. The write-only
+    /// floors are never a bind refusal of their own (a path holding a
+    /// `secrets/` directory is [`FixedBindRule::SecretDir`]), and a
+    /// `.zfs`/`.snapshots` path is judged as an ordinary bind source.
     Floor(FloorRule),
-    /// `read_only_required:<name>`: the class or profile `name` admits the
-    /// path only read-only. The name is never empty.
-    ReadOnlyRequired(String),
     /// A refusal whose id is fixed.
     Fixed(FixedBindRule),
 }
 
 crate::floor::id_enum! {
-    /// A bind refusal whose id carries no data.
+    /// A bind refusal whose id carries no data. Which caller each one
+    /// refuses is the compose judge's class of it
+    /// (`crate::compose::judge::class_of`): an admin is refused only what
+    /// cannot be judged at all; a tenant also what is outside its project
+    /// and its allowance ("not granted" below), and what the helper cannot
+    /// vouch for between the check and the verb.
     pub enum FixedBindRule {
         /// The project directory or a parent of it.
         ProjectDir => "floor:project_dir",
@@ -1444,9 +1863,12 @@ crate::floor::id_enum! {
         Symlink => "symlink",
         /// A file compose reads that is not a regular file.
         NotRegularFile => "not_regular_file",
-        /// A raw path that still holds `$`.
+        /// A raw path whose variables the helper could not resolve from
+        /// the project's env files.
         Interpolated => "interpolated",
-        /// A file in `secrets/` compose interpolates from.
+        /// A file compose interpolates from in a `secrets/` directory other
+        /// than the project's own: its values are outside the project's
+        /// scrub set.
         SecretsInterpolation => "secrets_interpolation",
         /// An `include` or `extends` file outside the project.
         OutsideProject => "outside_project",
@@ -1467,7 +1889,7 @@ crate::floor::id_enum! {
         ContainerRef => "container_ref",
         /// No rule admits the path.
         NotAllowed => "not_allowed",
-        /// A write-tier socket proxy the policy does not opt in.
+        /// A write-tier socket proxy the tenant's allowance does not admit.
         SocketProxyWriteNotAllowed => "socket_proxy_write_not_allowed",
         /// The path cannot be resolved (empty, `~user`).
         InvalidPath => "invalid_path",
@@ -1491,7 +1913,7 @@ crate::floor::id_enum! {
         /// than `runc`, not granted.
         CapGpu => "capability:gpu",
         /// A named device (a CDI name in `devices`, or a `device_ids` entry
-        /// of a device request) that the grant's `devices` does not list.
+        /// of a device request) the tenant's allowance `devices` does not list.
         CapDevices => "capability:devices",
         /// A `group_add` entry not granted.
         CapGroupAdd => "capability:group_add",
@@ -1502,10 +1924,10 @@ crate::floor::id_enum! {
         CapLogging => "capability:logging",
         /// A negative `oom_score_adj` or `oom_kill_disable`, not granted.
         CapOom => "capability:oom",
-        /// The grant pins an `image` the service does not run as written,
+        /// The tenant's allowance pins an `image` the service does not run as written,
         /// or the service builds its image.
         CapImageMismatch => "capability:image_mismatch",
-        /// The grant pins an `image` that is built in the project, or that
+        /// The tenant's allowance pins an `image` that is built in the project, or that
         /// the helper did not pin the run to its registry digest (the render
         /// does not show the pin, or the name is no image reference).
         CapImageUnverified => "capability:image_unverified",
@@ -1514,11 +1936,11 @@ crate::floor::id_enum! {
         /// vetted proxy.
         SocketProxyUnverified => "socket_proxy_unverified",
         /// A rendered compose key (or a value of one) the check neither
-        /// judges nor knows to be harmless; never admitted.
+        /// judges nor knows to be harmless: out of a tenant's scope.
         UnjudgedKey => "unjudged_key",
         /// A named volume with a driver other than `local`, or `driver_opts`
         /// that are neither a bind the bind check judges nor a plain
-        /// `tmpfs`; never admitted.
+        /// `tmpfs`: out of a tenant's scope.
         VolumeDriver => "volume_driver",
         /// An existing volume labelled with another compose project.
         OtherProjectVolume => "other_project_volume",
@@ -1529,8 +1951,9 @@ crate::floor::id_enum! {
         /// other than the one the check judged (its config-hash label differs
         /// from the rendered service's): run `up` to recreate it.
         StaleContainer => "stale_container",
-        /// An existing network a service attaches to whose driver is not
-        /// `bridge`, or whose options are not the harmless bridge ones.
+        /// A network definition (a project item), or an existing network a
+        /// service attaches to, whose driver is not `bridge`, or whose
+        /// options are not the harmless bridge ones.
         NetworkDriver => "network_driver",
         /// An existing network labelled with another compose project.
         OtherProjectNetwork => "other_project_network",
@@ -1546,9 +1969,23 @@ impl From<FixedBindRule> for BindRule {
     }
 }
 
+/// Whether a [`FloorRule`] is a bind rule of its own (`floor:<id>`): the
+/// docker state and host secret store floors. No wildcard arm.
+pub const fn is_bind_floor(rule: FloorRule) -> bool {
+    match rule {
+        FloorRule::DockerSystem | FloorRule::RunSecrets => true,
+        // The file ops alone: a bind is judged by the bind rules.
+        FloorRule::SnapshotDir
+        | FloorRule::SecretDir
+        | FloorRule::SecretName
+        | FloorRule::SecretContent
+        | FloorRule::PseudoFs
+        | FloorRule::HelperIntegrity => false,
+    }
+}
+
 impl BindRule {
     const FLOOR: &'static str = "floor:";
-    const READ_ONLY_REQUIRED: &'static str = "read_only_required:";
 
     /// The rule id as the wire carries it.
     pub fn id(&self) -> String {
@@ -1557,16 +1994,13 @@ impl BindRule {
 
     /// The rule a wire id names, or `None` for an id no variant produces.
     pub fn parse(id: &str) -> Option<BindRule> {
-        if let Some(name) = id.strip_prefix(Self::READ_ONLY_REQUIRED) {
-            return (!name.is_empty()).then(|| BindRule::ReadOnlyRequired(name.to_string()));
-        }
         if let Some(r) = FixedBindRule::ALL.iter().find(|r| r.id() == id) {
             return Some(BindRule::Fixed(*r));
         }
         let floor = id.strip_prefix(Self::FLOOR)?;
         FloorRule::ALL
             .iter()
-            .find(|r| r.effect() == FloorEffect::Refuse && r.id() == floor)
+            .find(|r| is_bind_floor(**r) && r.id() == floor)
             .map(|r| BindRule::Floor(*r))
     }
 }
@@ -1575,7 +2009,6 @@ impl fmt::Display for BindRule {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             BindRule::Floor(r) => write!(f, "{}{}", Self::FLOOR, r.id()),
-            BindRule::ReadOnlyRequired(name) => write!(f, "{}{name}", Self::READ_ONLY_REQUIRED),
             BindRule::Fixed(r) => f.write_str(r.id()),
         }
     }
@@ -1601,6 +2034,14 @@ pub struct ConfigParams {
     pub project: ProjectName,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub candidate: Option<Candidate>,
+    /// Who the request is made for.
+    pub role: Role,
+    /// The `shared` allowance fields of the server's policy, for the report
+    /// only: an item they would admit is reported `in_shared` rather than
+    /// `new` ([`ItemStatus::InShared`]). They admit nothing: the refusals and
+    /// every verdict are this role's alone.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub report_shared: Option<super::role::AllowanceFields>,
 }
 
 /// A proposed replacement for one of the project's compose files.
@@ -1614,7 +2055,7 @@ pub struct Candidate {
     pub content: StreamIn,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct ConfigReport {
     /// Compose rendered the project.
@@ -1624,6 +2065,207 @@ pub struct ConfigReport {
     pub error: Option<String>,
     pub services: Vec<String>,
     pub host_paths: Vec<HostPathReport>,
+    /// Every out-of-scope item of the render (every profile enabled), each
+    /// `(service, item)` once, with its status for this role.
+    #[serde(default)]
+    pub items: Vec<RenderItem>,
+    /// What a run of the project by this role would refuse (every profile
+    /// enabled): the refused entries of `host_paths`, as `bind_denied`
+    /// carries them.
+    #[serde(default)]
+    pub refusals: Vec<BindViolation>,
+    /// Where the baseline the report judged with came from.
+    #[serde(default)]
+    pub baseline: BaselineSource,
+    /// Each rendered service (every profile enabled) and the services it
+    /// depends on: every `depends_on` edge, `required: false` ones included.
+    /// A run naming services also deploys what they depend on
+    /// ([`dependency_closure`]), and that is what its approval covers.
+    /// Omitted when the project did not render.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub depends_on: std::collections::BTreeMap<String, Vec<String>>,
+    /// How many secret values (§8.2) were replaced by `<redacted>` in
+    /// `error`, the paths and the items. Omitted when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+    /// What the controller's compose standards checks read
+    /// (`hlctrl_core::standards`): the raw compose files and the render.
+    /// Omitted when the project did not render, and by a helper that
+    /// predates it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub standards: Option<StandardsSources>,
+}
+
+/// The sources of a project's compose standards check: what a render no
+/// longer shows (relative paths as written, the list or mapping form of a
+/// network attachment, comments, line numbers) comes from the raw files, and
+/// what compose decided (merged `extends`, interpolated values, the implicit
+/// `default` network) from the render. Known secret values are scrubbed
+/// from both, as from the rest of the report.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsSources {
+    /// The project directory, absolute.
+    pub project_dir: String,
+    /// Every compose file compose reads for the project, the `-f` files
+    /// first (a candidate in place of its file), then each file reached
+    /// through `include` or `extends` inside the project directory.
+    pub files: Vec<StandardsFile>,
+    /// The project's render (`docker compose config --format json`, every
+    /// profile enabled), cut to the keys the standards read
+    /// ([`STANDARDS_SERVICE_KEYS`]): no environment.
+    pub render: serde_json::Value,
+    /// Files left out of `files` because the sources would exceed
+    /// [`STANDARDS_SOURCES_MAX`] bytes.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub omitted: Vec<String>,
+    /// The live docker network of each network the render names (by its
+    /// docker name), for those that exist: driver, `internal` and labels
+    /// decide the `gw_priority` an attachment to it must carry.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub networks: Vec<NamedNetwork>,
+    /// The image-level HEALTHCHECK of each image a service without its own
+    /// `healthcheck` runs, for the images the node has that carry one: the
+    /// standards suggest it as the line to add (an image's check does not
+    /// count as the service's own).
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_healthchecks: std::collections::BTreeMap<String, ImageHealthcheck>,
+    /// What each image a service with no healthcheck of its own (or a
+    /// disabled one) runs contains to probe with, for the images whose
+    /// files the helper could read (overlay2 layers, existence only):
+    /// which real check the standards suggest. An image left out is not
+    /// known, and gets no tool-based suggestion.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub image_tools: std::collections::BTreeMap<String, ImageTools>,
+}
+
+/// Which probing tools an image's files hold (literal paths, never
+/// followed through a symlink; existence only).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ImageTools {
+    /// `bin/sh` or `usr/bin/sh`.
+    pub shell: bool,
+    /// `usr/bin/curl`, `bin/curl` or `usr/local/bin/curl`.
+    pub curl: bool,
+    /// `usr/bin/wget` or `bin/wget`.
+    pub wget: bool,
+    /// `bin/busybox` or `usr/bin/busybox`.
+    pub busybox: bool,
+}
+
+/// One raw compose file of [`StandardsSources`].
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct StandardsFile {
+    /// Absolute.
+    pub path: String,
+    pub text: String,
+    /// Reached through an `include` (directly, or through a file that was).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub included: bool,
+    /// `${PROJECT_BASE_PATH}` as compose resolves it in this file: from
+    /// the project's `.env`, and in an included file the including file's
+    /// value first. `None` when no env file sets it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path: Option<String>,
+    /// Why `${PROJECT_BASE_PATH}` could not be resolved here, when an env
+    /// file might set it but the helper could not read it as compose would.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub base_path_unresolved: Option<String>,
+}
+
+/// The service keys a [`StandardsSources::render`] keeps.
+pub const STANDARDS_SERVICE_KEYS: &[&str] = &[
+    "image",
+    "build",
+    "networks",
+    "network_mode",
+    "labels",
+    "volumes",
+    "user",
+    "read_only",
+    "cap_drop",
+    "command",
+    "entrypoint",
+    "env_file",
+    "ports",
+    "security_opt",
+    "cap_add",
+    "privileged",
+    "healthcheck",
+];
+
+/// The most bytes of raw file text a [`StandardsSources`] carries.
+pub const STANDARDS_SOURCES_MAX: usize = 4 * 1024 * 1024;
+
+/// `services` and every service they depend on in `depends_on` (each
+/// service's dependencies, [`ConfigReport::depends_on`]), transitively: what
+/// a compose run naming `services` starts. A dependency `depends_on` does
+/// not list is kept by name.
+pub fn dependency_closure<'a>(
+    depends_on: &std::collections::BTreeMap<String, Vec<String>>,
+    services: impl IntoIterator<Item = &'a str>,
+) -> std::collections::BTreeSet<String> {
+    let mut out = std::collections::BTreeSet::new();
+    let mut todo: Vec<String> = services.into_iter().map(str::to_string).collect();
+    while let Some(s) = todo.pop() {
+        if !out.insert(s.clone()) {
+            continue;
+        }
+        if let Some(deps) = depends_on.get(&s) {
+            todo.extend(deps.iter().cloned());
+        }
+    }
+    out
+}
+
+/// One out-of-scope item of a `compose.config` render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct RenderItem {
+    /// The service it belongs to; absent for a project item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    pub item: crate::baseline::item::Item,
+    /// Root equivalent on the host (`baseline::item::elevated`, the one
+    /// definition).
+    pub elevated: bool,
+    /// The rule id that names it (the refusal a tenant gets when nothing
+    /// admits it).
+    pub rule: String,
+    pub status: ItemStatus,
+}
+
+/// What admits a [`RenderItem`] for the role the report is for, the first
+/// that applies.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum ItemStatus {
+    /// The project's baseline holds it (an elevated item only while its
+    /// definition pin holds).
+    InBaseline,
+    /// A tenant's allowance admits it.
+    InAllowance,
+    /// The request's `report_shared` fields would admit it (reported only).
+    InShared,
+    /// Nothing does.
+    New,
+}
+
+/// The baseline a `compose.config` report judged with.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineSource {
+    /// The project's record.
+    Recorded,
+    /// No record: one seeded in memory from the project's containers.
+    Seeded,
+    /// None was read: the pre-check refused before the render.
+    #[default]
+    None,
 }
 
 /// The signal a `kill` sends: a closed set, named without the `SIG` prefix
@@ -1776,6 +2418,8 @@ pub struct RunParams {
     /// 1..=64; refused for `down` and `rmi` (checked by the handler).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub services: Option<Vec<ServiceName>>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// `compose.build`: streams 1 and 2, then `{exit_code}`.
@@ -1803,6 +2447,8 @@ pub struct BuildParams {
     /// Build with `--pull`. Absent is false.
     #[serde(default, skip_serializing_if = "is_false")]
     pub pull: bool,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 fn is_false(b: &bool) -> bool {
@@ -1843,6 +2489,8 @@ pub struct OneshotParams {
     /// killed at the byte past it. Absent is [`limits::EXEC_OUTPUT_DEFAULT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_output_bytes: Option<ExecOutputMax>,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 impl OneshotParams {
@@ -1875,13 +2523,132 @@ pub struct OneshotResult {
     pub container_left: bool,
 }
 
+/// `compose.networks`: the project's top-level networks as compose renders
+/// them (every profile enabled), each beside the live docker network of
+/// that name. Reads only; the admin's alone (`denied`, rule `admin_only`,
+/// for a tenant). The MCP server asks it for its own self-network guard,
+/// whatever the caller.
+pub struct ComposeNetworks;
+
+impl Op for ComposeNetworks {
+    const METHOD: Method = Method::ComposeNetworks;
+    type Params = NetworksParams;
+    type Result = NetworksReport;
+}
+
+/// `compose.networks`'s request: the project, and who asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct NetworksParams {
+    pub project: ProjectName,
+    /// Who the request is made for: an admin.
+    pub role: Role,
+}
+
+/// `compose.networks`'s result.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworksReport {
+    /// Compose rendered the project.
+    pub ok: bool,
+    /// Why not: compose's bounded stderr, or the pre-check's refusal.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    /// Every top-level network the render declares, by key.
+    #[serde(default)]
+    pub networks: Vec<ProjectNetwork>,
+    /// How many secret values (§8.2) were replaced by `<redacted>`. Omitted
+    /// when 0.
+    #[serde(default, skip_serializing_if = "is_zero")]
+    pub redactions: u32,
+}
+
+/// One top-level network of a project's render.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct ProjectNetwork {
+    /// Its key under the render's `networks`.
+    pub key: String,
+    /// The docker name compose gives it: its `name`, else the key when
+    /// external, else `<project>_<key>`.
+    pub name: String,
+    /// `external`: compose never creates, recreates or removes it.
+    pub external: bool,
+    /// What the render sets; a field it leaves out is `None` (or empty).
+    pub rendered: NetworkSpec,
+    /// The docker network of that name, when one exists.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub live: Option<LiveNetwork>,
+}
+
+/// A network's definition, as compose renders it or as `docker network
+/// inspect` reports it. In a render, a field compose leaves out is `None`
+/// (or empty); a live network fills every field.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct NetworkSpec {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub driver: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub attachable: Option<bool>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub enable_ipv6: Option<bool>,
+    /// `driver_opts` / `.Options`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub options: std::collections::BTreeMap<String, String>,
+    /// `ipam.driver` / `.IPAM.Driver`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ipam_driver: Option<String>,
+    /// `ipam.config` / `.IPAM.Config`.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ipam: Vec<IpamPool>,
+    /// `labels` / `.Labels`, less compose's own `com.docker.compose.*`.
+    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
+    pub labels: std::collections::BTreeMap<String, String>,
+}
+
+/// One IPAM pool of a network.
+#[derive(Debug, Clone, Default, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct IpamPool {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subnet: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub gateway: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ip_range: Option<String>,
+}
+
+/// A live docker network.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct LiveNetwork {
+    pub spec: NetworkSpec,
+    /// Its `com.docker.compose.project` label: the project that created it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// `compose.ps`.
 pub struct ComposePs;
 
 impl Op for ComposePs {
     const METHOD: Method = Method::ComposePs;
-    type Params = ProjectParams;
+    type Params = PsParams;
     type Result = Vec<ComposePsRow>;
+}
+
+/// `compose.ps`'s request: the project, and who asks.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct PsParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1893,13 +2660,190 @@ pub struct ComposePsRow {
     pub image: String,
 }
 
+/// `compose.baseline`: a project's baseline (the out-of-scope items an
+/// admin established, which a tenant may keep), or, when none is recorded,
+/// what seeding it from the project's containers would record now. Reads
+/// only; never writes the record.
+pub struct ComposeBaseline;
+
+impl Op for ComposeBaseline {
+    const METHOD: Method = Method::ComposeBaseline;
+    type Params = BaselineParams;
+    type Result = BaselineView;
+}
+
+/// `compose.baseline`'s request: the project, and who asks (a tenant only
+/// for one of its own projects).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+/// Who wrote a baseline record last.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum BaselineOrigin {
+    /// An admin run that judged the project: the record is its render.
+    AdminRun,
+    /// Seeded from the project's containers when a tenant first ran it
+    /// (or, in a view with `exists: false`, what seeding would record).
+    Seed,
+    /// A tenant run whose render held less than the record.
+    TenantNarrow,
+}
+
+/// A project's baseline as `compose.baseline` reports it.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineView {
+    /// A record exists. `false`: the view is a seed preview, what a tenant's
+    /// first run would seed from the containers before it intersects it
+    /// with its render (no definition digest is taken without a render).
+    pub exists: bool,
+    pub origin: BaselineOrigin,
+    /// When the record was written (RFC 3339, UTC); absent for a preview.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub updated: Option<String>,
+    /// The project items: network and volume definitions, top-level keys,
+    /// include and extends files.
+    pub project_items: Vec<crate::baseline::item::Item>,
+    /// Per service.
+    pub services: std::collections::BTreeMap<String, BaselineServiceView>,
+}
+
+/// One service's baseline.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineServiceView {
+    /// The service definition's digest without its image tag and digest,
+    /// recorded when the service has an elevated item: a tenant keeps an
+    /// elevated item only while the definition still has this digest and
+    /// the service builds no image, unless its allowance names the item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub definition_digest: Option<String>,
+    /// The service built its image when the record was written.
+    pub built: bool,
+    pub items: Vec<BaselineItemView>,
+}
+
+/// `compose.drift`: whether each container of a project was created from
+/// the config its current files render. A read. A tenant only for its own
+/// projects (`tenant_scope`).
+pub struct ComposeDrift;
+
+impl Op for ComposeDrift {
+    const METHOD: Method = Method::ComposeDrift;
+    type Params = DriftParams;
+    type Result = DriftResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DriftParams {
+    pub project: ProjectName,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftResult {
+    /// Every container of the project (`compose run` one-offs aside).
+    pub containers: Vec<DriftContainer>,
+    /// The rendered services (every profile enabled) with no container: a
+    /// fact, not a fault (a profile not run, a service never started).
+    pub not_created: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DriftContainer {
+    pub service: String,
+    pub container: String,
+    pub status: DriftStatus,
+}
+
+/// How a container stands against the current files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(rename_all = "snake_case")]
+pub enum DriftStatus {
+    /// Its config hash is one of its service's in the current render.
+    Current,
+    /// It was created from another config: an `up` would recreate it.
+    Stale,
+    /// The current render has no such service.
+    OrphanService,
+}
+
+/// `compose.baseline_add`: add items to a project's baseline record, for
+/// the admin only, under the project's EX lock. What the server sends after
+/// the owner approved a change, so the next run does not ask again.
+pub struct ComposeBaselineAdd;
+
+impl Op for ComposeBaselineAdd {
+    const METHOD: Method = Method::ComposeBaselineAdd;
+    type Params = BaselineAddParams;
+    type Result = BaselineAddResult;
+}
+
+/// The most items one `compose.baseline_add` takes.
+pub const BASELINE_ADD_ITEMS_MAX: usize = 256;
+
+/// `compose.baseline_add`'s request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineAddParams {
+    pub project: ProjectName,
+    /// Who the request is made for: the admin, or it is `denied`.
+    pub role: Role,
+    /// 1 to [`BASELINE_ADD_ITEMS_MAX`] items.
+    pub items: Vec<BaselineAddItem>,
+}
+
+/// One item to add: a service's (`service` set) or a project item.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineAddItem {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceName>,
+    pub item: crate::baseline::item::Item,
+}
+
+/// What `compose.baseline_add` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineAddResult {
+    /// No readable record existed: one was created (seeded from the
+    /// containers, then the items added).
+    pub created: bool,
+    /// How many of the items the record did not already admit.
+    pub added: usize,
+}
+
+/// One baseline item, and whether it is elevated (root equivalent on the
+/// host, `baseline::item::elevated`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineItemView {
+    pub item: crate::baseline::item::Item,
+    pub elevated: bool,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
 
-    /// One of every rule: each fixed rule, each refuse-everything floor, and
-    /// one `read_only_required:<name>`.
+    /// One of every rule: each fixed rule and each bind floor.
     fn bind_rule_examples() -> Vec<BindRule> {
         FixedBindRule::ALL
             .iter()
@@ -1907,10 +2851,9 @@ mod tests {
             .chain(
                 FloorRule::ALL
                     .iter()
-                    .filter(|r| r.effect() == FloorEffect::Refuse)
+                    .filter(|r| is_bind_floor(**r))
                     .map(|r| BindRule::Floor(*r)),
             )
-            .chain([BindRule::ReadOnlyRequired("gpu".into())])
             .collect()
     }
 
@@ -1936,10 +2879,6 @@ mod tests {
             ("floor:other_project", BindRule::Fixed(F::OtherProject)),
             ("floor:foreign_secret", BindRule::Fixed(F::ForeignSecret)),
             ("floor:scan_limit", BindRule::Fixed(F::ScanLimit)),
-            (
-                "floor:snapshot_dir",
-                BindRule::Floor(FloorRule::SnapshotDir),
-            ),
             (
                 "floor:docker_system",
                 BindRule::Floor(FloorRule::DockerSystem),
@@ -2017,14 +2956,6 @@ mod tests {
                 BindRule::Fixed(F::OtherProjectNetwork),
             ),
             ("unowned_network", BindRule::Fixed(F::UnownedNetwork)),
-            (
-                "read_only_required:gpu",
-                BindRule::ReadOnlyRequired("gpu".into()),
-            ),
-            (
-                "read_only_required:host-metrics",
-                BindRule::ReadOnlyRequired("host-metrics".into()),
-            ),
         ];
         for (id, want) in &table {
             assert_eq!(BindRule::parse(id).as_ref(), Some(want), "{id}");
@@ -2046,8 +2977,9 @@ mod tests {
             "floor:",
             "floor:nope",
             "floor:secret_name",
+            "floor:snapshot_dir",
             "read_only_required",
-            "read_only_required:",
+            "read_only_required:gpu",
             "secret_dir",
             "secrets_delivery",
             "project_local",
@@ -2339,7 +3271,7 @@ mod tests {
     /// `docker.exec`'s.
     #[test]
     fn oneshot_params_are_closed_and_default_like_exec() {
-        let base = json!({"project": "web", "service": "web", "argv": ["id"]});
+        let base = json!({"project": "web", "service": "web", "argv": ["id"], "role": "admin"});
         let p: OneshotParams = serde_json::from_value(base.clone()).unwrap();
         assert_eq!(
             p.timeout(),

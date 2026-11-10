@@ -190,11 +190,21 @@ mod tests {
     }
 
     fn zfs_manager(runner: Arc<MockSshRunner>) -> ZfsManager {
-        ZfsManager::new(runner as Arc<dyn SshRunner>, "host", "deploy")
+        ZfsManager::new(
+            runner as Arc<dyn SshRunner>,
+            "host",
+            "deploy",
+            crate::caller::CallerRole::Admin,
+        )
     }
 
     fn btrfs_manager(runner: Arc<MockSshRunner>) -> BtrfsManager {
-        BtrfsManager::new(runner as Arc<dyn SshRunner>, "host", "deploy")
+        BtrfsManager::new(
+            runner as Arc<dyn SshRunner>,
+            "host",
+            "deploy",
+            crate::caller::CallerRole::Admin,
+        )
     }
 
     #[test]
@@ -243,7 +253,12 @@ mod tests {
                 hidden: 0,
             })
         });
-        let mgr = ZfsManager::new(Arc::new(h.clone()), "host", "deploy");
+        let mgr = ZfsManager::new(
+            Arc::new(h.clone()),
+            "host",
+            "deploy",
+            crate::caller::CallerRole::Admin,
+        );
         let base: &dyn FsBase = &mgr;
 
         let zfs = base.as_zfs().expect("narrows to ZfsExtras");
@@ -259,7 +274,12 @@ mod tests {
 
         let h = FakeHelper::new();
         h.on::<BtrfsFilesystems, _>(|_| Ok(vec![]));
-        let mgr = BtrfsManager::new(Arc::new(h.clone()), "host", "deploy");
+        let mgr = BtrfsManager::new(
+            Arc::new(h.clone()),
+            "host",
+            "deploy",
+            crate::caller::CallerRole::Admin,
+        );
         let base: &dyn FsBase = &mgr;
 
         let btrfs = base.as_btrfs().expect("narrows to BtrfsExtras");

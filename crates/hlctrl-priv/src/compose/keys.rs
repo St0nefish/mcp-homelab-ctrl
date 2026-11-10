@@ -10,7 +10,7 @@
 //! is never unjudged in any map this module walks: compose allows extensions
 //! at the top level and in every definition below it (a service, its
 //! `build`, `deploy` and its `resources`, a hook, a network attachment, a
-//! long-form mount and its `bind`/`volume`/`tmpfs`, a top-level volume,
+//! long-form mount and its `bind`/`volume`/`tmpfs`/`image`, a top-level volume,
 //! network, `ipam`, secret or config), and they set nothing.
 //!
 //! Pure: the caller supplies the rendered config.
@@ -27,6 +27,8 @@ pub struct Unjudged {
     /// otherwise (`networks.lan.driver:macvlan`). A value that is refused
     /// follows a `:`.
     pub key: String,
+    /// The key's value as rendered.
+    pub value: Json,
 }
 
 /// Top-level keys.
@@ -198,8 +200,13 @@ const MOUNT: &[&str] = &[
     "bind",
     "volume",
     "tmpfs",
+    "image",
 ];
-const MOUNT_TYPES: &[&str] = &["bind", "volume", "tmpfs"];
+/// `image`: another image's filesystem, mounted read-only (Docker Engine 28
+/// and newer); no host path, so no bind or path rule applies.
+const MOUNT_TYPES: &[&str] = &["bind", "volume", "tmpfs", "image"];
+/// An image mount's options: the directory of the image it mounts.
+const MOUNT_IMAGE: &[&str] = &["subpath"];
 const MOUNT_BIND: &[&str] = &["propagation", "create_host_path", "selinux", "recursive"];
 /// Propagation that never carries a mount made in the container back to
 /// the host.
@@ -214,7 +221,9 @@ const MOUNT_TMPFS: &[&str] = &["size", "mode"];
 /// [`super::extract::volume_opts`].
 const VOLUME: &[&str] = &["name", "external", "driver", "driver_opts", "labels"];
 
-/// A top-level network. `driver` is judged by value ([`NET_DRIVERS`]).
+/// A top-level network. A string `driver` and string `driver_opts` are
+/// judged as its definition (`extract::network_def_item`), against
+/// [`NET_DRIVERS`] and [`NET_DRIVER_OPTS`].
 const NETWORK: &[&str] = &[
     "name",
     "external",
@@ -229,7 +238,7 @@ const NETWORK: &[&str] = &[
 ];
 /// The network drivers admitted: a bridge on the host. Not `macvlan`,
 /// `ipvlan` (a host interface as parent), `host` or a plugin.
-const NET_DRIVERS: &[&str] = &["bridge"];
+pub const NET_DRIVERS: &[&str] = &["bridge"];
 /// The bridge `driver_opts` admitted: they tune the network docker creates
 /// and nothing else. Not `com.docker.network.bridge.name` (an existing host
 /// bridge, a LAN one included, is reused under that name),
@@ -334,10 +343,11 @@ struct Walk<'a> {
 }
 
 impl Walk<'_> {
-    fn push(&mut self, key: String) {
+    fn push(&mut self, key: String, value: &Json) {
         self.out.push(Unjudged {
             service: self.service.map(str::to_string),
             key,
+            value: value.clone(),
         });
     }
 
@@ -350,11 +360,11 @@ impl Walk<'_> {
                 for (k, val) in m {
                     let known = known.contains(&k.as_str()) || k.starts_with("x-");
                     if !known && set(val) {
-                        self.push(format!("{prefix}{k}"));
+                        self.push(format!("{prefix}{k}"), val);
                     }
                 }
             }
-            other if set(other) => self.push(prefix.trim_end_matches('.').to_string()),
+            other if set(other) => self.push(prefix.trim_end_matches('.').to_string(), other),
             _ => {}
         }
     }
@@ -364,8 +374,8 @@ impl Walk<'_> {
         match v.get(key) {
             None => {}
             Some(Json::String(s)) if s.is_empty() || allowed.contains(&s.as_str()) => {}
-            Some(Json::String(s)) => self.push(format!("{prefix}{key}:{s}")),
-            Some(other) if set(other) => self.push(format!("{prefix}{key}:{other}")),
+            Some(j @ Json::String(s)) => self.push(format!("{prefix}{key}:{s}"), j),
+            Some(other) if set(other) => self.push(format!("{prefix}{key}:{other}"), other),
             Some(_) => {}
         }
     }
@@ -385,10 +395,10 @@ impl Walk<'_> {
                     Some(Json::Array(a)) => {
                         for e in a.iter().filter(|e| set(e) && !registry_cache(e)) {
                             let shown = e.as_str().map_or_else(|| e.to_string(), str::to_string);
-                            self.push(format!("build.{key}:{shown}"));
+                            self.push(format!("build.{key}:{shown}"), e);
                         }
                     }
-                    Some(other) if set(other) => self.push(format!("build.{key}")),
+                    Some(other) if set(other) => self.push(format!("build.{key}"), other),
                     _ => {}
                 }
             }
@@ -412,7 +422,7 @@ impl Walk<'_> {
                         self.keys(&format!("{hook}[{i}]."), e, HOOK);
                     }
                 }
-                Some(other) if set(other) => self.push(hook.to_string()),
+                Some(other) if set(other) => self.push(hook.to_string(), other),
                 _ => {}
             }
         }
@@ -446,6 +456,9 @@ impl Walk<'_> {
             if let Some(t) = m.get("tmpfs") {
                 self.keys(&format!("{p}tmpfs."), t, MOUNT_TMPFS);
             }
+            if let Some(i) = m.get("image") {
+                self.keys(&format!("{p}image."), i, MOUNT_IMAGE);
+            }
         }
     }
 }
@@ -465,16 +478,23 @@ pub fn unjudged(doc: &Json) -> Vec<Unjudged> {
     for (name, n) in Walk::each(doc.get("networks")) {
         let p = format!("networks.{name}.");
         w.keys(&p, n, NETWORK);
-        w.value(&p, n, "driver", NET_DRIVERS);
+        // A string driver and string `driver_opts` are judged as the
+        // network's definition (`extract::network_def_item`): an
+        // `Item::NetworkDef` when either is not a plain bridge's.
+        match n.get("driver") {
+            None | Some(Json::String(_)) => {}
+            Some(other) if set(other) => w.push(format!("{p}driver:{other}"), other),
+            Some(_) => {}
+        }
         match n.get("driver_opts") {
             Some(Json::Object(m)) => {
                 for (k, v) in m {
-                    if !NET_DRIVER_OPTS.contains(&k.as_str()) && set(v) {
-                        w.push(format!("{p}driver_opts.{k}"));
+                    if !v.is_string() && set(v) {
+                        w.push(format!("{p}driver_opts.{k}"), v);
                     }
                 }
             }
-            Some(other) if set(other) => w.push(format!("{p}driver_opts")),
+            Some(other) if set(other) => w.push(format!("{p}driver_opts"), other),
             _ => {}
         }
         if let Some(ipam) = n.get("ipam") {
@@ -653,18 +673,20 @@ mod tests {
         }
     }
 
-    /// A network's `driver_opts` are admitted only from a short list; one
-    /// naming a host bridge, a gateway mode or an extension key is refused.
+    /// A network's string driver and string `driver_opts` are not keys:
+    /// they are judged as its definition (`extract::network_def_item`).
+    /// Anything else there is unjudged.
     #[test]
-    fn network_driver_opts_come_from_a_short_list() {
+    fn network_drivers_and_opts_are_left_to_the_definition() {
         let doc = json!({"services": {"app": {"image": "x"}}, "networks": {
-            "lan": {"driver_opts": {
+            "lan": {"driver": "macvlan", "driver_opts": {
                 "com.docker.network.driver.mtu": "1500",
                 "com.docker.network.bridge.name": "br0",
-                "com.docker.network.bridge.gateway_mode_ipv4": "routed",
-                "x-note": "y"
+                "x-note": "y",
+                "n": 3
             }},
-            "odd": {"driver_opts": "x"}
+            "odd": {"driver_opts": "x"},
+            "num": {"driver": 7}
         }});
         // Map order depends on serde_json's `preserve_order` feature.
         let mut got = keys(doc);
@@ -672,9 +694,8 @@ mod tests {
         assert_eq!(
             got,
             [
-                top("networks.lan.driver_opts.com.docker.network.bridge.gateway_mode_ipv4"),
-                top("networks.lan.driver_opts.com.docker.network.bridge.name"),
-                top("networks.lan.driver_opts.x-note"),
+                top("networks.lan.driver_opts.n"),
+                top("networks.num.driver:7"),
                 top("networks.odd.driver_opts"),
             ]
         );
@@ -724,7 +745,8 @@ mod tests {
                 "pre_stop": "x",
                 "networks": {"lan": {"driver_opts": {"x": "y"}}},
                 "volumes": [
-                    {"type": "image", "source": "alpine", "target": "/i"},
+                    {"type": "image", "source": "alpine", "target": "/i",
+                     "image": {"subpath": "bin", "other": 1}},
                     {"type": "bind", "source": "/x", "target": "/x",
                      "bind": {"propagation": "rshared", "recursive": "writable"}},
                     {"type": "volume", "source": "v", "target": "/v", "extra": 1}
@@ -742,8 +764,6 @@ mod tests {
         for want in [
             top("models"),
             top("volumes.v.something"),
-            top("networks.lan.driver:macvlan"),
-            top("networks.lan.driver_opts.parent"),
             top("networks.plug.ipam.driver:custom"),
             top("secrets.s.external"),
             top("configs.c.template_driver"),
@@ -757,13 +777,13 @@ mod tests {
             svc("post_start[0].cap_add"),
             svc("pre_stop"),
             svc("networks.lan.driver_opts"),
-            svc("volumes[0].type:image"),
+            svc("volumes[0].image.other"),
             svc("volumes[1].bind.propagation:rshared"),
             svc("volumes[1].bind.recursive:writable"),
             svc("volumes[2].extra"),
         ] {
             assert!(got.contains(&want), "missing {want:?} in {got:#?}");
         }
-        assert_eq!(got.len(), 21, "{got:#?}");
+        assert_eq!(got.len(), 19, "{got:#?}");
     }
 }

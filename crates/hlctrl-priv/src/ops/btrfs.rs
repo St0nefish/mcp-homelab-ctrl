@@ -30,6 +30,7 @@
 mod parse;
 mod scan;
 
+use super::caller::Caller;
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -131,14 +132,21 @@ pub fn register_with(d: &mut Dispatcher, env: &Arc<BtrfsEnv>) {
     let e = env.clone();
     d.register::<BtrfsSubvolumeCreate, _>(move |ctx, p| {
         e.rt.programs.get(Program::Btrfs)?;
-        let keys = check(&e.rt, &p.subvolume, Operation::Mutate)?.mutation_keys();
+        let keys =
+            check(&e.rt, &p.subvolume, Operation::Mutate, &Caller::of(&p.role))?.mutation_keys();
         let _scope = e.rt.locker.scope(ctx, &keys)?;
         subvolume_create(&e, &p)
     });
     let e = env.clone();
     d.register::<BtrfsSubvolumeDelete, _>(move |ctx, p| {
         e.rt.programs.get(Program::Btrfs)?;
-        let keys = check(&e.rt, &p.subvolume, Operation::Destroy)?.mutation_keys();
+        let keys = check(
+            &e.rt,
+            &p.subvolume,
+            Operation::Destroy,
+            &Caller::of(&p.role),
+        )?
+        .mutation_keys();
         let _scope = e.rt.locker.scope(ctx, &keys)?;
         subvolume_delete(&e, &p)
     });
@@ -306,7 +314,7 @@ pub fn filesystems(rt: &Runtime) -> Result<Vec<BtrfsFilesystem>, HelperError> {
 /// per-subvolume usage, which btrfs cannot report without qgroups.
 pub fn usage(rt: &Runtime, p: &BtrfsUsageParams) -> Result<BtrfsUsageResult, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.mount, Operation::Read)?;
+    let c = check(rt, &p.mount, Operation::Read, &Caller::unasserted())?;
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &c.target())?;
     let out = run(&usage_cmd(prog, fd.as_fd()).map_err(argv)?)?.success()?;
@@ -343,7 +351,7 @@ pub fn subvolume_show(
     p: &BtrfsSubvolumeShowParams,
 ) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let (root, target) = match check(rt, &p.path, Operation::Read) {
+    let (root, target) = match check(rt, &p.path, Operation::Read, &Caller::unasserted()) {
         Ok(c) => (c.root, c.target()),
         // A pre-op snapshot lives under `.snapshots`, which the floor refuses
         // for path ops. Inspecting one is allowed: allow/block and the hard
@@ -387,7 +395,7 @@ pub fn subvolumes(
     p: &BtrfsSubvolumesParams,
 ) -> Result<BtrfsSubvolumesResult, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.mount, Operation::Read)?;
+    let c = check(rt, &p.mount, Operation::Read, &Caller::unasserted())?;
     let target = c.target();
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &target)?;
@@ -473,7 +481,7 @@ fn policy_check(rt: &Runtime, abs: &NormPath, op: Operation) -> Result<(), Helpe
 /// outside a projects root. The handler takes them with the lock scope (or
 /// runs inside a session that holds them).
 pub fn snapshot_keys(rt: &Runtime, p: &BtrfsSnapshotParams) -> Result<KeySet, HelperError> {
-    Ok(check(rt, &p.subvolume, Operation::Snapshot)?.mutation_keys())
+    Ok(check(rt, &p.subvolume, Operation::Snapshot, &Caller::of(&p.role))?.mutation_keys())
 }
 
 /// A read-only snapshot of the subvolume at `p.subvolume`, named
@@ -489,7 +497,7 @@ pub fn snapshot(
     unix_secs: u64,
 ) -> Result<BtrfsSnapshotResult, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.subvolume, Operation::Snapshot)?;
+    let c = check(rt, &p.subvolume, Operation::Snapshot, &Caller::of(&p.role))?;
     let target = c.target();
     let (src, kind) = open_target(&c, &p.subvolume.rel)?;
     require_dir(kind, "the subvolume", &target)?;
@@ -811,7 +819,7 @@ pub fn subvolume_create(
 ) -> Result<BtrfsSubvolumeCreateResult, HelperError> {
     let rt = &env.rt;
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.subvolume, Operation::Mutate)?;
+    let c = check(rt, &p.subvolume, Operation::Mutate, &Caller::of(&p.role))?;
     let target = c.target();
     btrfs_allowed(rt, &c.abs, Operation::Mutate)?;
     let name = p.subvolume.rel.file_name();
@@ -857,8 +865,8 @@ pub fn subvolume_create(
 // ---------------------------------------------------------------------------
 
 /// The policy's refusal of `op` on `p`, as a blocker.
-fn denial(rt: &Runtime, p: &PathRef, op: Operation) -> Option<BtrfsBlocker> {
-    let refused = match check(rt, p, op) {
+fn denial(rt: &Runtime, p: &PathRef, op: Operation, caller: &Caller) -> Option<BtrfsBlocker> {
+    let refused = match check(rt, p, op, caller) {
         Ok(c) => btrfs_allowed(rt, &c.abs, op).err(),
         Err(e) => Some(e),
     };
@@ -876,7 +884,7 @@ pub fn destroy_preflight(
 ) -> Result<BtrfsDestroyCheck, HelperError> {
     let rt = &env.rt;
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.subvolume, Operation::Read)?;
+    let c = check(rt, &p.subvolume, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
     let (fd, st) = open_path(c.root, &p.subvolume.rel).map_err(|e| helper_error(e, &target))?;
     require_dir(kind_of(st.st_mode), "the subvolume", &target)?;
@@ -893,7 +901,7 @@ pub fn destroy_preflight(
         prog,
         &s,
         project_dir_of(&c, &p.subvolume.rel),
-        denial(rt, &p.subvolume, Operation::Destroy),
+        denial(rt, &p.subvolume, Operation::Destroy, &Caller::of(&p.role)),
     )
 }
 
@@ -906,7 +914,7 @@ pub fn subvolume_delete(
 ) -> Result<BtrfsDeleteResult, HelperError> {
     let rt = &env.rt;
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.subvolume, Operation::Destroy)?;
+    let c = check(rt, &p.subvolume, Operation::Destroy, &Caller::of(&p.role))?;
     let target = c.target();
     btrfs_allowed(rt, &c.abs, Operation::Destroy)?;
     let loc = locate(c.root, &p.subvolume.rel).map_err(|e| helper_error(e, &target))?;
@@ -962,7 +970,7 @@ pub fn snapshots(
 ) -> Result<BtrfsSnapshotsResult, HelperError> {
     let rt = &env.rt;
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.subvolume, Operation::Read)?;
+    let c = check(rt, &p.subvolume, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
     let (fd, kind) = open_target(&c, &p.subvolume.rel)?;
     require_dir(kind, "the subvolume", &target)?;
@@ -1085,7 +1093,7 @@ pub fn snapshot_delete_keys(
     p: &BtrfsSnapshotDeleteParams,
 ) -> Result<KeySet, HelperError> {
     let place = snapshot_place(p)?;
-    Ok(check(rt, &place.subvolume, Operation::Read)?.mutation_keys())
+    Ok(check(rt, &place.subvolume, Operation::Read, &Caller::of(&p.role))?.mutation_keys())
 }
 
 /// Delete the read-only `pre-` snapshot at `p.snapshot` after
@@ -1102,7 +1110,7 @@ pub fn snapshot_delete(
     // The subvolume is checked as a read (the floor refuses `.snapshots`
     // for path ops); the snapshot path itself must be allowed for destroy,
     // by the path rules and by `btrfs.subvolumes`.
-    let c = check(rt, &place.subvolume, Operation::Read)?;
+    let c = check(rt, &place.subvolume, Operation::Read, &Caller::of(&p.role))?;
     let snap_abs = c
         .root
         .abs(&p.snapshot.rel)

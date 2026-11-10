@@ -1,10 +1,36 @@
-//! The bind check, table-driven against a fake filesystem.
+//! The bind check and its verdicts, table-driven against a fake filesystem.
+//!
+//! Every case is judged once ([`check_with`]) and decided three times
+//! ([`decide`]), a matrix of callers:
+//!
+//! - **admin**: everything but a `Keep` finding is admitted, so most rows
+//!   read `ok:admin`; a path the project may use on its own keeps its own
+//!   rule (`ok:project_local`, `ok:secrets_delivery`, `ok:secrets_source`,
+//!   `ok:socket_proxy:read`).
+//! - **bare**: a tenant whose allowance is empty: refused whatever is
+//!   outside its project, with the rule the judge named.
+//! - **granted**: a tenant holding the allowance the table documents
+//!   (`granted()`, `kopia_allowance()`, ...): what the allowance admits
+//!   reads `ok:allowance:<field>`; what it cannot lift (a `Strict` finding,
+//!   the secret checks, a `Keep` finding) reads as for bare.
+//!
+//! A verdict is written `ok:<rule>` when admitted, the refusal's rule when
+//! not.
 
 use std::collections::{BTreeMap, BTreeSet};
 
 use super::*;
+use crate::baseline::Baseline;
+use crate::compose::decide::{Decision, decide};
 use crate::compose::hostfs::Canonical;
-use crate::policy::load::parse_policy;
+use crate::compose::judge::{Findings, ImageFacts};
+use crate::ops::caller::Caller;
+use crate::proto::docker_ops::HostPathReport;
+use crate::proto::role::{
+    AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, ImageRef, Mode, ProjectSet,
+    ProxyTier, Role, TenantRole,
+};
+use crate::proto::types::ServiceName;
 
 /// A filesystem described by tables. Every path is absolute.
 #[derive(Default)]
@@ -15,6 +41,8 @@ struct FakeFs {
     untrusted: BTreeSet<&'static str>,
     /// Root-owned symlinks in root-owned directories, and their targets.
     trusted: BTreeMap<&'static str, &'static str>,
+    /// Paths whose inspection fails.
+    io: BTreeSet<&'static str>,
     /// Directories holding a `secrets` entry.
     with_secrets: BTreeSet<&'static str>,
     /// Directories too large for a `secrets/` scan.
@@ -30,6 +58,9 @@ impl HostFs for FakeFs {
             cur.push_str(c);
             if self.untrusted.contains(cur.as_str()) {
                 return Err(HostFsError::Symlink { at: cur });
+            }
+            if self.io.contains(cur.as_str()) {
+                return Err(HostFsError::Io(format!("cannot inspect {cur}")));
             }
             if let Some(t) = self.trusted.get(cur.as_str()) {
                 cur = (*t).to_string();
@@ -78,6 +109,7 @@ fn fs() -> FakeFs {
         files: [
             "/pool1/docker/web/compose.yml",
             "/pool1/docker/web/secrets/db.env",
+            "/pool1/docker/web/secrets/.env",
             "/pool1/docker/web/secrets/db",
             "/pool1/docker/web/app.env",
             "/pool1/docker/web/certs/server.key",
@@ -121,42 +153,243 @@ fn fs() -> FakeFs {
         .into(),
         untrusted: ["/pool1/docker/web/sub/.env", "/pool1/docker/web/link"].into(),
         trusted: [("/var/run", "/run")].into(),
+        io: BTreeSet::new(),
         with_secrets: ["/pool1/docker/web", "/pool1/docker/db", "/pool4/apps/vault"].into(),
         too_large: ["/pool3"].into(),
     }
 }
 
-fn bind() -> Bind {
-    let yaml = r#"
-version: 1
-peer_uid: 991
-roots:
-  docker:
-    path: /pool1/docker
-    projects: true
-bind:
-  allow: [/pool1, /pool3]
-  global_profiles: [hw-transcode]
-  profiles:
-    hw-transcode:
-      devices: ["/dev/dri/**"]
-    host-metrics:
-      sources: [/proc, /sys]
-      read_only: true
-    docker-socket:
-      sources: [/var/run/docker.sock]
-    backup:
-      sources: [/pool1, /pool4, /pool3]
-      read_only: true
-      contains_secrets: true
-  grants:
-    web: [host-metrics]
-    web/agent: [docker-socket]
-    web/kopia: [backup]
-"#;
-    parse_policy(yaml).expect("fixture policy").bind().clone()
+fn np(s: &str) -> NormPath {
+    NormPath::parse(s).unwrap()
 }
 
+/// The project a check runs for.
+struct Env {
+    project: ProjectName,
+    dir: NormPath,
+    files: Vec<NormPath>,
+    roots: Vec<NormPath>,
+    secrets: Vec<NormPath>,
+    read: Vec<NormPath>,
+}
+
+impl Env {
+    fn new(project: &str, dir: &str, files: &[&str], roots: &[&str]) -> Self {
+        Self {
+            project: ProjectName::parse(project).unwrap(),
+            dir: np(dir),
+            files: files.iter().map(|f| np(f)).collect(),
+            roots: roots.iter().map(|r| np(r)).collect(),
+            secrets: Vec::new(),
+            read: Vec::new(),
+        }
+    }
+
+    /// The project `web` in `/pool1/docker`, beside two more projects roots.
+    fn web() -> Self {
+        Self::new(
+            "web",
+            "/pool1/docker/web",
+            &["/pool1/docker/web/compose.yml", "/pool1/docker/web/.env"],
+            &["/pool1/docker", "/pool3/apps", "/pool4/apps"],
+        )
+    }
+
+    /// The `secrets/` directories of the other projects.
+    fn secrets(mut self, dirs: &[&str]) -> Self {
+        self.secrets = dirs.iter().map(|d| np(d)).collect();
+        self
+    }
+
+    /// The files the pre-check found compose reading.
+    fn read(mut self, files: &[&str]) -> Self {
+        self.read = files.iter().map(|d| np(d)).collect();
+        self
+    }
+
+    fn scope(&self) -> Scope<'_> {
+        Scope {
+            project: &self.project,
+            dir: &self.dir,
+            project_files: &self.files,
+            projects_roots: &self.roots,
+            secrets_dirs: &self.secrets,
+            compose_read: &self.read,
+        }
+    }
+
+    fn findings(
+        &self,
+        fs: &FakeFs,
+        paths: &[HostPath],
+        facts: &BTreeMap<String, ServiceFacts>,
+    ) -> Findings {
+        Findings::new(check_with(&self.scope(), paths, facts, fs))
+            .with_images(ImageFacts::all(facts))
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Callers and allowances
+// ---------------------------------------------------------------------------
+
+fn admin() -> Caller {
+    Caller::of(&Role::Admin)
+}
+
+fn tenant(allowance: Allowance) -> Caller {
+    Caller::of(&Role::Tenant(Box::new(TenantRole::new(
+        ProjectSet::one(ProjectName::parse("web").unwrap()),
+        allowance,
+    ))))
+}
+
+fn bind_grant(source: &str, mode: Mode) -> BindGrant {
+    BindGrant {
+        source: AbsPath::parse(source).unwrap(),
+        mode,
+    }
+}
+
+fn rw(source: &str) -> BindGrant {
+    bind_grant(source, Mode::Rw)
+}
+
+fn ro(source: &str) -> BindGrant {
+    bind_grant(source, Mode::Ro)
+}
+
+fn binds(grants: Vec<BindGrant>) -> AllowanceFields {
+    AllowanceFields {
+        binds: grants,
+        ..AllowanceFields::default()
+    }
+}
+
+fn allowance(all: AllowanceFields, services: Vec<(&str, AllowanceFields)>) -> Allowance {
+    Allowance::from_parts(
+        all,
+        services
+            .into_iter()
+            .map(|(s, f)| (ServiceName::parse(s).unwrap(), f)),
+    )
+}
+
+/// The allowance the main table's `granted` column holds: the old node
+/// policy's `bind.allow: [/pool1, /pool3]` (`all.binds`, read-write), the
+/// `host-metrics` grant of the project (`all.binds`, read-only), the global
+/// `hw-transcode` profile (`all.bind_classes: [gpu]`) and the
+/// `docker-socket` grant of the service `agent` (`services.agent.binds`).
+fn granted() -> Allowance {
+    allowance(
+        AllowanceFields {
+            binds: vec![rw("/pool1"), rw("/pool3"), ro("/proc"), ro("/sys")],
+            bind_classes: vec![BindClassName::Gpu],
+            ..AllowanceFields::default()
+        },
+        vec![("agent", binds(vec![rw("/var/run/docker.sock")]))],
+    )
+}
+
+/// The old `backup` profile (`contains_secrets`, read-only) granted to the
+/// service `kopia`: read-only binds and `secret_mounts`.
+fn kopia_allowance() -> Allowance {
+    allowance(
+        AllowanceFields::default(),
+        vec![(
+            "kopia",
+            AllowanceFields {
+                binds: vec![ro("/pool1"), ro("/pool4"), ro("/pool3")],
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+        )],
+    )
+}
+
+// ---------------------------------------------------------------------------
+// Matrix
+// ---------------------------------------------------------------------------
+
+/// `ok:<rule>` for an admitted entry, the refusal's rule otherwise, in
+/// report order.
+fn render(d: &Decision) -> Vec<String> {
+    d.reports
+        .iter()
+        .map(|r| {
+            if r.allowed {
+                format!("ok:{}", r.rule)
+            } else {
+                r.rule.clone()
+            }
+        })
+        .collect()
+}
+
+fn decided(f: &Findings, caller: &Caller, fs: &FakeFs) -> Decision {
+    decide(f, caller, &Baseline::empty(), fs)
+}
+
+/// What each caller is told of one check.
+#[derive(Debug, PartialEq)]
+struct Matrix {
+    admin: Vec<String>,
+    bare: Vec<String>,
+    granted: Vec<String>,
+}
+
+fn matrix(f: &Findings, fs: &FakeFs, granted: &Allowance) -> Matrix {
+    Matrix {
+        admin: render(&decided(f, &admin(), fs)),
+        bare: render(&decided(f, &tenant(Allowance::default()), fs)),
+        granted: render(&decided(f, &tenant(granted.clone()), fs)),
+    }
+}
+
+fn strings(s: &[&str]) -> Vec<String> {
+    s.iter().map(ToString::to_string).collect()
+}
+
+/// Assert the three columns of a multi-path check.
+#[track_caller]
+fn expect(m: &Matrix, admin: &[&str], bare: &[&str], granted: &[&str]) {
+    let want = Matrix {
+        admin: strings(admin),
+        bare: strings(bare),
+        granted: strings(granted),
+    };
+    assert_eq!(m, &want);
+}
+
+// Expectations used by many rows.
+const ADMIN: &str = "ok:admin";
+const LOCAL: &str = "ok:project_local";
+const BINDS: &str = "ok:allowance:binds";
+const CLASS: &str = "ok:allowance:bind_classes";
+
+/// The same verdict for every caller (what the project may do on its own,
+/// or a `Keep` finding).
+const fn everyone(v: &'static str) -> [&'static str; 3] {
+    [v; 3]
+}
+
+/// An admin is admitted; a tenant is refused with `rule` whatever its
+/// allowance holds (a `Strict` finding, a secret check, an item no field
+/// names, or a path the allowance does not cover).
+const fn tenants_refused(rule: &'static str) -> [&'static str; 3] {
+    [ADMIN, rule, rule]
+}
+
+/// The rule of a writable mount over a file compose reads.
+const COMPOSE_FILE: &str = "writable_contains_compose_file";
+
+/// An admin is admitted, a bare tenant is refused with `rule`, and the
+/// granted tenant's `binds` cover the path.
+const fn binds_lift(rule: &'static str) -> [&'static str; 3] {
+    [ADMIN, rule, BINDS]
+}
+
+#[derive(Clone, Copy)]
 struct Case {
     name: &'static str,
     service: Option<&'static str>,
@@ -165,7 +398,8 @@ struct Case {
     read_only: bool,
     raw: bool,
     optional: bool,
-    expect: &'static str,
+    /// The verdicts for `[admin, bare, granted]`.
+    want: [&'static str; 3],
 }
 
 /// An `env_file` with `required: false`.
@@ -180,7 +414,7 @@ const fn case(
     kind: HostPathKind,
     path: &'static str,
     read_only: bool,
-    expect: &'static str,
+    want: [&'static str; 3],
 ) -> Case {
     Case {
         name,
@@ -190,7 +424,7 @@ const fn case(
         read_only,
         raw: false,
         optional: false,
-        expect,
+        want,
     }
 }
 
@@ -199,8 +433,71 @@ use HostPathKind as K;
 const APP: Option<&str> = Some("app");
 const KOPIA: Option<&str> = Some("kopia");
 
+fn host_path(c: &Case) -> HostPath {
+    HostPath {
+        service: c.service.map(str::to_string),
+        kind: c.kind,
+        path: c.path.to_string(),
+        base: None,
+        read_only: c.read_only,
+        raw: c.raw,
+        optional: c.optional,
+        interp: None,
+    }
+}
+
+/// Run `cases` against `env` for the three callers.
+fn run_table(env: &Env, fs: &FakeFs, granted: &Allowance, cases: &[Case]) {
+    let mut failures = Vec::new();
+    for c in cases {
+        let f = env.findings(fs, &[host_path(c)], &BTreeMap::new());
+        let m = matrix(&f, fs, granted);
+        for (who, got, want) in [
+            ("admin", &m.admin, c.want[0]),
+            ("bare", &m.bare, c.want[1]),
+            ("granted", &m.granted, c.want[2]),
+        ] {
+            if got.as_slice() != [want] {
+                failures.push(format!(
+                    "{} [{who}]: {} {} → {got:?}, want {want}",
+                    c.name, c.kind, c.path
+                ));
+            }
+        }
+    }
+    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+}
+
+/// One path, three verdicts.
+fn one(env: &Env, fs: &FakeFs, granted: &Allowance, c: &Case) -> [String; 3] {
+    let f = env.findings(fs, &[host_path(c)], &BTreeMap::new());
+    let m = matrix(&f, fs, granted);
+    [&m.admin, &m.bare, &m.granted].map(|v| v[0].clone())
+}
+
+// ---------------------------------------------------------------------------
+// The table
+// ---------------------------------------------------------------------------
+
 fn cases() -> Vec<Case> {
     vec![
+        // What cannot be judged is refused for every caller.
+        case(
+            "an unresolvable path",
+            APP,
+            K::VolumeBind,
+            "~bob/x",
+            false,
+            everyone("invalid_path"),
+        ),
+        case(
+            "an empty path",
+            APP,
+            K::VolumeBind,
+            "",
+            false,
+            everyone("invalid_path"),
+        ),
         // The secrets rule.
         case(
             "own secrets via env_file",
@@ -208,7 +505,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "/pool1/docker/web/secrets/db.env",
             true,
-            "ok:secrets_delivery",
+            everyone("ok:secrets_delivery"),
         ),
         case(
             "own secrets via compose secrets",
@@ -216,7 +513,7 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "/pool1/docker/web/secrets/db",
             true,
-            "ok:secrets_delivery",
+            everyone("ok:secrets_delivery"),
         ),
         case(
             "relative own secret",
@@ -224,15 +521,16 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "./secrets/db",
             true,
-            "ok:secrets_delivery",
+            everyone("ok:secrets_delivery"),
         ),
+        // Another project's secrets: no allowance field names them.
         case(
             "other project's secrets via env_file",
             APP,
             K::EnvFile,
             "/pool1/docker/db/secrets/creds.env",
             true,
-            "floor:foreign_secret",
+            tenants_refused("floor:foreign_secret"),
         ),
         case(
             "other project's secrets via compose secrets",
@@ -240,7 +538,7 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "/pool1/docker/db/secrets/password",
             true,
-            "floor:foreign_secret",
+            tenants_refused("floor:foreign_secret"),
         ),
         case(
             "other project's secrets via configs",
@@ -248,7 +546,7 @@ fn cases() -> Vec<Case> {
             K::ConfigFile,
             "/pool1/docker/db/secrets/password",
             true,
-            "floor:foreign_secret",
+            tenants_refused("floor:foreign_secret"),
         ),
         case(
             "other project's secrets by a relative path",
@@ -256,7 +554,7 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "../db/secrets/password",
             true,
-            "floor:foreign_secret",
+            tenants_refused("floor:foreign_secret"),
         ),
         case(
             "a secrets/ deeper in the project's own tree",
@@ -264,17 +562,19 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./data/secrets/x.env",
             true,
-            "floor:foreign_secret",
+            tenants_refused("floor:foreign_secret"),
         ),
-        // What compose interpolates from is not delivery: its values reach
-        // the rendered config.
+        // What compose interpolates from the project's own `secrets/` reaches
+        // the rendered config, whose every output is scrubbed of the
+        // project's set: admitted for every caller. From another project's
+        // `secrets/` its values are outside that set: refused for every caller.
         case(
             "own secrets via include env_file",
             None,
             K::IncludeEnvFile,
             "/pool1/docker/web/secrets/db.env",
             true,
-            "secrets_interpolation",
+            everyone("ok:secrets_source"),
         ),
         case(
             "other project's secrets via include env_file",
@@ -282,7 +582,7 @@ fn cases() -> Vec<Case> {
             K::IncludeEnvFile,
             "/pool1/docker/db/secrets/creds.env",
             true,
-            "secrets_interpolation",
+            everyone("secrets_interpolation"),
         ),
         case(
             "a dotenv inside secrets",
@@ -290,7 +590,7 @@ fn cases() -> Vec<Case> {
             K::Dotenv,
             "./secrets/.env",
             true,
-            "secrets_interpolation",
+            everyone("ok:secrets_source"),
         ),
         case(
             "a project-local include env_file",
@@ -298,15 +598,17 @@ fn cases() -> Vec<Case> {
             K::IncludeEnvFile,
             "./app.env",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
+        // A secrets directory is never a bind source for a tenant, whatever
+        // its binds cover: the secret checks are not lifted by the item.
         case(
             "other project's secrets via a bind",
             APP,
             K::VolumeBind,
             "/pool1/docker/db/secrets",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "a file in other secrets via a bind",
@@ -314,7 +616,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/db/secrets/creds.env",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "own secrets dir via a bind",
@@ -322,7 +624,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./secrets",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "SECRETS in any case",
@@ -330,7 +632,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./SeCrEtS/x",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "own secrets via a device",
@@ -338,7 +640,7 @@ fn cases() -> Vec<Case> {
             K::Device,
             "/pool1/docker/web/secrets/db",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "secrets as a build context",
@@ -346,7 +648,7 @@ fn cases() -> Vec<Case> {
             K::BuildContext,
             "./secrets",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "a directory in secrets via env_file",
@@ -354,7 +656,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./secrets",
             true,
-            "not_regular_file",
+            tenants_refused("not_regular_file"),
         ),
         // Other projects.
         case(
@@ -363,15 +665,15 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/db",
             false,
-            "floor:other_project",
+            binds_lift("floor:other_project"),
         ),
         case(
-            "other project's dir without secrets/ is still refused",
+            "other project's dir without secrets/",
             APP,
             K::VolumeBind,
             "/pool1/docker/nosec",
             false,
-            "floor:other_project",
+            binds_lift("floor:other_project"),
         ),
         case(
             "other project's compose file",
@@ -379,7 +681,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/db/compose.yml",
             true,
-            "floor:other_project",
+            binds_lift("floor:other_project"),
         ),
         case(
             "other project's .env via env_file",
@@ -387,7 +689,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "/pool1/docker/db/.env",
             true,
-            "floor:other_project",
+            binds_lift("floor:other_project"),
         ),
         case(
             "a data dir of a project with secrets/",
@@ -395,7 +697,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/db/data",
             false,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
             "a data dir of a project without secrets/",
@@ -403,7 +705,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/nosec/data",
             false,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
             "the docker root as a build context holds secrets/",
@@ -411,7 +713,7 @@ fn cases() -> Vec<Case> {
             K::BuildContext,
             "/pool1/docker",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "a projects root with no secrets/",
@@ -419,7 +721,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool3/apps",
             true,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
             "above a projects root, too large to scan",
@@ -427,16 +729,16 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool3",
             true,
-            "floor:scan_limit",
+            tenants_refused("floor:scan_limit"),
         ),
-        // The project directory floor.
+        // The project directory floor: no allowance lifts it.
         case(
             "bind of ./",
             APP,
             K::VolumeBind,
             "./",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of .",
@@ -444,7 +746,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             ".",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of the rendered project dir (${PWD})",
@@ -452,7 +754,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/web",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of the project dir, trailing slash",
@@ -460,7 +762,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker/web/",
             true,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of the parent",
@@ -468,7 +770,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "../",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of the docker root",
@@ -476,7 +778,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1/docker",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of /pool1",
@@ -484,7 +786,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/pool1",
             true,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "bind of /",
@@ -492,7 +794,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/",
             true,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
         case(
             "driver_opts bind of the project dir",
@@ -500,23 +802,42 @@ fn cases() -> Vec<Case> {
             K::VolumeDriverOpts,
             "/pool1/docker/web",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
+        // A project file: read-only it cannot change the next render and is
+        // the project's own; writable, it is `floor:project_file`, and the
+        // writable mount covers a file compose reads too.
         case(
-            "bind of the compose file",
+            "read-only bind of the compose file",
             APP,
             K::VolumeBind,
             "./compose.yml",
             true,
-            "floor:project_file",
+            everyone(LOCAL),
         ),
         case(
-            "bind of .env",
+            "read-only bind of .env",
             APP,
             K::VolumeBind,
             "./.env",
             true,
-            "floor:project_file",
+            everyone(LOCAL),
+        ),
+        case(
+            "writable bind of the compose file",
+            APP,
+            K::VolumeBind,
+            "./compose.yml",
+            false,
+            tenants_refused("floor:project_file"),
+        ),
+        case(
+            "writable bind of .env",
+            APP,
+            K::VolumeBind,
+            "./.env",
+            false,
+            tenants_refused("floor:project_file"),
         ),
         case(
             "bind of ./data",
@@ -524,7 +845,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./data",
             false,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "bind of a new ./sub dir",
@@ -532,7 +853,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./new/sub",
             false,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         // Container refs, label files, optional env files.
         case(
@@ -541,7 +862,7 @@ fn cases() -> Vec<Case> {
             K::VolumesFrom,
             "container:other",
             false,
-            "container_ref",
+            tenants_refused("container_ref"),
         ),
         case(
             "a label file in secrets/ is not a delivery",
@@ -549,7 +870,7 @@ fn cases() -> Vec<Case> {
             K::LabelFile,
             "./secrets/db.env",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "a label file in the project",
@@ -557,7 +878,7 @@ fn cases() -> Vec<Case> {
             K::LabelFile,
             "./app.env",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "a label file behind an untrusted symlink",
@@ -565,7 +886,7 @@ fn cases() -> Vec<Case> {
             K::LabelFile,
             "./link/x",
             true,
-            "symlink",
+            tenants_refused("symlink"),
         ),
         case(
             "a required env_file missing from secrets/",
@@ -573,7 +894,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./secrets/missing.env",
             true,
-            "not_regular_file",
+            tenants_refused("not_regular_file"),
         ),
         optional(case(
             "an optional env_file missing from secrets/",
@@ -581,7 +902,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./secrets/missing.env",
             true,
-            "ok:secrets_delivery",
+            everyone("ok:secrets_delivery"),
         )),
         optional(case(
             "an optional env_file that is a directory",
@@ -589,7 +910,7 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./secrets",
             true,
-            "not_regular_file",
+            tenants_refused("not_regular_file"),
         )),
         optional(case(
             "an optional env_file still obeys the path rules",
@@ -597,98 +918,8 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "/etc/missing.env",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         )),
-        // The whole-pool exception: `backup` (contains_secrets) granted to
-        // `web/kopia`.
-        case(
-            "kopia binds /pool1:ro",
-            KOPIA,
-            K::VolumeBind,
-            "/pool1",
-            true,
-            "ok:profile:backup",
-        ),
-        case(
-            "kopia binds /pool4:ro, which holds secrets/",
-            KOPIA,
-            K::VolumeBind,
-            "/pool4",
-            true,
-            "ok:profile:backup",
-        ),
-        case(
-            "kopia binds /pool3:ro, too large to scan",
-            KOPIA,
-            K::VolumeBind,
-            "/pool3",
-            true,
-            "ok:profile:backup",
-        ),
-        case(
-            "kopia binds /pool1 rw",
-            KOPIA,
-            K::VolumeBind,
-            "/pool1",
-            false,
-            "floor:project_dir",
-        ),
-        case(
-            "kopia binds /pool4 rw",
-            KOPIA,
-            K::VolumeBind,
-            "/pool4",
-            false,
-            "floor:secret_dir",
-        ),
-        case(
-            "another service binds /pool4:ro",
-            APP,
-            K::VolumeBind,
-            "/pool4",
-            true,
-            "floor:secret_dir",
-        ),
-        case(
-            "another service binds /pool1:ro",
-            APP,
-            K::VolumeBind,
-            "/pool1",
-            true,
-            "floor:project_dir",
-        ),
-        case(
-            "kopia still may not bind its project dir",
-            KOPIA,
-            K::VolumeBind,
-            "/pool1/docker/web",
-            true,
-            "floor:project_dir",
-        ),
-        case(
-            "kopia still may not bind a secrets dir",
-            KOPIA,
-            K::VolumeBind,
-            "/pool1/docker/db/secrets",
-            true,
-            "floor:secret_dir",
-        ),
-        case(
-            "kopia's profile is no build context",
-            KOPIA,
-            K::BuildContext,
-            "/pool4",
-            true,
-            "floor:secret_dir",
-        ),
-        case(
-            "kopia's profile is no device",
-            KOPIA,
-            K::Device,
-            "/pool1",
-            true,
-            "floor:project_dir",
-        ),
         // Secret-looking file names are application data.
         case(
             "traefik's ./letsencrypt holding acme.json",
@@ -696,7 +927,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./letsencrypt",
             false,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "acme.json bound as a file",
@@ -704,7 +935,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./letsencrypt/acme.json",
             false,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "a .key file bound",
@@ -712,7 +943,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./certs/server.key",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "a .key file via compose secrets",
@@ -720,7 +951,7 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "./certs/server.key",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "a .pem outside the project via secrets",
@@ -728,7 +959,7 @@ fn cases() -> Vec<Case> {
             K::SecretFile,
             "/pool1/ssl/x.pem",
             true,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
             "an id_rsa via env_file",
@@ -736,33 +967,40 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "./id_rsa",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
-        // Paths outside the project.
+        // Paths outside the project: only a covering allowance entry admits.
         case(
             "the docker data root",
             APP,
             K::VolumeBind,
             "/var/lib/docker",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
-        case("/etc", APP, K::VolumeBind, "/etc", true, "not_allowed"),
+        case(
+            "/etc",
+            APP,
+            K::VolumeBind,
+            "/etc",
+            true,
+            tenants_refused("not_allowed"),
+        ),
         case(
             "/etc/shadow env_file",
             APP,
             K::EnvFile,
             "/etc/shadow",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
-            "bind.allow subtree",
+            "a binds subtree",
             APP,
             K::VolumeBind,
             "/pool1/media",
             false,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
             "absolute env_file elsewhere",
@@ -770,40 +1008,47 @@ fn cases() -> Vec<Case> {
             K::EnvFile,
             "/srv/conf/x.env",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
-            "absolute env_file under bind.allow",
+            "absolute env_file under a binds entry",
             APP,
             K::EnvFile,
             "/pool1/conf/x.env",
             true,
-            "ok:bind_allow",
+            binds_lift("not_allowed"),
         ),
         case(
-            "/dev/dri via a global profile",
+            "/dev/dri via the gpu class",
             APP,
             K::Device,
             "/dev/dri",
             false,
-            "ok:profile:hw-transcode",
+            [ADMIN, "not_allowed", CLASS],
         ),
         case(
-            "a node under /dev/dri via the subtree",
+            "a node under /dev/dri via the gpu class",
             APP,
             K::Device,
             "/dev/dri/renderD128",
             false,
-            "ok:profile:hw-transcode",
+            [ADMIN, "not_allowed", CLASS],
         ),
-        case("/dev/sda", APP, K::Device, "/dev/sda", false, "not_allowed"),
         case(
-            "a device is never under bind.allow",
+            "/dev/sda",
+            APP,
+            K::Device,
+            "/dev/sda",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "a device is never under binds",
             APP,
             K::Device,
             "/pool1/media/dev",
             false,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
             "docker.sock without a grant",
@@ -811,39 +1056,39 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "/var/run/docker.sock",
             false,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
-            "docker.sock via a service grant",
+            "docker.sock via the service's binds",
             Some("agent"),
             K::VolumeBind,
             "/var/run/docker.sock",
             false,
-            "ok:profile:docker-socket",
+            binds_lift("not_allowed"),
         ),
         case(
-            "docker.sock by its real path via the grant",
+            "docker.sock by its real path via the service's binds",
             Some("agent"),
             K::VolumeBind,
             "/run/docker.sock",
             true,
-            "ok:profile:docker-socket",
+            binds_lift("not_allowed"),
         ),
         case(
-            "a read_only profile used rw",
+            "a read-only bind entry used rw",
             APP,
             K::VolumeBind,
             "/proc",
             false,
-            "read_only_required:host-metrics",
+            tenants_refused("not_allowed"),
         ),
         case(
-            "a read_only profile used ro",
+            "a read-only bind entry used ro",
             APP,
             K::VolumeBind,
             "/proc",
             true,
-            "ok:profile:host-metrics",
+            binds_lift("not_allowed"),
         ),
         case(
             "driver_opts bind outside",
@@ -851,7 +1096,7 @@ fn cases() -> Vec<Case> {
             K::VolumeDriverOpts,
             "/srv/data",
             false,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
             "driver_opts bind inside",
@@ -859,7 +1104,7 @@ fn cases() -> Vec<Case> {
             K::VolumeDriverOpts,
             "./data",
             false,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "existing volume bound to /etc",
@@ -867,7 +1112,7 @@ fn cases() -> Vec<Case> {
             K::VolumeExisting,
             "/etc",
             false,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         // Build.
         case(
@@ -876,7 +1121,7 @@ fn cases() -> Vec<Case> {
             K::BuildContext,
             "/opt/src",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
         case(
             "build context . with secrets/",
@@ -884,7 +1129,7 @@ fn cases() -> Vec<Case> {
             K::BuildContext,
             ".",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "build context of /",
@@ -892,7 +1137,7 @@ fn cases() -> Vec<Case> {
             K::BuildContext,
             "/",
             true,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
         case(
             "build ssh key outside",
@@ -900,16 +1145,17 @@ fn cases() -> Vec<Case> {
             K::BuildSsh,
             "/root/.ssh/id_ed25519",
             true,
-            "not_allowed",
+            tenants_refused("not_allowed"),
         ),
-        // Symlinks and the pre-check.
+        // Symlinks and the pre-check: an admin is admitted what a tenant is
+        // refused whatever it holds.
         case(
             "a symlinked .env",
             None,
             K::Dotenv,
             "/pool1/docker/web/sub/.env",
             true,
-            "symlink",
+            tenants_refused("symlink"),
         ),
         case(
             "a symlink inside the project",
@@ -917,7 +1163,7 @@ fn cases() -> Vec<Case> {
             K::VolumeBind,
             "./link/x",
             false,
-            "symlink",
+            tenants_refused("symlink"),
         ),
         case(
             "a regular compose file",
@@ -925,7 +1171,7 @@ fn cases() -> Vec<Case> {
             K::ComposeFile,
             "./compose.yml",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "a compose file that is a directory",
@@ -933,16 +1179,17 @@ fn cases() -> Vec<Case> {
             K::ComposeFile,
             "./data",
             true,
-            "not_regular_file",
+            tenants_refused("not_regular_file"),
         ),
-        // Compose-read files.
+        // Compose-read files. An `include` or `extends` outside the project
+        // is refused for a tenant whatever its binds cover.
         case(
             "include outside the project",
             None,
             K::Include,
             "../../shared/compose.yml",
             true,
-            "outside_project",
+            tenants_refused("outside_project"),
         ),
         case(
             "include of another project's compose file",
@@ -950,7 +1197,7 @@ fn cases() -> Vec<Case> {
             K::Include,
             "../db/compose.yml",
             true,
-            "floor:other_project",
+            tenants_refused("floor:other_project"),
         ),
         case(
             "include inside the project",
@@ -958,7 +1205,7 @@ fn cases() -> Vec<Case> {
             K::Include,
             "./more.yml",
             true,
-            "ok:project_local",
+            everyone(LOCAL),
         ),
         case(
             "extends of /etc",
@@ -966,142 +1213,185 @@ fn cases() -> Vec<Case> {
             K::Extends,
             "/etc/x.yml",
             true,
-            "outside_project",
+            tenants_refused("outside_project"),
         ),
-        // Floor paths.
+        // Floor paths. A snapshot path has no rule of its own: it is judged
+        // as any other source.
         case(
-            "a snapshot directory",
+            "a snapshot directory in the project",
             APP,
             K::VolumeBind,
             "./data/.zfs/snapshot",
             true,
-            "floor:snapshot_dir",
+            everyone(LOCAL),
         ),
         case(
-            "docker/system",
+            "a snapshot directory outside the project",
+            APP,
+            K::VolumeBind,
+            "/pool1/media/.zfs/snapshot/s",
+            true,
+            binds_lift("not_allowed"),
+        ),
+        // Docker's state is behind the floor whatever `binds` cover; only
+        // the docker-state class is a way past it.
+        case(
+            "docker/system under a covering binds entry",
             APP,
             K::VolumeBind,
             "/pool1/docker/system/x",
             true,
-            "floor:docker_system",
+            tenants_refused("floor:docker_system"),
         ),
     ]
 }
 
-fn scope_check(c: &Case, fs: &FakeFs, bind: &Bind) -> HostPathReport {
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let files = [
-        NormPath::parse("/pool1/docker/web/compose.yml").unwrap(),
-        NormPath::parse("/pool1/docker/web/.env").unwrap(),
-    ];
-    let roots = [
-        NormPath::parse("/pool1/docker").unwrap(),
-        NormPath::parse("/pool3/apps").unwrap(),
-        NormPath::parse("/pool4/apps").unwrap(),
-    ];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &files,
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
-    let hp = HostPath {
-        service: c.service.map(str::to_string),
-        kind: c.kind,
-        path: c.path.to_string(),
-        base: None,
-        read_only: c.read_only,
-        raw: c.raw,
-        optional: c.optional,
-    };
-    check(&scope, bind, std::slice::from_ref(&hp), fs).remove(0)
+#[test]
+fn the_table() {
+    run_table(&Env::web(), &fs(), &granted(), &cases());
+}
+
+/// The whole-pool exception: `secret_mounts` with read-only `binds`, granted
+/// to the one service `kopia` (the old `contains_secrets` profile). Its
+/// mounts are judged by the wide trail; every other service, every
+/// read-write mount and every other kind of path is judged as before.
+fn kopia_cases() -> Vec<Case> {
+    vec![
+        case(
+            "kopia binds /pool1:ro",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            binds_lift("floor:project_dir"),
+        ),
+        case(
+            "kopia binds /pool4:ro, which holds secrets/",
+            KOPIA,
+            K::VolumeBind,
+            "/pool4",
+            true,
+            binds_lift("floor:secret_dir"),
+        ),
+        case(
+            "kopia binds /pool3:ro, too large to scan",
+            KOPIA,
+            K::VolumeBind,
+            "/pool3",
+            true,
+            binds_lift("floor:scan_limit"),
+        ),
+        case(
+            "kopia binds /pool1 rw",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "kopia binds /pool4 rw",
+            KOPIA,
+            K::VolumeBind,
+            "/pool4",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "another service binds /pool4:ro",
+            APP,
+            K::VolumeBind,
+            "/pool4",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "another service binds /pool1:ro",
+            APP,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "kopia still may not bind its project dir",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1/docker/web",
+            true,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "kopia still may not bind a secrets dir",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1/docker/db/secrets",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "kopia's allowance is no build context",
+            KOPIA,
+            K::BuildContext,
+            "/pool4",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "kopia's allowance is no device",
+            KOPIA,
+            K::Device,
+            "/pool1",
+            true,
+            tenants_refused("floor:project_dir"),
+        ),
+    ]
 }
 
 #[test]
-fn the_table() {
-    let fs = fs();
-    let bind = bind();
-    let mut failures = Vec::new();
-    for c in cases() {
-        let r = scope_check(&c, &fs, &bind);
-        let got = if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule.clone()
-        };
-        if got != c.expect {
-            failures.push(format!("{}: {} → {got}, want {}", c.name, c.path, c.expect));
-        }
-    }
-    assert!(failures.is_empty(), "\n{}", failures.join("\n"));
+fn a_read_only_secret_mounts_allowance_admits_the_whole_pool_for_its_service() {
+    // The granted column is the wide trail where `binds` cover the mount: it
+    // reads `ok:allowance:binds` where bare is refused by a secret check the
+    // wide trail skips.
+    run_table(&Env::web(), &fs(), &kopia_allowance(), &kopia_cases());
 }
 
 #[test]
 fn a_build_context_of_the_project_dir_without_secrets_is_local() {
     let fs = fs();
-    let project = ProjectName::parse("nosec").unwrap();
-    let dir = NormPath::parse("/pool1/docker/nosec").unwrap();
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
-    let hp = HostPath {
-        service: Some("app".into()),
-        kind: K::BuildContext,
-        path: ".".into(),
-        base: None,
-        read_only: true,
-        raw: false,
-        optional: false,
-    };
+    let env = Env::new("nosec", "/pool1/docker/nosec", &[], &["/pool1/docker"]);
+    let hp = HostPath::new(Some("app"), K::BuildContext, ".", true);
     // The project's own directory is judged by whether it holds a
     // `secrets/` now; `nosec` does not.
-    let r = check(&scope, &bind(), &[hp], &fs).remove(0);
-    assert!(r.allowed, "{r:?}");
-    assert_eq!(r.rule, "project_local");
+    let m = matrix(&env.findings(&fs, &[hp], &BTreeMap::new()), &fs, &granted());
+    expect(&m, &[LOCAL], &[LOCAL], &[LOCAL]);
 }
 
 #[test]
-fn raw_interpolation_is_refused_and_reported_as_written() {
+fn raw_interpolation_is_refused_for_a_tenant_and_reported_as_written() {
     let fs = fs();
-    let c = Case {
-        name: "interpolated",
-        service: APP,
-        kind: K::EnvFile,
-        path: "${CONF}/x.env",
-        read_only: true,
-        raw: true,
-        optional: false,
-        expect: "interpolated",
-    };
-    let r = scope_check(&c, &fs, &bind());
-    assert!(!r.allowed);
-    assert_eq!(r.rule, c.expect);
-    assert_eq!(r.path, "${CONF}/x.env");
+    let mut c = case(
+        "interpolated",
+        APP,
+        K::EnvFile,
+        "${CONF}/x.env",
+        true,
+        tenants_refused("interpolated"),
+    );
+    c.raw = true;
+    let env = Env::web();
+    assert_eq!(one(&env, &fs, &granted(), &c), c.want);
+    let f = env.findings(&fs, &[host_path(&c)], &BTreeMap::new());
+    for caller in [admin(), tenant(Allowance::default()), tenant(granted())] {
+        let d = decided(&f, &caller, &fs);
+        assert_eq!(d.reports[0].path, "${CONF}/x.env");
+    }
 }
 
 #[test]
 fn a_dockerfile_resolves_against_its_context() {
     let fs = fs();
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
+    let env = Env::new("web", "/pool1/docker/web", &[], &["/pool1/docker"]);
     let hp = HostPath {
         service: Some("app".into()),
         kind: K::Dockerfile,
@@ -1110,24 +1400,42 @@ fn a_dockerfile_resolves_against_its_context() {
         read_only: true,
         raw: false,
         optional: false,
+        interp: None,
     };
-    let r = check(&scope, &bind(), &[hp], &fs).remove(0);
-    assert_eq!(r.path, "/pool1/etc/Dockerfile");
-    assert_eq!(r.rule, "bind_allow");
+    let f = env.findings(&fs, &[hp], &BTreeMap::new());
+    for (caller, want) in [
+        (admin(), ADMIN),
+        (tenant(Allowance::default()), "not_allowed"),
+        (tenant(granted()), BINDS),
+    ] {
+        let d = decided(&f, &caller, &fs);
+        assert_eq!(d.reports[0].path, "/pool1/etc/Dockerfile");
+        assert_eq!(render(&d), [want]);
+    }
 }
 
+/// The refusals and the `bind_denied` error name everything; a tenant's
+/// refusal of an out-of-scope item carries the item, any other refusal none.
 #[test]
-fn violations_and_the_denied_error_name_everything() {
+fn refusals_and_the_denied_error_name_everything() {
     let fs = fs();
-    let bind = bind();
-    let reports: Vec<HostPathReport> = cases()
-        .iter()
-        .filter(|c| c.name == "/etc" || c.name == "bind of ./data")
-        .map(|c| scope_check(c, &fs, &bind))
-        .collect();
-    let v = violations(&reports);
-    assert_eq!(v.len(), 1);
-    let e = denied(v);
+    let env = Env::web();
+    let paths = [
+        HostPath::new(Some("app"), K::VolumeBind, "/etc", false),
+        HostPath::new(Some("app"), K::VolumeBind, "./data", false),
+    ];
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    let d = decided(&f, &tenant(Allowance::default()), &fs);
+    assert_eq!(d.refusals.len(), 1);
+    assert!(d.refused());
+    assert_eq!(
+        d.refusals[0].item,
+        Some(Item::Bind {
+            source: "/etc".into(),
+            rw: true
+        })
+    );
+    let e = denied(d.refusals);
     assert_eq!(e.kind, crate::proto::error::ErrorKind::BindDenied);
     assert!(
         e.message
@@ -1137,6 +1445,88 @@ fn violations_and_the_denied_error_name_everything() {
     );
     assert_eq!(e.data["violations"][0]["rule"], "not_allowed");
     assert_eq!(e.data["violations"][0]["kind"], "volume_bind");
+    // An admin is refused nothing of this.
+    assert!(!decided(&f, &admin(), &fs).refused());
+}
+
+/// Which item a tenant's refusal carries: the item the judge named for an
+/// out-of-scope finding; none for `Keep` and `Strict`; the same wherever
+/// the refusal came from.
+#[test]
+fn a_tenant_refusal_carries_the_out_of_scope_item() {
+    let fs = fs();
+    let env = Env::web();
+    let item = |kind, path: &str, ro| {
+        let f = env.findings(
+            &fs,
+            &[HostPath::new(Some("app"), kind, path, ro)],
+            &BTreeMap::new(),
+        );
+        let d = decided(&f, &tenant(Allowance::default()), &fs);
+        assert_eq!(d.refusals.len(), 1, "{path}");
+        d.refusals[0].item.clone()
+    };
+    assert_eq!(
+        item(K::VolumeBind, "/var/run/docker.sock", false),
+        Some(Item::Bind {
+            source: "/run/docker.sock".into(),
+            rw: true
+        })
+    );
+    assert_eq!(
+        item(K::Device, "/dev/sda", false),
+        Some(Item::Device {
+            name: "/dev/sda".into()
+        })
+    );
+    assert_eq!(
+        item(K::BuildContext, "/opt/src", true),
+        Some(Item::BuildContext {
+            path: "/opt/src".into()
+        })
+    );
+    assert_eq!(
+        item(K::VolumesFrom, "container:other", false),
+        Some(Item::ContainerRef {
+            name: "other".into()
+        })
+    );
+    assert_eq!(
+        item(K::Include, "../../shared/compose.yml", true),
+        Some(Item::Include {
+            path: "/pool1/shared/compose.yml".into()
+        })
+    );
+    assert_eq!(
+        item(K::EnvFile, "/pool1/docker/db/secrets/creds.env", true),
+        Some(Item::ForeignSecret {
+            path: "/pool1/docker/db/secrets/creds.env".into()
+        })
+    );
+    // A project-directory floor names the item too (and `Strict` and `Keep`
+    // none).
+    assert_eq!(
+        item(K::VolumeBind, "/pool1", true),
+        Some(Item::Bind {
+            source: "/pool1".into(),
+            rw: false
+        })
+    );
+    assert_eq!(item(K::VolumeBind, "./link/x", false), None);
+    assert_eq!(item(K::VolumeBind, "~bob/x", false), None);
+}
+
+/// An I/O failure while inspecting a path is refused for every caller.
+#[test]
+fn an_io_failure_is_refused_for_every_caller() {
+    let mut fs = fs();
+    fs.io.insert("/pool1/docker/web/data");
+    let env = Env::web();
+    for kind in [K::VolumeBind, K::EnvFile, K::BuildContext] {
+        let hp = HostPath::new(Some("app"), kind, "./data", true);
+        let m = matrix(&env.findings(&fs, &[hp], &BTreeMap::new()), &fs, &granted());
+        expect(&m, &["io"], &["io"], &["io"]);
+    }
 }
 
 #[test]
@@ -1152,290 +1542,548 @@ fn lexical_normalization() {
 }
 
 // ---------------------------------------------------------------------------
+// The allowance: subsumption, per-service entries, the image pin
+// ---------------------------------------------------------------------------
+
+/// An `rw` entry admits a read-only mount; an `ro` entry does not admit a
+/// writable one; the entry covers its source and everything beneath it.
+#[test]
+fn rw_subsumes_ro_for_binds() {
+    let fs = fs();
+    let env = Env::web();
+    let verdict = |a: &Allowance, path: &str, ro: bool| {
+        let hp = HostPath::new(APP, K::VolumeBind, path, ro);
+        let f = env.findings(&fs, &[hp], &BTreeMap::new());
+        render(&decided(&f, &tenant(a.clone()), &fs)).remove(0)
+    };
+    let rw_a = allowance(binds(vec![rw("/pool1/media")]), vec![]);
+    let ro_a = allowance(binds(vec![ro("/pool1/media")]), vec![]);
+    for path in ["/pool1/media", "/pool1/media/films"] {
+        assert_eq!(verdict(&rw_a, path, false), BINDS, "{path}");
+        assert_eq!(verdict(&rw_a, path, true), BINDS, "{path}");
+        assert_eq!(verdict(&ro_a, path, true), BINDS, "{path}");
+        assert_eq!(verdict(&ro_a, path, false), "not_allowed", "{path}");
+    }
+    // Beside the source, or above it: not covered.
+    for path in ["/pool1/mediaX", "/pool1/other", "/pool1"] {
+        assert_eq!(verdict(&rw_a, path, true), tenant_rule(path), "{path}");
+    }
+    // The admin needs no entry.
+    let hp = HostPath::new(APP, K::VolumeBind, "/pool1/media", false);
+    let f = env.findings(&fs, &[hp], &BTreeMap::new());
+    assert_eq!(render(&decided(&f, &admin(), &fs)), [ADMIN]);
+
+    fn tenant_rule(path: &str) -> &'static str {
+        if path == "/pool1" {
+            "floor:project_dir"
+        } else {
+            "not_allowed"
+        }
+    }
+}
+
+/// A service's own allowance entry adds to `all`, for that service only.
+#[test]
+fn a_service_entry_applies_to_its_service_only() {
+    let fs = fs();
+    let env = Env::web();
+    let a = allowance(
+        binds(vec![rw("/pool3")]),
+        vec![("worker", binds(vec![rw("/pool1/media")]))],
+    );
+    let paths = [
+        HostPath::new(Some("worker"), K::VolumeBind, "/pool1/media", false),
+        HostPath::new(Some("other"), K::VolumeBind, "/pool1/media", false),
+        HostPath::new(Some("worker"), K::VolumeBind, "/pool3/apps", false),
+        HostPath::new(Some("other"), K::VolumeBind, "/pool3/apps", false),
+    ];
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    assert_eq!(
+        render(&decided(&f, &tenant(a), &fs)),
+        [BINDS, "not_allowed", BINDS, BINDS]
+    );
+    assert_eq!(
+        render(&decided(&f, &admin(), &fs)),
+        [ADMIN, ADMIN, ADMIN, ADMIN]
+    );
+}
+
+/// The allowance's `image` pin gates what the allowance admits: the service
+/// must run the pinned image as written, build nothing, and the image must
+/// qualify. What the project may do on its own is not gated.
+#[test]
+fn an_image_pin_gates_what_the_binds_admit() {
+    let fs = fs();
+    let env = Env::web();
+    let pin = "ghcr.io/example/backup:1";
+    let a = allowance(
+        AllowanceFields::default(),
+        vec![(
+            "app",
+            AllowanceFields {
+                binds: vec![rw("/pool1/media")],
+                image: Some(ImageRef::parse(pin).unwrap()),
+                ..AllowanceFields::default()
+            },
+        )],
+    );
+    let paths = [
+        HostPath::new(Some("app"), K::VolumeBind, "/pool1/media", false),
+        HostPath::new(Some("app"), K::VolumeBind, "./data", false),
+    ];
+    let facts = |named: &str, build: bool, qualifies: bool| {
+        let f = env.findings(&fs, &paths, &BTreeMap::new());
+        f.with_images(BTreeMap::from([(
+            "app".to_string(),
+            ImageFacts {
+                named: Some(named.into()),
+                build,
+                qualifies,
+            },
+        )]))
+    };
+    let run = |f: &Findings| render(&decided(f, &tenant(a.clone()), &fs));
+    assert_eq!(run(&facts(pin, false, true)), [BINDS, LOCAL]);
+    assert_eq!(
+        run(&facts("ghcr.io/example/other:1", false, true)),
+        ["capability:image_mismatch", LOCAL]
+    );
+    assert_eq!(
+        run(&facts(pin, true, true)),
+        ["capability:image_mismatch", LOCAL]
+    );
+    assert_eq!(
+        run(&facts(pin, false, false)),
+        ["capability:image_unverified", LOCAL]
+    );
+    // No facts at all: the image is not the pin.
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    assert_eq!(run(&f), ["capability:image_mismatch", LOCAL]);
+    // An admin is held to no pin.
+    assert_eq!(
+        render(&decided(&facts("x", true, false), &admin(), &fs)),
+        [ADMIN, LOCAL]
+    );
+}
+
+// ---------------------------------------------------------------------------
 // Classes and vetted socket proxies
 // ---------------------------------------------------------------------------
 
-/// A node with every class enabled, one write-tier proxy opted in by
-/// service, and a socket profile granted to two services.
-fn class_bind() -> Bind {
-    let yaml = r#"
-version: 1
-peer_uid: 991
-roots:
-  docker:
-    path: /pool1/docker
-    projects: true
-bind:
-  classes: [gpu, host-metrics, host-logs]
-  write_proxies: [web/rw-proxy]
-  profiles:
-    docker-socket:
-      sources: [/var/run/docker.sock]
-  grants:
-    web/agent: [docker-socket]
-    web/granted-proxy: [docker-socket]
-"#;
-    parse_policy(yaml).expect("fixture policy").bind().clone()
+/// Every class enabled for every service of the project.
+fn all_classes() -> Allowance {
+    allowance(
+        AllowanceFields {
+            bind_classes: vec![
+                BindClassName::Gpu,
+                BindClassName::HostMetrics,
+                BindClassName::HostLogs,
+            ],
+            ..AllowanceFields::default()
+        },
+        vec![],
+    )
 }
 
-/// `docker_state`: read-only image and container state, for the one
-/// service it is granted to; everything else under `docker/system` stays
-/// behind the floor, and every other rule still applies.
+#[test]
+fn classes_admit_their_paths_and_nothing_else() {
+    let fs = fs();
+    let env = Env::web();
+    let class_cases = vec![
+        // gpu: devices only, read-write.
+        case(
+            "gpu /dev/dri",
+            APP,
+            K::Device,
+            "/dev/dri",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "gpu render node",
+            APP,
+            K::Device,
+            "/dev/dri/renderD128",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "gpu /dev/kfd",
+            APP,
+            K::Device,
+            "/dev/kfd",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "gpu /dev/nvidia0",
+            APP,
+            K::Device,
+            "/dev/nvidia0",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "gpu /dev/nvidiactl",
+            APP,
+            K::Device,
+            "/dev/nvidiactl",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "gpu nvidia-caps",
+            APP,
+            K::Device,
+            "/dev/nvidia-caps/nvidia-cap1",
+            false,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "a gpu path as a mount",
+            APP,
+            K::VolumeBind,
+            "/dev/dri",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        // Raw disks are in no class.
+        case(
+            "/dev/sda",
+            APP,
+            K::Device,
+            "/dev/sda",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/dev/nvme0n1",
+            APP,
+            K::Device,
+            "/dev/nvme0n1",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/dev/disk/by-id",
+            APP,
+            K::Device,
+            "/dev/disk/by-id/ata-x",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/dev/nvidia without an index",
+            APP,
+            K::Device,
+            "/dev/nvidia",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        // host-metrics: exact paths, read-only, not as devices.
+        case(
+            "host-metrics /proc",
+            APP,
+            K::VolumeBind,
+            "/proc",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /sys",
+            APP,
+            K::VolumeBind,
+            "/sys",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /sys/fs/cgroup",
+            APP,
+            K::VolumeBind,
+            "/sys/fs/cgroup",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /run/udev",
+            APP,
+            K::VolumeBind,
+            "/run/udev",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /etc/os-release",
+            APP,
+            K::VolumeBind,
+            "/etc/os-release",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics textfile",
+            APP,
+            K::VolumeBind,
+            "/var/lib/node_exporter/textfile",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /etc/machine-id",
+            APP,
+            K::VolumeBind,
+            "/etc/machine-id",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-metrics /proc used rw",
+            APP,
+            K::VolumeBind,
+            "/proc",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "host-metrics /etc/machine-id used rw",
+            APP,
+            K::VolumeBind,
+            "/etc/machine-id",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/proc/1",
+            APP,
+            K::VolumeBind,
+            "/proc/1",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/etc",
+            APP,
+            K::VolumeBind,
+            "/etc",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/etc/shadow",
+            APP,
+            K::VolumeBind,
+            "/etc/shadow",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/proc as a device",
+            APP,
+            K::Device,
+            "/proc",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/etc/os-release as an env_file",
+            APP,
+            K::EnvFile,
+            "/etc/os-release",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+        // host-logs.
+        case(
+            "host-logs journal",
+            APP,
+            K::VolumeBind,
+            "/var/log/journal",
+            true,
+            [ADMIN, "not_allowed", CLASS],
+        ),
+        case(
+            "host-logs journal used rw",
+            APP,
+            K::VolumeBind,
+            "/var/log/journal",
+            false,
+            tenants_refused("not_allowed"),
+        ),
+        case(
+            "/var/log",
+            APP,
+            K::VolumeBind,
+            "/var/log",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+        // The docker socket is no class's.
+        case(
+            "the docker socket",
+            APP,
+            K::VolumeBind,
+            "/var/run/docker.sock",
+            true,
+            tenants_refused("not_allowed"),
+        ),
+    ];
+    run_table(&env, &fs, &all_classes(), &class_cases);
+}
+
+/// A class is an allowance at rule 7: a symlink and a secrets directory
+/// still refuse a tenant holding the class.
+#[test]
+fn symlinks_and_secret_floors_win_over_classes() {
+    let mut fs = fs();
+    fs.untrusted.insert("/run/udev");
+    fs.trusted
+        .insert("/var/log/journal", "/pool1/docker/db/secrets");
+    let env = Env::web();
+    let rows = vec![
+        case(
+            "a symlinked class path",
+            APP,
+            K::VolumeBind,
+            "/run/udev",
+            true,
+            tenants_refused("symlink"),
+        ),
+        case(
+            "a class path that lies in a secrets dir",
+            APP,
+            K::VolumeBind,
+            "/var/log/journal",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+    ];
+    run_table(&env, &fs, &all_classes(), &rows);
+}
+
+/// A class path that resolves under `docker/system` is refused by the floor:
+/// only the docker-state class is a way past it.
+#[test]
+fn a_class_path_resolving_under_docker_system_is_refused() {
+    let mut fs = fs();
+    fs.trusted
+        .insert("/var/lib/node_exporter", "/pool1/docker/system");
+    let env = Env::web();
+    let row = case(
+        "host-metrics textfile that is docker/system",
+        APP,
+        K::VolumeBind,
+        "/var/lib/node_exporter/textfile",
+        true,
+        tenants_refused("floor:docker_system"),
+    );
+    run_table(&env, &fs, &all_classes(), &[row]);
+}
+
+/// `bind_classes: [docker_state]`, for the one service it is granted to:
+/// docker's read-only image and container state, everything else under
+/// `docker/system` stays behind the floor, and every other rule still
+/// applies.
 #[test]
 fn docker_state_sets_only_the_docker_system_floor_aside() {
-    let yaml = r#"
-version: 1
-peer_uid: 991
-roots:
-  docker:
-    path: /pool1/docker
-    projects: true
-bind:
-  global_profiles: [anything]
-  profiles:
-    anything:
-      sources: ["/pool1/docker/system/**"]
-    docker-state:
-      sources: ["/pool1/docker/system/image/**", "/pool1/docker/system/containers/**"]
-      read_only: true
-      docker_state: true
-  grants:
-    web/cadvisor: [docker-state]
-"#;
-    let b = parse_policy(yaml).expect("policy").bind().clone();
     let mut fs = fs();
     fs.untrusted.insert("/pool1/docker/system/image/link");
     fs.trusted.insert(
         "/pool1/docker/system/image/moved",
         "/pool1/docker/system/volumes",
     );
-    let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
-        let hp = HostPath::new(Some(service), kind, path, ro);
-        web_scope_check(&b, &[hp], &BTreeMap::new(), &fs).remove(0)
-    };
+    let a = allowance(
+        AllowanceFields::default(),
+        vec![(
+            "cadvisor",
+            AllowanceFields {
+                bind_classes: vec![BindClassName::DockerState],
+                ..AllowanceFields::default()
+            },
+        )],
+    );
     let image = "/pool1/docker/system/image/zfs/layerdb";
     let containers = "/pool1/docker/system/containers/abc";
-    for (service, kind, path, ro, want) in [
-        (
-            "cadvisor",
-            K::VolumeBind,
-            image,
-            true,
-            "ok:profile:docker-state",
-        ),
-        (
-            "cadvisor",
+    let floor = tenants_refused("floor:docker_system");
+    let state = [ADMIN, "floor:docker_system", CLASS];
+    let cad = Some("cadvisor");
+    let rows = vec![
+        case("image state", cad, K::VolumeBind, image, true, state),
+        case(
+            "container state",
+            cad,
             K::VolumeBind,
             containers,
             true,
-            "ok:profile:docker-state",
+            state,
         ),
-        (
-            "cadvisor",
+        case(
+            "container state via driver_opts",
+            cad,
             K::VolumeDriverOpts,
             containers,
             true,
-            "ok:profile:docker-state",
+            state,
         ),
         // Read-write, a device, or another service: the floor.
-        (
-            "cadvisor",
-            K::VolumeBind,
-            image,
-            false,
-            "floor:docker_system",
-        ),
-        ("cadvisor", K::Device, image, false, "floor:docker_system"),
-        ("app", K::VolumeBind, image, true, "floor:docker_system"),
-        // Not image or container state: the floor, even for a global profile.
-        (
-            "cadvisor",
+        case("read-write", cad, K::VolumeBind, image, false, floor),
+        case("a device", cad, K::Device, image, false, floor),
+        case("another service", APP, K::VolumeBind, image, true, floor),
+        // Not image or container state: the floor.
+        case(
+            "volumes",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system/volumes/x",
             true,
-            "floor:docker_system",
+            floor,
         ),
-        (
-            "cadvisor",
+        case(
+            "overlay2",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system/overlay2",
             true,
-            "floor:docker_system",
+            floor,
         ),
-        (
-            "cadvisor",
+        case(
+            "the system dir itself",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system",
             true,
-            "floor:docker_system",
+            floor,
         ),
-        // Symlinks and other floors still win.
-        (
-            "cadvisor",
+        // Symlinks still win.
+        case(
+            "an untrusted symlink",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system/image/link/x",
             true,
-            "symlink",
+            tenants_refused("symlink"),
         ),
-        (
-            "cadvisor",
+        // Both the path as written and its real path must be image or
+        // container state.
+        case(
+            "a state path that resolves to volumes",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system/image/moved/x",
             true,
-            "floor:docker_system",
+            floor,
         ),
-        (
-            "cadvisor",
+        // A snapshot path has no rule of its own.
+        case(
+            "a snapshot of image state",
+            cad,
             K::VolumeBind,
             "/pool1/docker/system/image/.zfs/snapshot/s",
             true,
-            "floor:snapshot_dir",
+            state,
         ),
-    ] {
-        assert_eq!(
-            verdict(service, kind, path, ro),
-            want,
-            "{service} {kind} {path} ro={ro}"
-        );
-    }
-}
-
-/// The packaged example policy names every class and validates.
-#[test]
-fn the_example_policy_enables_every_class() {
-    let p = parse_policy(include_str!("../../../../../packaging/policy.example.yaml"))
-        .expect("packaging/policy.example.yaml");
-    assert_eq!(p.bind().classes, BindClass::ALL);
-    assert_eq!(p.bind().write_proxies.len(), 1);
-}
-
-fn web_scope_check(
-    bind: &Bind,
-    paths: &[HostPath],
-    facts: &BTreeMap<String, ServiceFacts>,
-    fs: &FakeFs,
-) -> Vec<String> {
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let files = [NormPath::parse("/pool1/docker/web/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &files,
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
-    check_with(&scope, bind, paths, facts, fs)
-        .into_iter()
-        .map(|r| {
-            if r.allowed {
-                format!("ok:{}", r.rule)
-            } else {
-                r.rule
-            }
-        })
-        .collect()
-}
-
-fn one(bind: &Bind, kind: HostPathKind, path: &str, read_only: bool, fs: &FakeFs) -> String {
-    let hp = HostPath::new(Some("app"), kind, path, read_only);
-    web_scope_check(bind, &[hp], &BTreeMap::new(), fs).remove(0)
-}
-
-#[test]
-fn classes_admit_their_paths_and_nothing_else() {
-    let fs = fs();
-    let b = class_bind();
-    for (kind, path, ro, want) in [
-        // gpu: devices only, read-write.
-        (K::Device, "/dev/dri", false, "ok:class:gpu"),
-        (K::Device, "/dev/dri/renderD128", false, "ok:class:gpu"),
-        (K::Device, "/dev/kfd", false, "ok:class:gpu"),
-        (K::Device, "/dev/nvidia0", false, "ok:class:gpu"),
-        (K::Device, "/dev/nvidiactl", false, "ok:class:gpu"),
-        (
-            K::Device,
-            "/dev/nvidia-caps/nvidia-cap1",
-            false,
-            "ok:class:gpu",
-        ),
-        (K::VolumeBind, "/dev/dri", false, "not_allowed"),
-        // Raw disks are in no class.
-        (K::Device, "/dev/sda", false, "not_allowed"),
-        (K::Device, "/dev/nvme0n1", false, "not_allowed"),
-        (K::Device, "/dev/disk/by-id/ata-x", false, "not_allowed"),
-        (K::Device, "/dev/nvidia", false, "not_allowed"),
-        // host-metrics: exact paths, read-only, not as devices.
-        (K::VolumeBind, "/proc", true, "ok:class:host-metrics"),
-        (K::VolumeBind, "/sys", true, "ok:class:host-metrics"),
-        (
-            K::VolumeBind,
-            "/sys/fs/cgroup",
-            true,
-            "ok:class:host-metrics",
-        ),
-        (K::VolumeBind, "/run/udev", true, "ok:class:host-metrics"),
-        (
-            K::VolumeBind,
-            "/etc/os-release",
-            true,
-            "ok:class:host-metrics",
-        ),
-        (
-            K::VolumeBind,
-            "/var/lib/node_exporter/textfile",
-            true,
-            "ok:class:host-metrics",
-        ),
-        (
-            K::VolumeBind,
-            "/proc",
-            false,
-            "read_only_required:host-metrics",
-        ),
-        (K::VolumeBind, "/proc/1", true, "not_allowed"),
-        (K::VolumeBind, "/etc", true, "not_allowed"),
-        (K::VolumeBind, "/etc/shadow", true, "not_allowed"),
-        (
-            K::VolumeBind,
-            "/etc/machine-id",
-            true,
-            "ok:class:host-metrics",
-        ),
-        (
-            K::VolumeBind,
-            "/etc/machine-id",
-            false,
-            "read_only_required:host-metrics",
-        ),
-        (K::Device, "/proc", false, "not_allowed"),
-        (K::EnvFile, "/etc/os-release", true, "not_allowed"),
-        // host-logs.
-        (
-            K::VolumeBind,
-            "/var/log/journal",
-            true,
-            "ok:class:host-logs",
-        ),
-        (
-            K::VolumeBind,
-            "/var/log/journal",
-            false,
-            "read_only_required:host-logs",
-        ),
-        (K::VolumeBind, "/var/log", true, "not_allowed"),
-        // The docker socket is no class's.
-        (K::VolumeBind, "/var/run/docker.sock", true, "not_allowed"),
-    ] {
-        assert_eq!(one(&b, kind, path, ro, &fs), want, "{kind} {path} ro={ro}");
-    }
-    // Not enabled, not admitted.
-    assert_eq!(
-        one(&Bind::default(), K::VolumeBind, "/proc", true, &fs),
-        "not_allowed"
-    );
+    ];
+    run_table(&Env::web(), &fs, &a, &rows);
 }
 
 /// A `devices:` entry that is not an absolute path is a CDI device name,
@@ -1444,7 +2092,8 @@ fn classes_admit_their_paths_and_nothing_else() {
 #[test]
 fn a_cdi_device_name_is_no_project_local_path() {
     let fs = fs();
-    for b in [Bind::default(), class_bind()] {
+    let env = Env::web();
+    for a in [granted(), all_classes()] {
         for name in [
             "nvidia.com/gpu=0",
             "nvidia.com/gpu=all",
@@ -1453,11 +2102,9 @@ fn a_cdi_device_name_is_no_project_local_path() {
             "dev/dri",
             "./dev/dri",
         ] {
-            assert_eq!(
-                one(&b, K::Device, name, false, &fs),
-                "invalid_path",
-                "{name}"
-            );
+            let hp = HostPath::new(APP, K::Device, name, false);
+            let m = matrix(&env.findings(&fs, &[hp], &BTreeMap::new()), &fs, &a);
+            expect(&m, &["invalid_path"], &["invalid_path"], &["invalid_path"]);
         }
     }
     let cfg = serde_json::json!({"services": {"app": {"image": "x", "devices": [
@@ -1474,44 +2121,10 @@ fn a_cdi_device_name_is_no_project_local_path() {
         .map(|h| h.path.as_str())
         .collect();
     assert_eq!(devices, ["/dev/dri"]);
-    let verdicts = web_scope_check(&Bind::default(), &r.host_paths, &r.facts, &fs);
-    assert!(
-        !verdicts.iter().any(|v| v == "ok:project_local"),
-        "{verdicts:?}"
-    );
-}
-
-/// A class is an allowance at rule 7: symlink and floor refusals win.
-#[test]
-fn floors_and_symlinks_win_over_classes() {
-    let mut fs = fs();
-    fs.untrusted.insert("/run/udev");
-    fs.trusted
-        .insert("/var/lib/node_exporter", "/pool1/docker/system");
-    fs.trusted
-        .insert("/var/log/journal", "/pool1/docker/db/secrets");
-    fs.trusted
-        .insert("/dev/dri", "/pool1/docker/web/.zfs/snapshot");
-    let b = class_bind();
-    assert_eq!(one(&b, K::VolumeBind, "/run/udev", true, &fs), "symlink");
-    assert_eq!(
-        one(
-            &b,
-            K::VolumeBind,
-            "/var/lib/node_exporter/textfile",
-            true,
-            &fs
-        ),
-        "floor:docker_system"
-    );
-    assert_eq!(
-        one(&b, K::VolumeBind, "/var/log/journal", true, &fs),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        one(&b, K::Device, "/dev/dri/renderD128", false, &fs),
-        "floor:snapshot_dir"
-    );
+    let m = matrix(&env.findings(&fs, &r.host_paths, &r.facts), &fs, &granted());
+    for v in [&m.admin, &m.bare, &m.granted] {
+        assert!(!v.iter().any(|v| v == LOCAL), "{v:?}");
+    }
 }
 
 fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
@@ -1527,68 +2140,109 @@ fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
 }
 
 /// `service` mounting the socket (and `extra` paths), with `facts`: the
-/// socket's verdict.
-fn proxy_verdict(
-    b: &Bind,
+/// socket's verdicts.
+fn proxy_verdicts(
+    a: &Allowance,
     service: &str,
     facts: ServiceFacts,
     socket: &str,
     extra: &[(HostPathKind, &str)],
-) -> String {
+) -> [String; 3] {
     let fs = fs();
     let mut paths = vec![HostPath::new(Some(service), K::VolumeBind, socket, true)];
     for (kind, p) in extra {
         paths.push(HostPath::new(Some(service), *kind, p, true));
     }
     let facts = BTreeMap::from([(service.to_string(), facts)]);
-    web_scope_check(b, &paths, &facts, &fs).remove(0)
+    let m = matrix(&Env::web().findings(&fs, &paths, &facts), &fs, a);
+    [&m.admin, &m.bare, &m.granted].map(|v| v[0].clone())
+}
+
+/// The write-tier proxy opt-in (`write_proxies`) is the allowance's
+/// `socket_proxy: write`, and a read-tier proxy needs none.
+fn proxy_allowance() -> Allowance {
+    allowance(
+        AllowanceFields::default(),
+        vec![
+            (
+                "rw-proxy",
+                AllowanceFields {
+                    socket_proxy: ProxyTier::Write,
+                    ..AllowanceFields::default()
+                },
+            ),
+            (
+                "ro-proxy",
+                AllowanceFields {
+                    socket_proxy: ProxyTier::Read,
+                    ..AllowanceFields::default()
+                },
+            ),
+            ("granted-proxy", binds(vec![rw("/var/run/docker.sock")])),
+            ("agent", binds(vec![rw("/var/run/docker.sock")])),
+        ],
+    )
 }
 
 #[test]
 fn a_vetted_proxy_mounts_the_socket_by_tier() {
-    let b = class_bind();
+    let a = proxy_allowance();
     let sock = "/var/run/docker.sock";
-    // Read tier: no policy line.
+    let read = everyone("ok:socket_proxy:read");
+    // Read tier: the project's own, for every caller.
     assert_eq!(
-        proxy_verdict(&b, "proxy", tecnativa(&[("CONTAINERS", "1")]), sock, &[]),
-        "ok:socket_proxy:read"
+        proxy_verdicts(&a, "proxy", tecnativa(&[("CONTAINERS", "1")]), sock, &[]),
+        read
     );
     assert_eq!(
-        proxy_verdict(&b, "proxy", tecnativa(&[]), "/run/docker.sock", &[]),
-        "ok:socket_proxy:read",
+        proxy_verdicts(&a, "proxy", tecnativa(&[]), "/run/docker.sock", &[]),
+        read,
         "the socket's real path"
     );
     // An env_file is not a mount.
     assert_eq!(
-        proxy_verdict(
-            &b,
+        proxy_verdicts(
+            &a,
             "proxy",
             tecnativa(&[("POST", "0")]),
             sock,
             &[(K::EnvFile, "/pool1/docker/web/app.env")]
         ),
-        "ok:socket_proxy:read"
+        read
     );
-    // Write tier: needs the opt-in.
+    // Write tier: an admin is admitted; a tenant needs `socket_proxy: write`.
     let post = || tecnativa(&[("POST", "1")]);
+    let refused = "socket_proxy_write_not_allowed";
     assert_eq!(
-        proxy_verdict(&b, "proxy", post(), sock, &[]),
-        "socket_proxy_write_not_allowed"
+        proxy_verdicts(&a, "proxy", post(), sock, &[]),
+        [ADMIN, refused, refused]
     );
     assert_eq!(
-        proxy_verdict(&b, "rw-proxy", post(), sock, &[]),
-        "ok:socket_proxy:write"
+        proxy_verdicts(&a, "rw-proxy", post(), sock, &[]),
+        [ADMIN, refused, "ok:allowance:socket_proxy"]
     );
-    let mut by_project = class_bind();
-    by_project.write_proxies = vec![GrantKey::parse("web").unwrap()];
+    // A read-tier allowance does not admit a write-tier proxy.
     assert_eq!(
-        proxy_verdict(&by_project, "proxy", post(), sock, &[]),
-        "ok:socket_proxy:write"
+        proxy_verdicts(&a, "ro-proxy", post(), sock, &[]),
+        [ADMIN, refused, refused]
     );
-    // A profile grant still admits a write-tier proxy it names.
+    // The same for every service of the project.
+    let all_write = allowance(
+        AllowanceFields {
+            socket_proxy: ProxyTier::Write,
+            ..AllowanceFields::default()
+        },
+        vec![],
+    );
     assert_eq!(
-        proxy_verdict(&b, "granted-proxy", post(), sock, &[]),
-        "ok:profile:docker-socket"
+        proxy_verdicts(&all_write, "proxy", post(), sock, &[]),
+        [ADMIN, refused, "ok:allowance:socket_proxy"]
+    );
+    // Current behaviour: `binds` on the socket do not admit a write-tier
+    // proxy; only `socket_proxy` does.
+    assert_eq!(
+        proxy_verdicts(&a, "granted-proxy", post(), sock, &[]),
+        [ADMIN, refused, refused]
     );
     // Wollomatic, from its flags.
     let wollo = |args: &[&str]| ServiceFacts {
@@ -1598,18 +2252,18 @@ fn a_vetted_proxy_mounts_the_socket_by_tier() {
         ..ServiceFacts::default()
     };
     assert_eq!(
-        proxy_verdict(&b, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),
-        "ok:socket_proxy:read"
+        proxy_verdicts(&a, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),
+        read
     );
     assert_eq!(
-        proxy_verdict(&b, "proxy", wollo(&["-allowPOST=.*"]), sock, &[]),
-        "socket_proxy_write_not_allowed"
+        proxy_verdicts(&a, "proxy", wollo(&["-allowPOST=.*"]), sock, &[]),
+        [ADMIN, refused, refused]
     );
 }
 
 #[test]
-fn each_disqualifier_leaves_the_socket_to_the_profiles() {
-    let b = class_bind();
+fn each_disqualifier_leaves_the_socket_to_the_binds() {
+    let a = proxy_allowance();
     let sock = "/var/run/docker.sock";
     let base = || tecnativa(&[]);
     type Extra = Vec<(HostPathKind, &'static str)>;
@@ -1664,16 +2318,16 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
         cases.push((name, f, Vec::new()));
     }
     for (name, facts, extra) in cases {
-        // Not a proxy: judged like any service, and nothing grants it.
+        // Not a proxy: judged like any service, and nothing admits it.
         assert_eq!(
-            proxy_verdict(&b, "proxy", facts.clone(), sock, &extra),
-            "not_allowed",
+            proxy_verdicts(&a, "proxy", facts.clone(), sock, &extra),
+            tenants_refused("not_allowed"),
             "{name}"
         );
-        // A service granted the socket profile keeps it.
+        // A service whose allowance binds the socket keeps it.
         assert_eq!(
-            proxy_verdict(&b, "agent", facts, sock, &extra),
-            "ok:profile:docker-socket",
+            proxy_verdicts(&a, "agent", facts, sock, &extra),
+            binds_lift("not_allowed"),
             "{name}"
         );
     }
@@ -1681,10 +2335,19 @@ fn each_disqualifier_leaves_the_socket_to_the_profiles() {
     // A proxy image whose only mount is not the socket is no proxy.
     let paths = [HostPath::new(Some("proxy"), K::VolumeBind, "/etc", true)];
     let facts = BTreeMap::from([("proxy".to_string(), base())]);
-    assert_eq!(web_scope_check(&b, &paths, &facts, &fs), ["not_allowed"]);
+    let m = matrix(&Env::web().findings(&fs, &paths, &facts), &fs, &a);
+    expect(&m, &[ADMIN], &["not_allowed"], &["not_allowed"]);
     // Without facts (the pre-check), no service is a proxy.
-    assert_eq!(one(&b, K::VolumeBind, sock, true, &fs), "not_allowed");
+    let c = case("x", APP, K::VolumeBind, sock, true, [""; 3]);
+    assert_eq!(
+        one(&Env::web(), &fs, &a, &c),
+        tenants_refused("not_allowed").map(String::from)
+    );
 }
+
+// ---------------------------------------------------------------------------
+// Nested projects
+// ---------------------------------------------------------------------------
 
 /// A project lies at any depth below a projects root: its own `secrets/` is
 /// delivered, a neighbouring top-level project's directory is refused, and a
@@ -1700,61 +2363,58 @@ fn a_nested_project_is_judged_by_its_top_level_directory() {
     fs.dirs.insert("/pool1/docker/games/valheim");
     fs.dirs.insert("/pool1/docker/games/valheim/config");
     fs.dirs.insert("/pool1/docker/games/valheim/secrets");
-    let project = ProjectName::parse("valheim").unwrap();
-    let dir = NormPath::parse("/pool1/docker/games/valheim").unwrap();
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
-    let run = |kind, path: &str, ro: bool| {
-        let hp = HostPath {
-            service: Some("app".into()),
-            kind,
-            path: path.to_string(),
-            base: None,
-            read_only: ro,
-            raw: false,
-            optional: false,
-        };
-        let r = check(&scope, &bind(), &[hp], &fs).remove(0);
-        if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule
-        }
-    };
-    assert_eq!(
-        run(
+    let env = Env::new(
+        "valheim",
+        "/pool1/docker/games/valheim",
+        &[],
+        &["/pool1/docker"],
+    );
+    let rows = vec![
+        case(
+            "own secrets via env_file",
+            APP,
             K::EnvFile,
             "/pool1/docker/games/valheim/secrets/pw.env",
-            true
+            true,
+            everyone("ok:secrets_delivery"),
         ),
-        "ok:secrets_delivery"
-    );
-    assert_eq!(
-        run(K::SecretFile, "./secrets/pw", true),
-        "ok:secrets_delivery"
-    );
-    // A secrets directory is no bind source.
-    assert_eq!(
-        run(K::VolumeBind, "/pool1/docker/games/valheim/secrets", true),
-        "floor:secret_dir"
-    );
-    // Another top-level directory is another project.
-    assert_eq!(
-        run(K::VolumeBind, "/pool1/docker/web", true),
-        "floor:other_project"
-    );
-    // Its own tree is its own.
-    assert_eq!(
-        run(K::VolumeBind, "/pool1/docker/games/valheim/config", false),
-        "ok:project_local"
-    );
+        case(
+            "own secrets via compose secrets",
+            APP,
+            K::SecretFile,
+            "./secrets/pw",
+            true,
+            everyone("ok:secrets_delivery"),
+        ),
+        // A secrets directory is no bind source.
+        case(
+            "own secrets dir",
+            APP,
+            K::VolumeBind,
+            "/pool1/docker/games/valheim/secrets",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+        // Another top-level directory is another project.
+        case(
+            "another project's directory",
+            APP,
+            K::VolumeBind,
+            "/pool1/docker/web",
+            true,
+            binds_lift("floor:other_project"),
+        ),
+        // Its own tree is its own.
+        case(
+            "own tree",
+            APP,
+            K::VolumeBind,
+            "/pool1/docker/games/valheim/config",
+            false,
+            everyone(LOCAL),
+        ),
+    ];
+    run_table(&env, &fs, &granted(), &rows);
 }
 
 /// A project that is also a group: its own directory can lie above another
@@ -1772,296 +2432,347 @@ fn a_parent_project_cannot_mount_a_directory_holding_a_nested_projects_secrets()
         fs.dirs.insert(d);
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
-    let project = ProjectName::parse("ctl").unwrap();
-    let dir = NormPath::parse("/pool1/docker/ctl").unwrap();
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let secrets = [NormPath::parse("/pool1/docker/ctl/boxes/one/secrets").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &roots,
-        secrets_dirs: &secrets,
-        compose_read: &[],
-    };
-    let run = |kind, path: &str| {
-        let hp = HostPath {
-            service: Some("app".into()),
-            kind,
-            path: path.to_string(),
-            base: None,
-            read_only: false,
-            raw: false,
-            optional: false,
-        };
-        let r = check(&scope, &bind(), &[hp], &fs).remove(0);
-        if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule
-        }
-    };
-    // The directory that contains the nested secrets, and the one above it.
-    assert_eq!(run(K::VolumeBind, "./boxes"), "floor:secret_dir");
-    assert_eq!(run(K::VolumeBind, "./boxes/one"), "floor:secret_dir");
-    // A build context is a mount of the tree too.
-    assert_eq!(run(K::BuildContext, "./boxes"), "floor:secret_dir");
-    // A sibling that holds none is still its own.
-    assert_eq!(run(K::VolumeBind, "./plain"), "ok:project_local");
+    let env = Env::new("ctl", "/pool1/docker/ctl", &[], &["/pool1/docker"])
+        .secrets(&["/pool1/docker/ctl/boxes/one/secrets"]);
+    let rows = vec![
+        // The directory that contains the nested secrets, and the one above it.
+        case(
+            "the group directory",
+            APP,
+            K::VolumeBind,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "the nested project's directory",
+            APP,
+            K::VolumeBind,
+            "./boxes/one",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        // A build context is a mount of the tree too.
+        case(
+            "a build context of the group",
+            APP,
+            K::BuildContext,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        // A sibling that holds none is still its own.
+        case(
+            "a sibling holding none",
+            APP,
+            K::VolumeBind,
+            "./plain",
+            false,
+            everyone(LOCAL),
+        ),
+    ];
+    run_table(&env, &fs, &granted(), &rows);
 }
 
-/// A policy granting `web/writer` a read-write `contains_secrets` profile
-/// over `/pool1` and `/pool4`, and `web/reader` a read-only one over the
-/// same sources.
-fn writer_bind() -> Bind {
-    let yaml = r#"
-version: 1
-peer_uid: 991
-roots:
-  docker:
-    path: /pool1/docker
-    projects: true
-bind:
-  profiles:
-    pools-rw:
-      sources: ["/pool1/**", "/pool4/**"]
-      contains_secrets: true
-    pools-ro:
-      sources: ["/pool1/**", "/pool4/**"]
-      read_only: true
-      contains_secrets: true
-  grants:
-    web/writer: [pools-rw]
-    web/reader: [pools-ro]
-"#;
-    parse_policy(yaml).expect("fixture policy").bind().clone()
+// ---------------------------------------------------------------------------
+// Secret mounts
+// ---------------------------------------------------------------------------
+
+/// Read-write `binds` over two pools for the service `writer`, read-only for
+/// the service `reader`, both with `secret_mounts`.
+fn pools_allowance() -> Allowance {
+    allowance(
+        AllowanceFields::default(),
+        vec![
+            (
+                "writer",
+                AllowanceFields {
+                    binds: vec![rw("/pool1"), rw("/pool4")],
+                    secret_mounts: true,
+                    ..AllowanceFields::default()
+                },
+            ),
+            (
+                "reader",
+                AllowanceFields {
+                    binds: vec![ro("/pool1"), ro("/pool4")],
+                    secret_mounts: true,
+                    ..AllowanceFields::default()
+                },
+            ),
+        ],
+    )
 }
 
-/// A read-write `contains_secrets` profile admits a read-write mount above
+/// A read-write `secret_mounts` allowance admits a read-write mount above
 /// `secrets/` directories and the project directory for the one service it
-/// is granted to; every floor that is not the whole-pool exception's still
-/// refuses.
+/// is held by; every check the wide trail keeps still refuses.
 #[test]
-fn a_read_write_contains_secrets_profile_admits_read_write_mounts() {
+fn a_read_write_secret_mounts_allowance_admits_read_write_mounts() {
     let fs = fs();
-    let b = writer_bind();
-    let verdict = |service: &str, kind: HostPathKind, path: &str, ro: bool| {
-        let hp = HostPath::new(Some(service), kind, path, ro);
-        let project = ProjectName::parse("web").unwrap();
-        let dir = NormPath::parse("/pool1/docker/web").unwrap();
-        let files = [
-            NormPath::parse("/pool1/docker/web/compose.yml").unwrap(),
-            NormPath::parse("/pool1/docker/web/.env").unwrap(),
-        ];
-        let roots = [
-            NormPath::parse("/pool1/docker").unwrap(),
-            NormPath::parse("/pool4/apps").unwrap(),
-        ];
-        let secrets = [
-            NormPath::parse("/pool1/docker/db/secrets").unwrap(),
-            NormPath::parse("/pool1/docker/nosec/secrets").unwrap(),
-            NormPath::parse("/pool4/apps/vault/secrets").unwrap(),
-        ];
-        let scope = Scope {
-            project: &project,
-            dir: &dir,
-            project_files: &files,
-            projects_roots: &roots,
-            secrets_dirs: &secrets,
-            compose_read: &[],
-        };
-        let r = check(&scope, &b, &[hp], &fs).remove(0);
-        if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule
-        }
-    };
-    for (service, kind, path, ro, want) in [
+    let env = Env::new(
+        "web",
+        "/pool1/docker/web",
+        &["/pool1/docker/web/compose.yml", "/pool1/docker/web/.env"],
+        &["/pool1/docker", "/pool4/apps"],
+    )
+    .secrets(&[
+        "/pool1/docker/db/secrets",
+        "/pool1/docker/nosec/secrets",
+        "/pool4/apps/vault/secrets",
+    ]);
+    let wr = Some("writer");
+    let rd = Some("reader");
+    let wide = binds_lift;
+    let rows = vec![
         // The exception, read-write and read-only.
-        (
-            "writer",
+        // Read-write over this project's own compose files: nothing admits
+        // that for a tenant, `secret_mounts` included.
+        case(
+            "pool1 rw",
+            wr,
             K::VolumeBind,
             "/pool1",
             false,
-            "ok:profile:pools-rw",
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
         ),
-        (
-            "writer",
+        case(
+            "pool1 ro",
+            wr,
             K::VolumeBind,
             "/pool1",
             true,
-            "ok:profile:pools-rw",
+            wide("floor:project_dir"),
         ),
-        (
-            "writer",
+        case(
+            "pool4 rw",
+            wr,
             K::VolumeBind,
             "/pool4",
             false,
-            "ok:profile:pools-rw",
+            wide("floor:secret_dir"),
         ),
-        (
-            "writer",
+        case(
+            "docker root via driver_opts",
+            wr,
             K::VolumeDriverOpts,
             "/pool1/docker",
             false,
-            "ok:profile:pools-rw",
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
         ),
         // Beneath another project's directory: its data, read-write.
-        (
-            "writer",
+        case(
+            "another project's data",
+            wr,
             K::VolumeBind,
             "/pool1/docker/db/data",
             false,
-            "ok:profile:pools-rw",
+            wide("not_allowed"),
         ),
-        // A read_only profile: a read-write mount gets no exception.
-        (
-            "reader",
+        // A read-only entry: a read-write mount gets no exception.
+        case(
+            "reader pool1 ro",
+            rd,
             K::VolumeBind,
             "/pool1",
             true,
-            "ok:profile:pools-ro",
+            wide("floor:project_dir"),
         ),
-        (
-            "reader",
+        case(
+            "reader pool1 rw",
+            rd,
             K::VolumeBind,
             "/pool1",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
-        ("reader", K::VolumeBind, "/pool4", false, "floor:secret_dir"),
-        (
-            "reader",
+        case(
+            "reader pool4 rw",
+            rd,
+            K::VolumeBind,
+            "/pool4",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "reader pool4/media rw",
+            rd,
             K::VolumeBind,
             "/pool4/media",
             false,
-            "read_only_required:pools-ro",
+            tenants_refused("not_allowed"),
         ),
         // Secrets directories, at any depth.
-        (
-            "writer",
+        case(
+            "another project's secrets",
+            wr,
             K::VolumeBind,
             "/pool1/docker/db/secrets",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
-        (
-            "writer",
+        case(
+            "own secrets",
+            wr,
             K::VolumeBind,
             "/pool1/docker/web/secrets",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
-        (
-            "writer",
+        case(
+            "a file in a nested secrets dir",
+            wr,
             K::VolumeBind,
             "/pool4/apps/vault/secrets/x",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
-        // Another project's directory and files themselves.
-        (
-            "writer",
+        // Another project's directory and files themselves: the wide trail
+        // keeps the finding, which a covering entry lifts (current
+        // behaviour).
+        case(
+            "another project's directory",
+            wr,
             K::VolumeBind,
             "/pool1/docker/db",
             false,
-            "floor:other_project",
+            wide("floor:other_project"),
         ),
-        (
-            "writer",
+        case(
+            "another project's compose file",
+            wr,
             K::VolumeBind,
             "/pool1/docker/db/compose.yml",
             false,
-            "floor:other_project",
+            wide("floor:other_project"),
         ),
-        (
-            "writer",
+        case(
+            "another project's .env",
+            wr,
             K::VolumeBind,
             "/pool1/docker/db/.env",
             false,
-            "floor:other_project",
+            wide("floor:other_project"),
         ),
-        // The project's own directory and files.
-        (
-            "writer",
+        // The project's own directory.
+        case(
+            "own directory",
+            wr,
             K::VolumeBind,
             "/pool1/docker/web",
             false,
-            "floor:project_dir",
+            tenants_refused("floor:project_dir"),
         ),
-        (
-            "writer",
+        // A writable mount of the project's own compose file or .env is
+        // never lifted, wide trail or not.
+        case(
+            "own compose file rw",
+            wr,
             K::VolumeBind,
             "/pool1/docker/web/compose.yml",
             false,
-            "floor:project_file",
+            tenants_refused("floor:project_file"),
         ),
-        (
-            "writer",
+        case(
+            "own .env rw",
+            wr,
             K::VolumeBind,
             "/pool1/docker/web/.env",
             false,
-            "floor:project_file",
+            tenants_refused("floor:project_file"),
         ),
         // Symlinks, devices, build contexts, other floors.
-        (
-            "writer",
+        case(
+            "a symlink",
+            wr,
             K::VolumeBind,
             "/pool1/docker/web/link/x",
             false,
-            "symlink",
+            tenants_refused("symlink"),
         ),
-        ("writer", K::Device, "/pool1", false, "floor:project_dir"),
-        ("writer", K::Device, "/pool4", false, "floor:secret_dir"),
-        (
-            "writer",
+        case(
+            "a device in pool1",
+            wr,
+            K::Device,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "a device in pool4",
+            wr,
+            K::Device,
+            "/pool4",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "a build context of pool4",
+            wr,
             K::BuildContext,
             "/pool4",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
-        (
-            "writer",
+        case(
+            "a build context of the docker root",
+            wr,
             K::BuildContext,
             "/pool1/docker",
             false,
-            "floor:secret_dir",
+            tenants_refused("floor:secret_dir"),
         ),
-        (
-            "writer",
+        case(
+            "docker/system",
+            wr,
             K::VolumeBind,
             "/pool1/docker/system/x",
             false,
-            "floor:docker_system",
+            tenants_refused("floor:docker_system"),
         ),
-        (
-            "writer",
+        case(
+            "a snapshot path",
+            wr,
             K::VolumeBind,
             "/pool1/x/.zfs/snapshot",
             false,
-            "floor:snapshot_dir",
+            wide("not_allowed"),
         ),
-        // Another service of the project.
-        ("app", K::VolumeBind, "/pool1", false, "floor:project_dir"),
-        ("app", K::VolumeBind, "/pool4", false, "floor:secret_dir"),
-        ("app", K::VolumeBind, "/pool4", true, "floor:secret_dir"),
-    ] {
-        assert_eq!(
-            verdict(service, kind, path, ro),
-            want,
-            "{service} {kind} {path} ro={ro}"
-        );
-    }
+        // Another service of the project holds nothing.
+        case(
+            "another service pool1",
+            APP,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "another service pool4",
+            APP,
+            K::VolumeBind,
+            "/pool4",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "another service pool4 ro",
+            APP,
+            K::VolumeBind,
+            "/pool4",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+    ];
+    run_table(&env, &fs, &pools_allowance(), &rows);
 }
 
 /// The box-manager shape: a project that is also a group, its nested
 /// projects' `secrets/` directories nominal (none exists). By default a
-/// directory above them is refused; a read-write `contains_secrets` profile
-/// granted to one `project/service` admits it for that service only, and
-/// never through a bare-project grant.
+/// directory above them is refused; `binds` with `secret_mounts` held by
+/// one service admit it for that service only.
 #[test]
-fn a_read_write_contains_secrets_profile_admits_a_group_of_nested_projects() {
+fn a_secret_mounts_allowance_admits_a_group_of_nested_projects() {
     let mut fs = fs();
     for d in [
         "/pool1/docker/ctl",
@@ -2074,235 +2785,340 @@ fn a_read_write_contains_secrets_profile_admits_a_group_of_nested_projects() {
     }
     fs.files.insert("/pool1/docker/ctl/compose.yml");
     fs.untrusted.insert("/pool1/docker/ctl/boxes/two/link");
-    let project = ProjectName::parse("ctl").unwrap();
-    let dir = NormPath::parse("/pool1/docker/ctl").unwrap();
-    let files = [NormPath::parse("/pool1/docker/ctl/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
     // Nominal: neither exists on the filesystem.
-    let secrets = [
-        NormPath::parse("/pool1/docker/ctl/boxes/one/secrets").unwrap(),
-        NormPath::parse("/pool1/docker/ctl/boxes/two/secrets").unwrap(),
+    let env = Env::new(
+        "ctl",
+        "/pool1/docker/ctl",
+        &["/pool1/docker/ctl/compose.yml"],
+        &["/pool1/docker"],
+    )
+    .secrets(&[
+        "/pool1/docker/ctl/boxes/one/secrets",
+        "/pool1/docker/ctl/boxes/two/secrets",
+    ]);
+    let held = |mode: Mode, service: &str| {
+        allowance(
+            AllowanceFields::default(),
+            vec![(
+                service,
+                AllowanceFields {
+                    binds: vec![bind_grant("/pool1/docker/ctl/boxes", mode)],
+                    secret_mounts: true,
+                    ..AllowanceFields::default()
+                },
+            )],
+        )
+    };
+    let mgr = Some("manager");
+    // The wide trail leaves a mount of the group nothing out of scope: the
+    // verdict is the project's own.
+    let rows = vec![
+        case(
+            "boxes rw",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            false,
+            [ADMIN, "floor:secret_dir", LOCAL],
+        ),
+        case(
+            "boxes ro",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            true,
+            [ADMIN, "floor:secret_dir", LOCAL],
+        ),
+        case(
+            "a nested project via driver_opts",
+            mgr,
+            K::VolumeDriverOpts,
+            "./boxes/one",
+            false,
+            [ADMIN, "floor:secret_dir", LOCAL],
+        ),
+        // ...but not a secrets directory, a symlink, a device or a build
+        // context.
+        case(
+            "a nested secrets dir",
+            mgr,
+            K::VolumeBind,
+            "./boxes/one/secrets",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "a symlink",
+            mgr,
+            K::VolumeBind,
+            "./boxes/two/link/x",
+            false,
+            tenants_refused("symlink"),
+        ),
+        case(
+            "a device",
+            mgr,
+            K::Device,
+            "/pool1/docker/ctl/boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "a build context",
+            mgr,
+            K::BuildContext,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        // Its own directory and files: the entry does not cover them.
+        case(
+            "own directory",
+            mgr,
+            K::VolumeBind,
+            ".",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "own compose file",
+            mgr,
+            K::VolumeBind,
+            "./compose.yml",
+            false,
+            tenants_refused("floor:project_file"),
+        ),
+        // Another service of the project: the default.
+        case(
+            "another service",
+            APP,
+            K::VolumeBind,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "a sibling holding none",
+            mgr,
+            K::VolumeBind,
+            "./plain",
+            false,
+            everyone(LOCAL),
+        ),
     ];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &files,
-        projects_roots: &roots,
-        secrets_dirs: &secrets,
-        compose_read: &[],
-    };
-    let policy = |profile: &str, grant: &str| {
-        let yaml = format!(
-            r#"
-version: 1
-peer_uid: 991
-roots:
-  docker:
-    path: /pool1/docker
-    projects: true
-bind:
-  profiles:
-    boxes:
-      sources: ["/pool1/docker/ctl/boxes/**"]
-      contains_secrets: true
-{profile}
-  grants:
-    {grant}: [boxes]
-"#
-        );
-        parse_policy(&yaml).expect("fixture policy").bind().clone()
-    };
-    let rw = policy("", "ctl/manager");
-    let ro = policy("      read_only: true", "ctl/manager");
-    let run = |b: &Bind, service: &str, kind, path: &str, ro: bool| {
-        let hp = HostPath {
-            service: Some(service.into()),
-            kind,
-            path: path.to_string(),
-            base: None,
-            read_only: ro,
-            raw: false,
-            optional: false,
-        };
-        let r = check(&scope, b, &[hp], &fs).remove(0);
-        if r.allowed {
-            format!("ok:{}", r.rule)
-        } else {
-            r.rule
-        }
-    };
+    run_table(&env, &fs, &held(Mode::Rw, "manager"), &rows);
 
-    // The default, no profile: the nominal secrets refuse the group.
-    let none = Bind::default();
-    assert_eq!(
-        run(&none, "manager", K::VolumeBind, "./boxes", false),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&none, "manager", K::VolumeBind, "./boxes", true),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&none, "manager", K::VolumeBind, "./boxes/one", false),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&none, "manager", K::VolumeBind, "./plain", false),
-        "ok:project_local"
-    );
+    // The default, no entry at all: the nominal secrets refuse the group.
+    let none: Vec<Case> = rows
+        .iter()
+        .map(|c| Case {
+            want: [c.want[0], c.want[1], c.want[1]],
+            ..*c
+        })
+        .collect();
+    run_table(&env, &fs, &Allowance::default(), &none);
 
-    // Read-write profile, the granted service: admitted, either way.
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, "./boxes", false),
-        "ok:profile:boxes"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, "./boxes", true),
-        "ok:profile:boxes"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::VolumeDriverOpts, "./boxes/one", false),
-        "ok:profile:boxes"
-    );
-    // ...but not a secrets directory, a symlink, a device or a build context.
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, "./boxes/one/secrets", false),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, "./boxes/two/link/x", false),
-        "symlink"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::Device, "/pool1/docker/ctl/boxes", false),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::BuildContext, "./boxes", false),
-        "floor:secret_dir"
-    );
-    // Its own directory and files stay refused: the profile does not cover
-    // them, and the floor would refuse them anyway.
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, ".", false),
-        "floor:project_dir"
-    );
-    assert_eq!(
-        run(&rw, "manager", K::VolumeBind, "./compose.yml", false),
-        "floor:project_file"
-    );
-    // Another service of the project: the default.
-    assert_eq!(
-        run(&rw, "app", K::VolumeBind, "./boxes", false),
-        "floor:secret_dir"
-    );
-
-    // Read-only profile: a read-only mount is admitted, a read-write one
+    // A read-only entry: a read-only mount is admitted, a read-write one
     // gets no exception.
-    assert_eq!(
-        run(&ro, "manager", K::VolumeBind, "./boxes", true),
-        "ok:profile:boxes"
-    );
-    assert_eq!(
-        run(&ro, "manager", K::VolumeBind, "./boxes", false),
-        "floor:secret_dir"
-    );
+    let ro_rows = vec![
+        case(
+            "boxes ro",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            true,
+            [ADMIN, "floor:secret_dir", LOCAL],
+        ),
+        case(
+            "boxes rw",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+    ];
+    run_table(&env, &fs, &held(Mode::Ro, "manager"), &ro_rows);
 
-    // The same profile granted to another project's service, or (past the
-    // policy load, which refuses it) to the bare project: the default.
-    let elsewhere = policy("", "web/manager");
-    assert_eq!(
-        run(&elsewhere, "manager", K::VolumeBind, "./boxes", false),
-        "floor:secret_dir"
-    );
-    let mut bare = rw.clone();
-    let names = bare.grants.pop_first().expect("one grant").1;
-    bare.grants.insert(GrantKey::parse("ctl").unwrap(), names);
-    assert_eq!(
-        run(&bare, "manager", K::VolumeBind, "./boxes", false),
-        "floor:secret_dir"
-    );
-    assert_eq!(
-        run(&bare, "manager", K::VolumeBind, "./boxes", true),
-        "floor:secret_dir"
-    );
+    // Held by another service: the manager gets the default.
+    let elsewhere = vec![
+        case(
+            "boxes rw",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+        case(
+            "boxes ro",
+            mgr,
+            K::VolumeBind,
+            "./boxes",
+            true,
+            tenants_refused("floor:secret_dir"),
+        ),
+    ];
+    run_table(&env, &fs, &held(Mode::Rw, "other"), &elsewhere);
 }
+
+/// `secret_mounts` widens only the mounts its own entry's `binds` admit:
+/// on a service's entry it does not widen what `all.binds` admits for that
+/// service, and on the entry that also grants the bind it does.
+#[test]
+fn secret_mounts_widens_only_the_binds_of_its_own_entry() {
+    let split = allowance(
+        binds(vec![rw("/pool1")]),
+        vec![(
+            "kopia",
+            AllowanceFields {
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+        )],
+    );
+    let rows = vec![
+        case(
+            "kopia binds /pool1 ro, split",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            tenants_refused("floor:project_dir"),
+        ),
+        case(
+            "app binds /pool1 rw, split",
+            APP,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+    ];
+    run_table(&Env::web(), &fs(), &split, &rows);
+
+    let own = allowance(
+        AllowanceFields::default(),
+        vec![(
+            "kopia",
+            AllowanceFields {
+                binds: vec![rw("/pool1")],
+                secret_mounts: true,
+                ..AllowanceFields::default()
+            },
+        )],
+    );
+    let rows = vec![
+        case(
+            "kopia binds /pool1 ro",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            true,
+            binds_lift("floor:project_dir"),
+        ),
+        // Read-write, it covers the project's own compose files.
+        case(
+            "kopia binds /pool1 rw",
+            KOPIA,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            [ADMIN, "floor:project_dir", COMPOSE_FILE],
+        ),
+        case(
+            "app binds /pool1 rw",
+            APP,
+            K::VolumeBind,
+            "/pool1",
+            false,
+            tenants_refused("floor:project_dir"),
+        ),
+        // Nothing covers /pool4.
+        case(
+            "kopia binds /pool4 rw",
+            KOPIA,
+            K::VolumeBind,
+            "/pool4",
+            false,
+            tenants_refused("floor:secret_dir"),
+        ),
+    ];
+    run_table(&Env::web(), &fs(), &own, &rows);
+}
+
+// ---------------------------------------------------------------------------
+// Rule 8
+// ---------------------------------------------------------------------------
 
 /// A writable mount may not contain another mount's source: docker mounts
 /// that source by path again at every start, so a container writing above
 /// it could replace it first. Equal sources, read-only outer mounts and
-/// siblings are not refused.
+/// siblings are not refused. An admin is admitted the refusal.
 #[test]
 fn a_writable_mount_may_not_contain_another_mounts_source() {
     let fs = fs();
-    let b = bind();
+    let env = Env::web();
     let run = |paths: &[(Option<&str>, HostPathKind, &str, bool)]| {
         let hps: Vec<HostPath> = paths
             .iter()
             .map(|(s, k, p, ro)| HostPath::new(*s, *k, p, *ro))
             .collect();
-        web_scope_check(&b, &hps, &BTreeMap::new(), &fs)
+        matrix(&env.findings(&fs, &hps, &BTreeMap::new()), &fs, &granted())
     };
+    let wcm = "writable_contains_mount";
     // Across services, and within one.
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "./data", false),
-            (Some("db"), K::VolumeBind, "./data/sub", true),
-        ]),
-        ["writable_contains_mount", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "./data", false),
-            (APP, K::VolumeBind, "./data/sub", false),
-        ]),
-        ["writable_contains_mount", "ok:project_local"]
-    );
+    let m = run(&[
+        (APP, K::VolumeBind, "./data", false),
+        (Some("db"), K::VolumeBind, "./data/sub", true),
+    ]);
+    expect(&m, &[ADMIN, LOCAL], &[wcm, LOCAL], &[wcm, LOCAL]);
+    let m = run(&[
+        (APP, K::VolumeBind, "./data", false),
+        (APP, K::VolumeBind, "./data/sub", false),
+    ]);
+    expect(&m, &[ADMIN, LOCAL], &[wcm, LOCAL], &[wcm, LOCAL]);
     // A secret or config file is a bind mount too; so is a bound volume.
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "./data", false),
-            (None, K::ConfigFile, "./data/app.conf", true),
-        ]),
-        ["writable_contains_mount", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeDriverOpts, "./data", false),
-            (APP, K::VolumeExisting, "./data/x", true),
-        ]),
-        ["writable_contains_mount", "ok:project_local"]
-    );
-    // Beneath a bind.allow tree as well.
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "/pool1/media", false),
-            (Some("db"), K::VolumeBind, "/pool1/media/films", true),
-        ]),
-        ["writable_contains_mount", "ok:bind_allow"]
+    let m = run(&[
+        (APP, K::VolumeBind, "./data", false),
+        (None, K::ConfigFile, "./data/app.conf", true),
+    ]);
+    expect(&m, &[ADMIN, LOCAL], &[wcm, LOCAL], &[wcm, LOCAL]);
+    let m = run(&[
+        (APP, K::VolumeDriverOpts, "./data", false),
+        (APP, K::VolumeExisting, "./data/x", true),
+    ]);
+    expect(&m, &[ADMIN, LOCAL], &[wcm, LOCAL], &[wcm, LOCAL]);
+    // Beneath a binds tree as well: the entry covers the path, never the
+    // rule 8 finding.
+    let m = run(&[
+        (APP, K::VolumeBind, "/pool1/media", false),
+        (Some("db"), K::VolumeBind, "/pool1/media/films", true),
+    ]);
+    expect(
+        &m,
+        &[ADMIN, ADMIN],
+        &["not_allowed", "not_allowed"],
+        &[wcm, BINDS],
     );
     // Not refused: the same source twice, a read-only outer mount, siblings.
-    assert_eq!(
-        run(&[
+    for paths in [
+        [
             (APP, K::VolumeBind, "./data", false),
             (Some("db"), K::VolumeBind, "./data", false),
-        ]),
-        ["ok:project_local", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
+        ],
+        [
             (APP, K::VolumeBind, "./data", true),
             (Some("db"), K::VolumeBind, "./data/sub", false),
-        ]),
-        ["ok:project_local", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
+        ],
+        [
             (APP, K::VolumeBind, "./data", false),
             (Some("db"), K::VolumeBind, "./certs", false),
-        ]),
-        ["ok:project_local", "ok:project_local"]
-    );
+        ],
+    ] {
+        let m = run(&paths);
+        expect(&m, &[LOCAL, LOCAL], &[LOCAL, LOCAL], &[LOCAL, LOCAL]);
+    }
 }
 
 /// A writable mount may cover no file compose reads: compose reads it for
@@ -2311,75 +3127,43 @@ fn a_writable_mount_may_not_contain_another_mounts_source() {
 #[test]
 fn a_writable_mount_may_not_cover_a_file_compose_reads() {
     let fs = fs();
-    let b = bind();
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let files = [NormPath::parse("/pool1/docker/web/compose.yml").unwrap()];
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let read = [NormPath::parse("/pool1/docker/web/inc/base.yml").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &files,
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &read,
-    };
+    let env = Env::new(
+        "web",
+        "/pool1/docker/web",
+        &["/pool1/docker/web/compose.yml"],
+        &["/pool1/docker"],
+    )
+    .read(&["/pool1/docker/web/inc/base.yml"]);
     let run = |paths: &[(Option<&str>, HostPathKind, &str, bool)]| {
         let hps: Vec<HostPath> = paths
             .iter()
             .map(|(s, k, p, ro)| HostPath::new(*s, *k, p, *ro))
             .collect();
-        check_with(&scope, &b, &hps, &BTreeMap::new(), &fs)
-            .into_iter()
-            .map(|r| {
-                if r.allowed {
-                    format!("ok:{}", r.rule)
-                } else {
-                    r.rule
-                }
-            })
-            .collect::<Vec<_>>()
+        matrix(&env.findings(&fs, &hps, &BTreeMap::new()), &fs, &granted())
     };
+    let wcc = "writable_contains_compose_file";
     // An included file the pre-check read.
-    assert_eq!(
-        run(&[(APP, K::VolumeBind, "./inc", false)]),
-        ["writable_contains_compose_file"]
-    );
-    assert_eq!(
-        run(&[(APP, K::VolumeBind, "./inc/base.yml", false)]),
-        ["writable_contains_compose_file"]
-    );
-    assert_eq!(
-        run(&[(APP, K::VolumeBind, "./inc", true)]),
-        ["ok:project_local"]
-    );
-    assert_eq!(
-        run(&[(APP, K::VolumeBind, "./inc/other", false)]),
-        ["ok:project_local"]
-    );
+    for path in ["./inc", "./inc/base.yml"] {
+        let m = run(&[(APP, K::VolumeBind, path, false)]);
+        expect(&m, &[ADMIN], &[wcc], &[wcc]);
+    }
+    let m = run(&[(APP, K::VolumeBind, "./inc", true)]);
+    expect(&m, &[LOCAL], &[LOCAL], &[LOCAL]);
+    let m = run(&[(APP, K::VolumeBind, "./inc/other", false)]);
+    expect(&m, &[LOCAL], &[LOCAL], &[LOCAL]);
     // An env_file or label_file of the rendered config, in any service.
-    assert_eq!(
-        run(&[
+    for kind in [K::EnvFile, K::LabelFile] {
+        let m = run(&[
             (APP, K::VolumeBind, "./data", false),
-            (Some("db"), K::EnvFile, "./data/app.env", true),
-        ]),
-        ["writable_contains_compose_file", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "./data", false),
-            (APP, K::LabelFile, "./data/x.labels", true),
-        ]),
-        ["writable_contains_compose_file", "ok:project_local"]
-    );
-    assert_eq!(
-        run(&[
-            (APP, K::VolumeBind, "./data", true),
-            (APP, K::EnvFile, "./data/app.env", true),
-        ]),
-        ["ok:project_local", "ok:project_local"]
-    );
+            (Some("db"), kind, "./data/app.env", true),
+        ]);
+        expect(&m, &[ADMIN, LOCAL], &[wcc, LOCAL], &[wcc, LOCAL]);
+    }
+    let m = run(&[
+        (APP, K::VolumeBind, "./data", true),
+        (APP, K::EnvFile, "./data/app.env", true),
+    ]);
+    expect(&m, &[LOCAL, LOCAL], &[LOCAL, LOCAL], &[LOCAL, LOCAL]);
 }
 
 /// The pre-check's compose-read files are the real paths of its compose
@@ -2387,24 +3171,14 @@ fn a_writable_mount_may_not_cover_a_file_compose_reads() {
 #[test]
 fn compose_read_lists_every_file_compose_reads() {
     let fs = fs();
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let roots = [NormPath::parse("/pool1/docker").unwrap()];
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &roots,
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
+    let env = Env::new("web", "/pool1/docker/web", &[], &["/pool1/docker"]);
     let paths = [
         HostPath::new(None, K::Include, "./inc/a.yml", true),
         HostPath::new(APP, K::Extends, "./ext/b.yml", true),
         HostPath::new(APP, K::EnvFile, "./app.env", true),
         HostPath::new(APP, K::VolumeBind, "./data", false),
     ];
-    let got: Vec<String> = compose_read(&scope, &paths, &fs)
+    let got: Vec<String> = compose_read(&env.scope(), &paths, &fs)
         .iter()
         .map(ToString::to_string)
         .collect();
@@ -2418,22 +3192,13 @@ fn compose_read_lists_every_file_compose_reads() {
     );
 }
 
-/// An `include` or `extends` naming a remote resource is refused, reported
-/// as written: compose would fetch it, and nothing it names is pre-checked.
+/// An `include` or `extends` naming a remote resource is `Strict`: refused
+/// for a tenant whatever it holds, admitted for an admin, and reported as
+/// written: compose would fetch it, and nothing it names is pre-checked.
 #[test]
-fn a_remote_include_or_extends_is_refused() {
+fn a_remote_include_or_extends_is_refused_for_a_tenant() {
     let fs = fs();
-    let b = bind();
-    let project = ProjectName::parse("web").unwrap();
-    let dir = NormPath::parse("/pool1/docker/web").unwrap();
-    let scope = Scope {
-        project: &project,
-        dir: &dir,
-        project_files: &[],
-        projects_roots: &[],
-        secrets_dirs: &[],
-        compose_read: &[],
-    };
+    let env = Env::new("web", "/pool1/docker/web", &[], &[]);
     for (kind, path) in [
         (K::Include, "oci://registry.example/stack:1"),
         (K::Include, "https://github.com/example/stack.git"),
@@ -2449,19 +3214,478 @@ fn a_remote_include_or_extends_is_refused() {
     ] {
         let mut hp = HostPath::new(None, kind, path, true);
         hp.raw = true;
-        let r = check(&scope, &b, &[hp], &fs).remove(0);
-        assert!(!r.allowed, "{path}");
-        assert_eq!(r.rule, "remote_include", "{path}");
-        assert_eq!(r.path, path);
+        let f = env.findings(&fs, &[hp], &BTreeMap::new());
+        for (caller, want) in [
+            (admin(), ADMIN),
+            (tenant(Allowance::default()), "remote_include"),
+            (tenant(granted()), "remote_include"),
+        ] {
+            let d = decided(&f, &caller, &fs);
+            assert_eq!(render(&d), [want], "{path}");
+            assert_eq!(d.reports[0].path, path);
+        }
     }
     // A local include is judged as before, an `@` or `:` past its first
     // component included.
+    for path in ["./inc/a.yml", "inc/a@b:c.yml"] {
+        let c = case(
+            "local include",
+            None,
+            K::Include,
+            path,
+            true,
+            everyone(LOCAL),
+        );
+        assert_eq!(one(&env, &fs, &granted(), &c), c.want, "{path}");
+    }
+}
+
+/// The judge records every finding a path crosses: an `env_file` reached
+/// through a symlink into another project's `.env` is `OutOfScope`
+/// (`floor:other_project`) and then `Strict` (`symlink`), so admitting the
+/// first cannot hide the second.
+#[test]
+fn a_strict_finding_is_not_hidden_behind_an_out_of_scope_one() {
+    let mut fs = fs();
+    fs.trusted
+        .insert("/pool1/docker/web/db.env", "/pool1/docker/db/.env");
+    let env = Env::web();
+    let hp = HostPath::new(Some("app"), K::EnvFile, "./db.env", true);
+    let findings = env.findings(&fs, std::slice::from_ref(&hp), &BTreeMap::new());
+    let judged = findings.rest().next().unwrap();
+    let rules: Vec<String> = judged
+        .trail()
+        .iter()
+        .map(|c| c.rule().map_or_else(|| "in_scope".into(), BindRule::id))
+        .collect();
+    assert_eq!(rules, ["floor:other_project", "symlink"]);
+    assert!(matches!(judged.class(), Class::OutOfScope { .. }));
+    assert!(matches!(judged.trail()[1], Class::Strict(_)));
+    // The admin is admitted both; a tenant whose binds lift the first is
+    // still refused the second.
+    let m = matrix(&findings, &fs, &granted());
+    expect(&m, &[ADMIN], &["floor:other_project"], &["symlink"]);
+}
+
+/// The baseline admits nothing that reaches another project's `secrets/`
+/// (`floor:secret_dir`, `floor:foreign_secret`, `floor:scan_limit`) nor a
+/// writable mount above another mount's source (`writable_contains_mount`),
+/// even when it holds every item of the check: an admin's backup mount of
+/// the projects root survives an image swap in the baseline, and must not
+/// hand every project's secrets to the tenant's own code. `secret_mounts`
+/// with `binds` still admits the whole pool, through the wide trail.
+#[test]
+fn the_baseline_admits_no_secret_reaching_or_mount_covering_path() {
+    let fs = fs();
+    let env = Env::web().secrets(&["/pool1/docker/db/secrets", "/pool4/apps/vault/secrets"]);
+    let paths = [
+        HostPath::new(KOPIA, K::VolumeBind, "/pool1/docker", true),
+        HostPath::new(APP, K::VolumeBind, "/pool4", true),
+        HostPath::new(APP, K::VolumeBind, "/pool3", true),
+        HostPath::new(APP, K::EnvFile, "../db/secrets/creds.env", true),
+        HostPath::new(APP, K::VolumeBind, "./data", false),
+        HostPath::new(Some("db"), K::VolumeBind, "./data/sub", true),
+    ];
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    // A baseline holding every out-of-scope item every entry names.
+    let mut services: BTreeMap<String, BTreeSet<crate::baseline::item::Item>> = BTreeMap::new();
+    for j in f.ordered() {
+        for c in std::iter::once(j.trail()).chain(j.wide()).flatten() {
+            if let Class::OutOfScope { item, .. } = c {
+                services
+                    .entry(j.service.clone().unwrap())
+                    .or_default()
+                    .insert(item.clone());
+            }
+        }
+    }
+    let baseline = Baseline::of(BTreeSet::new(), services);
+    let with = |a: Allowance| render(&decide(&f, &tenant(a), &baseline, &fs));
     assert_eq!(
-        one(&b, K::Include, "./inc/a.yml", true, &fs),
-        "ok:project_local"
+        with(Allowance::default()),
+        [
+            "floor:secret_dir",
+            "floor:secret_dir",
+            "floor:scan_limit",
+            "floor:foreign_secret",
+            "writable_contains_mount",
+            LOCAL,
+        ]
     );
+    // `secret_mounts` admits kopia's pool mount: its wide trail carries no
+    // secret check, so what is left on it (the bind itself) the baseline
+    // holds. The rest stands.
     assert_eq!(
-        one(&b, K::Include, "inc/a@b:c.yml", true, &fs),
-        "ok:project_local"
+        with(kopia_allowance()),
+        [
+            "ok:baseline",
+            "floor:secret_dir",
+            "floor:scan_limit",
+            "floor:foreign_secret",
+            "writable_contains_mount",
+            LOCAL,
+        ]
+    );
+    // An admin is admitted all of it.
+    assert_eq!(
+        render(&decide(&f, &admin(), &baseline, &fs)),
+        [ADMIN, ADMIN, ADMIN, ADMIN, ADMIN, LOCAL]
+    );
+}
+
+/// A file compose interpolates from is admitted only directly in the
+/// project's own `secrets/`: the scrub scan reads every entry there or
+/// fails, while one nested deeper it skips when it cannot read it, so its
+/// values could reach the render unscrubbed. Refused for every caller.
+/// Delivery into a container from a nested file is unchanged.
+#[test]
+fn interpolation_from_a_nested_secrets_file_is_refused_for_every_caller() {
+    let mut fs = fs();
+    fs.dirs.insert("/pool1/docker/web/secrets/sub");
+    fs.files.insert("/pool1/docker/web/secrets/sub/x.env");
+    let env = Env::web();
+    let cases = [
+        case(
+            "a dotenv directly in secrets",
+            None,
+            K::Dotenv,
+            "./secrets/.env",
+            true,
+            everyone("ok:secrets_source"),
+        ),
+        case(
+            "an include env_file nested in secrets",
+            None,
+            K::IncludeEnvFile,
+            "./secrets/sub/x.env",
+            true,
+            everyone("secrets_interpolation"),
+        ),
+        case(
+            "a dotenv nested in secrets",
+            None,
+            K::Dotenv,
+            "./secrets/sub/x.env",
+            true,
+            everyone("secrets_interpolation"),
+        ),
+        case(
+            "an env_file nested in secrets is still delivered",
+            APP,
+            K::EnvFile,
+            "./secrets/sub/x.env",
+            true,
+            everyone("ok:secrets_delivery"),
+        ),
+    ];
+    run_table(&env, &fs, &granted(), &cases);
+}
+
+// ---------------------------------------------------------------------------
+// Variables in the paths compose reads
+// ---------------------------------------------------------------------------
+
+/// A raw path as the pre-check reads it, its variables resolved from a
+/// project `.env` holding `dotenv` (`None`: no `.env`).
+fn interpolated(kind: HostPathKind, written: &str, dotenv: Option<&str>) -> HostPath {
+    let mut hp = HostPath::new(Some("app"), kind, written, true);
+    if matches!(kind, K::Include | K::IncludeEnvFile) {
+        hp.service = None;
+    }
+    hp.raw = true;
+    let env = crate::compose::interp::Env::project(Ok(dotenv.map(str::to_string)));
+    crate::compose::interp::resolve(&mut hp, &env);
+    hp
+}
+
+/// The verdicts `[admin, bare, granted]` of one path, and its report.
+fn verdicts(env: &Env, fs: &FakeFs, hp: HostPath) -> (Vec<String>, HostPathReport) {
+    let f = env.findings(fs, &[hp], &BTreeMap::new());
+    let m = matrix(&f, fs, &granted());
+    let report = decided(&f, &tenant(Allowance::default()), fs).reports[0].clone();
+    (
+        [m.admin, m.bare, m.granted].into_iter().flatten().collect(),
+        report,
+    )
+}
+
+/// A path written with `${PROJECT_BASE_PATH}` (or another supported form) is
+/// judged exactly as the resolved path written literally: the same verdict
+/// for every caller, the same reported path, and the path as written beside
+/// it. Interpolation never widens what is admitted.
+#[test]
+fn a_resolved_path_is_judged_as_if_written_literally() {
+    let fs = fs();
+    let env = Env::web();
+    let web = "PROJECT_BASE_PATH=/pool1/docker/web\n";
+    let db = "PROJECT_BASE_PATH=/pool1/docker/db\n";
+    let etc = "PROJECT_BASE_PATH=/etc\n";
+    for (kind, written, dotenv, literal, want) in [
+        // The project's own `secrets/`, by the existing delivery rules.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/secrets/db.env",
+            web,
+            "/pool1/docker/web/secrets/db.env",
+            everyone("ok:secrets_delivery"),
+        ),
+        // The project's own `.env`, as `./.env` is.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/.env",
+            web,
+            "./.env",
+            everyone(LOCAL),
+        ),
+        // Another project's `.env` and secrets, `/etc`: out of scope.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/.env",
+            db,
+            "/pool1/docker/db/.env",
+            binds_lift("floor:other_project"),
+        ),
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/secrets/creds.env",
+            db,
+            "/pool1/docker/db/secrets/creds.env",
+            tenants_refused("floor:foreign_secret"),
+        ),
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/x.env",
+            etc,
+            "/etc/x.env",
+            [ADMIN, "not_allowed", "not_allowed"],
+        ),
+        // An include inside the project, and one outside it.
+        (
+            K::Include,
+            "${PROJECT_BASE_PATH}/child/compose.yaml",
+            web,
+            "/pool1/docker/web/child/compose.yaml",
+            everyone(LOCAL),
+        ),
+        (
+            K::Include,
+            "${PROJECT_BASE_PATH}/compose.yml",
+            db,
+            "/pool1/docker/db/compose.yml",
+            [ADMIN, "floor:other_project", "floor:other_project"],
+        ),
+        // The other supported forms.
+        (
+            K::Extends,
+            "$PROJECT_BASE_PATH/ext/base.yml",
+            web,
+            "/pool1/docker/web/ext/base.yml",
+            everyone(LOCAL),
+        ),
+        (
+            K::EnvFile,
+            "${UNSET:-/pool1/docker/web}/app.env",
+            web,
+            "/pool1/docker/web/app.env",
+            everyone(LOCAL),
+        ),
+        (
+            K::EnvFile,
+            "${UNSET-/pool1/docker/web}/app.env",
+            web,
+            "/pool1/docker/web/app.env",
+            everyone(LOCAL),
+        ),
+        (
+            K::LabelFile,
+            "${PROJECT_BASE_PATH:-/etc}/app.labels",
+            web,
+            "/pool1/docker/web/app.labels",
+            everyone(LOCAL),
+        ),
+        // `$$` is a literal `$` in the resolved path.
+        (
+            K::EnvFile,
+            "${PROJECT_BASE_PATH}/$$x.env",
+            web,
+            "/pool1/docker/web/$x.env",
+            everyone(LOCAL),
+        ),
+        // An include's env file in the project's own `secrets/`.
+        (
+            K::IncludeEnvFile,
+            "${PROJECT_BASE_PATH}/secrets/.env",
+            web,
+            "/pool1/docker/web/secrets/.env",
+            everyone("ok:secrets_source"),
+        ),
+    ] {
+        let hp = interpolated(kind, written, Some(dotenv));
+        assert_eq!(hp.written(), Some(written), "{written}");
+        let mut lit = HostPath::new(hp.service.as_deref(), kind, literal, true);
+        lit.raw = false;
+        let (got, report) = verdicts(&env, &fs, hp);
+        let (want_lit, lit_report) = verdicts(&env, &fs, lit);
+        assert_eq!(got, want_lit, "{written} vs {literal}");
+        assert_eq!(got, strings(&want), "{written}");
+        assert_eq!(report.path, lit_report.path, "{written}");
+        assert_eq!(report.written.as_deref(), Some(written));
+        assert_eq!(report.detail, None);
+    }
+}
+
+/// A refusal of a resolved path names the path as written and as resolved,
+/// keeping its rule id.
+#[test]
+fn a_refused_resolved_path_names_both_forms() {
+    let fs = fs();
+    let env = Env::web();
+    let hp = interpolated(
+        K::EnvFile,
+        "${PROJECT_BASE_PATH}/.env",
+        Some("PROJECT_BASE_PATH=/pool1/docker/db\n"),
+    );
+    let f = env.findings(&fs, &[hp], &BTreeMap::new());
+    let d = decided(&f, &tenant(Allowance::default()), &fs);
+    let e = denied(d.refusals);
+    assert!(
+        e.message.contains(
+            "service app: env_file ${PROJECT_BASE_PATH}/.env -> /pool1/docker/db/.env \
+             (floor:other_project)"
+        ),
+        "{}",
+        e.message
+    );
+    assert_eq!(e.data["violations"][0]["rule"], "floor:other_project");
+    assert_eq!(e.data["violations"][0]["path"], "/pool1/docker/db/.env");
+    assert_eq!(
+        e.data["violations"][0]["written"],
+        "${PROJECT_BASE_PATH}/.env"
+    );
+    // The admin is admitted it (out of scope), and asked per its triggers.
+    assert!(!decided(&f, &admin(), &fs).refused());
+}
+
+/// A variable no env file sets, a form the helper does not reproduce, and a
+/// variable compose takes from its own environment stay `interpolated`
+/// (`Strict`: refused to a tenant, admitted to an admin), reported as
+/// written with why.
+#[test]
+fn an_unresolved_variable_stays_interpolated_naming_why() {
+    let fs = fs();
+    let env = Env::web();
+    for (written, dotenv, why) in [
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            None,
+            "PROJECT_BASE_PATH unset",
+        ),
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            Some("OTHER=/pool1/docker/web\n"),
+            "PROJECT_BASE_PATH unset",
+        ),
+        (
+            "${PROJECT_BASE_PATH:?set it}/x.env",
+            Some("PROJECT_BASE_PATH=/pool1/docker/web\n"),
+            "${PROJECT_BASE_PATH:?set it} is not resolved",
+        ),
+        (
+            "${UNSET:-${PROJECT_BASE_PATH}}/x.env",
+            Some("PROJECT_BASE_PATH=/pool1/docker/web\n"),
+            "${UNSET:-${PROJECT_BASE_PATH} is not resolved",
+        ),
+        (
+            "${HOME}/x.env",
+            Some("HOME=/pool1/docker/web\n"),
+            "HOME is compose's own environment, not the project's",
+        ),
+        (
+            "${PROJECT_BASE_PATH}/x.env",
+            Some("PROJECT_BASE_PATH=\"${OTHER}\"\n"),
+            "PROJECT_BASE_PATH unknown: ",
+        ),
+    ] {
+        let hp = interpolated(K::EnvFile, written, dotenv);
+        assert!(hp.uninterpolated(), "{written}");
+        let (got, report) = verdicts(&env, &fs, hp.clone());
+        assert_eq!(got, strings(&tenants_refused("interpolated")), "{written}");
+        assert_eq!(report.path, written);
+        assert_eq!(report.written, None);
+        assert!(
+            report.detail.as_deref().is_some_and(|d| d.starts_with(why)),
+            "{written}: {:?}",
+            report.detail
+        );
+        let f = env.findings(&fs, &[hp], &BTreeMap::new());
+        let e = denied(decided(&f, &tenant(Allowance::default()), &fs).refusals);
+        assert!(
+            e.message
+                .contains(&format!("env_file {written} (interpolated: {why}")),
+            "{}",
+            e.message
+        );
+        assert_eq!(e.data["violations"][0]["rule"], "interpolated");
+    }
+}
+
+/// The pre-check end to end: `include: ${PROJECT_BASE_PATH}/child/...` and
+/// the included file's `${PROJECT_BASE_PATH}/child/x.env` resolve to the
+/// including project's directory (its `.env` wins over the child's), and
+/// both are the project's own for every caller.
+#[test]
+fn an_included_file_s_paths_resolve_to_the_including_project() {
+    let fs = fs();
+    let env = Env::web();
+    let files: BTreeMap<&str, &str> = [
+        (
+            "/pool1/docker/web/.env",
+            "PROJECT_BASE_PATH=/pool1/docker/web\n",
+        ),
+        (
+            "/pool1/docker/web/compose.yml",
+            "include:\n  - ${PROJECT_BASE_PATH}/child/compose.yaml\n",
+        ),
+        (
+            "/pool1/docker/web/child/.env",
+            "PROJECT_BASE_PATH=/pool1/docker/db\n",
+        ),
+        (
+            "/pool1/docker/web/child/compose.yaml",
+            "services:\n  app:\n    env_file: ${PROJECT_BASE_PATH}/child/x.env\n",
+        ),
+    ]
+    .into();
+    let (paths, err) = crate::compose::collect_refs(
+        &np("/pool1/docker/web"),
+        vec![(np("/pool1/docker/web/compose.yml"), None)],
+        &mut |abs| {
+            Ok(files
+                .get(abs.to_string().as_str())
+                .map(|t| t.as_bytes().to_vec()))
+        },
+    );
+    assert_eq!(err, None);
+    let f = env.findings(&fs, &paths, &BTreeMap::new());
+    let m = matrix(&f, &fs, &granted());
+    expect(&m, &[LOCAL, LOCAL], &[LOCAL, LOCAL], &[LOCAL, LOCAL]);
+    let d = decided(&f, &tenant(Allowance::default()), &fs);
+    let shown: Vec<(&str, Option<&str>)> = d
+        .reports
+        .iter()
+        .map(|r| (r.path.as_str(), r.written.as_deref()))
+        .collect();
+    assert_eq!(
+        shown,
+        [
+            (
+                "/pool1/docker/web/child/compose.yaml",
+                Some("${PROJECT_BASE_PATH}/child/compose.yaml")
+            ),
+            (
+                "/pool1/docker/web/child/x.env",
+                Some("${PROJECT_BASE_PATH}/child/x.env")
+            ),
+        ]
     );
 }

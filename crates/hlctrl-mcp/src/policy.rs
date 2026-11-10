@@ -1,5 +1,6 @@
 //! The server policy, `server.yaml`: the per-operation `require_reason`
-//! policy, and the optional `loki` section ([The `loki` section](#the-loki-section)).
+//! policy, the optional `loki` section ([The `loki` section](#the-loki-section))
+//! and the `shared` set ([The `shared` section](#the-shared-section)).
 //!
 //! Generalizes the hardcoded compose-only `require_reason` check in
 //! `main.rs` (see `docs/TOOLS.md` §Configuration) to every MCP tool, per
@@ -8,12 +9,11 @@
 //! per-project overrides so a project can be locked down harder than the
 //! global default.
 //!
-//! Approval (whether a write prompts the human before it runs) is no longer
-//! this module's concern — it is enforced client-side via the MCP
-//! `_meta["anthropic/requiresUserInteraction"]` flag on the relevant tools.
-//! This module only ever governs `require_reason`, which is a separate,
-//! server-enforced mechanism: a write tool called without a `reason` fails
-//! before anything else happens.
+//! It also carries the `approval` section (`crate::approval::config`): which
+//! gate asks an admin session's human, and which tools ask. Separately,
+//! `require_reason` is a server-enforced gate: a write tool called without a
+//! `reason` fails before anything else happens. Its `shared` set feeds the
+//! tenant allowance a grant's calls carry (`crate::role`).
 //!
 //! # Config file format
 //!
@@ -56,8 +56,7 @@
 //!
 //! Every field at every level is optional; omitted fields fall through to the
 //! next level in the precedence chain (see below). An empty config
-//! file (`PolicyConfig::defaults()`) reproduces
-//! today's documented compose behaviour exactly. An unrecognized key at any level — including a
+//! file is `PolicyConfig::defaults()`: no op requires a reason. An unrecognized key at any level — including a
 //! stale `auth_policy` or a typo such as `require_resaon` — is a parse error,
 //! so a bad file never replaces the policy in force.
 //!
@@ -87,6 +86,37 @@
 //! cannot be built at startup leaves Loki disabled (logged; every other tool
 //! works) until a reload of a changed file or a restart. The bearer token is not
 //! here: it is `LOKI_TOKEN`/`LOKI_TOKEN_FILE`, read once at startup.
+//!
+//! # The `shared` section
+//!
+//! What every tenant may use outside its projects, on every node (`all`)
+//! or on one (`nodes.<node>`), on top of its grant's own allowance: the
+//! "typically allowed" items, such as the reverse proxy's network.
+//!
+//! ```yaml
+//! shared:
+//!   nodes:
+//!     nas: {networks: [net-traefik, net-internet]}
+//! ```
+//!
+//! Each entry is an [`AllowanceFields`] of the helper's role protocol
+//! (`hlctrl_priv::proto::role`), so it is validated by the same newtypes:
+//! no wildcard, bounded lists, no unknown key. Networks are what it is for;
+//! the other non-elevated kinds (volumes, binds, log drivers, the
+//! contained capabilities, ...) are accepted the same way. Because it widens
+//! every tenant at once, an elevated key is refused and the whole file with
+//! it ([`ParseCause::Shared`]). Elevated is the helper's one definition
+//! (`hlctrl_priv::baseline::item::elevated`, applied to the items each key
+//! admits by `elevated_allowance`): `privileged`, `host_network`,
+//! `host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`,
+//! `socket_proxy: write`, a root-equivalent `cap_add`, a bind (or bind
+//! class) of the docker socket or a host directory, and a writable bind of a
+//! benign host path; and `secret_mounts` and `image`, which admit no item
+//! of their own. The server does not know a node's roots, so a bind grant
+//! is judged only by what is elevated wherever they lie.
+//! A node name the inventory does not have is warned about at each load
+//! ([`PolicyConfig::unknown_shared_nodes`]), not refused. It is reloaded with
+//! the rest of the file.
 //!
 //! # Operation key scheme
 //!
@@ -153,40 +183,15 @@
 //! every map lookup and falls through to the global default — it never
 //! panics.
 //!
-//! # Defaults (today's documented compose behaviour, preserved exactly)
+//! # Defaults
 //!
-//! | op key           | `require_reason` |
-//! |------------------|-------------------|
-//! | `compose.up`     | `true`            |
-//! | `compose.down`   | `true`            |
-//! | `compose.start`  | `false`           |
-//! | `compose.stop`   | `false`           |
-//! | `compose.restart`| `false`           |
-//! | `compose.pull`   | `false`           |
-//! | `compose.rebuild`| `false`           |
-//! | `compose.kill`   | `false`           |
-//! | `compose.rm`     | `false`           |
-//! | `compose.rmi`    | `false`           |
-//! | `changelog.add`  | `false`           |
-//! | `file.edit`      | `false`           |
-//! | `file.write`     | `false`           |
-//! | `file.attrs`     | `false`           |
-//! | `secret.set`     | `false`           |
-//! | `secret.generate`, `secret.copy` | `true` |
-//! | `dataset.destroy` | `false`          |
-//! | `file.remove`, `dir.create`, `dir.remove`, `file.rename` | `false` |
-//! | `dataset.create`, `.set`, `.inherit`, `.share`, `.rollback` | `false` |
-//! | `snapshot.create`, `.hold`, `.destroy`, `.release`, `docker.image_prune`, `helper.update` | `false` |
-//! | `sanoid.set`, `sanoid.remove` | `true` |
-//! | `docker.exec`    | `true`            |
-//! | `compose.oneshot` | `true`           |
-//! | *(everything else)* | `false`        |
-//!
-//! `changelog.add`'s `require_reason` is `false` here because its `reason`
-//! field is already a mandatory schema field on that tool (see
-//! `ChangelogAddParams_` in `main.rs`), not gated through the
-//! `require_reason` mechanism — this table only tracks the latter.
+//! Every op defaults to `require_reason: false`, for every caller:
+//! `server.yaml` opts an op or a project in. A grant's change needs a
+//! `reason` whatever this policy says (`main.rs` `grant_reason_missing`).
+//! `homelab_changelog_add`'s `reason` is a mandatory schema field of its
+//! own, not gated through this mechanism.
 
+use hlctrl_core::standards::StandardsConfig;
 use std::{
     collections::HashMap,
     fmt, fs,
@@ -195,8 +200,10 @@ use std::{
 };
 
 use hlctrl_core::loki::LokiSection;
+use hlctrl_priv::proto::role::AllowanceFields;
 use serde::{Deserialize, Serialize};
 
+use crate::approval::config::ApprovalSection;
 use crate::propagate::file_digest;
 
 /// Where the server's policy lives, relative to the config clone.
@@ -251,6 +258,31 @@ struct RawPolicyConfig {
     ops: HashMap<String, OpOverride>,
     projects: HashMap<String, ProjectPolicy>,
     loki: Option<LokiSection>,
+    shared: SharedSection,
+    approval: ApprovalSection,
+    standards: Option<StandardsConfig>,
+}
+
+/// The `shared` section ([The `shared` section](#the-shared-section)):
+/// allowance fields for every node and per node.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SharedSection {
+    all: AllowanceFields,
+    nodes: std::collections::BTreeMap<String, AllowanceFields>,
+}
+
+impl SharedSection {
+    /// The first elevated key an entry sets, as `<where>: <key>`; `None`
+    /// when there is none. Judged by the helper's one definition
+    /// (`hlctrl_priv::baseline::item::elevated_allowance`).
+    fn elevated(&self) -> Option<String> {
+        std::iter::once(("all".to_string(), &self.all))
+            .chain(self.nodes.iter().map(|(n, f)| (format!("nodes.{n}"), f)))
+            .find_map(|(at, f)| {
+                hlctrl_priv::baseline::item::elevated_allowance(f).map(|key| format!("{at}: {key}"))
+            })
+    }
 }
 
 /// Resolved policy configuration: a global default, global per-op overrides,
@@ -264,6 +296,13 @@ pub struct PolicyConfig {
     /// The `loki` section: where `homelab_logs` reads Loki. `None`: Loki is
     /// not configured.
     loki: Option<LokiSection>,
+    /// The `shared` section.
+    shared: SharedSection,
+    /// The `approval` section, its `tools` keys current tool names.
+    approval: ApprovalSection,
+    /// The `standards` section (`hlctrl_core::standards`): `None` when the
+    /// file has none (the checks are off).
+    standards: Option<StandardsConfig>,
 }
 
 /// Why a policy file did not parse; the typed cause of [`PolicyError::Parse`].
@@ -274,6 +313,11 @@ pub enum ParseCause {
     Anchor(hlctrl_priv::yaml_guard::AnchorAt),
     /// A repeated map key, refused before the typed parse.
     DuplicateKey(String),
+    /// An elevated key in `shared`, which may not widen every tenant.
+    Shared(String),
+    /// An `approval` value the section's own checks refuse
+    /// ([`ApprovalSection::checked`]).
+    Approval(String),
 }
 
 impl fmt::Display for ParseCause {
@@ -282,6 +326,12 @@ impl fmt::Display for ParseCause {
             ParseCause::Yaml(e) => e.fmt(f),
             ParseCause::Anchor(a) => a.fmt(f),
             ParseCause::DuplicateKey(k) => write!(f, "duplicate map key `{k}`"),
+            ParseCause::Shared(at) => write!(
+                f,
+                "shared.{at} is refused: the shared set widens every tenant, so it may not \
+                 hold an elevated item (grant it to the one grant that needs it instead)"
+            ),
+            ParseCause::Approval(why) => f.write_str(why),
         }
     }
 }
@@ -290,7 +340,10 @@ impl std::error::Error for ParseCause {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             ParseCause::Yaml(e) => Some(e),
-            ParseCause::Anchor(_) | ParseCause::DuplicateKey(_) => None,
+            ParseCause::Anchor(_)
+            | ParseCause::DuplicateKey(_)
+            | ParseCause::Shared(_)
+            | ParseCause::Approval(_) => None,
         }
     }
 }
@@ -684,71 +737,16 @@ impl std::error::Error for PolicyError {
     }
 }
 
-// ---------------------------------------------------------------------------
-// Built-in defaults
-// ---------------------------------------------------------------------------
-
-/// The `(op_key, require_reason)` table this module preserves exactly from
-/// today's hardcoded compose gating. See the module doc's default table for
-/// the human-readable version of this list.
-const BUILTIN_OPS: &[(&str, bool)] = &[
-    ("compose.up", true),
-    ("compose.down", true),
-    ("compose.start", false),
-    ("compose.stop", false),
-    ("compose.restart", false),
-    ("compose.pull", false),
-    ("compose.rebuild", false),
-    ("compose.kill", false),
-    ("compose.rm", false),
-    ("compose.rmi", false),
-    ("changelog.add", false),
-    ("file.edit", false),
-    ("file.write", false),
-    ("file.attrs", false),
-    ("secret.set", false),
-    ("secret.generate", true),
-    ("secret.copy", true),
-    ("dataset.destroy", false),
-    ("file.remove", false),
-    ("dir.create", false),
-    ("dir.remove", false),
-    ("file.rename", false),
-    ("dataset.create", false),
-    ("dataset.set", false),
-    ("dataset.inherit", false),
-    ("dataset.share", false),
-    ("sanoid.set", true),
-    ("sanoid.remove", true),
-    ("dataset.rollback", false),
-    ("snapshot.create", false),
-    ("snapshot.destroy", false),
-    ("snapshot.hold", false),
-    ("snapshot.release", false),
-    ("docker.image_prune", false),
-    ("helper.update", false),
-    ("docker.exec", true),
-    ("compose.oneshot", true),
-];
-
-/// The op keys [`BUILTIN_OPS`] sets a default for.
-#[cfg(test)]
-pub(crate) fn builtin_op_keys() -> impl Iterator<Item = &'static str> {
-    BUILTIN_OPS.iter().map(|(key, _)| *key)
-}
-
-fn builtin_ops() -> HashMap<String, OpOverride> {
-    BUILTIN_OPS
-        .iter()
-        .map(|(key, require_reason)| {
-            (
-                (*key).to_string(),
-                OpOverride {
-                    require_reason: Some(*require_reason),
-                },
-            )
-        })
-        .collect()
+/// Warn about each node `policy`'s `shared.nodes` names that `inv` does
+/// not have: its entry applies to nothing, which is likely a typo. Called
+/// after each load.
+pub fn warn_unknown_shared_nodes(policy: &PolicyConfig, inv: &hlctrl_core::inventory::Inventory) {
+    for node in policy.unknown_shared_nodes(|n| inv.get(n).is_some()) {
+        tracing::warn!(
+            node,
+            "server.yaml shared.nodes names a node the inventory does not have"
+        );
+    }
 }
 
 // ---------------------------------------------------------------------------
@@ -756,17 +754,18 @@ fn builtin_ops() -> HashMap<String, OpOverride> {
 // ---------------------------------------------------------------------------
 
 impl PolicyConfig {
-    /// Built-in defaults: reproduces today's documented compose/changelog
-    /// behaviour exactly, everything else defaulting to
-    /// `require_reason: false`.
+    /// Built-in defaults: no op requires a reason.
     pub fn defaults() -> Self {
         PolicyConfig {
             default: OpPolicy {
                 require_reason: false,
             },
-            ops: builtin_ops(),
+            ops: HashMap::new(),
             projects: HashMap::new(),
             loki: None,
+            shared: SharedSection::default(),
+            approval: ApprovalSection::default(),
+            standards: None,
         }
     }
 
@@ -788,7 +787,14 @@ impl PolicyConfig {
         })?;
         let raw: Option<RawPolicyConfig> =
             serde_yaml_ng::from_str(text).map_err(|e| PolicyError::Parse(ParseCause::Yaml(e)))?;
-        Ok(Self::from_raw(raw.unwrap_or_default()))
+        let mut raw = raw.unwrap_or_default();
+        if let Some(at) = raw.shared.elevated() {
+            return Err(PolicyError::Parse(ParseCause::Shared(at)));
+        }
+        raw.approval = std::mem::take(&mut raw.approval)
+            .checked()
+            .map_err(|why| PolicyError::Parse(ParseCause::Approval(why)))?;
+        Ok(Self::from_raw(raw))
     }
 
     /// Merge a parsed file onto [`Self::defaults`].
@@ -813,7 +819,41 @@ impl PolicyConfig {
             ops,
             projects: raw.projects,
             loki: raw.loki,
+            shared: raw.shared,
+            approval: raw.approval,
+            standards: raw.standards,
         }
+    }
+
+    /// The `standards` section, when the file has one.
+    pub fn standards(&self) -> Option<&StandardsConfig> {
+        self.standards.as_ref()
+    }
+
+    /// The `approval` section ([`crate::approval`]).
+    pub fn approval(&self) -> &ApprovalSection {
+        &self.approval
+    }
+
+    /// The shared set on `node`: `shared.all` ∪ `shared.nodes[node]`.
+    pub fn shared_for(&self, node: &str) -> AllowanceFields {
+        let mut out = self.shared.all.clone();
+        if let Some(f) = self.shared.nodes.get(node) {
+            // `image` is refused in `shared`, so the union cannot conflict.
+            let _ = crate::grants::union_fields(&mut out, f);
+        }
+        out
+    }
+
+    /// The nodes `shared.nodes` names that `known` does not: warned about
+    /// at each load, never an error.
+    pub fn unknown_shared_nodes(&self, known: impl Fn(&str) -> bool) -> Vec<&str> {
+        self.shared
+            .nodes
+            .keys()
+            .map(String::as_str)
+            .filter(|n| !known(n))
+            .collect()
     }
 
     /// The `loki` section, when the file has one.
@@ -849,54 +889,15 @@ impl PolicyConfig {
 mod tests {
     use super::*;
 
-    /// Defaults match the documented compose table in `docs/TOOLS.md`
-    /// §Configuration exactly.
+    /// No op requires a reason by default: compose, secrets, sanoid and
+    /// exec included.
     #[test]
-    fn defaults_match_documented_compose_table() {
+    fn no_op_requires_a_reason_by_default() {
         let cfg = PolicyConfig::defaults();
-        assert_eq!(
-            cfg.for_op("compose.up", None),
-            OpPolicy {
-                require_reason: true
-            }
-        );
-        assert_eq!(
-            cfg.for_op("compose.down", None),
-            OpPolicy {
-                require_reason: true
-            }
-        );
-        assert_eq!(
-            cfg.for_op("compose.start", None),
-            OpPolicy {
-                require_reason: false
-            }
-        );
-        assert_eq!(
-            cfg.for_op("compose.stop", None),
-            OpPolicy {
-                require_reason: false
-            }
-        );
-        assert_eq!(
-            cfg.for_op("compose.restart", None),
-            OpPolicy {
-                require_reason: false
-            }
-        );
-        for op in [
-            "compose.pull",
-            "compose.rebuild",
-            "compose.rm",
-            "compose.rmi",
-        ] {
-            assert_eq!(
-                cfg.for_op(op, None),
-                OpPolicy {
-                    require_reason: false
-                },
-                "{op}"
-            );
+        assert!(cfg.ops.is_empty());
+        for op in crate::ops::TOOL_OPS.iter().flat_map(|e| e.ops.iter()) {
+            assert!(!cfg.for_op(op, None).require_reason, "{op}");
+            assert!(!cfg.for_op(op, Some("p")).require_reason, "{op}");
         }
     }
 
@@ -931,16 +932,26 @@ mod tests {
         assert!(!cfg.for_op("secret.list", None).require_reason);
     }
 
-    /// File edits/writes and secret.set match their stated defaults.
+    /// File and secret writes require no reason by default; `server.yaml`
+    /// opts them in.
     #[test]
     fn file_and_secret_write_defaults() {
         let cfg = PolicyConfig::defaults();
-        assert!(!cfg.for_op("file.edit", None).require_reason);
-        assert!(!cfg.for_op("file.write", None).require_reason);
-        assert!(!cfg.for_op("secret.set", None).require_reason);
-        assert!(!cfg.for_op("dataset.destroy", None).require_reason);
-        assert!(cfg.for_op("secret.generate", None).require_reason);
+        for op in [
+            "file.edit",
+            "file.write",
+            "secret.set",
+            "secret.generate",
+            "secret.copy",
+            "secret.delete",
+            "secret.wire",
+            "dataset.destroy",
+        ] {
+            assert!(!cfg.for_op(op, None).require_reason, "{op}");
+        }
+        let cfg = PolicyConfig::from_yaml("ops: {secret.copy: {require_reason: true}}").unwrap();
         assert!(cfg.for_op("secret.copy", None).require_reason);
+        assert!(!cfg.for_op("secret.generate", None).require_reason);
     }
 
     /// A global per-op override in the config file applies — including to a
@@ -964,6 +975,9 @@ mod tests {
     fn per_project_op_override_beats_global_per_op() {
         let cfg = PolicyConfig::from_yaml(
             r#"
+            ops:
+              compose.up:
+                require_reason: true
             projects:
               sandbox:
                 ops:
@@ -973,7 +987,7 @@ mod tests {
         )
         .expect("valid config");
 
-        // Global default for compose.up is require_reason: true; the project
+        // The global per-op setting is require_reason: true; the project
         // override wins.
         assert!(!cfg.for_op("compose.up", Some("sandbox")).require_reason);
         // Unaffected for calls outside that project.
@@ -1123,11 +1137,104 @@ mod tests {
         }
     }
 
+    /// `shared` parses into allowance fields per node and for all nodes,
+    /// and `shared_for` is their union.
+    #[test]
+    fn the_shared_section_parses_and_merges() {
+        let p = PolicyConfig::from_yaml(
+            "shared:\n  all:\n    log_drivers: [local]\n  nodes:\n    nas: {networks: [net-traefik, net-internet]}\n    box4:\n      networks: [net-traefik]\n      volumes: [{name: media, mode: ro}]\n",
+        )
+        .unwrap();
+        assert_eq!(
+            serde_json::to_value(p.shared_for("nas")).unwrap(),
+            serde_json::json!({"networks": ["net-traefik", "net-internet"],
+                               "log_drivers": ["local"]})
+        );
+        assert_eq!(
+            serde_json::to_value(p.shared_for("elsewhere")).unwrap(),
+            serde_json::json!({"log_drivers": ["local"]})
+        );
+        assert!(PolicyConfig::defaults().shared_for("nas").is_empty());
+        assert_eq!(p.unknown_shared_nodes(|n| n == "nas"), ["box4"]);
+        // Non-elevated items other than networks are accepted too.
+        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, SYS_NICE], binds: [{source: /etc/localtime, mode: ro}], socket_proxy: read}\n").unwrap();
+    }
+
+    /// An elevated item, an unknown key or a wildcard in `shared` refuses
+    /// the whole file.
+    #[test]
+    fn the_shared_section_refuses_elevated_and_unknown_keys() {
+        for bad in [
+            "shared:\n  all: {privileged: true}",
+            "shared:\n  nodes:\n    nas: {host_network: true}",
+            "shared:\n  nodes:\n    nas: {host_namespaces: [pid]}",
+            "shared:\n  nodes:\n    nas: {security_opt: [apparmor=unconfined]}",
+            "shared:\n  nodes:\n    nas: {socket_proxy: write}",
+            "shared:\n  nodes:\n    nas: {secret_mounts: true}",
+            "shared:\n  nodes:\n    nas: {image: nginx}",
+            "shared:\n  nodes:\n    nas: {cap_add: [SYS_ADMIN]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, DAC_OVERRIDE]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [SYS_TIME]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [MKNOD]}",
+            "shared:\n  nodes:\n    nas: {devices: [/dev/dri/renderD128]}",
+            "shared:\n  nodes:\n    nas: {device_cgroup_rules: [\"c 1:3 r\"]}",
+            "shared:\n  nodes:\n    nas: {binds: [{source: /etc/localtime, mode: rw}]}",
+            "shared:\n  nodes:\n    nas: {binds: [{source: /run/docker.sock, mode: ro}]}",
+        ] {
+            let e = PolicyConfig::from_yaml(bad).expect_err(bad);
+            assert!(
+                matches!(e, PolicyError::Parse(ParseCause::Shared(_))),
+                "{bad:?}: {e}"
+            );
+            assert!(e.to_string().contains("shared."), "{bad:?}: {e}");
+        }
+        for bad in [
+            "shared:\n  nodes:\n    nas: {netwroks: [a]}",
+            "shared:\n  everywhere: {networks: [a]}",
+            "shared:\n  nodes:\n    nas: {networks: [\"net-*\"]}",
+            "shared:\n  nodes:\n    nas: {cap_add: [ALL]}",
+        ] {
+            assert!(
+                matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
+                "{bad:?} must not parse"
+            );
+        }
+    }
+
+    /// `shared` refuses exactly what the helper's one elevated definition
+    /// does (`elevated_allowance`), keyed by where the entry is.
+    #[test]
+    fn the_shared_section_uses_the_helpers_elevated_definition() {
+        for fields in [
+            serde_json::json!({"cap_add": ["NET_ADMIN"]}),
+            serde_json::json!({"cap_add": ["NET_ADMIN"], "host_network": true}),
+            serde_json::json!({"cap_add": ["PERFMON"]}),
+            serde_json::json!({"cap_add": ["SYS_NICE", "IPC_LOCK"]}),
+            serde_json::json!({"binds": [{"source": "/etc/ssl/certs", "mode": "ro"}]}),
+            serde_json::json!({"binds": [{"source": "/etc/ssl/certs", "mode": "rw"}]}),
+            serde_json::json!({"bind_classes": ["gpu"]}),
+            serde_json::json!({"volumes": [{"name": "media", "mode": "ro"}]}),
+        ] {
+            let f: AllowanceFields = serde_json::from_value(fields.clone()).unwrap();
+            let want = hlctrl_priv::baseline::item::elevated_allowance(&f);
+            let section = SharedSection {
+                all: AllowanceFields::default(),
+                nodes: [("nas".to_string(), f)].into(),
+            };
+            assert_eq!(
+                section.elevated(),
+                want.map(|k| format!("nodes.nas: {k}")),
+                "{fields}"
+            );
+        }
+    }
+
     /// An empty file is the built-in defaults.
     #[test]
     fn empty_yaml_reproduces_defaults() {
         let cfg = PolicyConfig::from_yaml("").expect("empty is valid");
-        assert!(cfg.for_op("compose.down", None).require_reason);
+        assert!(cfg.ops.is_empty() && cfg.projects.is_empty());
+        assert!(!cfg.for_op("compose.down", None).require_reason);
         assert!(!cfg.for_op("file.read", None).require_reason);
     }
 
@@ -1142,7 +1249,7 @@ mod tests {
         let shared = SharedPolicy::load(&path, Some(last_good)).expect("absent is the defaults");
         assert!(shared.loaded.read().unwrap().digest.is_none());
         assert_eq!(shared.source(), PolicySource::Defaults);
-        assert!(shared.current().for_op("compose.down", None).require_reason);
+        assert!(shared.current().ops.is_empty());
         assert!(!shared.current().for_op("file.read", None).require_reason);
         // Still absent at reload: nothing to do, not an error.
         assert!(
@@ -1302,7 +1409,7 @@ mod tests {
         assert!(!cfg.for_op("compose.up", Some("p")).require_reason);
         for empty in ["", "# only a comment\n", "---\n", "~\n"] {
             let cfg = PolicyConfig::from_yaml(empty).expect("empty is the defaults");
-            assert!(cfg.for_op("compose.down", None).require_reason, "{empty:?}");
+            assert!(cfg.ops.is_empty() && cfg.projects.is_empty(), "{empty:?}");
         }
         for bad in [
             "require_resaon: true",

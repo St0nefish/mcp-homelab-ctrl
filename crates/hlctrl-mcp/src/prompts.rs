@@ -15,7 +15,7 @@
 //! reviews is the server's reading of the spec and never the model's.
 
 use rmcp::handler::server::wrapper::Parameters;
-use rmcp::model::{GetPromptResult, PromptMessage, PromptMessageRole};
+use rmcp::model::{GetPromptResult, PromptMessage, Role};
 use rmcp::{ErrorData, prompt, prompt_router, schemars};
 use serde::Deserialize;
 
@@ -37,7 +37,7 @@ pub struct SandboxPlanArgs {
 }
 
 fn user(text: String) -> GetPromptResult {
-    GetPromptResult::new(vec![PromptMessage::new_text(PromptMessageRole::User, text)])
+    GetPromptResult::new(vec![PromptMessage::new_text(Role::User, text)])
 }
 
 fn kind_name(kind: TargetKind) -> &'static str {
@@ -104,7 +104,7 @@ const SPEC_SHAPE: &str = r#"A grant spec is JSON:
      "approval": {"homelab_compose": "not_required"}}
 
 Each allow rule pairs op keys with exactly one target:
-- {"type": "project", "node": N, "project": P}: the compose project, its containers and the paths inside its directory
+- {"type": "project", "node": N, "project": P, "root": R (optional)}: the compose project, its containers and the paths inside its directory. With `root`, only the project in policy root R (a `projects: true` root), and the project need not exist yet: the rule also covers R's paths under P's directory name, so the agent can create the project's directory and files before compose knows the project. A project of that name in another root is refused
 - {"type": "root", "node": N, "root": R}: every compose project the node's helper reports in policy root R (a `projects: true` root), projects created later included; for each, what a project rule covers. Datasets are not covered
 - {"type": "container", "node": N, "container": C}: that container only, never its project or a sibling container
 - {"type": "path", "node": N, "path": "/abs/path", "project": P (optional)}: paths at or beneath it
@@ -112,7 +112,21 @@ Each allow rule pairs op keys with exactly one target:
 - {"type": "node", "node": N}: everything on the node
 - {"type": "global"}: what is tied to no node (changelog, infra issues, the grant's own status report)
 
-A rule covers an op only when its target kind can hold what a call performing the op resolves to: a project rule covers project, container and path tools, and so does a root rule; a node rule every tool except global ones, `homelab_docker_exec`, `homelab_compose_run` and `homelab_secret_copy`. `logs.read` (`homelab_logs` naming a `service`) is a container's logs from either source, docker.logs or Loki history, and takes a container, project, root or node rule; `logs.host_read` (`homelab_logs` naming a `node` and optionally a `unit`, no `service`: the node's host journal from Loki) takes a node rule only. `docker.exec` (`homelab_docker_exec`) takes a container rule (that container), a project rule (every container of the project) or a root rule (every container of its projects), never a node rule. `compose.oneshot` (`homelab_compose_run`, a command in a new container of one compose service) takes a project rule or a root rule only: no container or node rule covers it. A call's name must denote only what the grant covers: a project's name matches all of its containers, so under container rules `homelab_logs` and `homelab_inspect` name the container itself. `homelab_compose` (up/start/stop/restart/pull/rebuild) takes a project or root rule (the whole project or any of its services) or container rules (only calls naming those containers' services in `services`; for up/start/rebuild, the containers of every service they depend on must be covered too); `compose.down`, `compose.rm` and `compose.rmi` (`homelab_compose_remove`) take a project or root rule only. One tool may perform several ops, picked by its arguments (`homelab_file_read` reads with `file.read` and lists a directory with `file.list`; `homelab_dataset_set` sets with `dataset.set` and inherits with `dataset.inherit`); a rule must list the op the call performs. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. A rule may carry its own `approval` too, keyed by an op the rule lists or by the tool one of its ops belongs to; the flag is still one per tool, so a tool is flagged when any rule resolves it to "required" (the stricter wins) and an override cannot differ by target. `secret.generate` (`homelab_secret_generate`, a random value drawn on the node) takes a project, root or node rule; `secret.copy` (`homelab_secret_copy`, a value copied from one project's secrets to another's on the same node) needs a project or root rule covering each of the two projects, never a node rule; neither value ever reaches the agent. `secret.set` (a value from the server's 1Password account), grant and audit administration are never grantable."#;
+A rule covers an op only when its target kind can hold what a call performing the op resolves to: a project rule covers project, container and path tools, and so does a root rule; a node rule every tool except global ones, `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`, `homelab_secret_wire` and `homelab_secret_delete`. `logs.read` (`homelab_logs` naming a `service`) is a container's logs from either source, docker.logs or Loki history, and takes a container, project, root or node rule; `logs.host_read` (`homelab_logs` naming a `node` and optionally a `unit`, no `service`: the node's host journal from Loki) takes a node rule only. `docker.exec` (`homelab_docker_exec`) takes a container rule (that container), a project rule (every container of the project) or a root rule (every container of its projects), never a node rule. `compose.oneshot` (`homelab_compose_run`, a command in a new container of one compose service) takes a project rule or a root rule only: no container or node rule covers it. A call's name must denote only what the grant covers: a project's name matches all of its containers, so under container rules `homelab_logs` and `homelab_inspect` name the container itself. `homelab_compose` (up/start/stop/restart/pull/rebuild) takes a project or root rule (the whole project or any of its services) or container rules (only calls naming those containers' services in `services`; for up/start/rebuild, the containers of every service they depend on must be covered too); `compose.down`, `compose.rm` and `compose.rmi` (`homelab_compose_remove`) take a project or root rule only. One tool may perform several ops, picked by its arguments (`homelab_file_read` reads with `file.read` and lists a directory with `file.list`; `homelab_dataset_set` sets with `dataset.set` and inherits with `dataset.inherit`); a rule must list the op the call performs. Names are exact (no wildcards) and must exist when the grant is created. `approval` (optional) maps a tool the grant can call to "required" or "not_required", overriding whether the client asks the user before each call. A rule may carry its own `approval` too, keyed by an op the rule lists or by the tool one of its ops belongs to; the flag is still one per tool, so a tool is flagged when any rule resolves it to "required" (the stricter wins) and an override cannot differ by target. `secret.generate` (`homelab_secret_generate`, a random value drawn on the node) takes a project, root or node rule; `secret.copy` (`homelab_secret_copy`, a value copied from one project's secrets to another's on the same node) needs a project or root rule covering each of the two projects, never a node rule; neither value ever reaches the agent. `secret.delete` (`homelab_secret_delete`, a whole secret file or one env-file key removed, after a `pre-` snapshot) takes a project or root rule, never a node rule; so does `secret.wire` (`homelab_secret_wire`, an edit of the project's compose file that delivers one of its secrets to a service, refused like any compose write that adds what the grant does not allow). `secret.set` (a value from the server's 1Password account), `secret.check` (its dry run), grant and audit administration are never grantable.
+
+Inside a project it covers, the agent may put anything in the compose content. What a service uses outside the agent's projects (another network, a bind of a host path, a named volume of another project, a device, a capability, host networking, ...) is refused unless the grant allows it. A rule on a project, root, container or node target may carry a `compose` allowance for that:
+
+    {"ops": ["compose.up", "file.write"],
+     "target": {"type": "project", "node": "box4", "project": "jellyfin"},
+     "compose": {"services": ["web"], "networks": ["net-media"],
+                 "binds": [{"source": "/mnt/media", "mode": "ro"}],
+                 "devices": ["/dev/dri/renderD128"]}}
+
+Its fields: `networks`, `volumes` ({name, mode}), `binds` ({source, mode}: the source and what is beneath it; `rw` covers `ro`), `bind_classes` (gpu, host_metrics, host_logs, docker_state), `devices`, `gpu`, `cap_add` (bare names; `ALL` is refused), `group_add`, `privileged`, `host_network`, `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`, `socket_proxy` (none, read, write), `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`, `image`; `homelab_grant_schema` lists them (`compose_fields`). No value may hold a wildcard. `services` narrows the fields to those compose services; without it they apply to every service. A container rule's allowance applies to its container's service, and takes no `services`. The allowance applies to the content of every project the rule covers, whatever ops the rule lists. A `binds` source at or above a projects root (where every project's secrets live) is refused unless the allowance also sets `secret_mounts: true`. A node rule's allowance covers every project on the node, and the node rule's own exclusions still apply: tools that refuse a node rule are not reached through it. The server's `shared` set (`server.yaml`, per node, for example the reverse proxy's network) is added to every grant's allowance without being written in the spec.
+
+A grant's token is a tenant, and these rules bind the tenant only; the operator authoring the grant is not bound by them. A tenant never prompts: what the grant and `shared` do not cover is refused. Outside its projects it also keeps what an admin run already set up for the project (its baseline: that stays usable, an item the tenant removes never comes back, and the tenant can add nothing new), so the allowance is how a grant admits anything beyond that. `image` pins a service's compose image to exactly that string (the service may not build) for the items of that rule only: each allow rule's allowance stands alone, so two rules may pin different images for one service, and a rule's `secret_mounts` widens only that rule's own `binds`. A patch that adds a second image to an existing rule's allowance is `patch_allowance_image_conflict`.
+
+A rule listing `docker.exec` or `compose.oneshot` may set `"exec_privileged": true`: without it those ops never reach a privileged container. It is refused on a rule listing neither."#;
 
 impl HomelabServer {
     /// Whether `principal` is served the prompts: an operator, on a server
@@ -152,7 +166,10 @@ impl HomelabServer {
                  task, or `no_expiry: true` for a long-lived devbox that is revoked by hand. \
                  Say which and why.\n\
                  4. Decide `approval` overrides only where the default is wrong for this agent, \
-                 and say why for each.\n\
+                 and say why for each. Add a `compose` allowance only for the out-of-scope \
+                 items the agent must add (a network, bind or device outside its projects that \
+                 the `shared` set does not already give), and `exec_privileged` only when it \
+                 must exec into a privileged container; say why for each.\n\
                  5. Show the spec as JSON, then get this prompt again with the spec as its \
                  `spec` argument: the server validates it and renders what it allows, and that \
                  rendering, not your own summary, is what the operator reviews.\n\n\
