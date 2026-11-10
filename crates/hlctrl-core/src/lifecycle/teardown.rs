@@ -1,25 +1,31 @@
 //! `homelab_project_teardown` / `hlctrl project-teardown`: take a compose
-//! project off a node whole.
+//! project off a node whole, on any node filesystem
+//! ([`super::storage::Storage`]).
 //!
 //! The preflight (also the plan) reports what depends on the project
-//! ([`super::scan::dependents`]) and what would block destroying its dataset
-//! (`dataset_destroy_preflight`), each blocker classified: a holder that is
-//! one of the project's own containers is resolved by the `compose_down`
-//! step; a hold is resolved when `release_holds` names it; anything else
-//! refuses the call for every caller, nothing done. The traefik project and
-//! the server's own project are refused too.
+//! ([`super::scan::dependents`]) and what would block removing its storage,
+//! each blocker classified: on ZFS `dataset_destroy_preflight` (a holder
+//! that is one of the project's own containers is resolved by the
+//! `compose_down` step; a hold is resolved when `release_holds` names it);
+//! on btrfs `btrfs.destroy_preflight` less what the teardown resolves (its
+//! `pre-` snapshots, its compose files, its own containers); on a directory
+//! node the tree walked ([`super::storage::walk`]: a mount, symlink or
+//! hard-linked file in it) and another project binding into it. Anything
+//! else refuses the call for every caller, nothing done. The traefik project
+//! and the server's own project are refused too.
 //!
 //! Steps: `compose_down`; `own_networks` (each network labelled with the
-//! project still present, removed); `route_remove` (the project's
-//! `net-rp-*` network on traefik, when no other project joins it; found in
-//! its compose files, read as written when compose does not render the
-//! project ([`ComposeText`]), with a warning, or a `left_for_you` item when
-//! they cannot be read);
-//! `destroy` (the dataset, which re-runs its preflight in its own lock
-//! session and releases NFS itself); `sanoid` (every section at or under
-//! the dataset, removed after the destroy so a failed destroy leaves the
-//! data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>` on
-//! the replica node, unless kept).
+//! project still present, removed); the route remove steps for every
+//! `net-rp-*` network of the project no other project joins, in one edit of
+//! traefik's compose file ([`super::route::plan_remove_all`]; found in its
+//! compose files, read as written when compose does not render the project
+//! ([`ComposeText`]), with a warning, or a `left_for_you` item when they
+//! cannot be read); `destroy` (ZFS: the dataset, which re-runs its preflight
+//! in its own lock session and releases NFS itself; btrfs: the subvolume;
+//! directory: the tree); and on ZFS `sanoid` (every section at or under the
+//! dataset, removed after the destroy so a failed destroy leaves the data
+//! snapshotted) and `destroy_replica` (`<replica prefix>/<dataset>` on the
+//! replica node, unless kept).
 
 use std::collections::BTreeSet;
 use std::sync::Arc;
@@ -28,14 +34,15 @@ use hlctrl_priv::proto::docker_ops::{
     ComposeLocate, ComposeVerb, LabelKeys, ProjectParams, WellKnownLabel,
 };
 use hlctrl_priv::proto::role::Role;
-use hlctrl_priv::proto::types::ProjectName;
+use hlctrl_priv::proto::types::{PathRef, ProjectName};
 use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathParams};
 use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
-use super::route::{RouteAction, RoutePlan, RouteRequest};
+use super::route::RoutePlan;
 use super::scan::{self, Subject};
+use super::storage::Storage;
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, Run, StepEnd};
 use crate::error::{HlError, Result};
 use crate::fs::destroy::{Blocker, DestroyOptions, HoldRef};
@@ -55,7 +62,13 @@ pub struct TeardownReq {
 #[derive(Debug, Clone)]
 pub struct Located {
     pub project: ProjectName,
+    /// How the node keeps the project's storage.
+    pub storage: Storage,
     pub dir: String,
+    /// The directory beneath its root.
+    pub dir_ref: PathRef,
+    /// Its compose files, relative to the directory (`compose.locate`).
+    pub files: Vec<hlctrl_priv::proto::types::RelPath>,
     /// The dataset mounted exactly at the project directory, when there is one.
     pub dataset: Option<DatasetName>,
     /// The project's own networks now (labelled with it).
@@ -240,16 +253,21 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
     let dir = policy
         .abs_path(&loc.dir)
         .ok_or_else(|| invalid("the project directory is outside every root"))?;
-    let at = client
-        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
-            path: loc.dir.clone(),
-        })
-        .await;
-    let dataset = match at {
-        Ok(r) if r.mountpoint.as_deref() == Some(dir.as_str()) => r
-            .dataset
-            .and_then(|d| DatasetName::parse(&d.to_string()).ok()),
-        _ => None,
+    let storage = Storage::of(ctx.entry(node)?);
+    let dataset = if storage == Storage::Zfs {
+        let at = client
+            .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+                path: loc.dir.clone(),
+            })
+            .await;
+        match at {
+            Ok(r) if r.mountpoint.as_deref() == Some(dir.as_str()) => r
+                .dataset
+                .and_then(|d| DatasetName::parse(&d.to_string()).ok()),
+            _ => None,
+        }
+    } else {
+        None
     };
     let nets = client.docker_networks(&Role::Admin).await?.networks;
     let networks = nets
@@ -289,7 +307,10 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
     rp_networks.dedup();
     Ok(Located {
         project,
+        storage,
         dir,
+        dir_ref: loc.dir.clone(),
+        files: loc.files.clone(),
         dataset,
         networks,
         rp_networks,
@@ -310,6 +331,22 @@ pub struct TeardownPlan {
     pub left: Vec<LeftItem>,
     pub warnings: Vec<String>,
     pub ask: ApprovalAsk,
+}
+
+/// `denied` (`lifecycle:destroy_blocked`): what keeps `dir` from being torn
+/// down, in `data.blockers`; nothing was changed.
+fn blocked(dir: &str, blockers: serde_json::Value) -> HlError {
+    let n = blockers.as_array().map_or(0, Vec::len);
+    let mut data = crate::error::ErrorData::new();
+    data.insert("rule".into(), "lifecycle:destroy_blocked".into());
+    data.insert("blockers".into(), blockers);
+    HlError::Denied {
+        message: format!(
+            "{dir} cannot be torn down ({n} blocker(s)); nothing was changed. data.blockers \
+             lists them"
+        ),
+        data,
+    }
 }
 
 /// Refuse what binds every caller.
@@ -385,6 +422,34 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             });
         }
     }
+    match at.storage {
+        Storage::Zfs => {}
+        Storage::Btrfs => {
+            let binding =
+                super::storage::btrfs_blockers(ctx, &node, &at.dir, &at.containers).await?;
+            if !binding.is_empty() {
+                return Err(blocked(
+                    &at.dir,
+                    serde_json::to_value(&binding).unwrap_or_default(),
+                ));
+            }
+        }
+        Storage::Directory => {
+            let tree = super::storage::walk(ctx, &node, &at.dir_ref, &at.dir).await?;
+            let mut binding = tree.blockers;
+            // A container of another project binding a path in it would
+            // keep using a tree that is gone.
+            binding.extend(
+                dependents
+                    .iter()
+                    .filter(|d| d.kind == "bind_into_project")
+                    .map(|d| format!("{}: {} (stop it, or drop the bind)", d.where_, d.text)),
+            );
+            if !binding.is_empty() {
+                return Err(blocked(&at.dir, serde_json::json!(binding)));
+            }
+        }
+    }
     let mut warnings = Vec::new();
     if let Some(w) = at.compose.warning(&at.project, "its reverse-proxy network") {
         warnings.push(w);
@@ -403,8 +468,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
              reverse-proxy network is not known",
         ));
     }
-    // The project's own net-rp-* network, when nobody else joins it.
-    let mut route = None;
+    // Every net-rp-* network of the project that nobody else joins, taken
+    // out of traefik in one edit.
+    let mut own_rp = Vec::new();
     for rp_net in &at.rp_networks {
         let others = scan::external_consumers(
             ctx,
@@ -413,33 +479,18 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
             std::slice::from_ref(rp_net),
         )
         .await?;
-        let slug = rp_net.trim_start_matches(RP_PREFIX).to_string();
-        if !others.is_empty() || route.is_some() {
+        if others.is_empty() {
+            own_rp.push(rp_net.clone());
+        } else {
             left.push(LeftItem::new(
                 "rp_network",
                 &node,
                 rp_net.clone(),
-                if others.is_empty() {
-                    "only one reverse-proxy network is removed per teardown"
-                } else {
-                    "another project joins it"
-                },
+                "another project joins it",
             ));
-            continue;
         }
-        route = Some(
-            super::route::plan(
-                ctx,
-                RouteRequest {
-                    node: node.clone(),
-                    slug,
-                    action: RouteAction::Remove,
-                    project: Some(at.project.clone()),
-                },
-            )
-            .await?,
-        );
     }
+    let route = super::route::plan_remove_all(ctx, &node, &at.project, &own_rp).await?;
     let replica = match (&at.dataset, ctx.node_standards(&node).replica) {
         (Some(ds), Some(r)) if !req.keep_replica => Some((
             r.node.clone(),
@@ -461,15 +512,33 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
     if let Some(r) = &route {
         steps.extend(r.steps.iter().cloned());
     }
-    if let Some(ds) = &at.dataset {
-        steps.push(PlannedStep::new(
+    let gone = at.storage.after_teardown();
+    match (&at.dataset, at.storage) {
+        (Some(ds), _) => {
+            steps.push(PlannedStep::new(
+                "destroy",
+                format!("destroy dataset {ds} (zfs destroy -r; {gone})"),
+            ));
+            steps.push(PlannedStep::new(
+                "sanoid",
+                format!("remove sanoid sections at or under {ds}"),
+            ));
+        }
+        (None, Storage::Btrfs) => steps.push(PlannedStep::new(
             "destroy",
-            format!("destroy dataset {ds} (zfs destroy -r)"),
-        ));
-        steps.push(PlannedStep::new(
-            "sanoid",
-            format!("remove sanoid sections at or under {ds}"),
-        ));
+            format!(
+                "delete btrfs subvolume {} with its pre- snapshots and compose files ({gone})",
+                at.dir
+            ),
+        )),
+        (None, Storage::Directory) => steps.push(PlannedStep::new(
+            "destroy",
+            format!("remove directory {} and everything in it ({gone})", at.dir),
+        )),
+        (None, Storage::Zfs) => warnings.push(format!(
+            "{} is not the mountpoint of its own dataset: its files are kept",
+            at.dir
+        )),
     }
     if let Some((rn, rd)) = &replica {
         steps.push(PlannedStep::new(
@@ -485,7 +554,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         destructive: true,
         rp_change: route
             .as_ref()
-            .and_then(|r| r.after.as_ref().map(|_| (r.network.clone(), false))),
+            .and_then(|r| r.after.as_ref().map(|_| (r.networks().join(", "), false))),
         unlisted_datasets: Vec::new(),
         props: Vec::new(),
         self_target: None,
@@ -609,6 +678,20 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                 removed.push(name);
             }
             Ok(StepEnd::Done(json!({"removed": removed})))
+        })
+        .await;
+    }
+    if p.at.dataset.is_none() && p.at.storage != Storage::Zfs {
+        run.step("destroy", async {
+            super::storage::destroy(
+                ctx,
+                node,
+                p.at.storage,
+                &p.at.dir_ref,
+                &p.at.dir,
+                Lifecycle::Teardown.op(),
+            )
+            .await
         })
         .await;
     }

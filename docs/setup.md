@@ -209,7 +209,7 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
 | `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
-| `btrfs.subvolumes` | where the btrfs subvolume ops may create and delete; absent, those ops are refused |
+| `btrfs.subvolumes` | where the btrfs subvolume ops may create and delete; absent, those ops are refused. On a `filesystem: btrfs` node it must cover the projects root for `homelab_project_create` and `homelab_project_teardown` to create and delete a project's subvolume |
 
 All are documented in [`../packaging/policy.example.yaml`](../packaging/policy.example.yaml). The compose content
 rules (binds, capabilities, networks, volumes) are compiled into the helper and judged per
@@ -1082,10 +1082,10 @@ First-session smoke test, in order:
    read it before writing any compose file.
 2. `homelab_status`: lists nodes and projects; each node `reachable`.
 3. A new project is a directory in a projects root: the file tools resolve a service with no
-   containers only by its directory, and `homelab_dataset_create` is not served on a
-   `filesystem: directory` node. Create it with `homelab_file_write` in the root form (`node:
-   node1`, `root: srv`, `path: hello`, kind `dir`), then write `hello/compose.yaml` the same
-   way and bring it up with `homelab_compose` (`up`; a `reason` is optional for the admin and
+   containers only by its directory. Create it with `homelab_project_create` (`node: node1`,
+   `project: hello`; on every node filesystem: a dataset on ZFS, a subvolume on btrfs, a
+   directory here), or with `homelab_file_write` in the root form (`node: node1`, `root:
+   srv`, `path: hello`, kind `dir`); then write `hello/compose.yaml` and bring it up with `homelab_compose` (`up`; a `reason` is optional for the admin and
    recorded when given). Then `homelab_which hello`, `homelab_logs`, and take it down with
    `homelab_compose_remove` (`down`), an `always` tool, which asks for your approval.
 
@@ -1198,7 +1198,8 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
   module is `x86_64-linux` on `nixos-unstable`. Debian outside Ubuntu is untested.
 - **No snapshot safety net on `filesystem: directory`.** File writes then return
   `snapshot: null` with a `no_snapshot_backend` warning. Snapshots, rollback, diff and sanoid
-  tools need ZFS (btrfs has a subset).
+  tools need ZFS (btrfs has a subset). A project teardown there removes the tree with
+  nothing to restore from, as it does on btrfs, whose snapshots live in the subvolume.
 - **The static token is not enough for grants** (it reaches no administration tool) and is
   documented as transitional; tenants and trusted automation need OAuth.
 - **Image portability.** The server image builds for x86_64 only (the 1Password CLI layer).

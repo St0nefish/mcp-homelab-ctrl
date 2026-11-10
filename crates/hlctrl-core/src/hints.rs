@@ -419,6 +419,15 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "Let replication give source and replica a common snapshot, then run the rename \
              again.",
         ),
+        "lifecycle:exists" => h(
+            "lifecycle",
+            "Pick another `to`: a rename never replaces a directory that exists.",
+        ),
+        "lifecycle:tree_blocked" => h(
+            "lifecycle",
+            "Remove each entry in `data.blockers` by hand (a symlink, a hard-linked file, a \
+             mount), then run the teardown again.",
+        ),
         "block_paths" | "allow_paths" => h(
             "refusals",
             "Choose a path inside the project; the node policy that refused this one is changed \
@@ -677,6 +686,8 @@ mod tests {
         "lifecycle:destroy_blocked",
         "lifecycle:no_common_snapshot",
         "lifecycle:healthcheck_required",
+        "lifecycle:exists",
+        "lifecycle:tree_blocked",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each

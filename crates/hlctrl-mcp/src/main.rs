@@ -1286,6 +1286,10 @@ struct ProjectRenameParams {
     node: String,
     /// The new directory and dataset leaf (`[a-z0-9][a-z0-9_-]*`).
     to: String,
+    /// Which references to the old path are rewritten: `["all"]` (the
+    /// default), `["none"]`, or dependent ids from the preflight (`ref-3`).
+    #[serde(default = "fix_all")]
+    fix_references: Vec<String>,
     /// Report only: dependents and the steps; change nothing.
     #[serde(default)]
     preflight: bool,
@@ -1295,6 +1299,10 @@ struct ProjectRenameParams {
     /// `false` writes no changelog entry; default `true`.
     #[serde(default = "default_true")]
     changelog: bool,
+}
+
+fn fix_all() -> Vec<String> {
+    vec!["all".to_string()]
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -5288,10 +5296,13 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_project_create",
-        description = "Create a compose project on a ZFS node in the homelab's layout: the \
-                       dataset `<docker-data dataset>/<project>` (mounted at `<projects \
-                       root>/<project>`, with the node's standards `datasets.props` and your \
-                       `props`), a sanoid section with the node's `sanoid_template`, `.env` \
+        description = "Create a compose project in the node's projects root, in the homelab's \
+                       layout, on any node filesystem: on ZFS the dataset `<docker-data \
+                       dataset>/<project>` (mounted at `<projects root>/<project>`, with the \
+                       node's standards `datasets.props` and your `props`) and a sanoid \
+                       section with the node's `sanoid_template`; on btrfs a subvolume; on a \
+                       `directory` node a directory (`props` are ZFS's: refused elsewhere; \
+                       `owner`/`group`/`mode` apply on every backend); then `.env` \
                        with `PROJECT_BASE_PATH`, `secrets/` (0700), optionally the project's \
                        own reverse-proxy network on traefik (`route`, as \
                        homelab_project_route) and a first compose file (`scaffold`: each \
@@ -5301,8 +5312,8 @@ impl HomelabServer {
                        passes homelab_compose_standards clean. `preflight: true` \
                        returns the plan and changes nothing. Refused before anything runs: a \
                        bad name, a directory that exists with content (`denied`, rule \
-                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`), a node \
-                       without ZFS (`unsupported`). Asks the owner once, listing every step, \
+                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`). Asks the \
+                       owner once, listing every step, \
                        when the dataset is outside `allow_datasets`, a property beyond a \
                        grant's is given, or a route is added. A grant creates in a root it \
                        is granted, without a route, with the properties it may set. Returns \
@@ -5388,16 +5399,23 @@ impl HomelabServer {
         name = "homelab_project_teardown",
         description = "Take a compose project off a node whole: compose down, its own \
                        networks removed, its reverse-proxy network taken off traefik (when no \
-                       other project joins it), its dataset destroyed (zfs destroy -r, \
-                       IRREVERSIBLE), its sanoid sections removed (after the destroy, so a \
-                       failed destroy leaves the data snapshotted) and its syncoid replica \
-                       destroyed (unless `keep_replica`). `preflight: true` reports, changing \
+                       other project joins it), its reverse-proxy networks (every net-rp-* no \
+                       other project joins) taken off traefik in one edit and removed, then \
+                       its storage, IRREVERSIBLE: on ZFS its dataset destroyed (zfs destroy \
+                       -r), its sanoid sections removed (after the destroy, so a failed \
+                       destroy leaves the data snapshotted) and its syncoid replica destroyed \
+                       (unless `keep_replica`); on btrfs its subvolume deleted with its pre- \
+                       snapshots (nothing can be restored); on a `directory` node the tree \
+                       removed through the file tools (no snapshot: nothing can be \
+                       restored). `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
                        it, attached containers, named volumes, policy entries, sanoid \
                        sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
-                       not in `release_holds`, clones, mounts, other holders; `denied`, rule \
+                       not in `release_holds`, clones, mounts, other holders, other \
+                       projects' containers binding into it, a symlink or hard-linked file \
+                       a directory teardown cannot remove; `denied`, rule \
                        `lifecycle:destroy_blocked`), the traefik project, this server's own \
                        project (`self_target`). Always asks the owner, listing every step. \
                        Returns the journal with `left_for_you`; a failed step is \
@@ -5464,22 +5482,31 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_project_rename",
-        description = "Rename a dataset-backed compose project: its directory and dataset \
-                       leaf become `to`, its syncoid replica is renamed too. Steps: compose \
-                       stop and rm; in one lock session unshare, release NFS state and `zfs \
-                       rename` the source (on failure the share and the services are put \
-                       back); rename the replica; check source and replica still share a \
-                       snapshot; rewrite PROJECT_BASE_PATH in the new `.env`; move the sanoid \
-                       sections; `up` the services that ran; look again for references to \
-                       the old path. `preflight: true` reports the dependents (host units, \
-                       cron, scripts, other projects' joins and binds, policy entries) and \
-                       the steps, changing nothing. Refused before anything runs: a project \
-                       whose directory is not its dataset's mountpoint, the traefik project, \
-                       this server's own (`self_target`), a source and replica without a \
-                       common snapshot (`denied`, rule `lifecycle:no_common_snapshot`). The \
-                       compose `name:` and network names are not rewritten; `left_for_you` \
-                       says what still names the old path. Always asks the owner, listing \
-                       every step. Operators only."
+        description = "Rename a compose project on any node filesystem: its directory (and \
+                       on ZFS its dataset leaf and syncoid replica) becomes `to`. Steps: \
+                       compose stop and rm; the storage renamed: on ZFS in one lock session \
+                       unshare, release NFS state and `zfs rename` the source, rename the \
+                       replica and check source and replica still share a snapshot; on btrfs \
+                       or a `directory` node one same-filesystem rename of the directory \
+                       (refused while anything holds it), and on btrfs a check that the \
+                       subvolume UUID is unchanged (on failure the share and the services are \
+                       put back); rewrite PROJECT_BASE_PATH in the new `.env`; on ZFS move \
+                       the sanoid sections; `fix_references` (default `[\"all\"]`, or \
+                       `[\"none\"]`, or dependent ids): replace the old path with the new in \
+                       the compose and `.env` files of this and other projects that name it, \
+                       through the file tools (a file that cannot be rewritten is left for \
+                       you); `up` the services that ran; look again for references to the \
+                       old path. Host files outside every root (units, cron, scripts) and \
+                       policy entries are never rewritten: they are in `left_for_you` with \
+                       the replacement. `preflight: true` reports the dependents (each with \
+                       its id and `fixable`) and the steps, changing nothing. Refused before \
+                       anything runs: a ZFS project whose directory is not its dataset's \
+                       mountpoint, a name that exists (`denied`, rule `lifecycle:exists`), \
+                       the traefik project, this server's own (`self_target`), a source and \
+                       replica without a common snapshot (`denied`, rule \
+                       `lifecycle:no_common_snapshot`). The compose `name:` and network \
+                       names are not rewritten. Always asks the owner, listing every step. \
+                       Operators only."
     )]
     async fn homelab_project_rename(
         &self,
@@ -5520,6 +5547,7 @@ impl HomelabServer {
                 node: p.node.clone(),
                 project: p.project.clone(),
                 to: p.to.clone(),
+                fix_references: lc::FixReferences::parse(&p.fix_references)?,
             };
             if p.preflight {
                 lc::preflight(&ctx, req).await
