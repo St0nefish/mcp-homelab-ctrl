@@ -2,9 +2,9 @@
 
 > Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
 
-Status: **implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
-against master 0.4.0 (`9863c21`), and brought in line with the code afterwards. 0.4.0 is
-not released, and it will not be released until this lands. Three callers appear in it:
+Status: **implemented; open points marked.** Written 2026-11-07 against the master of that day
+(`9863c21`), and brought in line with the code afterwards. The release it was written against
+was never cut; this work ships in the next release instead. Three callers appear in it:
 the **admin** (the owner's interactive OAuth sessions and the `hlctrl` CLI), the
 **tenant** (grant tokens, `hlg_`) and **trusted automation** (an authenticated operator
 client or the static token whose approval gate is `none`, such as agent-sandbox's `dbm`).
@@ -14,7 +14,7 @@ helper rules and "S" rows are server rules.
 
 ## Why
 
-The 0.4.0 security review treated every caller as an untrusted agent. It put per-project
+The earlier security review treated every caller as an untrusted agent. It put per-project
 allowlists (networks, binds, capabilities, external volumes, images) into node policy
 (`nodes/<host>/policy.yaml`). That file is hard to edit, and the helper reading it can't
 tell callers apart. The result:
@@ -647,8 +647,8 @@ These describe the result; each changes in the same commit as the code it descri
   retire the gate name, is undecided.
 - **Setuid/setgid** as a floor entry or an admin approval (floor item 6).
 - **A hash prefix or fingerprint in `homelab_secret_list`.** Not provided.
-- **The 0.4.0 release is abandoned** and will not be cut. This work lands before the next
-  release; the upgrade record for the combined change is `two-caller-roles-upgrade.md`.
+- **The release that preceded this work was abandoned** and never cut. This work lands in the
+  next release; the upgrade record for the combined change is `two-caller-roles-upgrade.md`.
 
 Settled with the owner:
 
