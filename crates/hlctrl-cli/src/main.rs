@@ -8,11 +8,11 @@
 //! function. `hlctrl usage` is the exception: it prints compiled-in text and
 //! loads nothing.
 //!
-//! The `homelab-ctrl-config` clone (`HL_CONFIG_REPO`: inventory) and the
-//! `homelab-state` clone (`HL_STATE_REPO`: changelog) are cloned/refreshed
-//! before every command; see `hlctrl config`, `hlctrl state` and
-//! `hlctrl_core::state`.
+//! The `homelab-state` clone (`HL_STATE_REPO`: inventory, `server.yaml`,
+//! node policy, changelog) is cloned/refreshed before every command; see
+//! `hlctrl state` and `hlctrl_core::state`.
 
+mod baseline_history;
 mod compose_ops;
 mod dataset_destroy;
 mod lifecycle_cmds;
@@ -433,17 +433,12 @@ enum Cmd {
         all_nodes: bool,
     },
 
-    /// Manage the local `homelab-state` clone that backs the changelog.
+    /// Manage the local `homelab-state` clone that backs the inventory,
+    /// the server and node policy (read-only to every command) and the
+    /// changelog.
     State {
         #[command(subcommand)]
         subcommand: StateCmd,
-    },
-
-    /// Manage the local `homelab-ctrl-config` clone that backs the
-    /// inventory (read-only to every command).
-    Config {
-        #[command(subcommand)]
-        subcommand: ConfigCmd,
     },
 
     /// The service-usage rules (layout, bind mounts, secrets, compose): the
@@ -509,8 +504,8 @@ enum Cmd {
         /// `check` only: also ask each image's registry, from this machine,
         /// for its current manifest, populating `registry_digest` /
         /// `update_available` (`registry.state` says whether that worked).
-        /// Costs one or two registry requests per unique non-pinned image,
-        /// so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
+        /// Costs one or two registry requests per unique image not referenced
+        /// by digest, so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
         /// registries: `HL_REGISTRY_INSECURE`.
         #[arg(long)]
         registry: bool,
@@ -560,14 +555,21 @@ enum StateCmd {
     Sync,
     /// Print the path of the state clone.
     Path,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigCmd {
-    /// Clone or fast-forward the config repo now (ignores the 60s freshness window).
-    Sync,
-    /// Print the path of the config clone.
-    Path,
+    /// Copy every project's baseline record from its node to the baseline
+    /// history in the state repo (`baseline/<node>/<project>.json`), where git
+    /// differs: the catch-up for changes a push could not carry, and the first
+    /// run after an upgrade. Removes the file of a project whose node reports
+    /// no record. A node that cannot be reached is skipped; the exit status is
+    /// 1 when a node was skipped or a project could not be committed.
+    #[command(name = "sync-baselines")]
+    SyncBaselines {
+        /// Act on only this enabled node.
+        #[arg(long, conflicts_with = "all_nodes")]
+        node: Option<String>,
+        /// Act on every enabled node (the default when `--node` is absent).
+        #[arg(long)]
+        all_nodes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -720,49 +722,26 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
-    // `state` and `config` manage their clone themselves; every other
-    // command first makes sure both exist and are reasonably current — the
-    // config clone (inventory) first, then the state clone (changelog).
-    match &cli.command {
-        Cmd::State { subcommand } => {
-            match subcommand {
-                StateCmd::Path => println!("{}", cfg.state_root.display()),
-                StateCmd::Sync => {
-                    let outcome = hlctrl_core::state::sync(&cfg, true)
-                        .await
-                        .map_err(|e| sync_failed("state", e))?;
-                    emit(out, &outcome);
-                }
-            }
-            return Ok(());
-        }
-        Cmd::Config { subcommand } => {
-            match subcommand {
-                ConfigCmd::Path => println!("{}", cfg.config_root.display()),
-                ConfigCmd::Sync => {
-                    let outcome = hlctrl_core::state::sync_config(&cfg, true)
-                        .await
-                        .map_err(|e| sync_failed("config", e))?;
-                    emit(out, &outcome);
-                }
-            }
-            return Ok(());
-        }
-        _ => {}
-    }
-    // The two clones are independent: refresh them concurrently, report in
-    // order (config first).
-    let (config_sync, state_sync) = tokio::join!(
-        hlctrl_core::state::sync_config(&cfg, false),
-        hlctrl_core::state::sync(&cfg, false),
-    );
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
-        config_sync.context("failed to sync the config repo")?
+    // `state` manages the clone itself; every other command first makes sure
+    // it exists and is reasonably current.
+    if let Cmd::State { subcommand } = &cli.command
+        && !matches!(subcommand, StateCmd::SyncBaselines { .. })
     {
-        eprintln!("warning: config repo not refreshed, using the local clone: {reason}");
+        match subcommand {
+            StateCmd::SyncBaselines { .. } => {}
+            StateCmd::Path => println!("{}", cfg.state_root.display()),
+            StateCmd::Sync => {
+                let outcome = hlctrl_core::state::sync(&cfg, true)
+                    .await
+                    .map_err(|e| sync_failed("state", e))?;
+                emit(out, &outcome);
+            }
+        }
+        return Ok(());
     }
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
-        state_sync.context("failed to sync the state repo")?
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
+        .await
+        .context("failed to sync the state repo")?
     {
         eprintln!("warning: state repo not refreshed, using the local clone: {reason}");
     }
@@ -1130,8 +1109,24 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             }
         }
 
+        // `sync-baselines` reads the nodes: it needs the inventory and the
+        // runner, so it runs here.
+        Cmd::State {
+            subcommand: StateCmd::SyncBaselines { node, all_nodes: _ },
+        } => {
+            let nodes: Vec<String> = node.into_iter().collect();
+            let report = baseline_history::sync_baselines(&cfg, &inv, &runner, &nodes).await?;
+            match out {
+                OutputFormat::Json => emit(out, &report),
+                OutputFormat::Table => print!("{}", baseline_history::render_reconciled(&report)),
+            }
+            if baseline_history::incomplete(&report) {
+                process::exit(1);
+            }
+        }
+
         // Handled before the inventory loads, above.
-        Cmd::State { .. } | Cmd::Config { .. } | Cmd::Usage { .. } => {}
+        Cmd::State { .. } | Cmd::Usage { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {
@@ -1325,8 +1320,17 @@ fn check_report(
 /// succeeded ([`log_compose_runs`]), after the run, whatever the output mode.
 /// A failed entry is a warning on stderr only (stdout may be NDJSON) and never
 /// changes the exit status.
+///
+/// An admin `up` or `rebuild` may have changed a project's baseline record (the
+/// run records the render it ran), so each project it deployed is then copied to
+/// the baseline history in git ([`baseline_history::history_of`], which diffs
+/// against git: nothing is committed when the record did not change). A
+/// history that could not be committed is a warning on stderr as well, and
+/// `hlctrl state sync-baselines` commits it later.
 async fn record_compose_runs(
     cfg: &Config,
+    inv: &Inventory,
+    runner: &dyn SshRunner,
     op: ComposeOp,
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
@@ -1337,6 +1341,38 @@ async fn record_compose_runs(
     for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason, mode).await {
         if let Some(error) = outcome.get("error") {
             eprintln!("warning: changelog entry for {key} not written: {error}");
+        }
+    }
+    if !matches!(op, ComposeOp::Up | ComposeOp::Rebuild) {
+        return;
+    }
+    let tool = format!("hlctrl compose {}", op_name(op));
+    for result in results.iter().filter(|r| r.success) {
+        let (Some(entry), Ok(project)) = (
+            inv.get(&result.node),
+            hlctrl_priv::proto::types::ProjectName::parse(&result.project),
+        ) else {
+            continue;
+        };
+        let history = baseline_history::history_of(
+            cfg,
+            runner,
+            &result.node,
+            &entry.ssh_host,
+            &project,
+            &tool,
+            reason,
+        )
+        .await;
+        if history.get("status").and_then(|s| s.as_str()) == Some("pending") {
+            eprintln!(
+                "warning: {}",
+                escape_line(&format!(
+                    "{} {}",
+                    result.key,
+                    baseline_history::history_line(&history)
+                ))
+            );
         }
     }
 }
@@ -1630,7 +1666,16 @@ async fn run_compose_cmd(
             }
         }
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
         let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
             process::exit(1);
@@ -1652,7 +1697,16 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
         let any_failed = sched_results.iter().any(|r| !r.success);
         if any_failed {
             process::exit(1);
@@ -1674,7 +1728,16 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
 
         // Print a short summary.
         let failed: Vec<&hlctrl_compose::event::ComposeResult> =
@@ -1756,7 +1819,7 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
 /// fields (`section`, `content`, `sections`) with `-o json`.
 /// `doc` with section `standards`'s live per-node `gw_priority` table, as
 /// `homelab_usage` serves it to the admin, when the configuration, the
-/// config clone's `server.yaml` and the inventory can be read and the
+/// state clone's `server.yaml` and the inventory can be read and the
 /// standards are on. The compiled-in text needs none of them: anything
 /// missing leaves it alone (a note on stderr says why).
 async fn with_live_usage(doc: hlctrl_core::usage::UsageDoc) -> hlctrl_core::usage::UsageDoc {
@@ -1828,7 +1891,7 @@ fn logs_loki(
 }
 
 /// The compose standards the CLI checks, read as the MCP server reads them:
-/// the `standards` section of `server.yaml` in the config clone
+/// the `standards` section of `server.yaml` in the state clone
 /// ([`hlctrl_core::standards::StandardsConfig::load`], that key only).
 /// Absent (no clone, no file, no section): the checks are off.
 ///
@@ -1847,10 +1910,10 @@ fn load_standards(cfg: &Config) -> Result<Option<hlctrl_core::standards::Standar
 }
 
 /// The CLI's Loki settings, read as the MCP server reads them: the `loki`
-/// section of `server.yaml` in the config clone ([`LokiSection::load`],
+/// section of `server.yaml` in the state clone ([`LokiSection::load`],
 /// which reads that key only and leaves the rest of the file to the
 /// server), and the token from the environment (`token`; `lookup` reads the rest).
-/// A config clone or `server.yaml` that is absent, or one without a `loki`
+/// A state clone or `server.yaml` that is absent, or one without a `loki`
 /// section, is Loki disabled. A set `LOKI_URL` is `warn`ed about and ignored.
 ///
 /// # Errors
@@ -2080,6 +2143,63 @@ fn format_baseline(
     }
 }
 
+/// What a baseline change did (`hlctrl compose-baseline-set|add|remove`): one
+/// block per service (or the project items) with the items added (`+`) and
+/// removed (`-`).
+fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let changed = v.get("changed").and_then(|c| c.as_bool()).unwrap_or(false);
+    let created = v.get("created").and_then(|c| c.as_bool()).unwrap_or(false);
+    let _ = writeln!(
+        out,
+        "{} on {}: baseline {}{}",
+        str_field(v, "project"),
+        str_field(v, "node"),
+        if changed { "changed" } else { "unchanged" },
+        if created {
+            " (no record before: seeded from the containers first)"
+        } else {
+            ""
+        }
+    );
+    for c in changes {
+        let seeded = if c.get("seeded").and_then(|s| s.as_bool()).unwrap_or(false) {
+            " (seeded from the running containers)"
+        } else {
+            ""
+        };
+        match c.get("service").and_then(|s| s.as_str()) {
+            Some(s) => {
+                let _ = writeln!(out, "service {s}{seeded}");
+            }
+            None => {
+                let _ = writeln!(out, "project{seeded}");
+            }
+        }
+        for (mark, key) in [("+", "added"), ("-", "removed")] {
+            for entry in c
+                .get(key)
+                .and_then(|a| a.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[])
+            {
+                let item = entry.get("item").unwrap_or(&serde_json::Value::Null);
+                let elevated = entry
+                    .get("elevated")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(false);
+                let _ = writeln!(out, "  {mark} {}", baseline_item_line(item, elevated));
+            }
+        }
+        if c.get("repinned").and_then(|r| r.as_bool()).unwrap_or(false) {
+            out.push_str("  (the definition tenants' elevated items are held to moved)\n");
+        }
+    }
+    if let Some(h) = v.get("history") {
+        let _ = writeln!(out, "{}", baseline_history::history_line(h));
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2096,6 +2216,15 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("services").and_then(|s| s.as_object()),
     ) {
         format_baseline(&mut out, v, project_items, services);
+        return out;
+    }
+
+    // A baseline change: `changes` beside `changed`, which no other result has.
+    if let (Some(changes), Some(_)) = (
+        v.get("changes").and_then(|c| c.as_array()),
+        v.get("changed").and_then(|c| c.as_bool()),
+    ) {
+        format_baseline_change(&mut out, v, changes);
         return out;
     }
 
@@ -2574,6 +2703,72 @@ mod tests {
         let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
             "origin": "seed", "project_items": [], "services": {}});
         assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
+
+    #[test]
+    fn a_baseline_change_renders_what_was_added_and_removed() {
+        let v = serde_json::json!({
+            "node": "box4", "project": "myapp", "created": false, "changed": true,
+            "changes": [{
+                "node": "box4", "project": "myapp", "service": "web",
+                "added": [{"item": {"kind": "privileged"}, "elevated": true}],
+                "removed": [{"item": {"kind": "cap", "name": "NET_RAW\u{1b}[2J"},
+                             "elevated": false}],
+                "repinned": true
+            }]
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(
+            raw.starts_with("myapp on box4: baseline changed\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("service web\n  + privileged  (elevated)\n"),
+            "{raw}"
+        );
+        assert!(raw.contains("  - cap name=NET_RAW"), "{raw}");
+        assert!(raw.contains("moved"), "{raw}");
+        // The seed of a record the change created is listed as additions,
+        // marked, ahead of the change's own.
+        let seeded = serde_json::json!({
+            "node": "box4", "project": "myapp", "created": true, "changed": true,
+            "changes": [
+                {"node": "box4", "project": "myapp", "service": "web", "seeded": true,
+                 "added": [{"item": {"kind": "cap", "name": "NET_RAW"}, "elevated": false}],
+                 "removed": []},
+                {"node": "box4", "project": "myapp", "service": "web",
+                 "added": [{"item": {"kind": "privileged"}, "elevated": true}],
+                 "removed": []}
+            ]
+        });
+        let raw = format_table_value_raw(&seeded);
+        assert!(
+            raw.contains("service web (seeded from the running containers)\n  + cap name=NET_RAW"),
+            "{raw}"
+        );
+        assert!(raw.contains("service web\n  + privileged"), "{raw}");
+        assert!(!format_table_value(&v).contains('\u{1b}'));
+        let none = serde_json::json!({"node": "box4", "project": "myapp", "created": false,
+            "changed": false, "changes": []});
+        let with_history = |h: serde_json::Value| {
+            let mut v = v.clone();
+            v["history"] = h;
+            format_table_value_raw(&v)
+        };
+        assert!(
+            with_history(
+                serde_json::json!({"status": "committed", "path": "baseline/box4/myapp.json"})
+            )
+            .ends_with("history: committed to baseline/box4/myapp.json\n")
+        );
+        let pending = with_history(
+            serde_json::json!({"status": "pending", "kind": "unreachable", "reason": "git down"}),
+        );
+        assert!(
+            pending.contains("history: PENDING (unreachable): git down;"),
+            "{pending}"
+        );
+        assert!(format_table_value_raw(&none).contains("baseline unchanged"));
     }
 
     #[test]
@@ -4029,6 +4224,112 @@ mod tests {
         .expect("a ComposeResult")
     }
 
+    /// An admin `up` or `rebuild` copies each project it deployed to the
+    /// baseline history in the CLI's clone (the commit names the command and
+    /// the reason); other verbs and failed runs write none; a refused push is
+    /// a warning, not a failure.
+    #[tokio::test]
+    async fn compose_up_and_rebuild_copy_the_baseline_to_the_history() {
+        use crate::baseline_history::testing::{State, record_with, serve_record};
+        let s = State::new();
+        let cfg = s.cfg();
+        let inv = Inventory::from_str(
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
+             docker_root: /srv/apps\n    enabled: true\n",
+        )
+        .unwrap();
+        let h = hlctrl_core::priv_client::testing::FakeHelper::new();
+        let record = Arc::new(std::sync::Mutex::new(record_with(&["NET_RAW"])));
+        serve_record(&h, &record);
+        let results = [
+            compose_result("box4", "myapp", true),
+            compose_result("box4", "broken", false),
+        ];
+
+        for op in [ComposeOp::Pull, ComposeOp::Restart] {
+            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::Suppress).await;
+        }
+        assert!(
+            s.remote_file("baseline/box4/myapp.json").is_none(),
+            "only up and rebuild"
+        );
+
+        record_compose_runs(
+            &cfg,
+            &inv,
+            &h,
+            ComposeOp::Up,
+            &results,
+            Some("deploy"),
+            EntryMode::Suppress,
+        )
+        .await;
+        assert!(
+            s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("NET_RAW")
+        );
+        assert!(
+            s.remote_file("baseline/box4/broken.json").is_none(),
+            "a failed run writes none"
+        );
+        let msg = s.last_message();
+        assert!(
+            msg.contains("reason: deploy\ntool: hlctrl compose up\n"),
+            "{msg}"
+        );
+
+        // The record changed under a rebuild; the remote refuses: no panic,
+        // nothing committed.
+        *record.lock().unwrap() = record_with(&["NET_RAW", "SYS_NICE"]);
+        s.refuse_pushes();
+        record_compose_runs(
+            &cfg,
+            &inv,
+            &h,
+            ComposeOp::Rebuild,
+            &results,
+            None,
+            EntryMode::Suppress,
+        )
+        .await;
+        assert!(
+            !s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("SYS_NICE")
+        );
+    }
+
+    /// `state sync-baselines` takes `--node` or `--all-nodes`, not both, and
+    /// is not refused for want of a clone: it needs the inventory.
+    #[test]
+    fn state_sync_baselines_parses_its_targets() {
+        for args in [
+            &["hlctrl", "state", "sync-baselines"][..],
+            &["hlctrl", "state", "sync-baselines", "--all-nodes"],
+            &["hlctrl", "state", "sync-baselines", "--node", "box4"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            assert!(matches!(
+                cli.command,
+                Cmd::State {
+                    subcommand: StateCmd::SyncBaselines { .. }
+                }
+            ));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "hlctrl",
+                "state",
+                "sync-baselines",
+                "--node",
+                "a",
+                "--all-nodes"
+            ])
+            .is_err()
+        );
+    }
+
     #[tokio::test]
     async fn compose_runs_are_logged_once_per_success_and_only_with_a_reason() {
         let cfg = Config::with_state_root("/nonexistent");
@@ -4100,6 +4401,33 @@ mod tests {
                 &serde_json::json!({"logged": false, "reason": "suppressed"})
             );
         }
+    }
+
+    /// Building and parsing the command tree takes about 1 MiB of stack in a
+    /// debug build: clap's derive makes one function per enum whose frame grows
+    /// with its variants and arguments. Every test thread has 2 MiB, so this
+    /// holds the tree to 1.5 MiB. An overflow aborts the test binary, so a
+    /// failure here means "split the enum that grew", never "raise the stack".
+    #[test]
+    fn parsing_the_command_tree_fits_a_small_stack() {
+        use clap::{CommandFactory, FromArgMatches};
+        std::thread::Builder::new()
+            .stack_size(1536 * 1024)
+            .spawn(|| {
+                for args in [
+                    vec!["hlctrl", "compose", "pull", "myapp"],
+                    vec!["hlctrl", "file-remove", "--path", "x", "myapp"],
+                    vec!["hlctrl", "lock-status", "n"],
+                ] {
+                    let matches = Cli::command()
+                        .try_get_matches_from(args)
+                        .expect("the command tree builds and matches");
+                    Cli::from_arg_matches(&matches).expect("converts");
+                }
+            })
+            .expect("spawn")
+            .join()
+            .expect("no panic");
     }
 
     #[test]
@@ -4567,9 +4895,9 @@ mod tests {
             "loki:\n  url: gopher://loki\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let config = dir.path().join("config");
+            let config = dir.path().join("state");
             std::fs::create_dir_all(&config).unwrap();
-            let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+            let cfg = hlctrl_core::config::Config::with_state_root(&config);
             std::fs::write(cfg.server_config_path(), text).unwrap();
             let setup = || loki_setup(&cfg, |_| None, || Ok(None), |_| {});
 
@@ -4619,9 +4947,9 @@ mod tests {
 
         // A valid section: enabled.
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(&config).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         std::fs::write(
             cfg.server_config_path(),
             "default:\n  require_reason: true\nloki:\n  url: http://loki:3100\n",
@@ -4636,16 +4964,16 @@ mod tests {
         assert!(loki.is_some());
     }
 
-    /// `loki_setup` over a config clone holding `server_yaml` (`None`: no
+    /// `loki_setup` over a state clone holding `server_yaml` (`None`: no
     /// file), with `env` as the environment: the setup and the warnings.
     fn cli_loki(
         server_yaml: Option<&str>,
         env: &[(&str, &str)],
     ) -> (anyhow::Result<LokiSetup>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(&config).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         if let Some(text) = server_yaml {
             std::fs::write(cfg.server_config_path(), text).unwrap();
         }
@@ -4663,10 +4991,10 @@ mod tests {
         (r, warnings)
     }
 
-    /// The CLI reads `loki.url` from its config clone's server.yaml, and
+    /// The CLI reads `loki.url` from its state clone's server.yaml, and
     /// only that key; Loki stays optional.
     #[test]
-    fn loki_setup_reads_the_config_clone() {
+    fn loki_setup_reads_the_state_clone() {
         // The section enables Loki; every other key is the server's.
         let (r, w) = cli_loki(
             Some(
@@ -4706,23 +5034,20 @@ mod tests {
         assert!(w[0].contains("loki.url"), "{w:?}");
     }
 
-    /// A config clone that is absent leaves Loki disabled; a server.yaml
+    /// A state clone that is absent leaves Loki disabled; a server.yaml
     /// that cannot be read is an error of the setup, which `auto` turns into
     /// a warning and Loki disabled instead of failing a docker read.
     #[test]
     fn loki_setup_without_a_readable_file_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(
-            dir.path().join("state"),
-            dir.path().join("no-such-clone"),
-        );
+        let cfg = hlctrl_core::config::Config::with_state_root(dir.path().join("no-such-clone"));
         let r = loki_setup(&cfg, |_| None, || unreachable!("no section"), |_| {});
         assert!(matches!(r, Ok(LokiSetup::Disabled)));
 
         // server.yaml a directory: unreadable.
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(config.join("server.yaml")).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         let setup = || loki_setup(&cfg, |_| None, || unreachable!("no section"), |_| {});
         let err = format!("{:#}", setup().err().expect("unreadable"));
         assert!(err.contains("could not be read as a Loki setting"), "{err}");

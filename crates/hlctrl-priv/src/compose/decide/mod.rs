@@ -96,25 +96,12 @@ pub fn decide(
     let rest = findings.rest_entries();
     all.extend(match caller {
         Caller::Admin => admin::decide(rest),
-        Caller::Tenant(t) => tenant::decide(t, baseline, findings.images(), rest, fs),
+        Caller::Tenant(t) => tenant::decide(t, baseline, rest, fs),
     });
     all.sort_by_key(|(at, _, _)| *at);
 
     let mut reports: Vec<(HostPathReport, Option<Item>)> = Vec::new();
     for (_, j, verdict) in &all {
-        // The unverified-proxy note is reported only beside a refused mount
-        // of the same service: it says why that mount is no vetted proxy's.
-        if matches!(j.origin(), Origin::UnverifiedProxy) {
-            let refused_mount = all.iter().any(|(_, o, v)| {
-                v.is_err()
-                    && o.service == j.service
-                    && o.kind.is_mount()
-                    && !matches!(o.origin(), Origin::UnverifiedProxy)
-            });
-            if verdict.is_ok() || !refused_mount {
-                continue;
-            }
-        }
         if reports
             .iter()
             .any(|(r, _)| r.service == j.service && r.kind == j.kind && r.path == j.path)
@@ -174,7 +161,7 @@ pub fn decide(
 ///   reads);
 /// - `in_baseline`: `baseline` holds it ([`Baseline::admits`]);
 /// - `in_allowance`: a tenant's allowance field lifts it as the tenant
-///   decider would (its image pin included);
+///   decider would;
 /// - `in_shared`: `shared` (the request's `report_shared` fields, as a
 ///   tenant holding only them) would lift it the same way. Reported only:
 ///   nothing here admits anything;
@@ -215,8 +202,7 @@ pub fn report_items(
                     continue;
                 };
                 let service = j.service.as_deref();
-                let lifts =
-                    |t: &TenantRole| tenant::field_for(t, f.images(), j, rule, item, fs).is_some();
+                let lifts = |t: &TenantRole| tenant::field_for(t, j, rule, item, fs).is_some();
                 let tenant_strict =
                     matches!(caller, Caller::Tenant(_)) && tenant::strict_for_tenant(rule);
                 let status = if tenant_strict {
@@ -253,17 +239,6 @@ pub fn report_items(
         }
     }
     out
-}
-
-/// Whether a tenant's allowance names `item` itself for `service` (`None`:
-/// a project item): what lets a baseline elevated item outlive its
-/// definition pin (R2), since the owner then granted it knowingly.
-pub fn allowance_names(
-    t: &crate::proto::role::TenantRole,
-    service: Option<&str>,
-    item: &Item,
-) -> bool {
-    tenant::names(t, service, item)
 }
 
 /// The refusal of an entry a `Keep` finding stands on: the first one on its

@@ -19,16 +19,17 @@ command of its own. The design is in `docs/decisions/node-privileged-helper.md`.
 | `../flake.nix` | `packages.x86_64-linux.hlctrl-priv` (built from source with the toolchain in `rust-toolchain.toml`) and `nixosModules.hlctrl-priv`. |
 
 The per-node policy, the controller key and the Ansible inventory (with its settings in
-`group_vars/hlctrl_nodes.yml`) live at the root of the `homelab-ctrl-config` repo, which
-only the human admin writes: `nodes/<node>/policy.yaml`, `hlctrl_key.pub` and
-`ansible/inventory/` (`hlctrl config path` prints the CLI's clone of it).
-A node deployed with `hlctrl_priv_config_repo_url` reads its policy straight from a
-root-owned clone of `homelab-ctrl-config` (`ansible/hlctrl-priv/README.md`, Config repo mode).
+`group_vars/hlctrl_nodes.yml`) live at the root of the `homelab-state` repo: `nodes/<node>/policy.yaml`,
+`hlctrl_key.pub` and `ansible/inventory/` (`hlctrl state path` prints the CLI's clone of it).
+Only the human admin writes these files: the server and the CLI commit to the repo only under
+`changes/` and `baseline/` (a guard in their code), and the nodes hold read-only tokens.
+A node deployed with `hlctrl_priv_policy_repo_url` reads its policy straight from a
+root-owned clone of `homelab-state` (`ansible/hlctrl-priv/README.md`, Policy-repo mode).
 
-A NixOS node does not take `homelab-ctrl-config` as a flake input: the key is copied into the
+A NixOS node does not take `homelab-state` as a flake input: the key is copied into the
 host's configuration, and the helper reads the policy at run time from a root-owned clone of
-`homelab-ctrl-config` (`policyPath`, below), which the helper creates itself when the module
-is given `configRepoUrl`.
+`homelab-state` (`policyPath`, below), which the helper creates itself when the module
+is given `policyRepoUrl`.
 
 ## NixOS
 
@@ -62,7 +63,7 @@ not 0), and links `/root/.docker/config.json` to `registryAuthFile`, which is ne
 into the store.
 
 The policy comes from exactly one of `policyPath` and `policy`; the module asserts that exactly
-one is set. `configRepoUrl` and `configDir` extend `policyPath`:
+one is set. `policyRepoUrl` and `configDir` extend `policyPath`:
 
 - `policyPath`: an absolute path the helper reads at run time, set as
   `Environment=HLCTRL_POLICY_PATH=<path>` in `hlctrl-priv@.service` (the setting the Ansible
@@ -72,15 +73,15 @@ one is set. `configRepoUrl` and `configDir` extend `policyPath`:
   to `uid`. The helper refuses the policy otherwise. The module adds `git` to
   `environment.systemPackages`: the helper's `policy.sync` runs
   `/run/current-system/sw/bin/git` in that clone.
-- `configRepoUrl` (requires `policyPath`; optional `configDir`): an `https://`, `ssh://` or `file://` URL of the config
+- `policyRepoUrl` (requires `policyPath`; optional `configDir`): an `https://`, `ssh://` or `file://` URL of the `homelab-state`
   repo, set as `Environment=HLCTRL_CONFIG_URL=<url>`. With it the helper creates the clone
   itself on the first `policy.sync` (shallow, sparse to `nodes/<host>/`, root-owned, 0755), so
   the node needs no clone step: the operator provides the URL and the git credentials file
-  `/root/.config/git/credentials-hlctrl-config` (an agenix or sops-nix symlink is accepted).
+  `/root/.config/git/credentials-hlctrl-config` (an agenix or sops-nix symlink is accepted), which holds a read-only token for the repo.
   `configDir` (`HLCTRL_CONFIG_DIR`, default `/var/lib/hlctrl-config`) moves the clone;
   `policyPath` must then be `<configDir>/nodes/<host>/policy.yaml`, since the host is read
   from it; an assertion refuses any other `policyPath` at build time. An existing clone is
-  never touched.
+  never touched. Setting `configRepoUrl` fails evaluation with a message naming `policyRepoUrl`.
 - `policy`: the policy as a Nix attrset, rendered to `/etc/hlctrl/policy.yaml` (root-owned
   regular file, 0444, `peer_uid` set from `uid`) and validated with `hlctrl-priv
   check-policy` at build time, so an invalid policy fails the build.
@@ -109,11 +110,11 @@ in
     enable = true;
     uid = 950;
     allowedSourceRanges = [ "192.168.1.0/24" "100.64.0.0/10" ];
-    # A copy of hlctrl_key.pub from homelab-ctrl-config, committed beside the module.
+    # A copy of hlctrl_key.pub from homelab-state, committed beside the module.
     authorizedKeys = [ (lib.removeSuffix "\n" (builtins.readFile ./hlctrl-controller.pub)) ];
     policyPath = "/var/lib/hlctrl-config/nodes/${host}/policy.yaml";
-    # The helper clones the config repo itself on its first policy.sync.
-    configRepoUrl = "https://git.example.org/acme/homelab-ctrl-config.git";
+    # The helper clones the homelab-state repo itself on its first policy.sync.
+    policyRepoUrl = "https://git.example.org/acme/homelab-state.git";
     # Root's registry auth: an agenix secret holding the docker config.json, e.g.
     #   age.secrets.hlctrl-docker-config.file = ./secrets/hlctrl-docker-config.age;
     # registryAuthFile = config.age.secrets.hlctrl-docker-config.path;
@@ -154,7 +155,7 @@ was — and installs the user, keys, units, sshd drop-in (checked with
 ### Deploying with `deploy.yml`
 
 `ansible/deploy.yml` applies the role to the `hlctrl_nodes` group of the inventory in
-`homelab-ctrl-config` (`ansible/inventory/`). The settings are in its
+`homelab-state` (`ansible/inventory/`). The settings are in its
 `group_vars/hlctrl_nodes.yml`, for example:
 
 - `hlctrl_priv_version`: the pinned release `deploy.yml` installs (override with
@@ -168,7 +169,7 @@ was — and installs the user, keys, units, sshd drop-in (checked with
 - `hlctrl_priv_uid`: e.g. 950, the uid and gid of `hlctrl`, equal to `peer_uid` in each policy.
   The playbook refuses to run on a node where another account holds that number.
 - `hlctrl_priv_allowed_sources`: the controller's addresses, e.g. the LAN and `100.64.0.0/10`.
-- The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-ctrl-config`.
+- The keys from `hlctrl_key.pub` and the policy from `nodes/<node>/policy.yaml` in `homelab-state`.
 - Registry credentials, all optional (without them the download is anonymous and root's
   docker config is left alone): `hlctrl_deploy_registry_host` (e.g. `git.example.org`),
   and the user and a `read:package` token either as plain or vaulted values
@@ -182,8 +183,8 @@ was — and installs the user, keys, units, sshd drop-in (checked with
 From the repository root, preview first, then apply:
 
 ```bash
-ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
-ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
+ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
+ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 ```
 
 `--limit host-1` deploys one node.
@@ -208,7 +209,7 @@ restarted. The download is anonymous (public generic packages need no token) unl
 `/root/.config/hlctrl/registry-token` (mode 0600) exists, as it may for a registry that requires auth; it then supplies a bearer
 token. Neither the update block nor the token file is placed by the Ansible role: the policy
 text is the role's input, so the block can be part of it (or of the node's policy in the
-config repo), and the token file is placed by the operator. On NixOS the op starts the
+homelab-state repo), and the token file is placed by the operator. On NixOS the op starts the
 node's `nixos-upgrade.service`; the controller waits until the helper reports the version.
 Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
 

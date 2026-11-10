@@ -39,7 +39,7 @@ all-`directory` fleet is served none of them, and a btrfs-only one the
 listing, dataset create, destroy and destroy preflight, and snapshot list,
 create and destroy (§btrfs subvolumes). The
 fleet's capabilities are read from the inventory at startup and after every
-config-repo pull; a change sends `notifications/tools/list_changed` to every
+applied push to the state repo; a change sends `notifications/tools/list_changed` to every
 recorded grant session. In a mixed fleet a call naming a node that lacks the
 capability is `unsupported` (§Conventions, *Error model*). The table of which filesystem serves
 which capability is `docs/decisions/filesystem-capabilities.md`.
@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -257,7 +257,7 @@ and disagree resolve to `required`.
     operator's dry run reads the baseline without the tenant's definition
     pin, so an env var or a build on a service with an established elevated
     item asks nothing either); the response's `baseline` says what that did (`{"added": n, "created":
-    bool}`, or `{"error": <envelope>}`: the call itself succeeded and is not
+    bool, "changes": [...]}`, or `{"error": <envelope>}`: the call itself succeeded and is not
     failed by it). It is absent when nothing was asked. Declined or
     cancelled, nothing runs (`approval_declined`); a dry run that cannot
     render is the call's error (`validation_failed`). A write renders its
@@ -769,6 +769,14 @@ and disagree resolve to `required`.
     chain.
   - `git` — a git command outside the retryable changelog push path failed to
     spawn or exited non-zero.
+  - `write_refused` (+`path`, `reason`) — the write guard refused a commit the
+    server or the CLI was about to push to the state repo, before the commit
+    existed; nothing was pushed. `path` is the first changed path refused;
+    `reason` is `outside_allowlist` (the path is not strictly inside `changes/`
+    or `baseline/`), `not_regular_file` (a new entry that is not a plain
+    100644 file), `malformed_path` (absolute, or an empty, `.`, `..` or `.git`
+    component) or `malformed_diff` (a record the guard does not understand).
+    Retrying the same call fails the same way.
   - `config` — malformed or incomplete node/compose configuration (e.g. a compose
     file that fails to parse) —
     surfaced by the file tools and the compose tools.
@@ -930,8 +938,8 @@ and disagree resolve to `required`.
     admitted, `secrets_source`, its values scrubbed from every output)
     and a `network_mode: service:` chain that names no service or loops;
     everything else it is admitted. A grant token (tenant) is refused
-    `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
-    `socket_proxy_unverified` whatever its allowance holds, and every other
+    `symlink`, `remote_include`, `interpolated` and `not_regular_file`
+    whatever its allowance holds, and every other
     rule unless its allowance admits the item or the project's baseline (what
     an admin run recorded, or the running containers seeded, elevated items
     excepted) holds it; a writable mount over a file compose reads
@@ -993,16 +1001,15 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
-    `socket_proxy_write_not_allowed`, `socket_proxy_unverified`,
+    `socket_proxy_not_allowed`, `socket_proxy_write_not_allowed`,
     `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
     `other_project_network`, `unowned_network`, `stale_container`,
     `unjudged_key`, and the compose
     capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_unverified>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom>`,
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
-    network rules, `stale_container` and
-    `socket_proxy_unverified`)
+    network rules and `stale_container`)
     and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
     `snapshot_dir`, `symlink`, `redacted`,
     `docker_system`, `run_secrets`, `pseudo_fs`, `helper_integrity`, `abs_path`, `block_paths`,
@@ -1134,10 +1141,8 @@ Locate a service across nodes.
   started by compose, which carries no project label, `project` falls back to
   the same value as `service`.
 - `compose_path` is the container's own `com.docker.compose.project.config_files`
-  label, so every container of a project reports the same path. It names the
-  project's real files only: compose records the helper's image-pin override
-  (`homelab_compose`) in the label as its last entry, and the helper drops that
-  entry when it reads the label. Containers
+  label, so every container of a project reports the same path: the project's
+  real files, the only ones any run names. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`). `homelab_compose` takes no
@@ -1395,7 +1400,7 @@ Loki (container history across recreation, and the nodes' host journals).
   refused for a `docker` result (it carries none); `-o json` prints the
   tool's result body, `timestamps` included. A `truncated` result also prints
   a note on stderr naming the number of lines returned. The CLI reads Loki
-  as the server does (§Loki): `loki.url` from `server.yaml` in its config
+  as the server does (§Loki): `loki.url` from `server.yaml` in its state
   clone, the token from `LOKI_TOKEN`/`LOKI_TOKEN_FILE`; it needs no running
   server. On `--source auto` a Loki setting it cannot load is a warning on
   stderr and Loki disabled (§Loki); on `--source loki` it is an error.
@@ -1536,7 +1541,7 @@ relative under the first two (an absolute path or a `..` component is
     (`snapshot_dir`); a mutation of `**/docker/system/**`
     (`docker_system`); the helper's own files, and a directory above them,
     for a change (`helper_integrity`: its binary and install directory, the policy
-    file and directory, the config clone, `/var/lib/hlctrl-priv`, the packaged
+    file and directory, the policy clone, `/var/lib/hlctrl-priv`, the packaged
     units, socket, tmpfiles entry and sshd drop-in, `authorized_keys.d/hlctrl`,
     the helper's credentials; reads stay allowed but for the credentials, and
     the helper alone decides the set); the secret names and private-key content
@@ -1773,7 +1778,8 @@ its owner, group and mode.
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
   `baseline` is present after an approved compose-file edit (§Conventions,
-  *Content approval*). `standards` is present on an operator's edit of a
+  *Content approval*), with `history` (§`homelab_compose_baseline_set`,
+  *History*). `standards` is present on an operator's edit of a
   compose file while the standards are on (§Conventions, *Compose
   standards*); a grant's edit with an error finding is refused `denied`
   (rule `standards`).
@@ -1855,7 +1861,8 @@ Write a file in full, creating it if needed; or create a directory.
   out-of-scope items a trigger fires for, and a tenant's is refused
   `bind_denied` when the render refuses (§Conventions, *Content approval*;
   the same holds for `homelab_file_edit`). After an approved write the
-  response carries `baseline` (`{"added", "created"}` or `{"error"}`).
+  response carries `baseline` (`{"added", "created"}` or `{"error"}`) and
+  `history` (§`homelab_compose_baseline_set`, *History*).
 - The compose standards (§Conventions, *Compose standards*) judge the
   candidate: an operator's response carries `standards`, a grant with an
   error finding is refused `denied` (rule `standards`).
@@ -2391,7 +2398,7 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   (`self_target`) and an operator asked (*Self identity*).
 - **Returns:** the `homelab_file_write` body of the compose file (`node`,
   `path`, `diff`, `sha256`, `size`, `created`, `attrs`, `attr_warnings`,
-  `snapshot`, `warnings?`, `changelog`, `baseline?`, `standards?`: the
+  `snapshot`, `warnings?`, `changelog`, `baseline?`, `history?`, `standards?`: the
   edited file faces the compose standards as `homelab_file_edit`'s does)
   plus `service` (the
   compose service wired), `wiring` (`{"env_file": NAME}` or `{"file_var":
@@ -2425,7 +2432,8 @@ is on the write surface, and a read has no business being gated as a write
 just to *look* at whether an update is pending.
 
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
-  `false` — when true, also queries each non-pinned image's registry, costing
+  `false` — when true, also queries the registry of each image not referenced
+  by digest, costing
   one manifest lookup per unique image, two for a multi-platform index).
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
@@ -2446,7 +2454,8 @@ just to *look* at whether an update is pending.
 - **`registry`** — `{"state": ...}`, how the registry was asked about this
   container's image:
   - `not_checked` — `registry` was false.
-  - `pinned` — the image reference is pinned to a digest; nothing is asked.
+  - `pinned` — the container's image reference is a digest (a compose
+    file `standards:image_digest` refuses); nothing is asked.
   - `checked` — the registry answered; `registry_digest` is its config digest.
   - `check_failed` — the registry could not tell. Carries `kind` and
     `message` (the error with its causes). `kind` is one of `auth`
@@ -2950,7 +2959,7 @@ behave, and what each refusal means. The text is
   "expected"?, "source"?, "note"? }] }`. An operator sees every network; a
   grant only those that expect a value. A node that could not be read says
   so in the text. The CLI (`hlctrl usage`) adds the same part for the admin
-  when its configuration, config clone and inventory can be read.
+  when its configuration, state clone and inventory can be read.
 - **Errors:** `invalid_input` for an unknown section; the message names the
   valid slugs.
 - **CLI.** `hlctrl usage [--section <slug>]`: the same core function
@@ -3031,7 +3040,12 @@ is supplied (see their sections above).
   from the remote tip's `changes/` listing plus a high-entropy suffix, so
   concurrent writers never collide. A non-fast-forward rejection rebuilds the
   commit against the new tip and retries (entries are additive, so concurrent
-  adds always merge).
+  adds always merge). The commit passes the write guard
+  (`GitRepo::land_tool_commit`, the only way the server or the CLI writes to the
+  state repo): it may add a file under `changes/` and nothing else; a commit that
+  changes any other path of the repo is refused as `write_refused` and not pushed.
+  The push is never forced, and a commit a human pushed to the branch is built on,
+  never rewritten.
 
   **The local checkout is never modified** — not HEAD, not the index, not a
   working-tree file. A landed entry therefore lives on the remote and does not
@@ -3051,7 +3065,8 @@ is supplied (see their sections above).
   auto-fix fails to converge, and a **server-side pre-receive hook rejection**
   (distinct from a retryable non-fast-forward) — plus `unknown_node`, and `git`
   (the push failed other than by a pre-receive rejection, or lost the
-  non-fast-forward race on all 3 attempts).
+  non-fast-forward race on all 3 attempts), and `write_refused` (the write
+  guard refused the commit; not reached by a well-formed entry).
 - **CLI.** `hlctrl changelog add --summary S [--node N]… [--tag T]…
   [--issue N]… [--body B | --body-file FILE] [--date YYYY-MM-DD]`: the same
   `changelog_add` function and answer. It takes no `--reason`, as the tool
@@ -3284,12 +3299,17 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `volumes` `{name, mode}`, `binds` `{source, mode}`, `bind_classes`,
   `devices`, `gpu`, `cap_add`, `group_add`, `privileged`, `host_network`,
   `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
-  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
-  `secret_mounts`, `image`), each optional, plus `services`, the compose
+  `volume_drivers`, `network_drivers`, `annotations`, `oom`,
+  `secret_mounts`), each optional, plus `services`, the compose
   services the fields apply to (omitted: every service). Every value is
   validated by the helper's own types: no wildcard, at most 256 entries per
   list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
-  absolute path in normal form; anything else is `malformed_spec`. A
+  absolute path in normal form; anything else is `malformed_spec`, and so
+  is an `image` key, refused by name as a removed field (an allowance
+  applies to its services whatever image they run), and a `socket_proxy` key
+  (removed: no allowance admits the docker socket, which is root on the node;
+  a tenant has it only from the baseline an admin recorded, pinned to the
+  service's definition). A
   `compose` on a `path`, `dataset` or `global` rule is
   `allowance_target_mismatch`; `services` on a `container` rule (its service
   is its container's) is `allowance_services_on_container`; one that allows
@@ -3303,14 +3323,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   (§Configuration, *Per-operation policy*); a rule on another project adds
   nothing. Rules never merge and never widen each other: the helper judges
   each entry on its own, an item is admitted by one entry that applies to
-  its service and admits it, and an entry's `image` pin and
-  `secret_mounts` bind only that entry's own items. A pinned entry admits
-  its items only while the service runs that entry's image as written,
-  builds nothing and the image qualifies (else `capability:image_mismatch`
-  or `capability:image_unverified`); an unpinned entry's items hold for any
-  image. So two rules may name different `image`s for one service: the
-  service running one of them gets that rule's items, and the other rule's
-  pinned items are refused. `secret_mounts` widens only a bind its own
+  its service and admits it, whatever image the service runs.
+  `secret_mounts` widens only a bind its own
   rule's `binds` grants; on another rule, even one for the same services,
   it lifts no secret check. Identical entries are sent once; a call whose
   resolved entries exceed 256 is refused by the helper (`schema`).
@@ -3443,8 +3457,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `remove_rules` and add the rule again in the same patch) and adding a key
   only the patch sets as written, has its `compose` allowance unioned
   field by field into that rule's (lists keep each entry once, flags are
-  OR-ed, `socket_proxy` keeps the wider tier; a second, different `image` is
-  `patch_allowance_image_conflict`, `index` into `add_rules`) and its
+  OR-ed) and its
   `exec_privileged` OR-ed in, so a patch cannot remove an allowance item (to
   remove one, name the target in `remove_rules` and add the rule again); a
   rule whose `compose` names other `services` than the existing rule's is
@@ -3723,36 +3736,11 @@ the containers of the named services and of every service they depend on
 (compose starts those too); `restart` runs `--no-deps` and compares only the
 named services'.
 An operator session's (admin's) `start` and `restart` start the containers
-that exist, and an admin's run pins and pulls no image.
-For a tenant, for a service whose image qualifies it for something (a vetted
-socket proxy, or the image the grant's allowance pins) that the verb starts, those verbs
-first run `docker pull` of the tag the compose file names and pin the run to
-the digest that pull printed: the helper renders, judges and runs the project
-with an extra helper-owned `-f` override setting
-`image: <repository>@sha256:<digest>` for those services, so the container
-runs what the registry served for the tag. The services a verb starts are,
-with `services`, the named ones for `restart` and `compose.oneshot` (`--no-deps`) and the named ones
-plus every service they depend on for `up`, `rebuild` and `start`; without,
-every service. Such a service the verb does not start is pulled by nothing and
-judged as `compose.config` judges it. After an upstream tag moves, the
-pin names the new digest, so `start`/`restart` of that service (a
-whole-project one included) is `stale_container` until `up` recreates it.
-Compose records that override in the containers'
-`com.docker.compose.project.config_files` label; the helper drops it there as
-it reads the label (`compose_path`, project location), so the label names the
-project's real files only.
-A pull that fails is `helper` kind `command_failed` with `reason:
-image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
-`helper` kind `internal` with `reason: image_pull_digest` (+`image`). The
-pulls of one operation share one budget, the node policy's
-`compose.pull_budget_secs` (15 minutes when absent; 1 to 7200 seconds, else the
-policy fails to load), held under the project lock and not counted against
-a one-shot's `timeout`: a pull still running when it is spent is killed, and
-the operation is `helper` kind `limit_exceeded` with `limit:
-image_pull_budget_ms` (+`image`, and `max`, the budget in milliseconds). An
-image too large to pull within it is
-pulled first with `pull` (no budget); the helper's own pull then only checks
-the tag. Any of these refuses the operation before compose runs.
+that exist.
+No verb pulls an image of its own accord or pins one: every run renders and
+runs the project's own files, and a service runs the image its tag names on
+the node (`pull` first to take the newest). Nothing compares an image to a
+digest.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |
@@ -3973,10 +3961,14 @@ the tag. Any of these refuses the operation before compose runs.
   records in the baseline the items of the services it deploys; the approved
   items are then added on top (`compose.baseline_add`, which also covers a
   profiled service the run did not enable), and the success body carries
-  `baseline` (`{"added", "created"}` or `{"error"}`) when something was
-  asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
-  by the helper alone and never grows the baseline: it narrows it to what
-  the current render still holds.
+  `baseline` (`{"added", "created", "changes"}` or `{"error"}`; `changes` are
+  the structured changes `homelab_compose_baseline_set` returns) when
+  something was asked. An operator's `up` or `rebuild` then copies the
+  project's baseline record to the history in git and carries `history`
+  (§`homelab_compose_baseline_set`, *History*), whether or not anything was
+  asked. `stop`, `kill` and `pull` render nothing. A tenant's
+  run is judged by the helper alone and never changes the baseline: it reads
+  it as the ceiling it may work up to (`homelab_compose_baseline`).
 - **Compose standards.** While the standards are on, `up` and `rebuild`
   dry-run the project for the caller's role first (§Conventions, *Compose
   standards*; an operator's content approval reuses that render): a grant
@@ -4080,10 +4072,21 @@ the tag. Any of these refuses the operation before compose runs.
 
 ### `homelab_compose_baseline`
 
-Reads a compose project's baseline: the out-of-scope items the owner
-established, which a tenant may keep and which an operator is not asked about
-again (§Conventions, *Content approval*). Never writes.
+Reads a compose project's baseline: the **ceiling** the owner set for each
+service, the out-of-scope items (binds, networks, capabilities, devices, ...)
+a tenant may work up to and an operator is not asked about again
+(§Conventions, *Content approval*). Never writes.
 
+- **The ceiling.** A tenant's run reads it and never changes it: a tenant may
+  run with less than the ceiling (drop a bind, a capability, a device,
+  `privileged`) and put the item back in a later run without asking, and is
+  refused anything beyond it. An elevated item is admitted only while the
+  service's definition is the one recorded with it (see `definition_digest`),
+  so restoring it in the approved definition passes, and restoring it while
+  another definition field is changed is refused until that field is back.
+  Only an operator changes the ceiling: an `up` or `rebuild` records what it
+  deploys, an approval adds the approved items, and
+  `homelab_compose_baseline_set`, `_add` and `_remove` change it on purpose.
 - Arguments: `service` (a project, service or container name, resolved as for
   `homelab_secret_list`), `node?`.
 - The node's helper answers `compose.baseline` for the caller's role: the
@@ -4092,8 +4095,8 @@ again (§Conventions, *Content approval*). Never writes.
 - **Returns:** `{ "node", "project", "exists", "origin", "updated"?,
   "project_items", "services" }`. `exists: false` is a preview: no record yet,
   and the view is what seeding it from the project's running containers would
-  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`,
-  `seed` or `tenant_narrow`; `updated` is RFC 3339 UTC, absent for a preview.
+  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`
+  (an operator wrote it) or `seed`; `updated` is RFC 3339 UTC, absent for a preview.
   `project_items` are the project-level items (network and volume
   definitions, top-level keys, include and extends files); `services` maps
   each compose service to `{ "definition_digest"?, "built", "items": [{ "item",
@@ -4102,7 +4105,8 @@ again (§Conventions, *Content approval*). Never writes.
   reaches the host (a bind outside the node's roots included), and
   `definition_digest` present when the service holds an elevated item (it
   stays the tenant's only while the definition keeps that digest and the
-  service runs a registry image; an admin is not held to it).
+  service runs a registry image; an admin is not held to it). The `item` objects
+  are the names `homelab_compose_baseline_add` and `_remove` take.
 - **Secret scrub.** Every text the items carry (an unjudged key's value, a
   definition's options, a bind source) is scrubbed by the helper with the
   project's set, as `homelab_compose`'s output is; an unjudged key's value is
@@ -4114,13 +4118,147 @@ again (§Conventions, *Content approval*). Never writes.
 - Tier: base, read. Mode `never` (no approval). Op `compose.baseline`,
   grantable on a `project`, `root` or `node` target. Policy key
   `compose.baseline`, no reason required.
-- There is no tool that adds to a baseline: an operator grows it by running
-  the project or approving a change, and an item meant for a tenant belongs
-  in its grant's allowance.
 - **CLI.** `hlctrl compose-baseline <SERVICE> [--node <name>] [-o json]`, over
   the same `hlctrl_core::compose_baseline::baseline`, for the admin. The table
   prints the record's state, then the project items and each service's items
   (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
+
+### `homelab_compose_baseline_set`, `_add`, `_remove`
+
+An operator's own changes to a project's baseline (the ceiling of
+`homelab_compose_baseline`). Operators only: the ops are not grantable, a grant
+neither sees the tools nor can be given them (`forbidden_by_grant`), and the
+helper refuses a tenant role (`denied`, rule `admin_only`).
+
+- **`homelab_compose_baseline_set`**: the service's current rendered
+  definition becomes its ceiling, replacing its entry. The project is rendered
+  with every profile enabled and judged for the admin (the floor refuses what
+  no caller may run); the service's entry becomes the out-of-scope items that
+  render holds for it, with the definition digest when one is elevated, so a
+  tenant keeps an elevated item only while the service keeps today's
+  definition. Use it after changing a service the owner set up. Nothing is run.
+  Other services' entries and the project items stay.
+- **`homelab_compose_baseline_add`**: one item joins the ceiling.
+- **`homelab_compose_baseline_remove`**: one item leaves it, "we don't need
+  `allow-sudo` any more". The item must be exactly one the record holds
+  (`not_found` otherwise, also when the project has no record); nothing is
+  rendered or seeded. An entry left with no item is removed; one left with no
+  elevated item loses its definition digest.
+- Arguments: `service` (the project, service or container name that locates
+  the project, as for `homelab_compose_baseline`), `compose_service?` (the
+  compose service whose entry changes; default `service`; leave out for a
+  project item), `item` (`add` and `remove`: the item object exactly as
+  `homelab_compose_baseline` reports it, e.g. `{"kind": "cap", "name":
+  "SYS_ADMIN"}`; a member its kind does not take is `invalid_input`, not
+  dropped; a project item takes no `compose_service`, and one given with it is
+  `invalid_input`; the CLI refuses it alike), `node?`, `reason?`.
+- **Flow.** The helper op is first asked with `dry_run` for the changes it
+  would make. A change that would change nothing answers `changed: false` and
+  asks nothing. Otherwise the operator is asked **once**, and the summary
+  lists the items that would join the baseline (grouped per service, elevated
+  ones marked) and those that would leave it (and that the definition pin
+  moves; the items a created record is seeded with come first, marked
+  `[seeded from the running containers]`); a change that adds more items than one summary shows is refused
+  before the owner is asked, and nothing is written (`approval_unavailable`,
+  `too_many_items`: add them in smaller steps). Declined or cancelled, nothing is written
+  (`approval_declined`). Approved, the op runs and its changes are returned:
+  it is asked of the helper with the preview's `plan` (a digest of the
+  changes and of the records they leave) as `expect`, and the helper
+  recomputes it under the project's lock and writes only if it is the same, so
+  what is applied is what the owner was shown; a compose file or record that
+  changed in between is the helper's `conflict` (reason `changed`), nothing
+  is written, and the call is made again.
+  A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
+  `<project>/<service>`) is written when `reason` is given.
+- **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
+  "project", "service"?, "added": [{ "item", "elevated" }], "removed": [{
+  "item", "elevated" }], "repinned"?, "reason"? }], "changelog"?, "history"? }`.
+  One change per scope that differs: each service, and the project's own items
+  (`service` absent). `repinned` is true when the service's recorded
+  definition digest changed. `created` is true when the project had no
+  readable record: it was seeded from the running containers (no elevated
+  item) first, and the seed comes first among the changes, one entry per scope
+  with `seeded: true` and its items as `added`, ahead of the call's own.
+  `history` is absent when nothing changed; see **History** below.
+- **History** (operators and the CLI; a grant never reaches these tools). The
+  node's record stays authoritative for enforcement; the server also keeps a
+  copy in the state repo, `baseline/<node>/<project>.json`, one commit per
+  change, so how a ceiling came to be reads from `git log -p`. After a change
+  these tools made, and after an operator's approved `homelab_compose` `up` or
+  `rebuild`, `homelab_file_edit`, `homelab_file_write`, `homelab_secret_wire`
+  or `homelab_compose_run` that recorded items (their `baseline` is set), and
+  after any operator `up` or `rebuild` (which records the render it ran, with
+  or without a `baseline` field), the server reads the project's whole record
+  (`compose.baseline`), renders it as stable JSON (keys sorted, no
+  timestamps, one trailing newline) and commits it only when it differs from
+  what git holds. The commit message is `baseline(<node>/<project>):
+  <summary>` (`record created (N items)`, `+A -R items`, `record rewritten (no
+  item changed)`, `record removed`), the items that joined (`+`) and left
+  (`-`), then `reason: <the call's reason, or (none given)>` and `tool:
+  <the tool or hlctrl command>`. It is **best effort**: the change already
+  happened on the node, so a record that cannot be read, scrubbed, committed
+  or pushed (git unreachable, the remote's hook, a lost push race) never fails
+  the call. The result carries `history`: `{"status": "committed", "path",
+  "redacted"?}` (`redacted` counts values the controller masked, below),
+  `{"status": "unchanged"}` (git already holds the record), or `{"status":
+  "pending", "reason", "kind"}` (not in git yet; `kind` is the failure's error
+  code, as `unreachable`, `write_refused` or `schema` for the remote's
+  pre-receive hook). A pending history is committed by the next
+  **reconcile**: the server runs one in the background at start, after the
+  first pull and the node reconciles (it never delays or fails startup), and
+  `hlctrl state sync-baselines` runs one on demand. A tenant's own run
+  changes the node's record only by seeding it the first time; that copy
+  also waits for a reconcile. The file's path and the commit go through
+  `GitRepo::land_tool_commit` under the `baseline/` area alone (any other
+  path is `write_refused`), serialised behind one lock in the process; a
+  push of `baseline/` only is pulled by the webhook and never applied.
+  **No secret value reaches git.** The record is read through
+  `compose.baseline`, which the helper scrubs with the project's exact-match
+  secret set; the rendered text then passes `secret.scrub` once more (a scrub
+  that fails or is incomplete commits nothing: `pending`); and the free-form
+  values an item carries (an unjudged key's value, a network definition's
+  options) are masked as `<redacted>` when their key name or shape says
+  secret. The scrub is exact-match and best effort, as for every tool's
+  output.
+- **Errors:** `not_found` (a project or service the node does not define; an
+  item the record does not hold), `validation_failed` (a project that does
+  not render, `set` and `add`), `schema` (an item that does not fit its
+  scope), `invalid_input` (a malformed item or service name, or a
+  `compose_service` given with a project item), the approval's errors,
+  `locked`, the helper's `conflict` (reason `changed`: the compose files or
+  the record changed after the owner approved; nothing was written).
+- Tier: write, mode `always` (handler-gated: the tool asks once, from its
+  handler, with the changes in the summary). Ops `compose.baseline_set`,
+  `compose.baseline_add`, `compose.baseline_remove`, target `project`, not
+  grantable. The helper takes the project's EX lock.
+- **CLI.** `hlctrl compose-baseline-set <SERVICE> [--compose-service <name>]
+  [--node <name>] [--reason <text>]`, `hlctrl compose-baseline-add <SERVICE>
+  --item '<json>' [--compose-service <name>] [--node <name>] [--reason
+  <text>]` and `hlctrl compose-baseline-remove` (same arguments), over the same
+  `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
+  admin. The CLI asks nothing (the owner is at the terminal), makes the change
+  without the preview (so with no `expect`), and prints the tool's body
+  (`-o json`) or a table whose blocks list the items added (`+`) and removed
+  (`-`), the seed of a record it created first, marked. The
+  history is written through the CLI's own state clone with the same
+  `hlctrl_core::baseline_history::record`; an admin `hlctrl compose up` or
+  `rebuild` writes it the same way (a pending one is a warning on stderr).
+  `hlctrl state sync-baselines [--node <name> | --all-nodes]`
+  (`hlctrl_core::baseline_history::reconcile`) brings the whole history up to
+  date: it fetches the remote once, compares every project's record with that
+  tip, and takes the clone's write lock (which stalls the tools that read the
+  clone) only to commit a project that differs; for each enabled node with a
+  helper it commits every project's record that git lacks or holds
+  differently, **removes** the file of a project whose
+  node reports no record (`compose.baseline` answers `exists: false`; a
+  project the node does not define at all is kept), skips a node it cannot
+  reach with a warning and goes on, and prints a line per node and per project
+  that was not already in git (`-o json`: the report, `{"nodes": [{"node",
+  "status": "done", "projects": [{"project", "history"}]} | {"node", "status":
+  "skipped", "reason", "kind"}]}`). Exit status 1 when a node was skipped or a
+  project is still pending. It is CLI only, with no MCP tool: a maintenance
+  command for the workstation that owns the clone, like `hlctrl state sync`;
+  the server reconciles itself at start and after each change.
 
 ### `homelab_compose_standards`
 
@@ -4739,7 +4877,7 @@ node.
   that has a child mounted there, is `denied` with `rule: helper_integrity`
   for every caller when the property can change what is mounted there or who
   reaches it (`mountpoint`, `canmount`, `readonly`, `sharenfs`): those files
-  change only through the config repo and `helper.update`. A tuning property
+  change only through the state repo and `helper.update`. A tuning property
   (`compression`, `atime`, a quota, ...) is not refused, so it can be set on
   a ZFS-on-root pool.
 - An `always` tool (§Conventions, *Approval*: flagged `_meta["anthropic/requiresUserInteraction"]: true` where the client asks on the flag, gated by the server elsewhere): a native
@@ -5634,8 +5772,7 @@ node whose helper predates it is `unsupported_operation` until it is updated
   have is `not_found`.
 - **What runs.** Under the project's EX lock (held for the whole run), the
   helper runs the pre-check of what compose reads, renders the project as this
-  run renders it (for a tenant, with the image pins `up` makes, pulled first: see
-  `homelab_compose`), and judges it with the bind check and the compose capability
+  run renders it, and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
   the `violations`, and nothing runs. For a tenant whose allowance lacks
   `exec_privileged` (an admin is never judged; the node policy's
@@ -5689,7 +5826,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   the project's) new items a trigger fires for, and `exec_privileged` when
   the service's rendered items make it privileged (the judgement
   `homelab_docker_exec` meets, §Conventions *Approval*), in one request. After an
-  approved run with new items the body carries `baseline`. A grant is
+  approved run with new items the body carries `baseline` and `history`
+  (§`homelab_compose_baseline_set`, *History*). A grant is
   never asked. Tier: write. Policy key
   `compose.oneshot` (`require_reason` false by default for an operator; a
   grant always needs a `reason`), resolved for the resolved project after resolution.
@@ -5850,6 +5988,25 @@ lifecycle tool whose plan fires none runs unasked.
 **Grants.** The lifecycle ops that reach beyond one project
 (`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
 
+**Storage, per node filesystem.** Create, teardown and rename work on every
+filesystem the inventory supports. The node's inventory `filesystem` decides
+how a project's storage is made, removed and renamed, in one place
+(`lifecycle::storage::Storage`); everything else a lifecycle does is the same
+on every node. Each verb is an existing helper op, but for the rename of a
+subvolume or directory (`dir.rename`):
+
+| `filesystem` | storage | create | teardown (irreversible) | rename |
+| --- | --- | --- | --- | --- |
+| `zfs` | a dataset mounted at the project directory | `zfs.create`, a sanoid section | `zfs destroy -r`, its sanoid sections, its syncoid replica | `zfs.rename` of the dataset and its replica |
+| `btrfs` | a subvolume | `btrfs.subvolume_create` (with `.snapshots`), `file.attrs` | the destroy preflight again (`btrfs.destroy_preflight`, nothing removed if it finds a blocker), the compose files (`file.remove`), each `pre-` snapshot (`btrfs.snapshot_delete`, oldest first), the subvolume (`btrfs.subvolume_delete`): its snapshots go with it, nothing can be restored | `dir.rename`, the subvolume UUID checked after |
+| `directory` | a plain directory | `dir.create` | every file (`file.remove`), then every directory deepest first (`dir.remove`): no snapshot, nothing can be restored | `dir.rename` |
+
+Sanoid and the replica are ZFS's. On btrfs this tool configures no snapshot
+retention (snapper or btrbk, where used, are configured by hand), and a
+create says so in `warnings`; on a directory node there is no snapshot at all.
+The approval prompt's step lines name the backend and what cannot be
+undone.
+
 ### `homelab_project_route`
 
 Give a project its own reverse-proxy network on a node's traefik, or take
@@ -5893,15 +6050,17 @@ attached: `lifecycle_incomplete` with the cause `conflict`, reason
 
 ### `homelab_project_create`
 
-A new compose project on a ZFS node, in the homelab's layout. Ops
+A new compose project in the node's projects root, in the homelab's layout,
+on any node filesystem. Ops
 `project.create` and (with `preflight: true`) `project.create_preflight`;
 mode `dynamic`. Grantable on a root rule, or a project rule naming the new
 project; never on a node rule.
 
 **Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
 derives from the directory); `owner?`, `group?`, `mode?` (of the project
-directory, as `homelab_dataset_create`); `props?` (properties beyond the
-node's configured ones); `route?: {slug?}` (slug default the project's
+directory, as `homelab_dataset_create`, on every backend); `props?` (ZFS
+properties beyond the node's configured ones; `invalid_input` on a btrfs or
+directory node); `route?: {slug?}` (slug default the project's
 name, at most 16 characters); `scaffold?: {services: [{name, image,
 pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
 container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
@@ -5914,16 +6073,22 @@ true` mounts the static busybox of `busybox:musl` at `/probe` (an image
 mount, Docker Engine 28 or newer), for an argv healthcheck of an image
 without a shell or HTTP client (**standards**).
 
-The node needs exactly one projects root, mounted from a ZFS dataset
-(else `invalid_input`; a node without ZFS is `unsupported`). The node's
+The node needs exactly one projects root (else `invalid_input`); on ZFS it
+is the mountpoint of a dataset. On ZFS the node's
 `standards.nodes.<node>.datasets` give the properties (`props`) and the
 sanoid template (`sanoid_template`) of every create; they never ask.
 
-**Steps:** `dataset` (`<the root's dataset>/<project>`, its mountpoint
-inherited; skipped when it exists holding only what a create writes);
+**Steps:** the storage step, by the node's filesystem: `dataset` on ZFS
+(`<the root's dataset>/<project>`, its mountpoint inherited), then
 `sanoid` (a section `use_template = <sanoid_template>`; skipped without a
 template, a sanoid section in the node policy, or when a recursive
-ancestor covers it; on NixOS left for you as a nix-config edit); `env`
+ancestor covers it; on NixOS left for you as a nix-config edit);
+`subvolume` on btrfs (`btrfs.subvolume_create`, the node policy's
+`btrfs.subvolumes` must cover the projects root; then `file.attrs` for
+`owner`/`group`/`mode`); `directory` on a directory node (`dir.create`
+with them). The storage step is skipped when the project directory
+exists holding only what a create writes (`.env`, `secrets`,
+`compose.yaml`, `.snapshots`); `env`
 (`.env` holding `PROJECT_BASE_PATH=<project dir>`, through the file write
 path; another content is `denied`, rule `lifecycle:file_differs`);
 `secrets_dir` (`secret.dir_ensure`); with `route` the
@@ -5945,15 +6110,15 @@ written; a grant's render with a refusal fails the step.
 **Refused before anything runs:** a bad name, slug or scaffold
 (`invalid_input`), a scaffold service with neither `healthcheck` nor
 `no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); a node
-without ZFS (`unsupported`, with a hint); a directory that exists and is
-not the project's
-dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
-files (`lifecycle:dataset_not_empty`); a grant's `route`
+`props` on a btrfs or directory node (`invalid_input`); a directory that
+exists and is not the project's dataset (ZFS) or subvolume (btrfs), or is
+not a directory (`denied`, `lifecycle:project_exists`), or one holding
+other files (`lifecycle:dataset_not_empty`); a grant's `route`
 (`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
 run `homelab_project_route`) or a property it may not set.
 
-**Approval:** the owner is asked once, every step listed, when the dataset
-is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
+**Approval:** the owner is asked once, every step listed, when the ZFS
+dataset is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
 beyond a grant's is given (`dataset_props`), or a route is added
 (`rp_change`); an unrouted create with the configured properties runs
 unasked. **Left for you:** router rules and host labels, the services'
@@ -5980,37 +6145,68 @@ grantable.
 `EnvironmentFile=` name, systemd-networkd, cron, `/usr/local/{bin,sbin}`
 and `authorized_keys.d` lines naming the project directory:
 `host.ref_scan`), `sanoid_section` (sections at or under the dataset:
-`sanoid.get`), `foreign_attachment` (other projects' containers on its
+`sanoid.get`, ZFS), `foreign_attachment` (other projects' containers on its
 networks), `external_network_consumer` (other projects joining one of its
 networks as `external`, with file and line), `bind_into_project` (other
-projects binding a path under its directory), `named_volume`, and
+projects binding a path under its directory), `compose_reference` and
+`env_reference` (lines of other projects' compose and `.env` files naming
+the directory at a path boundary, with file and line; an `.env` line is
+shown by its key only, never its value), `named_volume`, and
 `policy_entry` (node policy entries naming the directory or dataset, in
-the config repo). Grants, `server.yaml` exceptions, kopia policies and
+the state repo). Grants, `server.yaml` exceptions, kopia policies and
 application allowlists are not checked (said in `warnings`).
 
 **Refused before anything runs, for every caller:** a destroy blocker the
 call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
-`data.blockers`): a hold not in `release_holds`, a clone, a mount or a
-holder that is not one of the project's own containers (those the
-`compose_down` step resolves); the traefik project
+`data.blockers`). On ZFS: a hold not in `release_holds`, a clone, a mount
+or a holder that is not one of the project's own containers (those the
+`compose_down` step resolves). On btrfs: `btrfs.destroy_preflight`'s
+blockers less those the teardown resolves itself (its `pre-` snapshots,
+its compose files, its own containers): a nested subvolume, a mount of it
+or beneath it, a holder outside the project, the default subvolume. On a
+directory node: a mount at or beneath it (`proc.mounts`), a symlink, a
+hard-linked file, a device, FIFO or socket, an entry the policy hides, more
+than 100000 entries (the file tools remove none of those: remove them by
+hand), and another project's container binding a path in it; the traefik
+project
 (`lifecycle:traefik_project`); this server's own project (`self_target`:
 use the CLI).
 
 **Steps:** `compose_down`; `own_networks` (each network labelled with the
 project still present, `docker.network_remove`); the
-`homelab_project_route` remove steps for its `net-rp-*` network when no
-other project joins it (the network its compose files join as `external`;
-when compose cannot render the project, read from the files as written,
-without includes or interpolation, plus any `net-rp-*` one of its
-containers is attached to now, and `warnings` names the render error;
-when the files cannot be read either, only the attached one, and
-`left_for_you` has an `rp_network` item for one it could not see);
-`destroy` (`zfs destroy -r` of the dataset, with
-its own preflight, lock session and NFS release); `sanoid` (every section
-at or under the dataset, removed after the destroy: a failed destroy
-leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
-on the node's `standards.nodes.<node>.replica` node, unless
-`keep_replica`). **Left for you:** every dependent, the named volumes
+`homelab_project_route` remove steps for every `net-rp-*` network of the
+project no other project joins, all taken out of traefik's compose file in
+one `edit` and one `up`, then each removed (`network_remove`, and
+`network_remove:<network>` for each one after the first); one another
+project joins is left for you (`rp_network`). Its networks are the ones its
+compose files join as `external` (when compose cannot render the project,
+read from the files as written, without includes or interpolation, plus any
+`net-rp-*` one of its containers is attached to now, and `warnings` names
+the render error; when the files cannot be read either, only the attached
+ones, and `left_for_you` has an `rp_network` item for one it could not
+see);
+`destroy`, by the node's filesystem: on ZFS `zfs destroy -r` of the
+dataset, with its own preflight, lock session and NFS release, then
+`sanoid` (every section at or under the dataset, removed after the
+destroy: a failed destroy leaves the data snapshotted) and
+`destroy_replica` (`<replica prefix>/<dataset>` on the node's
+`standards.nodes.<node>.replica` node, unless `keep_replica`); on btrfs
+the subvolume's delete preflight run again first (a holder, a mount or a
+snapshot that is not a `pre-` one that appeared since the plan fails the step
+with nothing removed), then its compose files removed (the helper refuses to
+delete a subvolume that still holds one), each `pre-` snapshot deleted
+(oldest first; only `pre-` snapshots are the teardown's), then the
+subvolume deleted, the helper re-checking every blocker under its lock. A
+failure after the preflight (a race, an I/O error) leaves the subvolume with
+what was removed so far named in the journal's `warnings` (the compose files
+and the snapshots, not restorable); the call cannot then be repeated (it plans
+from the compose files), so the warning points at `homelab_dataset_destroy`
+on the subvolume path for the rest;
+on a directory node, in one lock session over the project, every file
+removed (`file.remove`), then every directory deepest first and the
+project directory (`dir.remove`), the tree walked again first and the
+step failed, nothing removed, if it now holds what the plan would have
+refused. A directory that is gone is `skipped`. **Left for you:** every dependent, the named volumes
 (compose `down` keeps them), `systemctl disable` of referencing units,
 policy entries, kopia policies.
 
@@ -6021,32 +6217,46 @@ prints the preflight, then asks for `<node>/<project>` typed unless
 
 ### `homelab_project_rename`
 
-Move a dataset-backed project to a new directory and dataset name, with
-its replica. Ops `project.rename` and (with `preflight: true`)
+Move a project to a new directory name, on any node filesystem: on ZFS its
+dataset and replica are renamed with it. Ops `project.rename` and (with `preflight: true`)
 `project.rename_preflight`; mode `always`; not grantable.
 
 **Arguments:** `project`; `node`; `to` (the new directory and dataset
-leaf, `[a-z0-9][a-z0-9_-]*`); `preflight?`; `reason?`; `changelog?`.
+leaf, `[a-z0-9][a-z0-9_-]*`); `fix_references?` (`["all"]`, the default;
+`["none"]`; or dependent ids from the preflight, `["ref-3", "ref-5"]`; an
+id that is not a fixable dependent is `invalid_input`); `preflight?`;
+`reason?`; `changelog?`.
 
-**Plan:** the project's directory must be the mountpoint of its own
-dataset (else `unsupported`: rename it by hand); the helper's
+**Plan:** the new directory must not exist (`denied`, rule
+`lifecycle:exists`). On ZFS the project's directory must be the
+mountpoint of its own dataset (else `invalid_input`: rename it by hand); the helper's
 `zfs.rename_keys` must accept the rename (same pool, target absent, its
 mountpoint absent or empty, the dataset policy; the admin needs no
 `allow_datasets` entry). With a `standards.nodes.<node>.replica`, the
 replica `<prefix>/<dataset>` and the source must share a snapshot (the
 newest replica snapshot whose `guid` the source also has), else `denied`,
 rule `lifecycle:no_common_snapshot` (syncoid would send everything again);
-a replica that does not exist is not renamed. The traefik project and the
-server's own (`self_target`) are refused. It records the running services
-and `sharenfs`, and reports the dependents of the old path as teardown
-does.
+a replica that does not exist is not renamed. On btrfs or a directory
+node the project directory must be a first-level entry of its projects
+root, and a btrfs subvolume's UUID is recorded. The traefik project and
+the server's own (`self_target`) are refused. It records the running
+services and (ZFS) `sharenfs`, and reports the dependents of the old path
+as teardown does, plus the project's own compose and `.env` lines that
+name its directory by its absolute path (`compose_reference`,
+`env_reference`; the `PROJECT_BASE_PATH` line is the `env` step's).
 
 **Steps:** `stop` (compose `stop`, then `rm`; networks kept);
-`rename_source` (one `lock.session` over the rename keys: `zfs.unshare`
-and `nfsd.unlock_filesystem` when the dataset is shared, then
-`zfs.rename`; when it fails, the share and the services are put back,
-`stop` reads `compensated`, and `left_for_you` names the NFS unmount to do
-on each client); `rename_replica` (on the replica node; a failure leaves
+`rename_source`: on ZFS one `lock.session` over the rename keys,
+`zfs.unshare` and `nfsd.unlock_filesystem` when the dataset is shared, then
+`zfs.rename`; on btrfs or a directory node one `dir.rename`, which refuses
+while anything holds the directory (`conflict`, reason `held`,
+`data.holders`: a mount at or beneath it, a mount of it in a container's
+namespace, a process working in it), across filesystems
+(`cross_device`) and onto a name that exists. When it fails, the share
+(ZFS) and the services are put back, `stop` reads `compensated`, and
+`left_for_you` names the NFS unmount to do on each client (ZFS) or what
+to stop (`held`); `verify_uuid` (btrfs: the subvolume at the new path has
+the recorded UUID, the counterpart of the ZFS guid check); `rename_replica` (on the replica node; a failure leaves
 the exact `zfs rename` and warns that the next syncoid run sends
 everything); `verify_common` (the guid check again under the new names);
 `env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
@@ -6063,9 +6273,29 @@ set under the new one, its keys kept, then the old one removed: a set
 that fails fails the step with the old section intact and a
 `sanoid_section` item saying the new name has no snapshots configured; a
 remove that fails after it leaves the step done, its `not_removed` listing
-the old section, and a `sanoid_section` item naming it); `start` (`up` of
+the old section, and a `sanoid_section` item naming it; ZFS only);
+`fix_references` (when a selected reference exists: every file a selected
+`compose_reference` or `env_reference` names has each whole-path
+occurrence of the old directory replaced with the new one, through the
+file tools' validated write, compare-and-swapped on the content read, so a
+compose file faces the content gate and the standards as any write; a
+file that cannot be rewritten is left for you with why, and the step still
+completes; another project whose file changed is left a `compose_up`
+item, its containers still running with the old path); `start` (`up` of
 the services that ran); `rescan` (`host.ref_scan` of the old path: each
 line still naming it is left for you).
+
+**What `fix_references` rewrites, and what it never does.** It rewrites
+only lines of compose and `.env` files beneath a policy root: this
+project's and other projects' on the node. A host file outside every root
+(systemd units, the scripts they run, cron, `/usr/local/bin`,
+`authorized_keys.d`) is never rewritten: it stays in `left_for_you`
+(`host_reference`) with the replacement to make, then a `systemctl
+daemon-reload`. Node policy entries (`fs.allow_paths`, `fs.block_paths`,
+`allow_datasets`) are the config repo's and stay `policy_entry` items;
+sanoid sections are moved by the `sanoid` step (ZFS); a NixOS-managed unit
+is not fixable. Other files inside project directories (an application's
+own configuration naming the path) are not scanned.
 
 The compose `name:` and the project's own network names are not
 rewritten: with `name:` set nothing changes; without it the project name
@@ -6078,8 +6308,9 @@ every dependent the rename does not change itself (all but the sanoid
 sections it moves and the host references the rescan reports), and policy
 entries, grants and kopia policies naming the old path.
 
-**CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
-[--reason R] [--no-changelog]`.
+**CLI:** `hlctrl project-rename <project> --node N --to NEW
+[--fix-references all|none|ref-1,ref-2] [--preflight] [--reason R]
+[--no-changelog]`.
 
 ### `homelab_drift`
 
@@ -6135,7 +6366,7 @@ grant's changes are always recorded*).
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`: `server.yaml` in the config clone can
+  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -6143,13 +6374,13 @@ grant's changes are always recorded*).
   `snapshot.list`, `changelog.list`, `changelog.show`, `usage.read`) and the
   administration tools never consult the policy: a `server.yaml` entry for
   their keys is accepted and has no effect.
-- **`server.yaml`** (at the root of `homelab-ctrl-config`) is YAML (no
+- **`server.yaml`** (at the root of `homelab-state`) is YAML (no
   anchors, aliases or repeated map keys) with the mappings `default`, `ops` (keyed by op) and `projects`
   (keyed by project, each with `default` and `ops`), as resolved below, and
   the optional `loki` section (§Loki), validated with the rest of the file
   and following its reloads. It is
   the only server config file: no other name is read. It is read at startup and again after every
-  config-repo push whose file digest
+  applied push (one that changes a path other than `changes/` and `baseline/`) whose file digest
   (sha256) differs from the last successful load: the new file is parsed and
   validated first and only then swapped in, so an invalid file keeps the
   previous policy in force and fails again at every later push until it is
@@ -6210,19 +6441,19 @@ grant's changes are always recorded*).
   its own rules', without the spec naming them: the items most tenants need,
   such as the reverse proxy's network. Networks are what it is for; the
   other non-elevated kinds (volumes, binds, log drivers, a `cap_add` that is
-  not root-equivalent such as `NET_ADMIN`, `socket_proxy: read`) are accepted
+  not root-equivalent such as `NET_ADMIN`) are accepted
   the same way. Because it widens every grant at once, an elevated key
   refuses the whole file, judged by the helper's one definition (the items
   each key admits, `elevated`): `privileged`, `host_network`, any
   `host_namespaces`, `security_opt`, `devices` or `device_cgroup_rules`,
-  `socket_proxy: write`, a root-equivalent capability in `cap_add` (`ALL`,
+  a root-equivalent capability in `cap_add` (`ALL`,
   `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
   `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
   `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`), a
   bind or bind class of the docker socket, of a host directory (`/`, `/etc`,
   `/proc`, `/sys`, ...: `bind_classes` `gpu`, `host-metrics` and
   `docker-state` among them) or a writable one of a benign host path
-  (`/etc/localtime`, ...), and `secret_mounts` and `image`. The server does
+  (`/etc/localtime`, ...), and `secret_mounts`. The server does
   not know a node's roots, so a bind grant is judged only by what is elevated
   wherever they lie. An unknown key or a wildcard refuses it too. A node name the
   inventory does not have is logged at `warn` at each load and reload, not
@@ -6505,8 +6736,6 @@ The server-side surface is startup configuration only: there is no MCP tool or
 | variable | replaces |
 | --- | --- |
 | `HL_STATE_TOKEN_OP_REF` | `HL_STATE_TOKEN` / `_FILE` |
-| `HL_CONFIG_TOKEN_OP_REF` | `HL_CONFIG_TOKEN` / `_FILE` |
-| `HL_CONFIG_WEBHOOK_SECRET_OP_REF` | `HL_CONFIG_WEBHOOK_SECRET` / `_FILE` |
 | `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
 | `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
 
@@ -6585,7 +6814,7 @@ naming `loki.url` in `server.yaml`. No other tool reads Loki, and Loki being
 down or unreachable never stops the server or affects a docker read; a call
 that needs Loki then gets `unreachable` (`node` is `loki`).
 
-Loki's URL is a setting of `server.yaml` in the config repo, beside the
+Loki's URL is a setting of `server.yaml` in the state repo, beside the
 policy (§Per-operation policy); it holds nothing secret:
 
 ```yaml
@@ -6604,7 +6833,7 @@ loki:
   and the server validates the whole file; both apply the same `loki` rules.
 - **Reload.** The server rebuilds its Loki client from the `loki` section of
   every `server.yaml` it puts in force (startup, the last-good copy, and each
-  config-repo push that changes the file), with no restart: adding the
+  applied push that changes the file), with no restart: adding the
   section enables Loki, changing `url` moves it, removing the section
   disables it (each logged at `info`, naming the `host:port` only). A call
   uses the client in force when it started for its whole run. The new
@@ -6630,10 +6859,10 @@ loki:
   Alloy ships (`job`, `node`, `container`, `unit`, ...;
   `crates/hlctrl-core/src/loki.rs`, module doc).
 - **CLI.** `hlctrl logs` reads the `loki` key of `server.yaml` in its own
-  config clone (`LokiSection::load`, `crates/hlctrl-core/src/loki.rs`) and
+  state clone (`LokiSection::load`, `crates/hlctrl-core/src/loki.rs`) and
   ignores every other key: the server is the validator of the rest of the
   file, and a CLI from another revision still reads the key it needs. It
-  needs no running server. No config clone, no `server.yaml`, or no `loki`
+  needs no running server. No state clone, no `server.yaml`, or no `loki`
   section leaves Loki disabled. On `--source auto` any problem loading the
   setting (a file that cannot be read or is not YAML, an anchor, alias or
   repeated key anywhere in it, an invalid `loki` section, an unusable token)
@@ -6661,45 +6890,53 @@ startup and `hlctrl logs` prints one, both naming `loki.url` in
 token appears in an error. A value that is set but invalid (non-numeric or zero
 for the two numbers) stops startup.
 
-### Config repo and state repo
+### The state repo
 
-The server holds two clones (DESIGN.md §11): the **config repo**
-`homelab-ctrl-config` (`inventory/nodes.yaml`, `server.yaml`,
-`nodes/<host>/policy.yaml`), read-only — the server holds no credential that
-can write it — and applied on a push; and the **state repo** `homelab-state`
-(the changelog, `changes/`), which the changelog tools push to and which a push
-only pulls. Environment variables read once at startup
-(`crates/hlctrl-mcp/src/main.rs`, `main()`):
+The server holds one clone (DESIGN.md §11), of the **state repo**
+`homelab-state`. Its root holds the configuration the human admin writes by
+hand and the server never changes — `inventory/nodes.yaml`, `server.yaml` and
+`nodes/<host>/policy.yaml` — and the two directories the tools write:
+`changes/` (the changelog) and `baseline/` (the history of every compose
+project's baseline record, `baseline/<node>/<project>.json`, §`homelab_compose_baseline_set`
+*History*). The clone is read-write: the server pushes the changelog and the
+baseline history to it, and every commit it makes goes through the write guard
+(`GitRepo::land_tool_commit`), which refuses, as `write_refused`, a change to
+any path outside `changes/` and `baseline/`. Environment variables read once at
+startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
 
 | variable | default | meaning |
 | --- | --- | --- |
-| `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else `~/.local/share/hlctrl/homelab-ctrl-config` | Path of the config clone. Must differ from `HL_STATE_REPO` (startup error otherwise). |
-| `HL_CONFIG_URL` | none | Remote of the config repo, cloned at startup when the config clone is missing (the path does not exist or is an empty directory). Unset or blank: no clone, nothing is applied, and a missing clone is reported by `/healthz`. A failed clone stops the server. |
-| `HL_CONFIG_TOKEN` (or `_FILE`) | none | **Read-only** Gitea access token for the config repo: the HTTP credential of the bootstrap clone and every pull, passed through git's environment, never in argv, `.git/config` or the remote URL. Must not equal `HL_STATE_TOKEN` (startup error). Unset: git uses what the remote URL and the container provide. |
-| `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned and applied. |
-| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the state clone. |
-| `HL_STATE_URL` | none | Remote of the state repo, cloned at startup when the state clone is missing. Unset or blank: no clone, and the changelog is unavailable. A failed clone stops the server. |
-| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo: the HTTP credential of every git command the server runs on the state clone (the bootstrap clone, the pulls, the changelog push), passed as `HL_CONFIG_TOKEN` is. It can push, so it must not be authorized on the config repo. |
-| `HL_CHANGELOG_BRANCH` | `master` | Branch the state clone checks out and the changelog lands on. An empty value means the default `master`. |
-| `HL_CONFIG_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the config repo's Gitea push webhook (`POST /webhook/gitea`). Unset: config-repo pushes are refused. |
-| `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the state repo's Gitea push webhook (same route). Unset: state-repo pushes are refused. With neither secret set the route answers 503. |
-| `HL_CONFIG_WEBHOOK_REPO` | derived from `HL_CONFIG_URL` | `owner/name` of the config repo as Gitea reports it in the payload's `repository.full_name`; when unset, the last two path segments of `HL_CONFIG_URL` without `.git`. A secret set with no name to match is a startup error. |
-| `HL_STATE_WEBHOOK_REPO` | derived from `HL_STATE_URL` | As `HL_CONFIG_WEBHOOK_REPO`, for the state repo. Both hooks naming one repository is a startup error. |
-| `HL_STATE_WEBHOOK_BRANCH` | `master` | The pushed branch of the state repo the webhook pulls; the config repo's is `HL_CONFIG_BRANCH`. A push to any other branch is ignored. |
+| `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state`, else `~/.local/share/hlctrl/homelab-state` | Path of the clone. |
+| `HL_STATE_URL` | none | Remote of the state repo, cloned at startup when the clone is missing (the path does not exist or is an empty directory). Unset or blank: no clone, the server starts without the inventory, the node policies and the changelog, serves the last-good `server.yaml` (or the defaults), applies nothing, and `/healthz` reports the missing clone. A failed clone stops the server. |
+| `HL_STATE_TOKEN` (or `_FILE`) | none | Gitea access token for the state repo, **with write access to it**: the HTTP credential of every git command the server runs on the clone (the bootstrap clone, the pulls, the pushes of `changes/` and `baseline/` commits), passed through git's environment, never in argv, `.git/config` or the remote URL. Unset: git uses what the remote URL and the container provide. |
+| `HL_CHANGELOG_BRANCH` | `master` | The repo's one branch: the clone checks it out, the webhook acts on pushes to it, and the tools' commits land on it. An empty value means the default `master`. |
+| `HL_STATE_WEBHOOK_SECRET` (or `_FILE`) | none | HMAC secret of the repo's Gitea push webhook (`POST /webhook/gitea`). Unset: the route answers 503. |
+| `HL_STATE_WEBHOOK_REPO` | derived from `HL_STATE_URL` | `owner/name` of the repo as Gitea reports it in the payload's `repository.full_name`; when unset, the last two path segments of `HL_STATE_URL` without `.git`. A secret set with no name to match is a startup error. |
 
-**Webhook.** One route, `POST /webhook/gitea`, serves both repositories. The
+These variables are retired: setting one stops the server and `hlctrl`, the
+error naming its replacement:
+`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`, `HL_CONFIG_BRANCH`,
+`HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET`, `HL_CONFIG_WEBHOOK_REPO`
+(each also with the `_FILE` and `_OP_REF` suffixes it had) and
+`HL_STATE_WEBHOOK_BRANCH`. The replacements are `HL_STATE_REPO`,
+`HL_STATE_URL`, `HL_STATE_SYNC`, `HL_CHANGELOG_BRANCH`, `HL_STATE_TOKEN`,
+`HL_STATE_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_REPO` and `HL_CHANGELOG_BRANCH`.
+
+**Webhook.** One route, `POST /webhook/gitea`, serves the one repository. The
 payload's `repository.full_name` names the repository (compared
-ASCII-case-insensitively); the `X-Gitea-Signature` must verify under **that**
-repository's secret. Answers: `401` for a missing, non-hex or bad signature,
-one that verifies only under the other repository's secret, or a correctly
+ASCII-case-insensitively); the `X-Gitea-Signature` must verify under the
+secret. Answers: `401` for a missing, non-hex or bad signature, or a correctly
 signed delivery with no (or an empty) `X-Gitea-Delivery` header; `413` for a
 body over 64 KiB; `403` for a payload naming a
 repository that is not configured, or none; `503` when no secret is set; `200`
 (ignored) for a non-push event, another branch, an unparseable payload or a
 repeated delivery id (deliveries are deduplicated for 5 minutes); `200`
-(accepted) for a push to a configured repository's branch, which is then
-handled in the background: a config-repo push is applied (§Health,
-`last_apply`), a state-repo push only pulls the state clone (`last_state_pull`).
+(accepted) for a push to the repository's branch, which is then
+handled in the background: the server pulls the clone and diffs it. A push
+whose changed paths are all tool-owned (under `changes/` or `baseline/`: the
+server's and the CLI's own commits) is only pulled — no reload, no node
+contacted (§Health, `last_state_pull`), so a tool commit never triggers an
+apply. Any other push is applied (§Health, `last_apply`).
 The delivery id is not covered by the signature (the HMAC is over the body),
 so the de-duplication collapses Gitea's redeliveries and is not replay
 protection: a signed body sent again under a new id is accepted again. Either
@@ -7101,7 +7338,7 @@ closed, or that does not take the notification within 2 seconds, is dropped
 from the record. At most 16 sessions are recorded per grant: recording
 another drops the oldest. Extending a grant's expiry changes nothing the grant
 sees and sends nothing. Every recorded session of every grant is also sent the
-notification when a config-repo pull changes which storage capabilities
+notification when an applied push changes which storage capabilities
 (datasets, snapshots, sanoid, ...) the inventory's nodes offer, since that
 changes which dataset, snapshot and sanoid tools every caller sees.
 
@@ -7184,12 +7421,13 @@ run`. A row:
   then failed is an `allow`.
 - What the server does on its own is recorded under `principal_kind`
   `system` (`principal` `system`, no `grant_id`): `tool` `config/apply` for
-  each step of a config-repo webhook apply (the pull, the server-config and
+  each step of a webhook apply (the pull, the server-config and
   inventory checks that fail or reload, then each node action),
   `config/reconcile` for each step of the startup reconcile (its pull, the
   same checks, then each node it synced or failed on; a node found in sync
   leaves no row, and `delivery` is `startup`), `state/pull` for the pull
-  of the state clone (a state-repo push, or `startup`), and `helper/update`
+  of the clone for a push that changed only tool-owned paths (nothing is
+  applied), and `helper/update`
   for each node the startup helper update changed, failed on or could not
   reach (`op` `helper_update`, `target.type` `helper`; a node with nothing to
   update leaves no row, and `delivery` is `startup`). `op` is the step
@@ -7252,6 +7490,9 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
 | `homelab_compose_baseline` | `compose.baseline` | project | yes |
+| `homelab_compose_baseline_set` | `compose.baseline_set` | project | **no** (operators) |
+| `homelab_compose_baseline_add` | `compose.baseline_add` | project | **no** (operators) |
+| `homelab_compose_baseline_remove` | `compose.baseline_remove` | project | **no** (operators) |
 | `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
@@ -7313,9 +7554,8 @@ startup error. Values are trimmed. The file must be a regular file of at most
 64 KiB (a directory, FIFO, device or larger file is a startup error); the same
 rule applies to the `_FILE` form of `HOMELAB_MCP_TOKEN`,
 `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN`, `HOMELAB_MCP_GITEA_TOKEN` (the
-infra-issue Gitea token), `HL_CONFIG_WEBHOOK_SECRET`,
-`HL_STATE_WEBHOOK_SECRET`, `HL_CONFIG_TOKEN` and `HL_STATE_TOKEN` (the repos'
-Gitea access tokens; DESIGN.md §11).
+infra-issue Gitea token), `HL_STATE_WEBHOOK_SECRET` and `HL_STATE_TOKEN` (the
+repo's Gitea access token; DESIGN.md §11).
 
 | variable | required | meaning |
 | --- | --- | --- |
@@ -7407,18 +7647,19 @@ the status code. Any other method gets axum's 405. Body:
  "version": "X.Y.Z",           // env!("CARGO_PKG_VERSION")
  "sha": "abc1234"|null,        // HLCTRL_MCP_GIT_SHA
  "checks": {"state_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
-            "config_repo": "ok"|"missing"|"not_a_git_repo"|"unreadable",
             "secret_backend": "configured"|"absent",
             "server_config": "file"|"last_good"|"defaults"},
- "last_apply": {...}|null,      // last config apply, or the startup reconcile
- "last_state_pull": {...}|null} // last pull of the state clone
+ "last_apply": {...}|null,      // last apply of a configuration push, or the startup reconcile
+ "last_state_pull": {...}|null} // last pull of a push that changed only tool-owned paths
 ```
 
 - **`last_state_pull`** has the shape of `last_apply` below, with one `pull`
-  action: the most recent pull of the state clone, by a state-repo push or at
-  startup (delivery `startup`), or `null` before the first. It applies nothing
+  action: the most recent pull of a push whose changed paths were all
+  tool-owned (`changes/`, `baseline/`: the server's and the CLI's own
+  commits), or `null` before the first. It reloads nothing, contacts no node
   and never changes `status`.
-- **`last_apply`** is the outcome of the most recent config-repo apply or of the
+- **`last_apply`** is the outcome of the most recent apply of a push that
+  changed any other path (the configuration), or of the
   startup reconcile, whichever ended last, or `null` before the first
   (`crates/hlctrl-mcp/src/propagate.rs`, `ApplyReport`):
 
@@ -7442,7 +7683,7 @@ the status code. Any other method gets axum's 405. Body:
   phase, or in the startup reconcile (a failed pull keeps the earlier set). A
   node failure with `unknown_node`, `no_policy_file` or `invalid_input` is not
   retried: only a push changes it. A push touching no node's directory
-  contacts only the retry set. A config clone that is absent, or a pull that
+  contacts only the retry set. A state clone that is absent, or a pull that
   fails, applies nothing: the apply ends at its failed `pull` step. When the pull succeeded but its diff failed (a
   failed `diff` step), every helper node is compared and synced where it
   differs. The startup reconcile (delivery `startup`) is the pull and the two
@@ -7479,7 +7720,7 @@ the status code. Any other method gets axum's 405. Body:
     names no inventory node; failed), `node_removed` (a host no longer in the
     inventory whose directory is gone or that only the retry set named;
     skipped), `no_helper` / `disabled` (skipped), `no_policy_file` (a helper
-    node with no policy file in the config repo), `invalid_input` (an
+    node with no policy file in the state repo), `invalid_input` (an
     inventory node name that cannot be a directory under `nodes`),
     `io` (its policy file cannot be read), `digest_mismatch` (the node still
     differs after its sync), `internal` (the node's sync task failed);
@@ -7502,8 +7743,8 @@ the status code. Any other method gets axum's 405. Body:
   CI builds a PR merged onto master before that merge commit exists, so a tree,
   not a commit, names the build). Unset, empty, and the Dockerfile's `unknown`
   default all serialize as `null`.
-- **`checks.state_repo`** and **`checks.config_repo`** are evaluated per
-  request against `HL_STATE_REPO` and `HL_CONFIG_REPO` — a
+- **`checks.state_repo`** is evaluated per
+  request against `HL_STATE_REPO` — a
   filesystem stat only, no subprocess — as `missing` (not a directory),
   `not_a_git_repo` (no `.git`), `unreadable` (a stat failed for any reason
   other than absence, e.g. permission denied or a stale mount), or `ok`. The
@@ -7512,7 +7753,7 @@ the status code. Any other method gets axum's 405. Body:
   `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN` (or `_FILE`) is set. `absent` is
   informational only — running without a secret backend is a legitimate
   configuration and does not affect `status`.
-- **`status`** is `degraded` iff `state_repo != ok`, `config_repo != ok` or
+- **`status`** is `degraded` iff `state_repo != ok` or
   `server_config` is `last_good`.
 - The image's Docker `HEALTHCHECK` probes this route at
   `http://127.0.0.1:8080/healthz`; a deployment that changes `MCP_BIND`'s port

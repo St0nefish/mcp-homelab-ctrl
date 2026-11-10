@@ -15,3 +15,11 @@
 /.vm_ssh_keys/
 
 # (auto-merge identity verification via ci-bot bot — 2026-06-06)
+
+# Core dumps (a crashing test binary can leave one in the working directory)
+/core
+/core.*
+/vgcore.*
+/crates/*/core
+/crates/*/core.*
+/crates/*/vgcore.*

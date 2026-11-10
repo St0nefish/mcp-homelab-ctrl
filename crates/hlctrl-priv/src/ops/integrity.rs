@@ -4,7 +4,7 @@
 //! The helper runs as root and is the only thing that can change a node, so
 //! the files that decide what it is and what it may do are not the file
 //! tools' to change, however a change was approved. They move through the
-//! channels built for them: the policy through the config repo
+//! channels built for them: the policy through the homelab-state repo
 //! (`policy.sync`), the binary through `helper.update`, and the packaging
 //! files through the node's own provisioning.
 //!
@@ -22,7 +22,7 @@
 //!   leaves untouched.
 //! - A read stays an admin's to make (the policy, the units and the state are
 //!   readable); a tenant's is refused ([`crate::floor::refuses`]). A
-//!   credential the helper holds (the registry token, the config repo's git
+//!   credential the helper holds (the registry token, the policy repo's git
 //!   credentials) is write-only for an admin as well, as a secret by name.
 //!
 //! Names are compared case-insensitively, as every floor name is: over-

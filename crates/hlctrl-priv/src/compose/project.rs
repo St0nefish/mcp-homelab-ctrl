@@ -26,9 +26,7 @@
 //!   `com.docker.compose.project` (a valid `ProjectName`) and
 //!   `…project.working_dir` naming a directory beneath a projects root, at
 //!   any depth. Its
-//!   `…project.config_files`, when set, are used in label order (without a
-//!   pinned run's trailing override entry, which `docker::parse::ps` drops:
-//!   [`crate::compose::ends_in_pin_override`]); each must be
+//!   `…project.config_files`, when set, are used in label order; each must be
 //!   a `.yml`/`.yaml` regular file inside the directory, reached without a
 //!   symlink, and not `.env`-named. A label that fails any check names no
 //!   project; a `not_found` for its project name says why ([`LabelReject`]).

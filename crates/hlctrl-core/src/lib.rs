@@ -20,6 +20,7 @@ pub mod test_nodes;
 
 // Wave 3 — feature modules
 pub mod approval_gate;
+pub mod baseline_history;
 pub mod caller;
 pub mod changelog;
 pub mod compose_baseline;

@@ -204,7 +204,7 @@ fn an_unusable_bootstrap_configuration_is_reported_only_when_a_clone_is_missing(
 #[test]
 fn the_bootstrap_environment_is_parsed_strictly() {
     let policy = "/var/lib/hlctrl-config/nodes/node1/policy.yaml";
-    let url = OsStr::new("https://git.example.test/example-org/homelab-ctrl-config.git");
+    let url = OsStr::new("https://git.example.test/example-org/homelab-state.git");
     let parse = |dir: Option<&str>, url: &OsStr, policy: &str| {
         Bootstrap::from_env(dir.map(OsStr::new), Some(url), policy).unwrap()
     };
@@ -299,7 +299,7 @@ fn a_staging_clone_an_interrupted_bootstrap_left_is_finished() {
 
 #[test]
 fn the_host_is_taken_only_from_a_policy_yaml_name() {
-    let url = OsStr::new("https://git.example.test/example-org/homelab-ctrl-config.git");
+    let url = OsStr::new("https://git.example.test/example-org/homelab-state.git");
     let policy = "/var/lib/hlctrl-config/nodes/node1/policy.yaml";
     let b = Bootstrap::from_env(None, Some(url), policy)
         .unwrap()

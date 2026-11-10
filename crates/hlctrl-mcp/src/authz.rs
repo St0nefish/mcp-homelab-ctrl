@@ -131,6 +131,13 @@ pub(crate) struct Authorized<T> {
     caller: CallerRole,
 }
 
+impl Authorized<Project> {
+    /// The project this witness authorizes an action on.
+    pub(crate) fn project(&self) -> &hlctrl_core::types::ServiceMatch {
+        &self.subject.0
+    }
+}
+
 impl<T> Authorized<T> {
     /// The op this witness authorizes.
     pub(crate) fn op(&self) -> &'static str {
@@ -3604,7 +3611,7 @@ impl GatedLoki {
 /// the policy, one store after the other.
 ///
 /// The token is read once at startup and kept here; a change to it (or to
-/// its file) takes a restart. The URL follows the config repo.
+/// its file) takes a restart. The URL follows the state repo.
 #[derive(Clone)]
 pub(crate) struct LiveLoki {
     state: Arc<std::sync::RwLock<LiveState>>,

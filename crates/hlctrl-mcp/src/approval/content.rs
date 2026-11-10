@@ -56,6 +56,10 @@ use crate::principal::Principal;
 /// the call succeeded.
 #[derive(Debug, Clone)]
 pub struct Approved {
+    /// The inventory node, and the tool that asked, for the baseline
+    /// history's commit.
+    pub node: String,
+    pub tool: &'static str,
     pub host: String,
     pub user: String,
     pub project: ProjectName,
@@ -95,6 +99,8 @@ impl<'a> WriteJudge<'a> {
         let items = std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()));
         let project = resolved.project.clone()?;
         (!items.is_empty()).then(|| Approved {
+            node: resolved.node.clone(),
+            tool: self.tool,
             host: resolved.host.clone(),
             user: resolved.user.clone(),
             project,
@@ -391,6 +397,8 @@ impl crate::HomelabServer {
             .approve_render(principal, tool, op, target, &check, dir.as_deref(), reasons)
             .await?;
         Ok((!items.is_empty()).then(|| Approved {
+            node: m.node.clone(),
+            tool,
             host: entry.ssh_host.clone(),
             user,
             project,
@@ -461,35 +469,62 @@ impl crate::HomelabServer {
     }
 
     /// Record `approved` in its project's baseline (`compose.baseline_add`):
-    /// the response's `baseline` value, `{added, created}` or `{error}`
+    /// the response's `baseline` value, `{added, created, changes}` (the
+    /// structured `BaselineChange`s the helper reported) or `{error}`
     /// (the call itself already succeeded and is not failed by it); `None`
     /// when nothing was approved.
     /// Only the items the approval showed in full are recorded
-    /// ([`super::approved_items`]); the rest ask again.
-    pub(crate) async fn record_approved(&self, approved: Option<Approved>) -> Option<Value> {
+    /// ([`super::approved_items`]); the rest ask again. Whatever the record
+    /// came to, it is then copied to the baseline history in git (`history`,
+    /// best effort, see [`HomelabServer::baseline_history`]); `reason` is
+    /// the call's, for the commit.
+    pub(crate) async fn record_approved(
+        &self,
+        approved: Option<Approved>,
+        reason: Option<&str>,
+    ) -> Option<Recorded> {
         let mut a = approved?;
         a.items = super::approved_items(std::mem::take(&mut a.items));
         if a.items.is_empty() {
             return None;
         }
-        Some(
-            match hlctrl_core::compose_baseline::add(
-                self.runner.as_ref(),
-                &a.host,
-                &a.user,
-                &a.project,
-                &a.items,
-            )
-            .await
-            {
-                Ok(r) => json!({"added": r.added, "created": r.created}),
-                Err(e) => {
-                    tracing::warn!(project = %a.project.as_str(), error = %e,
-                        "approved items were not recorded in the baseline");
-                    json!({"error": hlctrl_core::error::envelope(&e)})
-                }
-            },
+        let baseline = match hlctrl_core::compose_baseline::add(
+            self.runner.as_ref(),
+            &a.host,
+            &a.user,
+            &a.project,
+            &a.items,
         )
+        .await
+        {
+            Ok(r) => {
+                json!({"added": r.added, "created": r.created, "changes": r.changes})
+            }
+            Err(e) => {
+                tracing::warn!(project = %a.project.as_str(), error = %e,
+                    "approved items were not recorded in the baseline");
+                json!({"error": hlctrl_core::error::envelope(&e)})
+            }
+        };
+        let history = self
+            .baseline_history(&a.node, &a.host, &a.project, a.tool, reason)
+            .await;
+        Some(Recorded { baseline, history })
+    }
+}
+
+/// What recording an approval produced: the response's `baseline` value and
+/// its `history` value.
+pub(crate) struct Recorded {
+    pub baseline: Value,
+    pub history: Value,
+}
+
+impl Recorded {
+    /// Set `baseline` and `history` on a tool's result.
+    pub(crate) fn attach(self, body: &mut Value) {
+        body["baseline"] = self.baseline;
+        body["history"] = self.history;
     }
 }
 

@@ -87,9 +87,10 @@ pub enum Item {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         value: Option<String>,
     },
-    /// The docker socket mounted by a recognized socket proxy that forwards
-    /// writes (or whose tier cannot be read).
-    SocketProxy { repo: String, tier: ProxyTier },
+    /// The docker socket mounted by a socket proxy (any image), with the
+    /// tier its definition configures. Root-equivalent at either tier: the
+    /// helper does not vouch that the image honours its configuration.
+    SocketProxy { tier: ProxyTier },
     /// A rendered service key the judge does not know: its path (with the
     /// refused value after a `:`, as reported), and its value.
     UnknownKey { path: String, value: String },
@@ -151,7 +152,7 @@ impl Item {
                 f(key);
                 opt(value, &mut f);
             }
-            Item::SocketProxy { repo, .. } => f(repo),
+            Item::SocketProxy { .. } => {}
             Item::UnknownKey { path, value } | Item::TopLevel { path, value } => {
                 f(path);
                 f(value);
@@ -398,7 +399,7 @@ pub fn elevated(item: &Item, service: &BTreeSet<Item>, roots: &HostRoots) -> boo
             !roots.contain(&p)
                 || (*rw && crate::floor::refusing_rules(&p).contains(&FloorRule::DockerSystem))
         }
-        Item::SocketProxy { tier, .. } => *tier == ProxyTier::Write,
+        Item::SocketProxy { .. } => true,
         Item::VolumeDef { fs_type, .. } => fs_type
             .as_deref()
             .is_some_and(|t| !PLAIN_VOLUME_TYPES.contains(&t)),
@@ -438,18 +439,14 @@ fn benign_read_only(path: &NormPath) -> bool {
 /// `shared` section, which widens every tenant at once, refuses. The server
 /// does not know a node's roots, so a bind grant is judged with
 /// [`HostRoots::anywhere`]; the network capabilities with the allowance's
-/// own `host_network`. Two keys are refused though they admit no item of
-/// their own: `secret_mounts`, which lifts the secret checks off the binds
-/// it is granted with, and `image`, which pins one image for every service
-/// it applies to. `None`: none.
+/// own `host_network`. One key is refused though it admits no item of its
+/// own: `secret_mounts`, which lifts the secret checks off the binds it is
+/// granted with. `None`: none.
 pub fn elevated_allowance(f: &crate::proto::role::AllowanceFields) -> Option<String> {
     use crate::policy::classes::BindClass;
     use crate::proto::role::BindClassName;
     if f.secret_mounts {
         return Some("secret_mounts".into());
-    }
-    if f.image.is_some() {
-        return Some("image".into());
     }
     let mut items: Vec<(String, Item)> = Vec::new();
     if f.privileged {
@@ -501,22 +498,6 @@ pub fn elevated_allowance(f: &crate::proto::role::AllowanceFields) -> Option<Str
             format!("cap_add {}", c.as_str()),
             Item::Cap {
                 name: c.as_str().into(),
-            },
-        ));
-    }
-    if f.socket_proxy != ProxyTier::None {
-        items.push((
-            format!(
-                "socket_proxy: {}",
-                if f.socket_proxy == ProxyTier::Write {
-                    "write"
-                } else {
-                    "read"
-                }
-            ),
-            Item::SocketProxy {
-                repo: String::new(),
-                tier: f.socket_proxy,
             },
         ));
     }
@@ -662,7 +643,7 @@ pub fn validate(service: Option<&str>, item: &Item) -> Result<(), String> {
             text("key", key)?;
             opt("value", value)
         }
-        Item::SocketProxy { repo, .. } => text("repo", repo),
+        Item::SocketProxy { .. } => Ok(()),
         Item::UnknownKey { path: p, value } | Item::TopLevel { path: p, value } => {
             text("path", p)?;
             text("value", value)?;
@@ -901,17 +882,16 @@ mod tests {
             ),
             (
                 Item::SocketProxy {
-                    repo: s("tecnativa/docker-socket-proxy"),
                     tier: ProxyTier::Write,
                 },
                 true,
             ),
+            // The docker socket, whatever the tier its definition asks for.
             (
                 Item::SocketProxy {
-                    repo: s("tecnativa/docker-socket-proxy"),
                     tier: ProxyTier::Read,
                 },
-                false,
+                true,
             ),
             (
                 Item::Include {
@@ -1007,7 +987,6 @@ mod tests {
                 serde_json::json!({"binds": [{"source": "/etc/localtime", "mode": "ro"}]}),
                 None,
             ),
-            (serde_json::json!({"socket_proxy": "read"}), None),
             (serde_json::json!({"bind_classes": ["host_logs"]}), None),
             (
                 serde_json::json!({"cap_add": ["MKNOD"]}),
@@ -1028,10 +1007,6 @@ mod tests {
             (
                 serde_json::json!({"bind_classes": ["host_metrics"]}),
                 Some("bind_classes host-metrics"),
-            ),
-            (
-                serde_json::json!({"socket_proxy": "write"}),
-                Some("socket_proxy: write"),
             ),
             (
                 serde_json::json!({"secret_mounts": true}),

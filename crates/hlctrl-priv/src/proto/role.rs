@@ -166,8 +166,8 @@ impl From<ProjectSet> for Vec<ProjectName> {
 /// matches it.
 ///
 /// Entries are judged independently: an item is admitted by one entry that
-/// applies to the service and admits it, and an entry's flags (`image`,
-/// `secret_mounts`) bind only that entry's own items. Two entries may name
+/// applies to the service and admits it, and an entry's `secret_mounts`
+/// widens only that entry's own binds. Two entries may name
 /// the same services; nothing is merged.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -354,8 +354,6 @@ pub struct AllowanceFields {
         deserialize_with = "bounded"
     )]
     pub log_drivers: Vec<LogDriverName>,
-    #[serde(default, skip_serializing_if = "ProxyTier::is_none")]
-    pub socket_proxy: ProxyTier,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -378,8 +376,6 @@ pub struct AllowanceFields {
     /// whole pools.
     #[serde(default, skip_serializing_if = "is_false")]
     pub secret_mounts: bool,
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub image: Option<ImageRef>,
 }
 
 impl AllowanceFields {
@@ -657,26 +653,6 @@ role_newtype!(
     }
 );
 
-role_newtype!(
-    /// An image reference (`repo[:tag][@digest]`): lower-case repository
-    /// path components, an optional tag and digest.
-    ImageRef,
-    "image reference",
-    255,
-    |s| {
-        if s.starts_with(['-', '/', ':', '@', '.']) {
-            return Err("must start with [A-Za-z0-9]");
-        }
-        if s.chars()
-            .all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-' | '/' | ':' | '@'))
-        {
-            Ok(())
-        } else {
-            Err("must be repo[:tag][@digest] of [A-Za-z0-9._/:@-]")
-        }
-    }
-);
-
 /// A named volume mount an allowance admits.
 #[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -823,7 +799,7 @@ mod tests {
                 web(),
                 AllowanceFields {
                     host_network: true,
-                    socket_proxy: ProxyTier::Read,
+                    annotations: true,
                     ..AllowanceFields::default()
                 },
             )],
@@ -856,7 +832,7 @@ mod tests {
                             "secret_mounts": true,
                         }},
                         {"services": ["web"],
-                         "fields": {"host_network": true, "socket_proxy": "read"}},
+                         "fields": {"host_network": true, "annotations": true}},
                         {"services": ["web"], "fields": {"oom": true}},
                     ],
                     "exec_privileged": true,
@@ -895,6 +871,36 @@ mod tests {
         );
     }
 
+    /// No allowance entry names an image: an entry applies to its services
+    /// whatever image they run (CLAUDE.md, "Image Tags: The Owner's
+    /// Policy"), so a role that still sends `image` is refused.
+    #[test]
+    fn an_allowance_image_is_refused() {
+        let e = role(
+            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [
+                {"services": ["web"], "fields": {"networks": ["net-a"], "image": "nginx"}}
+            ]}}}),
+        )
+        .unwrap_err();
+        assert!(e.contains("image"), "{e}");
+    }
+
+    /// No allowance field admits the docker socket (root on the node): it
+    /// reaches a tenant only through the baseline, pinned to the service's
+    /// definition, so a role that still sends `socket_proxy` is refused.
+    #[test]
+    fn an_allowance_socket_proxy_is_refused() {
+        for tier in ["read", "write"] {
+            let e = role(
+                json!({"tenant": {"projects": ["app"], "allowance": {"entries": [
+                    {"services": ["proxy"], "fields": {"socket_proxy": tier}}
+                ]}}}),
+            )
+            .unwrap_err();
+            assert!(e.contains("socket_proxy"), "{e}");
+        }
+    }
+
     #[test]
     fn wildcards_are_refused() {
         for v in [
@@ -905,7 +911,6 @@ mod tests {
             json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"devices": ["/dev/video*"]}}]}}}),
             json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"device_cgroup_rules": ["c *:* rwm"]}}]}}}),
             json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"security_opt": ["label=*"]}}]}}}),
-            json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"fields": {"image": "ghcr.io/*"}}]}}}),
             json!({"tenant": {"projects": ["app"], "allowance": {"entries": [{"services": ["we*"]}]}}}),
         ] {
             assert!(role(v.clone()).is_err(), "{v}");

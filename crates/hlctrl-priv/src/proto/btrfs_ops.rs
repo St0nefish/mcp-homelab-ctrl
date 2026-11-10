@@ -363,7 +363,8 @@ pub enum BtrfsBlocker {
         #[serde(default, skip_serializing_if = "Option::is_none")]
         container: Option<String>,
     },
-    /// The subvolume is a compose project's directory.
+    /// The subvolume is a compose project's directory: a first-level entry
+    /// of a projects root that holds a compose file.
     ProjectDirectory { project: String },
     /// The process walk stopped at its bound: holders may be missing, so
     /// nothing is concluded from it.

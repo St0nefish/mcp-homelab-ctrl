@@ -14,7 +14,7 @@ use hlctrl_priv::proto::ops::HolderTool;
 use serde_json::{Value, json};
 
 use super::ctx::LifecycleCtx;
-use super::lab::{AskingJudge, Lab, LabCompose, REPLICA_PREFIX};
+use super::lab::{AskingJudge, Filesystem, Lab, LabCompose, REPLICA_PREFIX};
 use super::{Journal, StepStatus};
 use crate::caller::{CallerRole, TenantAllowance};
 use crate::config::Config;
@@ -37,7 +37,15 @@ impl T {
     }
 
     fn with(judge: AskingJudge) -> Option<Self> {
-        let lab = Lab::new()?;
+        Self::built(Lab::new()?, judge)
+    }
+
+    /// The lab node on `fs`.
+    fn on(fs: Filesystem) -> Option<Self> {
+        Self::built(Lab::with(fs)?, AskingJudge::default())
+    }
+
+    fn built(lab: Lab, judge: AskingJudge) -> Option<Self> {
         Some(Self {
             inv: lab.inventory(),
             cfg: Config::with_state_root("/nonexistent"),
@@ -369,6 +377,7 @@ fn rename_req() -> super::rename::RenameReq {
         node: "box4".into(),
         project: "media".into(),
         to: "films".into(),
+        ..Default::default()
     }
 }
 
@@ -753,24 +762,6 @@ async fn a_create_over_a_foreign_directory_is_refused() {
 }
 
 #[tokio::test]
-async fn a_create_on_a_node_without_zfs_is_unsupported_with_a_hint() {
-    let Some(mut t) = T::new() else { return };
-    t.inv = Inventory::from_str(
-        &t.lab
-            .inventory_yaml()
-            .replace("filesystem: zfs", "filesystem: directory"),
-    )
-    .unwrap();
-    let e = super::create::create(&t.ctx(), create_req("photos"))
-        .await
-        .unwrap_err();
-    let env = crate::error::envelope(&e);
-    assert_eq!(env["error"], "unsupported", "{env}");
-    assert!(env["hints"].is_array(), "{env}");
-    assert!(t.lab.h.calls().is_empty(), "nothing reached the node");
-}
-
-#[tokio::test]
 async fn a_failed_step_stops_the_create_where_it_failed() {
     let Some(t) = T::new() else { return };
     t.lab.h.on::<SecretDirEnsure, _>(|_| {
@@ -956,5 +947,614 @@ async fn a_tenants_drift_reads_only_its_projects_and_skips_the_node_wide_checks(
 impl Journal {
     fn journal_detail(&self, id: &str) -> Value {
         self.step(id).map(|s| s.detail.clone()).unwrap_or_default()
+    }
+}
+
+// ------------------------------------------------- btrfs and directory nodes
+
+const NON_ZFS: [Filesystem; 2] = [Filesystem::Btrfs, Filesystem::Directory];
+
+fn storage_step(fs: Filesystem) -> &'static str {
+    match fs {
+        Filesystem::Zfs => "dataset",
+        Filesystem::Btrfs => "subvolume",
+        Filesystem::Directory => "directory",
+    }
+}
+
+/// A create on a btrfs or directory node makes the subvolume or directory,
+/// writes the same files as on ZFS, configures no sanoid (and says so), and
+/// a second run finds everything in place.
+#[tokio::test]
+async fn a_create_on_btrfs_and_directory_makes_the_storage_and_reruns_clean() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        let mut req = create_req("photos");
+        req.route = Some(String::new());
+        req.scaffold = Some(scaffold());
+        req.mode = Some("0750".into());
+        let j = super::create::create(&t.ctx(), req.clone()).await.unwrap();
+        assert_eq!(
+            statuses(&j),
+            ids(&[
+                (storage_step(fs), Done),
+                ("env", Done),
+                ("secrets_dir", Done),
+                ("edit", Done),
+                ("self_network", Done),
+                ("up", Done),
+                ("confirm", Done),
+                ("scaffold", Done),
+            ]),
+            "{fs:?}: {}",
+            j.render()
+        );
+        let dir = t.lab.apps().join("photos");
+        assert_eq!(
+            std::fs::read_to_string(dir.join(".env")).unwrap(),
+            format!("PROJECT_BASE_PATH={}\n", dir.display())
+        );
+        assert!(dir.join("compose.yaml").is_file());
+        assert!(j.warnings.iter().any(|w| w.contains("retention")), "{fs:?}");
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777;
+            assert_eq!(mode, 0o750, "{fs:?}");
+        }
+        {
+            let st = t.lab.st();
+            if fs == Filesystem::Btrfs {
+                let key = dir.display().to_string();
+                assert!(st.subvolumes.contains_key(&key), "{fs:?}");
+                assert!(
+                    st.btrfs_snapshots.iter().any(|s| s.starts_with(&key)),
+                    "the file writes took pre- snapshots of the new subvolume"
+                );
+            }
+            assert!(st.datasets.is_empty() && st.sanoid.is_empty());
+        }
+        let again = super::create::create(&t.ctx(), req).await.unwrap();
+        assert!(
+            again
+                .steps
+                .iter()
+                .all(|s| s.status == Skipped || s.id == "self_network" || s.id == "confirm"),
+            "{fs:?}: {}",
+            again.render()
+        );
+    }
+}
+
+/// ZFS properties mean nothing on btrfs or a plain directory: refused
+/// before anything runs.
+#[tokio::test]
+async fn a_create_with_zfs_props_on_btrfs_or_directory_is_refused() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        let mut req = create_req("photos");
+        req.props.insert("recordsize".into(), "16K".into());
+        let e = super::create::create(&t.ctx(), req).await.unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{fs:?}: {e:?}");
+        assert!(!t.lab.apps().join("photos").exists());
+        assert!(t.judge.asked().is_empty());
+    }
+}
+
+/// A teardown on btrfs deletes the subvolume (its `pre-` snapshots, then
+/// its compose files, then itself) and on a directory node removes the
+/// tree; neither has sanoid or a replica step, and the one prompt says
+/// nothing can be restored.
+#[tokio::test]
+async fn a_teardown_on_btrfs_and_directory_removes_the_storage() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        let media = t.lab.apps().join("media");
+        std::fs::create_dir_all(media.join("data/deep")).unwrap();
+        std::fs::write(media.join("data/deep/x"), b"x").unwrap();
+        if fs == Filesystem::Btrfs {
+            let snap = media.join(".snapshots/pre-old-1");
+            std::fs::create_dir(&snap).unwrap();
+            t.lab
+                .st()
+                .btrfs_snapshots
+                .insert(snap.display().to_string());
+        }
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        assert_eq!(
+            statuses(&j),
+            ids(&[
+                ("compose_down", Done),
+                ("own_networks", Skipped),
+                ("edit", Done),
+                ("self_network", Done),
+                ("up", Done),
+                ("network_remove", Done),
+                ("destroy", Done),
+            ]),
+            "{fs:?}: {}",
+            j.render()
+        );
+        assert!(!media.exists(), "{fs:?}");
+        let asked = t.judge.asked();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].destructive);
+        let destroy = asked[0]
+            .steps
+            .iter()
+            .find(|s| s.contains(&media.display().to_string()))
+            .unwrap();
+        assert!(destroy.contains("nothing can be restored"), "{destroy}");
+        if fs == Filesystem::Btrfs {
+            let st = t.lab.st();
+            let under = format!("{}/", media.display());
+            assert!(!st.btrfs_snapshots.iter().any(|s| s.starts_with(&under)));
+            assert!(!st.subvolumes.contains_key(&media.display().to_string()));
+        }
+    }
+}
+
+/// A holder outside the project (btrfs: a container of another project
+/// with the subvolume open; directory: a symlink the file tools do not
+/// remove) refuses the teardown for every caller before anything runs.
+#[tokio::test]
+async fn a_teardown_blocker_on_btrfs_or_directory_refuses_before_anything_runs() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        let media = t.lab.apps().join("media");
+        match fs {
+            Filesystem::Btrfs => t.lab.btrfs_holder(
+                "media",
+                hlctrl_priv::proto::btrfs_ops::BtrfsBlocker::OpenReference {
+                    pid: 4242,
+                    comm: "sh".into(),
+                    container: Some("other-app-1".into()),
+                },
+            ),
+            _ => std::os::unix::fs::symlink("/etc", media.join("etc-link")).unwrap(),
+        }
+        let e = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rule(&e).as_deref(),
+            Some("lifecycle:destroy_blocked"),
+            "{fs:?}: {e:?}"
+        );
+        assert!(media.join("compose.yaml").is_file(), "nothing removed");
+        assert!(t.compose_runs().is_empty(), "nothing ran");
+        assert!(t.judge.asked().is_empty());
+    }
+}
+
+/// What appears on a btrfs subvolume after the plan's preflight (a holder
+/// outside the project, or a snapshot that is not a `pre-` one) fails the
+/// teardown's destroy step with **nothing removed**: the `pre-` snapshots and
+/// the compose files are still there, the subvolume is intact, and the
+/// journal has no partial-removal warning. Once the blocker is gone, the
+/// same call finishes.
+#[tokio::test]
+async fn a_blocker_that_appears_after_the_plan_removes_nothing_on_btrfs() {
+    use hlctrl_priv::proto::btrfs_ops::BtrfsBlocker;
+    for late in ["holder", "snapshot"] {
+        let Some(t) = T::on(Filesystem::Btrfs) else {
+            return;
+        };
+        let media = t.lab.apps().join("media");
+        for n in ["pre-old-1", "pre-old-2"] {
+            let snap = media.join(".snapshots").join(n);
+            std::fs::create_dir(&snap).unwrap();
+            t.lab
+                .st()
+                .btrfs_snapshots
+                .insert(snap.display().to_string());
+        }
+        match late {
+            "holder" => t.lab.btrfs_late_holder(
+                "media",
+                BtrfsBlocker::OpenReference {
+                    pid: 4242,
+                    comm: "sh".into(),
+                    container: Some("other-app-1".into()),
+                },
+            ),
+            _ => t.lab.btrfs_late_snapshot("media", "manual-1"),
+        }
+        let e = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap_err();
+        let (j, cause) = partial(e);
+        let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+        assert_eq!(destroy.status, Failed, "{late}: {}", j.render());
+        assert_eq!(
+            rule(&cause).as_deref(),
+            Some("lifecycle:destroy_blocked"),
+            "{late}: {cause:?}"
+        );
+        {
+            let st = t.lab.st();
+            let under = format!("{}/.snapshots/pre-", media.display());
+            assert_eq!(
+                st.btrfs_snapshots
+                    .iter()
+                    .filter(|s| s.starts_with(&under))
+                    .count(),
+                2,
+                "{late}: the pre- snapshots are kept"
+            );
+            assert!(st.subvolumes.contains_key(&media.display().to_string()));
+        }
+        assert!(media.join("compose.yaml").is_file(), "{late}: files kept");
+        assert!(
+            j.warnings.iter().all(|w| !w.contains("part-way")),
+            "{late}: {:?}",
+            j.warnings
+        );
+
+        // The blocker goes: the same call finishes the teardown.
+        {
+            let mut st = t.lab.st();
+            st.btrfs_holders.clear();
+            let manual = media.join(".snapshots/manual-1");
+            if manual.exists() {
+                st.btrfs_snapshots.remove(&manual.display().to_string());
+                std::fs::remove_dir_all(&manual).unwrap();
+            }
+        }
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        assert_eq!(
+            j.outcome,
+            super::Outcome::Complete,
+            "{late}: {}",
+            j.render()
+        );
+        assert!(!media.exists(), "{late}");
+    }
+}
+
+/// A destroy that fails after the preflight (here the helper refuses the
+/// last delete) leaves the subvolume with the compose files and the
+/// `pre-` snapshots already removed, and the journal says exactly which.
+#[tokio::test]
+async fn a_btrfs_destroy_that_stops_part_way_names_what_is_gone() {
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let media = t.lab.apps().join("media");
+    for n in ["pre-old-1", "pre-old-2"] {
+        let snap = media.join(".snapshots").join(n);
+        std::fs::create_dir(&snap).unwrap();
+        t.lab
+            .st()
+            .btrfs_snapshots
+            .insert(snap.display().to_string());
+    }
+    t.lab.fail_subvolume_delete();
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    let (j, _) = partial(e);
+    let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+    assert_eq!(destroy.status, Failed, "{}", j.render());
+    let warning = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("part-way"))
+        .unwrap_or_else(|| panic!("{:?}", j.warnings));
+    assert!(warning.contains("compose.yaml"), "{warning}");
+    assert!(warning.contains("pre-old-1, pre-old-2"), "{warning}");
+    assert!(
+        t.lab
+            .st()
+            .subvolumes
+            .contains_key(&media.display().to_string()),
+        "the subvolume is kept"
+    );
+    assert!(warning.contains("homelab_dataset_destroy"), "{warning}");
+    assert!(!media.join("compose.yaml").exists());
+}
+
+/// A teardown that fails part-way on btrfs or a directory node stops there,
+/// keeps the storage, and says so in a journal that re-running finishes.
+#[tokio::test]
+async fn a_failed_down_stops_the_teardown_on_every_backend() {
+    for fs in [Filesystem::Zfs, Filesystem::Btrfs, Filesystem::Directory] {
+        let Some(t) = T::on(fs) else { return };
+        t.lab.st().fail_compose.push(ComposeVerb::Down);
+        let e = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap_err();
+        let (j, _) = partial(e);
+        assert_eq!(j.steps[0].status, Failed, "{fs:?}");
+        assert!(j.steps[1..].iter().all(|s| s.status == NotRun), "{fs:?}");
+        assert!(t.lab.apps().join("media/compose.yaml").is_file());
+        t.lab.st().fail_compose.clear();
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        assert_eq!(
+            j.outcome,
+            super::Outcome::Complete,
+            "{fs:?}: {}",
+            j.render()
+        );
+    }
+}
+
+/// A rename on btrfs or a directory node is one `dir.rename` (btrfs: the
+/// same subvolume, its UUID checked after); `.env` follows, no sanoid or
+/// replica step, and the services come back.
+#[tokio::test]
+async fn a_rename_on_btrfs_and_directory_moves_the_directory() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        let j = super::rename::rename(&t.ctx(), rename_req()).await.unwrap();
+        let mut want = vec![("stop", Done), ("rename_source", Done)];
+        if fs == Filesystem::Btrfs {
+            want.push(("verify_uuid", Done));
+        }
+        want.extend([("env", Done), ("start", Done), ("rescan", Done)]);
+        assert_eq!(statuses(&j), ids(&want), "{fs:?}: {}", j.render());
+        let new_dir = t.lab.apps().join("films");
+        assert!(!t.lab.apps().join("media").exists());
+        assert_eq!(
+            std::fs::read_to_string(new_dir.join(".env")).unwrap(),
+            format!("PROJECT_BASE_PATH={}\n", new_dir.display())
+        );
+        if fs == Filesystem::Btrfs {
+            assert_eq!(j.journal_detail("verify_uuid")["uuid"], "uuid-media");
+            assert!(
+                t.lab
+                    .st()
+                    .subvolumes
+                    .contains_key(&new_dir.display().to_string())
+            );
+        }
+        assert_eq!(
+            t.compose_runs().iter().map(|r| r.1).collect::<Vec<_>>(),
+            vec![ComposeVerb::Stop, ComposeVerb::Rm, ComposeVerb::Up]
+        );
+        // Undone by hand: nothing else to put back.
+        assert!(!t.judge.asked().is_empty());
+    }
+}
+
+/// A rename onto a name that exists is refused before anything runs.
+#[tokio::test]
+async fn a_rename_onto_an_existing_directory_is_refused() {
+    for fs in NON_ZFS {
+        let Some(t) = T::on(fs) else { return };
+        std::fs::create_dir(t.lab.apps().join("films")).unwrap();
+        let e = super::rename::rename(&t.ctx(), rename_req())
+            .await
+            .unwrap_err();
+        assert_eq!(
+            rule(&e).as_deref(),
+            Some("lifecycle:exists"),
+            "{fs:?}: {e:?}"
+        );
+        assert!(t.compose_runs().is_empty());
+    }
+}
+
+/// `fix_references` rewrites the old path in another project's compose
+/// file and `.env` and in the project's own compose file, through the file
+/// tools, on every backend; a host file outside every root stays the
+/// owner's, and the other project is left an `up`.
+#[tokio::test]
+async fn fix_references_rewrites_compose_and_env_files_and_leaves_host_files() {
+    for fs in [Filesystem::Zfs, Filesystem::Btrfs, Filesystem::Directory] {
+        let Some(t) = T::on(fs) else { return };
+        let apps = t.lab.apps();
+        let old = apps.join("media").display().to_string();
+        let new = apps.join("films").display().to_string();
+        let photos = apps.join("photos");
+        std::fs::create_dir_all(&photos).unwrap();
+        if fs == Filesystem::Btrfs {
+            std::fs::create_dir_all(photos.join(".snapshots")).unwrap();
+            t.lab
+                .st()
+                .subvolumes
+                .insert(photos.display().to_string(), (400, "uuid-photos".into()));
+        }
+        std::fs::write(
+            photos.join("compose.yaml"),
+            format!(
+                "name: photos\n\nservices:\n  app:\n    image: nginx:latest\n    volumes:\n      \
+                 - {old}/data:/media:ro\n      - {old}-tools:/tools:ro\n"
+            ),
+        )
+        .unwrap();
+        std::fs::write(photos.join(".env"), format!("TZ=UTC\nMEDIA={old}/data\n")).unwrap();
+        let own = std::fs::read_to_string(apps.join("media/compose.yaml")).unwrap();
+        std::fs::write(
+            apps.join("media/compose.yaml"),
+            own.replace(
+                "    networks:\n      net-media: {}",
+                &format!(
+                    "    volumes:\n      - {old}/conf:/conf\n    networks:\n      net-media: {{}}"
+                ),
+            ),
+        )
+        .unwrap();
+        t.lab.unit_naming("media-sync.service", &old);
+        let pre = super::rename::preflight(&t.ctx(), rename_req())
+            .await
+            .unwrap();
+        let fixable: Vec<(&str, &str)> = pre
+            .dependents
+            .iter()
+            .filter(|d| d.fixable)
+            .map(|d| (d.kind.as_str(), d.where_.as_str()))
+            .collect();
+        assert!(
+            fixable.iter().any(|(k, _)| *k == "env_reference"),
+            "{fs:?}: {fixable:?}"
+        );
+        assert_eq!(
+            fixable
+                .iter()
+                .filter(|(k, _)| *k == "compose_reference")
+                .count(),
+            2,
+            "{fs:?}: {fixable:?}"
+        );
+        let env_dep = pre
+            .dependents
+            .iter()
+            .find(|d| d.kind == "env_reference")
+            .unwrap();
+        assert!(
+            !env_dep.text.contains('/'),
+            "an .env line shows its key only: {}",
+            env_dep.text
+        );
+        let j = super::rename::rename(&t.ctx(), rename_req()).await.unwrap();
+        assert_eq!(
+            j.step("fix_references").unwrap().status,
+            Done,
+            "{fs:?}: {}",
+            j.render()
+        );
+        let compose = std::fs::read_to_string(photos.join("compose.yaml")).unwrap();
+        assert!(
+            compose.contains(&format!("- {new}/data:/media:ro")),
+            "{compose}"
+        );
+        assert!(
+            compose.contains(&format!("- {old}-tools:/tools:ro")),
+            "{compose}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(photos.join(".env")).unwrap(),
+            format!("TZ=UTC\nMEDIA={new}/data\n")
+        );
+        let mine = std::fs::read_to_string(apps.join("films/compose.yaml")).unwrap();
+        assert!(mine.contains(&format!("- {new}/conf:/conf")), "{mine}");
+        let left: Vec<(&str, &str)> = j
+            .left_for_you
+            .iter()
+            .map(|l| (l.kind.as_str(), l.where_.as_str()))
+            .collect();
+        let photos_compose = photos.join("compose.yaml").display().to_string();
+        assert!(
+            left.contains(&("compose_up", photos_compose.as_str())),
+            "{left:?}"
+        );
+        assert!(
+            left.iter()
+                .any(|(k, w)| *k == "host_reference" && w.contains("media-sync.service")),
+            "{left:?}"
+        );
+        assert!(
+            !left
+                .iter()
+                .any(|(k, _)| *k == "compose_reference" || *k == "env_reference")
+        );
+
+        // `none` rewrites nothing and leaves each one listed.
+        let Some(t2) = T::on(fs) else { return };
+        let photos2 = t2.lab.apps().join("photos");
+        std::fs::create_dir_all(&photos2).unwrap();
+        let old2 = t2.lab.apps().join("media").display().to_string();
+        std::fs::write(photos2.join(".env"), format!("MEDIA={old2}\n")).unwrap();
+        std::fs::write(photos2.join("compose.yaml"), "name: photos\nservices: {}\n").unwrap();
+        if fs == Filesystem::Btrfs {
+            std::fs::create_dir_all(photos2.join(".snapshots")).unwrap();
+            t2.lab
+                .st()
+                .subvolumes
+                .insert(photos2.display().to_string(), (401, "uuid-p2".into()));
+        }
+        let mut req = rename_req();
+        req.fix_references = super::rename::FixReferences::None;
+        let j = super::rename::rename(&t2.ctx(), req).await.unwrap();
+        assert!(j.step("fix_references").is_none());
+        assert_eq!(
+            std::fs::read_to_string(photos2.join(".env")).unwrap(),
+            format!("MEDIA={old2}\n")
+        );
+        assert!(j.left_for_you.iter().any(|l| l.kind == "env_reference"));
+    }
+}
+
+/// A teardown takes every reverse-proxy network of the project out of
+/// traefik in one edit and one `up`, then removes each.
+#[tokio::test]
+async fn a_teardown_removes_every_reverse_proxy_network_of_the_project() {
+    for fs in [Filesystem::Zfs, Filesystem::Directory] {
+        let Some(t) = T::on(fs) else { return };
+        let apps = t.lab.apps();
+        let traefik = std::fs::read_to_string(apps.join("traefik/compose.yaml")).unwrap();
+        std::fs::write(
+            apps.join("traefik/compose.yaml"),
+            traefik
+                .replace(
+                    "      - net-rp-media\n",
+                    "      - net-rp-media\n      - net-rp-mediaapi\n",
+                )
+                .replace(
+                    "  net-rp-media:\n    name: net-rp-media\n    internal: true\n",
+                    "  net-rp-media:\n    name: net-rp-media\n    internal: true\n  \
+                     net-rp-mediaapi:\n    name: net-rp-mediaapi\n    internal: true\n",
+                ),
+        )
+        .unwrap();
+        let media = std::fs::read_to_string(apps.join("media/compose.yaml")).unwrap();
+        std::fs::write(
+            apps.join("media/compose.yaml"),
+            media
+                .replace(
+                    "      net-rp-media: {}\n",
+                    "      net-rp-media: {}\n      net-rp-mediaapi: {}\n",
+                )
+                .replace(
+                    "  net-rp-media:\n    name: net-rp-media\n    external: true\n",
+                    "  net-rp-media:\n    name: net-rp-media\n    external: true\n  \
+                     net-rp-mediaapi:\n    name: net-rp-mediaapi\n    external: true\n",
+                ),
+        )
+        .unwrap();
+        t.lab.st().networks.push(super::lab::network(
+            "net-rp-mediaapi",
+            "traefik",
+            true,
+            &["traefik-proxy", "media-web"],
+        ));
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        let st = statuses(&j);
+        for id in [
+            "edit",
+            "up",
+            "network_remove",
+            "network_remove:net-rp-mediaapi",
+        ] {
+            assert!(
+                st.contains(&(id.to_string(), Done)),
+                "{fs:?} {id}: {}",
+                j.render()
+            );
+        }
+        assert_eq!(st.iter().filter(|(i, _)| i == "up").count(), 1);
+        let after = std::fs::read_to_string(apps.join("traefik/compose.yaml")).unwrap();
+        assert!(!after.contains("net-rp-media"), "{after}");
+        assert!(after.contains("net-traefik"), "{after}");
+        assert!(
+            !t.lab
+                .st()
+                .networks
+                .iter()
+                .any(|n| n.name.starts_with("net-rp-"))
+        );
+        let asked = t.judge.asked();
+        assert_eq!(
+            asked[0].rp_change,
+            Some(("net-rp-media, net-rp-mediaapi".into(), false))
+        );
     }
 }

@@ -130,6 +130,43 @@ impl std::fmt::Debug for FakeHelper {
     }
 }
 
+/// The helper's refusal of a tenant for an admin-only op.
+fn admin_only(op: &str, project: &hlctrl_priv::proto::types::ProjectName) -> HelperError {
+    HelperError::new(
+        hlctrl_priv::proto::ErrorKind::Denied,
+        format!("{op} is the admin's"),
+    )
+    .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
+    .with("target", project.as_str())
+}
+
+/// The plan the fake baseline ops report for `changes`: what the real
+/// helper's digest is to its writes, here the changes' JSON.
+fn fake_plan(changes: &[hlctrl_priv::proto::docker_ops::BaselineChange]) -> String {
+    format!(
+        "plan:{}",
+        serde_json::to_string(changes).unwrap_or_default()
+    )
+}
+
+/// A baseline op's refusal of a stale `expect`, as the helper answers it
+/// (`conflict`, reason `changed`).
+fn expected(
+    expect: Option<&str>,
+    plan: &str,
+    project: &hlctrl_priv::proto::types::ProjectName,
+) -> Result<(), HelperError> {
+    match expect {
+        Some(e) if e != plan => Err(HelperError::new(
+            hlctrl_priv::proto::ErrorKind::Conflict,
+            "the baseline change is not the one that was approved",
+        )
+        .with("reason", "changed")
+        .with("target", project.as_str())),
+        _ => Ok(()),
+    }
+}
+
 impl FakeHelper {
     /// A helper with no ops but the server's own (`meta.hello`,
     /// `lock.session`).
@@ -174,22 +211,103 @@ impl FakeHelper {
     }
 
     /// Answer `compose.baseline_add` as the helper does for the admin:
-    /// every item counted as added to an existing record; a tenant `role`
-    /// is `denied` (rule `admin_only`). The calls are recorded.
+    /// every item counted as added to an existing record, reported as one
+    /// change per scope (a service, or the project's own items); a tenant
+    /// `role` is `denied` (rule `admin_only`). The calls are recorded.
     pub fn with_baseline_add(&self) -> &Self {
-        use hlctrl_priv::proto::docker_ops::{BaselineAddResult, ComposeBaselineAdd};
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            BaselineAddResult, BaselineChange, BaselineItemView, ComposeBaselineAdd,
+        };
         use hlctrl_priv::proto::role::Role;
         self.on::<ComposeBaselineAdd, _>(|p| match p.role {
-            Role::Admin => Ok(BaselineAddResult {
-                created: false,
-                added: p.items.len(),
-            }),
-            Role::Tenant(_) => Err(HelperError::new(
-                hlctrl_priv::proto::ErrorKind::Denied,
-                "compose.baseline_add is the admin's",
-            )
-            .with("rule", hlctrl_priv::ops::compose::ADMIN_ONLY)
-            .with("target", p.project.as_str())),
+            Role::Admin => {
+                let mut changes: Vec<BaselineChange> = Vec::new();
+                for a in &p.items {
+                    let service = a.service.as_ref().map(|s| s.as_str().to_string());
+                    let view = BaselineItemView {
+                        item: a.item.clone(),
+                        elevated: matches!(a.item, Item::Privileged),
+                    };
+                    match changes.iter_mut().find(|c| c.service == service) {
+                        Some(c) => c.added.push(view),
+                        None => changes.push(BaselineChange {
+                            project: p.project.clone(),
+                            service,
+                            added: vec![view],
+                            removed: Vec::new(),
+                            repinned: false,
+                            seeded: false,
+                        }),
+                    }
+                }
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
+                Ok(BaselineAddResult {
+                    created: false,
+                    added: p.items.len(),
+                    changes,
+                    plan,
+                })
+            }
+            Role::Tenant(_) => Err(admin_only("compose.baseline_add", &p.project)),
+        })
+    }
+
+    /// Answer `compose.baseline_set` as the helper does for the admin, with
+    /// `changes` as what the service's ceiling gained and lost; a tenant
+    /// `role` is `denied` (rule `admin_only`). The calls are recorded.
+    pub fn with_baseline_set(
+        &self,
+        changes: Vec<hlctrl_priv::proto::docker_ops::BaselineChange>,
+    ) -> &Self {
+        use hlctrl_priv::proto::docker_ops::{BaselineChangeResult, ComposeBaselineSet};
+        use hlctrl_priv::proto::role::Role;
+        self.on::<ComposeBaselineSet, _>(move |p| match p.role {
+            Role::Admin => {
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
+                Ok(BaselineChangeResult {
+                    created: false,
+                    changes: changes.clone(),
+                    plan,
+                })
+            }
+            Role::Tenant(_) => Err(admin_only("compose.baseline_set", &p.project)),
+        })
+    }
+
+    /// Answer `compose.baseline_remove` as the helper does for the admin:
+    /// the item reported as removed from its scope; a tenant `role` is
+    /// `denied` (rule `admin_only`). The calls are recorded.
+    pub fn with_baseline_remove(&self) -> &Self {
+        use hlctrl_priv::baseline::item::Item;
+        use hlctrl_priv::proto::docker_ops::{
+            BaselineChange, BaselineChangeResult, BaselineItemView, ComposeBaselineRemove,
+        };
+        use hlctrl_priv::proto::role::Role;
+        self.on::<ComposeBaselineRemove, _>(|p| match p.role {
+            Role::Admin => {
+                let changes = vec![BaselineChange {
+                    project: p.project.clone(),
+                    service: p.service.as_ref().map(|s| s.as_str().to_string()),
+                    added: Vec::new(),
+                    removed: vec![BaselineItemView {
+                        elevated: matches!(p.item, Item::Privileged),
+                        item: p.item,
+                    }],
+                    repinned: false,
+                    seeded: false,
+                }];
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
+                Ok(BaselineChangeResult {
+                    created: false,
+                    changes,
+                    plan,
+                })
+            }
+            Role::Tenant(_) => Err(admin_only("compose.baseline_remove", &p.project)),
         })
     }
 
@@ -972,7 +1090,6 @@ pub fn policy(roots: &[(&str, &str, bool)], fs: FsSection) -> PolicyGetResult {
             })
             .collect(),
         fs,
-        compose: Default::default(),
     }
 }
 
@@ -1161,7 +1278,7 @@ mod tests {
             item: Item::Privileged,
         }];
         let r = c
-            .compose_baseline_add(&project, &Role::Admin, items.clone())
+            .compose_baseline_add(&project, &Role::Admin, items.clone(), false, None)
             .await
             .unwrap();
         assert_eq!((r.created, r.added), (false, 1));
@@ -1174,7 +1291,7 @@ mod tests {
         );
         let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
         let err = c
-            .compose_baseline_add(&project, &tenant, items)
+            .compose_baseline_add(&project, &tenant, items, false, None)
             .await
             .unwrap_err();
         match err {

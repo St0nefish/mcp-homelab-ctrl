@@ -25,6 +25,32 @@ use serde_json::Value;
 
 use super::ServiceName;
 
+/// Allowance keys that were removed, and why each is refused: a spec that
+/// names one is refused by name, not as an unknown key.
+///
+/// - `image` held an entry's items to one image (CLAUDE.md, "Image Tags: The
+///   Owner's Policy").
+/// - `socket_proxy` admitted the docker socket to a tenant by allowance. The
+///   socket is root on the node, and the allowance path had no pin on the
+///   service's definition, so a service running any image with the socket
+///   mounted was admitted: it reaches a tenant only through the baseline an
+///   admin set (`homelab_compose_baseline_set` or an approved `up`), which is
+///   pinned to the definition.
+pub const REMOVED_KEYS: &[(&str, &str)] = &[
+    (
+        "image",
+        "compose.image: the field `image` was removed: an allowance applies to its services \
+         whatever image they run, and no image is pinned; drop the field",
+    ),
+    (
+        "socket_proxy",
+        "compose.socket_proxy: the field `socket_proxy` was removed: no allowance admits the \
+         docker socket (root on the node); a tenant gets it only from the baseline an admin \
+         set for the project (homelab_compose_baseline_set, or an approved `up`), pinned to \
+         the service's definition; drop the field",
+    ),
+];
+
 /// A rule's `compose` allowance: the fields, for every service of a
 /// covered project (`services` empty) or only for the services named.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,6 +89,9 @@ impl ComposeAllowance {
                 names
             }
         };
+        if let Some((_, why)) = REMOVED_KEYS.iter().find(|(k, _)| map.contains_key(*k)) {
+            return Err((*why).to_string());
+        }
         let fields: AllowanceFields =
             serde_json::from_value(Value::Object(map)).map_err(|e| format!("compose: {e}"))?;
         Ok(Self { services, fields })
@@ -98,19 +127,9 @@ fn extend_unique<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]) {
     }
 }
 
-/// Two images named for one service set: an allowance holds at most one,
-/// so neither is kept ([`union_fields`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageConflict;
-
 /// `into` ∪ `other`, field by field: lists keep each entry once, flags are
-/// OR-ed, `socket_proxy` keeps the wider tier. `image` is one value: when
-/// both name a different one the result names none (nothing is allowed
-/// that only one of them admitted) and [`ImageConflict`] is returned.
-pub fn union_fields(
-    into: &mut AllowanceFields,
-    other: &AllowanceFields,
-) -> Result<(), ImageConflict> {
+/// OR-ed.
+pub fn union_fields(into: &mut AllowanceFields, other: &AllowanceFields) {
     extend_unique(&mut into.networks, &other.networks);
     extend_unique(&mut into.volumes, &other.volumes);
     extend_unique(&mut into.binds, &other.binds);
@@ -125,24 +144,11 @@ pub fn union_fields(
     extend_unique(&mut into.security_opt, &other.security_opt);
     extend_unique(&mut into.device_cgroup_rules, &other.device_cgroup_rules);
     extend_unique(&mut into.log_drivers, &other.log_drivers);
-    into.socket_proxy = into.socket_proxy.max(other.socket_proxy);
     extend_unique(&mut into.volume_drivers, &other.volume_drivers);
     extend_unique(&mut into.network_drivers, &other.network_drivers);
     into.annotations |= other.annotations;
     into.oom |= other.oom;
     into.secret_mounts |= other.secret_mounts;
-    match (&into.image, &other.image) {
-        (_, None) => Ok(()),
-        (None, Some(b)) => {
-            into.image = Some(b.clone());
-            Ok(())
-        }
-        (Some(a), Some(b)) if a == b => Ok(()),
-        (Some(_), Some(_)) => {
-            into.image = None;
-            Err(ImageConflict)
-        }
-    }
 }
 
 /// Every key of [`AllowanceFields`] and what it admits: the grant schema's
@@ -184,10 +190,6 @@ pub const FIELD_DOCS: &[(&str, &str)] = &[
         "array of `<a|b|c> <major>:<minor> <rwm>` with numeric ids",
     ),
     ("log_drivers", "array of logging driver names"),
-    (
-        "socket_proxy",
-        "none | read | write: the docker socket proxy tier",
-    ),
     ("volume_drivers", "array of nfs | cifs"),
     ("network_drivers", "array of macvlan | ipvlan"),
     ("annotations", "bool: annotations"),
@@ -197,7 +199,6 @@ pub const FIELD_DOCS: &[(&str, &str)] = &[
         "bool: a bind this allowance admits may hold secrets (the helper's secret checks are \
          lifted for it)",
     ),
-    ("image", "one image reference repo[:tag][@digest]"),
 ];
 
 /// One line of what `fields` admits, in the fields' order, `; ` between
@@ -238,8 +239,8 @@ pub fn describe_fields(fields: &AllowanceFields) -> String {
 pub(crate) mod tests {
     use super::*;
     use hlctrl_priv::proto::role::{
-        AbsPath, BindClassName, BindGrant, CapName, CgroupRule, DeviceName, GroupName, ImageRef,
-        LogDriverName, Mode, NamespaceKind, NetworkDriverKind, NetworkName, ProxyTier, SecurityOpt,
+        AbsPath, BindClassName, BindGrant, CapName, CgroupRule, DeviceName, GroupName,
+        LogDriverName, Mode, NamespaceKind, NetworkDriverKind, NetworkName, SecurityOpt,
         VolumeDriverKind, VolumeGrant, VolumeName,
     };
     use serde_json::json;
@@ -267,13 +268,11 @@ pub(crate) mod tests {
             security_opt: vec![SecurityOpt::parse("apparmor=unconfined").unwrap()],
             device_cgroup_rules: vec![CgroupRule::parse("c 189:0 rwm").unwrap()],
             log_drivers: vec![LogDriverName::parse("local").unwrap()],
-            socket_proxy: ProxyTier::Read,
             volume_drivers: vec![VolumeDriverKind::Nfs],
             network_drivers: vec![NetworkDriverKind::Macvlan],
             annotations: true,
             oom: true,
             secret_mounts: true,
-            image: Some(ImageRef::parse("ghcr.io/org/app").unwrap()),
         }
     }
 
@@ -321,7 +320,6 @@ pub(crate) mod tests {
     fn union_is_field_wise() {
         let mut a = AllowanceFields {
             networks: vec![NetworkName::parse("a").unwrap()],
-            socket_proxy: ProxyTier::Read,
             ..Default::default()
         };
         let b = AllowanceFields {
@@ -329,34 +327,55 @@ pub(crate) mod tests {
                 NetworkName::parse("a").unwrap(),
                 NetworkName::parse("b").unwrap(),
             ],
-            socket_proxy: ProxyTier::None,
             oom: true,
-            image: Some(ImageRef::parse("x").unwrap()),
             ..Default::default()
         };
-        union_fields(&mut a, &b).unwrap();
+        union_fields(&mut a, &b);
         assert_eq!(a.networks.len(), 2);
-        assert_eq!(a.socket_proxy, ProxyTier::Read);
         assert!(a.oom);
-        assert_eq!(a.image, Some(ImageRef::parse("x").unwrap()));
-        let c = AllowanceFields {
-            image: Some(ImageRef::parse("y").unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(union_fields(&mut a, &c), Err(ImageConflict));
-        assert_eq!(a.image, None);
+    }
+
+    /// `image` is refused as a removed field, by name: an allowance applies
+    /// to its services whatever image they run.
+    #[test]
+    fn an_image_is_refused_as_removed() {
+        for v in [
+            json!({"image": "nginx"}),
+            json!({"services": ["web"], "networks": ["net-a"], "image": "nginx:1"}),
+            json!({"image": null}),
+        ] {
+            let e = ComposeAllowance::from_value(v.clone()).unwrap_err();
+            assert!(e.contains("`image`") && e.contains("removed"), "{v}: {e}");
+        }
+    }
+
+    /// `socket_proxy` is refused as a removed field, by name: no allowance
+    /// admits the docker socket, whatever the tier or the image.
+    #[test]
+    fn a_socket_proxy_is_refused_as_removed() {
+        for v in [
+            json!({"socket_proxy": "read"}),
+            json!({"services": ["proxy"], "socket_proxy": "write"}),
+            json!({"networks": ["net-a"], "socket_proxy": "none"}),
+        ] {
+            let e = ComposeAllowance::from_value(v.clone()).unwrap_err();
+            assert!(
+                e.contains("`socket_proxy`") && e.contains("removed") && e.contains("baseline"),
+                "{v}: {e}"
+            );
+        }
     }
 
     #[test]
     fn fields_describe_on_one_line() {
         let f = ComposeAllowance::from_value(json!({
             "networks": ["traefik"], "binds": [{"source": "/mnt/media", "mode": "ro"}],
-            "gpu": true, "socket_proxy": "read"}))
+            "gpu": true, "oom": true}))
         .unwrap()
         .fields;
         assert_eq!(
             describe_fields(&f),
-            "networks [traefik]; binds [/mnt/media:ro]; gpu; socket_proxy read"
+            "networks [traefik]; binds [/mnt/media:ro]; gpu; oom"
         );
     }
 }

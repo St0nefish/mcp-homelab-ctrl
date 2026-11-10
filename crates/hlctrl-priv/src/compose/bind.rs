@@ -20,7 +20,8 @@
 //! out-of-scope one unless its grant's allowance admits it (rule 7's
 //! allowances, the docker-state class and `secret_mounts` exemptions are the
 //! tenant decider's): the judge ends a path that is not the project's own
-//! at `not_allowed` (or `socket_proxy_write_not_allowed`), and judges each
+//! at `not_allowed` (or a socket proxy's `socket_proxy_not_allowed`,
+//! `socket_proxy_write_not_allowed`), and judges each
 //! service mount a second time as one admitted to hold secrets.
 //!
 //! # Rules, in order
@@ -96,19 +97,22 @@
 //!    `env_file`, `include_env_file`, `label_file`, `include` and `extends`
 //!    must be reached with no symlink.
 //! 7. **Scope.** What the project may use on its own is `InScope`:
-//!    - `project_local`: strictly beneath the project directory (a non-mount
-//!      kind may also be the directory itself);
-//!    - `socket_proxy:read`: the docker socket (`/var/run/docker.sock`,
-//!      `/run/docker.sock`), mounted (not as a device) by a **vetted socket
-//!      proxy** of tier `read`.
+//!    `project_local`, strictly beneath the project directory (a non-mount
+//!    kind may also be the directory itself).
 //!
-//!    The docker socket mounted by a vetted proxy of tier `write` is
-//!    `socket_proxy_write_not_allowed`, the item
-//!    [`Item::SocketProxy`] (elevated); any other path is `not_allowed`.
-//!    For a tenant the decider then admits these by the allowance: `binds`
+//!    The docker socket (`/var/run/docker.sock`, `/run/docker.sock`),
+//!    mounted (not as a device) by a **socket proxy**, is the item
+//!    [`Item::SocketProxy`] (elevated, whatever its tier): rule
+//!    `socket_proxy_not_allowed` for tier `read`,
+//!    `socket_proxy_write_not_allowed` for tier `write`. Any other path is
+//!    `not_allowed`. For a tenant the decider then admits these by the
+//!    baseline or the allowance: `binds`
 //!    (the source and beneath it, `rw` subsuming `ro`), `bind_classes`
 //!    ([`crate::policy::classes`]: `gpu` admits devices only, the others
-//!    non-device read-only mounts), `devices`, `socket_proxy: write`. An
+//!    non-device read-only mounts), `devices`. The docker socket of a
+//!    socket proxy is the exception: no allowance field admits it (not a
+//!    `binds` entry on it), only a baseline that holds it under the service's
+//!    recorded definition. An
 //!    entry covers a path as written, by the path's real path, or by the
 //!    entry's own real path (`/var/run/docker.sock` covers
 //!    `/run/docker.sock`).
@@ -130,14 +134,16 @@
 //!      unreplaceable from inside a container instead. Two mounts of the
 //!      same source are not refused (neither can replace the other).
 //!
-//! **Vetted socket proxy.** A service of the rendered config whose image is
-//! a recognized proxy and which nothing widens ([`super::proxy::candidate`]),
-//! and whose host paths are the docker socket, mounted at least once, and
-//! nothing else (an `env_file` or `label_file` aside). Its tier is read from
-//! its environment and command ([`super::proxy::tier`]); undetermined is
-//! `write`. Any other service mounting the socket is judged by the rest of
-//! rule 7 like any path. For a tenant every refusal of rules 0–6
-//! (symlinks, floors) still wins over the proxy and the allowance.
+//! **Socket proxy.** A service of the rendered config which nothing widens
+//! ([`super::proxy::candidate`]), whatever image it runs, and whose host
+//! paths are the docker socket, mounted at least once, and nothing else (an
+//! `env_file` or `label_file` aside). Its tier is read from its environment
+//! and command ([`super::proxy::tier`]); undetermined is `write`. No image
+//! makes a proxy in scope: the helper never judges an image (CLAUDE.md,
+//! "Image Tags: The Owner's Policy"), so the socket is contained as an item.
+//! Any other service mounting the socket is judged by the rest of rule 7
+//! like any path. For a tenant every refusal of rules 0–6 (symlinks,
+//! floors) still wins over the proxy and the allowance.
 //!
 //! **Secret mounts (tenant).** A mount (not a device) a tenant's allowance
 //! admits by `binds`, with `secret_mounts` set in the same allowance, is
@@ -170,7 +176,7 @@ use super::hostfs::{Canonical, HostFs, HostFsError, Scan};
 use super::judge::{Class, Judged, Origin};
 use super::proxy::{self, Tier};
 
-/// The docker socket, as a vetted proxy may mount it.
+/// The docker socket, as a socket proxy mounts it.
 const DOCKER_SOCKETS: &[&str] = &["/var/run/docker.sock", "/run/docker.sock"];
 
 /// The project a check runs for.
@@ -340,29 +346,28 @@ fn resolve(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Option<(NormPat
     Some((lex, real))
 }
 
-/// A vetted socket proxy: its tier, and the image it runs.
+/// A socket proxy: its tier.
 #[derive(Debug, Clone)]
-struct Vetted {
+struct SocketProxy {
     tier: Tier,
-    image: String,
 }
 
-/// The vetted socket proxies among `facts` (§10.3), with their tiers: the
-/// service qualifies ([`proxy::candidate`]), and its host paths are the
+/// The socket proxies among `facts` (§10.3), with their tiers: nothing
+/// widens the service ([`proxy::candidate`]), and its host paths are the
 /// docker socket, mounted at least once, and nothing else but `env_file`
 /// and `label_file`.
-fn vetted_proxies<'f>(
+fn socket_proxies<'f>(
     scope: &Scope<'_>,
     paths: &[HostPath],
     facts: &'f BTreeMap<String, ServiceFacts>,
     fs: &dyn HostFs,
-) -> BTreeMap<&'f str, Vetted> {
+) -> BTreeMap<&'f str, SocketProxy> {
     use HostPathKind as K;
     let mut out = BTreeMap::new();
     for (svc, f) in facts {
-        let Some(kind) = proxy::candidate(f) else {
+        if !proxy::candidate(f) {
             continue;
-        };
+        }
         let mut sockets = 0usize;
         let only_the_socket = paths
             .iter()
@@ -380,9 +385,8 @@ fn vetted_proxies<'f>(
         if only_the_socket && sockets > 0 {
             out.insert(
                 svc.as_str(),
-                Vetted {
-                    tier: proxy::tier(kind, f),
-                    image: f.image.clone().unwrap_or_default(),
+                SocketProxy {
+                    tier: proxy::tier(f),
                 },
             );
         }
@@ -473,9 +477,10 @@ fn phase_a(scope: &Scope<'_>, hp: &HostPath, fs: &dyn HostFs) -> Result<Resolved
 /// Phase B: the path's scope, every finding in the order reached. A `Keep`
 /// or `Strict` finding ends it; an `OutOfScope` one does not, so nothing
 /// after it is hidden. It ends at rule 7: `InScope` for a path the project
-/// may use on its own (`project_local`, `secrets_delivery`,
-/// `socket_proxy:read`), else `OutOfScope` (`socket_proxy_write_not_allowed`
-/// for a write-tier proxy's socket, `not_allowed` otherwise).
+/// may use on its own (`project_local`, `secrets_delivery`), else
+/// `OutOfScope` (`socket_proxy_not_allowed` or
+/// `socket_proxy_write_not_allowed` for a socket proxy's socket, by its
+/// tier; `not_allowed` otherwise).
 ///
 /// `wide` judges the path as a mount admitted to hold secrets: the ancestor
 /// half of rule 3, the scan of rule 4 and the check against other projects'
@@ -484,7 +489,7 @@ fn phase_b(
     scope: &Scope<'_>,
     hp: &HostPath,
     r: &Resolved,
-    proxy: Option<&Vetted>,
+    proxy: Option<&SocketProxy>,
     wide: bool,
     fs: &dyn HostFs,
 ) -> Vec<Class> {
@@ -654,16 +659,11 @@ fn phase_b(
         && kind != K::Device
         && is_docker_socket(lex, real, fs)
     {
-        out.push(match v.tier {
-            Tier::Read => Class::InScope("socket_proxy:read".into()),
-            Tier::Write => Class::of(
-                Fixed::SocketProxyWriteNotAllowed,
-                Item::SocketProxy {
-                    repo: v.image.clone(),
-                    tier: ProxyTier::Write,
-                },
-            ),
-        });
+        let (rule, tier) = match v.tier {
+            Tier::Read => (Fixed::SocketProxyNotAllowed, ProxyTier::Read),
+            Tier::Write => (Fixed::SocketProxyWriteNotAllowed, ProxyTier::Write),
+        };
+        out.push(Class::of(rule, Item::SocketProxy { tier }));
         return out;
     }
     out.push(Class::of(Fixed::NotAllowed, item()));
@@ -791,7 +791,7 @@ fn judge(
     (i, hp): (usize, &HostPath),
     paths: &[HostPath],
     resolved: &[Option<(NormPath, NormPath)>],
-    proxy: Option<&Vetted>,
+    proxy: Option<&SocketProxy>,
     fs: &dyn HostFs,
 ) -> PathJudged {
     let r = match phase_a(scope, hp, fs) {
@@ -839,7 +839,7 @@ fn judge(
 }
 
 /// Judge every host path (§10.3) with no service facts, so no service is a
-/// vetted socket proxy. The pre-check's paths (compose files, `.env`,
+/// socket proxy. The pre-check's paths (compose files, `.env`,
 /// `env_file`, `include`, `extends`, `label_file`) are never mounts, so
 /// nothing is lost for them.
 pub fn check(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> Vec<Judged> {
@@ -847,7 +847,7 @@ pub fn check(scope: &Scope<'_>, paths: &[HostPath], fs: &dyn HostFs) -> Vec<Judg
 }
 
 /// Judge every host path (§10.3), with the rendered services' facts for
-/// recognizing vetted socket proxies. The entry's `path` is the path made
+/// recognizing socket proxies. The entry's `path` is the path made
 /// absolute (lexically) against its base, or as written when it cannot be.
 pub fn check_with(
     scope: &Scope<'_>,
@@ -855,7 +855,7 @@ pub fn check_with(
     facts: &BTreeMap<String, ServiceFacts>,
     fs: &dyn HostFs,
 ) -> Vec<Judged> {
-    let proxies = vetted_proxies(scope, paths, facts, fs);
+    let proxies = socket_proxies(scope, paths, facts, fs);
     let resolved: Vec<Option<(NormPath, NormPath)>> =
         paths.iter().map(|hp| resolve(scope, hp, fs)).collect();
     paths

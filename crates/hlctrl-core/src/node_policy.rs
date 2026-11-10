@@ -220,7 +220,6 @@ mod tests {
                 })
                 .collect(),
             fs,
-            compose: Default::default(),
         }
     }
 

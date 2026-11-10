@@ -11,8 +11,6 @@
 //! | Reference variable | Replaces |
 //! |---|---|
 //! | `HL_STATE_TOKEN_OP_REF` | `HL_STATE_TOKEN` / `_FILE` |
-//! | `HL_CONFIG_TOKEN_OP_REF` | `HL_CONFIG_TOKEN` / `_FILE` |
-//! | `HL_CONFIG_WEBHOOK_SECRET_OP_REF` | `HL_CONFIG_WEBHOOK_SECRET` / `_FILE` |
 //! | `HL_STATE_WEBHOOK_SECRET_OP_REF` | `HL_STATE_WEBHOOK_SECRET` / `_FILE` |
 //! | `SSH_IDENTITY_OP_REF` | `SSH_IDENTITY_FILE` |
 //!
@@ -60,12 +58,7 @@ pub const SSH_IDENTITY_OP_REF_VAR: &str = "SSH_IDENTITY_OP_REF";
 const SSH_IDENTITY_FILE_VAR: &str = "SSH_IDENTITY_FILE";
 
 /// Secret-valued variables that may be given as `<VAR>_OP_REF`.
-pub const OP_REF_VARS: [&str; 4] = [
-    "HL_STATE_TOKEN",
-    "HL_CONFIG_TOKEN",
-    "HL_CONFIG_WEBHOOK_SECRET",
-    "HL_STATE_WEBHOOK_SECRET",
-];
+pub const OP_REF_VARS: [&str; 2] = ["HL_STATE_TOKEN", "HL_STATE_WEBHOOK_SECRET"];
 
 /// Name of the directory made under the secret directory.
 const KEY_DIR_NAME: &str = "hlctrl-mcp-secrets";
@@ -392,8 +385,8 @@ mod tests {
     #[test]
     fn a_reference_with_the_file_form_is_refused() {
         let err = Plan::from_lookup(env_of(&[
-            ("HL_CONFIG_WEBHOOK_SECRET_OP_REF", REF),
-            ("HL_CONFIG_WEBHOOK_SECRET_FILE", "/run/secrets/x"),
+            ("HL_STATE_WEBHOOK_SECRET_OP_REF", REF),
+            ("HL_STATE_WEBHOOK_SECRET_FILE", "/run/secrets/x"),
         ]))
         .unwrap_err();
         assert!(err.to_string().contains("both set"), "{err}");
@@ -415,7 +408,7 @@ mod tests {
             ("HL_STATE_TOKEN_OP_REF", REF),
             ("HL_STATE_TOKEN", "  "),
             ("HL_STATE_TOKEN_FILE", ""),
-            ("HL_CONFIG_TOKEN_OP_REF", " "),
+            ("HL_STATE_WEBHOOK_SECRET_OP_REF", " "),
         ]))
         .unwrap();
         assert_eq!(plan.values.len(), 1);
@@ -465,10 +458,7 @@ mod tests {
         );
         let plan = plan_for(&[
             ("HL_STATE_TOKEN_OP_REF", REF),
-            (
-                "HL_CONFIG_WEBHOOK_SECRET_OP_REF",
-                "op://vault/gitea/webhook",
-            ),
+            ("HL_STATE_WEBHOOK_SECRET_OP_REF", "op://vault/gitea/webhook"),
         ]);
         let fetched = plan
             .fetch(&resolver(&stub), dir.path(), FAST)
@@ -476,10 +466,9 @@ mod tests {
             .unwrap();
         assert_eq!(fetched.get("HL_STATE_TOKEN").as_deref(), Some("tok-state"));
         assert_eq!(
-            fetched.get("HL_CONFIG_WEBHOOK_SECRET").as_deref(),
+            fetched.get("HL_STATE_WEBHOOK_SECRET").as_deref(),
             Some("hmac")
         );
-        assert_eq!(fetched.get("HL_CONFIG_TOKEN"), None);
         assert!(fetched.identity_file.is_none());
     }
 

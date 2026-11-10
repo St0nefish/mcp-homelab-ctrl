@@ -42,8 +42,11 @@ use serde_json::{Map, Value};
 use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
 use tokio::net::UnixStream;
 
+use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::{
-    BaselineAddItem, BaselineAddParams, BaselineAddResult, ComposeBaselineAdd,
+    BaselineAddItem, BaselineAddParams, BaselineAddResult, BaselineChangeResult,
+    BaselineRemoveParams, BaselineSetParams, ComposeBaselineAdd, ComposeBaselineRemove,
+    ComposeBaselineSet,
 };
 use hlctrl_priv::proto::frame::{FrameError, LineBuffer, limits};
 use hlctrl_priv::proto::ops::{
@@ -56,7 +59,7 @@ use hlctrl_priv::proto::stream::{
     STREAM_ERR, STREAM_IN, STREAM_OUT, StreamEvent, data_notifications, decode_stream_event,
     end_notification,
 };
-use hlctrl_priv::proto::types::ProjectName;
+use hlctrl_priv::proto::types::{ProjectName, ServiceName};
 use hlctrl_priv::proto::version::{BUILD_VERSION, OpSchemaMismatch, PROTOCOL, VersionSkew, skew};
 use hlctrl_priv::proto::wire::{Request, RequestId, ServerMessage, decode_server_message};
 use hlctrl_priv::proto::{ErrorKind, HelperError, Method, Op, RELAY_EXIT_UNAVAILABLE};
@@ -1290,7 +1293,7 @@ impl PrivClient {
         Ok(digest)
     }
 
-    /// `policy.sync`: the helper brings its config clone up to date and
+    /// `policy.sync`: the helper brings its clone of the state repo up to date and
     /// validates the node policy it now holds. Returns the digest of that
     /// policy and forgets the policy cached for this node, so the next
     /// operation runs on the new one.
@@ -1302,7 +1305,7 @@ impl PrivClient {
     /// # Errors
     ///
     /// As [`call`](Self::call): the helper's `validation_failed` (the synced
-    /// policy is refused), `unavailable` (no config clone, credentials or
+    /// policy is refused), `unavailable` (no clone, credentials or
     /// git), `denied`, `conflict` and `command_failed` as
     /// [`map_helper_error`] maps them; a lost transport as `unreachable`.
     pub async fn sync_policy(&self) -> Result<String, HlError> {
@@ -1348,17 +1351,81 @@ impl PrivClient {
     /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
     /// `schema` for an empty, oversized or malformed item list, `not_found`
     /// for an unknown project or service, `validation_failed` when the
-    /// project does not render, `locked`.
+    /// project does not render, `locked`, `conflict` (reason `changed`) when
+    /// `expect` is not the plan the helper now computes.
     pub async fn compose_baseline_add(
         &self,
         project: &ProjectName,
         role: &Role,
         items: Vec<BaselineAddItem>,
+        dry_run: bool,
+        expect: Option<&str>,
     ) -> Result<BaselineAddResult, HlError> {
         self.call::<ComposeBaselineAdd>(&BaselineAddParams {
             project: project.clone(),
             role: role.clone(),
             items,
+            dry_run,
+            expect: expect.map(str::to_string),
+        })
+        .await
+    }
+
+    /// `compose.baseline_set`: make `service`'s rendered definition its
+    /// ceiling in `project`'s baseline record on the node, replacing the
+    /// service's entry. Admin only: the helper refuses a tenant `role`.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
+    /// `not_found` for an unknown project or service, `validation_failed`
+    /// when the project does not render, `locked`, `conflict` (reason
+    /// `changed`) when `expect` is not the plan the helper now computes.
+    pub async fn compose_baseline_set(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+        service: &ServiceName,
+        dry_run: bool,
+        expect: Option<&str>,
+    ) -> Result<BaselineChangeResult, HlError> {
+        self.call::<ComposeBaselineSet>(&BaselineSetParams {
+            project: project.clone(),
+            role: role.clone(),
+            service: service.clone(),
+            dry_run,
+            expect: expect.map(str::to_string),
+        })
+        .await
+    }
+
+    /// `compose.baseline_remove`: drop `item` from `service`'s entry (`None`:
+    /// the project items) of `project`'s baseline record on the node. Admin
+    /// only: the helper refuses a tenant `role`.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
+    /// `schema` for a malformed item or one that does not fit its scope,
+    /// `not_found` when the record does not hold exactly that item, `locked`,
+    /// `conflict` (reason `changed`) when `expect` is not the plan the helper
+    /// now computes.
+    pub async fn compose_baseline_remove(
+        &self,
+        project: &ProjectName,
+        role: &Role,
+        service: Option<&ServiceName>,
+        item: Item,
+        dry_run: bool,
+        expect: Option<&str>,
+    ) -> Result<BaselineChangeResult, HlError> {
+        self.call::<ComposeBaselineRemove>(&BaselineRemoveParams {
+            project: project.clone(),
+            role: role.clone(),
+            service: service.cloned(),
+            item,
+            dry_run,
+            expect: expect.map(str::to_string),
         })
         .await
     }

@@ -59,8 +59,8 @@ fn route_table() {
         ),
         // A host name keeps every byte: no trimming.
         (&["nodes/ box4 /policy.yaml"], vec![sync(" box4 ")]),
-        // The paths of the layout before the config repo split name nothing:
-        // the config repo has no `config/` directory.
+        // Paths outside `nodes/` name nothing: there is no `config/`
+        // directory in the state repo.
         (
             &["config/nodes/box4/policy.yaml", "config/server.yaml"],
             vec![],
@@ -73,7 +73,7 @@ fn route_table() {
 }
 
 // ---------------------------------------------------------------------------
-// The two repos: for each, an origin and the server's clone
+// The state repo: an origin and the server's clone
 // ---------------------------------------------------------------------------
 
 fn git(dir: &Path, args: &[&str]) {
@@ -93,15 +93,13 @@ const INVENTORY: &str = "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user:
                          vega:\n    ssh_host: vega-host\n    ssh_user: admin\n  \
                          fw:\n    ssh_host: fw-host\n    ssh_user: admin\n    helper: false\n";
 
-/// The config repo (`origin`, the server's `clone`) and the state repo
-/// (`state_origin`, `state_clone`). `write` and `commit` act on the config
-/// origin; `write_state` and `commit_state` on the state origin.
+/// The state repo (`origin`, the server's `clone`), with the
+/// configuration and a changelog entry. `write` and `commit` act on the
+/// origin.
 struct Repo {
     _tmp: tempfile::TempDir,
     origin: std::path::PathBuf,
     clone: std::path::PathBuf,
-    state_origin: std::path::PathBuf,
-    state_clone: std::path::PathBuf,
 }
 
 /// A non-bare origin on `master` at `dir`.
@@ -127,31 +125,25 @@ impl Repo {
     fn new() -> Self {
         let tmp = tempfile::tempdir().unwrap();
         let r = Self {
-            origin: tmp.path().join("config-origin"),
-            clone: tmp.path().join("config"),
-            state_origin: tmp.path().join("state-origin"),
-            state_clone: tmp.path().join("state"),
+            origin: tmp.path().join("state-origin"),
+            clone: tmp.path().join("state"),
             _tmp: tmp,
         };
         init_origin(&r.origin);
         r.write("inventory/nodes.yaml", INVENTORY);
         r.write("server.yaml", SERVER_YAML);
         r.write("nodes/box4/policy.yaml", BOX4_POLICY);
+        r.write("changes/first.md", "entry\n");
         r.commit("base");
-        init_origin(&r.state_origin);
-        r.write_state("changes/first.md", "entry\n");
-        r.commit_state("base");
-        for (origin, clone) in [(&r.origin, &r.clone), (&r.state_origin, &r.state_clone)] {
-            git(
-                r._tmp.path(),
-                &[
-                    "clone",
-                    "-q",
-                    origin.to_str().unwrap(),
-                    clone.to_str().unwrap(),
-                ],
-            );
-        }
+        git(
+            r._tmp.path(),
+            &[
+                "clone",
+                "-q",
+                r.origin.to_str().unwrap(),
+                r.clone.to_str().unwrap(),
+            ],
+        );
         r
     }
 
@@ -163,23 +155,12 @@ impl Repo {
         commit_in(&self.origin, message);
     }
 
-    fn write_state(&self, rel: &str, text: &str) {
-        write_in(&self.state_origin, rel, text);
-    }
-
-    fn commit_state(&self, message: &str) {
-        commit_in(&self.state_origin, message);
-    }
-
     fn config(&self) -> Config {
-        Config::with_roots(&self.state_clone, &self.clone)
+        Config::with_state_root(&self.clone)
     }
 
-    fn clones(&self) -> Clones {
-        Clones {
-            config: ReadOnlyClone::new(&self.clone, None),
-            state: ReadOnlyClone::new(&self.state_clone, None),
-        }
+    fn pull_clone(&self) -> ReadOnlyClone {
+        ReadOnlyClone::new(&self.clone, None)
     }
 }
 
@@ -210,7 +191,7 @@ fn propagator(repo: &Repo, h: &FakeHelper, audit: Option<AuditLog>) -> Propagato
         Arc::new(h.clone()),
         SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
         Arc::new(tokio::sync::RwLock::new(())),
-        repo.clones(),
+        repo.pull_clone(),
         audit,
     )
 }
@@ -237,7 +218,7 @@ fn step<'a>(steps: &'a [StepReport], action: &str, target: Option<&str>) -> &'a 
 // ---------------------------------------------------------------------------
 
 #[tokio::test]
-async fn a_config_push_touching_no_node_pulls_and_does_nothing_else() {
+async fn a_config_push_touching_no_node_pulls_and_contacts_no_node() {
     let repo = Repo::new();
     let h = helper_syncing_to(&file_digest(BOX4_POLICY.as_bytes()));
     let p = propagator(&repo, &h, None);
@@ -262,73 +243,194 @@ async fn a_config_push_touching_no_node_pulls_and_does_nothing_else() {
 }
 
 // ---------------------------------------------------------------------------
-// refresh_state: the state repo is pulled, never applied
+// A push of tool-owned paths only is pulled, never applied
 // ---------------------------------------------------------------------------
 
-/// A state-repo push pulls the state clone and does nothing else: files
-/// that would mean something in the config repo (`server.yaml`, a node
-/// directory) mean nothing here, and the config clone is not touched.
+/// A push that changed only `changes/` and `baseline/` (a tool's commit) is
+/// pulled and nothing else: no server policy reload, no inventory check, no
+/// node, no retry; it is kept as the last state pull, not the last apply.
 #[tokio::test]
-async fn a_state_push_pulls_the_state_clone_and_applies_nothing() {
+async fn a_tool_only_push_is_pulled_and_applies_nothing() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    let config_head = p.clones.config.head().await.unwrap();
 
-    repo.write_state("changes/second.md", "entry two\n");
-    repo.write_state("server.yaml", "default:\n  require_reason: true\n");
-    repo.write_state("nodes/box4/policy.yaml", "version: 1\n# not applied\n");
-    // A config-repo commit not yet pulled stays unpulled.
-    repo.write("nodes/box4/policy.yaml", "version: 1\n# pending\n");
-    repo.commit("pending config");
-    repo.commit_state("changelog");
+    repo.write("changes/second.md", "entry two\n");
+    repo.write("baseline/box4/app.json", "{}\n");
+    repo.commit("changelog");
 
-    let report = p.refresh_state("d-s1").await;
+    let report = p.apply("d-s1").await;
     assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
     assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
     assert_eq!(report.actions[0].action, "pull");
     assert_ne!(report.old_head, report.new_head);
-    assert!(
-        repo.state_clone.join("changes/second.md").is_file(),
-        "pulled"
-    );
+    assert!(repo.clone.join("changes/second.md").is_file(), "pulled");
     assert!(
         h.calls().is_empty() && h.sessions().is_empty(),
         "no node was contacted"
     );
-    assert!(
-        !p.policy.current().for_op("file.read", None).require_reason,
-        "the state repo's server.yaml is not the policy"
-    );
-    assert_eq!(p.clones.config.head().await.unwrap(), config_head);
     assert_eq!(p.last_state_pull().get(), Some(report));
     assert!(
         p.last_apply().get().is_none(),
-        "a state pull is not an apply"
+        "a tool-only pull is not an apply"
     );
 }
 
-/// A config apply pulls the config clone only.
+/// The server's own baseline-history commit (`hlctrl_core::baseline_history`,
+/// pushed through the write guard) reaches the webhook as a push of
+/// `baseline/` alone: it is pulled and nothing is applied, no node is
+/// contacted and the server commits nothing in answer, so a push cannot
+/// start a loop.
 #[tokio::test]
-async fn a_config_apply_does_not_pull_the_state_clone() {
+async fn the_servers_own_baseline_commit_is_pulled_and_neither_applied_nor_repeated() {
+    use hlctrl_core::baseline_history::{Cause, History, HistoryNode, HistoryStore, record};
+    use hlctrl_core::git::GitRepo;
+    use hlctrl_priv::baseline::item::Item;
+    use hlctrl_priv::proto::docker_ops::{
+        BaselineItemView, BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline,
+    };
+    use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubResult};
+    use hlctrl_priv::proto::types::ProjectName;
+
+    let repo = Repo::new();
+    git(&repo.clone, &["config", "user.name", "tools"]);
+    git(&repo.clone, &["config", "user.email", "tools@t"]);
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+
+    // The node: one project with one item in its record.
+    let node = FakeHelper::new();
+    node.on::<ComposeBaseline, _>(|_| {
+        Ok(BaselineView {
+            exists: true,
+            origin: BaselineOrigin::AdminRun,
+            updated: None,
+            project_items: vec![],
+            services: [(
+                "web".to_string(),
+                BaselineServiceView {
+                    definition_digest: None,
+                    built: false,
+                    items: vec![BaselineItemView {
+                        item: Item::Cap {
+                            name: "NET_RAW".into(),
+                        },
+                        elevated: false,
+                    }],
+                },
+            )]
+            .into(),
+        })
+    });
+    node.on::<SecretScrub, _>(|p| {
+        Ok(SecretScrubResult {
+            lines: p.lines,
+            redactions: 0,
+            scrub_incomplete: false,
+        })
+    });
+    let git_repo = GitRepo::new(&repo.clone);
+    let guard = tokio::sync::RwLock::new(());
+    let store = HistoryStore {
+        git: &git_repo,
+        branch: "master",
+        guard: &guard,
+    };
+    let project = ProjectName::parse("app").unwrap();
+    let hn = HistoryNode {
+        runner: &node,
+        node: "box4",
+        host: "box4-host",
+        user: "hlctrl",
+    };
+    let cause = Cause::Tool {
+        tool: "homelab_compose_baseline_set",
+        reason: Some("pin"),
+    };
+    let landed = record(&store, &hn, &project, &cause).await;
+    assert!(matches!(landed, History::Committed { .. }), "{landed:?}");
+    let commits = |dir: &Path| {
+        let out = Command::new("git")
+            .args(["-C"])
+            .arg(dir)
+            .args(["rev-list", "--count", "master"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let at_push = commits(&repo.origin);
+
+    // The webhook delivers that push.
+    let report = p.apply("d-bl1").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
+    assert_eq!(report.actions[0].action, "pull");
+    assert!(
+        repo.clone.join("baseline/box4/app.json").is_file(),
+        "pulled"
+    );
+    assert!(
+        h.calls().is_empty() && h.sessions().is_empty(),
+        "no node policy was synced or contacted"
+    );
+    assert_eq!(p.last_state_pull().get(), Some(report));
+    assert!(p.last_apply().get().is_none(), "not an apply");
+
+    // Nothing answered the push: the origin has no further commit, and the
+    // same record is already in git, so a second write would commit nothing.
+    assert_eq!(commits(&repo.origin), at_push);
+    assert_eq!(
+        record(&store, &hn, &project, &cause).await,
+        History::Unchanged
+    );
+    assert_eq!(commits(&repo.origin), at_push);
+}
+
+/// A push that changed tool-owned paths and anything else is applied.
+#[tokio::test]
+async fn a_push_mixing_tool_and_config_paths_is_applied() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    repo.write_state("changes/second.md", "entry two\n");
-    repo.commit_state("changelog");
-    repo.write("notes/x.md", "x\n");
-    repo.commit("notes");
+    repo.write("changes/second.md", "entry two\n");
+    repo.write("server.yaml", "default:\n  require_reason: true\n");
+    repo.commit("both");
     let report = p.apply("d-c1").await;
     assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
-    assert!(!repo.state_clone.join("changes/second.md").exists());
+    assert_eq!(
+        step(&report.actions, "server_config", None).outcome,
+        Outcome::Ok
+    );
+    assert!(p.policy.current().for_op("file.read", None).require_reason);
+    assert!(p.last_state_pull().get().is_none());
+    assert_eq!(p.last_apply().get(), Some(report));
+}
+
+/// A push that changed nothing since the last pull (an earlier delivery
+/// pulled it already) is applied as before: checked and the retry set run,
+/// no node synced for a diff that is empty.
+#[tokio::test]
+async fn a_push_already_pulled_is_applied_with_nothing_to_route() {
+    let repo = Repo::new();
+    let h = helper_syncing_to(&file_digest(b"version: 1\n# two\n"));
+    let p = propagator(&repo, &h, None);
+    repo.write("nodes/box4/policy.yaml", "version: 1\n# two\n");
+    repo.commit("box4");
+    p.apply("d-1").await;
+    let synced = hosts_synced(&h);
+    let report = p.apply("d-2").await;
+    assert_eq!(report.old_head, report.new_head);
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert_eq!(hosts_synced(&h), synced, "no node synced twice");
+    assert_eq!(p.last_apply().get().unwrap().delivery, "d-2");
     assert!(p.last_state_pull().get().is_none());
 }
 
-/// No config clone at all (the config repo absent): the apply fails at its
+/// No clone at all: the apply fails at its
 /// pull, keeps the policy in force and contacts no node; the reconcile
 /// reports the inventory it cannot read and contacts no node either.
 #[tokio::test]
-async fn without_a_config_clone_nothing_is_applied() {
+async fn without_a_clone_nothing_is_applied() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     repo.write("server.yaml", "default:\n  require_reason: true\n");
@@ -340,7 +442,7 @@ async fn without_a_config_clone_nothing_is_applied() {
         Arc::new(h.clone()),
         policy,
         Arc::new(tokio::sync::RwLock::new(())),
-        repo.clones(),
+        repo.pull_clone(),
         None,
     );
 
@@ -357,7 +459,7 @@ async fn without_a_config_clone_nothing_is_applied() {
     assert!(h.calls().is_empty() && h.sessions().is_empty());
 }
 
-/// A state pull is audited as `state/pull`, kind `state`.
+/// A tool-only pull is audited as `state/pull`, kind `state`.
 #[tokio::test]
 async fn a_state_pull_is_audited_as_state_pull() {
     let dir = tempfile::tempdir().unwrap();
@@ -366,9 +468,9 @@ async fn a_state_pull_is_audited_as_state_pull() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, Some(log.clone()));
-    repo.write_state("changes/second.md", "entry two\n");
-    repo.commit_state("changelog");
-    p.refresh_state("d-s2").await;
+    repo.write("changes/second.md", "entry two\n");
+    repo.commit("changelog");
+    p.apply("d-s2").await;
 
     let rows = log
         .list(AuditQuery {
@@ -842,7 +944,7 @@ fn unreachable_propagator(
         }),
         SharedPolicy::load(&repo.clone.join(SERVER_CONFIG_PATH), None).unwrap(),
         Arc::new(tokio::sync::RwLock::new(())),
-        repo.clones(),
+        repo.pull_clone(),
         None,
     )
 }
@@ -1305,23 +1407,13 @@ async fn the_startup_reconcile_audits_a_failed_node() {
 // webhook: 200 first, then the apply
 // ---------------------------------------------------------------------------
 
-/// The webhook's two repositories, with their secrets.
-fn hooks() -> Vec<crate::webhook::RepoHook> {
-    use crate::webhook::{RepoHook, RepoKind};
-    vec![
-        RepoHook {
-            kind: RepoKind::Config,
-            full_name: "example-org/homelab-ctrl-config".into(),
-            branch: "master".into(),
-            secret: b"config-s3cret".to_vec(),
-        },
-        RepoHook {
-            kind: RepoKind::State,
-            full_name: "example-org/homelab-state".into(),
-            branch: "master".into(),
-            secret: b"state-s3cret".to_vec(),
-        },
-    ]
+/// The webhook's repository, with its secret.
+fn hook() -> crate::webhook::RepoHook {
+    crate::webhook::RepoHook {
+        full_name: "example-org/homelab-state".into(),
+        branch: "master".into(),
+        secret: b"state-s3cret".to_vec(),
+    }
 }
 
 /// A signed push delivery of `repo`'s `master`.
@@ -1350,7 +1442,7 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    let state = crate::webhook::WebhookState::new(hooks(), p.clone());
+    let state = crate::webhook::WebhookState::new(Some(hook()), p.clone());
     repo.write("server.yaml", "default:\n  require_reason: true\n");
     repo.commit("server");
 
@@ -1358,7 +1450,7 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
     let guard = p.state_guard.clone();
     let held = guard.write().await;
 
-    let (headers, body) = delivery(b"config-s3cret", "example-org/homelab-ctrl-config", "d-42");
+    let (headers, body) = delivery(b"state-s3cret", "example-org/homelab-state", "d-42");
     let resp = crate::webhook::handle(State(state.clone()), headers, body)
         .await
         .into_response();
@@ -1381,11 +1473,10 @@ async fn the_webhook_answers_200_and_applies_in_the_background() {
     assert!(p.policy.current().for_op("file.read", None).require_reason);
 }
 
-/// A state-repo delivery pulls the state clone and applies nothing; a
-/// delivery for an unknown repository, or one naming the config repo but
-/// signed with the state repo's secret, spawns nothing.
+/// A delivery signed with another secret, or for another repository, spawns
+/// nothing; a tool-only push is pulled and not applied.
 #[tokio::test]
-async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
+async fn the_webhook_refuses_other_deliveries_and_only_pulls_a_tool_push() {
     use axum::extract::State;
     use axum::http::StatusCode;
     use axum::response::IntoResponse;
@@ -1393,11 +1484,9 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
     let repo = Repo::new();
     let h = helper_syncing_to("sha256:x");
     let p = propagator(&repo, &h, None);
-    let state = crate::webhook::WebhookState::new(hooks(), p.clone());
-    repo.write("server.yaml", "default:\n  require_reason: true\n");
-    repo.commit("server");
-    repo.write_state("changes/second.md", "entry two\n");
-    repo.commit_state("changelog");
+    let state = crate::webhook::WebhookState::new(Some(hook()), p.clone());
+    repo.write("changes/second.md", "entry two\n");
+    repo.commit("changelog");
 
     let send = |secret: &'static [u8], name: &'static str, id: &'static str| {
         let state = state.clone();
@@ -1410,19 +1499,16 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
         }
     };
 
-    // Wrong secret for the repository named: refused, nothing spawned.
     assert_eq!(
-        send(b"state-s3cret", "example-org/homelab-ctrl-config", "w-1").await,
+        send(b"config-s3cret", "example-org/homelab-state", "w-1").await,
         StatusCode::UNAUTHORIZED
     );
-    // A repository that is not configured: refused, nothing spawned.
     assert_eq!(
-        send(b"config-s3cret", "example-org/elsewhere", "w-2").await,
+        send(b"state-s3cret", "example-org/homelab-ctrl-config", "w-2").await,
         StatusCode::FORBIDDEN
     );
     assert!(state.spawned.lock().unwrap().is_empty());
 
-    // The state repo: its clone is pulled, nothing is applied.
     assert_eq!(
         send(b"state-s3cret", "example-org/homelab-state", "w-3").await,
         StatusCode::OK
@@ -1431,14 +1517,31 @@ async fn the_webhook_routes_each_repository_and_refuses_the_rest() {
     let report = task.await.unwrap();
     assert_eq!(report.delivery, "w-3");
     assert_eq!(p.last_state_pull().get(), Some(report));
-    assert!(repo.state_clone.join("changes/second.md").is_file());
+    assert!(repo.clone.join("changes/second.md").is_file());
     assert!(p.last_apply().get().is_none(), "no apply ran");
-    assert!(
-        !p.policy.current().for_op("file.read", None).require_reason,
-        "the config push was not applied by a state delivery"
-    );
     assert!(h.calls().is_empty());
 }
+
+/// Without a secret the webhook answers 503 and spawns nothing.
+#[tokio::test]
+async fn the_webhook_without_a_secret_is_unavailable() {
+    use axum::extract::State;
+    use axum::http::StatusCode;
+    use axum::response::IntoResponse;
+
+    let repo = Repo::new();
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+    let state = crate::webhook::WebhookState::new(None, p);
+    let (headers, body) = delivery(b"state-s3cret", "example-org/homelab-state", "n-1");
+    let status = crate::webhook::handle(State(state.clone()), headers, body)
+        .await
+        .into_response()
+        .status();
+    assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE);
+    assert!(state.spawned.lock().unwrap().is_empty());
+}
+
 // ---------------------------------------------------------------------------
 // Only the YAML names are read
 // ---------------------------------------------------------------------------
@@ -1464,7 +1567,7 @@ async fn a_policy_toml_is_never_read_as_the_node_policy() {
     assert!(hosts_synced(&h).is_empty());
 }
 
-/// A `server.toml` in the config clone is never read: with no `server.yaml`
+/// A `server.toml` in the clone is never read: with no `server.yaml`
 /// the policy stays at its defaults.
 #[tokio::test]
 async fn a_server_toml_is_never_read_as_the_server_config() {

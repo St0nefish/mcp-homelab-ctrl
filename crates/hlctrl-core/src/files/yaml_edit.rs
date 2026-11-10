@@ -192,6 +192,31 @@ impl<'a> Doc<'a> {
     /// kept; the warning says so, for the caller to report.
     pub fn remove_block(&self, start: usize) -> (Change, Option<String>) {
         let end = self.block_end(start, self.indent(start));
+        self.remove_lines(start, end)
+    }
+
+    /// Delete the sequence item on line `start` (`- x`) and the lines
+    /// deeper than its dash that continue it, but not the items after it at
+    /// the same indent (which [`Doc::block_end`] counts as a key's block).
+    /// A comment directly above it is kept, as [`Doc::remove_block`] keeps
+    /// one.
+    pub fn remove_item(&self, start: usize) -> (Change, Option<String>) {
+        let indent = self.indent(start);
+        let mut end = start + 1;
+        for i in start + 1..self.raw.len() {
+            if self.noise(i) {
+                continue;
+            }
+            if self.indent(i) > indent {
+                end = i + 1;
+            } else {
+                break;
+            }
+        }
+        self.remove_lines(start, end)
+    }
+
+    fn remove_lines(&self, start: usize, end: usize) -> (Change, Option<String>) {
         let above = start
             .checked_sub(1)
             .is_some_and(|i| self.body(i).trim_start_matches(' ').starts_with('#'));

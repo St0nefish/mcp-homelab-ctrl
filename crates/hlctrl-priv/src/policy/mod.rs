@@ -24,7 +24,7 @@ use std::collections::BTreeMap;
 use crate::guard::{Namespace, Pattern, PatternError, Rule, RuleSet, Segment};
 use crate::path::NormPath;
 use crate::proto::types::{NameError, RootName};
-use schema::{ComposeSection, FsSection, PolicyFile, RedactRule};
+use schema::{FsSection, PolicyFile, RedactRule};
 
 pub use schema::POLICY_VERSION;
 
@@ -75,9 +75,6 @@ pub enum PolicyError {
         #[source]
         source: PatternError,
     },
-    /// `compose.pull_budget_secs` is zero or above [`MAX_PULL_BUDGET_SECS`].
-    #[error("compose.pull_budget_secs {value}: must be from 1 to {MAX_PULL_BUDGET_SECS} (seconds)")]
-    PullBudget { value: u64 },
     #[error("{what}: {source}")]
     Name {
         what: &'static str,
@@ -346,40 +343,6 @@ pub fn is_docker_state_path(path: &NormPath) -> bool {
     seen
 }
 
-/// The `compose` section, validated (§10.10): the node's compose facts.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct Compose {
-    pull_budget: Option<std::time::Duration>,
-}
-
-/// The pull budget of a compose operation when the policy sets no
-/// `compose.pull_budget_secs`: some images (ML frameworks) are tens of
-/// gigabytes.
-pub const DEFAULT_PULL_BUDGET: std::time::Duration = std::time::Duration::from_secs(15 * 60);
-
-/// The most `compose.pull_budget_secs` may name, in seconds (two hours): the
-/// pulls run under the project's exclusive lock.
-pub const MAX_PULL_BUDGET_SECS: u64 = 2 * 60 * 60;
-
-impl Compose {
-    /// The longest all the image pulls of one compose operation may take
-    /// together: `compose.pull_budget_secs`, or [`DEFAULT_PULL_BUDGET`].
-    pub fn pull_budget(&self) -> std::time::Duration {
-        self.pull_budget.unwrap_or(DEFAULT_PULL_BUDGET)
-    }
-}
-
-fn validate_compose(compose: &ComposeSection) -> Result<Compose, PolicyError> {
-    let pull_budget = compose
-        .pull_budget_secs
-        .map(|secs| match secs {
-            1..=MAX_PULL_BUDGET_SECS => Ok(std::time::Duration::from_secs(secs)),
-            value => Err(PolicyError::PullBudget { value }),
-        })
-        .transpose()?;
-    Ok(Compose { pull_budget })
-}
-
 /// A validated policy.
 #[derive(Debug, Clone)]
 pub struct Policy {
@@ -388,7 +351,6 @@ pub struct Policy {
     path_rules: RuleSet,
     dataset_rules: RuleSet,
     redact: Vec<(Pattern, RedactRule)>,
-    compose: Compose,
     update: Option<Update>,
     sanoid: Option<Sanoid>,
     btrfs_subvolumes: Option<RuleSet>,
@@ -454,7 +416,6 @@ impl Policy {
         // fs: the guard grammar, allow entries beneath a root.
         let (path_rules, dataset_rules, redact) = compile_fs(&file.fs, &roots)?;
 
-        let compose = validate_compose(&file.compose)?;
         let update = file.update.as_ref().map(Update::from_section).transpose()?;
         let sanoid = file.sanoid.as_ref().map(Sanoid::from_section).transpose()?;
         let btrfs_subvolumes = file
@@ -478,7 +439,6 @@ impl Policy {
             path_rules,
             dataset_rules,
             redact,
-            compose,
             update,
             sanoid,
             btrfs_subvolumes,
@@ -556,11 +516,6 @@ impl Policy {
             })
         };
         covers(abs) || crate::floor::snapshot_live_paths(abs).iter().any(covers)
-    }
-
-    /// The `compose` section: the pull budget.
-    pub fn compose(&self) -> &Compose {
-        &self.compose
     }
 
     /// The validated file, as `meta.policy_get` returns it.
@@ -966,7 +921,8 @@ pub(crate) mod tests {
         }
         for compose in [
             serde_json::json!({"grants": {"app/web": {"privileged": true}}}),
-            serde_json::json!({"networks": ["net-traefik"], "pull_budget_secs": 60}),
+            serde_json::json!({"networks": ["net-traefik"]}),
+            serde_json::json!({"pull_budget_secs": 60}),
         ] {
             let mut v = base();
             v["compose"] = compose;
@@ -1013,52 +969,6 @@ pub(crate) mod tests {
         ] {
             assert!(!is_docker_state_path(&p(no)), "{no}");
         }
-    }
-
-    #[test]
-    fn the_pull_budget_defaults_and_is_bounded() {
-        use std::time::Duration;
-        // Absent: fifteen minutes, and nothing serialized.
-        let p = policy(base()).unwrap();
-        assert_eq!(p.compose().pull_budget(), Duration::from_secs(15 * 60));
-        assert_eq!(DEFAULT_PULL_BUDGET, Duration::from_secs(900));
-        let v = serde_json::to_value(p.file()).unwrap();
-        assert!(v.get("compose").is_none());
-        // A budget alone is a section: it is kept and serialized.
-        for (secs, want) in [(1u64, 1u64), (1800, 1800), (MAX_PULL_BUDGET_SECS, 7200)] {
-            let p = with_compose(serde_json::json!({"pull_budget_secs": secs})).unwrap();
-            assert_eq!(p.compose().pull_budget(), Duration::from_secs(want));
-            let v = serde_json::to_value(p.file()).unwrap();
-            assert_eq!(v["compose"]["pull_budget_secs"], secs);
-        }
-        // Zero and anything above the maximum fail the load.
-        for secs in [0u64, MAX_PULL_BUDGET_SECS + 1, u64::MAX] {
-            let e = with_compose(serde_json::json!({"pull_budget_secs": secs})).unwrap_err();
-            assert!(
-                matches!(e, PolicyError::PullBudget { value } if value == secs),
-                "{secs}: {e:?}"
-            );
-            assert!(e.to_string().contains("pull_budget_secs"), "{e}");
-        }
-        // Negative, fractional, a duration string and a bool are not an
-        // integer count of seconds.
-        for bad in [
-            serde_json::json!(-1),
-            serde_json::json!(1.5),
-            serde_json::json!("15m"),
-            serde_json::json!("900"),
-            serde_json::json!(true),
-        ] {
-            let mut v = base();
-            v["compose"] = serde_json::json!({"pull_budget_secs": bad});
-            assert!(serde_json::from_value::<PolicyFile>(v).is_err(), "{bad}");
-        }
-    }
-
-    fn with_compose(compose: serde_json::Value) -> Result<Policy, PolicyError> {
-        let mut v = base();
-        v["compose"] = compose;
-        policy(v)
     }
 
     #[test]
@@ -1223,7 +1133,6 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            compose: p.file().compose.clone(),
         };
         let file = get.to_file();
         assert!(file.update.is_none());
@@ -1274,7 +1183,6 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            compose: p.file().compose.clone(),
         };
         assert!(get.to_file().sanoid.is_none());
     }
@@ -1327,7 +1235,6 @@ pub(crate) mod tests {
             peer_uid: p.peer_uid(),
             roots: p.file().roots.clone(),
             fs: p.file().fs.clone(),
-            compose: p.file().compose.clone(),
         };
         assert!(get.to_file().snapshots.is_none());
     }

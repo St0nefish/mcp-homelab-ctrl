@@ -5,8 +5,7 @@
 //!
 //! - **admin**: everything but a `Keep` finding is admitted, so most rows
 //!   read `ok:admin`; a path the project may use on its own keeps its own
-//!   rule (`ok:project_local`, `ok:secrets_delivery`, `ok:secrets_source`,
-//!   `ok:socket_proxy:read`).
+//!   rule (`ok:project_local`, `ok:secrets_delivery`, `ok:secrets_source`).
 //! - **bare**: a tenant whose allowance is empty: refused whatever is
 //!   outside its project, with the rule the judge named.
 //! - **granted**: a tenant holding the allowance the table documents
@@ -23,12 +22,12 @@ use super::*;
 use crate::baseline::Baseline;
 use crate::compose::decide::{Decision, decide};
 use crate::compose::hostfs::Canonical;
-use crate::compose::judge::{Findings, ImageFacts};
+use crate::compose::judge::Findings;
 use crate::ops::caller::Caller;
 use crate::proto::docker_ops::HostPathReport;
 use crate::proto::role::{
-    AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, ImageRef, Mode, ProjectSet,
-    ProxyTier, Role, TenantRole,
+    AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, Mode, ProjectSet, Role,
+    TenantRole,
 };
 use crate::proto::types::ServiceName;
 
@@ -225,7 +224,6 @@ impl Env {
         facts: &BTreeMap<String, ServiceFacts>,
     ) -> Findings {
         Findings::new(check_with(&self.scope(), paths, facts, fs))
-            .with_images(ImageFacts::all(facts))
     }
 }
 
@@ -1542,7 +1540,7 @@ fn lexical_normalization() {
 }
 
 // ---------------------------------------------------------------------------
-// The allowance: subsumption, per-service entries, the image pin
+// The allowance: subsumption, per-service entries, any image
 // ---------------------------------------------------------------------------
 
 /// An `rw` entry admits a read-only mount; an `ro` entry does not admit a
@@ -1608,66 +1606,51 @@ fn a_service_entry_applies_to_its_service_only() {
     );
 }
 
-/// The allowance's `image` pin gates what the allowance admits: the service
-/// must run the pinned image as written, build nothing, and the image must
-/// qualify. What the project may do on its own is not gated.
+/// An allowance entry admits its items whatever image the service runs: a
+/// registry tag, another tag of it, a digest reference, a local build, or
+/// no image at all. Nothing in the check reads the image (CLAUDE.md, "Image
+/// Tags: The Owner's Policy").
 #[test]
-fn an_image_pin_gates_what_the_binds_admit() {
+fn an_allowance_admits_whatever_image_the_service_runs() {
     let fs = fs();
     let env = Env::web();
-    let pin = "ghcr.io/example/backup:1";
     let a = allowance(
         AllowanceFields::default(),
-        vec![(
-            "app",
-            AllowanceFields {
-                binds: vec![rw("/pool1/media")],
-                image: Some(ImageRef::parse(pin).unwrap()),
-                ..AllowanceFields::default()
-            },
-        )],
+        vec![("app", binds(vec![rw("/pool1/media")]))],
     );
     let paths = [
         HostPath::new(Some("app"), K::VolumeBind, "/pool1/media", false),
         HostPath::new(Some("app"), K::VolumeBind, "./data", false),
     ];
-    let facts = |named: &str, build: bool, qualifies: bool| {
-        let f = env.findings(&fs, &paths, &BTreeMap::new());
-        f.with_images(BTreeMap::from([(
+    for (image, build) in [
+        (Some("ghcr.io/example/backup:1"), false),
+        (Some("ghcr.io/example/backup:2"), false),
+        (Some("ghcr.io/example/backup@sha256:0123"), false),
+        (Some("someone/else:latest"), false),
+        (Some("web-app"), true),
+        (None, false),
+    ] {
+        let facts = BTreeMap::from([(
             "app".to_string(),
-            ImageFacts {
-                named: Some(named.into()),
+            ServiceFacts {
+                image: image.map(str::to_string),
                 build,
-                qualifies,
+                image_built: build,
+                ..ServiceFacts::default()
             },
-        )]))
-    };
-    let run = |f: &Findings| render(&decided(f, &tenant(a.clone()), &fs));
-    assert_eq!(run(&facts(pin, false, true)), [BINDS, LOCAL]);
-    assert_eq!(
-        run(&facts("ghcr.io/example/other:1", false, true)),
-        ["capability:image_mismatch", LOCAL]
-    );
-    assert_eq!(
-        run(&facts(pin, true, true)),
-        ["capability:image_mismatch", LOCAL]
-    );
-    assert_eq!(
-        run(&facts(pin, false, false)),
-        ["capability:image_unverified", LOCAL]
-    );
-    // No facts at all: the image is not the pin.
-    let f = env.findings(&fs, &paths, &BTreeMap::new());
-    assert_eq!(run(&f), ["capability:image_mismatch", LOCAL]);
-    // An admin is held to no pin.
-    assert_eq!(
-        render(&decided(&facts("x", true, false), &admin(), &fs)),
-        [ADMIN, LOCAL]
-    );
+        )]);
+        let f = env.findings(&fs, &paths, &facts);
+        assert_eq!(
+            render(&decided(&f, &tenant(a.clone()), &fs)),
+            [BINDS, LOCAL],
+            "{image:?}"
+        );
+        assert_eq!(render(&decided(&f, &admin(), &fs)), [ADMIN, LOCAL]);
+    }
 }
 
 // ---------------------------------------------------------------------------
-// Classes and vetted socket proxies
+// Classes and socket proxies
 // ---------------------------------------------------------------------------
 
 /// Every class enabled for every service of the project.
@@ -2127,10 +2110,9 @@ fn a_cdi_device_name_is_no_project_local_path() {
     }
 }
 
-fn tecnativa(env: &[(&str, &str)]) -> ServiceFacts {
+fn proxy(env: &[(&str, &str)]) -> ServiceFacts {
     ServiceFacts {
-        image: Some("tecnativa/docker-socket-proxy:0.3".into()),
-        image_pinned: Some("tecnativa/docker-socket-proxy:0.3".into()),
+        image: Some("tecnativa/docker-socket-proxy".into()),
         environment: env
             .iter()
             .map(|(k, v)| ((*k).to_string(), Some((*v).to_string())))
@@ -2158,114 +2140,149 @@ fn proxy_verdicts(
     [&m.admin, &m.bare, &m.granted].map(|v| v[0].clone())
 }
 
-/// The write-tier proxy opt-in (`write_proxies`) is the allowance's
-/// `socket_proxy: write`, and a read-tier proxy needs none.
+/// An allowance with every field but `binds` a socket mount could be thought
+/// to need, for every service of the project, and `binds` on the socket for
+/// two of them: none of it admits the docker socket.
 fn proxy_allowance() -> Allowance {
+    let broad = AllowanceFields {
+        privileged: true,
+        host_network: true,
+        annotations: true,
+        oom: true,
+        gpu: true,
+        secret_mounts: true,
+        ..AllowanceFields::default()
+    };
     allowance(
-        AllowanceFields::default(),
+        broad,
         vec![
-            (
-                "rw-proxy",
-                AllowanceFields {
-                    socket_proxy: ProxyTier::Write,
-                    ..AllowanceFields::default()
-                },
-            ),
-            (
-                "ro-proxy",
-                AllowanceFields {
-                    socket_proxy: ProxyTier::Read,
-                    ..AllowanceFields::default()
-                },
-            ),
             ("granted-proxy", binds(vec![rw("/var/run/docker.sock")])),
             ("agent", binds(vec![rw("/var/run/docker.sock")])),
         ],
     )
 }
 
+/// The docker socket of a socket proxy is an item at either tier: an admin
+/// is admitted, a tenant only through the baseline (these verdicts are the
+/// allowance's and the project's scope's). No allowance field admits it:
+/// not `binds` on the socket, not every other field at once.
 #[test]
-fn a_vetted_proxy_mounts_the_socket_by_tier() {
+fn a_socket_proxy_is_an_item_by_tier() {
     let a = proxy_allowance();
     let sock = "/var/run/docker.sock";
-    let read = everyone("ok:socket_proxy:read");
-    // Read tier: the project's own, for every caller.
+    // Read tier.
+    let read = "socket_proxy_not_allowed";
     assert_eq!(
-        proxy_verdicts(&a, "proxy", tecnativa(&[("CONTAINERS", "1")]), sock, &[]),
-        read
+        proxy_verdicts(&a, "proxy", proxy(&[("CONTAINERS", "1")]), sock, &[]),
+        [ADMIN, read, read]
     );
     assert_eq!(
-        proxy_verdicts(&a, "proxy", tecnativa(&[]), "/run/docker.sock", &[]),
-        read,
+        proxy_verdicts(&a, "proxy", proxy(&[]), "/run/docker.sock", &[]),
+        [ADMIN, read, read],
         "the socket's real path"
     );
+    for svc in ["proxy", "granted-proxy", "agent"] {
+        assert_eq!(
+            proxy_verdicts(&a, svc, proxy(&[("POST", "0")]), sock, &[]),
+            [ADMIN, read, read],
+            "{svc}"
+        );
+    }
     // An env_file is not a mount.
     assert_eq!(
         proxy_verdicts(
             &a,
             "proxy",
-            tecnativa(&[("POST", "0")]),
+            proxy(&[("POST", "0")]),
             sock,
             &[(K::EnvFile, "/pool1/docker/web/app.env")]
         ),
-        read
+        [ADMIN, read, read]
     );
-    // Write tier: an admin is admitted; a tenant needs `socket_proxy: write`.
-    let post = || tecnativa(&[("POST", "1")]);
+    // Write tier.
+    let post = || proxy(&[("POST", "1")]);
     let refused = "socket_proxy_write_not_allowed";
-    assert_eq!(
-        proxy_verdicts(&a, "proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
-    assert_eq!(
-        proxy_verdicts(&a, "rw-proxy", post(), sock, &[]),
-        [ADMIN, refused, "ok:allowance:socket_proxy"]
-    );
-    // A read-tier allowance does not admit a write-tier proxy.
-    assert_eq!(
-        proxy_verdicts(&a, "ro-proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
-    // The same for every service of the project.
-    let all_write = allowance(
-        AllowanceFields {
-            socket_proxy: ProxyTier::Write,
-            ..AllowanceFields::default()
-        },
-        vec![],
-    );
-    assert_eq!(
-        proxy_verdicts(&all_write, "proxy", post(), sock, &[]),
-        [ADMIN, refused, "ok:allowance:socket_proxy"]
-    );
-    // Current behaviour: `binds` on the socket do not admit a write-tier
-    // proxy; only `socket_proxy` does.
-    assert_eq!(
-        proxy_verdicts(&a, "granted-proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
-    // Wollomatic, from its flags.
-    let wollo = |args: &[&str]| ServiceFacts {
-        image: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
-        image_pinned: Some("ghcr.io/wollomatic/socket-proxy:1".into()),
+    for svc in ["proxy", "granted-proxy"] {
+        assert_eq!(
+            proxy_verdicts(&a, svc, post(), sock, &[]),
+            [ADMIN, refused, refused],
+            "{svc}"
+        );
+    }
+    // The `-allow<METHOD>` flags, whatever the image.
+    let flags = |args: &[&str]| ServiceFacts {
+        image: Some("ghcr.io/wollomatic/socket-proxy".into()),
         command: Some(args.iter().map(|s| s.to_string()).collect()),
         ..ServiceFacts::default()
     };
     assert_eq!(
-        proxy_verdicts(&a, "proxy", wollo(&["-allowGET=.*"]), sock, &[]),
-        read
+        proxy_verdicts(&a, "proxy", flags(&["-allowGET=.*"]), sock, &[]),
+        [ADMIN, read, read]
     );
     assert_eq!(
-        proxy_verdicts(&a, "proxy", wollo(&["-allowPOST=.*"]), sock, &[]),
+        proxy_verdicts(&a, "proxy", flags(&["-allowPOST=.*"]), sock, &[]),
         [ADMIN, refused, refused]
     );
+}
+
+/// A socket proxy of any image is judged by the same rule: a lookalike
+/// registry, another repository, a digest reference, a local build or a
+/// tag the project builds. No image makes it in scope, none takes the
+/// tier away, and no allowance admits any of them.
+#[test]
+fn a_socket_proxy_of_any_image_is_judged_alike() {
+    let a = proxy_allowance();
+    let sock = "/var/run/docker.sock";
+    for (image, build) in [
+        (Some("tecnativa/docker-socket-proxy"), false),
+        (Some("wollomatic/socket-proxy:1"), false),
+        (Some("evil.example/tecnativa/docker-socket-proxy"), false),
+        (Some("someone/proxy@sha256:0123"), false),
+        (Some("alpine:3"), false),
+        (Some("web-proxy"), true),
+        (None, false),
+    ] {
+        let facts = |env: &[(&str, &str)]| ServiceFacts {
+            image: image.map(str::to_string),
+            build,
+            image_built: build,
+            ..proxy(env)
+        };
+        assert_eq!(
+            proxy_verdicts(&a, "proxy", facts(&[]), sock, &[]),
+            [
+                ADMIN,
+                "socket_proxy_not_allowed",
+                "socket_proxy_not_allowed"
+            ],
+            "{image:?}"
+        );
+        assert_eq!(
+            proxy_verdicts(&a, "granted-proxy", facts(&[]), sock, &[]),
+            [
+                ADMIN,
+                "socket_proxy_not_allowed",
+                "socket_proxy_not_allowed"
+            ],
+            "{image:?}"
+        );
+        assert_eq!(
+            proxy_verdicts(&a, "granted-proxy", facts(&[("POST", "1")]), sock, &[]),
+            [
+                ADMIN,
+                "socket_proxy_write_not_allowed",
+                "socket_proxy_write_not_allowed"
+            ],
+            "{image:?}"
+        );
+    }
 }
 
 #[test]
 fn each_disqualifier_leaves_the_socket_to_the_binds() {
     let a = proxy_allowance();
     let sock = "/var/run/docker.sock";
-    let base = || tecnativa(&[]);
+    let base = || proxy(&[]);
     type Extra = Vec<(HostPathKind, &'static str)>;
     type Disqualify = fn(&mut ServiceFacts);
     let mut cases: Vec<(&str, ServiceFacts, Extra)> = vec![
@@ -2287,7 +2304,7 @@ fn each_disqualifier_leaves_the_socket_to_the_binds() {
             vec![(K::SecretFile, "/pool1/docker/web/secrets/db")],
         ),
     ];
-    let disqualifiers: [(&str, Disqualify); 13] = [
+    let disqualifiers: [(&str, Disqualify); 8] = [
         ("privileged", |f| f.privileged = true),
         ("cap_add", |f| f.cap_add = vec!["NET_ADMIN".into()]),
         ("group_add", |f| f.group_add = vec!["video".into()]),
@@ -2300,17 +2317,6 @@ fn each_disqualifier_leaves_the_socket_to_the_binds() {
         ("host namespace", |f| f.host_namespace = true),
         ("unconfined", |f| f.unconfined = true),
         ("volumes_from", |f| f.volumes_from = true),
-        ("built here", |f| f.build = true),
-        ("its repository built in the project", |f| {
-            f.image_built = true
-        }),
-        ("not pinned by the helper", |f| {
-            f.image_pinned = None;
-        }),
-        ("wrong image", |f| f.image = Some("alpine:3.21".into())),
-        ("lookalike registry", |f| {
-            f.image = Some("evil.example/tecnativa/docker-socket-proxy".into());
-        }),
     ];
     for (name, set) in disqualifiers {
         let mut f = base();

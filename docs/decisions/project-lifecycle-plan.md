@@ -1,5 +1,7 @@
 # Plan: project lifecycle tools (create, teardown, rename, route, drift)
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 > **Point-in-time record.** The plan the project lifecycle tools were built from
 > (November 2026, branch `feat/tcm-lifecycle`), kept as written apart from the notes
 > below. The living specs (`docs/TOOLS.md` *Project lifecycle tools*,
@@ -26,6 +28,24 @@
 >   `gw_priority` and health drift).
 > - The VM suite (`helper_lifecycle.rs`) covers the new helper ops, not a whole
 >   create, route or teardown: the guest has no traefik fixture.
+>
+> **Limits removed (2026-11-10, branch `feat/lifecycle-all-fs`).** Three of the as-built
+> limits above no longer hold:
+>
+> - Create, teardown and rename serve every inventory filesystem (`zfs`, `btrfs`,
+>   `directory`), through one dispatch on the node's `filesystem`
+>   (`lifecycle::storage::Storage`) onto existing helper ops: btrfs `subvolume_create`,
+>   `snapshot_delete`, `subvolume_delete`; directory `dir.create`, `file.remove`,
+>   `dir.remove`. One op was added, `dir.rename` (a same-filesystem rename of a project
+>   directory or subvolume, refused while anything holds it), as no rename of a directory
+>   existed. `btrfs.subvolume_delete`'s `project_directory` blocker now applies to a
+>   subvolume that holds a compose file, the rule `dir.remove` keeps, so a teardown that
+>   removed the compose files can delete it. The protocol stayed 6 (additive).
+> - Rename rewrites the references it can through the file tools (`fix_references`:
+>   compose and `.env` lines beneath a root, this project's and others'); host files and
+>   policy entries stay in `left_for_you`.
+> - Teardown removes every `net-rp-*` network the project owns and no other project
+>   joins, in one traefik edit and one `up`.
 
 ## Summary
 1. **Five new MCP tools, each with a CLI twin.**

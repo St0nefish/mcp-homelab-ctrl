@@ -1,5 +1,7 @@
 # Two caller roles: admin and tenant
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 Status: **implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
 against master 0.4.0 (`9863c21`), and brought in line with the code afterwards. 0.4.0 is
 not released, and it will not be released until this lands. Three callers appear in it:
@@ -53,7 +55,7 @@ controller asserts:
   - It carries the grant's project set too, so the helper also refuses exec, logs and
     `secret.*` outside it. That is a second check behind the server's.
   - Inside its project a tenant may do anything: edit, deploy, update, restart, rebuild.
-  - Outside it, it is limited to its allowance plus the baseline (the ratchet).
+  - Outside it, it is limited to its allowance plus the baseline (the ceiling).
 
 The helper trusts the asserted role. Whoever holds the controller's SSH key is already
 root-equivalent on the node, so this moves a compromised controller's ceiling from
@@ -120,7 +122,6 @@ record, section 1.5).
 - `version`, `peer_uid`
 - `roots`
 - `fs.*`
-- `compose.pull_budget_secs`
 - `update.*`
 - `snapshots.pre_ttl`
 - `sanoid`
@@ -143,31 +144,44 @@ The full mapping is in section 1 of the disposition file. The grant and `server.
 schema as built is in `TOOLS.md` (`homelab_grant_schema`, Configuration); the disposition
 file's section 2 is the shape as first proposed.
 
-## Tenant allowances and the ratchet
+## Tenant allowances and the ceiling
 
 A tenant's out-of-scope items are allowed when they appear in the grant's allowance or in
 the project's **baseline**:
 
-- **What the baseline is:** the set of out-of-scope items an admin established.
+- **What the baseline is:** the **ceiling** the admin set for each service: the
+  out-of-scope items a tenant may work up to, never beyond.
 - **Admin runs record it.** The helper keeps it as root-owned state on the node, per project.
   It lives on the node because the CLI never goes through the server.
 - **It is seeded once** from the running containers when no record exists, by the first
   tenant run that records what it deploys (a one-shot, `start` or `restart` judges with
-  the seed and writes none). Anything the
+  the seed and writes none; the seed is written whole). Anything the
   owner built by ssh counts as the status quo, but for its elevated items: the seed
   admits only non-elevated ones (owner decision D12), because a container does not show
   the definition it was started from. For an elevated item the status quo is what an
   admin `up` recorded; it reaches the baseline only through an admin run or
-  `compose.baseline_add`.
-- **It only shrinks for tenants.** Every tenant run intersects the baseline with the current
-  render and writes the smaller set back. A tenant may remove an item, but once removed it
-  never comes back for a tenant. It may not add a new one.
-- **Only an admin run grows it,** and only for what the run deploys: an admin `up` of named
-  services replaces the entries of those services (and what they depend on) with the
-  render's items, and leaves every other entry as it was; a `start` or `restart` and a
-  one-shot record nothing of their own. A server-approved change reaches the baseline
-  through `compose.baseline_add`, which adds exactly the items the owner was shown. There is
-  no tool surface for `compose.baseline_add`.
+  the admin's `compose.baseline_add` or `_set`.
+- **A tenant run never changes it.** A tenant reads the baseline against its render
+  (`baseline::ceiling`) and writes nothing: a one-shot, `start`, `restart`, `up` and
+  `rebuild` leave the record as it was. A tenant may run with less than the ceiling (drop
+  a bind, a device, a capability, `privileged`) and put the item back in a later run,
+  up to the ceiling and with no more than it holds; a writable mount made read-only may
+  be made writable again. The elevated items still pin to the service's definition
+  (D9): an elevated item is admitted only while the definition, the image ignored
+  entirely (tag and digest), is the one the admin approved, so restoring it in that
+  definition passes and restoring it with another definition field changed is refused
+  until the field is back too.
+- **Only an admin changes it,** and only on purpose or for what the owner approved:
+  an admin `up` of named services replaces the entries of those services (and what they
+  depend on) with the render's items (D33: an approved admin `up` adds its new items), and
+  leaves every other entry as it was; a `start` or `restart` and a one-shot record
+  nothing of their own. Three admin-only ops change the record and report a structured
+  `BaselineChange` (project, service, what was added and removed, whether the definition
+  pin moved) each, with a `dry_run` the server shows the owner before asking once:
+  `compose.baseline_set` (the service's current rendered definition becomes its ceiling),
+  `compose.baseline_add` (an item joins it; also what the server sends after an approval)
+  and `compose.baseline_remove` (an item leaves it). The tools are
+  `homelab_compose_baseline_set`, `_add` and `_remove`, operator-only (never grantable).
 - **A read op exposes the baseline**, for visibility.
 
 Granularity:
@@ -183,8 +197,9 @@ Granularity:
 - **The shared-network case is a grant default instead:** a new service behind traefik is
   covered by `server.yaml` `shared.nodes.<node>.networks`. For example,
   `[net-traefik, net-internet]`.
-- **Renaming a service drops its baseline.** The tenant is then refused until an admin run
-  or a grant field restores it.
+- **Renaming a service leaves it without a baseline.** The new name has no entry, so the
+  tenant is refused until an admin run or a grant field gives it one; the old name's entry
+  stays, unused, until an admin run drops it.
 
 **Elevated items** are everything root-equivalent or host-reaching, and nothing more, one
 compiled-in definition (`baseline::item::elevated`). An elevated item asks the admin when
@@ -212,32 +227,27 @@ set costs usability:
   `/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or
   `/etc/machine-id` (or beneath one) is not elevated: public, non-secret data a container
   reads to agree with its host. A writable bind of one is;
-- a writable `docker/system` bind, a write-tier socket proxy, block or overlay volumes,
+- a writable `docker/system` bind, a socket proxy's docker socket (either tier, any
+  image), block or overlay volumes,
   `use_api_socket`, `build.privileged`, shared propagation and writable recursive binds.
 
 The server's `shared` section refuses an elevated key by this same definition
 (`baseline::item::elevated_allowance`, in the helper's library).
 
-A grant allowance may pin a compose `image` for a service. The server sends a tenant's
-allowance as one entry per grant rule (and one for the server's `shared` set), each with the
-rule's own `services`, never merged (`hlctrl-mcp` `role::resolve_allowance`). The helper
-judges each entry on its own: an item is admitted by one entry that applies to its service
-and admits it, and an entry's `image` pin and `secret_mounts` bind only that entry's own
-items (`compose/decide/tenant.rs` `Tenant::usable`, `Fields::secret_bind`). A pinned entry
-admits its items only while the service runs that entry's image; an unpinned entry's items
-hold for any image. Two rules may therefore pin different images for one service, and one
-rule's `secret_mounts` never widens another rule's bind. A patch that adds a second image to
-an existing rule's allowance is `patch_allowance_image_conflict`.
+The server sends a tenant's allowance as one entry per grant rule (and one for the server's
+`shared` set), each with the rule's own `services`, never merged (`hlctrl-mcp`
+`role::resolve_allowance`). The helper judges each entry on its own: an item is admitted by
+one entry that applies to its service and admits it, whatever image the service runs, and
+an entry's `secret_mounts` widens only that entry's own binds (`compose/decide/tenant.rs`
+`Fields::secret_bind`). No allowance field names an image.
 
 Per role:
 
 - **Tenant:** a baseline elevated item is pinned by the service's definition (minus the
-  image tag and digest) and holds only while the service builds nothing. The image the
-  service runs must have come from a registry: a run that starts it pulls the image and
-  runs it pinned to the digest the registry served (within `pull_budget_secs`; a failed
-  pull refuses the run), and the pulled image must have non-empty `RepoDigests` and be
-  produced by no `build:`. So a tenant can update the image but can't swap a locally
-  built one, or a different image, into the admin's `privileged` service. A writable bind over the
+  image tag and digest) and holds only while the service builds nothing (nor runs an image
+  another service of the project builds). The image's content is never checked: nothing is
+  pulled, inspected or compared to a digest, so the service takes whatever its tag names
+  after the next `pull`; changing its repository is a definition change. A writable bind over the
   project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
   by the baseline or an allowance. Nor does the baseline admit a path that reaches
   another project's `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,

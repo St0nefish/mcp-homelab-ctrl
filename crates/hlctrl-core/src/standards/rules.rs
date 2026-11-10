@@ -1154,27 +1154,8 @@ fn socket(ctx: &mut Ctx<'_>, svc: &str, def: &Value) {
     else {
         return;
     };
-    let loc = ctx.locate(&[Key("services"), Key(svc), Key("volumes")]);
-    let image = def.get("image").and_then(Value::as_str).unwrap_or("");
-    let repo = image_repo(image);
-    if !ctx.cfg.socket_proxy_images.contains(&repo) {
-        let vetted = ctx.cfg.socket_proxy_images.join(", ");
-        ctx.push(
-            Rule::SocketMount,
-            s,
-            loc,
-            format!("service {svc} ({image}) mounts the docker socket"),
-            format!(
-                "reach the docker API through a socket proxy ({}) instead of the socket",
-                if vetted.is_empty() {
-                    "none configured"
-                } else {
-                    &vetted
-                }
-            ),
-        );
-        return;
-    }
+    // Whatever the image: a service that mounts the socket is a socket proxy
+    // and is held to its hardening.
     let mut missing: Vec<(&str, Vec<Seg<'_>>)> = Vec::new();
     if !bool_at(vol, "read_only") {
         missing.push(("the socket mounted `:ro`", vec![Key("volumes")]));

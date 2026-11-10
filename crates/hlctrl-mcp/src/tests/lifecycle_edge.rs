@@ -4,7 +4,7 @@
 //! grant is refused, and a run that stops part-way.
 
 use approval::elicit::Answer;
-use hlctrl_core::lifecycle::lab::Lab;
+use hlctrl_core::lifecycle::lab::{Filesystem, Lab};
 use hlctrl_priv::proto::docker_ops::ComposeVerb;
 
 use super::*;
@@ -406,29 +406,162 @@ async fn a_grant_creates_in_its_root_without_a_route_and_only_there() {
     assert!(datasets(&lab).contains(&"tank/apps/photos".to_string()));
 }
 
+const NON_ZFS: [Filesystem; 2] = [Filesystem::Btrfs, Filesystem::Directory];
+
+/// On btrfs and directory nodes the same tools run: a create (unasked
+/// without a route, for the owner and for a grant in its root), a teardown
+/// asked once with the irreversibility in the prompt, a rename that
+/// rewrites another project's `.env`, each logged.
 #[tokio::test]
-async fn a_create_on_a_node_without_zfs_is_unsupported_with_a_hint() {
-    let Some(lab) = Lab::new() else { return };
+async fn create_teardown_and_rename_run_on_btrfs_and_directory_nodes() {
+    for fs in NON_ZFS {
+        let Some(lab) = Lab::with(fs) else { return };
+        let tmp = tempfile::tempdir().unwrap();
+        let server = lab_server(&lab, tmp.path());
+        let step = if fs == Filesystem::Btrfs {
+            "subvolume"
+        } else {
+            "directory"
+        };
+        let (Json(out), asked) = in_asking_session(
+            "homelab_project_create",
+            &[],
+            server.homelab_project_create(args(json!({
+                "node": "box4", "project": "photos", "reason": "r"}))),
+        )
+        .await;
+        let out = out.0;
+        assert!(out.get("error").is_none(), "{fs:?}: {out}");
+        assert!(asked.is_empty());
+        assert_eq!(
+            statuses(&out),
+            steps(&[(step, "done"), ("env", "done"), ("secrets_dir", "done")]),
+            "{out}"
+        );
+        // A grant in its root creates there too.
+        let rooted = grant_with(json!({"allow": [{
+            "ops": ["project.create"],
+            "target": {"type": "root", "node": "box4", "root": "apps"}}]}));
+        let (Json(out), _) = in_asking_session(
+            "homelab_project_create",
+            &[],
+            principal::scope(
+                rooted,
+                server.homelab_project_create(args(json!({
+                    "node": "box4", "project": "books", "reason": "r"}))),
+            ),
+        )
+        .await;
+        assert!(out.0.get("error").is_none(), "{fs:?}: {}", out.0);
+        assert!(lab.apps().join("books/.env").is_file());
+
+        let old = lab.apps().join("media").display().to_string();
+        std::fs::write(
+            lab.apps().join("photos/compose.yaml"),
+            "name: photos\nservices: {}\n",
+        )
+        .unwrap();
+        std::fs::write(lab.apps().join("photos/.env"), format!("MEDIA={old}/x\n")).unwrap();
+        let (Json(out), asked) = in_asking_session(
+            "homelab_project_rename",
+            &[Answer::Approved],
+            server.homelab_project_rename(args(
+                json!({"node": "box4", "project": "media", "to": "films", "reason": "r"}),
+            )),
+        )
+        .await;
+        let out = out.0;
+        assert!(out.get("error").is_none(), "{fs:?}: {out}");
+        assert!(statuses(&out).iter().all(|(_, s)| s == "done"), "{out}");
+        assert_eq!(asked.len(), 1);
+        assert_steps_listed(&asked[0], &["(dir.rename)", "replace "]);
+        let new = lab.apps().join("films").display().to_string();
+        assert_eq!(
+            std::fs::read_to_string(lab.apps().join("photos/.env")).unwrap(),
+            format!("MEDIA={new}/x\n")
+        );
+
+        let (Json(out), asked) = in_asking_session(
+            "homelab_project_teardown",
+            &[Answer::Approved],
+            server.homelab_project_teardown(args(teardown_args())),
+        )
+        .await;
+        let out = out.0;
+        assert!(out.get("error").is_none(), "{fs:?}: {out}");
+        assert_eq!(statuses(&out).last().unwrap().0, "destroy", "{out}");
+        assert_eq!(asked.len(), 1);
+        assert_steps_listed(&asked[0], &["nothing can be restored"]);
+        assert!(!lab.apps().join("films").exists());
+        assert_eq!(
+            Lab::landed(tmp.path()).len(),
+            4,
+            "{fs:?}: one entry per call"
+        );
+    }
+}
+
+/// What binds every caller on a directory node (a symlink the file tools do
+/// not remove) refuses before the owner is asked; a down that fails on
+/// btrfs is `lifecycle_incomplete` with the journal.
+#[tokio::test]
+async fn teardown_refusal_and_partial_run_on_btrfs_and_directory() {
+    let Some(lab) = Lab::with(Filesystem::Directory) else {
+        return;
+    };
     let tmp = tempfile::tempdir().unwrap();
     let server = lab_server(&lab, tmp.path());
-    let state = tmp.path().join("state");
-    std::fs::write(
-        state.join("inventory/nodes.yaml"),
-        lab.inventory_yaml()
-            .replace("filesystem: zfs", "filesystem: directory"),
+    std::os::unix::fs::symlink("/etc", lab.apps().join("media/etc")).unwrap();
+    let (Json(out), asked) = in_asking_session(
+        "homelab_project_teardown",
+        &[],
+        server.homelab_project_teardown(args(teardown_args())),
     )
-    .unwrap();
+    .await;
+    assert_eq!(out.0["rule"], "lifecycle:destroy_blocked", "{}", out.0);
+    assert!(asked.is_empty());
+    assert!(lab.st().compose.is_empty());
+
+    let Some(lab) = Lab::with(Filesystem::Btrfs) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().fail_compose.push(ComposeVerb::Down);
+    let (Json(out), _) = in_asking_session(
+        "homelab_project_teardown",
+        &[Answer::Approved],
+        server.homelab_project_teardown(args(teardown_args())),
+    )
+    .await;
+    assert_eq!(out.0["error"], "lifecycle_incomplete", "{}", out.0);
+    assert_eq!(statuses(&out.0)[0].1, "failed", "{}", out.0);
+    assert!(lab.apps().join("media").is_dir());
+}
+
+/// `fix_references` takes `["none"]` or preflight ids; anything else is
+/// refused before anything runs.
+#[tokio::test]
+async fn rename_fix_references_is_parsed_at_the_edge() {
+    let Some(lab) = Lab::with(Filesystem::Directory) else {
+        return;
+    };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
     let Json(out) = server
-        .homelab_project_create(args(json!({
-            "node": "box4", "project": "photos", "reason": "r"})))
+        .homelab_project_rename(args(json!({
+            "node": "box4", "project": "media", "to": "films", "reason": "r",
+            "fix_references": ["bogus"]})))
         .await;
-    assert_eq!(out.0["error"], "unsupported", "{}", out.0);
-    assert_eq!(
-        out.0["hints"][0]["rule"], "unsupported:datasets",
-        "{}",
-        out.0
-    );
-    assert!(lab.h.calls_of(Method::ZfsCreate).is_empty());
+    assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    let Json(out) = server
+        .homelab_project_rename(args(json!({
+            "node": "box4", "project": "media", "to": "films", "reason": "r",
+            "fix_references": ["ref-99"]})))
+        .await;
+    assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    assert!(lab.st().compose.is_empty());
+    assert!(lab.apps().join("media").is_dir());
 }
 
 #[tokio::test]

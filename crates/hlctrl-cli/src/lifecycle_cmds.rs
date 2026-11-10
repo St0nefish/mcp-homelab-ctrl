@@ -80,10 +80,13 @@ pub enum LifecycleCmd {
         #[arg(long = "check", value_enum)]
         checks: Vec<DriftCheckArg>,
     },
-    /// Rename a dataset-backed compose project (directory, dataset and
-    /// replica): stop, release NFS, zfs rename, rename the replica, rewrite
-    /// PROJECT_BASE_PATH, move the sanoid sections, start again, and list
-    /// what still names the old path. `--preflight` prints the plan only.
+    /// Rename a compose project on any node filesystem: stop, rename its
+    /// storage (ZFS: release NFS, zfs rename, rename the replica; btrfs or
+    /// directory: one same-filesystem directory rename), rewrite
+    /// PROJECT_BASE_PATH, move the sanoid sections (ZFS), rewrite the
+    /// compose and `.env` files that name the old path (`--fix-references`),
+    /// start again, and list what still names the old path. `--preflight`
+    /// prints the plan only.
     #[command(name = "project-rename")]
     Rename {
         project: String,
@@ -92,6 +95,11 @@ pub enum LifecycleCmd {
         /// The new directory and dataset leaf.
         #[arg(long)]
         to: String,
+        /// Which references to the old path are rewritten in compose and
+        /// `.env` files: `all` (the default), `none`, or dependent ids from
+        /// the preflight (`ref-3,ref-5`).
+        #[arg(long, value_delimiter = ',', default_value = "all")]
+        fix_references: Vec<String>,
         #[arg(long)]
         preflight: bool,
         #[arg(long)]
@@ -100,8 +108,9 @@ pub enum LifecycleCmd {
         no_changelog: bool,
     },
     /// Take a compose project off a node whole: compose down, its networks,
-    /// its reverse-proxy network on traefik, its dataset (IRREVERSIBLE),
-    /// its sanoid sections, its replica. Prints the preflight (dependents,
+    /// its reverse-proxy networks on traefik, its storage (IRREVERSIBLE: a
+    /// ZFS dataset with its sanoid sections and replica, a btrfs subvolume
+    /// with its snapshots, or a plain directory tree). Prints the preflight (dependents,
     /// blockers, steps) first; `--preflight` stops there. Otherwise
     /// `<node>/<project>` must be retyped, unless `--yes`.
     #[command(name = "project-teardown")]
@@ -124,9 +133,10 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
-    /// Create a compose project on a ZFS node: its dataset (with the node's
-    /// standards `datasets.props`), a sanoid section (`sanoid_template`),
-    /// `.env` with PROJECT_BASE_PATH, `secrets/`, optionally its own
+    /// Create a compose project on any node filesystem: its storage (ZFS: a
+    /// dataset with the node's standards `datasets.props` and a sanoid
+    /// section from `sanoid_template`; btrfs: a subvolume; directory: a
+    /// directory), `.env` with PROJECT_BASE_PATH, `secrets/`, optionally its own
     /// reverse-proxy network (`--route`) and a first compose file
     /// (`--scaffold`).
     #[command(name = "project-create")]
@@ -353,12 +363,18 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             project,
             node,
             to,
+            fix_references,
             preflight,
             reason,
             no_changelog,
         } => {
             use hlctrl_core::lifecycle::rename::{self as lc, RenameReq};
-            let req = RenameReq { node, project, to };
+            let req = RenameReq {
+                node,
+                project,
+                to,
+                fix_references: lc::FixReferences::parse(&fix_references)?,
+            };
             let r = if preflight {
                 lc::preflight(&ctx(&reason), req).await
             } else {
@@ -633,7 +649,7 @@ mod tests {
     /// helper, each journal as `-o json` prints it.
     mod lab {
         use clap::Parser;
-        use hlctrl_core::lifecycle::lab::Lab;
+        use hlctrl_core::lifecycle::lab::{Filesystem, Lab};
         use hlctrl_priv::proto::docker_ops::ComposeVerb;
         use serde_json::Value;
 
@@ -655,7 +671,11 @@ mod tests {
 
         impl Run {
             fn new() -> Option<Self> {
-                let lab = Lab::new()?;
+                Self::on(Filesystem::Zfs)
+            }
+
+            fn on(fs: Filesystem) -> Option<Self> {
+                let lab = Lab::with(fs)?;
                 let tmp = tempfile::tempdir().unwrap();
                 let state = lab.state_repo(tmp.path());
                 Some(Self {
@@ -923,22 +943,168 @@ mod tests {
             assert!(r.unwrap(), "{out:?}");
         }
 
+        const NON_ZFS: [Filesystem; 2] = [Filesystem::Btrfs, Filesystem::Directory];
+
+        /// Create, rename and teardown on btrfs and directory nodes, the
+        /// same commands as on ZFS: each storage step done, the journal
+        /// printed, the changelog written.
         #[tokio::test]
-        async fn create_on_a_node_without_zfs_is_unsupported_with_a_hint() {
-            let Some(mut t) = Run::new() else { return };
-            t.inv = Inventory::from_str(
-                &t.lab
-                    .inventory_yaml()
-                    .replace("filesystem: zfs", "filesystem: directory"),
-            )
-            .unwrap();
-            let (r, _) = t.run(&["project-create", "photos", "--node", "box4"]).await;
+        async fn create_rename_and_teardown_on_btrfs_and_directory() {
+            for fs in NON_ZFS {
+                let Some(t) = Run::on(fs) else { return };
+                let step = if fs == Filesystem::Btrfs {
+                    "subvolume"
+                } else {
+                    "directory"
+                };
+                let (r, out) = t
+                    .run(&[
+                        "project-create",
+                        "photos",
+                        "--node",
+                        "box4",
+                        "--mode",
+                        "0750",
+                    ])
+                    .await;
+                assert!(r.unwrap(), "{fs:?}: {out:?}");
+                let j = out.last().unwrap();
+                assert_eq!(
+                    statuses(j)[0],
+                    (step.to_string(), "done".to_string()),
+                    "{j}"
+                );
+                assert!(t.lab.apps().join("photos/.env").is_file());
+
+                let old = t.lab.apps().join("media").display().to_string();
+                std::fs::write(
+                    t.lab.apps().join("photos/.env"),
+                    format!(
+                        "PROJECT_BASE_PATH={}\nMEDIA={old}/data\n",
+                        t.lab.apps().join("photos").display()
+                    ),
+                )
+                .unwrap();
+                std::fs::write(
+                    t.lab.apps().join("photos/compose.yaml"),
+                    "name: photos\nservices: {}\n",
+                )
+                .unwrap();
+                let (r, out) = t
+                    .run(&["project-rename", "media", "--node", "box4", "--to", "films"])
+                    .await;
+                assert!(r.unwrap(), "{fs:?}: {out:?}");
+                let j = out.last().unwrap();
+                assert!(statuses(j).iter().all(|(_, s)| s == "done"), "{fs:?}: {j}");
+                assert!(
+                    statuses(j).iter().any(|(i, _)| i == "fix_references"),
+                    "{j}"
+                );
+                let env = std::fs::read_to_string(t.lab.apps().join("photos/.env")).unwrap();
+                assert!(
+                    env.contains(&format!(
+                        "MEDIA={}/data",
+                        t.lab.apps().join("films").display()
+                    )),
+                    "{env}"
+                );
+
+                // `media` sets `name: media`: the compose project keeps its name.
+                let (r, out) = t
+                    .run(&["project-teardown", "media", "--node", "box4", "--yes"])
+                    .await;
+                assert!(r.unwrap(), "{fs:?}: {out:?}");
+                let j = out.last().unwrap();
+                let ids: Vec<String> = statuses(j).into_iter().map(|(i, _)| i).collect();
+                assert_eq!(ids.last().map(String::as_str), Some("destroy"), "{j}");
+                assert!(!ids.iter().any(|i| i == "sanoid" || i == "destroy_replica"));
+                assert!(!t.lab.apps().join("films").exists(), "{fs:?}");
+                assert_eq!(Lab::landed(t.tmp.path()).len(), 3, "one entry per call");
+            }
+        }
+
+        /// `--fix-references none` rewrites nothing; a preflight lists the
+        /// reference as fixable with its id.
+        #[tokio::test]
+        async fn rename_fix_references_none_leaves_the_files() {
+            let Some(t) = Run::on(Filesystem::Directory) else {
+                return;
+            };
+            let old = t.lab.apps().join("media").display().to_string();
+            let photos = t.lab.apps().join("photos");
+            std::fs::create_dir_all(&photos).unwrap();
+            std::fs::write(photos.join(".env"), format!("MEDIA={old}\n")).unwrap();
+            std::fs::write(photos.join("compose.yaml"), "name: photos\nservices: {}\n").unwrap();
+            let (r, out) = t
+                .run(&[
+                    "project-rename",
+                    "media",
+                    "--node",
+                    "box4",
+                    "--to",
+                    "films",
+                    "--preflight",
+                ])
+                .await;
+            assert!(r.unwrap());
+            let deps = out.last().unwrap()["dependents"].to_string();
+            assert!(
+                deps.contains("env_reference") && deps.contains("\"fixable\":true"),
+                "{deps}"
+            );
+            let (r, out) = t
+                .run(&[
+                    "project-rename",
+                    "media",
+                    "--node",
+                    "box4",
+                    "--to",
+                    "films",
+                    "--fix-references",
+                    "none",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            assert_eq!(
+                std::fs::read_to_string(photos.join(".env")).unwrap(),
+                format!("MEDIA={old}\n")
+            );
+            assert!(
+                out.last().unwrap()["left_for_you"]
+                    .to_string()
+                    .contains("env_reference")
+            );
+        }
+
+        /// A directory teardown that would meet a symlink is refused before
+        /// anything runs; a failed down on btrfs exits non-zero with the
+        /// journal.
+        #[tokio::test]
+        async fn teardown_refusal_and_partial_run_off_zfs() {
+            let Some(t) = Run::on(Filesystem::Directory) else {
+                return;
+            };
+            std::os::unix::fs::symlink("/etc", t.lab.apps().join("media/etc")).unwrap();
+            let (r, _) = t
+                .run(&["project-teardown", "media", "--node", "box4", "--yes"])
+                .await;
             let e = r.unwrap_err();
-            let e = e.downcast_ref::<HlError>().expect("typed");
-            let env = hlctrl_core::error::envelope(e);
-            assert_eq!(env["error"], "unsupported");
-            assert_eq!(env["hints"][0]["rule"], "unsupported:datasets", "{env}");
-            assert!(t.lab.h.calls().is_empty());
+            let env = hlctrl_core::error::envelope(e.downcast_ref::<HlError>().expect("typed"));
+            assert_eq!(env["rule"], "lifecycle:destroy_blocked", "{env}");
+            assert!(t.lab.apps().join("media/compose.yaml").is_file());
+
+            let Some(t) = Run::on(Filesystem::Btrfs) else {
+                return;
+            };
+            t.lab.st().fail_compose.push(ComposeVerb::Down);
+            let (r, out) = t
+                .run(&["project-teardown", "media", "--node", "box4", "--yes"])
+                .await;
+            assert!(!r.unwrap(), "a partial run is not a success");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "partial", "{j}");
+            assert_eq!(statuses(j)[0].1, "failed", "{j}");
+            assert!(t.lab.apps().join("media").is_dir());
         }
 
         #[tokio::test]

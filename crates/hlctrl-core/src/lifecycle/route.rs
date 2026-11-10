@@ -30,7 +30,7 @@ use crate::files::attrs::AttrRequest;
 use crate::files::read::read_write_base;
 use crate::files::target::{FileSelector, ResolvedFile, resolve_file};
 use crate::fs::guard::Operation;
-use crate::standards::{Finding, Target};
+use crate::standards::{Finding, RP_PREFIX, Target};
 
 /// Add or remove.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -60,6 +60,9 @@ pub struct RoutePlan {
     pub before: String,
     /// `None`: the file already says what was asked.
     pub after: Option<String>,
+    /// More networks taken out in the same edit ([`plan_remove_all`]):
+    /// each is removed after `network`, in its own step.
+    pub extra_networks: Vec<String>,
     pub steps: Vec<PlannedStep>,
     pub warnings: Vec<String>,
 }
@@ -268,9 +271,94 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RouteRequest) -> Result<RoutePlan
         resolved,
         before,
         after,
+        extra_networks: Vec::new(),
         steps,
         warnings: Vec::new(),
     })
+}
+
+impl RoutePlan {
+    /// Every network the plan adds or removes.
+    pub fn networks(&self) -> Vec<String> {
+        std::iter::once(self.network.clone())
+            .chain(self.extra_networks.iter().cloned())
+            .collect()
+    }
+}
+
+/// The step id of removing `network`, the `n`th of a plan's networks.
+fn network_remove_id(n: usize, network: &str) -> String {
+    if n == 0 {
+        "network_remove".to_string()
+    } else {
+        format!("network_remove:{network}")
+    }
+}
+
+/// One route removal for every network of `networks` (a teardown's
+/// `net-rp-*` networks): one edit of traefik's compose file that takes them
+/// all out, one `up` of traefik, then each network removed. `None` for no
+/// network.
+///
+/// # Errors
+///
+/// As [`plan`]'s, for the first network; the standards check on the edit
+/// that takes them all out.
+pub async fn plan_remove_all(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    project: &ProjectName,
+    networks: &[String],
+) -> Result<Option<RoutePlan>> {
+    let Some((first, rest)) = networks.split_first() else {
+        return Ok(None);
+    };
+    let slug = |n: &str| n.trim_start_matches(RP_PREFIX).to_string();
+    let mut p = plan(
+        ctx,
+        RouteRequest {
+            node: node.to_string(),
+            slug: slug(first),
+            action: RouteAction::Remove,
+            project: Some(project.clone()),
+        },
+    )
+    .await?;
+    if rest.is_empty() {
+        return Ok(Some(p));
+    }
+    let mut text = p.after.clone().unwrap_or_else(|| p.before.clone());
+    for n in rest {
+        if let Some(e) = rp::plan_remove(&text, p.service.as_str(), &slug(n))? {
+            text = e.after;
+        }
+    }
+    p.after = (text != p.before).then_some(text);
+    if let Some(after) = &p.after {
+        let added = added_findings(ctx, node, &p.resolved, &p.before, after).await?;
+        if !added.is_empty() {
+            let lines: Vec<String> = added.iter().map(Finding::line_text).collect();
+            return Err(HlError::InvalidInput {
+                message: format!(
+                    "the edit of traefik's compose file would add compose standards findings \
+                     ({}); nothing was changed",
+                    lines.join("; ")
+                ),
+            });
+        }
+    }
+    p.extra_networks = rest.to_vec();
+    let all = p.networks().join(", ");
+    if let Some(edit) = p.steps.iter_mut().find(|s| s.id == "edit") {
+        edit.action = format!("take out {all} in {}", p.resolved.path);
+    }
+    for (i, n) in rest.iter().enumerate() {
+        p.steps.push(PlannedStep::new(
+            &network_remove_id(i + 1, n),
+            format!("remove network {n} on {node}"),
+        ));
+    }
+    Ok(Some(p))
 }
 
 /// What the approval prompt is asked for a route plan.
@@ -397,10 +485,12 @@ pub async fn run_steps(ctx: &LifecycleCtx<'_>, plan: &RoutePlan, run: &mut Run) 
             .await;
         }
         RouteAction::Remove => {
-            run.step("network_remove", async {
-                remove_network(ctx, node, &plan.network, Some(&plan.traefik)).await
-            })
-            .await;
+            for (i, n) in plan.networks().iter().enumerate() {
+                run.step(&network_remove_id(i, n), async {
+                    remove_network(ctx, node, n, Some(&plan.traefik)).await
+                })
+                .await;
+            }
         }
     }
 }

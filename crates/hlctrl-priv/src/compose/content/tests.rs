@@ -23,27 +23,21 @@ use crate::baseline::Baseline;
 use crate::compose::decide::decide;
 use crate::compose::extract::Rendered;
 use crate::compose::hostfs::RealHostFs;
-use crate::compose::judge::{Findings, ImageFacts};
+use crate::compose::judge::Findings;
 use crate::ops::caller::Caller;
 use crate::proto::docker_ops::HostPathReport;
 use crate::proto::role::{
-    Allowance, AllowanceFields, CapName, CgroupRule, DeviceName, GroupName, ImageRef,
-    LogDriverName, Mode, NamespaceKind, NetworkName, ProjectSet, Role, SecurityOpt, TenantRole,
-    VolumeGrant, VolumeName,
+    Allowance, AllowanceFields, CapName, CgroupRule, DeviceName, GroupName, LogDriverName, Mode,
+    NamespaceKind, NetworkName, ProjectSet, Role, SecurityOpt, TenantRole, VolumeGrant, VolumeName,
 };
 use crate::proto::types::{ProjectName, ServiceName};
 
-/// The rendered config, every image in it as if the helper pinned it (what
-/// `full_check` finds for a service whose image a run pinned).
+/// The rendered config.
 fn rendered(
     bytes: &[u8],
     project: &str,
 ) -> Result<Rendered, crate::compose::extract::ExtractError> {
-    let mut r = crate::compose::extract::rendered(bytes, project)?;
-    for f in r.facts.values_mut() {
-        f.image_pinned = f.image.clone();
-    }
-    Ok(r)
+    crate::compose::extract::rendered(bytes, project)
 }
 
 // ---------------------------------------------------------------------------
@@ -74,10 +68,6 @@ fn all(fields: AllowanceFields) -> Allowance {
 
 fn none() -> Allowance {
     Allowance::default()
-}
-
-fn pin(image: &str) -> Option<ImageRef> {
-    Some(ImageRef::parse(image).unwrap())
 }
 
 fn caps(names: &[&str]) -> Vec<CapName> {
@@ -203,7 +193,7 @@ fn rows_of(findings: &Findings, granted: &Allowance) -> Vec<Row> {
 fn verdicts(services: serde_json::Value, granted: &Allowance) -> Vec<Row> {
     let cfg = json!({ "services": services });
     let r = rendered(cfg.to_string().as_bytes(), "web").unwrap();
-    let findings = Findings::new(check(&r.facts)).with_images(ImageFacts::all(&r.facts));
+    let findings = Findings::new(check(&r.facts));
     let rows = rows_of(&findings, granted);
     for j in findings.ordered() {
         assert_eq!(j.kind, HostPathKind::Capability);
@@ -477,14 +467,16 @@ fn a_service_entry_covers_only_its_service_and_all_covers_every_one() {
     );
 }
 
+/// An allowance entry admits its items whatever image the service runs:
+/// another tag, another repository, a digest reference, a build or no image
+/// at all (CLAUDE.md, "Image Tags: The Owner's Policy").
 #[test]
-fn a_pinned_image_must_match_and_not_be_built() {
+fn an_allowance_holds_for_any_image() {
     let a = services(vec![(
         "whisper",
         AllowanceFields {
             gpu: true,
             group_add: groups(&["video"]),
-            image: pin("ghcr.io/example/whisper:1.2@sha256:abcd"),
             ..AllowanceFields::default()
         },
     )]);
@@ -495,43 +487,40 @@ fn a_pinned_image_must_match_and_not_be_built() {
             .extend(extra.as_object().unwrap().clone());
         json!({ "whisper": s })
     };
-    // `gpu` and `group_add: video` are the allowance's; `render` is not.
-    let want = |gpu: &str, group: &str| {
-        vec![
-            row(
-                "whisper",
-                "gpus",
-                [ADMIN.into(), "capability:gpu".into(), gpu.into()],
-            ),
-            row(
-                "whisper",
-                "group_add:video",
-                [ADMIN.into(), "capability:group_add".into(), group.into()],
-            ),
-            // Not named at all: its own rule, whatever the image.
-            row(
-                "whisper",
-                "group_add:render",
-                refused("capability:group_add"),
-            ),
-        ]
-    };
-    let pinned = "ghcr.io/example/whisper:1.2@sha256:abcd";
-    assert_eq!(
-        verdicts(svc(json!({"image": pinned})), &a),
-        want("ok:allowance:gpu", "ok:allowance:group_add")
-    );
+    let want = vec![
+        row(
+            "whisper",
+            "gpus",
+            [
+                ADMIN.into(),
+                "capability:gpu".into(),
+                "ok:allowance:gpu".into(),
+            ],
+        ),
+        row(
+            "whisper",
+            "group_add:video",
+            [
+                ADMIN.into(),
+                "capability:group_add".into(),
+                "ok:allowance:group_add".into(),
+            ],
+        ),
+        // Not named at all: its own rule, whatever the image.
+        row(
+            "whisper",
+            "group_add:render",
+            refused("capability:group_add"),
+        ),
+    ];
     for extra in [
         json!({"image": "ghcr.io/example/whisper:1.2"}),
+        json!({"image": "ghcr.io/example/whisper:1.3"}),
         json!({"image": "ghcr.io/evil/whisper:1.2@sha256:abcd"}),
         json!({}),
-        json!({"image": pinned, "build": {"context": "."}}),
+        json!({"image": "ghcr.io/example/whisper", "build": {"context": "."}}),
     ] {
-        assert_eq!(
-            verdicts(svc(extra.clone()), &a),
-            want("capability:image_mismatch", "capability:image_mismatch"),
-            "{extra}"
-        );
+        assert_eq!(verdicts(svc(extra.clone()), &a), want, "{extra}");
     }
 }
 
@@ -766,50 +755,6 @@ fn a_sibling_of_a_granted_host_network_service_needs_its_own_field() {
 }
 
 #[test]
-fn the_sharers_own_image_pin_is_enforced() {
-    let a = services(vec![
-        ("vpn", host_network()),
-        (
-            "pinned",
-            AllowanceFields {
-                host_network: true,
-                image: pin("ghcr.io/example/relay:1"),
-                ..AllowanceFields::default()
-            },
-        ),
-    ]);
-    let svcs = |image: &str| {
-        json!({
-            "vpn": {"image": "x", "network_mode": "host"},
-            "pinned": {"image": image, "network_mode": "service:vpn"}
-        })
-    };
-    let net = by("capability:host_network", "host_network");
-    assert_eq!(
-        verdicts(svcs("ghcr.io/example/relay:1"), &a),
-        [
-            row("pinned", "network_mode:service:vpn", net.clone()),
-            row("vpn", "network_mode:host", net.clone()),
-        ]
-    );
-    assert_eq!(
-        verdicts(svcs("ghcr.io/evil/relay:1"), &a),
-        [
-            row(
-                "pinned",
-                "network_mode:service:vpn",
-                [
-                    ADMIN.into(),
-                    "capability:host_network".into(),
-                    "capability:image_mismatch".into()
-                ]
-            ),
-            row("vpn", "network_mode:host", net),
-        ]
-    );
-}
-
-#[test]
 fn a_service_share_chain_is_judged_at_its_host_namespaced_end() {
     // side -> service:relay -> service:vpn: every link is judged as if it
     // had set vpn's network_mode itself.
@@ -867,8 +812,8 @@ fn infer(extra: serde_json::Value) -> serde_json::Value {
     s
 }
 
-/// The allowance of `infer`: exact devices and a group, under an image pin;
-/// of `side`: the broad `gpu`.
+/// The allowance of `infer`: exact devices and a group; of `side`: the
+/// broad `gpu`.
 fn gpu_allowance() -> Allowance {
     services(vec![
         (
@@ -880,7 +825,6 @@ fn gpu_allowance() -> Allowance {
                     "vendor.com/npu=1",
                 ]),
                 group_add: groups(&["44"]),
-                image: pin("ghcr.io/example/infer:2"),
                 ..AllowanceFields::default()
             },
         ),
@@ -1136,70 +1080,10 @@ fn listed_devices_are_scoped_to_the_service_and_its_image() {
         ]
     };
     assert_eq!(verdicts(json!({"infer": s.clone()}), &a), want(None));
-    let mut wrong = s;
-    wrong["image"] = json!("ghcr.io/example/infer:3");
-    assert_eq!(
-        verdicts(json!({"infer": wrong}), &a),
-        want(Some("capability:image_mismatch"))
-    );
-}
-
-/// An allowance's pin admits nothing unless the image qualifies: the helper
-/// pinned the run to its registry digest, and the project builds no image of
-/// its repository. An unpinned service, or a build of its repository
-/// anywhere in the project, is `capability:image_unverified`; a service the
-/// helper pinned is matched by the name it pinned from.
-#[test]
-fn a_pin_admits_only_an_image_the_helper_pinned() {
-    let a = services(vec![(
-        "vpn",
-        AllowanceFields {
-            host_network: true,
-            image: pin("ghcr.io/example/relay:1"),
-            ..AllowanceFields::default()
-        },
-    )]);
-    let got = |cfg: serde_json::Value, pinned: Option<&str>| -> Vec<Row> {
-        let mut r = crate::compose::extract::rendered(cfg.to_string().as_bytes(), "net").unwrap();
-        for f in r.facts.values_mut() {
-            f.image_pinned = pinned.map(str::to_string);
-        }
-        let findings = Findings::new(check(&r.facts)).with_images(ImageFacts::all(&r.facts));
-        rows_of(&findings, &a)
-            .into_iter()
-            .filter(|(s, _, _)| s == "vpn")
-            .collect()
-    };
-    let vpn = json!({"image": "ghcr.io/example/relay:1", "network_mode": "host"});
-    let alone = json!({"services": {"vpn": vpn}});
-    let one = |granted: &str| {
-        vec![row(
-            "vpn",
-            "network_mode:host",
-            [
-                ADMIN.into(),
-                "capability:host_network".into(),
-                granted.into(),
-            ],
-        )]
-    };
-    let pin = Some("ghcr.io/example/relay:1");
-    assert_eq!(got(alone.clone(), pin), one("ok:allowance:host_network"));
-    assert_eq!(got(alone, None), one("capability:image_unverified"));
-    // The render shows the digest the helper pinned; the allowance is matched
-    // by the name it was pinned from.
-    let digest = format!("ghcr.io/example/relay@sha256:{}", "a".repeat(64));
-    let pinned = json!({"services": {"vpn": {"image": digest, "network_mode": "host"}}});
-    assert_eq!(got(pinned.clone(), pin), one("ok:allowance:host_network"));
-    assert_eq!(got(pinned.clone(), None), one("capability:image_mismatch"));
-    assert_eq!(
-        got(pinned, Some("ghcr.io/example/relay:2")),
-        one("capability:image_mismatch")
-    );
-    // Another service builds an image of the pinned repository.
-    let built = json!({"services": {"vpn": vpn, "b": {"image": "x:1",
-        "build": {"context": ".", "tags": ["ghcr.io/example/relay:dev"]}}}});
-    assert_eq!(got(built, pin), one("capability:image_unverified"));
+    // Another image changes nothing.
+    let mut other = s;
+    other["image"] = json!("ghcr.io/example/infer:3");
+    assert_eq!(verdicts(json!({"infer": other}), &a), want(None));
 }
 
 /// A privileged lifecycle hook needs the service's `privileged` field.
@@ -1252,7 +1136,7 @@ fn a_host_network_attachment_needs_the_host_network_field() {
 }
 
 /// A volume that is not the project's own is admitted only by an allowance
-/// naming it (with `rw` subsuming `ro`), under the allowance's image pin.
+/// naming it (with `rw` subsuming `ro`).
 #[test]
 fn a_foreign_volume_needs_an_allowance_naming_it() {
     let a = services(vec![
@@ -1267,20 +1151,16 @@ fn a_foreign_volume_needs_an_allowance_naming_it() {
             },
         ),
         (
-            "pinned",
+            "narrow",
             AllowanceFields {
                 volumes: vec![VolumeGrant {
                     name: VolumeName::parse("library").unwrap(),
                     mode: Mode::Ro,
                 }],
-                image: pin("ghcr.io/example/x:1"),
                 ..AllowanceFields::default()
             },
         ),
     ]);
-    let cfg = json!({"services": {"app": {"image": "x"}, "pinned": {"image": "ghcr.io/example/x:1"},
-                                   "other": {"image": "x"}}});
-    let r = rendered(cfg.to_string().as_bytes(), "media").unwrap();
     let foreign = |service: &str, name: &str, read_only, refusal| ForeignVolume {
         service: service.into(),
         name: name.into(),
@@ -1291,11 +1171,10 @@ fn a_foreign_volume_needs_an_allowance_naming_it() {
         foreign("app", "library", false, Fixed::UnownedVolume),
         foreign("app", "db_data", false, Fixed::OtherProjectVolume),
         foreign("other", "library", false, Fixed::UnownedVolume),
-        foreign("pinned", "library", true, Fixed::OtherProjectVolume),
+        foreign("narrow", "library", true, Fixed::OtherProjectVolume),
         // `ro` does not admit a writable mount; `rw` admits a read-only one.
-        foreign("pinned", "writable", false, Fixed::UnownedVolume),
-    ]))
-    .with_images(ImageFacts::all(&r.facts));
+        foreign("narrow", "writable", false, Fixed::UnownedVolume),
+    ]));
     for j in findings.ordered() {
         assert_eq!(j.kind, HostPathKind::VolumeExisting);
     }
@@ -1305,8 +1184,8 @@ fn a_foreign_volume_needs_an_allowance_naming_it() {
             row("app", "library", by("unowned_volume", "volumes")),
             row("app", "db_data", refused("other_project_volume")),
             row("other", "library", refused("unowned_volume")),
-            row("pinned", "library", by("other_project_volume", "volumes")),
-            row("pinned", "writable", refused("unowned_volume")),
+            row("narrow", "library", by("other_project_volume", "volumes")),
+            row("narrow", "writable", refused("unowned_volume")),
         ]
     );
     let ro_mount = Findings::new(volumes(&[foreign(

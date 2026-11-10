@@ -10,12 +10,13 @@
 //!   holds its item, or the allowance admits it. The field that admits each
 //!   item is [`Fields::admits`] (capabilities, volumes, networks, drivers)
 //!   or [`Fields::admits_path`] (host paths: `binds`, `bind_classes`,
-//!   `devices`, `socket_proxy`);
+//!   `devices`). The docker socket (an elevated `socket_proxy` item) has no
+//!   allowance field: it reaches a tenant only through a baseline that holds
+//!   it under the service's recorded definition;
 //! - a host path's secret checks (`floor:secret_dir`, `floor:scan_limit`,
 //!   `floor:project_dir`, `writable_contains_*`) are never lifted by the
 //!   item alone: a mount one allowance entry admits by its own `binds`,
-//!   that same entry setting `secret_mounts` (and its `image` pin holding),
-//!   is judged by its wide trail, which skips them as the bind check
+//!   that same entry setting `secret_mounts`, is judged by its wide trail, which skips them as the bind check
 //!   describes;
 //! - a writable mount of the project's own compose file or `.env`
 //!   (`floor:project_file`), or one that covers a file compose reads for
@@ -33,19 +34,12 @@
 //! - the docker-state class (`bind_classes: [docker_state]`) is the one way
 //!   past `floor:docker_system`: a read-only mount whose lexical and real
 //!   paths both lie in docker's image or container state;
-//! - an allowance entry (one grant rule's, for its services) that pins an
-//!   `image`
-//!   admits its items only while the service runs that image as written,
-//!   builds nothing and the image qualifies; an item only such an entry
-//!   would admit is refused by its pin (`capability:image_mismatch`,
-//!   `capability:image_unverified`). Each entry's items are bound to its own
-//!   pin: an unpinned entry's items hold for any image, and one entry's pin
-//!   never admits another entry's items.
+//! - an allowance entry (one grant rule's, for its services) admits its
+//!   items whatever image the service runs: no rule here reads the image
+//!   (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
 //! What the allowance admits reports `allowance:<field>`; what the baseline
 //! admits, `baseline`.
-
-use std::collections::BTreeMap;
 
 use crate::baseline::Baseline;
 use crate::baseline::item::Item;
@@ -55,15 +49,14 @@ use crate::policy::classes::BindClass;
 use crate::policy::{HostPathEntry, caps, is_at_or_beneath, is_docker_state_path};
 use crate::proto::docker_ops::{BindRule, FixedBindRule as Fixed, HostPathKind};
 use crate::proto::role::{
-    AllowanceFields, BindClassName, Mode, NetworkDriverKind, ProxyTier, TenantRole,
-    VolumeDriverKind,
+    AllowanceFields, BindClassName, Mode, NetworkDriverKind, TenantRole, VolumeDriverKind,
 };
 use crate::proto::types::ServiceName;
 
 use super::super::bind::entry_matches;
 use super::super::extract::HostPath;
 use super::super::hostfs::HostFs;
-use super::super::judge::{Class, ImageFacts, Judged, Origin};
+use super::super::judge::{Class, Judged, Origin};
 use super::{Decided, Refused, Verdict};
 
 /// The rule a baseline item reports.
@@ -74,14 +67,12 @@ pub const BASELINE: &str = "baseline";
 pub(super) fn decide<'f>(
     t: &TenantRole,
     baseline: &Baseline,
-    images: &BTreeMap<String, ImageFacts>,
     rest: &'f [(usize, Judged)],
     fs: &dyn HostFs,
 ) -> Vec<Decided<'f>> {
     let d = Tenant {
         role: t,
         baseline,
-        images,
         fs,
     };
     rest.iter().map(|(at, j)| (*at, j, d.verdict(j))).collect()
@@ -92,11 +83,9 @@ pub(super) fn decide<'f>(
 type Admit<'a> = Box<dyn Fn(&BindRule, &Item) -> Option<&'static str> + 'a>;
 
 /// The allowance field of `t` that admits `item` (named by `rule`) on entry
-/// `j`, as the tenant decider lifts it (image pin included), without the
-/// baseline; `None` when none does. What a report's item status reads.
+/// `j`, as the tenant decider lifts it, without the baseline; `None` when none does. What a report's item status reads.
 pub(super) fn field_for(
     t: &TenantRole,
-    images: &BTreeMap<String, ImageFacts>,
     j: &Judged,
     rule: &BindRule,
     item: &Item,
@@ -106,7 +95,6 @@ pub(super) fn field_for(
     Tenant {
         role: t,
         baseline: &none,
-        images,
         fs,
     }
     .field_for(j, rule, item)
@@ -115,7 +103,6 @@ pub(super) fn field_for(
 struct Tenant<'a> {
     role: &'a TenantRole,
     baseline: &'a Baseline,
-    images: &'a BTreeMap<String, ImageFacts>,
     fs: &'a dyn HostFs,
 }
 
@@ -182,89 +169,25 @@ fn fields_of<'a>(role: &'a TenantRole, service: Option<&str>) -> Fields<'a> {
     }
 }
 
-/// Whether `role`'s allowance names `item` itself for `service`: the field
-/// that admits it ([`Fields::admits`]), or for a bind a `binds` entry whose
-/// source covers the item's (its real path) in a mode that admits it. What
-/// lifts a baseline elevated item's definition pin (R2).
-pub(super) fn names(role: &TenantRole, service: Option<&str>, item: &Item) -> bool {
-    let fields = fields_of(role, service);
-    match item {
-        Item::Bind { source, rw } => {
-            let wanted = if *rw { Mode::Rw } else { Mode::Ro };
-            NormPath::parse(source).is_ok_and(|p| {
-                fields.any(|a| {
-                    a.binds.iter().any(|b| {
-                        b.mode.admits(wanted)
-                            && NormPath::parse(b.source.as_str())
-                                .is_ok_and(|src| is_at_or_beneath(&p, &src))
-                    })
-                })
-            })
-        }
-        _ => fields.admits(item).is_some(),
-    }
-}
-
 impl Tenant<'_> {
     fn fields(&self, service: Option<&str>) -> Fields<'_> {
         fields_of(self.role, service)
     }
 
-    /// Walked with the allowance entries whose `image` pin holds for the
-    /// service ([`Self::usable`]): each entry's items are bound to its own
-    /// pin, so an entry pinned to another image admits nothing, and an
-    /// item it alone would admit is refused by its pin's rule.
+    /// Walked with every allowance entry that applies to the service.
     fn verdict(&self, j: &Judged) -> Verdict {
         let fields = self.fields(j.service.as_deref());
-        let usable = self.usable(j, &fields);
-        let refused = {
-            let (trail, admit) = self.admitter(j, &usable);
-            match self.walk(j, trail, admit) {
-                Ok(admitted) => return Ok(admitted),
-                Err(e) => e,
-            }
-        };
-        if usable.0.len() == fields.0.len() {
-            return Err(refused);
-        }
-        // Would an entry whose pin fails have admitted it? Then that pin
-        // is what refuses it.
         let (trail, admit) = self.admitter(j, &fields);
-        match self.walk(j, trail, admit) {
-            Ok(admitted) if admitted.starts_with("allowance:") => {
-                Err(self.pin_refusal(j, &fields).unwrap_or(refused))
-            }
-            _ => Err(refused),
-        }
+        self.walk(j, trail, admit)
     }
 
     /// The allowance field that admits `item` (named by `rule`) on entry
-    /// `j`, as [`Self::verdict`] would lift it, image pin included; `None`
-    /// when no field does. For the report's item statuses: the baseline is
-    /// not consulted.
+    /// `j`, as [`Self::verdict`] would lift it; `None` when no field does.
+    /// For the report's item statuses: the baseline is not consulted.
     fn field_for(&self, j: &Judged, rule: &BindRule, item: &Item) -> Option<&'static str> {
         let fields = self.fields(j.service.as_deref());
-        let usable = self.usable(j, &fields);
-        let (_, admit) = self.admitter(j, &usable);
+        let (_, admit) = self.admitter(j, &fields);
         admit(rule, item)
-    }
-
-    /// The entries of `fields` whose `image` pin holds for `j`'s service
-    /// ([`Self::image_gate`]), an unpinned entry included.
-    fn usable<'s>(&self, j: &Judged, fields: &Fields<'s>) -> Fields<'s> {
-        Fields(
-            fields
-                .0
-                .iter()
-                .copied()
-                .filter(|a| self.image_gate(j, a).is_ok())
-                .collect(),
-        )
-    }
-
-    /// The refusal of the first entry of `fields` whose pin fails for `j`.
-    fn pin_refusal(&self, j: &Judged, fields: &Fields<'_>) -> Option<Refused> {
-        fields.0.iter().find_map(|a| self.image_gate(j, a).err())
     }
 
     /// The trail `j` is walked by and what lifts each out-of-scope finding
@@ -274,9 +197,7 @@ impl Tenant<'_> {
     fn admitter<'s>(&'s self, j: &'s Judged, fields: &'s Fields<'s>) -> (&'s [Class], Admit<'s>) {
         match j.origin() {
             Origin::Bind { hp, resolved } => self.bind(j, fields, hp, resolved.as_ref()),
-            Origin::Content | Origin::Fixed | Origin::UnverifiedProxy => {
-                (j.trail(), Box::new(|_, item| fields.admits(item)))
-            }
+            Origin::Content | Origin::Fixed => (j.trail(), Box::new(|_, item| fields.admits(item))),
         }
     }
 
@@ -313,13 +234,17 @@ impl Tenant<'_> {
                 state.then_some("bind_classes")
             }
             (r, _) if never_by_item(r) => None,
-            (_, Item::SocketProxy { tier, .. }) => fields.admits_proxy(*tier),
-            // Another container's mounts, another project's secret and a
-            // compose file outside the project: no allowance field names
-            // them.
-            (_, Item::ContainerRef { .. } | Item::ForeignSecret { .. } | Item::Include { .. }) => {
-                None
-            }
+            // Another container's mounts, another project's secret, a
+            // compose file outside the project and the docker socket: no
+            // allowance field names them. The socket (root on the node) is
+            // the baseline's alone, pinned to the service's definition.
+            (
+                _,
+                Item::ContainerRef { .. }
+                | Item::ForeignSecret { .. }
+                | Item::Include { .. }
+                | Item::SocketProxy { .. },
+            ) => None,
             (_, Item::Bind { .. }) if state => Some("bind_classes"),
             _ => path,
         });
@@ -369,37 +294,11 @@ impl Tenant<'_> {
         }
         Ok(in_scope.unwrap_or_else(|| Fixed::NotAllowed.id().to_string()))
     }
-
-    /// One allowance entry's `image` pin, when it has one: the image the
-    /// project names for `j`'s service equals the pin (the name the helper
-    /// pinned from, when it pinned the service), the service builds
-    /// nothing, and the image qualifies ([`super::super::image::qualifies`]),
-    /// since a tag is a name any local build or tag can take.
-    fn image_gate(&self, j: &Judged, entry: &AllowanceFields) -> Result<(), Refused> {
-        let Some(pin) = entry.image.as_ref().map(|i| i.as_str()) else {
-            return Ok(());
-        };
-        let none = ImageFacts::default();
-        let f = j
-            .service
-            .as_deref()
-            .and_then(|s| self.images.get(s))
-            .unwrap_or(&none);
-        if f.build || f.named.as_deref() != Some(pin) {
-            return Err(Refused::rule(Fixed::CapImageMismatch));
-        }
-        if f.qualifies {
-            Ok(())
-        } else {
-            Err(Refused::rule(Fixed::CapImageUnverified))
-        }
-    }
 }
 
 /// The allowance entries that apply to one service (each one grant rule's,
 /// or the server's `shared` set), each judged alone: an item is admitted
-/// when one of them admits it; the tenant decider holds only the entries
-/// whose `image` pin holds ([`Tenant::usable`]).
+/// when one of them admits it.
 pub(super) struct Fields<'a>(Vec<&'a AllowanceFields>);
 
 impl Fields<'_> {
@@ -416,15 +315,6 @@ impl Fields<'_> {
 
     fn has_class(&self, class: BindClassName) -> bool {
         self.any(|a| a.bind_classes.contains(&class))
-    }
-
-    fn admits_proxy(&self, tier: ProxyTier) -> Option<&'static str> {
-        let ok = |a: &AllowanceFields| match tier {
-            ProxyTier::None => false,
-            ProxyTier::Read => matches!(a.socket_proxy, ProxyTier::Read | ProxyTier::Write),
-            ProxyTier::Write => a.socket_proxy == ProxyTier::Write,
-        };
-        self.any(ok).then_some("socket_proxy")
     }
 
     /// The field that admits a host path: a device by `devices` (its path)
@@ -517,7 +407,6 @@ impl Fields<'_> {
                 None => !a.log_drivers.is_empty(),
             }),
             Item::Oom { .. } => field("oom", &|a| a.oom),
-            Item::SocketProxy { tier, .. } => self.admits_proxy(*tier),
             Item::VolumeDef {
                 driver, fs_type, ..
             } => {
@@ -537,6 +426,7 @@ impl Fields<'_> {
             | Item::BuildContext { .. }
             | Item::ContainerRef { .. }
             | Item::ForeignSecret { .. }
+            | Item::SocketProxy { .. }
             | Item::UnknownKey { .. }
             | Item::Include { .. }
             | Item::TopLevel { .. } => None,

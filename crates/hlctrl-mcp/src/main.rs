@@ -45,8 +45,7 @@
 //! # Secret delivery
 //! Every secret this binary consumes accepts a `_FILE` variant naming a file to
 //! read the value from — `HOMELAB_MCP_TOKEN_FILE`,
-//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_CONFIG_WEBHOOK_SECRET_FILE`,
-//! `HL_STATE_WEBHOOK_SECRET_FILE`, `HL_CONFIG_TOKEN_FILE`,
+//! `HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `HL_STATE_WEBHOOK_SECRET_FILE`,
 //! `HL_STATE_TOKEN_FILE`,
 //! `HOMELAB_MCP_GITEA_TOKEN_FILE`, and `<VAR>_FILE` for every `HOMELAB_MCP_OAUTH_*` variable (see
 //! [`load_oauth_config`]).  Docker Compose `secrets:` mount files under `/run/secrets/` rather than setting
@@ -57,8 +56,8 @@
 //! (`SSH_IDENTITY_FILE` needs no such variant — it is already a path.)
 //!
 //! A secret may instead be fetched from 1Password once, at startup, by giving
-//! `<VAR>_OP_REF=op://vault/item/field` for `HL_STATE_TOKEN`,
-//! `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET` or `HL_STATE_WEBHOOK_SECRET`,
+//! `<VAR>_OP_REF=op://vault/item/field` for `HL_STATE_TOKEN` or
+//! `HL_STATE_WEBHOOK_SECRET`,
 //! or `SSH_IDENTITY_OP_REF` for the SSH key (written to tmpfs). The service
 //! account token is the one credential still mounted. See [`startup_secrets`].
 
@@ -78,11 +77,13 @@ mod admin;
 mod approval;
 mod audit;
 mod authz;
+mod baseline_change;
 mod descriptions;
 mod fleet;
 mod grant_report;
 mod grants;
 mod health;
+mod history;
 mod infra_issue;
 mod keepalive;
 mod lifecycle;
@@ -208,9 +209,8 @@ impl ToolOutput {
 /// The struct itself must be `Clone` because rmcp clones the service struct
 /// for each request.
 ///
-/// `state_guard` serialises the webhook `git pull` of either clone against
-/// tool handlers that read files from `config_root` (inventory) or
-/// `state_root` (changelog).  Read-side tools acquire the read lock; the
+/// `state_guard` serialises the webhook `git pull` of the clone against
+/// tool handlers that read files from `state_root` (inventory, changelog).  Read-side tools acquire the read lock; the
 /// webhook handler acquires the write lock.
 #[derive(Clone)]
 struct HomelabServer {
@@ -222,8 +222,7 @@ struct HomelabServer {
     /// real SSH pool. `HomelabServer::new` still wires up the real
     /// `OpenSshRunner` for production.
     runner: Arc<dyn SshRunner>,
-    /// Protects concurrent access to the `state_root` and `config_root`
-    /// working trees.
+    /// Protects concurrent access to the `state_root` working tree.
     state_guard: Arc<tokio::sync::RwLock<()>>,
     /// Compose scheduler for single-target MCP write ops.
     scheduler: Arc<Scheduler>,
@@ -233,9 +232,10 @@ struct HomelabServer {
     /// push changes the file.
     policy: policy::SharedPolicy,
     /// The credential every git command on the state clone carries
-    /// (`HL_STATE_TOKEN`; it pushes the changelog), `None` for a remote that
-    /// needs none from us. The server holds no write credential for the
-    /// config repo.
+    /// (`HL_STATE_TOKEN`; it pushes the tools' commits), `None` for a remote
+    /// that needs none from us. Every commit goes through the write guard
+    /// (`hlctrl_core::git::GitRepo::land_tool_commit`): the configuration in
+    /// the same repo is never written.
     state_auth: Option<GitAuth>,
     /// Deployment overrides of the server instructions and of the tool and
     /// parameter descriptions (`descriptions.rs`), validated at startup.
@@ -860,7 +860,8 @@ struct CheckParams {
     /// Also ask each image's registry, from this server, for its current
     /// manifest, populating `registry_digest` / `update_available`;
     /// `registry.state` says whether the lookup worked. Costs one or two
-    /// registry requests per unique non-pinned image, so it is opt-in.
+    /// registry requests per unique image not referenced by digest, so it is
+    /// opt-in.
     #[serde(default)]
     registry: bool,
 }
@@ -1168,6 +1169,48 @@ struct ComposeBaselineParams {
     node: Option<String>,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineSetParams {
+    /// The compose project, service or container name that locates the
+    /// project, as for homelab_compose_baseline. Also the compose service
+    /// whose ceiling is set, unless `compose_service` names it.
+    service: String,
+    /// The compose service of the project whose ceiling is set (default:
+    /// `service`).
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineItemParams {
+    /// The compose project, service or container name that locates the
+    /// project, as for homelab_compose_baseline. Also the compose service
+    /// the item is under, unless `compose_service` names it.
+    service: String,
+    /// The compose service whose entry holds the item (default: `service`);
+    /// leave it out for a project item (a network or volume definition, an
+    /// include, a top-level key).
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// The item exactly as homelab_compose_baseline reports it under
+    /// `items[].item` or `project_items[]`: an object with a `kind` and that
+    /// kind's fields, e.g. `{"kind": "cap", "name": "SYS_ADMIN"}` or
+    /// `{"kind": "bind", "source": "/srv/media", "rw": false}`.
+    item: serde_json::Value,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
 /// Add or remove a reverse-proxy network.
 #[derive(Debug, Clone, Copy, Deserialize, schemars::JsonSchema)]
 #[serde(rename_all = "lowercase")]
@@ -1286,6 +1329,10 @@ struct ProjectRenameParams {
     node: String,
     /// The new directory and dataset leaf (`[a-z0-9][a-z0-9_-]*`).
     to: String,
+    /// Which references to the old path are rewritten: `["all"]` (the
+    /// default), `["none"]`, or dependent ids from the preflight (`ref-3`).
+    #[serde(default = "fix_all")]
+    fix_references: Vec<String>,
     /// Report only: dependents and the steps; change nothing.
     #[serde(default)]
     preflight: bool,
@@ -1295,6 +1342,10 @@ struct ProjectRenameParams {
     /// `false` writes no changelog entry; default `true`.
     #[serde(default = "default_true")]
     changelog: bool,
+}
+
+fn fix_all() -> Vec<String> {
+    vec!["all".to_string()]
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -3188,7 +3239,9 @@ impl HomelabServer {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let baseline = self.record_approved(judge.approved(&resolved)).await;
+        let baseline = self
+            .record_approved(judge.approved(&resolved), p.reason.as_deref())
+            .await;
         let changelog = self
             .log_file_change(
                 "file.edit",
@@ -3199,8 +3252,8 @@ impl HomelabServer {
             )
             .await;
         let mut body = change.to_edit_value(changelog);
-        if let Some(b) = baseline {
-            body["baseline"] = b;
+        if let Some(r) = baseline {
+            r.attach(&mut body);
         }
         Json(ToolOutput::ok(body))
     }
@@ -3309,7 +3362,9 @@ impl HomelabServer {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let baseline = self.record_approved(judge.approved(&resolved)).await;
+        let baseline = self
+            .record_approved(judge.approved(&resolved), p.reason.as_deref())
+            .await;
         let changelog = self
             .log_file_change(
                 "file.write",
@@ -3320,8 +3375,8 @@ impl HomelabServer {
             )
             .await;
         let mut body = change.to_value(changelog);
-        if let Some(b) = baseline {
-            body["baseline"] = b;
+        if let Some(r) = baseline {
+            r.attach(&mut body);
         }
         Json(ToolOutput::ok(body))
     }
@@ -3754,7 +3809,9 @@ impl HomelabServer {
                 // the call; it settles here, as it does when it writes.
                 self.settle_approval(&principal).await?;
             }
-            let baseline = self.record_approved(judge.approved(&wired.resolved)).await;
+            let baseline = self
+                .record_approved(judge.approved(&wired.resolved), p.reason.as_deref())
+                .await;
             let changelog = match wired.change {
                 Some(_) => {
                     self.log_file_change(
@@ -3769,8 +3826,8 @@ impl HomelabServer {
                 None => Value::Null,
             };
             let mut body = wired.to_value(changelog);
-            if let Some(b) = baseline {
-                body["baseline"] = b;
+            if let Some(r) = baseline {
+                r.attach(&mut body);
             }
             Ok(body)
         }
@@ -4982,8 +5039,8 @@ impl HomelabServer {
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
-            if let Some(b) = self.record_approved(approved).await {
-                body["baseline"] = b;
+            if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
+                r.attach(&mut body);
             }
             Ok(body)
         }
@@ -5288,10 +5345,13 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_project_create",
-        description = "Create a compose project on a ZFS node in the homelab's layout: the \
-                       dataset `<docker-data dataset>/<project>` (mounted at `<projects \
-                       root>/<project>`, with the node's standards `datasets.props` and your \
-                       `props`), a sanoid section with the node's `sanoid_template`, `.env` \
+        description = "Create a compose project in the node's projects root, in the homelab's \
+                       layout, on any node filesystem: on ZFS the dataset `<docker-data \
+                       dataset>/<project>` (mounted at `<projects root>/<project>`, with the \
+                       node's standards `datasets.props` and your `props`) and a sanoid \
+                       section with the node's `sanoid_template`; on btrfs a subvolume; on a \
+                       `directory` node a directory (`props` are ZFS's: refused elsewhere; \
+                       `owner`/`group`/`mode` apply on every backend); then `.env` \
                        with `PROJECT_BASE_PATH`, `secrets/` (0700), optionally the project's \
                        own reverse-proxy network on traefik (`route`, as \
                        homelab_project_route) and a first compose file (`scaffold`: each \
@@ -5301,8 +5361,8 @@ impl HomelabServer {
                        passes homelab_compose_standards clean. `preflight: true` \
                        returns the plan and changes nothing. Refused before anything runs: a \
                        bad name, a directory that exists with content (`denied`, rule \
-                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`), a node \
-                       without ZFS (`unsupported`). Asks the owner once, listing every step, \
+                       `lifecycle:project_exists` or `lifecycle:dataset_not_empty`). Asks the \
+                       owner once, listing every step, \
                        when the dataset is outside `allow_datasets`, a property beyond a \
                        grant's is given, or a route is added. A grant creates in a root it \
                        is granted, without a route, with the properties it may set. Returns \
@@ -5388,16 +5448,23 @@ impl HomelabServer {
         name = "homelab_project_teardown",
         description = "Take a compose project off a node whole: compose down, its own \
                        networks removed, its reverse-proxy network taken off traefik (when no \
-                       other project joins it), its dataset destroyed (zfs destroy -r, \
-                       IRREVERSIBLE), its sanoid sections removed (after the destroy, so a \
-                       failed destroy leaves the data snapshotted) and its syncoid replica \
-                       destroyed (unless `keep_replica`). `preflight: true` reports, changing \
+                       other project joins it), its reverse-proxy networks (every net-rp-* no \
+                       other project joins) taken off traefik in one edit and removed, then \
+                       its storage, IRREVERSIBLE: on ZFS its dataset destroyed (zfs destroy \
+                       -r), its sanoid sections removed (after the destroy, so a failed \
+                       destroy leaves the data snapshotted) and its syncoid replica destroyed \
+                       (unless `keep_replica`); on btrfs its subvolume deleted with its pre- \
+                       snapshots (nothing can be restored); on a `directory` node the tree \
+                       removed through the file tools (no snapshot: nothing can be \
+                       restored). `preflight: true` reports, changing \
                        nothing: what depends on the project (host units, cron and scripts \
                        naming its path, other projects joining its networks or binding into \
                        it, attached containers, named volumes, policy entries, sanoid \
                        sections) and what blocks the destroy. Refused for every caller \
                        before anything runs: a destroy blocker outside the project (holds \
-                       not in `release_holds`, clones, mounts, other holders; `denied`, rule \
+                       not in `release_holds`, clones, mounts, other holders, other \
+                       projects' containers binding into it, a symlink or hard-linked file \
+                       a directory teardown cannot remove; `denied`, rule \
                        `lifecycle:destroy_blocked`), the traefik project, this server's own \
                        project (`self_target`). Always asks the owner, listing every step. \
                        Returns the journal with `left_for_you`; a failed step is \
@@ -5464,22 +5531,31 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_project_rename",
-        description = "Rename a dataset-backed compose project: its directory and dataset \
-                       leaf become `to`, its syncoid replica is renamed too. Steps: compose \
-                       stop and rm; in one lock session unshare, release NFS state and `zfs \
-                       rename` the source (on failure the share and the services are put \
-                       back); rename the replica; check source and replica still share a \
-                       snapshot; rewrite PROJECT_BASE_PATH in the new `.env`; move the sanoid \
-                       sections; `up` the services that ran; look again for references to \
-                       the old path. `preflight: true` reports the dependents (host units, \
-                       cron, scripts, other projects' joins and binds, policy entries) and \
-                       the steps, changing nothing. Refused before anything runs: a project \
-                       whose directory is not its dataset's mountpoint, the traefik project, \
-                       this server's own (`self_target`), a source and replica without a \
-                       common snapshot (`denied`, rule `lifecycle:no_common_snapshot`). The \
-                       compose `name:` and network names are not rewritten; `left_for_you` \
-                       says what still names the old path. Always asks the owner, listing \
-                       every step. Operators only."
+        description = "Rename a compose project on any node filesystem: its directory (and \
+                       on ZFS its dataset leaf and syncoid replica) becomes `to`. Steps: \
+                       compose stop and rm; the storage renamed: on ZFS in one lock session \
+                       unshare, release NFS state and `zfs rename` the source, rename the \
+                       replica and check source and replica still share a snapshot; on btrfs \
+                       or a `directory` node one same-filesystem rename of the directory \
+                       (refused while anything holds it), and on btrfs a check that the \
+                       subvolume UUID is unchanged (on failure the share and the services are \
+                       put back); rewrite PROJECT_BASE_PATH in the new `.env`; on ZFS move \
+                       the sanoid sections; `fix_references` (default `[\"all\"]`, or \
+                       `[\"none\"]`, or dependent ids): replace the old path with the new in \
+                       the compose and `.env` files of this and other projects that name it, \
+                       through the file tools (a file that cannot be rewritten is left for \
+                       you); `up` the services that ran; look again for references to the \
+                       old path. Host files outside every root (units, cron, scripts) and \
+                       policy entries are never rewritten: they are in `left_for_you` with \
+                       the replacement. `preflight: true` reports the dependents (each with \
+                       its id and `fixable`) and the steps, changing nothing. Refused before \
+                       anything runs: a ZFS project whose directory is not its dataset's \
+                       mountpoint, a name that exists (`denied`, rule `lifecycle:exists`), \
+                       the traefik project, this server's own (`self_target`), a source and \
+                       replica without a common snapshot (`denied`, rule \
+                       `lifecycle:no_common_snapshot`). The compose `name:` and network \
+                       names are not rewritten. Always asks the owner, listing every step. \
+                       Operators only."
     )]
     async fn homelab_project_rename(
         &self,
@@ -5520,6 +5596,7 @@ impl HomelabServer {
                 node: p.node.clone(),
                 project: p.project.clone(),
                 to: p.to.clone(),
+                fix_references: lc::FixReferences::parse(&p.fix_references)?,
             };
             if p.preflight {
                 lc::preflight(&ctx, req).await
@@ -5588,7 +5665,7 @@ impl HomelabServer {
         description = "Check compose projects against the homelab compose standards (absolute \
                        ${PROJECT_BASE_PATH} paths, net-* networks, internal inner networks, \
                        egress and reverse-proxy networks, pinned addressing, the docker socket \
-                       behind a hardened proxy, image pins): one project (`service`), or every \
+                       behind a hardened proxy, `latest` tags and no digests): one project (`service`), or every \
                        project on `node` or on every node. Each finding has `rule`, \
                        `severity`, `file`, `line`, `quote`, `fix`, and `excepted` (the reason) \
                        when the owner accepted it. The same checks run on compose writes and \
@@ -5653,6 +5730,128 @@ impl HomelabServer {
             body["node"] = json!(node);
             body["project"] = json!(name);
             Ok::<_, HlError>(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_set",
+        description = "Make a compose service's current rendered definition its ceiling: \
+                       the baseline entry of that service is replaced by the out-of-scope \
+                       items (binds, networks, capabilities, devices, ...) the project's \
+                       compose files render for it now, and a service with an elevated \
+                       item is pinned to today's definition. Use it after changing a \
+                       service the owner already set up, so tenants keep working with it. \
+                       The baseline is the ceiling a tenant works up to: a tenant may run \
+                       with less and put items back, never more. `service` locates the \
+                       project (as for homelab_compose_baseline) and, unless \
+                       `compose_service` says otherwise, is the compose service. Nothing \
+                       is run and no container touched. Asks the owner once, listing the \
+                       items that join the baseline (elevated ones marked) and those that \
+                       leave it; a call that would change nothing answers `changed: false` \
+                       and asks nothing. Returns `changes`: one per service with `node`, \
+                       `project`, `service`, `added`, `removed`, `repinned` and your \
+                       `reason`, and `history`: whether the project's record was then \
+                       copied to the baseline history in git (`committed`, `unchanged`, or \
+                       `pending` with a `reason` when git could not be reached; the change \
+                       stands either way). Operators only; never grantable."
+    )]
+    async fn homelab_compose_baseline_set(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineSetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_set";
+        let result = async {
+            let name = p.compose_service.as_deref().unwrap_or(&p.service);
+            let service = hlctrl_priv::proto::types::ServiceName::parse(name).map_err(|e| {
+                HlError::InvalidInput {
+                    message: format!("compose_service {name:?}: {e}"),
+                }
+            })?;
+            self.baseline_change(
+                "homelab_compose_baseline_set",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Set { service },
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_add",
+        description = "Add one item to a compose project's baseline, the ceiling a tenant \
+                       works up to: a tenant is then admitted that item for the service \
+                       (an elevated one only while the service keeps today's definition). \
+                       `item` is written as homelab_compose_baseline reports it, e.g. \
+                       `{\"kind\": \"cap\", \"name\": \"NET_RAW\"}`; a project item (network \
+                       or volume definition, include, top-level key) takes no \
+                       `compose_service`. Asks the owner once with the item listed \
+                       (elevated marked); an item the baseline already holds answers \
+                       `changed: false` and asks nothing. Returns `changes` as \
+                       homelab_compose_baseline_set does. Operators only; never grantable."
+    )]
+    async fn homelab_compose_baseline_add(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineItemParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_add";
+        let result = async {
+            let (service, item) =
+                baseline_change::parse_scope(&p.service, p.compose_service.as_deref(), &p.item)?;
+            self.baseline_change(
+                "homelab_compose_baseline_add",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Add { service, item },
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_remove",
+        description = "Drop one item from a compose project's baseline, the ceiling a tenant \
+                       works up to: a tenant is admitted it no more, and cannot put it back \
+                       (an admin adds it again with homelab_compose_baseline_add). `item` \
+                       is written exactly as homelab_compose_baseline reports it; an item \
+                       the baseline does not hold for that service is `not_found`. Nothing \
+                       is run. Asks the owner once with the item listed (elevated marked). \
+                       Returns `changes` as homelab_compose_baseline_set does. Operators \
+                       only; never grantable."
+    )]
+    async fn homelab_compose_baseline_remove(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineItemParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_remove";
+        let result = async {
+            let (service, item) =
+                baseline_change::parse_scope(&p.service, p.compose_service.as_deref(), &p.item)?;
+            self.baseline_change(
+                "homelab_compose_baseline_remove",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Remove { service, item },
+            )
+            .await
         }
         .await;
         reply(result)
@@ -5936,8 +6135,28 @@ impl HomelabServer {
         // The run recorded the render it ran in the baseline already (R11);
         // the approved items are added on top, so an item of a service the
         // run did not enable (a profile) is not asked about again either.
-        if let Some(b) = self.record_approved(approved).await {
-            body["baseline"] = b;
+        // Either way the operator's deploy may have changed the record, so
+        // its history is brought up to date (it diffs against git, so it
+        // needs no list of changes): with the approval's, or on its own.
+        match self.record_approved(approved, p.reason.as_deref()).await {
+            Some(r) => r.attach(&mut body),
+            None if deploys && matches!(principal, Principal::Operator { .. }) => {
+                if let (Ok(entry), Ok(project)) = (
+                    crate::authz::node_entry(&inv, &target_node),
+                    hlctrl_priv::proto::types::ProjectName::parse(&auth.project.project),
+                ) {
+                    body["history"] = self
+                        .baseline_history(
+                            &target_node,
+                            &entry.ssh_host,
+                            &project,
+                            TOOL_COMPOSE,
+                            p.reason.as_deref(),
+                        )
+                        .await;
+                }
+            }
+            None => {}
         }
         if let Some(r) = &standards {
             body["standards"] = r.to_value();
@@ -7639,66 +7858,21 @@ fn secret_or_fetched(
 }
 
 // ---------------------------------------------------------------------------
-// The two clones
+// The clone
 // ---------------------------------------------------------------------------
 
 /// The credential for the state repo's remote (`_FILE` accepted): a Gitea
 /// access token, sent by git as an HTTP header ([`GitAuth`]). It must be
-/// able to push to `homelab-state` (the changelog) and must not be
-/// authorized on the config repo at all.
+/// able to push to `homelab-state`: the server commits there, only under the
+/// tool-owned directories (`hlctrl_core::git::GitRepo::land_tool_commit`).
 const STATE_TOKEN_VAR: &str = "HL_STATE_TOKEN";
 
-/// The credential for the config repo's remote (`_FILE` accepted): a
-/// read-only Gitea access token, sent as [`STATE_TOKEN_VAR`]'s is. The
-/// server holds no credential that can write to the config repo.
-const CONFIG_TOKEN_VAR: &str = "HL_CONFIG_TOKEN";
-
-/// The configured remote URLs of the two clones (`HL_STATE_URL`,
-/// `HL_CONFIG_URL`), as read from the environment.
-#[derive(Debug, Default, Clone)]
-struct CloneUrls {
-    state: Option<String>,
-    config: Option<String>,
-}
-
-/// Refuse a deployment where the two clones are one directory: the config
-/// clone would then be the clone the changelog is pushed from, and a push to
-/// either repo would apply the other.
-fn check_clone_paths(cfg: &Config) -> anyhow::Result<()> {
-    if cfg.state_root == cfg.config_root {
-        anyhow::bail!(
-            "HL_STATE_REPO and HL_CONFIG_REPO are both {} — the state clone (changelog) and \
-             the config clone (inventory and policy) must be separate directories",
-            cfg.state_root.display()
-        );
-    }
-    Ok(())
-}
-
-/// Refuse one token configured for both repos: the state token can push,
-/// and a credential that can push must not be authorized on the config repo.
-/// (A different token that Gitea also authorizes there is not detectable
-/// here; docs/decisions/config-repo-split.md says how to scope them.)
-fn check_tokens_distinct(state: Option<&str>, config: Option<&str>) -> anyhow::Result<()> {
-    if let (Some(s), Some(c)) = (state, config)
-        && s == c
-    {
-        anyhow::bail!(
-            "{STATE_TOKEN_VAR} and {CONFIG_TOKEN_VAR} are the same token. The state token can \
-             push and must not be authorized on the config repo: give the server a separate, \
-             read-only token for {CONFIG_TOKEN_VAR}"
-        );
-    }
-    Ok(())
-}
-
 /// Whether `root` needs cloning: it does not exist or is an empty directory.
-/// `repo_var` names the variable that sets it, for an error reading it.
-fn clone_missing(root: &std::path::Path, repo_var: &str) -> anyhow::Result<bool> {
+fn clone_missing(root: &std::path::Path) -> anyhow::Result<bool> {
     match std::fs::read_dir(root) {
         Ok(mut entries) => Ok(entries.next().is_none()),
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(true),
-        Err(e) => Err(e).with_context(|| format!("cannot read {repo_var} {}", root.display())),
+        Err(e) => Err(e).with_context(|| format!("cannot read HL_STATE_REPO {}", root.display())),
     }
 }
 
@@ -7707,189 +7881,97 @@ fn configured_url(url: Option<String>) -> Option<String> {
     url.map(|u| u.trim().to_string()).filter(|u| !u.is_empty())
 }
 
-/// Create the parent directory of a clone about to be made.
-fn create_parent(root: &std::path::Path) -> anyhow::Result<()> {
-    if let Some(parent) = root.parent() {
-        std::fs::create_dir_all(parent)
-            .with_context(|| format!("cannot create {}", parent.display()))?;
-    }
-    Ok(())
-}
-
-/// What differs between the clones [`bootstrap_clones`] makes.
-struct BootstrapClone<'a> {
-    /// `config` or `state`, as the log and error text name the repo.
-    label: &'static str,
-    /// The variable that sets `root`.
-    repo_var: &'static str,
-    /// The variable that sets the clone URL.
-    url_var: &'static str,
-    root: &'a std::path::Path,
-    branch: &'a str,
-    /// Clone as a [`ReadOnlyClone`] rather than a [`GitRepo`].
-    read_only: bool,
-    /// What is unavailable while the clone is missing, for the warning.
-    unavailable: &'static str,
-}
-
-/// Clone `c.root` from `url` when the clone is missing and the URL is set;
-/// warn when it is missing and the URL is not.
-async fn bootstrap_clone(
-    c: BootstrapClone<'_>,
-    url: Option<String>,
-    auth: Option<GitAuth>,
-) -> anyhow::Result<()> {
-    if !clone_missing(c.root, c.repo_var)? {
-        return Ok(());
-    }
-    let Some(url) = configured_url(url) else {
-        warn!(
-            path = %c.root.display(),
-            "the {} clone is missing and {} is not set — {}",
-            c.label,
-            c.url_var,
-            c.unavailable
-        );
-        return Ok(());
-    };
-    create_parent(c.root)?;
-    let cloned = if c.read_only {
-        ReadOnlyClone::clone_with_auth(&url, c.branch, c.root, auth)
-            .await
-            .map(drop)
-    } else {
-        GitRepo::clone_with_auth(&url, c.branch, c.root, auth)
-            .await
-            .map(drop)
-    };
-    cloned.with_context(|| {
-        format!(
-            "failed to clone the {} repo ({}) into {}",
-            c.label, c.url_var, c.repo_var
-        )
-    })?;
-    info!(
-        url = %hlctrl_core::git::redact_url(&url),
-        path = %c.root.display(),
-        branch = %c.branch,
-        "{} repo cloned",
-        c.label
-    );
-    Ok(())
-}
-
-/// Clone each missing clone — a path that does not exist or is an empty
-/// directory — whose URL is set (non-empty). The config clone first
-/// (`HL_CONFIG_URL`, branch `HL_CONFIG_BRANCH`, with the read-only
-/// `config_auth`; [`ReadOnlyClone`]): it is what the server applies and
-/// what every inventory read needs. Then the state clone (`HL_STATE_URL`,
-/// a full clone of `HL_CHANGELOG_BRANCH`, with `state_auth`): the server
-/// owns the changelog.
+/// Clone the state repo (`HL_STATE_URL`, branch `HL_CHANGELOG_BRANCH`, with
+/// `auth`) into `HL_STATE_REPO` when the clone is missing — a path that does
+/// not exist or is an empty directory — and the URL is set (non-empty).
 ///
 /// Anything else is left alone: an existing clone is the webhook's to
 /// update, and a non-empty directory that is not a clone is reported by
 /// `/healthz` (`not_a_git_repo`) rather than overwritten. A missing clone
-/// without a URL is logged and the server starts without it — with no
-/// config clone it applies nothing and serves the last-good policy (or the
-/// defaults); with no state clone the changelog is unavailable. A failed
-/// clone stops the server.
-async fn bootstrap_clones(
+/// without a URL is logged and the server starts without it: it applies
+/// nothing, serves the last-good policy (or the defaults), and the
+/// inventory and the changelog are unavailable. A failed clone stops the
+/// server.
+async fn bootstrap_clone(
     cfg: &Config,
-    urls: CloneUrls,
-    state_auth: Option<GitAuth>,
-    config_auth: Option<GitAuth>,
+    url: Option<String>,
+    auth: Option<GitAuth>,
 ) -> anyhow::Result<()> {
-    bootstrap_clone(
-        BootstrapClone {
-            label: "config",
-            repo_var: "HL_CONFIG_REPO",
-            url_var: "HL_CONFIG_URL",
-            root: &cfg.config_root,
-            branch: &cfg.config_branch,
-            read_only: true,
-            unavailable: "the inventory, server.yaml and node policy are unavailable and \
-                          nothing is applied until it exists",
-        },
-        urls.config,
-        config_auth,
-    )
-    .await?;
-    bootstrap_clone(
-        BootstrapClone {
-            label: "state",
-            repo_var: "HL_STATE_REPO",
-            url_var: "HL_STATE_URL",
-            root: &cfg.state_root,
-            branch: &cfg.changelog_branch,
-            read_only: false,
-            unavailable: "the changelog is unavailable until it exists",
-        },
-        urls.state,
-        state_auth,
-    )
-    .await?;
+    let root = &cfg.state_root;
+    if !clone_missing(root)? {
+        return Ok(());
+    }
+    let Some(url) = configured_url(url) else {
+        warn!(
+            path = %root.display(),
+            "the state clone is missing and HL_STATE_URL is not set — the inventory, \
+             server.yaml, node policy and the changelog are unavailable and nothing is applied \
+             until it exists"
+        );
+        return Ok(());
+    };
+    if let Some(parent) = root.parent() {
+        std::fs::create_dir_all(parent)
+            .with_context(|| format!("cannot create {}", parent.display()))?;
+    }
+    GitRepo::clone_with_auth(&url, &cfg.changelog_branch, root, auth)
+        .await
+        .context("failed to clone the state repo (HL_STATE_URL) into HL_STATE_REPO")?;
+    info!(
+        url = %hlctrl_core::git::redact_url(&url),
+        path = %root.display(),
+        branch = %cfg.changelog_branch,
+        "state repo cloned"
+    );
     Ok(())
 }
 
-/// The webhook's repositories: the config repo and the state repo, each
-/// configured when its secret is set (`HL_CONFIG_WEBHOOK_SECRET`,
-/// `HL_STATE_WEBHOOK_SECRET`, `_FILE` accepted). A repository's name is
-/// `HL_<KIND>_WEBHOOK_REPO` when set, else derived from its clone URL; a
+/// The server's startup work, in a task of its own so startup is neither
+/// delayed nor failed by it: `after_pull` first (the first pull of the state
+/// clone and the node reconciles that follow it), then the baseline history
+/// reconcile, which reads the inventory that pull brought in. The returned
+/// handle is for tests; `main` lets the task run.
+fn spawn_startup_tasks<F>(server: HomelabServer, after_pull: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        after_pull.await;
+        server.reconcile_baseline_history("server start").await;
+    })
+}
+
+/// The webhook's repository, configured when its secret is set
+/// (`HL_STATE_WEBHOOK_SECRET`, `_FILE` accepted): its name is
+/// `HL_STATE_WEBHOOK_REPO` when set, else derived from `HL_STATE_URL`; a
 /// secret without a name is an error rather than a hook that can never
-/// match. Branches: `HL_CONFIG_BRANCH` for the config repo,
-/// `HL_STATE_WEBHOOK_BRANCH` (default `master`) for the state repo.
-fn webhook_repos(
+/// match. Its branch is the clone's (`HL_CHANGELOG_BRANCH`).
+fn webhook_repo(
     cfg: &Config,
     get: impl Fn(&str) -> Option<String>,
-    config_secret: Option<String>,
-    state_secret: Option<String>,
-) -> anyhow::Result<Vec<webhook::RepoHook>> {
-    let name = |kind: &str, url_var: &str| -> anyhow::Result<String> {
-        let var = format!("HL_{kind}_WEBHOOK_REPO");
-        if let Some(n) = get(&var)
-            .map(|v| v.trim().to_string())
-            .filter(|v| !v.is_empty())
-        {
-            return Ok(n);
-        }
-        get(url_var)
+    secret: Option<String>,
+) -> anyhow::Result<Option<webhook::RepoHook>> {
+    let Some(secret) = secret else {
+        return Ok(None);
+    };
+    let full_name = match get("HL_STATE_WEBHOOK_REPO")
+        .map(|v| v.trim().to_string())
+        .filter(|v| !v.is_empty())
+    {
+        Some(n) => n,
+        None => get("HL_STATE_URL")
             .as_deref()
             .and_then(webhook::repo_full_name)
-            .with_context(|| {
-                format!(
-                    "HL_{kind}_WEBHOOK_SECRET is set but the repository it is for is unknown: \
-                     set {var} (owner/name) or {url_var}"
-                )
-            })
+            .context(
+                "HL_STATE_WEBHOOK_SECRET is set but the repository it is for is unknown: set \
+                 HL_STATE_WEBHOOK_REPO (owner/name) or HL_STATE_URL",
+            )?,
     };
-    let mut repos = Vec::new();
-    if let Some(secret) = config_secret {
-        repos.push(webhook::RepoHook {
-            kind: webhook::RepoKind::Config,
-            full_name: name("CONFIG", "HL_CONFIG_URL")?,
-            branch: cfg.config_branch.clone(),
-            secret: secret.into_bytes(),
-        });
-    }
-    if let Some(secret) = state_secret {
-        repos.push(webhook::RepoHook {
-            kind: webhook::RepoKind::State,
-            full_name: name("STATE", "HL_STATE_URL")?,
-            branch: get("HL_STATE_WEBHOOK_BRANCH")
-                .filter(|b| !b.is_empty())
-                .unwrap_or_else(|| "master".to_string()),
-            secret: secret.into_bytes(),
-        });
-    }
-    if let [a, b] = repos.as_slice()
-        && a.full_name.eq_ignore_ascii_case(&b.full_name)
-    {
-        anyhow::bail!(
-            "the config and state webhooks both name {} — they must be different repositories",
-            a.full_name
-        );
-    }
-    Ok(repos)
+    Ok(Some(webhook::RepoHook {
+        full_name,
+        branch: cfg.changelog_branch.clone(),
+        secret: secret.into_bytes(),
+    }))
 }
 
 // ---------------------------------------------------------------------------
@@ -7901,12 +7983,12 @@ fn webhook_repos(
 const STATE_DIR_VAR: &str = "HOMELAB_MCP_STATE_DIR";
 
 /// The retired variables that once named the policy file; the policy is now
-/// `server.yaml` in the config clone.
+/// `server.yaml` in the state clone.
 const RETIRED_POLICY_VARS: &[&str] = &["HOMELAB_MCP_POLICY_FILE", "HOMELAB_MCP_POLICY_FILE_FILE"];
 
 /// Refuse to start when a retired policy variable is set (blank counts as
 /// unset): the file it names is not read, so the operator moves its content
-/// to `server.yaml` in the config repo and unsets the variable first.
+/// to `server.yaml` in the state repo and unsets the variable first.
 fn check_retired_policy_var(get: impl Fn(&str) -> Option<String>) -> anyhow::Result<()> {
     let Some(&var) = RETIRED_POLICY_VARS
         .iter()
@@ -7915,8 +7997,8 @@ fn check_retired_policy_var(get: impl Fn(&str) -> Option<String>) -> anyhow::Res
         return Ok(());
     };
     anyhow::bail!(
-        "{var} is set but no longer read: the policy is {} in the config repo. Move the \
-         file's content to {} in homelab-ctrl-config, then unset {var}.",
+        "{var} is set but no longer read: the policy is {} in the state repo. Move the \
+         file's content to {} in homelab-state, then unset {var}.",
         policy::SERVER_CONFIG_PATH,
         policy::SERVER_CONFIG_PATH,
     )
@@ -8056,29 +8138,15 @@ async fn main() -> anyhow::Result<()> {
 
     let scheduler = Arc::new(Scheduler::new(SchedulerConfig::default()));
 
-    // The two clones: cloned here when missing (the config clone first), then
-    // kept current by the push webhook. Each token, when set, is the
-    // credential of every git command the server runs on its clone: the
-    // state token pushes the changelog; the config token is read-only.
-    check_clone_paths(&cfg)?;
+    // The clone: cloned here when missing, then kept current by the push
+    // webhook. The token, when set, is the credential of every git command
+    // the server runs on it.
     let state_token = secret_or_fetched(&fetched, STATE_TOKEN_VAR)?;
-    let config_token = secret_or_fetched(&fetched, CONFIG_TOKEN_VAR)?;
-    check_tokens_distinct(state_token.as_deref(), config_token.as_deref())?;
     let state_auth = state_token.map(|t| GitAuth::token(&t));
-    let config_auth = config_token.map(|t| GitAuth::token(&t));
-    bootstrap_clones(
-        &cfg,
-        CloneUrls {
-            state: std::env::var("HL_STATE_URL").ok(),
-            config: std::env::var("HL_CONFIG_URL").ok(),
-        },
-        state_auth.clone(),
-        config_auth.clone(),
-    )
-    .await?;
+    bootstrap_clone(&cfg, std::env::var("HL_STATE_URL").ok(), state_auth.clone()).await?;
 
     // The server policy: which operations need a reason and how an
-    // operator's call is approved, from `server.yaml` in the config clone. A file that is absent starts the server on its
+    // operator's call is approved, from `server.yaml` in the clone. A file that is absent starts the server on its
     // last-good copy in the state directory when one was ever loaded, else on
     // the built-in defaults (logged); one that does not parse or read stops
     // the server here, while at run time (a push) it would keep the previous
@@ -8139,7 +8207,6 @@ async fn main() -> anyhow::Result<()> {
     // `resolver` move into `HomelabServer` below.
     let health_state = health::HealthState::new(
         cfg.state_root.clone(),
-        cfg.config_root.clone(),
         resolver.is_some(),
         health::normalize_sha(std::env::var("HLCTRL_MCP_GIT_SHA").ok()),
     );
@@ -8293,24 +8360,21 @@ async fn main() -> anyhow::Result<()> {
         .with_audit(audit_log)
         .with_state_auth(state_auth);
     // The storage tools the inventory's nodes can serve; refreshed after
-    // every config pull below.
+    // every apply below.
     server.fleet.refresh(&server.cfg.inventory_path());
     if let Ok(inv) = Inventory::load(&server.cfg.inventory_path()) {
         policy::warn_unknown_shared_nodes(&server.policy.current(), &inv);
     }
 
-    // Applies config-repo pushes (the webhook), pulls the state clone on a
-    // state-repo push, and reconciles node policy, through the server's own
-    // runner, guard, policy and audit log. Both clones are read-only to it.
+    // Pulls and applies pushes (the webhook) and reconciles node policy,
+    // through the server's own runner, guard, policy and audit log. It only
+    // pulls the clone; it has no write path.
     let propagator = propagate::Propagator::new(
         Arc::clone(&server.cfg),
         Arc::clone(&server.runner),
         server.policy.clone(),
         Arc::clone(&server.state_guard),
-        propagate::Clones {
-            config: ReadOnlyClone::new(&server.cfg.config_root, config_auth),
-            state: ReadOnlyClone::new(&server.cfg.state_root, server.state_auth.clone()),
-        },
+        ReadOnlyClone::new(&server.cfg.state_root, server.state_auth.clone()),
         server.audit.clone(),
     )
     .with_fleet(server.fleet.clone(), server.sessions.clone())
@@ -8321,19 +8385,22 @@ async fn main() -> anyhow::Result<()> {
             .with_last_state_pull(propagator.last_state_pull())
             .with_policy(server.policy.clone()),
     );
-    // Either repo and node policy may have changed while the server was
-    // down: pull the state clone, then pull the config clone and reconcile
-    // every node, in the background, without holding up startup.
+    // The repo and node policy may have changed while the server was down:
+    // pull the clone and reconcile every node, in the background, without
+    // holding up startup.
+    //
+    // After that, in the same background task, the baseline history is
+    // reconciled (every node's records copied to git where git differs): it
+    // only catches up what an earlier run could not push, and never delays or
+    // fails startup.
     {
         let propagator = propagator.clone();
-        tokio::spawn(async move {
-            let state = propagator.refresh_state(propagate::STARTUP_DELIVERY).await;
-            info!(outcome = ?state.outcome, "startup state pull done");
+        spawn_startup_tasks(server.clone(), async move {
             let report = propagator.reconcile().await;
             info!(
                 summary = %propagate::summary(&report.actions),
                 outcome = ?report.outcome,
-                "startup config pull and node policy reconcile done"
+                "startup pull and node policy reconcile done"
             );
             // After the reconcile: a policy it synced may have given a node
             // its `update` section. Nodes update concurrently; none holds a
@@ -8348,33 +8415,26 @@ async fn main() -> anyhow::Result<()> {
         });
     }
 
-    // Webhook config: one secret per repository.
-    let repos = webhook_repos(
+    // Webhook config: the state repo's secret.
+    let repo = webhook_repo(
         &server.cfg,
         |v| std::env::var(v).ok(),
-        secret_or_fetched(&fetched, "HL_CONFIG_WEBHOOK_SECRET")?,
         secret_or_fetched(&fetched, "HL_STATE_WEBHOOK_SECRET")?,
     )
     .context("invalid webhook configuration")?;
-    for kind in [webhook::RepoKind::Config, webhook::RepoKind::State] {
-        match repos.iter().find(|r| r.kind == kind) {
-            Some(r) => info!(
-                repo = kind.as_str(),
-                full_name = %r.full_name,
-                branch = %r.branch,
-                "webhook enabled for this repository"
-            ),
-            None => warn!(
-                repo = kind.as_str(),
-                "HL_{}_WEBHOOK_SECRET is not set — /webhook/gitea refuses this repository's \
-                 pushes; set it (or HL_{0}_WEBHOOK_SECRET_FILE, or \
-                 HL_{0}_WEBHOOK_SECRET_OP_REF) to act on them",
-                kind.as_str().to_ascii_uppercase(),
-            ),
-        }
+    match &repo {
+        Some(r) => info!(
+            full_name = %r.full_name,
+            branch = %r.branch,
+            "webhook enabled for the state repo"
+        ),
+        None => warn!(
+            "HL_STATE_WEBHOOK_SECRET is not set — /webhook/gitea refuses every push; set it \
+             (or HL_STATE_WEBHOOK_SECRET_FILE, or HL_STATE_WEBHOOK_SECRET_OP_REF) to act on them"
+        ),
     }
 
-    let webhook_state = webhook::WebhookState::new(repos, propagator);
+    let webhook_state = webhook::WebhookState::new(repo, propagator);
 
     // Count registered tools for logging.
     let tool_count = HomelabServer::tool_router().list_all().len();
@@ -8515,118 +8575,62 @@ mod tests {
         git_in(dir, &["commit", "-q", "-m", "one"]);
     }
 
-    /// Both clones missing and both URLs set: each is cloned from its own
-    /// remote into its own path.
+    /// A missing clone with its URL set is cloned (whitespace around the URL
+    /// is noise), with the repo's whole layout.
     #[tokio::test]
-    async fn bootstrap_clones_each_missing_clone_from_its_own_url() {
+    async fn bootstrap_clones_a_missing_clone_from_its_url() {
         let t = tempfile::tempdir().unwrap();
-        let (state_origin, config_origin) = (t.path().join("so"), t.path().join("co"));
-        origin_with(&state_origin, "changes/a.md");
-        origin_with(&config_origin, "inventory/nodes.yaml");
-        let cfg = Config::with_roots(t.path().join("deep/state"), t.path().join("deep/config"));
-        check_clone_paths(&cfg).expect("separate paths");
+        let origin = t.path().join("so");
+        origin_with(&origin, "changes/a.md");
+        std::fs::create_dir_all(origin.join("inventory")).unwrap();
+        std::fs::write(origin.join("inventory/nodes.yaml"), "nodes: {}\n").unwrap();
+        git_in(&origin, &["add", "-A"]);
+        git_in(&origin, &["commit", "-q", "-m", "inventory"]);
+        let cfg = Config::with_state_root(t.path().join("deep/state"));
 
-        bootstrap_clones(
-            &cfg,
-            CloneUrls {
-                state: Some(state_origin.display().to_string()),
-                config: Some(format!(" {} ", config_origin.display())),
-            },
-            None,
-            None,
-        )
-        .await
-        .expect("bootstrap");
+        bootstrap_clone(&cfg, Some(format!(" {} ", origin.display())), None)
+            .await
+            .expect("bootstrap");
         assert!(cfg.state_root.join("changes/a.md").is_file());
         assert!(cfg.inventory_path().is_file());
-        assert!(!cfg.state_root.join("inventory").exists());
-        assert!(!cfg.config_root.join("changes").exists());
     }
 
     /// A clone that exists is left alone, and a missing clone without a URL
     /// is not an error: the server starts without it.
     #[tokio::test]
-    async fn bootstrap_leaves_existing_clones_and_skips_unset_urls() {
+    async fn bootstrap_leaves_an_existing_clone_and_skips_an_unset_url() {
         let t = tempfile::tempdir().unwrap();
-        let config_origin = t.path().join("co");
-        origin_with(&config_origin, "server.yaml");
-        let cfg = Config::with_roots(t.path().join("state"), t.path().join("config"));
+        let cfg = Config::with_state_root(t.path().join("state"));
         std::fs::create_dir_all(&cfg.state_root).unwrap();
         std::fs::write(cfg.state_root.join("keep"), "mine").unwrap();
-
-        bootstrap_clones(
-            &cfg,
-            CloneUrls {
-                state: Some("/nonexistent/never-cloned".into()),
-                config: None,
-            },
-            None,
-            None,
-        )
-        .await
-        .expect("nothing to clone");
-        assert!(!cfg.config_root.exists(), "no URL, no clone");
+        bootstrap_clone(&cfg, Some("/nonexistent/never-cloned".into()), None)
+            .await
+            .expect("nothing to clone");
         assert_eq!(
             std::fs::read_to_string(cfg.state_root.join("keep")).unwrap(),
             "mine"
         );
 
-        // The config URL set, the state URL blank: only the config clone.
         std::fs::remove_dir_all(&cfg.state_root).unwrap();
-        bootstrap_clones(
-            &cfg,
-            CloneUrls {
-                state: Some("  ".into()),
-                config: Some(config_origin.display().to_string()),
-            },
-            None,
-            None,
-        )
-        .await
-        .expect("config only");
-        assert!(cfg.server_config_path().is_file());
+        bootstrap_clone(&cfg, Some("  ".into()), None)
+            .await
+            .expect("no URL, no clone");
         assert!(!cfg.state_root.exists());
     }
 
-    /// A clone that fails stops startup, naming the variable of the clone
-    /// that failed — the config clone is tried first.
+    /// A clone that fails stops startup, naming the variable.
     #[tokio::test]
-    async fn a_failed_config_clone_stops_startup() {
+    async fn a_failed_clone_stops_startup() {
         let t = tempfile::tempdir().unwrap();
-        let cfg = Config::with_roots(t.path().join("state"), t.path().join("config"));
-        let err = bootstrap_clones(
+        let cfg = Config::with_state_root(t.path().join("state"));
+        let err = bootstrap_clone(
             &cfg,
-            CloneUrls {
-                state: None,
-                config: Some(t.path().join("no-origin").display().to_string()),
-            },
-            None,
+            Some(t.path().join("no-origin").display().to_string()),
             None,
         )
         .await
         .expect_err("the clone fails");
-        assert!(format!("{err:#}").contains("HL_CONFIG_URL"), "{err:#}");
-        assert!(!cfg.state_root.exists());
-    }
-
-    #[test]
-    fn one_directory_for_both_clones_is_refused() {
-        let err = check_clone_paths(&Config::with_state_root("/srv/x")).expect_err("refused");
-        assert!(err.to_string().contains("HL_CONFIG_REPO"), "{err}");
-        check_clone_paths(&Config::with_roots("/srv/s", "/srv/c")).expect("separate");
-    }
-
-    #[test]
-    fn one_token_for_both_repos_is_refused() {
-        let err = check_tokens_distinct(Some("t"), Some("t")).expect_err("same token");
-        let msg = err.to_string();
-        assert!(
-            msg.contains("HL_CONFIG_TOKEN") && !msg.contains(" t "),
-            "{msg}"
-        );
-        check_tokens_distinct(Some("a"), Some("b")).expect("distinct");
-        check_tokens_distinct(Some("a"), None).expect("config token unset");
-        check_tokens_distinct(None, None).expect("neither");
+        assert!(format!("{err:#}").contains("HL_STATE_URL"), "{err:#}");
     }
 
     fn vars(pairs: &[(&'static str, &'static str)]) -> impl Fn(&str) -> Option<String> {
@@ -8635,64 +8639,39 @@ mod tests {
     }
 
     #[test]
-    fn webhook_repositories_are_named_from_their_urls_or_explicitly() {
-        let cfg = Config::with_roots("/s", "/c");
-        let get = vars(&[
-            (
-                "HL_CONFIG_URL",
-                "https://git.example.com/example-org/homelab-ctrl-config.git",
-            ),
-            (
-                "HL_STATE_URL",
-                "ssh://git@git.example.com:222/example-org/homelab-state.git",
-            ),
-            ("HL_STATE_WEBHOOK_BRANCH", "main"),
-        ]);
-        let repos =
-            webhook_repos(&cfg, get, Some("c".into()), Some("s".into())).expect("configured");
-        assert_eq!(repos.len(), 2);
-        assert_eq!(repos[0].kind, webhook::RepoKind::Config);
-        assert_eq!(repos[0].full_name, "example-org/homelab-ctrl-config");
-        assert_eq!(repos[0].branch, "master");
-        assert_eq!(repos[0].secret, b"c");
-        assert_eq!(repos[1].kind, webhook::RepoKind::State);
-        assert_eq!(repos[1].full_name, "example-org/homelab-state");
-        assert_eq!(repos[1].branch, "main");
+    fn the_webhook_repository_is_named_from_its_url_or_explicitly() {
+        let mut cfg = Config::with_state_root("/s");
+        cfg.changelog_branch = "main".into();
+        let get = vars(&[(
+            "HL_STATE_URL",
+            "ssh://git@git.example.com:222/example-org/homelab-state.git",
+        )]);
+        let repo = webhook_repo(&cfg, get, Some("s".into()))
+            .expect("configured")
+            .expect("a hook");
+        assert_eq!(repo.full_name, "example-org/homelab-state");
+        assert_eq!(repo.branch, "main", "the clone's branch");
+        assert_eq!(repo.secret, b"s");
 
         // An explicit name wins over the URL.
         let get = vars(&[
-            ("HL_CONFIG_URL", "https://h/o/derived.git"),
-            ("HL_CONFIG_WEBHOOK_REPO", "o/explicit"),
+            ("HL_STATE_URL", "https://h/o/derived.git"),
+            ("HL_STATE_WEBHOOK_REPO", "o/explicit"),
         ]);
-        let repos = webhook_repos(&cfg, get, Some("c".into()), None).expect("configured");
-        assert_eq!(repos.len(), 1);
-        assert_eq!(repos[0].full_name, "o/explicit");
+        let repo = webhook_repo(&cfg, get, Some("s".into())).unwrap().unwrap();
+        assert_eq!(repo.full_name, "o/explicit");
     }
 
     #[test]
     fn a_webhook_secret_without_a_repository_name_is_refused() {
-        let cfg = Config::with_roots("/s", "/c");
-        let err = webhook_repos(&cfg, vars(&[]), Some("c".into()), None).expect_err("no name");
+        let cfg = Config::with_state_root("/s");
+        let err = webhook_repo(&cfg, vars(&[]), Some("s".into())).expect_err("no name");
         assert!(
-            format!("{err:#}").contains("HL_CONFIG_WEBHOOK_REPO"),
+            format!("{err:#}").contains("HL_STATE_WEBHOOK_REPO"),
             "{err:#}"
         );
         // No secret, no hook, no name needed.
-        assert!(
-            webhook_repos(&cfg, vars(&[]), None, None)
-                .unwrap()
-                .is_empty()
-        );
-    }
-
-    #[test]
-    fn webhooks_naming_one_repository_twice_are_refused() {
-        let cfg = Config::with_roots("/s", "/c");
-        let get = vars(&[
-            ("HL_CONFIG_WEBHOOK_REPO", "o/same"),
-            ("HL_STATE_WEBHOOK_REPO", "O/Same"),
-        ]);
-        assert!(webhook_repos(&cfg, get, Some("c".into()), Some("s".into())).is_err());
+        assert!(webhook_repo(&cfg, vars(&[]), None).unwrap().is_none());
     }
 
     /// The tool handlers in this file reach a node, the compose scheduler
@@ -9145,13 +9124,12 @@ mod tests {
     fn unauthenticated_routes(state_root: &std::path::Path) -> Router {
         let health_state = Arc::new(health::HealthState::new(
             state_root.to_path_buf(),
-            state_root.to_path_buf(),
             true,
             Some("abc1234".to_string()),
         ));
         let runner: Arc<dyn SshRunner> = Arc::new(MockSshRunner::new(vec![]));
         let server = test_server(state_root, runner);
-        let webhook_state = webhook::WebhookState::new(vec![], test_propagator(&server));
+        let webhook_state = webhook::WebhookState::new(None, test_propagator(&server));
         health::router(health_state).merge(webhook_router(webhook_state))
     }
 
@@ -9247,7 +9225,7 @@ mod tests {
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
-                "checks": {"state_repo": "ok", "config_repo": "ok", "secret_backend": "configured"},
+                "checks": {"state_repo": "ok", "secret_backend": "configured"},
                 "last_apply": null,
                 "last_state_pull": null,
             })
@@ -12291,10 +12269,7 @@ mod tests {
             Arc::clone(&server.runner),
             server.policy.clone(),
             Arc::clone(&server.state_guard),
-            propagate::Clones {
-                config: ReadOnlyClone::new(&server.cfg.config_root, None),
-                state: ReadOnlyClone::new(&server.cfg.state_root, None),
-            },
+            ReadOnlyClone::new(&server.cfg.state_root, None),
             server.audit.clone(),
         )
     }
@@ -19739,6 +19714,8 @@ nodes:
                 Ok(BaselineAddResult {
                     created: false,
                     added: n,
+                    changes: Vec::new(),
+                    plan: String::new(),
                 })
             });
             added
@@ -19816,7 +19793,10 @@ nodes:
                     "{}",
                     asked[0]
                 );
-                assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
+                assert_eq!(
+                    out.0["baseline"],
+                    json!({"added": 1, "created": false, "changes": []})
+                );
                 assert_eq!(
                     *added.lock().unwrap(),
                     [json!({"service": "web", "item": {"kind": "network", "name": "net-ext"}})]
@@ -19927,7 +19907,10 @@ nodes:
             assert_eq!(asked.len(), 1, "{asked:?}");
             assert!(asked[0].contains("net-ext"), "{}", asked[0]);
             assert!(asked[0].contains("  service web:\n"), "{}", asked[0]);
-            assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
+            assert_eq!(
+                out.0["baseline"],
+                json!({"added": 1, "created": false, "changes": []})
+            );
             assert_eq!(
                 *added.lock().unwrap(),
                 [json!({"service": "web", "item": {"kind": "network", "name": "net-ext"}})]
@@ -20065,6 +20048,9 @@ nodes:
             assert!(asked[0].contains("net-ext"), "{}", asked[0]);
             assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
             assert_eq!(out.0["baseline"]["added"], 1, "{}", out.0);
+            // The record is copied to the history: this fixture's state
+            // root is no git clone, so it is `pending`, and the up stands.
+            assert_eq!(out.0["history"]["status"], "pending", "{}", out.0);
             assert_eq!(added.lock().unwrap().len(), 1);
             let dry = &h.calls_of(Method::ComposeConfig)[0].params;
             assert_eq!(dry.get("candidate"), None, "{dry}");
@@ -30878,6 +30864,7 @@ nodes:
     /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
+    mod baseline_edge;
     mod lifecycle_edge;
 
     mod protocol_pin {

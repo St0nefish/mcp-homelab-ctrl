@@ -93,6 +93,23 @@ project without supervision.
 When a change adds a refusal, say in the PR which caller it applies to and why
 the owner needs neither a config edit nor ssh to get past it.
 
+## Image Tags: The Owner's Policy (project-wide, non-negotiable)
+
+**Images run `:latest`.** That is the default for every service.
+
+The one exception is a **major-version tag** (`postgres:16`, `redis:7`), and only on a key service where a major upgrade breaks things, such as a database. That line carries a comment saying why.
+
+**Nothing in this project pins an image to a digest or holds a service to a particular image.** That rules out:
+
+- no code that resolves a tag to a registry digest and runs, records or compares that digest in place of the tag;
+- no "pull and pin" step before a run;
+- no rule that admits an item only for one image (no image field on a grant or allowance, no image pin on a baseline item, no vetted-image list that a service must match by digest);
+- no standards rule, hint, scaffold or doc that recommends pinning.
+
+The only image checks allowed are the ones that enforce this policy: a digest in a compose file is refused (`standards:image_digest`), and a tag other than `latest` needs its comment (`standards:image_pin`).
+
+An image-based safety check is never the answer to a security finding. Contain the item itself instead: its bind, capability or device, the role, or the service definition.
+
 ## Structure
 
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged
@@ -117,8 +134,13 @@ the owner needs neither a config edit nor ssh to get past it.
   `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
   Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
   admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
+  `baseline_history` copies a project's baseline record (read through `compose.baseline`,
+  scrubbed again by `secret.scrub`) to the state repo after every change, best effort
+  (`history`: `committed`, `unchanged`, `pending`), and `reconcile`s it (the server at start, `hlctrl
+  state sync-baselines`); node records stay authoritative and nodes never push.
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
-  reads a project's baseline; `standards` is the homelab compose standards check
+  reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
+  changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check
   (`server.yaml` `standards`): a tenant is refused an error finding, the admin warned.
 - `crates/hlctrl-compose` (lib) — parallel compose engine on top of
   `hlctrl-core`: dispatch through the node helper (ops `compose.run` and
@@ -136,7 +158,7 @@ the owner needs neither a config edit nor ssh to get past it.
   TUI (default) / `--json` (NDJSON) / `--no-tui` rendering. Other subcommands mirror
   the MCP tools (`nodes`, `which`, `status`, `logs`, `compose-read`, `file-list`,
   `file-read`, the file, secret, dataset, snapshot, docker, lock, sanoid and
-  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`); each tool's *CLI* paragraph
+  infra-issue commands, `storage`, `usage`, `changelog`, `compose-baseline`, `compose-baseline-set|add|remove`); each tool's *CLI* paragraph
   in `docs/TOOLS.md` names its command. `hlctrl privileges
   --check [--node X | --all-nodes]` calls `meta.hello` on each node's helper and
   lists the ops whose request schema differs from this build's (per-op schema
@@ -148,18 +170,30 @@ the owner needs neither a config edit nor ssh to get past it.
   version, plan against this build and update state (`homelab_helper_status`).
   `packaging/ansible/update-binary.sh` remains for a helper that predates
   the op.
-  The CLI owns two clones under `$XDG_DATA_HOME/hlctrl/`: `homelab-ctrl-config`
-  (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.yaml`,
-  `nodes/<host>/policy.yaml`; read-only to every tool, written only by the
-  human admin) and `homelab-state` (`HL_STATE_REPO`, `HL_STATE_URL`,
-  `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
-  the matching `*_REPO` is unset. It clones/pulls config then state before each
-  command (`hlctrl_core::state`); `hlctrl config|state sync|path` for scripts.
-  The `*_URL`s have no default: a clone that must be made without one is a
-  config error naming the variable; an existing clone pulls from its `origin`.
-  Never edit those clones by hand; the server clones its own at startup when
-  missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
-  with `HL_STATE_TOKEN`) and the webhook keeps them current.
+  The CLI owns one clone, `$XDG_DATA_HOME/hlctrl/homelab-state`
+  (`HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_SYNC`, branch
+  `HL_CHANGELOG_BRANCH`): the configuration (`inventory/nodes.yaml`,
+  `server.yaml`, `nodes/<host>/policy.yaml`; read-only to every tool, written
+  only by the human admin) and the tool-owned `changes/` (the changelog) and
+  `baseline/` (the history of every project's baseline record,
+  `baseline/<node>/<project>.json`, `hlctrl_core::baseline_history`). `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
+  is unset. It clones/pulls before each command (`hlctrl_core::state`);
+  `hlctrl state sync|path` for scripts. `hlctrl state sync-baselines [--node X |
+  --all-nodes]` reconciles the baseline history (CLI only: a maintenance command for the
+  workstation that owns the clone). `HL_STATE_URL` has no default: a clone
+  that must be made without it is a config error naming the variable; an
+  existing clone pulls from its `origin`. A retired variable of the former
+  config repo (`hlctrl_core::config::RETIRED_VARS`: `HL_CONFIG_*`,
+  `HL_STATE_WEBHOOK_BRANCH`) stops the CLI and the server, naming its
+  replacement. Never edit the clone by hand; the server clones its own at
+  startup when missing (`HL_STATE_URL` with `HL_STATE_TOKEN`, which can push)
+  and the webhook keeps it current. **Every commit the server or the CLI makes
+  goes through `hlctrl_core::git::GitRepo::land_tool_commit`**: built out of
+  tree on the fetched tip, its diff judged by `judge_diff` (every changed path
+  a regular file strictly inside a `ToolArea`, `changes/` or `baseline/`),
+  else `write_refused` and nothing pushed; never forced. The plumbing that
+  commits and pushes is private to `git.rs` and there is no working-tree
+  commit: keep it that way.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, compose operations, file and storage tools, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model). Besides operator
@@ -176,11 +210,13 @@ the owner needs neither a config edit nor ssh to get past it.
   refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
   (`require_reason`, `shared`, `approval`, Loki)
-  is `server.yaml` in the config clone, which it holds read-only
-  (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
-  serves both repos, each with its own secret: a config-repo push is applied
-  change-aware (`server.yaml` reload, `nodes/<host>/**` -> helper
-  `policy.sync`); a state-repo push only pulls the state clone.
+  is `server.yaml` in the state clone, which it never writes (the push apply
+  holds a `hlctrl_core::git::ReadOnlyClone` view; the tools' commits go through
+  the write guard). The Gitea webhook serves the one repo with one secret
+  (`HL_STATE_WEBHOOK_SECRET`) and is applied change-aware: a push whose every
+  changed path is tool-owned (`hlctrl_core::git::tool_owned`, e.g. the tools'
+  own commits) is only pulled; any other is applied (`server.yaml` reload,
+  `nodes/<host>/**` -> helper `policy.sync`, `inventory/**` reload).
 - `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
 - `docker/mcp/` — Dockerfile for the

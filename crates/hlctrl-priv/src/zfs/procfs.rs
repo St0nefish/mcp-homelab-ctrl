@@ -212,6 +212,20 @@ impl ProcRoot {
         }
     }
 
+    /// The target of the link `rel` (`<pid>/cwd`), every byte of it; `None`
+    /// when gone.
+    ///
+    /// # Errors
+    ///
+    /// [`FsOpError::Syscall`] (`EACCES` included).
+    pub fn read_link(&self, rel: &str) -> Result<Option<Vec<u8>>, FsOpError> {
+        match rustix::fs::readlinkat(self.fd.as_fd(), rel, Vec::new()) {
+            Ok(s) => Ok(Some(s.into_bytes())),
+            Err(e) if gone(e) => Ok(None),
+            Err(e) => Err(FsOpError::syscall("readlink(/proc)", e)),
+        }
+    }
+
     /// At most `max` entries of the directory `rel`; `None` when it does not
     /// exist.
     ///

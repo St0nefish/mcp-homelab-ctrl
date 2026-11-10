@@ -228,7 +228,7 @@ pub struct Rendered {
     pub host_paths: Vec<HostPath>,
     pub named_volumes: Vec<NamedVolumeUse>,
     pub named_networks: Vec<NamedNetworkUse>,
-    /// Per service, what the bind check needs to recognize a vetted
+    /// Per service, what the bind check needs to recognize a
     /// docker-socket proxy (§10.3) and what the content check judges
     /// (§10.10).
     pub facts: BTreeMap<String, ServiceFacts>,
@@ -249,11 +249,6 @@ pub struct ServiceFacts {
     /// image of this service's `image` repository
     /// ([`built_repositories`]).
     pub image_built: bool,
-    /// The image the project names for this service (its tag), when the
-    /// helper pinned this run to the digest the registry served for it and
-    /// the render shows that pin ([`super::image::apply`]); `None`
-    /// otherwise. Set by [`super::full_check`].
-    pub image_pinned: Option<String>,
     /// `environment` (with every `env_file` merged in by compose). A value
     /// of `None` is a variable compose left unset.
     pub environment: BTreeMap<String, Option<String>>,

@@ -1,18 +1,16 @@
 //! Integration tests for the `hlctrl` binary.
 //!
 //! These tests require a live homelab environment (real SSH connectivity), the
-//! `homelab-state` repository (changelog) and the `homelab-ctrl-config`
-//! repository (inventory). They are all marked `#[ignore]` and must be run
-//! explicitly:
+//! `homelab-state` repository (inventory and changelog). They are all marked
+//! `#[ignore]` and must be run explicitly:
 //!
 //! ```text
-//! HL_STATE_REPO=/path/to/homelab-state HL_CONFIG_REPO=/path/to/homelab-ctrl-config \
+//! HL_STATE_REPO=/path/to/homelab-state \
 //!   cargo test -p hlctrl-cli --test integration -- --ignored
 //! ```
 //!
 //! Environment variables used:
 //! - `HL_STATE_REPO` — path to the `homelab-state` working tree (required; tests are skipped if absent)
-//! - `HL_CONFIG_REPO` — path to the `homelab-ctrl-config` working tree (the inventory; passed through to `hlctrl`)
 //! - `HL_TEST_SERVICE` — service name for `which`/`status` probes (default: `traefik`)
 //! - `HL_SSH_USER` — SSH login user (default: `hlctrl`)
 
@@ -23,11 +21,8 @@ fn hl_bin() -> &'static str {
     env!("CARGO_BIN_EXE_hlctrl")
 }
 
-/// Return the value of `HL_STATE_REPO`, or `None` if it or `HL_CONFIG_REPO` is
-/// unset. `hlctrl` inherits `HL_CONFIG_REPO`; without it the CLI would clone the
-/// real config repo over the network into the user's data directory.
+/// Return the value of `HL_STATE_REPO`, or `None` if it is unset.
 fn state_repo() -> Option<String> {
-    std::env::var("HL_CONFIG_REPO").ok()?;
     std::env::var("HL_STATE_REPO").ok()
 }
 

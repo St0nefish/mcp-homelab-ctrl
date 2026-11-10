@@ -354,6 +354,26 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     ),
+    // The admin's own changes to the baseline (the ceiling a tenant works up
+    // to): operator only, never in a grant.
+    entry(
+        "homelab_compose_baseline_set",
+        &["compose.baseline_set"],
+        Project,
+        false,
+    ),
+    entry(
+        "homelab_compose_baseline_add",
+        &["compose.baseline_add"],
+        Project,
+        false,
+    ),
+    entry(
+        "homelab_compose_baseline_remove",
+        &["compose.baseline_remove"],
+        Project,
+        false,
+    ),
     // Project lifecycles: operator only (traefik, datasets, replicas and
     // other projects' references are beyond any project).
     entry("homelab_project_route", &["project.route"], Node, false),

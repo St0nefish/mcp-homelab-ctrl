@@ -1,48 +1,27 @@
-//! Vetted docker-socket proxies (§10.3): the service-level half of the
+//! Docker-socket proxies (§10.3): the service-level half of the
 //! recognition. Pure; [`super::bind`] adds the host-path half (the docker
 //! socket is the service's only host mount) and the verdict.
 //!
-//! A service is a candidate when its image is one of [`PROXY_IMAGES`] from
-//! Docker Hub or `ghcr.io`, the helper pinned it for this run to the digest
-//! that repository's registry served for its tag and the project builds no
-//! image of it ([`super::image`]: a tag is a name any local build or tag on
-//! the node can take), it is not built here, and nothing about it widens what
-//! the container can reach:
-//! not `privileged`, no `cap_add`, no `devices`, no host namespace, no
-//! unconfined `security_opt`, no `group_add`, no device request, no
-//! `annotations`, no `volumes_from`, no lifecycle hook. Its tier says whether the proxy
-//! forwards writes; a tier that cannot be read from the rendered service is
-//! [`Tier::Write`].
+//! A service is a proxy by its definition alone, whatever image it runs:
+//! nothing about it widens what the container can reach (not `privileged`,
+//! no `cap_add`, no `devices`, no host namespace, no unconfined
+//! `security_opt`, no `group_add`, no device request, no `annotations`, no
+//! `volumes_from`, no lifecycle hook). The helper never judges the image
+//! (CLAUDE.md, "Image Tags: The Owner's Policy"): which image a proxy runs
+//! is the project's, and the socket it mounts is contained as an item
+//! instead (an elevated [`crate::baseline::item::Item::SocketProxy`] for a
+//! tenant, admitted only by a baseline that holds it under the service's
+//! recorded definition: no allowance field admits the docker socket).
+//!
+//! Its tier says whether the definition configures it to forward writes,
+//! read from its environment and `command` under the conventions socket
+//! proxies use ([`tier`]); a tier that cannot be read is [`Tier::Write`].
+//! The tier is what the definition asks for, not a property of the image:
+//! the helper does not vouch that an image honours it. It is reported (the
+//! item, the approval summary) and tells a `read` item from a `write` one in
+//! the baseline; it never admits anything.
 
 use super::extract::ServiceFacts;
-use super::image::qualifies;
-
-/// The proxy images recognized, by repository (lowercase, no registry, tag
-/// or digest).
-pub const PROXY_IMAGES: &[(&str, ProxyImage)] = &[
-    ("tecnativa/docker-socket-proxy", ProxyImage::Tecnativa),
-    ("wollomatic/socket-proxy", ProxyImage::Wollomatic),
-];
-
-/// The registries a recognized image may come from: none written (Docker
-/// Hub), Docker Hub by name, or GitHub's.
-const REGISTRIES: &[&str] = &[
-    "docker.io",
-    "index.docker.io",
-    "registry-1.docker.io",
-    "ghcr.io",
-];
-
-/// Which proxy an image is.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProxyImage {
-    /// `tecnativa/docker-socket-proxy`: HAProxy, configured by environment
-    /// (`POST=1` forwards every write the other variables open).
-    Tecnativa,
-    /// `wollomatic/socket-proxy`: configured by `-allow<METHOD>=<regex>`
-    /// flags or `SP_ALLOW_<METHOD>` variables.
-    Wollomatic,
-}
 
 /// What a proxy forwards.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -62,42 +41,10 @@ impl Tier {
     }
 }
 
-/// The proxy `image` is, if it is a recognized one.
-pub fn image_kind(image: &str) -> Option<ProxyImage> {
-    // Digest, then tag (a `:` after the last `/`), then registry host (a
-    // first component with `.` or `:`, or `localhost`).
-    let name = image.split('@').next().unwrap_or_default();
-    let name = match name.rsplit_once('/') {
-        Some((head, last)) => match last.split_once(':') {
-            Some((repo, _tag)) => format!("{head}/{repo}"),
-            None => name.to_string(),
-        },
-        None => name.split(':').next().unwrap_or_default().to_string(),
-    };
-    let name = name.to_ascii_lowercase();
-    let repo = match name.split_once('/') {
-        Some((host, rest)) if host.contains(['.', ':']) || host == "localhost" => {
-            if !REGISTRIES.contains(&host) {
-                return None;
-            }
-            rest.to_string()
-        }
-        _ => name,
-    };
-    PROXY_IMAGES
-        .iter()
-        .find(|(r, _)| *r == repo)
-        .map(|(_, kind)| *kind)
-}
-
-/// Whether the service, apart from its host paths, qualifies as a vetted
-/// proxy; its image kind when it does.
-pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
-    let image = f.image.as_deref()?;
-    let kind = image_kind(image)?;
-    let widened = !qualifies(f)
-        || f.build
-        || f.hooks
+/// Whether the service, apart from its host paths, is a socket proxy:
+/// nothing in its definition widens what the container can reach.
+pub fn candidate(f: &ServiceFacts) -> bool {
+    !(f.hooks
         || f.privileged
         || !f.cap_add.is_empty()
         || f.devices
@@ -106,8 +53,7 @@ pub fn candidate(f: &ServiceFacts) -> Option<ProxyImage> {
         || !f.group_add.is_empty()
         || !f.device_requests.is_empty()
         || !f.annotations.is_empty()
-        || f.volumes_from;
-    (!widened).then_some(kind)
+        || f.volumes_from)
 }
 
 /// A boolean environment value: `Some(true)` for `1`/`true`/`yes`,
@@ -120,61 +66,67 @@ fn truthy(v: &str) -> Option<bool> {
     }
 }
 
-/// The write methods wollomatic can be opened for.
-const WOLLOMATIC_WRITES: &[&str] = &["POST", "PUT", "DELETE", "PATCH"];
+/// The write methods a proxy can be opened for.
+const WRITES: &[&str] = &["POST", "PUT", "DELETE", "PATCH"];
 
-/// The proxy's tier, from its environment and `command`.
-pub fn tier(kind: ProxyImage, f: &ServiceFacts) -> Tier {
-    // A replaced entrypoint runs something other than the proxy.
+/// The proxy's tier, from its environment and `command`, whatever its
+/// image. `read` only when nothing opens a write under either convention
+/// socket proxies are configured by:
+///
+/// - `POST` unset or false (`tecnativa/docker-socket-proxy`'s switch);
+/// - no `SP_ALLOW_<METHOD>` of a write method set non-empty, and no
+///   `-allow<METHOD>=<regex>` (or `-allow<METHOD> <regex>`) flag of one in
+///   `command` with a non-empty value (`wollomatic/socket-proxy`'s);
+/// - no replaced `entrypoint`, a readable environment, and a `command` of
+///   flags only (each argument a `-flag`, or the value that follows a flag
+///   given without `=`): a positional argument runs something else.
+pub fn tier(f: &ServiceFacts) -> Tier {
     if f.entrypoint || f.environment_unreadable {
         return Tier::Write;
     }
-    match kind {
-        ProxyImage::Tecnativa => {
-            // The image's entrypoint runs its command: anything but the
-            // default is not the proxy.
-            if f.command.is_some() {
-                return Tier::Write;
-            }
-            match f.environment.get("POST") {
-                None => Tier::Read,
-                Some(Some(v)) if truthy(v) == Some(false) => Tier::Read,
-                Some(_) => Tier::Write,
-            }
-        }
-        ProxyImage::Wollomatic => {
-            for m in WOLLOMATIC_WRITES {
-                match f.environment.get(&format!("SP_ALLOW_{m}")) {
-                    None => {}
-                    Some(Some(v)) if v.is_empty() => {}
-                    Some(_) => return Tier::Write,
-                }
-            }
-            let args = f.command.as_deref().unwrap_or_default();
-            for (i, arg) in args.iter().enumerate() {
-                let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
-                    continue;
-                };
-                let (name, value) = match flag.split_once('=') {
-                    Some((n, v)) => (n, Some(v)),
-                    None => (flag, None),
-                };
-                let opens_write = WOLLOMATIC_WRITES
-                    .iter()
-                    .any(|m| name.eq_ignore_ascii_case(&format!("allow{m}")));
-                if !opens_write {
-                    continue;
-                }
-                // `-allowPOST <regex>` takes the next argument.
-                let value = value.or_else(|| args.get(i + 1).map(String::as_str));
-                match value {
-                    Some("") => {}
-                    _ => return Tier::Write,
-                }
-            }
-            Tier::Read
+    match f.environment.get("POST") {
+        None => {}
+        Some(Some(v)) if truthy(v) == Some(false) => {}
+        Some(_) => return Tier::Write,
+    }
+    for m in WRITES {
+        match f.environment.get(&format!("SP_ALLOW_{m}")) {
+            None => {}
+            Some(Some(v)) if v.is_empty() => {}
+            Some(_) => return Tier::Write,
         }
     }
+    let args = f.command.as_deref().unwrap_or_default();
+    let mut value_of: Option<&str> = None;
+    for (i, arg) in args.iter().enumerate() {
+        if value_of.take().is_some() {
+            continue;
+        }
+        let Some(flag) = arg.strip_prefix("--").or_else(|| arg.strip_prefix('-')) else {
+            // A positional argument: the command is not the proxy's flags.
+            return Tier::Write;
+        };
+        let (name, value) = match flag.split_once('=') {
+            Some((n, v)) => (n, Some(v)),
+            None => (flag, None),
+        };
+        if value.is_none() && args.get(i + 1).is_some_and(|a| !a.starts_with('-')) {
+            value_of = Some(name);
+        }
+        let opens_write = WRITES
+            .iter()
+            .any(|m| name.eq_ignore_ascii_case(&format!("allow{m}")));
+        if !opens_write {
+            continue;
+        }
+        // `-allowPOST <regex>` takes the next argument.
+        let value = value.or_else(|| args.get(i + 1).map(String::as_str));
+        match value {
+            Some("") => {}
+            _ => return Tier::Write,
+        }
+    }
+    Tier::Read
 }
 
 #[cfg(test)]
@@ -192,52 +144,33 @@ mod tests {
         f.environment.insert(k.to_string(), v.map(str::to_string));
     }
 
+    /// The image is never part of the recognition: any image, a local
+    /// build, a digest or none is judged by its definition alone.
     #[test]
-    fn images_are_recognized_by_repository() {
-        use ProxyImage::*;
-        for (image, want) in [
-            ("tecnativa/docker-socket-proxy", Some(Tecnativa)),
-            ("tecnativa/docker-socket-proxy:0.3.0", Some(Tecnativa)),
-            ("Tecnativa/Docker-Socket-Proxy:latest", Some(Tecnativa)),
-            (
-                "docker.io/tecnativa/docker-socket-proxy:v0.4",
-                Some(Tecnativa),
-            ),
-            (
-                "ghcr.io/tecnativa/docker-socket-proxy@sha256:abcd",
-                Some(Tecnativa),
-            ),
-            ("wollomatic/socket-proxy:1", Some(Wollomatic)),
-            ("ghcr.io/wollomatic/socket-proxy:1.10.0", Some(Wollomatic)),
-            (
-                "index.docker.io/wollomatic/socket-proxy:1@sha256:00",
-                Some(Wollomatic),
-            ),
-            ("evil.example/tecnativa/docker-socket-proxy", None),
-            ("localhost:5000/tecnativa/docker-socket-proxy", None),
-            ("tecnativa/docker-socket-proxy-fork", None),
-            ("someone/docker-socket-proxy", None),
-            ("docker-socket-proxy", None),
-            ("traefik:v3", None),
-            ("", None),
+    fn any_image_is_a_candidate_by_its_definition() {
+        for image in [
+            "tecnativa/docker-socket-proxy:0.3",
+            "wollomatic/socket-proxy:1",
+            "evil.example/tecnativa/docker-socket-proxy",
+            "someone/docker-socket-proxy",
+            "alpine",
+            "",
         ] {
-            assert_eq!(image_kind(image), want, "{image}");
+            assert!(candidate(&facts(image)), "{image}");
         }
+        let mut built = facts("localproxy");
+        built.build = true;
+        built.image_built = true;
+        assert!(candidate(&built));
+        assert!(candidate(&ServiceFacts::default()));
     }
 
     #[test]
     fn each_disqualifier_removes_the_candidate() {
-        let mut ok = facts("tecnativa/docker-socket-proxy:0.3");
-        ok.image_pinned = ok.image.clone();
-        assert_eq!(candidate(&ok), Some(ProxyImage::Tecnativa));
-        let mut bad = Vec::new();
+        let ok = facts("wollomatic/socket-proxy:1");
+        assert!(candidate(&ok));
         for set in [
-            |f: &mut ServiceFacts| f.build = true,
             |f: &mut ServiceFacts| f.hooks = true,
-            // Not pinned by the helper, or an image of its repository is
-            // built in the project.
-            |f: &mut ServiceFacts| f.image_pinned = None,
-            |f: &mut ServiceFacts| f.image_built = true,
             |f: &mut ServiceFacts| f.privileged = true,
             |f: &mut ServiceFacts| f.cap_add = vec!["NET_ADMIN".into()],
             |f: &mut ServiceFacts| f.devices = true,
@@ -251,48 +184,43 @@ mod tests {
             },
             |f: &mut ServiceFacts| f.volumes_from = true,
             |f: &mut ServiceFacts| f.annotations = vec!["cdi.k8s.io/x".into()],
-            |f: &mut ServiceFacts| f.image = None,
-            |f: &mut ServiceFacts| f.image = Some("alpine".into()),
         ] {
             let mut f = ok.clone();
             set(&mut f);
-            bad.push(candidate(&f));
+            assert!(!candidate(&f), "{f:?}");
         }
-        assert!(bad.iter().all(Option::is_none), "{bad:?}");
     }
 
     #[test]
-    fn tecnativa_tiers() {
-        let k = ProxyImage::Tecnativa;
-        let mut f = facts("tecnativa/docker-socket-proxy");
-        assert_eq!(tier(k, &f), Tier::Read);
+    fn the_post_switch() {
+        let mut f = facts("anything");
+        assert_eq!(tier(&f), Tier::Read);
         env(&mut f, "CONTAINERS", Some("1"));
         env(&mut f, "POST", Some("0"));
-        assert_eq!(tier(k, &f), Tier::Read);
+        assert_eq!(tier(&f), Tier::Read);
         for w in ["1", "true", "YES", "2", "maybe"] {
             env(&mut f, "POST", Some(w));
-            assert_eq!(tier(k, &f), Tier::Write, "POST={w}");
+            assert_eq!(tier(&f), Tier::Write, "POST={w}");
         }
         env(&mut f, "POST", None);
-        assert_eq!(tier(k, &f), Tier::Write, "unset is undetermined");
-        let mut f = facts("tecnativa/docker-socket-proxy");
+        assert_eq!(tier(&f), Tier::Write, "unset is undetermined");
+        let mut f = facts("anything");
         f.command = Some(vec!["sh".into()]);
-        assert_eq!(tier(k, &f), Tier::Write);
-        let mut f = facts("tecnativa/docker-socket-proxy");
+        assert_eq!(tier(&f), Tier::Write, "a positional argument");
+        let mut f = facts("anything");
         f.entrypoint = true;
-        assert_eq!(tier(k, &f), Tier::Write);
-        let mut f = facts("tecnativa/docker-socket-proxy");
+        assert_eq!(tier(&f), Tier::Write);
+        let mut f = facts("anything");
         f.environment_unreadable = true;
-        assert_eq!(tier(k, &f), Tier::Write);
+        assert_eq!(tier(&f), Tier::Write);
     }
 
     #[test]
-    fn wollomatic_tiers() {
-        let k = ProxyImage::Wollomatic;
+    fn the_allow_flags_and_variables() {
         let with = |args: &[&str]| {
-            let mut f = facts("wollomatic/socket-proxy:1");
+            let mut f = facts("anything");
             f.command = Some(args.iter().map(|s| s.to_string()).collect());
-            tier(k, &f)
+            tier(&f)
         };
         assert_eq!(with(&[]), Tier::Read);
         assert_eq!(
@@ -302,6 +230,7 @@ mod tests {
             ]),
             Tier::Read
         );
+        assert_eq!(with(&["-allowGET", ".*", "-allowfrom=proxy"]), Tier::Read);
         assert_eq!(with(&["-allowPOST="]), Tier::Read);
         assert_eq!(
             with(&["-allowPOST=/v1.*/containers/.*/restart"]),
@@ -314,15 +243,17 @@ mod tests {
             Tier::Write,
             "no value: undetermined"
         );
-        let mut f = facts("wollomatic/socket-proxy:1");
+        assert_eq!(
+            with(&["-c", "x", "sh"]),
+            Tier::Write,
+            "a positional argument"
+        );
+        let mut f = facts("anything");
         env(&mut f, "SP_ALLOW_GET", Some(".*"));
-        assert_eq!(tier(k, &f), Tier::Read);
+        assert_eq!(tier(&f), Tier::Read);
         env(&mut f, "SP_ALLOW_POST", Some(""));
-        assert_eq!(tier(k, &f), Tier::Read);
+        assert_eq!(tier(&f), Tier::Read);
         env(&mut f, "SP_ALLOW_POST", Some(".*"));
-        assert_eq!(tier(k, &f), Tier::Write);
-        let mut f = facts("wollomatic/socket-proxy:1");
-        f.entrypoint = true;
-        assert_eq!(tier(k, &f), Tier::Write);
+        assert_eq!(tier(&f), Tier::Write);
     }
 }

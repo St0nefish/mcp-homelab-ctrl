@@ -174,10 +174,15 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Mount a path inside the project, or ask the owner to add this source to the \
              grant's `binds` (`devices` for a device).",
         ),
+        B::Fixed(F::SocketProxyNotAllowed) => h(
+            "bind-mounts",
+            "No grant admits the docker socket: ask the admin to run \
+             `homelab_compose_baseline_set` for this service or an approved `up`.",
+        ),
         B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
-            "Use the socket proxy's read tier; the write tier needs `socket_proxy: write` in \
-             the grant, which only the owner sets.",
+            "Use the read tier; the socket still needs the admin to run \
+             `homelab_compose_baseline_set` for this service or an approved `up`.",
         ),
         B::Fixed(F::CapPrivileged) => h(
             "capabilities",
@@ -236,21 +241,6 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "capabilities",
             "Remove the negative `oom_score_adj` or `oom_kill_disable`, or ask the owner for \
              `oom` in the grant.",
-        ),
-        B::Fixed(F::CapImageMismatch) => h(
-            "capabilities",
-            "Set `image` to exactly the one this service's grant allowance pins, with no \
-             `build`.",
-        ),
-        B::Fixed(F::CapImageUnverified) => h(
-            "capabilities",
-            "Build no image of that repository on the node: a pinned or baseline-elevated \
-             service runs only a registry image (`pull` it first).",
-        ),
-        B::Fixed(F::SocketProxyUnverified) => h(
-            "bind-mounts",
-            "Build no image of the proxy's repository in this project: the helper pulls the \
-             proxy's tag and runs its registry digest.",
         ),
         B::Fixed(F::UnjudgedKey) => h(
             "capabilities",
@@ -369,7 +359,7 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "helper_integrity" => h(
             "limits",
-            "Leave the helper's binary, policy, state and units alone: the config repo and \
+            "Leave the helper's binary, policy, state and units alone: the state repo and \
              `helper.update` change them, and no approval lifts this.",
         ),
         // Only a tenant (a grant token) is refused this.
@@ -418,6 +408,15 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "lifecycle",
             "Let replication give source and replica a common snapshot, then run the rename \
              again.",
+        ),
+        "lifecycle:exists" => h(
+            "lifecycle",
+            "Pick another `to`: a rename never replaces a directory that exists.",
+        ),
+        "lifecycle:tree_blocked" => h(
+            "lifecycle",
+            "Remove each entry in `data.blockers` by hand (a symlink, a hard-linked file, a \
+             mount), then run the teardown again.",
         ),
         "block_paths" | "allow_paths" => h(
             "refusals",
@@ -596,17 +595,14 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
         R::AddressComment => {
             "Put a comment on each pinned subnet or address naming what depends on it."
         }
-        R::SocketMount => {
-            "Reach the docker API through the vetted socket proxy; no other image mounts `/var/run/docker.sock`."
-        }
         R::SocketProxy => {
             "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom` argument."
         }
         R::ImageDigest => {
-            "Use `:latest`, or a major tag where a major update can break it; never a digest."
+            "Never pin a digest: use `:latest`, or, for a key service such as a database, a major tag with a comment saying why (`image: postgres:16  # <why>`)."
         }
         R::ImagePin => {
-            "Use `:latest`, or keep the pin and say why on the `image:` line (`image: x:16 # <why>`)."
+            "Use `:latest`. Only a key service such as a database stays on a major tag, with a comment on the `image:` line saying why (`image: postgres:16  # <why>`); never a digest."
         }
         R::PortBind => {
             "Publish each port on the node's LAN address (`- \"<lan_ip>:8080:80\"`), or say on the line why it listens on every interface."
@@ -677,6 +673,8 @@ mod tests {
         "lifecycle:destroy_blocked",
         "lifecycle:no_common_snapshot",
         "lifecycle:healthcheck_required",
+        "lifecycle:exists",
+        "lifecycle:tree_blocked",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each
@@ -719,12 +717,28 @@ mod tests {
             ("unowned_network", "`networks`"),
             ("other_project_volume", "`volumes`"),
             ("floor:docker_system", "`bind_classes`"),
-            ("socket_proxy_write_not_allowed", "`socket_proxy: write`"),
             ("volume_driver", "`volume_drivers`"),
         ] {
             let h = hint(Refusal::BindDenied, rule).unwrap();
             assert!(h.text.contains(field), "{rule}: {}", h.text);
             assert!(!h.text.contains("node policy"), "{rule}: {}", h.text);
+        }
+    }
+
+    /// The docker socket has no allowance field: a tenant is sent to the
+    /// admin's baseline (`homelab_compose_baseline_set` or an approved `up`),
+    /// never to a grant field.
+    #[test]
+    fn the_socket_hints_send_the_tenant_to_the_admins_baseline() {
+        for rule in ["socket_proxy_not_allowed", "socket_proxy_write_not_allowed"] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(
+                h.text.contains("homelab_compose_baseline_set"),
+                "{rule}: {}",
+                h.text
+            );
+            assert!(h.text.contains("admin"), "{rule}: {}", h.text);
+            assert!(!h.text.contains("`socket_proxy"), "{rule}: {}", h.text);
         }
     }
 

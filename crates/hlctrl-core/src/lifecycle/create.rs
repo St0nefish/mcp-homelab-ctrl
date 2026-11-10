@@ -1,11 +1,15 @@
 //! `homelab_project_create` / `hlctrl project-create`: a new compose project
-//! on a ZFS node, in the homelab's layout.
+//! in the node's projects root, in the homelab's layout, on any of the
+//! inventory's filesystems ([`super::storage::Storage`]).
 //!
-//! Steps: `dataset` (`<docker-data dataset>/<project>`, mounted by
-//! inheritance at `<projects root>/<project>`, with the node's
-//! `standards.nodes.<node>.datasets.props` and the caller's `props`);
-//! `sanoid` (a section with `use_template` of the node's
-//! `datasets.sanoid_template`); `env` (`.env` holding `PROJECT_BASE_PATH`);
+//! Steps: the storage, by the node's `filesystem`: `dataset` on ZFS
+//! (`<docker-data dataset>/<project>`, mounted by inheritance at
+//! `<projects root>/<project>`, with the node's
+//! `standards.nodes.<node>.datasets.props` and the caller's `props`, then
+//! `sanoid`, a section with `use_template` of the node's
+//! `datasets.sanoid_template`), `subvolume` on btrfs, `directory` on a plain
+//! directory node (each with the owner, group and mode asked for; no
+//! retention is configured there); `env` (`.env` holding `PROJECT_BASE_PATH`);
 //! `secrets_dir`; the route steps when a route is asked (§route); and
 //! `scaffold` (the compose file, [`super::scaffold`]). Every step checks its
 //! end state first, so a re-run finishes a partial create.
@@ -20,6 +24,7 @@ use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
 use super::route::{RouteAction, RoutePlan, RouteRequest};
 use super::scaffold::ScaffoldService;
+use super::storage::Storage;
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, Run, StepEnd};
 use crate::error::{HlError, Result};
 use crate::files::attrs::AttrRequest;
@@ -49,15 +54,23 @@ pub struct CreateReq {
 pub struct CreatePlan {
     pub req: CreateReq,
     pub project: ProjectName,
+    /// How the node keeps the project's storage.
+    pub storage: Storage,
     pub root: RootName,
+    /// The project directory beneath the root.
+    pub at: PathRef,
     pub dir: String,
-    pub dataset: DatasetName,
-    pub create: CreateRequest,
+    /// The dataset (ZFS only).
+    pub dataset: Option<DatasetName>,
+    pub create: Option<CreateRequest>,
+    /// The owner, group and mode of a subvolume or directory.
+    pub attrs: AttrRequest,
     pub exists: bool,
     pub template: Option<String>,
     pub route: Option<RoutePlan>,
     pub compose: Option<String>,
     pub steps: Vec<PlannedStep>,
+    pub warnings: Vec<String>,
     pub ask: ApprovalAsk,
 }
 
@@ -91,13 +104,79 @@ pub fn parse_project(p: &str) -> Result<ProjectName> {
     ProjectName::parse(p).map_err(|e| invalid(e.to_string()))
 }
 
+/// The files a create writes, and the `.snapshots` directory a btrfs
+/// subvolume is made with: what an existing directory may hold for a create
+/// to finish into it.
+fn ours(name: &str) -> bool {
+    matches!(name, ".env" | "secrets" | "compose.yaml" | ".snapshots")
+}
+
+/// What is at `dir` on a btrfs or directory node: nothing (`false`), the
+/// project's storage holding only what a create writes (`true`), or
+/// something else (refused).
+async fn existing_dir(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    storage: Storage,
+    at: &PathRef,
+    dir: &str,
+) -> Result<bool> {
+    let client = ctx.client(node)?;
+    let here = client
+        .call::<hlctrl_priv::proto::fs_ops::PathResolve>(
+            &hlctrl_priv::proto::fs_ops::PathResolveParams {
+                path: at.clone().into(),
+                role: ctx.caller.role_outside_projects(),
+            },
+        )
+        .await?;
+    if !here.exists {
+        return Ok(false);
+    }
+    let what = match storage {
+        Storage::Btrfs => "btrfs subvolume",
+        _ => "directory",
+    };
+    let is_it = match storage {
+        Storage::Btrfs => super::storage::subvolume_uuid(ctx, node, at)
+            .await
+            .is_ok_and(|u| u.is_some()),
+        _ => here.kind == Some(hlctrl_priv::proto::types::Kind::Dir),
+    };
+    if !is_it {
+        return Err(conflict(
+            "project_exists",
+            format!("{dir} exists and is not a {what}"),
+        ));
+    }
+    let listed = client
+        .call::<hlctrl_priv::proto::fs_ops::DirList>(&hlctrl_priv::proto::fs_ops::DirListParams {
+            path: at.clone().into(),
+            role: ctx.caller.role_outside_projects(),
+            depth: Default::default(),
+            only: Default::default(),
+        })
+        .await?;
+    if listed
+        .entries
+        .iter()
+        .any(|e| !ours(e.rel.rsplit('/').next().unwrap_or_default()))
+    {
+        return Err(conflict(
+            "dataset_not_empty",
+            format!("{dir} exists and holds files this tool did not write"),
+        ));
+    }
+    Ok(true)
+}
+
 /// Plan a create.
 ///
 /// # Errors
 ///
-/// `invalid_input` (names, properties, the scaffold), `forbidden_by_grant`
-/// (a tenant's route), `unsupported` (a node without ZFS or a projects
-/// root), `denied` (`lifecycle:project_exists`, `lifecycle:dataset_not_empty`),
+/// `invalid_input` (names, properties, the scaffold; ZFS properties on a
+/// btrfs or directory node), `forbidden_by_grant` (a tenant's route),
+/// `denied` (`lifecycle:project_exists`, `lifecycle:dataset_not_empty`),
 /// and the route plan's.
 pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> {
     let project = parse_project(&req.project)?;
@@ -107,13 +186,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         });
     }
     let entry = ctx.entry(&req.node)?;
-    if entry.filesystem.backend() != Some(crate::fs::model::Backend::Zfs) {
-        return Err(HlError::unsupported(
-            req.node.clone(),
-            entry.filesystem,
-            crate::fs::capability::Capability::Datasets,
-        ));
-    }
+    let storage = Storage::of(entry);
     let client = ctx.client(&req.node)?;
     let policy = client.policy().await?;
     let roots: Vec<(RootName, String)> = policy
@@ -136,6 +209,164 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
             rel: RelPath::parse(rel).map_err(|e| invalid(e.to_string()))?,
         })
     };
+    let at_project = at(project.as_str())?;
+    let ns = ctx.node_standards(&req.node);
+    let configured = ns.datasets.clone().unwrap_or_default();
+    let attrs = AttrRequest::parse(
+        req.owner.as_deref(),
+        req.group.as_deref(),
+        req.mode.as_deref(),
+    )?;
+    let (zfs_plan, exists, caller_props, unlisted) = match storage {
+        Storage::Zfs => {
+            let z = plan_zfs(ctx, &req, &project, root, root_path, &dir, &configured).await?;
+            (Some((z.0, z.1)), z.2, z.3, z.4)
+        }
+        Storage::Btrfs | Storage::Directory => {
+            if !req.props.is_empty() {
+                return Err(invalid(format!(
+                    "props are ZFS dataset properties; {} keeps its projects on {}",
+                    req.node,
+                    storage.as_str()
+                )));
+            }
+            let exists = existing_dir(ctx, &req.node, storage, &at_project, &dir).await?;
+            (None, exists, Vec::new(), None)
+        }
+    };
+    let slug = req
+        .route
+        .clone()
+        .map(|s| if s.is_empty() { project.to_string() } else { s });
+    let route = match &slug {
+        Some(slug) => Some(
+            super::route::plan(
+                ctx,
+                RouteRequest {
+                    node: req.node.clone(),
+                    slug: slug.clone(),
+                    action: RouteAction::Add,
+                    project: Some(project.clone()),
+                },
+            )
+            .await?,
+        ),
+        None => None,
+    };
+    let compose = match &req.scaffold {
+        Some(svcs) => Some(super::scaffold::compose(
+            project.as_str(),
+            slug.as_deref(),
+            ctx.inv.get(&req.node).and_then(|e| e.lan_ip),
+            svcs,
+        )?),
+        None => None,
+    };
+    let mut steps = vec![PlannedStep::new(
+        storage.step_id(),
+        match (&zfs_plan, storage) {
+            (Some((dataset, _)), _) => format!("create dataset {dataset} at {dir}"),
+            (None, Storage::Btrfs) => format!("create btrfs subvolume {dir}"),
+            (None, _) => format!("create directory {dir}"),
+        },
+    )];
+    let mut warnings = Vec::new();
+    match (&zfs_plan, storage) {
+        (Some((dataset, _)), _) => steps.push(PlannedStep::new(
+            "sanoid",
+            match &configured.sanoid_template {
+                Some(t) => format!("sanoid section {dataset} use_template {t}"),
+                None => "sanoid: no template configured".to_string(),
+            },
+        )),
+        (None, Storage::Btrfs) => warnings.push(format!(
+            "{dir} is a btrfs subvolume: this tool configures no snapshot retention for it \
+             (sanoid is ZFS's; snapper or btrbk, if used, are configured by hand)"
+        )),
+        (None, _) => warnings.push(format!(
+            "{dir} is a plain directory: no snapshot is taken before a write, and nothing \
+             configures retention for it"
+        )),
+    }
+    steps.push(PlannedStep::new(
+        "env",
+        format!("write {dir}/.env (PROJECT_BASE_PATH)"),
+    ));
+    steps.push(PlannedStep::new(
+        "secrets_dir",
+        format!("create {dir}/secrets (0700)"),
+    ));
+    if let Some(r) = &route {
+        steps.extend(r.steps.iter().cloned());
+    }
+    if compose.is_some() {
+        steps.push(PlannedStep::new(
+            "scaffold",
+            format!("write {dir}/compose.yaml"),
+        ));
+    }
+    let ask = ApprovalAsk {
+        op: Lifecycle::Create.op().to_string(),
+        node: req.node.clone(),
+        project: project.to_string(),
+        steps: steps.iter().map(|s| s.action.clone()).collect(),
+        destructive: false,
+        rp_change: route
+            .as_ref()
+            .and_then(|r| r.after.as_ref().map(|_| (r.network.clone(), true))),
+        unlisted_datasets: unlisted.into_iter().collect(),
+        props: caller_props,
+        self_target: None,
+    };
+    let (dataset, create) = match zfs_plan {
+        Some((d, c)) => (Some(d), Some(c)),
+        None => (None, None),
+    };
+    Ok(CreatePlan {
+        req,
+        project,
+        storage,
+        root: root.clone(),
+        at: at_project,
+        dir,
+        dataset,
+        create,
+        attrs,
+        exists,
+        template: configured.sanoid_template,
+        route,
+        compose,
+        steps,
+        warnings,
+        ask,
+    })
+}
+
+/// The ZFS half of a create's plan: the dataset under the root's own, what
+/// is there now, the create request, the caller's properties beyond a
+/// tenant's, and the dataset when no `allow_datasets` entry lists it.
+async fn plan_zfs(
+    ctx: &LifecycleCtx<'_>,
+    req: &CreateReq,
+    project: &ProjectName,
+    root: &RootName,
+    root_path: &str,
+    dir: &str,
+    configured: &crate::standards::NodeDatasets,
+) -> Result<(
+    DatasetName,
+    CreateRequest,
+    bool,
+    Vec<String>,
+    Option<String>,
+)> {
+    let at = |rel: &str| -> Result<PathRef> {
+        Ok(PathRef {
+            root: root.clone(),
+            rel: RelPath::parse(rel).map_err(|e| invalid(e.to_string()))?,
+        })
+    };
+    let client = ctx.client(&req.node)?;
     let parent = client
         .call::<ZfsResolvePath>(&ZfsResolvePathParams { path: at(".")? })
         .await?;
@@ -167,10 +398,10 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
                     },
                 )
                 .await?;
-            let foreign = listed.entries.iter().any(|e| {
-                let name = e.rel.rsplit('/').next().unwrap_or_default();
-                !matches!(name, ".env" | "secrets" | "compose.yaml")
-            });
+            let foreign = listed
+                .entries
+                .iter()
+                .any(|e| !ours(e.rel.rsplit('/').next().unwrap_or_default()));
             if foreign {
                 return Err(conflict(
                     "dataset_not_empty",
@@ -188,8 +419,6 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         Err(HlError::NotFound { .. }) => false,
         Err(e) => return Err(e),
     };
-    let ns = ctx.node_standards(&req.node);
-    let configured = ns.datasets.clone().unwrap_or_default();
     let mut props = configured.props.clone();
     props.extend(req.props.clone());
     let create = CreateRequest::parse(
@@ -213,82 +442,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         .collect();
     let zfs = ctx.zfs(&req.node, Lifecycle::Create.op()).await?;
     let unlisted = (!zfs.lists_dataset(&dataset)).then(|| dataset.to_string());
-    let slug = req
-        .route
-        .clone()
-        .map(|s| if s.is_empty() { project.to_string() } else { s });
-    let route = match &slug {
-        Some(slug) => Some(
-            super::route::plan(
-                ctx,
-                RouteRequest {
-                    node: req.node.clone(),
-                    slug: slug.clone(),
-                    action: RouteAction::Add,
-                    project: Some(project.clone()),
-                },
-            )
-            .await?,
-        ),
-        None => None,
-    };
-    let compose = match &req.scaffold {
-        Some(svcs) => Some(super::scaffold::compose(
-            project.as_str(),
-            slug.as_deref(),
-            ctx.inv.get(&req.node).and_then(|e| e.lan_ip),
-            svcs,
-        )?),
-        None => None,
-    };
-    let mut steps = vec![
-        PlannedStep::new("dataset", format!("create dataset {dataset} at {dir}")),
-        PlannedStep::new(
-            "sanoid",
-            match &configured.sanoid_template {
-                Some(t) => format!("sanoid section {dataset} use_template {t}"),
-                None => "sanoid: no template configured".to_string(),
-            },
-        ),
-        PlannedStep::new("env", format!("write {dir}/.env (PROJECT_BASE_PATH)")),
-        PlannedStep::new("secrets_dir", format!("create {dir}/secrets (0700)")),
-    ];
-    if let Some(r) = &route {
-        steps.extend(r.steps.iter().cloned());
-    }
-    if compose.is_some() {
-        steps.push(PlannedStep::new(
-            "scaffold",
-            format!("write {dir}/compose.yaml"),
-        ));
-    }
-    let ask = ApprovalAsk {
-        op: Lifecycle::Create.op().to_string(),
-        node: req.node.clone(),
-        project: project.to_string(),
-        steps: steps.iter().map(|s| s.action.clone()).collect(),
-        destructive: false,
-        rp_change: route
-            .as_ref()
-            .and_then(|r| r.after.as_ref().map(|_| (r.network.clone(), true))),
-        unlisted_datasets: unlisted.into_iter().collect(),
-        props: caller_props,
-        self_target: None,
-    };
-    Ok(CreatePlan {
-        req,
-        project,
-        root: root.clone(),
-        dir,
-        dataset,
-        create,
-        exists,
-        template: configured.sanoid_template,
-        route,
-        compose,
-        steps,
-        ask,
-    })
+    Ok((dataset, create, exists, caller_props, unlisted))
 }
 
 /// `<project>/<name>` of the plan's root, resolved for a write as `project`.
@@ -382,76 +536,88 @@ pub async fn create(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal> {
         &p.steps,
     ));
     let node = p.req.node.as_str();
-    run.step("dataset", async {
+    run.step(p.storage.step_id(), async {
         if p.exists {
-            return Ok(StepEnd::Skipped(format!("{} exists, empty", p.dataset)));
+            return Ok(StepEnd::Skipped(format!("{} exists, empty", p.dir)));
         }
-        let zfs = ctx.zfs(node, Lifecycle::Create.op()).await?;
-        let r = zfs.create_dataset(&p.create).await?;
-        Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
+        match (&p.create, p.storage) {
+            (Some(create), _) => {
+                let zfs = ctx.zfs(node, Lifecycle::Create.op()).await?;
+                let r = zfs.create_dataset(create).await?;
+                Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
+            }
+            (None, storage) => {
+                super::storage::create(ctx, node, storage, &p.at, &p.dir, &p.attrs).await
+            }
+        }
     })
     .await;
     let mut nix = false;
-    run.step("sanoid", async {
-        let Some(t) = &p.template else {
-            return Ok(StepEnd::Skipped("no sanoid_template for this node".into()));
-        };
-        let ds = Dataset::parse(&p.dataset.to_string()).map_err(|e| invalid(e.to_string()))?;
-        let zfs = ctx.zfs(node, Lifecycle::Create.op()).await?;
-        let got = match zfs.sanoid_get(&ds).await {
-            Ok(g) => g,
-            Err(HlError::Denied { .. }) => {
-                return Ok(StepEnd::Skipped(
-                    "the node's policy has no sanoid section".into(),
-                ));
+    if let Some(dataset) = &p.dataset {
+        run.step("sanoid", async {
+            let Some(t) = &p.template else {
+                return Ok(StepEnd::Skipped("no sanoid_template for this node".into()));
+            };
+            let ds = Dataset::parse(&dataset.to_string()).map_err(|e| invalid(e.to_string()))?;
+            let zfs = ctx.zfs(node, Lifecycle::Create.op()).await?;
+            let got = match zfs.sanoid_get(&ds).await {
+                Ok(g) => g,
+                Err(HlError::Denied { .. }) => {
+                    return Ok(StepEnd::Skipped(
+                        "the node's policy has no sanoid section".into(),
+                    ));
+                }
+                Err(HlError::Helper { error, .. })
+                    if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable =>
+                {
+                    nix = true;
+                    return Ok(StepEnd::Skipped(
+                        "sanoid.conf is the node's configuration".into(),
+                    ));
+                }
+                Err(e) => return Err(e),
+            };
+            if got.sections.iter().any(|s| s.name == ds.to_string()) {
+                return Ok(StepEnd::Skipped("the section exists".into()));
             }
-            Err(HlError::Helper { error, .. })
-                if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable =>
+            if got
+                .effective
+                .as_ref()
+                .and_then(|e| e.source.as_ref())
+                .is_some_and(|s| s.inherited)
             {
-                nix = true;
                 return Ok(StepEnd::Skipped(
-                    "sanoid.conf is the node's configuration".into(),
+                    "a recursive ancestor section covers it".into(),
                 ));
             }
-            Err(e) => return Err(e),
-        };
-        if got.sections.iter().any(|s| s.name == ds.to_string()) {
-            return Ok(StepEnd::Skipped("the section exists".into()));
-        }
-        if got
-            .effective
-            .as_ref()
-            .and_then(|e| e.source.as_ref())
-            .is_some_and(|s| s.inherited)
-        {
-            return Ok(StepEnd::Skipped(
-                "a recursive ancestor section covers it".into(),
+            let set = crate::fs::sanoid::SetRequest::parse(
+                &ds,
+                &got.sha256.to_string(),
+                Some(std::slice::from_ref(t)),
+                None,
+                None,
+                None,
+                None,
+            )?;
+            let r = zfs.sanoid_set(&set).await?;
+            Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
+        })
+        .await;
+        if nix {
+            run.left(LeftItem::new(
+                "sanoid",
+                node,
+                format!(
+                    "add [{}] use_template = {} to the node's nix configuration",
+                    dataset,
+                    p.template.clone().unwrap_or_default()
+                ),
+                "NixOS generates sanoid.conf",
             ));
         }
-        let set = crate::fs::sanoid::SetRequest::parse(
-            &ds,
-            &got.sha256.to_string(),
-            Some(std::slice::from_ref(t)),
-            None,
-            None,
-            None,
-            None,
-        )?;
-        let r = zfs.sanoid_set(&set).await?;
-        Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
-    })
-    .await;
-    if nix {
-        run.left(LeftItem::new(
-            "sanoid",
-            node,
-            format!(
-                "add [{}] use_template = {} to the node's nix configuration",
-                p.dataset,
-                p.template.clone().unwrap_or_default()
-            ),
-            "NixOS generates sanoid.conf",
-        ));
+    }
+    for w in &p.warnings {
+        run.warn(w.clone());
     }
     let env = format!("{}={}\n", crate::standards::BASE_PATH_VAR, p.dir);
     run.step("env", write_once(ctx, &p, ".env", &env)).await;
@@ -516,12 +682,9 @@ pub async fn create(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal> {
 /// As [`plan`].
 pub async fn preflight(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal> {
     let p = plan(ctx, req).await?;
-    Ok(Journal::planned(
-        Lifecycle::Create,
-        &p.req.node,
-        p.project.as_str(),
-        &p.steps,
-    ))
+    let mut j = Journal::planned(Lifecycle::Create, &p.req.node, p.project.as_str(), &p.steps);
+    j.warnings = p.warnings;
+    Ok(j)
 }
 
 /// The projects root a create on `node` lands in, by name: what a grant's

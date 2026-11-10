@@ -66,14 +66,14 @@
           # Nothing that systemd would treat as a specifier, quote or separator.
           isPlainPath = p: builtins.match "/[A-Za-z0-9._@+/-]+" p != null;
           policyPathLine = "Environment=HLCTRL_POLICY_PATH=${cfg.policyPath}";
-          configRepoUrlLine = "Environment=HLCTRL_CONFIG_URL=${cfg.configRepoUrl}";
+          policyRepoUrlLine = "Environment=HLCTRL_CONFIG_URL=${cfg.policyRepoUrl}";
           configDirLine = "Environment=HLCTRL_CONFIG_DIR=${cfg.configDir}";
           # A URL helper-side `RepoUrl` accepts, without what systemd would
           # treat as a specifier, quote or separator.
           isRepoUrl = u: builtins.match "(https|ssh|file)://[A-Za-z0-9._@+:/-]+" u != null;
           envLines =
             lib.optional (cfg.policyPath != null) policyPathLine
-            ++ lib.optional (cfg.configRepoUrl != null) configRepoUrlLine
+            ++ lib.optional (cfg.policyRepoUrl != null) policyRepoUrlLine
             ++ lib.optional (cfg.configDir != null) configDirLine;
           serviceText = builtins.replaceStrings
             ([ "/usr/local/libexec/hlctrl-priv" ]
@@ -84,6 +84,11 @@
             (readUnit "hlctrl-priv@.service");
         in
         {
+          imports = [
+            (lib.mkRemovedOptionModule [ "services" "hlctrl-priv" "configRepoUrl" ]
+              "Use services.hlctrl-priv.policyRepoUrl: the node policy lives in the homelab-state repo.")
+          ];
+
           options.services.hlctrl-priv = {
             enable = lib.mkEnableOption "the hlctrl-priv privileged node helper";
 
@@ -143,17 +148,19 @@
               '';
             };
 
-            configRepoUrl = lib.mkOption {
+            policyRepoUrl = lib.mkOption {
               type = lib.types.nullOr lib.types.str;
               default = null;
-              example = "https://git.example.org/me/homelab-ctrl-config.git";
+              example = "https://git.example.org/me/homelab-state.git";
               description = ''
-                URL (https://, ssh:// or file://) of the config repo, set as
+                URL (https://, ssh:// or file://) of the homelab-state repo, which holds
+                the node policies at `nodes/<host>/policy.yaml`; set as
                 HLCTRL_CONFIG_URL on the service. When set and no clone exists, the
                 helper's `policy.sync` clones the repo itself (shallow, sparse to
                 `nodes/<host>/`, root-owned) into `configDir`, using the git
                 credentials file /root/.config/git/credentials-hlctrl-config, which the
-                operator provisions (agenix and sops-nix symlinks are accepted).
+                operator provisions (agenix and sops-nix symlinks are accepted) and
+                which holds a read-only token for the repo.
                 `policyPath` must be `<configDir>/nodes/<host>/policy.yaml`; the host is
                 taken from it. An existing clone is never touched. Requires `policyPath`.
               '';
@@ -164,7 +171,7 @@
               default = null;
               example = "/var/lib/hlctrl-config";
               description = ''
-                Directory of the config clone, set as HLCTRL_CONFIG_DIR on the service.
+                Directory of the homelab-state clone, set as HLCTRL_CONFIG_DIR on the service.
                 The helper's default, when null, is /var/lib/hlctrl-config.
               '';
             };
@@ -213,28 +220,28 @@
                 message = "services.hlctrl-priv: could not add HLCTRL_POLICY_PATH to hlctrl-priv@.service.";
               }
               {
-                assertion = cfg.configRepoUrl == null || isRepoUrl cfg.configRepoUrl;
-                message = "services.hlctrl-priv.configRepoUrl must be an https://, ssh:// or file:// URL of letters, digits and ._@+:/-.";
+                assertion = cfg.policyRepoUrl == null || isRepoUrl cfg.policyRepoUrl;
+                message = "services.hlctrl-priv.policyRepoUrl must be an https://, ssh:// or file:// URL of letters, digits and ._@+:/-.";
               }
               {
                 assertion = cfg.configDir == null || isPlainPath cfg.configDir;
                 message = "services.hlctrl-priv.configDir must be an absolute path of letters, digits and ._@+/-.";
               }
               {
-                assertion = cfg.configRepoUrl == null || cfg.policyPath != null;
-                message = "services.hlctrl-priv.configRepoUrl needs policyPath (the clone holds the policy file).";
+                assertion = cfg.policyRepoUrl == null || cfg.policyPath != null;
+                message = "services.hlctrl-priv.policyRepoUrl needs policyPath (the clone holds the policy file).";
               }
               {
                 # The helper takes the host from the policy path and refuses a
                 # first clone, or an existing clone elsewhere, when it is not here.
-                assertion = cfg.configRepoUrl == null || cfg.policyPath == null
+                assertion = cfg.policyRepoUrl == null || cfg.policyPath == null
                   || builtins.match
                     "${lib.escapeRegex (if cfg.configDir != null then cfg.configDir else "/var/lib/hlctrl-config")}/nodes/[A-Za-z0-9_-][A-Za-z0-9._-]*/policy[.]yaml"
                     cfg.policyPath != null;
-                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.yaml (configDir defaults to /var/lib/hlctrl-config) when configRepoUrl is set.";
+                message = "services.hlctrl-priv.policyPath must be <configDir>/nodes/<host>/policy.yaml (configDir defaults to /var/lib/hlctrl-config) when policyRepoUrl is set.";
               }
               {
-                assertion = (cfg.configRepoUrl == null && cfg.configDir == null)
+                assertion = (cfg.policyRepoUrl == null && cfg.configDir == null)
                   || lib.hasInfix "HLCTRL_CONFIG_" serviceText;
                 message = "services.hlctrl-priv: could not add HLCTRL_CONFIG_* to hlctrl-priv@.service.";
               }
@@ -321,10 +328,10 @@
             path = "/var/lib/hlctrl-config/nodes/test/policy.yaml";
             inline = eval { policy = { version = 1; }; };
             atPath = eval { policyPath = path; };
-            url = "https://git.example.org/me/homelab-ctrl-config.git";
+            url = "https://git.example.org/me/homelab-state.git";
             bootstrapped = eval {
               policyPath = path;
-              configRepoUrl = url;
+              policyRepoUrl = url;
               configDir = "/var/lib/hlctrl-config";
             };
             results = {
@@ -335,22 +342,25 @@
                 bootstrapped.systemd.units."hlctrl-priv@.service".text;
               "bootstrap: HLCTRL_POLICY_PATH kept" = lib.hasInfix "Environment=HLCTRL_POLICY_PATH=${path}\n"
                 bootstrapped.systemd.units."hlctrl-priv@.service".text;
-              "configRepoUrl without policyPath: refused" =
-                failed (eval { policy = { version = 1; }; configRepoUrl = url; }) != [ ];
-              "bad configRepoUrl: refused" =
-                failed (eval { policyPath = path; configRepoUrl = "git@example.org:me/r.git"; }) != [ ];
+              "policyRepoUrl without policyPath: refused" =
+                failed (eval { policy = { version = 1; }; policyRepoUrl = url; }) != [ ];
+              "removed configRepoUrl: refused, naming policyRepoUrl" =
+                lib.any (m: lib.hasInfix "services.hlctrl-priv.policyRepoUrl" m)
+                  (failed (eval { policyPath = path; configRepoUrl = url; }));
+              "bad policyRepoUrl: refused" =
+                failed (eval { policyPath = path; policyRepoUrl = "git@example.org:me/r.git"; }) != [ ];
               "bootstrap: default configDir accepted" =
-                failed (eval { policyPath = path; configRepoUrl = url; }) == [ ];
+                failed (eval { policyPath = path; policyRepoUrl = url; }) == [ ];
               "bootstrap: policyPath outside configDir: refused" =
-                failed (eval { policyPath = path; configRepoUrl = url; configDir = "/srv/cfg"; }) != [ ];
+                failed (eval { policyPath = path; policyRepoUrl = url; configDir = "/srv/cfg"; }) != [ ];
               "bootstrap: policyPath not under nodes/<host>: refused" =
-                failed (eval { policyPath = "/var/lib/hlctrl-config/policy.yaml"; configRepoUrl = url; }) != [ ];
+                failed (eval { policyPath = "/var/lib/hlctrl-config/policy.yaml"; policyRepoUrl = url; }) != [ ];
               "bootstrap: policy.yml name: refused" =
-                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.yml"; configRepoUrl = url; }) != [ ];
+                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.yml"; policyRepoUrl = url; }) != [ ];
               "bootstrap: non-YAML policy name: refused" =
-                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.conf"; configRepoUrl = url; }) != [ ];
+                failed (eval { policyPath = "/var/lib/hlctrl-config/nodes/test/policy.conf"; policyRepoUrl = url; }) != [ ];
               "bootstrap: custom configDir accepted" =
-                failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.yaml"; configRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
+                failed (eval { policyPath = "/srv/cfg/nodes/a.b/policy.yaml"; policyRepoUrl = url; configDir = "/srv/cfg"; }) == [ ];
               "no bootstrap: no HLCTRL_CONFIG_" = !(lib.hasInfix "HLCTRL_CONFIG_"
                 atPath.systemd.units."hlctrl-priv@.service".text);
               "policy: no assertion fails" = failed inline == [ ];

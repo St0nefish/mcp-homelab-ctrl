@@ -85,7 +85,7 @@ integration/
 | Helper binary | `/usr/local/libexec/hlctrl-priv` (static musl build; `HLCTRL_PRIV_BIN`, or built by the script) |
 | Units, tmpfiles, sshd `Match User hlctrl` block | installed unchanged from `packaging/systemd/` and `packaging/sshd/` (socket `/run/hlctrl-priv.sock`; `ForceCommand /usr/local/libexec/hlctrl-priv relay`) |
 | `hlctrl` account | uid/gid 970 (`peer_uid` in the policy), shell `/bin/sh`, the test key with `restrict,from="<this host's address as the guest sees it>/32"` |
-| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `envdetail`, `oneshot`, `privshot`, `ratchet`, `etcbind`, `secbind`, `secforeign`, `bindnest`, `bindread`, `remoteinc`, `remotescp`, `keepinterp`, `envinterp`, `envinterpout`, `bindclass`, `proxypin`, `proxylocal`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites) |
+| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `envdetail`, `oneshot`, `privshot`, `ratchet`, `etcbind`, `secbind`, `secforeign`, `bindnest`, `bindread`, `remoteinc`, `remotescp`, `keepinterp`, `envinterp`, `envinterpout`, `bindclass`, `proxylocal`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites; a plain-directory projects root for the lifecycle suite too), `lcapps` (`/testbtrfs/lcapps`, a btrfs projects root whose subvolumes the lifecycle suite creates, renames and deletes) |
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
@@ -245,9 +245,9 @@ wrong peer uid, and what the `hlctrl` key cannot do over SSH). The node policy h
 no compose content rules, so each tenant case carries its allowance in the request's
 `role`, and the admin cases need no policy entry. Each refusal is checked against the
 guest afterwards. `helper_baseline.rs` runs the baseline
-ratchet on the `ratchet` fixture: an admin run records it, a tenant keeps and narrows it,
-a changed definition loses a privileged item, and a project with no record is seeded from
-a container started over ssh. `hlctrl privileges --check` is in
+ceiling on the `ratchet` fixture: an admin run records it, a tenant keeps it and may drop
+an item and put it back, a changed definition loses a privileged item until it is
+restored, and a project with no record is seeded from a container started over ssh. `hlctrl privileges --check` is in
 the cli suite (`crates/hlctrl-cli/tests/integration/privileges.rs`).
 
 ### Step 5 — Tear down

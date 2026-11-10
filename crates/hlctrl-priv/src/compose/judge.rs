@@ -9,7 +9,7 @@
 //!   file). Refused for every caller, admin included.
 //! - [`Class::Strict`]: what the helper cannot vouch for between the check
 //!   and the verb (a symlink, a remote `include`, an interpolated raw path,
-//!   a file that is not regular, an unverified socket proxy). Refused for a
+//!   a file that is not regular). Refused for a
 //!   tenant whatever it holds; admitted for an admin.
 //! - [`Class::OutOfScope`]: what reaches outside the project, naming the
 //!   [`Item`] it reaches ([`crate::baseline::item::elevated`] says whether it
@@ -31,14 +31,12 @@
 //! it. [`Findings`] holds every [`Judged`], the `Keep` ones apart; the
 //! deciders ([`super::decide`]) turn them into refusals for the caller.
 
-use std::collections::BTreeMap;
-
 use crate::baseline::item::Item;
 use crate::floor::FloorRule;
 use crate::path::NormPath;
 use crate::proto::docker_ops::{BindRule, FixedBindRule as Fixed, HostPathKind};
 
-use super::extract::{HostPath, ServiceFacts};
+use super::extract::HostPath;
 
 /// The class a refusal rule has (a [`Class`] without its payload).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -57,11 +55,9 @@ pub const fn class_of(rule: Fixed) -> RuleClass {
         // from another directory's `secrets/`.
         Fixed::InvalidPath | Fixed::Io | Fixed::SecretsInterpolation => Keep,
         // Nothing the helper checked holds between the check and the verb.
-        Fixed::RemoteInclude
-        | Fixed::Interpolated
-        | Fixed::Symlink
-        | Fixed::NotRegularFile
-        | Fixed::SocketProxyUnverified => Strict,
+        Fixed::RemoteInclude | Fixed::Interpolated | Fixed::Symlink | Fixed::NotRegularFile => {
+            Strict
+        }
         // Outside the project directory, its secrets or its files.
         Fixed::ContainerRef
         | Fixed::ProjectDir
@@ -74,6 +70,7 @@ pub const fn class_of(rule: Fixed) -> RuleClass {
         | Fixed::WritableContainsMount
         | Fixed::WritableContainsComposeFile
         | Fixed::NotAllowed
+        | Fixed::SocketProxyNotAllowed
         | Fixed::SocketProxyWriteNotAllowed => OutOfScope,
         // Container capabilities and modes.
         Fixed::CapPrivileged
@@ -87,9 +84,7 @@ pub const fn class_of(rule: Fixed) -> RuleClass {
         | Fixed::CapGroupAdd
         | Fixed::CapAnnotations
         | Fixed::CapLogging
-        | Fixed::CapOom
-        | Fixed::CapImageMismatch
-        | Fixed::CapImageUnverified => OutOfScope,
+        | Fixed::CapOom => OutOfScope,
         // Keys, volumes, networks and containers that are not the project's.
         Fixed::UnjudgedKey
         | Fixed::VolumeDriver
@@ -175,8 +170,7 @@ impl Class {
 /// What a finding came from, for the deciders that need more than its
 /// class: a host path (with its lexical and real path when they resolved),
 /// a service capability, volume or network, a rendered key or volume driver
-/// the judge does not know, or the socket-proxy note reported beside a
-/// refused mount.
+/// the judge does not know.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Origin {
     Bind {
@@ -185,8 +179,6 @@ pub enum Origin {
     },
     Content,
     Fixed,
-    /// Reported only when a mount of the same service is refused.
-    UnverifiedProxy,
 }
 
 /// One judged entry: a host path, a capability, a volume, a network or a
@@ -270,43 +262,12 @@ impl Judged {
     }
 }
 
-/// What a service's image is, for the tenant decider's `image` pin gate.
-#[derive(Debug, Clone, Default, PartialEq, Eq)]
-pub struct ImageFacts {
-    /// The image the project names (the name the helper pinned from).
-    pub named: Option<String>,
-    /// The service has a `build` section.
-    pub build: bool,
-    /// [`super::image::qualifies`].
-    pub qualifies: bool,
-}
-
-impl ImageFacts {
-    /// What `f` (with the run's pins applied) says of its image.
-    pub fn of(f: &ServiceFacts) -> Self {
-        Self {
-            named: f.image_pinned.clone().or_else(|| f.image.clone()),
-            build: f.build,
-            qualifies: super::image::qualifies(f),
-        }
-    }
-
-    /// Every service's.
-    pub fn all(facts: &BTreeMap<String, ServiceFacts>) -> BTreeMap<String, Self> {
-        facts
-            .iter()
-            .map(|(svc, f)| (svc.clone(), Self::of(f)))
-            .collect()
-    }
-}
-
 /// Every judged entry of a check, in report order, the `Keep` ones apart.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Findings {
     /// `(report position, entry)`, each list in position order.
     keep: Vec<(usize, Judged)>,
     rest: Vec<(usize, Judged)>,
-    images: BTreeMap<String, ImageFacts>,
 }
 
 impl Findings {
@@ -329,12 +290,6 @@ impl Findings {
         }
     }
 
-    /// Record each service's image facts.
-    pub fn with_images(mut self, images: BTreeMap<String, ImageFacts>) -> Self {
-        self.images = images;
-        self
-    }
-
     /// The entries refused for every caller.
     pub fn keep(&self) -> impl Iterator<Item = &Judged> {
         self.keep.iter().map(|(_, j)| j)
@@ -353,10 +308,6 @@ impl Findings {
     /// Every other entry, with its report position.
     pub(super) fn rest_entries(&self) -> &[(usize, Judged)] {
         &self.rest
-    }
-
-    pub fn images(&self) -> &BTreeMap<String, ImageFacts> {
-        &self.images
     }
 
     pub fn is_empty(&self) -> bool {
@@ -396,6 +347,7 @@ mod tests {
             (Fixed::RemoteInclude, Strict),
             (Fixed::ContainerRef, OutOfScope),
             (Fixed::NotAllowed, OutOfScope),
+            (Fixed::SocketProxyNotAllowed, OutOfScope),
             (Fixed::SocketProxyWriteNotAllowed, OutOfScope),
             (Fixed::InvalidPath, Keep),
             (Fixed::Io, Keep),
@@ -411,9 +363,6 @@ mod tests {
             (Fixed::CapAnnotations, OutOfScope),
             (Fixed::CapLogging, OutOfScope),
             (Fixed::CapOom, OutOfScope),
-            (Fixed::CapImageMismatch, OutOfScope),
-            (Fixed::CapImageUnverified, OutOfScope),
-            (Fixed::SocketProxyUnverified, Strict),
             (Fixed::UnjudgedKey, OutOfScope),
             (Fixed::VolumeDriver, OutOfScope),
             (Fixed::OtherProjectVolume, OutOfScope),

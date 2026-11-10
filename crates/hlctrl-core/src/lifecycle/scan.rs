@@ -15,6 +15,9 @@
 //!   sources, at most four projects at a time);
 //! - `bind_into_project`: other projects whose render binds a path under
 //!   its directory (`compose.config` render items);
+//! - `compose_reference` / `env_reference`: lines of other projects'
+//!   compose files and `.env` files naming the project directory at a path
+//!   boundary ([`path_spans`]): what a rename's `fix_references` rewrites;
 //! - `named_volume`: volumes labelled with the project (`docker.volumes`):
 //!   compose `down` keeps them;
 //! - `policy_entry`: `fs.allow_paths`, `fs.block_paths`, `allow_datasets`,
@@ -175,9 +178,10 @@ pub async fn dependents(ctx: &LifecycleCtx<'_>, s: &Subject<'_>) -> Result<Vec<D
         );
     }
 
-    // Other projects' compose files.
+    // Other projects' compose and `.env` files.
     for (kind, where_, line, text) in other_projects(ctx, s).await? {
-        push(&kind, where_, line, text, kind == "bind_into_project");
+        let fixable = matches!(kind.as_str(), "compose_reference" | "env_reference");
+        push(&kind, where_, line, text, fixable);
     }
 
     // The node's policy.
@@ -317,10 +321,106 @@ async fn other_projects(
                     ));
                 }
             }
+            for (line, text) in text_references(&f.text, s.dir) {
+                out.push((
+                    "compose_reference".to_string(),
+                    f.path.clone(),
+                    Some(line),
+                    text,
+                ));
+            }
+        }
+        let env = format!("{}/.env", src.project_dir);
+        if let Some(text) = read_text(ctx, s.node, &env).await {
+            for (line, _) in text_references(&text, s.dir) {
+                out.push((
+                    "env_reference".to_string(),
+                    env.clone(),
+                    Some(line),
+                    env_line_name(&text, line),
+                ));
+            }
         }
     }
     out.sort();
     Ok(out)
+}
+
+/// The byte offsets in `text` where `path` occurs as a whole path: not
+/// inside a longer name (`/srv/media` is not in `/srv/media-tools` or
+/// `/x/srv/media`), and followed by nothing, a `/`, or a byte that cannot
+/// be part of a file name's spelling here (quote, space, `:`, `}`, ...).
+pub fn path_spans(text: &str, path: &str) -> Vec<usize> {
+    let name = |c: char| c.is_alphanumeric() || matches!(c, '.' | '_' | '-');
+    text.match_indices(path)
+        .map(|(i, _)| i)
+        .filter(|&i| {
+            let before = text[..i].chars().next_back();
+            let after = text[i + path.len()..].chars().next();
+            before.is_none_or(|c| !name(c) && c != '/') && after.is_none_or(|c| !name(c))
+        })
+        .collect()
+}
+
+/// `(line, text)` of every line of `text` that names `dir` ([`path_spans`]),
+/// lines numbered from 1.
+pub fn text_references(text: &str, dir: &str) -> Vec<(u32, String)> {
+    text.lines()
+        .enumerate()
+        .filter(|(_, l)| !path_spans(l, dir).is_empty())
+        .filter_map(|(i, l)| Some((u32::try_from(i + 1).ok()?, l.to_string())))
+        .collect()
+}
+
+/// `text` with every whole-path occurrence of `old` ([`path_spans`])
+/// replaced by `new`, and how many there were.
+pub fn replace_path(text: &str, old: &str, new: &str) -> (String, usize) {
+    let spans = path_spans(text, old);
+    let mut out = String::with_capacity(text.len());
+    let mut at = 0;
+    for &i in &spans {
+        out.push_str(&text[at..i]);
+        out.push_str(new);
+        at = i + old.len();
+    }
+    out.push_str(&text[at..]);
+    (out, spans.len())
+}
+
+/// What an `.env` line is shown as: its key only, never its value.
+pub fn env_line_name(text: &str, line: u32) -> String {
+    let l = text
+        .lines()
+        .nth(line.saturating_sub(1) as usize)
+        .unwrap_or_default();
+    let key = l.split('=').next().unwrap_or_default().trim();
+    format!("{key}=… (names the old path)")
+}
+
+/// The file at `path` (absolute) as the admin reads it for a write, `None`
+/// when it is absent, outside every root or unreadable.
+pub async fn read_text(ctx: &LifecycleCtx<'_>, node: &str, path: &str) -> Option<String> {
+    let policy = ctx.client(node).ok()?.policy().await.ok()?;
+    let pref = policy.path_ref_str(path).ok()?;
+    let resolved = crate::files::target::resolve_root_file(
+        ctx.runner.as_ref(),
+        ctx.inv,
+        ctx.cfg,
+        crate::caller::CallerRole::Admin,
+        node,
+        &pref.root,
+        &crate::files::target::FileSelector::Relative(pref.rel.to_string()),
+        crate::fs::guard::Operation::Read,
+    )
+    .await
+    .ok()?;
+    if !resolved.exists {
+        return None;
+    }
+    crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved)
+        .await
+        .ok()
+        .map(|r| r.content)
 }
 
 /// `(project, file, line)` of every project on `node` but `exclude` whose
@@ -414,6 +514,38 @@ pub fn external_joins(text: &str) -> Vec<(Option<u32>, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_path_matches_only_as_a_whole_path() {
+        let dir = "/srv/apps/media";
+        for (text, hits) in [
+            ("- /srv/apps/media/data:/data", 1),
+            ("- /srv/apps/media:/m", 1),
+            ("X=\"/srv/apps/media\"", 1),
+            ("/srv/apps/media", 1),
+            ("- /srv/apps/media-tools:/t", 0),
+            ("- /x/srv/apps/media:/m", 0),
+            ("/srv/apps/mediaX /srv/apps/media/a", 1),
+        ] {
+            assert_eq!(path_spans(text, dir).len(), hits, "{text}");
+        }
+        assert_eq!(
+            replace_path(
+                "a /srv/apps/media/x /srv/apps/media-y",
+                dir,
+                "/srv/apps/films"
+            ),
+            ("a /srv/apps/films/x /srv/apps/media-y".to_string(), 1)
+        );
+        assert_eq!(
+            text_references("x: 1\n  - /srv/apps/media:/m\n", dir),
+            vec![(2, "  - /srv/apps/media:/m".to_string())]
+        );
+        assert_eq!(
+            env_line_name("A=1\nDATA=/srv/apps/media/d\n", 2),
+            "DATA=… (names the old path)"
+        );
+    }
 
     #[test]
     fn external_joins_name_the_docker_network_and_its_line() {
@@ -593,7 +725,11 @@ mod scan_tests {
                     false
                 ),
                 ("named_volume", "driver local", false),
-                ("bind_into_project", "service app binds /srv/foo/data", true),
+                (
+                    "bind_into_project",
+                    "service app binds /srv/foo/data",
+                    false
+                ),
                 (
                     "external_network_consumer",
                     "project bar joins net-foo as external",

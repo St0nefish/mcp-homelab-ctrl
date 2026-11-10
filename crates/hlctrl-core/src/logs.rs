@@ -86,7 +86,7 @@ fn invalid(message: impl Into<String>) -> HlError {
 fn loki_unavailable(what: &str) -> HlError {
     HlError::LokiUnavailable {
         message: format!(
-            "{what} needs Loki, and none is configured (set `{}.url` in {} in the config repo)",
+            "{what} needs Loki, and none is configured (set `{}.url` in {} in the state repo)",
             crate::loki::SECTION_KEY,
             crate::config::SERVER_CONFIG_FILE
         ),

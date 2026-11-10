@@ -53,6 +53,7 @@ methods! {
     DirList => "dir.list",
     DirCreate => "dir.create",
     DirRemove => "dir.remove",
+    DirRename => "dir.rename",
     FileRead => "file.read",
     FileWrite => "file.write",
     FileAttrs => "file.attrs",
@@ -132,6 +133,8 @@ methods! {
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
+    ComposeBaselineSet => "compose.baseline_set",
+    ComposeBaselineRemove => "compose.baseline_remove",
     ComposeDrift => "compose.drift",
     ComposeNetworks => "compose.networks",
     // §11.12
@@ -206,6 +209,7 @@ impl Method {
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRename
             | Method::FileWrite
             | Method::FileAttrs
             | Method::FileRemove
@@ -243,7 +247,9 @@ impl Method {
             | Method::ComposeRun
             | Method::ComposeBuild
             | Method::ComposeOneshot
-            | Method::ComposeBaselineAdd => true,
+            | Method::ComposeBaselineAdd
+            | Method::ComposeBaselineSet
+            | Method::ComposeBaselineRemove => true,
         }
     }
 
@@ -262,6 +268,7 @@ impl Method {
             | Method::DirList
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRename
             | Method::FileRead
             | Method::FileWrite
             | Method::FileAttrs
@@ -314,6 +321,8 @@ impl Method {
             | Method::ComposePs
             | Method::ComposeBaseline
             | Method::ComposeBaselineAdd
+            | Method::ComposeBaselineSet
+            | Method::ComposeBaselineRemove
             | Method::ComposeDrift
             | Method::SecretDirEnsure
             | Method::HostRefScan

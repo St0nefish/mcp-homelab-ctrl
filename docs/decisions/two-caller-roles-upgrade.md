@@ -7,11 +7,19 @@
 > `security-review-upgrade-steps.md`, whose node-policy allowlists are retired. The living
 > specs (`docs/setup.md`, `docs/TOOLS.md`, `docs/operation-safety-architecture.md`,
 > `crates/hlctrl-core/docs/service-usage.md`) describe the resulting system. Apply the
-> steps from a session that reaches the controller host, the nodes, the config repo and the
-> forge; tick each box as it is done.
+> steps from a session that reaches the controller host, the nodes, the config and state
+> repos and the forge; tick each box as it is done. The release also merges the config repo
+> (`homelab-ctrl-config`) into `homelab-state` (1.10, 3.9): before 1.10, "the config repo"
+> is `homelab-ctrl-config`; from 1.10 on, configuration lives in `homelab-state`.
 >
 > Items marked **(unverified)** were not checked against the code or a live deployment
 > when this was written.
+>
+> Image pinning was removed before the release, per the owner's image policy (`CLAUDE.md`,
+> "Image Tags: The Owner's Policy"): no allowance `image`, no pull-and-pin of a socket proxy
+> or an elevated baseline service, no vetted proxy by image, no `compose.pull_budget_secs`,
+> no `standards.socket_proxy_images` or `standards:socket_mount`. The steps below are
+> written for that release.
 
 ## How the release behaves
 
@@ -22,14 +30,19 @@
   crates and the signed `hlctrl-priv`, opens the NixOS bump PR when `NIX_CONFIG_REPO` is
   set, then pokes Watchtower, which recreates the `hlctrl-mcp` container **with its existing
   compose config** and the new image, and gates on `/healthz`.
-- The new server, at startup, pulls the config clone, reconciles node policy (a
+- The new server, at startup, pulls its one clone, `homelab-state`, which holds the
+  configuration from 1.10 on, reconciles node policy (a
   `policy.sync` only where a node's policy digest differs from its file in the clone), then
   updates the helper on every node whose loaded policy has an `update:` section
   (`propagate.rs` `Propagator::update_helpers`), then reconciles each node it updated
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 6.** The new controller speaks helper protocol 6 (0.3.32 speaks 4).
+- **Helper protocol 9.** The new controller speaks helper protocol 9 (0.3.32 speaks 4; the
+  unreleased 1.0.0 work spoke 6, 7 and 8, the image-pin removal took fields off the wire, the
+  baseline ceiling removed the `tenant_narrow` origin and added the `compose.baseline_set` and
+  `compose.baseline_remove` ops, and the removal of the allowance `socket_proxy` field took
+  that field off the role).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
@@ -52,7 +65,7 @@
   The keys must be gone from every `nodes/<host>/policy.yaml` before the release; the order
   is section 1.5.
 - **Two config files reject unknown keys on the old build.** A 0.3.32 helper refuses any
-  node-policy key it does not know (`compose.pull_budget_secs` included), and a 0.3.32
+  node-policy key it does not know, and a 0.3.32
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
   and reports `server_config` degraded). So nothing new goes into either file before the
   component that reads it runs the new version.
@@ -133,8 +146,10 @@ The two helpers cannot share one policy: the new helper refuses the retired keys
 0.3.32 helper enforces them. Remove them while the old helpers run, as the last step before
 the release, so the gap is only the release workflow's run plus the startup helper update.
 
-- [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. In
-      particular do not add `compose.pull_budget_secs` yet: the 0.3.32 helper rejects it.
+- [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. Never add
+      `compose.pull_budget_secs`: no helper knows it (the 0.3.32 helper rejects it as
+      unknown, the new one as removed). A node policy that a 1.0.0 test deployment gave it
+      drops it now.
 - [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table;
       this deployment's rewrite is Appendix A). The `bind.allow` paths become data roots
       (`roots.<name>: {path, projects: false}`); the rest is needed only for grants.
@@ -191,8 +206,8 @@ longer, so update them soon after the canary checks pass:
       let the **old** server's webhook sync it (or restart the old server). Confirm with
       `hlctrl privileges --status --all-nodes` (old CLI) that only the canary is opted in.
 - [ ] Know how each other node will be updated afterwards:
-  - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`):
-    restore `update:` in the config repo and let the new server sync it (`policy.sync` to
+  - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`;
+    renamed in 3.9): restore `update:` in `homelab-state` and let the new server sync it (`policy.sync` to
     an old helper is unchanged, so it is served); then `hlctrl privileges --update --node
     <n>`. **(unverified** as a sequence**)**
   - **Ansible, binary only:** `packaging/ansible/update-binary.yml` (needs
@@ -222,14 +237,16 @@ longer, so update them soon after the canary checks pass:
     privileged container: it needs `exec_privileged: true` (3.5);
   - each project a grant runs that uses something outside the project (external or other
     project's networks and volumes, host binds, devices, capabilities, host namespaces,
-    off-node logging drivers, annotations, OOM settings, a socket proxy): the allowance it
-    may need (3.4, 3.5).
+    off-node logging drivers, annotations, OOM settings): the allowance it may need (3.4,
+    3.5). A socket proxy needs no allowance (there is no field for it): it needs an admin
+    baseline for the project (3.5, 3.6).
   Nothing can be applied yet: the 0.3.32 server does not know the fields.
 
 ### 1.8 `server.yaml`: draft, do not commit
 
 - [ ] Draft the `shared` and `approval` sections (3.2) on a branch of the config repo. The
-      0.3.32 server rejects both keys.
+      0.3.32 server rejects both keys. After 1.10 the file lives in `homelab-state`: carry
+      the draft onto a branch there.
 - [ ] Write the draft in the release's shapes only: the release accepts no older form and
       refuses the whole file on one. `approval.gate.unavailable` is the map
       `{dynamic: allow|refuse, always: allow|refuse}` (a scalar `allow`/`refuse` is
@@ -345,6 +362,78 @@ longer, so update them soon after the canary checks pass:
         already accepted as JWTs, and dbm's client-credentials token is one (checked
         2026-11-09).
 
+### 1.10 One state repo: copy the configuration, freeze it, retire `HL_CONFIG_*`
+
+The release also merges `homelab-ctrl-config` into `homelab-state`
+(`docs/setup.md`, the state repo). The new server and CLI read the inventory, `server.yaml`
+and the node policies from the state clone, commit only under `changes/` and `baseline/`
+(`hlctrl_core::git::GitRepo::land_tool_commit`), and **refuse to start** while any retired
+variable is set (`hlctrl_core::config::RETIRED_VARS`: every `HL_CONFIG_*`, and
+`HL_STATE_WEBHOOK_BRANCH`). The 0.3.32 server still reads the config clone until its
+redeploy, and Watchtower recreates the container with the compose config it finds, so the
+compose change below is made just before the release and must leave the old server
+serving. Do this after 1.5 (it copies the policies 1.5 produced) and after the canary's
+`update:` edits of 1.6, as the last step before the release. From here until 3.9, edit
+configuration nowhere: the copy below is the one the new server starts from.
+
+- [ ] **Check the state repo's pre-receive hook.** It validates changelog Markdown; it must
+      accept a push that adds files outside `changes/`. If it rejects other paths, change
+      the hook first. **(unverified:** the hook's rules are not in this repository**)**
+- [ ] **Copy the configuration in one commit.** In a working copy of `homelab-state`
+      (current with its remote), copy every tracked file of `homelab-ctrl-config` at the
+      same relative path: `inventory/`, `server.yaml`, `nodes/`, and whatever else that
+      repo holds at its root (`hlctrl_key.pub`, the Ansible `ansible/` directory, per
+      `packaging/README.md`). First check that none of those paths exists in
+      `homelab-state`, and that the config repo has no `changes/` or `baseline/`.
+
+      ```bash
+      git -C <config-wc> pull --ff-only && git -C <state-wc> pull --ff-only
+      git -C <config-wc> ls-files > /tmp/config-files
+      git -C <state-wc> ls-files | grep -Fxf /tmp/config-files  # must print nothing
+      git -C <config-wc> archive HEAD | tar -x -C <state-wc>
+      git -C <state-wc> add -A
+      git -C <state-wc> commit -m "config: move homelab-ctrl-config into homelab-state (<config sha>)"
+      git -C <state-wc> push
+      ```
+
+      The 0.3.32 server pulls this into its state clone and ignores it (it reads
+      configuration from its config clone only). Record the config repo's head sha in the
+      message: it is what 3.9 compares against.
+- [ ] **`HL_STATE_TOKEN` can push to `homelab-state`.** It already pushes the changelog;
+      confirm it is still scoped `write:repository` with write access to the repo, since
+      the new server's only clone is this one. A server that cannot push reports changelog
+      entries `logged: false`; nothing else needs write.
+- [ ] **Controller compose: remove every `HL_CONFIG_*` variable** (`HL_CONFIG_REPO`,
+      `HL_CONFIG_URL`, `HL_CONFIG_BRANCH`, `HL_CONFIG_SYNC`, `HL_CONFIG_TOKEN` and its
+      `_FILE`/`_OP_REF`, `HL_CONFIG_WEBHOOK_SECRET` and its `_FILE`/`_OP_REF`,
+      `HL_CONFIG_WEBHOOK_REPO`) and `HL_STATE_WEBHOOK_BRANCH`, and their `secrets:`
+      entries. If `HL_STATE_WEBHOOK_BRANCH` was not `master`, set `HL_CHANGELOG_BRANCH` to
+      it. Keep `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_TOKEN`,
+      `HL_STATE_WEBHOOK_SECRET` (and `HL_STATE_WEBHOOK_REPO` if set).
+
+      Without `HL_CONFIG_REPO` the 0.3.32 server looks for its config clone at its default
+      path, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else
+      `$HOME/.local/share/hlctrl/homelab-ctrl-config` (`HOME` is `/root` in the old image).
+      To keep it serving the inventory until the redeploy, mount the existing config clone
+      there (for example the volume that held `HL_CONFIG_REPO`, at
+      `/root/.local/share/hlctrl/homelab-ctrl-config`); the new server never reads that path.
+      Without the mount the old server starts without a config clone: no inventory, the
+      last-good policy, until the redeploy. Either way it can no longer pull the config
+      repo (no token, no webhook secret), which is what freezes it.
+      **(unverified:** the old image's `HOME`/`XDG_DATA_HOME` and its startup without the
+      variables were not run**)**
+
+      `docker compose up -d`, then check the old server: `/healthz` `checks.config_repo`
+      is `ok` (with the mount) and one read tool answers.
+- [ ] **Gitea webhooks: one hook, on `homelab-state`.** Delete the push webhook of
+      `homelab-ctrl-config` (the old server now refuses its deliveries anyway). Keep the
+      `homelab-state` hook: push events, target `https://<server>/webhook/gitea`, secret
+      `HL_STATE_WEBHOOK_SECRET`, branch filter the repo's branch (`HL_CHANGELOG_BRANCH`,
+      default `master`). The new server handles every path on it: a push that changed only
+      `changes/` or `baseline/` is pulled, any other push is applied (`server.yaml` reload,
+      `nodes/<host>/**` policy.sync, inventory reload).
+- [ ] Keep `homelab-ctrl-config` itself until 3.9 (a 0.3.32 rollback needs it, section 4).
+
 ## 2. The release
 
 - [ ] The owner runs
@@ -397,8 +486,9 @@ network is refused it; operator sessions are unaffected.
       ```
 
       It takes a grant rule's allowance fields; an elevated item (`privileged`,
-      `host_network`, host namespaces, `security_opt`, `socket_proxy: write`,
-      `secret_mounts`, `image`, a root-equivalent capability) refuses the whole file. A node
+      `host_network`, host namespaces, `security_opt`,
+      `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` or a
+      `socket_proxy` key does not parse (no allowance admits the docker socket). A node
       name not in the inventory is logged at `warn`.
 - [ ] `approval`: how an operator session's calls are approved. An absent section gives the
       defaults; write it out only to change one:
@@ -453,22 +543,16 @@ network is refused it; operator sessions are unaffected.
       `hlctrl privileges --check --node <canary>` lists no refused op.
 - [ ] `hlctrl-priv check-policy /etc/hlctrl/policy.yaml` on the node prints `policy ok`.
       A `policy refused` naming a retired key means 1.5 missed this node: remove the key in
-      the config repo and let it sync.
+      `homelab-state` and let it sync.
 - [ ] Baseline directory: `stat -c '%U %a' /var/lib/hlctrl-priv/baseline` is `root 700`.
       The Ansible role and the NixOS module install it through
       `packaging/systemd/hlctrl-priv.tmpfiles.conf`; `helper.update` replaces only the
       binary, so on other installs run the tmpfiles step of `setup.md` §2.1 with the new
       file. Without it the first baseline write creates it at 0700 (`baseline/store.rs`), so
       it is recommended, not required.
-- [ ] Optional: `compose.pull_budget_secs` (default 900, 1 to 7200) for a node that pulls
-      large pinned images. In this release only a tenant's runs pull: a vetted socket proxy
-      and an elevated service the baseline keeps run pinned to the registry digest; an admin
-      run pins and pulls nothing.
-- [ ] For a project grants will run, on a node using Docker's containerd image store,
-      `docker pull` of a pinned image prints a `Digest:` line, and a tenant `restart` of an
-      unchanged service is not refused `stale_container` (the config-hash label must match
-      `docker compose config --hash` on this compose version). **(unverified** on the live
-      nodes**)**
+- [ ] For a project grants will run, a tenant `restart` of an unchanged service is not
+      refused `stale_container` (the config-hash label must match `docker compose config
+      --hash` on this compose version). **(unverified** on the live nodes**)**
 - [ ] Run the per-role checks of 3.7 on this node.
 
 ### 3.4 Remaining nodes, and where the retired keys' content goes
@@ -490,8 +574,8 @@ network is refused it; operator sessions are unaffected.
   | `bind.allow` (shared data locations) | **node policy data roots**, `roots.<name>: {path, projects: false}` (1.5). Node layout, not a grant: it keeps every bind inside them non-elevated for both roles. Paths that may not nest with an existing root are split or merged (1.5, Appendix A) |
   | `bind.profiles`, `bind.global_profiles` that name a data location | data roots, as `bind.allow` |
   | `bind.classes`; `bind.profiles` and `bind.grants` that name specific services, devices or host paths | gone. Admin: one approval each (trigger `elevated`, or `new_bind`/`other` for a non-elevated item). Tenant: only a grant that needs one sets it: `compose.binds` (`{source, mode}`), `bind_classes` (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices`, `secret_mounts` |
-  | `bind.write_proxies` | gone. A write-tier socket proxy is an elevated item: the admin approves it once; a tenant needs `compose.socket_proxy: write` |
-  | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom`, `image` |
+  | `bind.write_proxies` | gone. Every socket proxy (any image, either tier) is an elevated item: the admin approves it once; a tenant has it only from the baseline an admin run or `homelab_compose_baseline_set` recorded, pinned to the service's definition (no allowance field admits the docker socket) |
+  | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom` |
   | `compose.networks` | `server.yaml` `shared.nodes.<node>.networks` (admitted for every tenant, and asked of no admin under `new_network: unshared`), or a grant's `networks` |
 
   Most of the tenant column needs no allowance at all: an item an admin `up` recorded in
@@ -512,14 +596,32 @@ network is refused it; operator sessions are unaffected.
       `homelab_grant_validate`). A compose bind at or above a `projects: true` root needs
       `secret_mounts` (`secret_mounts_required`).
 - [ ] Each allow rule's `compose` allowance is judged on its own: rules no longer merge.
-      A rule's `image` pin binds only that rule's fields, and its `secret_mounts` widens
-      only that rule's own `binds`. Check the grants listed in 1.7 for a backup-style bind
-      whose `secret_mounts` sits on a different rule from the `binds` entry: put both on one
-      rule, or the mount is refused (`floor:secret_dir`, `floor:scan_limit` or
-      `floor:project_dir`). Two rules may now pin different images for one service. A patch
-      that adds a second image to an existing rule's allowance is still
-      `patch_allowance_image_conflict`. The helper protocol is 6: every node's helper is
-      updated with the release (`hlctrl privileges --update`).
+      A rule's `secret_mounts` widens only that rule's own `binds`. Check the grants listed
+      in 1.7 for a backup-style bind whose `secret_mounts` sits on a different rule from the
+      `binds` entry: put both on one rule, or the mount is refused (`floor:secret_dir`,
+      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 9: every node's
+      helper is updated with the release (`hlctrl privileges --update`).
+- [ ] No grant allowance names `image`: an allowance applies to its services whatever
+      image they run. A spec or patch that still names it is refused `malformed_spec`
+      (its message says the field `image` was removed); store migration 4 drops it from
+      every stored grant at the server's first start (a rule left with nothing but
+      `services` loses its `compose`), so a grant made on a 1.0.0 test deployment keeps
+      loading, wider than before. Check each such grant with `homelab_grant_get` and drop
+      the rules the image alone justified. The grant callers (agent-sandbox and any other
+      script) send no `image` either.
+- [ ] No grant allowance names `socket_proxy`: the docker socket is root on the node, and a
+      tenant has it only from the baseline an admin recorded. A spec or patch that still
+      names it is refused `malformed_spec` (its message says the field `socket_proxy` was
+      removed); store migration 5 drops it from every stored grant at the server's first
+      start (a rule left with nothing but `services` loses its `compose`), so a grant that
+      carried it keeps loading, and its tenant is refused the socket
+      (`socket_proxy_not_allowed`) until the project has a baseline that holds it. **A grant
+      that carries `socket_proxy` must drop it, and the tenant needs an admin baseline for
+      the project:** run an admin `up` that records the proxy (the first `up` asks once) or
+      `homelab_compose_baseline_set` for the proxy service (3.6); a changed service
+      definition (a new command or environment) needs it set again, as for any elevated
+      item. Find the grants with `homelab_grant_get` before the update. `server.yaml`
+      `shared` takes no `socket_proxy` either.
 - [ ] Re-read `homelab_usage` in each grant's agent: the refusal rules and hints are now
       written per role, and a tenant refusal names the allowance field that would admit the
       item.
@@ -543,7 +645,27 @@ run or an approved change.
       example) also needs an admin `up` before a grant runs it, or the grant's
       `network_drivers` allowance.
 - [ ] Check each with `homelab_compose_baseline {service}` (`hlctrl compose-baseline
-      <service>`): a recorded record, the elevated items marked.
+      <service>`): a recorded record, the elevated items marked. The baseline is the
+      ceiling a grant works up to, so a service the owner changed since its last `up`
+      (an environment variable on a privileged service) loses its elevated items for the
+      grant until the owner records it again: `homelab_compose_baseline_set {service}`
+      (`hlctrl compose-baseline-set <service>`) makes the current rendered definition the
+      ceiling without a run; `_add` and `_remove` (`hlctrl compose-baseline-add|remove
+      <service> --item '<json>'`) change one item. A record an earlier build wrote with
+      origin `tenant_narrow` is unreadable to this helper (`baseline_unreadable`): an admin
+      `up` or `baseline_set` rewrites it.
+- [ ] **Create the baseline history.** After the redeploy, once the baselines above are
+      recorded, run `hlctrl state sync-baselines --all-nodes` once from the workstation that
+      owns the CLI clone. It copies every node's records to `baseline/<node>/<project>.json`
+      in `homelab-state` (the first commit of each file says `reconcile`); a rerun commits
+      nothing. Before it, confirm that the state repo's pre-receive hook accepts pushes that
+      touch `baseline/` (the changelog's Markdown validation must not judge these JSON
+      files): until it does, every commit stays `pending` (`kind` `schema`) and the command
+      exits 1. The server also reconciles at its start, in the background, so a restart does
+      the same; `HL_STATE_TOKEN` needs the write access it already has. Check
+      `git log --stat -- baseline/` in the state repo. After this, each baseline change
+      (the three `homelab_compose_baseline_*` tools, an operator's `up` or `rebuild`) adds
+      one commit with its reason, and a result's `history` says `committed`.
 
 ### 3.7 Verify per role
 
@@ -596,10 +718,18 @@ Both:
   broken `network_mode: service:` chain, the path floor, `helper_integrity`). The file
   tools take an absolute path on a node (`--path /… --node` on the CLI), and a change
   outside the roots asks.
+- Tenant: the baseline is a ceiling, not a status quo that only shrinks. A tenant's run
+  (`up`, `start`, `restart`, a one-shot) never changes the record: it may drop a bind, a
+  device, a capability or `privileged` and put it back in a later run, up to what the owner
+  set, without asking (a read-only mount may be made writable again). An elevated item
+  still needs the approved definition: restoring it while another definition field is
+  changed is refused until the field is back. Nothing beyond the ceiling is admitted. The
+  owner's tools to change it: `homelab_compose_baseline_set`, `_add`, `_remove`.
 - Tenant: the 0.4.0 compose refusals (`unjudged_key`, `floor:foreign_secret`,
   `writable_contains_mount`, `stale_container` on start/restart, non-registry
-  `build.cache_from`/`cache_to`, socket-proxy pinning and `image_pull_failed`) now apply to
-  grants only, and the baseline and allowance admit what they name.
+  `build.cache_from`/`cache_to`) now apply to grants only, and the baseline and allowance
+  admit what they name. No run pulls or pins an image: run `pull` before `up` to take the
+  newest image.
 - Secrets: a file is secret by content when it holds a PEM private-key block
   (`secret_content`), and by name for `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
   `*.pfx`, `id_*` (not `id_*.pub`), `.htpasswd`, `acme.json`; certificates and public keys
@@ -644,7 +774,8 @@ Both:
   `approval_mismatch` with the stored text and the call stays held for two such
   answers. The summary of a `homelab_file_write` lists an owner, group or mode change
   passed with the write as a `chown <owner>:<group>` / `chmod <mode>` line in its detail.
-- New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`.
+- New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`,
+  `homelab_compose_baseline_set`, `_add` and `_remove` (operator-only).
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
 - CI runner isolation (the runners hand the host's Docker socket to every job) is tracked
@@ -660,17 +791,71 @@ Both:
   new approval trigger, `rp_change` (default `ask`), asks before a route is added or
   removed. Route, teardown and rename are not grantable; create and drift are.
 
+### 3.9 One state repo: workstations, nodes, archive
+
+After 3.1 passes, finish the move started in 1.10. Configuration edits are made in
+`homelab-state` from now on, by hand and push, as before; the server and the CLI never
+write them.
+
+- [ ] **The new server reads the merged repo.** `/healthz` has `checks.state_repo: ok` and
+      no `config_repo`; the startup report's `policy_sync` steps are `skipped` (in sync) or
+      `ok`, none `no_policy_file`; `homelab_status` lists the inventory's nodes.
+- [ ] **The configuration matches.** With the config working copy at the sha recorded in
+      1.10, `diff -r <config-wc> <state-wc> -x .git -x changes -x baseline` reports only
+      files that `homelab-state` alone has (`Only in <state-wc>`), or edits made in
+      `homelab-state` since.
+- [ ] **Workstations.** Remove every `HL_CONFIG_*` variable (and `HL_STATE_WEBHOOK_BRANCH`)
+      from each shell profile, direnv or service unit that runs `hlctrl`; the new CLI
+      refuses to start while one is set, naming its replacement. Then delete the CLI's old
+      clone, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (default
+      `~/.local/share/hlctrl/homelab-ctrl-config`), and run `hlctrl state sync`.
+      `hlctrl config path|sync` no longer exists; scripts use `hlctrl state path|sync`.
+- [ ] **Nodes in policy-repo mode** (they pull their own policy; formerly "config-repo
+      mode"). The option is renamed, with no alias:
+  - Ansible: `hlctrl_priv_config_repo_url` is `hlctrl_priv_policy_repo_url`, and
+    `hlctrl_priv_config_git_credentials` is `hlctrl_priv_policy_git_credentials` (its value
+    stays `/root/.config/git/credentials-hlctrl-config`); the role fails on the old names.
+    `hlctrl_priv_config_dir` is unchanged.
+  - NixOS: `services.hlctrl-priv.configRepoUrl` is `policyRepoUrl`; the old name fails
+    evaluation naming the new one. `configDir` is unchanged. Rename it in the flake that
+    takes the release's `nixbump` PR, or that PR's evaluation fails.
+
+  For each such node, one at a time:
+
+  - [ ] The git-credentials file (`/root/.config/git/credentials-hlctrl-config`) holds a
+        **read-only** token that can read `homelab-state` (a token scoped to the config repo
+        alone, or a line carrying that repo's path, is replaced). Root-owned, 0600.
+  - [ ] Set the renamed option to the `homelab-state` URL and apply (the role, or
+        `nixos-rebuild switch`).
+  - [ ] Move the node's clone off the old repo. Its `policy.sync` fetches from the clone's
+        own `origin` and refuses a commit that does not descend from the installed one, so
+        the clone of `homelab-ctrl-config` is replaced, not repointed: remove
+        `/var/lib/hlctrl-config` (or the node's `configDir`). Ansible: re-run the role,
+        which clones `homelab-state` shallow and sparse. NixOS: `hlctrl privileges --check
+        --node <n>` or the next push touching `nodes/<n>/` runs `policy.sync`, whose
+        bootstrap clones it from the new URL. Between the removal and the new clone the
+        helper has no policy and serves `policy.sync` only.
+        **(unverified:** the bootstrap after removal was not run on a node**)**
+  - [ ] `git -C /var/lib/hlctrl-config remote get-url origin` names `homelab-state`, and
+        `hlctrl-priv check-policy <policyPath>` prints `policy ok`.
+
+- [ ] **Drop the old config clone's mount** from the controller compose, if 1.10 added one.
+- [ ] **Archive `homelab-ctrl-config`** in Gitea (Settings, archive) once every node and
+      workstation reads `homelab-state` and the release is confirmed healthy. Revoke the
+      read-only token that was `HL_CONFIG_TOKEN`, and any node token scoped to that repo
+      only.
+
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 6
+- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 9
   helper refuse each other's ops, as the new server and an old helper do.
-- **The state database** is at schema 3 once the new server opened it; 0.3.32 aborts on
+- **The state database** is at schema 5 once the new server opened it; 0.3.32 aborts on
   it. Restore the 1.2 backup (grants and audit rows made since are lost).
 - **A helper downgrade** is refused by `helper.update` (`validation_failed`, `downgrade`).
   Reinstall 0.3.32 by hand (the update leaves the previous binary beside the installed one
   as `.prev`, `packaging/policy.example.yaml`), by the Ansible role, or by the NixOS flake.
 - **Node policy** needs the retired keys back for a 0.3.32 helper to admit what they
-  admitted, and must not hold `compose.pull_budget_secs`. Restore them only after the node's
+  admitted. Restore them only after the node's
   helper is back on 0.3.32: the new helper refuses a policy that sets them (1.5).
 - **`server.yaml`** must lose `shared` and `approval` for a 0.3.32 server, or it runs on
   its last good copy, degraded.
@@ -678,6 +863,9 @@ Both:
   both images, so only the dropped `/root/.ssh` mount (3.1) comes back. Root reads the
   `PUID`-owned files, so nothing is chowned back.
 - **Baseline records** on the nodes are ignored by a 0.3.32 helper and harmless.
+- **The repo merge** (1.10): a 0.3.32 server needs its `HL_CONFIG_*` variables and the
+  config repo back. Until 3.9 archives it, `homelab-ctrl-config` is unchanged since 1.10;
+  carry any configuration committed to `homelab-state` since then back to it by hand.
 
 ## Appendix A. For this deployment
 
@@ -743,7 +931,8 @@ profiles and grants for specific services, not shared data locations.
 
 **delta.** Delete the whole `bind:` section. No data roots.
 
-On every node: add nothing else (not `compose.pull_budget_secs`) until its new helper runs.
+On every node: add nothing else until its new helper runs, and never
+`compose.pull_budget_secs` (removed).
 
 ### A.2 `server.yaml` (3.2)
 
@@ -798,11 +987,11 @@ the seed.
   - alpha: watchtower, traefik/socket-proxy;
   - delta: traefik/socket-proxy and watchtower/watchtower-socket-proxy.
 
-  A vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`) of
-  the read tier is in scope, not elevated; its tier is read from its environment, which the
-  audit did not record. watchtower-socket-proxy on delta was the node's `write_proxies`
-  entry, so it is write tier and elevated; check the other proxies' tier with
-  `homelab_compose_baseline` (or the `compose.config` report) after the update.
+  Every socket proxy, whatever its image and tier, is elevated: each asks once at its
+  admin `up`. Its tier is read from its environment, which the audit did not record;
+  watchtower-socket-proxy on delta was the node's `write_proxies` entry, so it is write
+  tier. Check the proxies' tier with `homelab_compose_baseline` (or the `compose.config`
+  report) after the update.
 - **Devices:** charlie `/dev/dri` and `/dev/kfd` on llm, llama-cpp, llm-router and radiance;
   charlie `/dev/kvm` on github-runners nix-config-1; alpha `/dev/ttyUSB0` on homeassistant.
 - **Capabilities:** `SYS_ADMIN` on charlie changedetection/sockpuppet.
@@ -888,8 +1077,18 @@ New rules (`homelab_usage` section `standards` teaches each): `port_bind` and
 `port_bind_address` (published ports name an interface), `no_new_privileges` (explicit in
 `security_opt`), `cap_add_reason` and `cap_add_dangerous`, `privileged` (a warning: the
 compose check already refuses a tenant), `healthcheck` (present, or disabled with a
-comment), and `image_pin` (any tag but `latest` carries a comment), which replaces
+comment), and `image_pin` (any tag but `latest` carries a comment; the owner's policy
+allows only a major tag, on a key service such as a database), which replaces
 `image_version_pin`. `include:` paths count as `paths_relative` like every other path.
+
+**No image list.** `standards.socket_proxy_images` and the rule `standards:socket_mount`
+are removed: every service that mounts the docker socket is held to the proxy hardening
+(`standards:socket_proxy`), whatever its image. A `server.yaml` that still sets
+`socket_proxy_images`, or an exception naming `standards:socket_mount`, fails to load.
+
+- [ ] Drop `socket_proxy_images` from `server.yaml` `standards`, and name
+      `standards:socket_proxy` where an exception named `standards:socket_mount` (the
+      entries below already do).
 
 **Inventory.** `nodes.yaml` gains an optional `lan_ip` per node (validated as an address, no
 default): what `port_bind_address` compares a published port's address with. Add it per
@@ -933,15 +1132,15 @@ standards:
       reason: a /scratch/tdarr/test stack, not converted
     - node: charlie
       project: <the Gitea CI runners' project>
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: CI runner socket mount (homelab-admin 284)
     - node: charlie
       project: <the GitHub CI runners' project>
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: CI runner socket mount (homelab-admin 286)
     - node: charlie
       project: mcp-devbox
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: docker socket mount (homelab-admin 284 and 286)
 ```
 

@@ -90,6 +90,7 @@ use hlctrl_core::resolver::OpRef;
 use hlctrl_core::resolver::op_cli::OpResolver;
 use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
+use hlctrl_priv::proto::types::ServiceName;
 
 use crate::{OutputFormat, emit};
 
@@ -478,9 +479,72 @@ pub struct FileAddrArgs {
     pub root: Option<String>,
 }
 
-/// The node-helper commands.
+/// Where a `compose-baseline-set|add|remove` change lands.
+#[derive(Debug, clap::Args)]
+pub struct BaselineScopeArgs {
+    /// The compose project, service or container name that locates the
+    /// project; also the compose service unless `--compose-service` says.
+    service: String,
+    /// The compose service whose entry changes (default: SERVICE); for an
+    /// item, leave out for a project item.
+    #[arg(long)]
+    compose_service: Option<String>,
+    /// Needed only when the service exists on more than one node.
+    #[arg(long)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+/// [`BaselineScopeArgs`] and the item `compose-baseline-add|remove` takes.
+#[derive(Debug, clap::Args)]
+pub struct BaselineItemArgs {
+    #[command(flatten)]
+    scope: BaselineScopeArgs,
+    /// The item, as JSON exactly as `compose-baseline -o json` reports it.
+    #[arg(long)]
+    item: String,
+}
+
+/// The node-helper commands. Six groups, flattened into one command set:
+/// clap builds each enum's subcommands in one function whose debug-build
+/// frame grows with the variant count, so one enum of all of them would
+/// need more stack than a 2 MiB test thread has.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
+    /// The sanoid configuration and the file edit, write and attribute commands.
+    #[command(flatten)]
+    Files(FilesCmd),
+
+    /// File removal and rename, directories and the compose baseline.
+    #[command(flatten)]
+    FileTree(FileTreeCmd),
+
+    /// The docker secrets.
+    #[command(flatten)]
+    Secrets(SecretsCmd),
+
+    /// Listing and creating snapshots, and the dataset diff.
+    #[command(flatten)]
+    Storage(StorageCmd),
+
+    /// Creating, changing, sharing and rolling back datasets, and removing a
+    /// snapshot.
+    #[command(flatten)]
+    Datasets(DatasetCmd),
+
+    /// Container inspection and exec, docker images and disk use, compose
+    /// one-shots, infra issues and locks.
+    #[command(flatten)]
+    Runtime(RuntimeCmd),
+}
+
+/// The sanoid, file-edit, file-write and file-attrs commands of [`NodeCmd`].
+/// File removal and rename, directories and the compose baseline are
+/// [`FileTreeCmd`]'s.
+#[derive(Debug, Subcommand)]
+pub enum FilesCmd {
     /// The node's sanoid configuration: `get`, `set` and `remove`.
     #[command(subcommand)]
     Sanoid(SanoidCmd),
@@ -615,7 +679,11 @@ pub enum NodeCmd {
         #[arg(long)]
         no_changelog: bool,
     },
+}
 
+/// The file removal, rename, directory and compose-baseline commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum FileTreeCmd {
     /// Remove a regular file under a service's directory. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
@@ -746,13 +814,38 @@ pub enum NodeCmd {
         node: Option<String>,
     },
 
+    /// Make a compose service's current rendered definition its baseline
+    /// ceiling (`homelab_compose_baseline_set`): the service's entry is
+    /// replaced by the out-of-scope items the project's compose files render
+    /// for it now, and a service with an elevated item is pinned to today's
+    /// definition. Nothing is run. Prints what was added and removed.
+    #[command(name = "compose-baseline-set")]
+    ComposeBaselineSet(BaselineScopeArgs),
+
+    /// Add one item to a compose project's baseline ceiling
+    /// (`homelab_compose_baseline_add`). ITEM is JSON as
+    /// `hlctrl compose-baseline -o json` reports it, e.g.
+    /// '{"kind":"cap","name":"NET_RAW"}'.
+    #[command(name = "compose-baseline-add")]
+    ComposeBaselineAdd(BaselineItemArgs),
+
+    /// Drop one item from a compose project's baseline ceiling
+    /// (`homelab_compose_baseline_remove`). ITEM is JSON exactly as
+    /// `hlctrl compose-baseline -o json` reports it.
+    #[command(name = "compose-baseline-remove")]
+    ComposeBaselineRemove(BaselineItemArgs),
+}
+
+/// The docker-secret commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum SecretsCmd {
     /// List a service's docker secrets without their values
     /// (`homelab_secret_list`): name, kind (`env`, `file`, `private_key`,
     /// `other`), size, mtime, owner, group, mode and value length, and the
     /// keys an env file assigns with each value's length. Never content,
     /// never a hash.
     #[command(name = "secret-list")]
-    SecretList {
+    List {
         /// Service name.
         service: String,
         /// Limit to a single node.
@@ -770,7 +863,7 @@ pub enum NodeCmd {
     /// `secret-set` would, so a passing check means that set will not fail
     /// on the value. Touches no node.
     #[command(name = "secret-check")]
-    SecretCheck {
+    Check {
         /// The 1Password reference, `op://vault/item/field`.
         #[arg(long)]
         op_ref: String,
@@ -791,7 +884,7 @@ pub enum NodeCmd {
     /// printed, logged or recorded. With `--key`, sets that one key of the env
     /// file `--name` (ending `.env`). An existing secret is replaced.
     #[command(name = "secret-set")]
-    SecretSet {
+    Set {
         /// Service name.
         service: String,
         /// Limit to a single node.
@@ -838,7 +931,7 @@ pub enum NodeCmd {
     /// logged or recorded, and never leaves the node. An existing secret or
     /// key is refused unless `--replace`.
     #[command(name = "secret-generate")]
-    SecretGenerate(SecretGenerateArgs),
+    Generate(SecretGenerateArgs),
 
     /// Copy a docker secret's value from one service to another on the same
     /// node (`homelab_secret_copy`), inside the node's helper.
@@ -848,7 +941,7 @@ pub enum NodeCmd {
     /// logged or recorded, and never leaves the node. An existing destination
     /// secret or key is refused unless `--replace`.
     #[command(name = "secret-copy")]
-    SecretCopy(SecretCopyArgs),
+    Copy(SecretCopyArgs),
 
     /// Delete a docker secret of a service (`homelab_secret_delete`).
     ///
@@ -858,7 +951,7 @@ pub enum NodeCmd {
     /// only way back. Nothing of the value is read out or printed. A missing
     /// secret or key is `not_found`.
     #[command(name = "secret-delete")]
-    SecretDelete(SecretDeleteArgs),
+    Delete(SecretDeleteArgs),
 
     /// Deliver a docker secret to a compose service without a value in the
     /// compose file (`homelab_secret_wire`).
@@ -871,8 +964,14 @@ pub enum NodeCmd {
     /// under the project lock after a `pre-` snapshot; recreate the service
     /// with `hlctrl compose up` to apply it.
     #[command(name = "secret-wire")]
-    SecretWire(SecretWireArgs),
+    Wire(SecretWireArgs),
+}
 
+/// The snapshot-list, snapshot-create and dataset-diff commands of [`NodeCmd`].
+/// The commands that change a dataset, and the removal of a snapshot, are
+/// [`DatasetCmd`]'s.
+#[derive(Debug, Subcommand)]
+pub enum StorageCmd {
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
     ///
@@ -967,7 +1066,13 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+}
 
+/// The commands of [`NodeCmd`] that create, change, share, roll back or remove
+/// a dataset or a snapshot (`snapshot-destroy` lives here, not in
+/// [`StorageCmd`]).
+#[derive(Debug, Subcommand)]
+pub enum DatasetCmd {
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
     /// `--reason` is recorded in the changelog.
     ///
@@ -1131,7 +1236,12 @@ pub enum NodeCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+}
 
+/// The container, docker image, compose one-shot, infra-issue and lock commands
+/// of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum RuntimeCmd {
     /// Inspect one container (read-only): state, exit code, restart count,
     /// OOM kill, health and its last probes, env, mounts, networks, compose
     /// labels and restart policy.
@@ -1388,7 +1498,7 @@ impl Env<'_> {
 pub fn infra_issues_for(cmd: &NodeCmd) -> Result<InfraSetup> {
     if !matches!(
         cmd,
-        NodeCmd::InfraIssueFile { .. } | NodeCmd::InfraIssueSearch { .. }
+        NodeCmd::Runtime(RuntimeCmd::InfraIssueFile { .. } | RuntimeCmd::InfraIssueSearch { .. })
     ) {
         return Ok((None, Vec::new()));
     }
@@ -1439,7 +1549,10 @@ fn cli_identity() -> String {
 /// [`HlError::SecretBackendUnavailable`] when the token's variables are
 /// unusable (set both ways, or an unreadable file).
 pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
-    if !matches!(cmd, NodeCmd::SecretSet { .. } | NodeCmd::SecretCheck { .. }) {
+    if !matches!(
+        cmd,
+        NodeCmd::Secrets(SecretsCmd::Set { .. } | SecretsCmd::Check { .. })
+    ) {
         return Ok(None);
     }
     let resolver = OpResolver::from_env().map_err(|e| HlError::SecretBackendUnavailable {
@@ -1531,7 +1644,19 @@ pub async fn execute(
     confirm: &dyn Fn(&str) -> Result<()>,
 ) -> Result<Value> {
     match cmd {
-        NodeCmd::FileEdit {
+        NodeCmd::Files(cmd) => execute_files(cmd, env).await,
+        NodeCmd::FileTree(cmd) => execute_file_tree(cmd, env).await,
+        NodeCmd::Secrets(cmd) => execute_secrets(cmd, env).await,
+        NodeCmd::Storage(cmd) => execute_storage(cmd, env).await,
+        NodeCmd::Datasets(cmd) => execute_datasets(cmd, env, confirm).await,
+        NodeCmd::Runtime(cmd) => execute_runtime(cmd, env).await,
+    }
+}
+
+/// [`execute`] for the sanoid, file-edit, file-write and file-attrs commands.
+async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        FilesCmd::FileEdit {
             addr,
             node,
             path,
@@ -1588,7 +1713,7 @@ pub async fn execute(
             Ok(changed.to_edit_value(changelog))
         }
 
-        NodeCmd::FileWrite {
+        FilesCmd::FileWrite {
             addr,
             node,
             path,
@@ -1631,7 +1756,7 @@ pub async fn execute(
             Ok(changed.to_value(changelog))
         }
 
-        NodeCmd::FileAttrs {
+        FilesCmd::FileAttrs {
             addr,
             node,
             path,
@@ -1656,7 +1781,14 @@ pub async fn execute(
             Ok(changed.to_value(changelog))
         }
 
-        NodeCmd::FileRemove {
+        FilesCmd::Sanoid(cmd) => sanoid_command(cmd, env).await,
+    }
+}
+
+/// [`execute`] for the file removal, rename, directory and compose-baseline commands.
+async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        FileTreeCmd::FileRemove {
             addr,
             node,
             path,
@@ -1688,7 +1820,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DirCreate {
+        FileTreeCmd::DirCreate {
             addr,
             node,
             path,
@@ -1730,7 +1862,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DirRemove {
+        FileTreeCmd::DirRemove {
             addr,
             node,
             path,
@@ -1759,7 +1891,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::FileRename {
+        FileTreeCmd::FileRename {
             addr,
             node,
             from,
@@ -1806,7 +1938,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::ComposeBaseline { service, node } => {
+        FileTreeCmd::ComposeBaseline { service, node } => {
             let m = resolve_target(
                 which_with(
                     env.runner.as_ref(),
@@ -1838,7 +1970,66 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::SecretList { service, node } => {
+        FileTreeCmd::ComposeBaselineSet(BaselineScopeArgs {
+            service,
+            compose_service,
+            node,
+            reason,
+        }) => {
+            let name = compose_service.as_deref().unwrap_or(&service);
+            let compose_service = ServiceName::parse(name).map_err(|e| HlError::InvalidInput {
+                message: format!("compose service {name:?}: {e}"),
+            })?;
+            baseline_change(
+                env,
+                &service,
+                node.as_deref(),
+                reason.as_deref(),
+                BaselineChangeCmd::Set(compose_service),
+            )
+            .await
+        }
+
+        FileTreeCmd::ComposeBaselineAdd(BaselineItemArgs { scope, item }) => {
+            let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
+            let svc = hlctrl_core::compose_baseline::item_scope(
+                &scope.service,
+                scope.compose_service.as_deref(),
+                &item,
+            )?;
+            baseline_change(
+                env,
+                &scope.service,
+                scope.node.as_deref(),
+                scope.reason.as_deref(),
+                BaselineChangeCmd::Add(svc, item),
+            )
+            .await
+        }
+
+        FileTreeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
+            let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
+            let svc = hlctrl_core::compose_baseline::item_scope(
+                &scope.service,
+                scope.compose_service.as_deref(),
+                &item,
+            )?;
+            baseline_change(
+                env,
+                &scope.service,
+                scope.node.as_deref(),
+                scope.reason.as_deref(),
+                BaselineChangeCmd::Remove(svc, item),
+            )
+            .await
+        }
+    }
+}
+
+/// [`execute`] for the docker-secret commands.
+async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        SecretsCmd::List { service, node } => {
             let listed = secret_list(
                 env.runner.as_ref(),
                 env.inv,
@@ -1851,7 +2042,7 @@ pub async fn execute(
             Ok(serde_json::to_value(listed).unwrap_or_else(|_| json!({})))
         }
 
-        NodeCmd::SecretCheck {
+        SecretsCmd::Check {
             op_ref,
             key,
             transform,
@@ -1874,7 +2065,7 @@ pub async fn execute(
             Ok(serde_json::to_value(checked).unwrap_or_else(|_| json!({})))
         }
 
-        NodeCmd::SecretSet {
+        SecretsCmd::Set {
             service,
             node,
             name,
@@ -1951,7 +2142,7 @@ pub async fn execute(
             Ok(written.to_value(changelog))
         }
 
-        NodeCmd::SecretGenerate(SecretGenerateArgs {
+        SecretsCmd::Generate(SecretGenerateArgs {
             service,
             node,
             name,
@@ -2013,7 +2204,7 @@ pub async fn execute(
             Ok(written.to_value(changelog))
         }
 
-        NodeCmd::SecretWire(SecretWireArgs {
+        SecretsCmd::Wire(SecretWireArgs {
             service,
             node,
             compose_service,
@@ -2078,7 +2269,7 @@ pub async fn execute(
             Ok(wired.to_value(changelog))
         }
 
-        NodeCmd::SecretDelete(SecretDeleteArgs {
+        SecretsCmd::Delete(SecretDeleteArgs {
             service,
             node,
             name,
@@ -2130,7 +2321,7 @@ pub async fn execute(
             Ok(deleted.to_value(changelog))
         }
 
-        NodeCmd::SecretCopy(SecretCopyArgs {
+        SecretsCmd::Copy(SecretCopyArgs {
             from_service,
             to_service,
             node,
@@ -2203,8 +2394,13 @@ pub async fn execute(
                 .await;
             Ok(written.to_value(changelog))
         }
+    }
+}
 
-        NodeCmd::SnapshotList {
+/// [`execute`] for the snapshot-list, snapshot-create and dataset-diff commands.
+async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        StorageCmd::SnapshotList {
             dataset,
             node,
             recursive,
@@ -2222,7 +2418,7 @@ pub async fn execute(
             Ok(with_node(&node, &listing))
         }
 
-        NodeCmd::SnapshotList {
+        StorageCmd::SnapshotList {
             dataset,
             node,
             recursive,
@@ -2241,7 +2437,7 @@ pub async fn execute(
             Ok(with_node(&node, &listing))
         }
 
-        NodeCmd::DatasetDiff {
+        StorageCmd::DatasetDiff {
             dataset,
             from,
             to,
@@ -2261,7 +2457,7 @@ pub async fn execute(
             Ok(with_node(&node, &diff))
         }
 
-        NodeCmd::SnapshotCreate {
+        StorageCmd::SnapshotCreate {
             dataset,
             slug,
             hold,
@@ -2307,7 +2503,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotCreate {
+        StorageCmd::SnapshotCreate {
             dataset,
             slug,
             hold,
@@ -2407,8 +2603,17 @@ pub async fn execute(
             body["changelog"] = changelog;
             Ok(body)
         }
+    }
+}
 
-        NodeCmd::DatasetCreate {
+/// [`execute`] for the dataset commands and a snapshot's removal.
+async fn execute_datasets(
+    cmd: DatasetCmd,
+    env: &Env<'_>,
+    confirm: &dyn Fn(&str) -> Result<()>,
+) -> Result<Value> {
+    match cmd {
+        DatasetCmd::DatasetCreate {
             dataset,
             node,
             mountpoint,
@@ -2451,7 +2656,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetCreate {
+        DatasetCmd::DatasetCreate {
             dataset,
             node,
             mountpoint,
@@ -2495,7 +2700,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetSet {
+        DatasetCmd::DatasetSet {
             dataset,
             prop,
             value,
@@ -2531,9 +2736,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::Sanoid(cmd) => sanoid_command(cmd, env).await,
-
-        NodeCmd::DatasetInherit {
+        DatasetCmd::DatasetInherit {
             dataset,
             prop,
             node,
@@ -2567,7 +2770,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetShare {
+        DatasetCmd::DatasetShare {
             dataset,
             node,
             reason,
@@ -2598,7 +2801,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetRollback {
+        DatasetCmd::DatasetRollback {
             snapshot,
             node,
             destroy_later,
@@ -2632,7 +2835,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: Some(_),
             ..
@@ -2640,7 +2843,7 @@ pub async fn execute(
             "--release-hold is ZFS-only: btrfs has no user holds",
         )),
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: None,
             node,
@@ -2673,7 +2876,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: Some(tag),
             node,
@@ -2711,7 +2914,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: None,
             node,
@@ -2746,8 +2949,14 @@ pub async fn execute(
                 "changelog": changelog,
             }))
         }
+    }
+}
 
-        NodeCmd::DockerImageLs { node } => {
+/// [`execute`] for the container, docker image, compose one-shot, infra-issue and
+/// lock commands.
+async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        RuntimeCmd::DockerImageLs { node } => {
             let images = node_ops::docker_image_ls(
                 env.runner.as_ref(),
                 env.inv,
@@ -2758,13 +2967,13 @@ pub async fn execute(
             Ok(json!({"node": node, "images": images}))
         }
 
-        NodeCmd::DockerDf { node } => {
+        RuntimeCmd::DockerDf { node } => {
             let df = node_ops::docker_df(env.runner.as_ref(), env.inv, &env.cfg.deploy_user, &node)
                 .await?;
             Ok(with_node(&node, &df))
         }
 
-        NodeCmd::DockerImagePrune {
+        RuntimeCmd::DockerImagePrune {
             node,
             unused_older_than_hours,
             reason,
@@ -2799,7 +3008,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DockerExec {
+        RuntimeCmd::DockerExec {
             service,
             node,
             user,
@@ -2854,7 +3063,7 @@ pub async fn execute(
             .map_err(Into::into)
         }
 
-        NodeCmd::ComposeRun(ComposeRunArgs {
+        RuntimeCmd::ComposeRun(ComposeRunArgs {
             service,
             compose_service,
             node,
@@ -2916,7 +3125,7 @@ pub async fn execute(
             .map_err(Into::into)
         }
 
-        NodeCmd::InfraIssueFile {
+        RuntimeCmd::InfraIssueFile {
             title,
             body,
             body_file,
@@ -2955,7 +3164,7 @@ pub async fn execute(
                 .await?)
         }
 
-        NodeCmd::InfraIssueSearch {
+        RuntimeCmd::InfraIssueSearch {
             query,
             state,
             limit,
@@ -2970,7 +3179,7 @@ pub async fn execute(
                 .await?)
         }
 
-        NodeCmd::Inspect { service, node } => {
+        RuntimeCmd::Inspect { service, node } => {
             let result = hlctrl_core::inspect::inspect(
                 env.runner.as_ref(),
                 env.inv,
@@ -2983,7 +3192,7 @@ pub async fn execute(
             Ok(serde_json::to_value(result)?)
         }
 
-        NodeCmd::LockStatus {
+        RuntimeCmd::LockStatus {
             node,
             projects,
             datasets,
@@ -3321,6 +3530,116 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
     body
 }
 
+/// What a `compose-baseline-*` command changes.
+enum BaselineChangeCmd {
+    Set(ServiceName),
+    Add(Option<ServiceName>, hlctrl_priv::baseline::item::Item),
+    Remove(Option<ServiceName>, hlctrl_priv::baseline::item::Item),
+}
+
+/// `compose-baseline-set`, `-add` and `-remove`: locate the project, make the
+/// admin's change through the same `hlctrl_core::compose_baseline` functions
+/// as the MCP tools (the CLI asks nothing; the owner is at the terminal), and
+/// log it to the changelog when a reason was given. The body is the tool's:
+/// `node`, `project`, `created`, `changed` and `changes`.
+async fn baseline_change(
+    env: &Env<'_>,
+    service: &str,
+    node: Option<&str>,
+    reason: Option<&str>,
+    cmd: BaselineChangeCmd,
+) -> Result<Value> {
+    use hlctrl_core::compose_baseline::{self, ChangeTarget, Run};
+    let m = resolve_target(
+        which_with(
+            env.runner.as_ref(),
+            env.inv,
+            env.cfg,
+            service,
+            node,
+            NameMatch::Fuzzy,
+        )
+        .await?
+        .matches,
+        node,
+    )?;
+    let project = node_ops::oneshot_project(&m)?;
+    let entry = env.inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
+        node: m.node.clone(),
+    })?;
+    let role = hlctrl_priv::proto::role::Role::Admin;
+    let t = ChangeTarget {
+        runner: env.runner.as_ref(),
+        node: &m.node,
+        host: &entry.ssh_host,
+        user: &env.cfg.deploy_user,
+        project: &project,
+        role: &role,
+        reason,
+    };
+    let (done, op, subject) = match cmd {
+        BaselineChangeCmd::Set(svc) => {
+            let subject = format!("{}/{}", m.project, svc.as_str());
+            (
+                compose_baseline::set(&t, &svc, Run::Apply).await?,
+                "set",
+                subject,
+            )
+        }
+        BaselineChangeCmd::Add(svc, item) => {
+            let subject = svc.as_ref().map_or_else(
+                || m.project.clone(),
+                |s| format!("{}/{}", m.project, s.as_str()),
+            );
+            (
+                compose_baseline::add_item(&t, svc.as_ref(), item, Run::Apply).await?,
+                "add",
+                subject,
+            )
+        }
+        BaselineChangeCmd::Remove(svc, item) => {
+            let subject = svc.as_ref().map_or_else(
+                || m.project.clone(),
+                |s| format!("{}/{}", m.project, s.as_str()),
+            );
+            (
+                compose_baseline::remove(&t, svc.as_ref(), item, Run::Apply).await?,
+                "remove",
+                subject,
+            )
+        }
+    };
+    let mut body = serde_json::to_value(&done).unwrap_or_else(|_| json!({}));
+    body["changed"] = json!(!done.changes.is_empty());
+    if !done.changes.is_empty() {
+        body["changelog"] = env
+            .log(
+                ChangeRecord {
+                    area: "baseline",
+                    op,
+                    node: &m.node,
+                    subject: &subject,
+                },
+                reason,
+            )
+            .await;
+        // The record is then copied to the history in git (best effort: a
+        // failure is `pending` here, and `hlctrl state sync-baselines`
+        // commits it).
+        body["history"] = crate::baseline_history::history_of(
+            env.cfg,
+            env.runner.as_ref(),
+            &m.node,
+            &entry.ssh_host,
+            &project,
+            &format!("hlctrl compose-baseline-{op}"),
+            reason,
+        )
+        .await;
+    }
+    Ok(body)
+}
+
 /// Proceed when `--yes` was given; otherwise ask `confirm` for `target`.
 fn confirmed(yes: bool, target: &str, confirm: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     if yes { Ok(()) } else { confirm(target) }
@@ -3539,6 +3858,23 @@ mod tests {
                 "why",
             ],
             &["compose-baseline", "myapp", "--node", "box4"],
+            &["compose-baseline-set", "myapp", "--node", "box4"],
+            &[
+                "compose-baseline-add",
+                "myapp",
+                "--node",
+                "box4",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &[
+                "compose-baseline-remove",
+                "myapp",
+                "--node",
+                "box4",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
             &["secret-list", "myapp", "--node", "box4"],
             &[
                 "secret-check",
@@ -4546,6 +4882,267 @@ mod tests {
         let calls = h.calls_of(Method::ComposeBaseline);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].params["role"], "admin");
+    }
+
+    /// `compose-baseline-set`, `-add` and `-remove` locate the project, ask
+    /// the helper as the admin (no preview, no question: the owner is at the
+    /// terminal) and print the tool's body: node, project, `changed` and the
+    /// structured changes with the reason.
+    #[tokio::test]
+    async fn compose_baseline_set_add_and_remove_report_their_changes() {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            BaselineChange, BaselineItemView, ComposeLocate,
+        };
+        use hlctrl_priv::baseline::item::Item;
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.with_baseline_set(vec![BaselineChange {
+            project: hlctrl_priv::proto::types::ProjectName::parse("myapp").unwrap(),
+            service: Some("web".into()),
+            added: vec![BaselineItemView {
+                item: Item::Privileged,
+                elevated: true,
+            }],
+            removed: vec![],
+            repinned: true,
+            seeded: false,
+        }]);
+        h.with_baseline_add();
+        h.with_baseline_remove();
+
+        let out = run_cmd(
+            &h,
+            &["compose-baseline-set", "web", "--reason", "re-pin"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4", "{out}");
+        assert_eq!(out["project"], "myapp", "{out}");
+        assert_eq!(out["changed"], true, "{out}");
+        let c = &out["changes"][0];
+        assert_eq!(c["service"], "web");
+        assert_eq!(c["node"], "box4");
+        assert_eq!(c["reason"], "re-pin");
+        assert_eq!(c["added"][0]["elevated"], true);
+        // The record is copied to the history in git; there is no state clone
+        // here, so it is pending, and the change stands.
+        assert_eq!(out["history"]["status"], "pending", "{out}");
+        let sent = h.calls_of(Method::ComposeBaselineSet);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["role"], "admin");
+        assert_eq!(sent[0].params["service"], "web");
+        assert_eq!(sent[0].params.get("dry_run"), None);
+
+        let out = run_cmd(
+            &h,
+            &[
+                "compose-baseline-add",
+                "web",
+                "--item",
+                r#"{"kind":"cap","name":"NET_RAW"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changes"][0]["added"][0]["item"]["name"], "NET_RAW");
+        let sent = h.calls_of(Method::ComposeBaselineAdd);
+        assert_eq!(sent[0].params["items"][0]["service"], "web");
+
+        // A project item is under no service; `--compose-service` names one.
+        run_cmd(
+            &h,
+            &[
+                "compose-baseline-remove",
+                "web",
+                "--item",
+                r#"{"kind":"include","path":"/srv/x.yml"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        run_cmd(
+            &h,
+            &[
+                "compose-baseline-remove",
+                "web",
+                "--compose-service",
+                "db",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        let sent = h.calls_of(Method::ComposeBaselineRemove);
+        assert_eq!(sent[0].params.get("service"), None);
+        assert_eq!(sent[1].params["service"], "db");
+        assert_eq!(sent[1].params["role"], "admin");
+    }
+
+    /// A project item takes no `--compose-service`: `add` and `remove` refuse
+    /// it as the MCP tools do, before the helper is called.
+    #[tokio::test]
+    async fn compose_baseline_refuses_a_compose_service_for_a_project_item() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.with_baseline_add();
+        h.with_baseline_remove();
+        for cmd in ["compose-baseline-add", "compose-baseline-remove"] {
+            let e = run_cmd(
+                &h,
+                &[
+                    cmd,
+                    "web",
+                    "--compose-service",
+                    "web",
+                    "--item",
+                    r#"{"kind":"include","path":"/srv/x.yml"}"#,
+                ],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            let msg = format!("{e:#}");
+            assert!(msg.contains("--compose-service"), "{cmd}: {msg}");
+            assert!(msg.contains("compose_service"), "{cmd}: {msg}");
+        }
+        assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+        assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+    }
+
+    /// Each change command copies the node's record to the history in the
+    /// CLI's own state clone, naming the command and the reason in the
+    /// commit, and reports it as `history`; a remote that refuses leaves the
+    /// change standing as `pending`.
+    #[tokio::test]
+    async fn compose_baseline_changes_commit_the_history_through_the_cli_clone() {
+        use crate::baseline_history::testing::{State, record_with, serve_record};
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            BaselineChange, BaselineItemView, ComposeLocate,
+        };
+        use hlctrl_priv::baseline::item::Item;
+        let s = State::new();
+        let record = Arc::new(std::sync::Mutex::new(record_with(&["NET_RAW"])));
+        let h = FakeHelper::new();
+        serve_record(&h, &record);
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.with_baseline_set(vec![BaselineChange {
+            project: hlctrl_priv::proto::types::ProjectName::parse("myapp").unwrap(),
+            service: Some("web".into()),
+            added: vec![BaselineItemView {
+                item: Item::Cap {
+                    name: "NET_RAW".into(),
+                },
+                elevated: false,
+            }],
+            removed: vec![],
+            repinned: false,
+            seeded: false,
+        }]);
+        h.with_baseline_add();
+        let inv = inventory();
+        let cfg = s.cfg();
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+
+        let out = execute(
+            parse(&["compose-baseline-set", "web", "--reason", "re-pin"]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["history"]["status"], "committed", "{out}");
+        let text = s.remote_file("baseline/box4/myapp.json").expect("in git");
+        assert!(text.contains("NET_RAW"), "{text}");
+        let msg = s.last_message();
+        assert!(
+            msg.starts_with("baseline(box4/myapp): record created"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("reason: re-pin\ntool: hlctrl compose-baseline-set\n"),
+            "{msg}"
+        );
+
+        // A refused push: the change stands, the history is pending.
+        *record.lock().unwrap() = record_with(&["NET_RAW", "SYS_NICE"]);
+        s.refuse_pushes();
+        let out = execute(
+            parse(&[
+                "compose-baseline-add",
+                "web",
+                "--item",
+                r#"{"kind":"cap","name":"SYS_NICE"}"#,
+            ]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changed"], true, "{out}");
+        assert_eq!(out["history"]["status"], "pending", "{out}");
+        assert_eq!(h.calls_of(Method::ComposeBaselineAdd).len(), 1);
+        assert!(
+            !s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("SYS_NICE")
+        );
+    }
+
+    /// A malformed item or service name is refused before the helper is
+    /// asked, as the MCP tools refuse it.
+    #[tokio::test]
+    async fn compose_baseline_changes_refuse_bad_input_before_the_helper() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.with_baseline_add();
+        h.with_baseline_remove();
+        for item in [
+            r#"{"kind":"cap"}"#,
+            r#"{"kind":"cap","name":"X","rw":true}"#,
+            "not json",
+            r#""privileged""#,
+        ] {
+            for cmd in ["compose-baseline-add", "compose-baseline-remove"] {
+                let e = run_cmd(&h, &[cmd, "web", "--item", item], &never_asked)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(hl(&e), HlError::InvalidInput { .. }),
+                    "{item}: {e:?}"
+                );
+            }
+        }
+        let e = run_cmd(
+            &h,
+            &[
+                "compose-baseline-add",
+                "web",
+                "--compose-service",
+                "bad name!",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+        assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
     }
 
     #[tokio::test]
