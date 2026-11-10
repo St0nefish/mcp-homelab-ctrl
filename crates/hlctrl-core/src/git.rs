@@ -597,7 +597,8 @@ impl GitRepo {
     /// without `dir/`). Answers from the tree, one call for the whole
     /// directory: it lets a caller compare many files with
     /// [`hash_object`](Self::hash_object) without a `blob_id_at` for each.
-    /// A subdirectory or a submodule is not listed. `-z` for the reason
+    /// Only a regular file (mode 100644 or 100755) is listed: a subdirectory,
+    /// a submodule or a symlink is not. `-z` for the reason
     /// [`ls_tree_names`](Self::ls_tree_names) gives.
     pub async fn ls_tree_blobs(&self, rev: &str, dir: &str) -> Result<Vec<(String, String)>> {
         validate_git_ref(rev)?;
@@ -613,12 +614,14 @@ impl GitRepo {
                 .split_once('\t')
                 .ok_or_else(|| HlError::Git(format!("unrecognised ls-tree record in {dir}")))?;
             let fields: Vec<&str> = meta.split(' ').collect();
-            let [_mode, kind, oid] = fields.as_slice() else {
+            let [mode, kind, oid] = fields.as_slice() else {
                 return Err(HlError::Git(format!(
                     "unrecognised ls-tree record in {dir}"
                 )));
             };
-            if *kind != "blob" {
+            // A regular file only: a symlink is a blob too (mode 120000), but
+            // its content is a path, not a file's.
+            if *kind != "blob" || !matches!(*mode, "100644" | "100755") {
                 continue;
             }
             validate_object_id(oid)?;
@@ -1504,6 +1507,57 @@ mod tests {
             vec!["committed.md".to_string()],
             "must list the tree's entries as basenames, and only those"
         );
+    }
+
+    /// `ls_tree_blobs` lists the regular files of a directory in the tree, with
+    /// their blob ids, and nothing else: a symlink (a blob of mode 120000), a
+    /// subdirectory and a submodule are skipped.
+    #[tokio::test]
+    async fn ls_tree_blobs_lists_regular_files_only() {
+        use std::os::unix::fs::{PermissionsExt, symlink};
+        let tmp = tempfile::tempdir().unwrap();
+        init_repo(tmp.path());
+        let repo = GitRepo::new(tmp.path());
+
+        let dir = tmp.path().join("baseline");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("plain.json"), "{}").unwrap();
+        std::fs::write(dir.join("run.json"), "{}").unwrap();
+        std::fs::set_permissions(dir.join("run.json"), std::fs::Permissions::from_mode(0o755))
+            .unwrap();
+        std::fs::write(dir.join("sub").join("deep.json"), "{}").unwrap();
+        symlink("plain.json", dir.join("link.json")).unwrap();
+        symlink("/etc/passwd", dir.join("escape.json")).unwrap();
+        git_sync(tmp.path(), &["add", "-A"]);
+        // A submodule entry (mode 160000, type commit).
+        git_sync(
+            tmp.path(),
+            &[
+                "update-index",
+                "--add",
+                "--cacheinfo",
+                "160000,da39a3ee5e6b4b0d3255bfef95601890afd80709,baseline/mod.json",
+            ],
+        );
+        git_sync(tmp.path(), &["commit", "-m", "mixed entries"]);
+        let modes = git_stdout(tmp.path(), &["ls-tree", "HEAD", "baseline/"]);
+        assert!(
+            modes.contains("120000 blob"),
+            "fixture has no symlink: {modes}"
+        );
+
+        let mut got: Vec<String> = repo
+            .ls_tree_blobs("HEAD", "baseline")
+            .await
+            .unwrap()
+            .into_iter()
+            .map(|(name, oid)| {
+                assert!(validate_object_id(&oid).is_ok());
+                name
+            })
+            .collect();
+        got.sort();
+        assert_eq!(got, vec!["plain.json".to_string(), "run.json".to_string()]);
     }
 
     #[tokio::test]
