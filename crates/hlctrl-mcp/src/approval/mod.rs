@@ -1493,6 +1493,7 @@ impl crate::HomelabServer {
         tool: &'static str,
         op: &'static str,
         node: &str,
+        service: Option<&str>,
         changes: &[hlctrl_priv::proto::docker_ops::BaselineChange],
     ) -> Result<(), HlError> {
         use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem};
@@ -1508,9 +1509,11 @@ impl crate::HomelabServer {
         let mut target = Map::new();
         target.insert("node".to_string(), json!(node));
         target.insert("project".to_string(), json!(first.project.as_str()));
-        if let [one] = changes
-            && let Some(service) = &one.service
-        {
+        // The service the call changes, from the call: `changes` may hold
+        // more entries than that (the seed of a record the change creates is
+        // reported ahead of the change's own), and the items of each are
+        // listed under their own service in the summary.
+        if let Some(service) = service {
             target.insert("service".to_string(), json!(service));
         }
         let mut reasons = Vec::new();
@@ -1555,15 +1558,22 @@ impl crate::HomelabServer {
         // Refused before the owner is asked: an approval covers what its
         // summary showed, and a request that leaves items out of it (the same
         // fit the gate applies) approves them blind. With the gate `none`
-        // nothing is shown to anyone and every item is covered.
+        // nothing is shown to anyone and every item is covered. Outside a call
+        // the session is the default one, as `require_approval` judges it, so
+        // the fit is checked there too: it fails closed.
         let cfg = self.policy.current();
-        let asked = CALL
-            .try_with(|c| gate::select_for(principal, &c.view, &cfg.approval().gate).kind)
-            .is_ok_and(|kind| kind != GateKind::None);
-        if asked {
+        let view = CALL.try_with(|c| c.view.clone()).unwrap_or_default();
+        let selected = gate::select_for(principal, &view, &cfg.approval().gate);
+        if selected.kind != GateKind::None {
             let mut probe = request.clone();
-            // The gate adds the tool's `always` reason: fit with it present.
-            probe.reasons.insert(0, Reason::AlwaysTool);
+            // The gate adds the tool's `always` reason only for an `always`
+            // tool the client's own flag does not stand in for: fit with it
+            // present exactly then.
+            if cfg.approval().tool_mode(tool) == ToolMode::Always
+                && !flag_stands_in(tool, &selected, &view, &cfg.approval().gate)
+            {
+                probe.reasons.insert(0, Reason::AlwaysTool);
+            }
             if summary::fit(&mut probe).is_ok() {
                 let omitted: usize = probe
                     .reasons

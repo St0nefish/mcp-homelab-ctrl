@@ -334,11 +334,56 @@ async fn the_approval_lists_the_seed_of_a_record_the_change_creates() {
     assert!(out.0.get("error").is_none(), "{}", out.0);
     assert_eq!(out.0["changes"][0]["seeded"], true, "{}", out.0);
     let s = &asked[0];
+    // The seed is a second entry for the same service: the target still names
+    // the service the call changes.
+    assert_eq!(
+        s.lines().next().unwrap(),
+        "Set the baseline of service web of myapp from its current definition on nodeA",
+        "{s}"
+    );
     assert!(
         s.contains("    - cap name=SYS_NICE  [seeded from the running containers]"),
         "{s}"
     );
     assert!(s.contains("    - cap name=NET_RAW\n"), "{s}");
+}
+
+/// A change the approval cannot show whole is refused before anything is asked
+/// even where no call scope says which gate the session has (the check fails
+/// closed there, on the default session), not left to `no_session` or to an
+/// approval of a list cut short.
+#[tokio::test]
+async fn the_fit_check_runs_outside_a_call_scope() {
+    let (_d, server, _h) = compose_server_fixture();
+    let caps: Vec<Item> = (0..60)
+        .map(|n| cap(&format!("CAP_{n:03}_{}", "Y".repeat(80))))
+        .collect();
+    let principal = Principal::Operator {
+        credential: principal::OperatorCredential::Unauthenticated,
+        sub: None,
+        client_id: None,
+    };
+    let err = server
+        .approve_baseline_change(
+            &principal,
+            "homelab_compose_baseline_set",
+            "compose.baseline_set",
+            "nodeA",
+            Some("web"),
+            &[web_change(caps, vec![], false)],
+        )
+        .await
+        .expect_err("refused");
+    assert!(
+        matches!(
+            err,
+            HlError::ApprovalUnavailable {
+                reason: "too_many_items",
+                ..
+            }
+        ),
+        "{err:?}"
+    );
 }
 
 /// What the owner approved is what is applied: the change is asked of the

@@ -145,8 +145,15 @@ impl HomelabServer {
             return Ok(body(&preview, false, None));
         }
         let changes: Vec<_> = preview.changes.iter().map(|c| c.change.clone()).collect();
-        self.approve_baseline_change(&principal, tool, op, &m.node, &changes)
-            .await?;
+        self.approve_baseline_change(
+            &principal,
+            tool,
+            op,
+            &m.node,
+            change.service().map(ServiceName::as_str),
+            &changes,
+        )
+        .await?;
         let done = self
             .baseline_run(
                 &m.node,
