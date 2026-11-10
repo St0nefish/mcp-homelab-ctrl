@@ -4997,7 +4997,9 @@ mod tests {
             )
             .await
             .unwrap_err();
-            assert!(format!("{e:#}").contains("compose_service"), "{cmd}: {e:#}");
+            let msg = format!("{e:#}");
+            assert!(msg.contains("--compose-service"), "{cmd}: {msg}");
+            assert!(msg.contains("compose_service"), "{cmd}: {msg}");
         }
         assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
         assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());

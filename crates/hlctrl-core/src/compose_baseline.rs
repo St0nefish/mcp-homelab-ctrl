@@ -205,9 +205,9 @@ pub fn item_scope(
     let name = if is_project_item(item) {
         if compose_service.is_some() {
             return Err(HlError::InvalidInput {
-                message: "compose_service: a project item (a network or volume definition, \
-                          an include, a top-level key) belongs to no service; leave \
-                          compose_service out"
+                message: "compose_service (the CLI's --compose-service): a project item (a \
+                          network or volume definition, an include, a top-level key) \
+                          belongs to no service; leave compose_service out"
                     .to_string(),
             });
         }
@@ -217,7 +217,7 @@ pub fn item_scope(
     };
     name.map(|s| {
         ServiceName::parse(s).map_err(|e| HlError::InvalidInput {
-            message: format!("compose_service {s:?}: {e}"),
+            message: format!("compose_service (the CLI's --compose-service) {s:?}: {e}"),
         })
     })
     .transpose()
