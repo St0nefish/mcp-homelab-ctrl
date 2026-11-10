@@ -3531,6 +3531,19 @@ async fn baseline_change(
                 reason,
             )
             .await;
+        // The record is then copied to the history in git (best effort: a
+        // failure is `pending` here, and `hlctrl state sync-baselines`
+        // commits it).
+        body["history"] = crate::baseline_history::history_of(
+            env.cfg,
+            env.runner.as_ref(),
+            &m.node,
+            &entry.ssh_host,
+            &project,
+            &format!("hlctrl compose-baseline-{op}"),
+            reason,
+        )
+        .await;
     }
     Ok(body)
 }
@@ -4820,6 +4833,9 @@ mod tests {
         assert_eq!(c["node"], "box4");
         assert_eq!(c["reason"], "re-pin");
         assert_eq!(c["added"][0]["elevated"], true);
+        // The record is copied to the history in git; there is no state clone
+        // here, so it is pending, and the change stands.
+        assert_eq!(out["history"]["status"], "pending", "{out}");
         let sent = h.calls_of(Method::ComposeBaselineSet);
         assert_eq!(sent.len(), 1);
         assert_eq!(sent[0].params["role"], "admin");
@@ -4873,6 +4889,92 @@ mod tests {
         assert_eq!(sent[0].params.get("service"), None);
         assert_eq!(sent[1].params["service"], "db");
         assert_eq!(sent[1].params["role"], "admin");
+    }
+
+    /// Each change command copies the node's record to the history in the
+    /// CLI's own state clone, naming the command and the reason in the
+    /// commit, and reports it as `history`; a remote that refuses leaves the
+    /// change standing as `pending`.
+    #[tokio::test]
+    async fn compose_baseline_changes_commit_the_history_through_the_cli_clone() {
+        use crate::baseline_history::testing::{State, record_with, serve_record};
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            BaselineChange, BaselineItemView, ComposeLocate,
+        };
+        use hlctrl_priv::baseline::item::Item;
+        let s = State::new();
+        let record = Arc::new(std::sync::Mutex::new(record_with(&["NET_RAW"])));
+        let h = FakeHelper::new();
+        serve_record(&h, &record);
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.with_baseline_set(vec![BaselineChange {
+            project: hlctrl_priv::proto::types::ProjectName::parse("myapp").unwrap(),
+            service: Some("web".into()),
+            added: vec![BaselineItemView {
+                item: Item::Cap {
+                    name: "NET_RAW".into(),
+                },
+                elevated: false,
+            }],
+            removed: vec![],
+            repinned: false,
+        }]);
+        h.with_baseline_add();
+        let inv = inventory();
+        let cfg = s.cfg();
+        let env = Env {
+            inv: &inv,
+            cfg: &cfg,
+            runner: Arc::new(h.clone()),
+            op_resolver: None,
+            infra_issues: None,
+            infra_missing: Vec::new(),
+        };
+
+        let out = execute(
+            parse(&["compose-baseline-set", "web", "--reason", "re-pin"]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["history"]["status"], "committed", "{out}");
+        let text = s.remote_file("baseline/box4/myapp.json").expect("in git");
+        assert!(text.contains("NET_RAW"), "{text}");
+        let msg = s.last_message();
+        assert!(
+            msg.starts_with("baseline(box4/myapp): record created"),
+            "{msg}"
+        );
+        assert!(
+            msg.contains("reason: re-pin\ntool: hlctrl compose-baseline-set\n"),
+            "{msg}"
+        );
+
+        // A refused push: the change stands, the history is pending.
+        *record.lock().unwrap() = record_with(&["NET_RAW", "SYS_NICE"]);
+        s.refuse_pushes();
+        let out = execute(
+            parse(&[
+                "compose-baseline-add",
+                "web",
+                "--item",
+                r#"{"kind":"cap","name":"SYS_NICE"}"#,
+            ]),
+            &env,
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changed"], true, "{out}");
+        assert_eq!(out["history"]["status"], "pending", "{out}");
+        assert_eq!(h.calls_of(Method::ComposeBaselineAdd).len(), 1);
+        assert!(
+            !s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("SYS_NICE")
+        );
     }
 
     /// A malformed item or service name is refused before the helper is

@@ -12,6 +12,7 @@
 //! node policy, changelog) is cloned/refreshed before every command; see
 //! `hlctrl state` and `hlctrl_core::state`.
 
+mod baseline_history;
 mod compose_ops;
 mod dataset_destroy;
 mod lifecycle_cmds;
@@ -554,6 +555,21 @@ enum StateCmd {
     Sync,
     /// Print the path of the state clone.
     Path,
+    /// Copy every project's baseline record from its node to the baseline
+    /// history in the state repo (`baseline/<node>/<project>.json`), where git
+    /// differs: the catch-up for changes a push could not carry, and the first
+    /// run after an upgrade. Removes the file of a project whose node reports
+    /// no record. A node that cannot be reached is skipped; the exit status is
+    /// 1 when a node was skipped or a project could not be committed.
+    #[command(name = "sync-baselines")]
+    SyncBaselines {
+        /// Act on only this enabled node.
+        #[arg(long, conflicts_with = "all_nodes")]
+        node: Option<String>,
+        /// Act on every enabled node (the default when `--node` is absent).
+        #[arg(long)]
+        all_nodes: bool,
+    },
 }
 
 #[derive(Debug, Subcommand)]
@@ -708,8 +724,11 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
     // `state` manages the clone itself; every other command first makes sure
     // it exists and is reasonably current.
-    if let Cmd::State { subcommand } = &cli.command {
+    if let Cmd::State { subcommand } = &cli.command
+        && !matches!(subcommand, StateCmd::SyncBaselines { .. })
+    {
         match subcommand {
+            StateCmd::SyncBaselines { .. } => {}
             StateCmd::Path => println!("{}", cfg.state_root.display()),
             StateCmd::Sync => {
                 let outcome = hlctrl_core::state::sync(&cfg, true)
@@ -1090,6 +1109,22 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             }
         }
 
+        // `sync-baselines` reads the nodes: it needs the inventory and the
+        // runner, so it runs here.
+        Cmd::State {
+            subcommand: StateCmd::SyncBaselines { node, all_nodes: _ },
+        } => {
+            let nodes: Vec<String> = node.into_iter().collect();
+            let report = baseline_history::sync_baselines(&cfg, &inv, &runner, &nodes).await?;
+            match out {
+                OutputFormat::Json => emit(out, &report),
+                OutputFormat::Table => print!("{}", baseline_history::render_reconciled(&report)),
+            }
+            if baseline_history::incomplete(&report) {
+                process::exit(1);
+            }
+        }
+
         // Handled before the inventory loads, above.
         Cmd::State { .. } | Cmd::Usage { .. } => {}
 
@@ -1285,8 +1320,17 @@ fn check_report(
 /// succeeded ([`log_compose_runs`]), after the run, whatever the output mode.
 /// A failed entry is a warning on stderr only (stdout may be NDJSON) and never
 /// changes the exit status.
+///
+/// An admin `up` or `rebuild` may have changed a project's baseline record (the
+/// run records the render it ran), so each project it deployed is then copied to
+/// the baseline history in git ([`baseline_history::history_of`], which diffs
+/// against git: nothing is committed when the record did not change). A
+/// history that could not be committed is a warning on stderr as well, and
+/// `hlctrl state sync-baselines` commits it later.
 async fn record_compose_runs(
     cfg: &Config,
+    inv: &Inventory,
+    runner: &dyn SshRunner,
     op: ComposeOp,
     results: &[hlctrl_compose::event::ComposeResult],
     reason: Option<&str>,
@@ -1297,6 +1341,38 @@ async fn record_compose_runs(
     for (key, outcome) in log_compose_runs(cfg, &git, &guard, op, results, reason, mode).await {
         if let Some(error) = outcome.get("error") {
             eprintln!("warning: changelog entry for {key} not written: {error}");
+        }
+    }
+    if !matches!(op, ComposeOp::Up | ComposeOp::Rebuild) {
+        return;
+    }
+    let tool = format!("hlctrl compose {}", op_name(op));
+    for result in results.iter().filter(|r| r.success) {
+        let (Some(entry), Ok(project)) = (
+            inv.get(&result.node),
+            hlctrl_priv::proto::types::ProjectName::parse(&result.project),
+        ) else {
+            continue;
+        };
+        let history = baseline_history::history_of(
+            cfg,
+            runner,
+            &result.node,
+            &entry.ssh_host,
+            &project,
+            &tool,
+            reason,
+        )
+        .await;
+        if history.get("status").and_then(|s| s.as_str()) == Some("pending") {
+            eprintln!(
+                "warning: {}",
+                escape_line(&format!(
+                    "{} {}",
+                    result.key,
+                    baseline_history::history_line(&history)
+                ))
+            );
         }
     }
 }
@@ -1590,7 +1666,16 @@ async fn run_compose_cmd(
             }
         }
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
         let any_failed = sched_results.iter().any(|r| !r.success) || tui_failed;
         if any_failed {
             process::exit(1);
@@ -1612,7 +1697,16 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
         let any_failed = sched_results.iter().any(|r| !r.success);
         if any_failed {
             process::exit(1);
@@ -1634,7 +1728,16 @@ async fn run_compose_cmd(
             drain_future
         );
 
-        record_compose_runs(cfg, op, &sched_results, reason, mode).await;
+        record_compose_runs(
+            cfg,
+            inv,
+            runner_dyn.as_ref(),
+            op,
+            &sched_results,
+            reason,
+            mode,
+        )
+        .await;
 
         // Print a short summary.
         let failed: Vec<&hlctrl_compose::event::ComposeResult> =
@@ -2084,6 +2187,9 @@ fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[se
         if c.get("repinned").and_then(|r| r.as_bool()).unwrap_or(false) {
             out.push_str("  (the definition tenants' elevated items are held to moved)\n");
         }
+    }
+    if let Some(h) = v.get("history") {
+        let _ = writeln!(out, "{}", baseline_history::history_line(h));
     }
 }
 
@@ -2618,6 +2724,24 @@ mod tests {
         assert!(!format_table_value(&v).contains('\u{1b}'));
         let none = serde_json::json!({"node": "box4", "project": "myapp", "created": false,
             "changed": false, "changes": []});
+        let with_history = |h: serde_json::Value| {
+            let mut v = v.clone();
+            v["history"] = h;
+            format_table_value_raw(&v)
+        };
+        assert!(
+            with_history(
+                serde_json::json!({"status": "committed", "path": "baseline/box4/myapp.json"})
+            )
+            .ends_with("history: committed to baseline/box4/myapp.json\n")
+        );
+        let pending = with_history(
+            serde_json::json!({"status": "pending", "kind": "unreachable", "reason": "git down"}),
+        );
+        assert!(
+            pending.contains("history: PENDING (unreachable): git down;"),
+            "{pending}"
+        );
         assert!(format_table_value_raw(&none).contains("baseline unchanged"));
     }
 
@@ -4072,6 +4196,112 @@ mod tests {
             "containers": [],
         }))
         .expect("a ComposeResult")
+    }
+
+    /// An admin `up` or `rebuild` copies each project it deployed to the
+    /// baseline history in the CLI's clone (the commit names the command and
+    /// the reason); other verbs and failed runs write none; a refused push is
+    /// a warning, not a failure.
+    #[tokio::test]
+    async fn compose_up_and_rebuild_copy_the_baseline_to_the_history() {
+        use crate::baseline_history::testing::{State, record_with, serve_record};
+        let s = State::new();
+        let cfg = s.cfg();
+        let inv = Inventory::from_str(
+            "nodes:\n  box4:\n    ssh_host: box4-host\n    ssh_user: admin\n    \
+             docker_root: /srv/apps\n    enabled: true\n",
+        )
+        .unwrap();
+        let h = hlctrl_core::priv_client::testing::FakeHelper::new();
+        let record = Arc::new(std::sync::Mutex::new(record_with(&["NET_RAW"])));
+        serve_record(&h, &record);
+        let results = [
+            compose_result("box4", "myapp", true),
+            compose_result("box4", "broken", false),
+        ];
+
+        for op in [ComposeOp::Pull, ComposeOp::Restart] {
+            record_compose_runs(&cfg, &inv, &h, op, &results, Some("x"), EntryMode::Suppress).await;
+        }
+        assert!(
+            s.remote_file("baseline/box4/myapp.json").is_none(),
+            "only up and rebuild"
+        );
+
+        record_compose_runs(
+            &cfg,
+            &inv,
+            &h,
+            ComposeOp::Up,
+            &results,
+            Some("deploy"),
+            EntryMode::Suppress,
+        )
+        .await;
+        assert!(
+            s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("NET_RAW")
+        );
+        assert!(
+            s.remote_file("baseline/box4/broken.json").is_none(),
+            "a failed run writes none"
+        );
+        let msg = s.last_message();
+        assert!(
+            msg.contains("reason: deploy\ntool: hlctrl compose up\n"),
+            "{msg}"
+        );
+
+        // The record changed under a rebuild; the remote refuses: no panic,
+        // nothing committed.
+        *record.lock().unwrap() = record_with(&["NET_RAW", "SYS_NICE"]);
+        s.refuse_pushes();
+        record_compose_runs(
+            &cfg,
+            &inv,
+            &h,
+            ComposeOp::Rebuild,
+            &results,
+            None,
+            EntryMode::Suppress,
+        )
+        .await;
+        assert!(
+            !s.remote_file("baseline/box4/myapp.json")
+                .unwrap()
+                .contains("SYS_NICE")
+        );
+    }
+
+    /// `state sync-baselines` takes `--node` or `--all-nodes`, not both, and
+    /// is not refused for want of a clone: it needs the inventory.
+    #[test]
+    fn state_sync_baselines_parses_its_targets() {
+        for args in [
+            &["hlctrl", "state", "sync-baselines"][..],
+            &["hlctrl", "state", "sync-baselines", "--all-nodes"],
+            &["hlctrl", "state", "sync-baselines", "--node", "box4"],
+        ] {
+            let cli = Cli::try_parse_from(args).expect("parses");
+            assert!(matches!(
+                cli.command,
+                Cmd::State {
+                    subcommand: StateCmd::SyncBaselines { .. }
+                }
+            ));
+        }
+        assert!(
+            Cli::try_parse_from([
+                "hlctrl",
+                "state",
+                "sync-baselines",
+                "--node",
+                "a",
+                "--all-nodes"
+            ])
+            .is_err()
+        );
     }
 
     #[tokio::test]
