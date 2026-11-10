@@ -8,6 +8,7 @@
 #   - Docker Engine + compose plugin
 #   - ZFS (zfsutils-linux) -- triggers DKMS kernel module compile
 #   - btrfs userspace tools (btrfs-progs)
+#   - NFS server (nfs-kernel-server) and sanoid, for the helper suite's share and sanoid cases
 #   - deployer user (docker group, passwordless sudo, pre-seeded .ssh dir)
 #   - Pre-pulled test container images
 #   - Dual-NIC netplan config (eth-internal + eth-lan, MAC-based)
@@ -48,7 +49,8 @@ apt-get install -y \
   rsync \
   git \
   python3 \
-  nfs-kernel-server
+  nfs-kernel-server \
+  sanoid
 
 echo "==> Creating deployer user..."
 # This is the user all tests SSH in as.

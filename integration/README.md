@@ -64,7 +64,7 @@ integration/
       meta-data
       user-data
     scripts/
-      provision.sh        Installs Docker + ZFS + btrfs + NFS server + deployer user + pre-pulled images
+      provision.sh        Installs Docker + ZFS + btrfs + NFS server + sanoid + deployer user + pre-pulled images
       cleanup.sh          Minimises image size (apt cache, logs, Docker credentials)
   cloud-init/             Per-run cloud-init (generates testpool, btrfs, SSH keys)
     user-data.yaml.j2     Template (variables: {{ ssh_public_key }}, {{ extra_ssh_key }})
@@ -89,7 +89,7 @@ integration/
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
-| sanoid | `guest-setup.sh` installs the Ubuntu package when the image lacks it, and writes `/etc/sanoid/sanoid.conf` (a template and a recursive section for `testpool/hl/files`) only when the package ships none; the policy has `sanoid: {config: /etc/sanoid/sanoid.conf}`. The Ubuntu package installs its defaults at `/usr/share/sanoid/sanoid.defaults.conf`, not in `/etc/sanoid`, so the setup copies it to `/etc/sanoid/sanoid.defaults.conf` (root, `0644`) when `/etc/sanoid` has none, as managed nodes have it. It never changes the ownership or mode of an existing file, or of `/etc/sanoid`: the helper refuses a defaults file that is group- or other-writable (or not root's), and `helper_sanoid_get_set_remove_and_refusal` then fails on the `sanoid.get` note instead of the setup hiding it |
+| sanoid | from the base image; `guest-setup.sh` installs the Ubuntu package (three attempts) when an older image lacks it, and fails the provisioning when that does not succeed. It writes `/etc/sanoid/sanoid.conf` (a template and a recursive section for `testpool/hl/files`) only when the package ships none; the policy has `sanoid: {config: /etc/sanoid/sanoid.conf}`. The Ubuntu package installs its defaults at `/usr/share/sanoid/sanoid.defaults.conf`, not in `/etc/sanoid`, so the setup copies it to `/etc/sanoid/sanoid.defaults.conf` (root, `0644`) when `/etc/sanoid` has none, as managed nodes have it. It never changes the ownership or mode of an existing file, or of `/etc/sanoid`: the helper refuses a defaults file that is group- or other-writable (or not root's), and `helper_sanoid_get_set_remove_and_refusal` then fails on the `sanoid.get` note instead of the setup hiding it |
 
 ---
 

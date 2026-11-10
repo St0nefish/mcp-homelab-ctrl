@@ -655,7 +655,8 @@ labeled; concurrency `pr-<n>`), three jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
-  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`), the script tests
+  no suppressions), `shellcheck -x .gitea/scripts` (and `packaging/ansible/hlctrl-priv/files`; the
+  release binary pinned in `install-shellcheck.sh` by version and tarball sha256), the script tests
   (`.gitea/scripts/tests/*-test.sh`), the Rust-version pin check
   the workspace version rules (`check-workspace-version.sh`), the RustSec advisory check
   (`check-advisories.sh`: cargo-deny pinned in `install-cargo-deny.sh` by version and

@@ -498,13 +498,25 @@ if ! command -v exportfs >/dev/null 2>&1; then
 fi
 
 # ---------------------------------------------------------------------------
-# sanoid, for the sanoid.* ops (optional: the base image may lack it)
+# sanoid, for the sanoid.* ops (required)
 # ---------------------------------------------------------------------------
+# The base image carries sanoid (packer/scripts/provision.sh). An image built before it did
+# gets the Ubuntu package here, with retries; when that fails too, provisioning fails: a
+# guest without sanoid cannot run the sanoid case, and must not get as far as the suite.
 if ! command -v sanoid >/dev/null 2>&1; then
-  step "sanoid (not in the base image; installing)"
-  if ! timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
-      DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
-    echo "WARNING: sanoid could not be installed; the sanoid case will fail" >&2
+  step "sanoid (not in this older base image; installing)"
+  for attempt in 1 2 3; do
+    if timeout 300 bash -c 'DEBIAN_FRONTEND=noninteractive apt-get -qq update &&
+        DEBIAN_FRONTEND=noninteractive apt-get -qq install -y sanoid' >/dev/null; then
+      break
+    fi
+    echo "sanoid install attempt ${attempt}/3 failed" >&2
+    if [[ "${attempt}" -lt 3 ]]; then sleep $((attempt * 15)); fi
+  done
+  if ! command -v sanoid >/dev/null 2>&1; then
+    echo "ERROR: sanoid is not in the base image and could not be installed from the archive;" >&2
+    echo "       rebuild the VM base image (integration/packer/scripts/provision.sh installs it)" >&2
+    exit 1
   fi
 fi
 # The policy's sanoid.config. The package may ship no sanoid.conf: then a minimal one

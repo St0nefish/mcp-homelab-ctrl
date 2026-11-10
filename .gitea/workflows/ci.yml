@@ -116,16 +116,18 @@ jobs:
       - name: Workspace version rules
         run: .gitea/scripts/check-workspace-version.sh HEAD
 
+      # The runner's image is not built here, so shellcheck is the pinned, checksum-verified
+      # release binary (install-shellcheck.sh), put first on PATH for this step and for
+      # actionlint's. Never the distribution archive: a mirror outage would fail the lint.
       - name: Shellcheck scripts
         shell: bash
         run: |
+          set -euo pipefail
           shopt -s nullglob
-          if ! command -v shellcheck >/dev/null; then
-            SUDO=""
-            if [ "$(id -u)" -ne 0 ]; then SUDO=sudo; fi
-            $SUDO apt-get update -qq
-            $SUDO apt-get install -y -qq shellcheck
-          fi
+          bin=$(mktemp -d "${RUNNER_TEMP}/shellcheck.XXXXXX")
+          .gitea/scripts/install-shellcheck.sh "${bin}" >/dev/null
+          echo "${bin}" >> "$GITHUB_PATH"
+          export PATH="${bin}:${PATH}"
           shellcheck --version
           shellcheck -x .gitea/scripts/*.sh .gitea/scripts/lib/*.sh .gitea/scripts/tests/*.sh \
             packaging/ansible/hlctrl-priv/files/*.sh docker/mcp/*.sh
@@ -141,8 +143,8 @@ jobs:
             echo "::endgroup::"
           done
 
-      # Pinned and checksum-verified; after the shellcheck install, since actionlint runs
-      # shellcheck over every `run:` script.
+      # Pinned and checksum-verified; after the shellcheck step, since actionlint runs the
+      # shellcheck that step put on PATH over every `run:` script.
       - name: Actionlint workflows
         shell: bash
         env:
