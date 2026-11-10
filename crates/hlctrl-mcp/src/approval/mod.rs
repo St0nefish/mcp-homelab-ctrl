@@ -1486,7 +1486,7 @@ impl crate::HomelabServer {
     /// What an approval covers is what its summary showed: the items it
     /// cannot show in full are not approved, and a change that would add one
     /// of them is refused (`approval_unavailable`, `too_many_items`) before
-    /// anything is written.
+    /// the owner is asked and before anything is written.
     pub(crate) async fn approve_baseline_change(
         &self,
         principal: &Principal,
@@ -1538,30 +1538,51 @@ impl crate::HomelabServer {
                 omitted: 0,
             });
         }
-        self.require_approval(
-            principal,
-            ApprovalRequest {
-                tool: tool.to_string(),
-                op: op.to_string(),
-                target_label: "Target",
-                target,
-                reasons,
-            },
-        )
-        .await?;
-        let shown = approved_items(added.clone()).len();
-        if shown != added.len() {
-            return Err(HlError::ApprovalUnavailable {
-                reason: "too_many_items",
-                message: format!(
-                    "this change adds {} baseline items and one approval could show only {shown}                      of them; nothing ran. Add the items in smaller steps with \
-                     homelab_compose_baseline_add, so each approval shows every item",
-                    added.len()
-                ),
-                config: None,
-            });
+        let request = ApprovalRequest {
+            tool: tool.to_string(),
+            op: op.to_string(),
+            target_label: "Target",
+            target,
+            reasons,
+        };
+        // Refused before the owner is asked: an approval covers what its
+        // summary showed, and a request that leaves items out of it (the same
+        // fit the gate applies) approves them blind. With the gate `none`
+        // nothing is shown to anyone and every item is covered.
+        let cfg = self.policy.current();
+        let asked = CALL
+            .try_with(|c| gate::select_for(principal, &c.view, &cfg.approval().gate).kind)
+            .is_ok_and(|kind| kind != GateKind::None);
+        if asked {
+            let mut probe = request.clone();
+            // The gate adds the tool's `always` reason: fit with it present.
+            probe.reasons.insert(0, Reason::AlwaysTool);
+            if summary::fit(&mut probe).is_ok() {
+                let omitted: usize = probe
+                    .reasons
+                    .iter()
+                    .map(|r| match r {
+                        Reason::NewItems { omitted, .. } => *omitted,
+                        _ => 0,
+                    })
+                    .sum();
+                if omitted > 0 {
+                    let shown = added.len() - omitted;
+                    return Err(HlError::ApprovalUnavailable {
+                        reason: "too_many_items",
+                        message: format!(
+                            "this change adds {} baseline items and one approval can show \
+                             only {shown} of them; nothing ran. Add the items in smaller \
+                             steps with homelab_compose_baseline_add, so each approval shows \
+                             every item",
+                            added.len()
+                        ),
+                        config: None,
+                    });
+                }
+            }
         }
-        Ok(())
+        self.require_approval(principal, request).await
     }
 
     /// An `expired` row for each held call the store swept.

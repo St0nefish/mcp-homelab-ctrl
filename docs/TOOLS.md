@@ -4147,15 +4147,16 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   project item), `item` (`add` and `remove`: the item object exactly as
   `homelab_compose_baseline` reports it, e.g. `{"kind": "cap", "name":
   "SYS_ADMIN"}`; a member its kind does not take is `invalid_input`, not
-  dropped; a project item takes no `compose_service`), `node?`, `reason?`.
+  dropped; a project item takes no `compose_service`, and one given with it is
+  `invalid_input`; the CLI refuses it alike), `node?`, `reason?`.
 - **Flow.** The helper op is first asked with `dry_run` for the changes it
   would make. A change that would change nothing answers `changed: false` and
   asks nothing. Otherwise the operator is asked **once**, and the summary
   lists the items that would join the baseline (grouped per service, elevated
   ones marked) and those that would leave it (and that the definition pin
   moves); a change that adds more items than one summary shows is refused
-  before anything is written (`approval_unavailable`, `too_many_items`: add
-  them in smaller steps). Declined or cancelled, nothing is written
+  before the owner is asked, and nothing is written (`approval_unavailable`,
+  `too_many_items`: add them in smaller steps). Declined or cancelled, nothing is written
   (`approval_declined`). Approved, the op runs and its changes are returned.
   A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
   `<project>/<service>`) is written when `reason` is given.

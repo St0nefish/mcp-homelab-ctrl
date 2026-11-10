@@ -13,7 +13,7 @@
 //!   what the server sends once its human approved new items, so the runs
 //!   that follow do not ask again.
 
-use hlctrl_priv::baseline::item::Item;
+use hlctrl_priv::baseline::item::{Item, is_project_item};
 use hlctrl_priv::proto::docker_ops::{
     BASELINE_ADD_ITEMS_MAX, BaselineAddItem, BaselineAddResult, BaselineChange, BaselineParams,
     BaselineView, ComposeBaseline, RenderItem,
@@ -179,6 +179,42 @@ pub fn parse_item(v: &Value) -> Result<Item> {
     Ok(item)
 }
 
+/// The compose service an item is under, for `homelab_compose_baseline_add`
+/// and `_remove` and their CLI twins: none for a project item (network or
+/// volume definition, include, top-level key), else `compose_service` or, when
+/// it is not given, `locator` (the service name the call locates the project
+/// by). Both edges call this, so both refuse alike.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a project item with a `compose_service` (it
+/// belongs to no service), or a service name that is not one.
+pub fn item_scope(
+    locator: &str,
+    compose_service: Option<&str>,
+    item: &Item,
+) -> Result<Option<ServiceName>> {
+    let name = if is_project_item(item) {
+        if compose_service.is_some() {
+            return Err(HlError::InvalidInput {
+                message: "compose_service: a project item (a network or volume definition, \
+                          an include, a top-level key) belongs to no service; leave \
+                          compose_service out"
+                    .to_string(),
+            });
+        }
+        None
+    } else {
+        Some(compose_service.unwrap_or(locator))
+    };
+    name.map(|s| {
+        ServiceName::parse(s).map_err(|e| HlError::InvalidInput {
+            message: format!("compose_service {s:?}: {e}"),
+        })
+    })
+    .transpose()
+}
+
 /// [`parse_item`] of JSON text.
 ///
 /// # Errors
@@ -305,6 +341,37 @@ mod tests {
             rule: "network:external".into(),
             status: ItemStatus::New,
         }
+    }
+
+    /// The compose service of an item: a service item's is `compose_service`
+    /// or the locator, a project item has none and refuses one given.
+    #[test]
+    fn item_scope_is_the_services_for_a_service_item_and_none_for_a_project_item() {
+        let cap = Item::Cap {
+            name: "NET_RAW".into(),
+        };
+        let network = Item::Include {
+            path: "/srv/x.yml".into(),
+        };
+        let name = |s: Option<ServiceName>| s.map(|s| s.as_str().to_string());
+        assert_eq!(
+            name(item_scope("myapp", None, &cap).unwrap()).as_deref(),
+            Some("myapp")
+        );
+        assert_eq!(
+            name(item_scope("myapp", Some("web"), &cap).unwrap()).as_deref(),
+            Some("web")
+        );
+        assert_eq!(item_scope("myapp", None, &network).unwrap(), None);
+        let e = item_scope("myapp", Some("web"), &network).unwrap_err();
+        assert!(
+            matches!(&e, HlError::InvalidInput { message } if message.contains("compose_service")),
+            "{e}"
+        );
+        assert!(matches!(
+            item_scope("myapp", Some("bad name!"), &cap),
+            Err(HlError::InvalidInput { .. })
+        ));
     }
 
     /// `compose.baseline` is asked for the project with the caller's role,

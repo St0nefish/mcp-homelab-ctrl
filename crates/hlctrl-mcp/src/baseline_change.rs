@@ -22,7 +22,7 @@
 
 use hlctrl_core::HlError;
 use hlctrl_core::compose_baseline::{self, BaselineChanged, ChangeTarget};
-use hlctrl_priv::baseline::item::{Item, is_project_item};
+use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::ServiceName;
 use serde_json::{Value, json};
@@ -78,31 +78,21 @@ pub(crate) struct Call<'a> {
 
 /// The compose service and item of an add or a remove, from the tool's
 /// arguments: the item as `homelab_compose_baseline` reports it, and the
-/// service its entry is under. A project item has none; a service item's
-/// defaults to `locator`.
+/// service its entry is under ([`compose_baseline::item_scope`], which the
+/// CLI calls too).
 ///
 /// # Errors
 ///
 /// [`HlError::InvalidInput`] for an item that is not exactly one of the
-/// baseline's, or a service name that is not one.
+/// baseline's, a service name that is not one, or a `compose_service` given
+/// with a project item.
 pub(crate) fn parse_scope(
     locator: &str,
     compose_service: Option<&str>,
     item: &Value,
 ) -> Result<(Option<ServiceName>, Item), HlError> {
     let item = compose_baseline::parse_item(item)?;
-    let name = if is_project_item(&item) {
-        compose_service
-    } else {
-        Some(compose_service.unwrap_or(locator))
-    };
-    let service = name
-        .map(|s| {
-            ServiceName::parse(s).map_err(|e| HlError::InvalidInput {
-                message: format!("compose_service {s:?}: {e}"),
-            })
-        })
-        .transpose()?;
+    let service = compose_baseline::item_scope(locator, compose_service, &item)?;
     Ok((service, item))
 }
 

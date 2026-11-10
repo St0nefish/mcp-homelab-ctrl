@@ -110,6 +110,31 @@ async fn set_previews_asks_once_and_reports_the_changes() {
     );
 }
 
+/// A change adding more items than one approval can show is refused before
+/// the owner is asked (not after he approved a list cut short), runs nothing,
+/// and says so in one line without a run of spaces.
+#[tokio::test]
+async fn a_change_the_approval_cannot_show_whole_is_refused_before_it_asks() {
+    let (_d, server, h) = compose_server_fixture();
+    let caps: Vec<Item> = (0..60)
+        .map(|n| cap(&format!("CAP_{n:03}_{}", "Y".repeat(80))))
+        .collect();
+    h.with_baseline_set(vec![web_change(caps, vec![], false)]);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[Answer::Approved],
+        server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert_eq!(out.0["error"], "approval_unavailable", "{}", out.0);
+    assert_eq!(out.0["reason"], "too_many_items", "{}", out.0);
+    assert!(asked.is_empty(), "the owner was asked: {asked:?}");
+    let msg = out.0["message"].as_str().unwrap();
+    assert!(!msg.contains("  "), "{msg:?}");
+    assert!(msg.contains("nothing ran"), "{msg}");
+    assert_eq!(calls(&h, Method::ComposeBaselineSet, false), 0, "applied");
+}
+
 /// A decline runs nothing: the helper saw the preview and never the change,
 /// and nothing is logged.
 #[tokio::test]
@@ -283,6 +308,43 @@ async fn a_malformed_item_is_refused_before_anything_is_sent() {
     )
     .await;
     assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+    assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+}
+
+/// A project item (a network definition) takes no `compose_service`: both
+/// `add` and `remove` refuse the combination before the helper hears of it,
+/// and name the argument.
+#[tokio::test]
+async fn a_project_item_with_a_compose_service_is_refused() {
+    let (_d, server, h) = compose_server_fixture();
+    h.with_baseline_add();
+    h.with_baseline_remove();
+    let item = json!({"kind": "include", "path": "/srv/x.yml"});
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_add",
+        &[Answer::Approved],
+        server.homelab_compose_baseline_add(args(json!({
+            "service": "web", "compose_service": "web", "item": item}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    assert!(
+        out.0["message"]
+            .as_str()
+            .unwrap()
+            .contains("compose_service")
+    );
+    assert!(asked.is_empty());
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[Answer::Approved],
+        server.homelab_compose_baseline_remove(args(json!({
+            "service": "web", "compose_service": "web", "item": item}))),
+    )
+    .await;
+    assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
+    assert!(asked.is_empty());
     assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
     assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
 }

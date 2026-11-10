@@ -1983,7 +1983,11 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
 
         FileTreeCmd::ComposeBaselineAdd(BaselineItemArgs { scope, item }) => {
             let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
-            let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
+            let svc = hlctrl_core::compose_baseline::item_scope(
+                &scope.service,
+                scope.compose_service.as_deref(),
+                &item,
+            )?;
             baseline_change(
                 env,
                 &scope.service,
@@ -1996,7 +2000,11 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
 
         FileTreeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
             let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
-            let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
+            let svc = hlctrl_core::compose_baseline::item_scope(
+                &scope.service,
+                scope.compose_service.as_deref(),
+                &item,
+            )?;
             baseline_change(
                 env,
                 &scope.service,
@@ -3519,27 +3527,6 @@ enum BaselineChangeCmd {
     Remove(Option<ServiceName>, hlctrl_priv::baseline::item::Item),
 }
 
-/// The compose service an item is under, as the MCP tools read it
-/// ([`hlctrl_core::compose_baseline`]): none for a project item, else
-/// `compose_service` or the locator `service`.
-fn baseline_scope(
-    service: &str,
-    compose_service: Option<&str>,
-    item: &hlctrl_priv::baseline::item::Item,
-) -> std::result::Result<Option<ServiceName>, HlError> {
-    let name = if hlctrl_priv::baseline::item::is_project_item(item) {
-        compose_service
-    } else {
-        Some(compose_service.unwrap_or(service))
-    };
-    name.map(|n| {
-        ServiceName::parse(n).map_err(|e| HlError::InvalidInput {
-            message: format!("compose service {n:?}: {e}"),
-        })
-    })
-    .transpose()
-}
-
 /// `compose-baseline-set`, `-add` and `-remove`: locate the project, make the
 /// admin's change through the same `hlctrl_core::compose_baseline` functions
 /// as the MCP tools (the CLI asks nothing; the owner is at the terminal), and
@@ -4984,6 +4971,35 @@ mod tests {
         assert_eq!(sent[0].params.get("service"), None);
         assert_eq!(sent[1].params["service"], "db");
         assert_eq!(sent[1].params["role"], "admin");
+    }
+
+    /// A project item takes no `--compose-service`: `add` and `remove` refuse
+    /// it as the MCP tools do, before the helper is called.
+    #[tokio::test]
+    async fn compose_baseline_refuses_a_compose_service_for_a_project_item() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.with_baseline_add();
+        h.with_baseline_remove();
+        for cmd in ["compose-baseline-add", "compose-baseline-remove"] {
+            let e = run_cmd(
+                &h,
+                &[
+                    cmd,
+                    "web",
+                    "--compose-service",
+                    "web",
+                    "--item",
+                    r#"{"kind":"include","path":"/srv/x.yml"}"#,
+                ],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(format!("{e:#}").contains("compose_service"), "{cmd}: {e:#}");
+        }
+        assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+        assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
     }
 
     /// Each change command copies the node's record to the history in the
