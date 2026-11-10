@@ -1449,13 +1449,14 @@ later Strict one:
    (`project_local`). The docker socket mounted by a socket proxy is the
    elevated `socket_proxy` item (root on the host at either tier):
    `socket_proxy_not_allowed` for the read tier,
-   `socket_proxy_write_not_allowed` for the write tier; any other path is
+   `socket_proxy_write_not_allowed` for the write tier (no allowance field
+   admits it: only the baseline does); any other path is
    `not_allowed`.
 7. **Tenant allowance.** For a tenant the decider admits an out-of-scope
    path by its allowance: `binds` (the source and everything beneath it, as
    written, by its real path or by the entry's own real path; mode `ro` or
    `rw`, `rw` subsuming `ro`), `bind_classes` (below), `devices` (a device
-   node by path), `socket_proxy: write`. The host-path secret checks
+   node by path). The host-path secret checks
    (`floor:secret_dir`, `floor:scan_limit`, `floor:project_dir`,
    `writable_contains_mount`) are never lifted by the item alone (only
    `secret_mounts` gets past them); `floor:docker_system` is lifted only by
@@ -1587,9 +1588,12 @@ tenant they are named in the allowance rather than path by path:
   method>` flag with a value, no replaced `entrypoint`, a `command` of flags
   only); undetermined is `write`. The tier is what the definition asks for,
   not something the helper vouches the image honours, so both tiers are
-  elevated: a tenant needs `socket_proxy: read` (or `write`) for a read-tier
-  proxy, `socket_proxy: write` for a write-tier one, or the baseline; an
-  admin is admitted. Every other service mounting the socket is judged by
+  elevated: a tenant has it only from a baseline that holds the item under
+  the service's recorded definition (no allowance field admits the docker
+  socket, root on the node: the baseline is definition-pinned, an allowance
+  has no pin); an admin is admitted, and asked once as for any elevated
+  item. The tier is reported and tells the read item from the write one in
+  the baseline; it admits nothing. Every other service mounting the socket is judged by
   rule 6 like any path (`not_allowed`, admitted to a tenant by `binds`).
   No verb pulls an image or rewrites one: every run names the project's own
   files.

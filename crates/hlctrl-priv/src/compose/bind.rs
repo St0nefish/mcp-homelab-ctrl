@@ -109,8 +109,10 @@
 //!    baseline or the allowance: `binds`
 //!    (the source and beneath it, `rw` subsuming `ro`), `bind_classes`
 //!    ([`crate::policy::classes`]: `gpu` admits devices only, the others
-//!    non-device read-only mounts), `devices`, `socket_proxy` (`read` admits
-//!    a read-tier proxy, `write` either). An
+//!    non-device read-only mounts), `devices`. The docker socket of a
+//!    socket proxy is the exception: no allowance field admits it (not a
+//!    `binds` entry on it), only a baseline that holds it under the service's
+//!    recorded definition. An
 //!    entry covers a path as written, by the path's real path, or by the
 //!    entry's own real path (`/var/run/docker.sock` covers
 //!    `/run/docker.sock`).

@@ -320,7 +320,7 @@ mod tests {
     fn the_shorthand_becomes_one_entry_per_rule() {
         let wire = serde_json::to_value(allowance_from(&json!({
             "all": {"privileged": true},
-            "services": {"web": {"socket_proxy": "write"}},
+            "services": {"web": {"oom": true}},
             "exec_privileged": true,
         })))
         .unwrap();
@@ -329,7 +329,7 @@ mod tests {
             json!({
                 "entries": [
                     {"fields": {"privileged": true}},
-                    {"services": ["web"], "fields": {"socket_proxy": "write"}},
+                    {"services": ["web"], "fields": {"oom": true}},
                 ],
                 "exec_privileged": true,
             })

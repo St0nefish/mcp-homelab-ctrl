@@ -38,10 +38,11 @@
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 8.** The new controller speaks helper protocol 8 (0.3.32 speaks 4; the
-  unreleased 1.0.0 work spoke 6 and 7, the image-pin removal took fields off the wire, and the
+- **Helper protocol 9.** The new controller speaks helper protocol 9 (0.3.32 speaks 4; the
+  unreleased 1.0.0 work spoke 6, 7 and 8, the image-pin removal took fields off the wire, the
   baseline ceiling removed the `tenant_narrow` origin and added the `compose.baseline_set` and
-  `compose.baseline_remove` ops).
+  `compose.baseline_remove` ops, and the removal of the allowance `socket_proxy` field took
+  that field off the role).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
@@ -236,8 +237,9 @@ longer, so update them soon after the canary checks pass:
     privileged container: it needs `exec_privileged: true` (3.5);
   - each project a grant runs that uses something outside the project (external or other
     project's networks and volumes, host binds, devices, capabilities, host namespaces,
-    off-node logging drivers, annotations, OOM settings, a socket proxy): the allowance it
-    may need (3.4, 3.5).
+    off-node logging drivers, annotations, OOM settings): the allowance it may need (3.4,
+    3.5). A socket proxy needs no allowance (there is no field for it): it needs an admin
+    baseline for the project (3.5, 3.6).
   Nothing can be applied yet: the 0.3.32 server does not know the fields.
 
 ### 1.8 `server.yaml`: draft, do not commit
@@ -484,9 +486,9 @@ network is refused it; operator sessions are unaffected.
       ```
 
       It takes a grant rule's allowance fields; an elevated item (`privileged`,
-      `host_network`, host namespaces, `security_opt`, `socket_proxy` (either tier),
-      `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` key
-      does not parse. A node
+      `host_network`, host namespaces, `security_opt`,
+      `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` or a
+      `socket_proxy` key does not parse (no allowance admits the docker socket). A node
       name not in the inventory is logged at `warn`.
 - [ ] `approval`: how an operator session's calls are approved. An absent section gives the
       defaults; write it out only to change one:
@@ -572,7 +574,7 @@ network is refused it; operator sessions are unaffected.
   | `bind.allow` (shared data locations) | **node policy data roots**, `roots.<name>: {path, projects: false}` (1.5). Node layout, not a grant: it keeps every bind inside them non-elevated for both roles. Paths that may not nest with an existing root are split or merged (1.5, Appendix A) |
   | `bind.profiles`, `bind.global_profiles` that name a data location | data roots, as `bind.allow` |
   | `bind.classes`; `bind.profiles` and `bind.grants` that name specific services, devices or host paths | gone. Admin: one approval each (trigger `elevated`, or `new_bind`/`other` for a non-elevated item). Tenant: only a grant that needs one sets it: `compose.binds` (`{source, mode}`), `bind_classes` (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices`, `secret_mounts` |
-  | `bind.write_proxies` | gone. Every socket proxy (any image, either tier) is an elevated item: the admin approves it once; a tenant needs `compose.socket_proxy` (`read` for a read-tier proxy, `write` for a write-tier one) or the baseline |
+  | `bind.write_proxies` | gone. Every socket proxy (any image, either tier) is an elevated item: the admin approves it once; a tenant has it only from the baseline an admin run or `homelab_compose_baseline_set` recorded, pinned to the service's definition (no allowance field admits the docker socket) |
   | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom` |
   | `compose.networks` | `server.yaml` `shared.nodes.<node>.networks` (admitted for every tenant, and asked of no admin under `new_network: unshared`), or a grant's `networks` |
 
@@ -597,7 +599,7 @@ network is refused it; operator sessions are unaffected.
       A rule's `secret_mounts` widens only that rule's own `binds`. Check the grants listed
       in 1.7 for a backup-style bind whose `secret_mounts` sits on a different rule from the
       `binds` entry: put both on one rule, or the mount is refused (`floor:secret_dir`,
-      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 8: every node's
+      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 9: every node's
       helper is updated with the release (`hlctrl privileges --update`).
 - [ ] No grant allowance names `image`: an allowance applies to its services whatever
       image they run. A spec or patch that still names it is refused `malformed_spec`
@@ -607,9 +609,19 @@ network is refused it; operator sessions are unaffected.
       loading, wider than before. Check each such grant with `homelab_grant_get` and drop
       the rules the image alone justified. The grant callers (agent-sandbox and any other
       script) send no `image` either.
-- [ ] Each tenant socket proxy needs `socket_proxy` in its grant rule's allowance, or an
-      admin `up` that records it in the baseline (3.6): a read-tier proxy is no longer in
-      the project's own scope.
+- [ ] No grant allowance names `socket_proxy`: the docker socket is root on the node, and a
+      tenant has it only from the baseline an admin recorded. A spec or patch that still
+      names it is refused `malformed_spec` (its message says the field `socket_proxy` was
+      removed); store migration 5 drops it from every stored grant at the server's first
+      start (a rule left with nothing but `services` loses its `compose`), so a grant that
+      carried it keeps loading, and its tenant is refused the socket
+      (`socket_proxy_not_allowed`) until the project has a baseline that holds it. **A grant
+      that carries `socket_proxy` must drop it, and the tenant needs an admin baseline for
+      the project:** run an admin `up` that records the proxy (the first `up` asks once) or
+      `homelab_compose_baseline_set` for the proxy service (3.6); a changed service
+      definition (a new command or environment) needs it set again, as for any elevated
+      item. Find the grants with `homelab_grant_get` before the update. `server.yaml`
+      `shared` takes no `socket_proxy` either.
 - [ ] Re-read `homelab_usage` in each grant's agent: the refusal rules and hints are now
       written per role, and a tenant refusal names the allowance field that would admit the
       item.
@@ -835,9 +847,9 @@ write them.
 
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 8
+- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 9
   helper refuse each other's ops, as the new server and an old helper do.
-- **The state database** is at schema 4 once the new server opened it; 0.3.32 aborts on
+- **The state database** is at schema 5 once the new server opened it; 0.3.32 aborts on
   it. Restore the 1.2 backup (grants and audit rows made since are lost).
 - **A helper downgrade** is refused by `helper.update` (`validation_failed`, `downgrade`).
   Reinstall 0.3.32 by hand (the update leaves the previous binary beside the installed one

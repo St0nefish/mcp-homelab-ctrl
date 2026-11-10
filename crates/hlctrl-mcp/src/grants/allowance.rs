@@ -25,14 +25,31 @@ use serde_json::Value;
 
 use super::ServiceName;
 
-/// The allowance key that named one image an entry's items were held to.
-/// Removed (CLAUDE.md, "Image Tags: The Owner's Policy"): a spec or a
-/// stored grant that names it is refused by name, not as an unknown key.
-pub const REMOVED_IMAGE_KEY: &str = "image";
-
-/// Why an allowance naming [`REMOVED_IMAGE_KEY`] is refused.
-pub const REMOVED_IMAGE: &str = "compose.image: the field `image` was removed: an allowance \
-     applies to its services whatever image they run, and no image is pinned; drop the field";
+/// Allowance keys that were removed, and why each is refused: a spec that
+/// names one is refused by name, not as an unknown key.
+///
+/// - `image` held an entry's items to one image (CLAUDE.md, "Image Tags: The
+///   Owner's Policy").
+/// - `socket_proxy` admitted the docker socket to a tenant by allowance. The
+///   socket is root on the node, and the allowance path had no pin on the
+///   service's definition, so a service running any image with the socket
+///   mounted was admitted: it reaches a tenant only through the baseline an
+///   admin set (`homelab_compose_baseline_set` or an approved `up`), which is
+///   pinned to the definition.
+pub const REMOVED_KEYS: &[(&str, &str)] = &[
+    (
+        "image",
+        "compose.image: the field `image` was removed: an allowance applies to its services \
+         whatever image they run, and no image is pinned; drop the field",
+    ),
+    (
+        "socket_proxy",
+        "compose.socket_proxy: the field `socket_proxy` was removed: no allowance admits the \
+         docker socket (root on the node); a tenant gets it only from the baseline an admin \
+         set for the project (homelab_compose_baseline_set, or an approved `up`), pinned to \
+         the service's definition; drop the field",
+    ),
+];
 
 /// A rule's `compose` allowance: the fields, for every service of a
 /// covered project (`services` empty) or only for the services named.
@@ -72,8 +89,8 @@ impl ComposeAllowance {
                 names
             }
         };
-        if map.contains_key(REMOVED_IMAGE_KEY) {
-            return Err(REMOVED_IMAGE.to_string());
+        if let Some((_, why)) = REMOVED_KEYS.iter().find(|(k, _)| map.contains_key(*k)) {
+            return Err((*why).to_string());
         }
         let fields: AllowanceFields =
             serde_json::from_value(Value::Object(map)).map_err(|e| format!("compose: {e}"))?;
@@ -111,7 +128,7 @@ fn extend_unique<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]) {
 }
 
 /// `into` ∪ `other`, field by field: lists keep each entry once, flags are
-/// OR-ed, `socket_proxy` keeps the wider tier.
+/// OR-ed.
 pub fn union_fields(into: &mut AllowanceFields, other: &AllowanceFields) {
     extend_unique(&mut into.networks, &other.networks);
     extend_unique(&mut into.volumes, &other.volumes);
@@ -127,7 +144,6 @@ pub fn union_fields(into: &mut AllowanceFields, other: &AllowanceFields) {
     extend_unique(&mut into.security_opt, &other.security_opt);
     extend_unique(&mut into.device_cgroup_rules, &other.device_cgroup_rules);
     extend_unique(&mut into.log_drivers, &other.log_drivers);
-    into.socket_proxy = into.socket_proxy.max(other.socket_proxy);
     extend_unique(&mut into.volume_drivers, &other.volume_drivers);
     extend_unique(&mut into.network_drivers, &other.network_drivers);
     into.annotations |= other.annotations;
@@ -174,10 +190,6 @@ pub const FIELD_DOCS: &[(&str, &str)] = &[
         "array of `<a|b|c> <major>:<minor> <rwm>` with numeric ids",
     ),
     ("log_drivers", "array of logging driver names"),
-    (
-        "socket_proxy",
-        "none | read | write: the docker socket proxy tier",
-    ),
     ("volume_drivers", "array of nfs | cifs"),
     ("network_drivers", "array of macvlan | ipvlan"),
     ("annotations", "bool: annotations"),
@@ -228,7 +240,7 @@ pub(crate) mod tests {
     use super::*;
     use hlctrl_priv::proto::role::{
         AbsPath, BindClassName, BindGrant, CapName, CgroupRule, DeviceName, GroupName,
-        LogDriverName, Mode, NamespaceKind, NetworkDriverKind, NetworkName, ProxyTier, SecurityOpt,
+        LogDriverName, Mode, NamespaceKind, NetworkDriverKind, NetworkName, SecurityOpt,
         VolumeDriverKind, VolumeGrant, VolumeName,
     };
     use serde_json::json;
@@ -256,7 +268,6 @@ pub(crate) mod tests {
             security_opt: vec![SecurityOpt::parse("apparmor=unconfined").unwrap()],
             device_cgroup_rules: vec![CgroupRule::parse("c 189:0 rwm").unwrap()],
             log_drivers: vec![LogDriverName::parse("local").unwrap()],
-            socket_proxy: ProxyTier::Read,
             volume_drivers: vec![VolumeDriverKind::Nfs],
             network_drivers: vec![NetworkDriverKind::Macvlan],
             annotations: true,
@@ -309,7 +320,6 @@ pub(crate) mod tests {
     fn union_is_field_wise() {
         let mut a = AllowanceFields {
             networks: vec![NetworkName::parse("a").unwrap()],
-            socket_proxy: ProxyTier::Read,
             ..Default::default()
         };
         let b = AllowanceFields {
@@ -317,13 +327,11 @@ pub(crate) mod tests {
                 NetworkName::parse("a").unwrap(),
                 NetworkName::parse("b").unwrap(),
             ],
-            socket_proxy: ProxyTier::None,
             oom: true,
             ..Default::default()
         };
         union_fields(&mut a, &b);
         assert_eq!(a.networks.len(), 2);
-        assert_eq!(a.socket_proxy, ProxyTier::Read);
         assert!(a.oom);
     }
 
@@ -341,16 +349,33 @@ pub(crate) mod tests {
         }
     }
 
+    /// `socket_proxy` is refused as a removed field, by name: no allowance
+    /// admits the docker socket, whatever the tier or the image.
+    #[test]
+    fn a_socket_proxy_is_refused_as_removed() {
+        for v in [
+            json!({"socket_proxy": "read"}),
+            json!({"services": ["proxy"], "socket_proxy": "write"}),
+            json!({"networks": ["net-a"], "socket_proxy": "none"}),
+        ] {
+            let e = ComposeAllowance::from_value(v.clone()).unwrap_err();
+            assert!(
+                e.contains("`socket_proxy`") && e.contains("removed") && e.contains("baseline"),
+                "{v}: {e}"
+            );
+        }
+    }
+
     #[test]
     fn fields_describe_on_one_line() {
         let f = ComposeAllowance::from_value(json!({
             "networks": ["traefik"], "binds": [{"source": "/mnt/media", "mode": "ro"}],
-            "gpu": true, "socket_proxy": "read"}))
+            "gpu": true, "oom": true}))
         .unwrap()
         .fields;
         assert_eq!(
             describe_fields(&f),
-            "networks [traefik]; binds [/mnt/media:ro]; gpu; socket_proxy read"
+            "networks [traefik]; binds [/mnt/media:ro]; gpu; oom"
         );
     }
 }

@@ -501,21 +501,6 @@ pub fn elevated_allowance(f: &crate::proto::role::AllowanceFields) -> Option<Str
             },
         ));
     }
-    if f.socket_proxy != ProxyTier::None {
-        items.push((
-            format!(
-                "socket_proxy: {}",
-                if f.socket_proxy == ProxyTier::Write {
-                    "write"
-                } else {
-                    "read"
-                }
-            ),
-            Item::SocketProxy {
-                tier: f.socket_proxy,
-            },
-        ));
-    }
     for b in &f.binds {
         items.push((
             format!("binds {}", b.source.as_str()),
@@ -1002,10 +987,6 @@ mod tests {
                 serde_json::json!({"binds": [{"source": "/etc/localtime", "mode": "ro"}]}),
                 None,
             ),
-            (
-                serde_json::json!({"socket_proxy": "read"}),
-                Some("socket_proxy: read"),
-            ),
             (serde_json::json!({"bind_classes": ["host_logs"]}), None),
             (
                 serde_json::json!({"cap_add": ["MKNOD"]}),
@@ -1026,10 +1007,6 @@ mod tests {
             (
                 serde_json::json!({"bind_classes": ["host_metrics"]}),
                 Some("bind_classes host-metrics"),
-            ),
-            (
-                serde_json::json!({"socket_proxy": "write"}),
-                Some("socket_proxy: write"),
             ),
             (
                 serde_json::json!({"secret_mounts": true}),

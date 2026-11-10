@@ -4582,67 +4582,95 @@ fn pulled_or_overrode(fx: &Fx) -> bool {
 }
 
 /// A socket proxy is judged by its definition, whatever image it runs: for
-/// a tenant its docker socket is the `socket_proxy` item, refused without
-/// the allowance (`socket_proxy_not_allowed`) and admitted with it; for an
-/// admin it is admitted. No run pulls an image of its own accord, and every
-/// run names the project's own files only.
+/// a tenant its docker socket is the elevated `socket_proxy` item. No
+/// allowance admits it (not `binds` on the socket, not every other field);
+/// only a baseline that holds it under the service's definition does, and
+/// only until the definition changes. For an admin it is admitted (the first
+/// `up` records it). No run pulls an image of its own accord, and every run
+/// names the project's own files only.
 #[test]
-fn a_socket_proxy_of_any_image_is_a_contained_item() {
+fn a_socket_proxy_of_any_image_reaches_a_tenant_only_through_the_baseline() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
-    let granted = tenant_allowance(
+    let broad = tenant_allowance(
         &["web"],
-        json!({"services": {"proxy": {"socket_proxy": "read"}}}),
+        json!({"services": {"proxy": {
+            "binds": [{"source": "/var/run/docker.sock", "mode": "rw"}],
+            "privileged": true, "host_network": true, "annotations": true, "oom": true,
+            "secret_mounts": true
+        }}}),
     );
     let digest = format!("localhost:5000/proxy@sha256:{}", "e".repeat(64));
+    let socket = "/var/run/docker.sock";
     for image in [
         "tecnativa/docker-socket-proxy:0.3",
+        "docker:cli",
         "someone/proxy",
         digest.as_str(),
     ] {
-        fx.set_config(
-            json!({"name": "web", "services": {"proxy": {"image": image, "volumes": [sock]}}})
-                .to_string(),
-        );
+        let _ = std::fs::remove_file(fx.path("baseline/web.json"));
+        let config = |extra: Value| {
+            let mut svc = json!({"image": image, "volumes": [sock]});
+            for (k, v) in extra.as_object().unwrap() {
+                svc[k] = v.clone();
+            }
+            json!({"name": "web", "services": {"proxy": svc}}).to_string()
+        };
+        fx.set_config(config(json!({})));
         fx.clear_log();
-        let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
-        assert_eq!(
-            verdicts_of(&r, "proxy"),
-            ["/var/run/docker.sock socket_proxy_not_allowed"],
-            "{image}"
-        );
-        let r = fx.call_as("compose.config", json!({"project": "web"}), &granted);
-        assert_eq!(
-            verdicts_of(&r, "proxy"),
-            ["/var/run/docker.sock allowance:socket_proxy"],
-            "{image}"
-        );
+
+        // No allowance admits the socket; an admin is admitted.
+        for role in [web_tenant(), broad.clone()] {
+            let r = fx.call_as("compose.config", json!({"project": "web"}), &role);
+            assert_eq!(
+                verdicts_of(&r, "proxy"),
+                [format!("{socket} socket_proxy_not_allowed")],
+                "{image}"
+            );
+            let r = fx.call_as(
+                "compose.run",
+                json!({"project": "web", "verb": "up"}),
+                &role,
+            );
+            assert_eq!(err_kind(&r), "bind_denied", "{image}: {r}");
+            assert_eq!(
+                r["error"]["data"]["violations"][0]["rule"], "socket_proxy_not_allowed",
+                "{r}"
+            );
+        }
         let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
         assert_eq!(
             verdicts_of(&r, "proxy"),
-            ["/var/run/docker.sock admin"],
+            [format!("{socket} admin")],
             "{image}"
         );
-        let r = fx.call_as(
-            "compose.run",
-            json!({"project": "web", "verb": "up"}),
-            &web_tenant(),
-        );
-        assert_eq!(err_kind(&r), "bind_denied", "{image}: {r}");
+
+        // The admin's `up` records the socket under today's definition: the
+        // tenant keeps it.
+        assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0, "{image}");
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
         assert_eq!(
-            r["error"]["data"]["violations"][0]["rule"], "socket_proxy_not_allowed",
-            "{r}"
+            verdicts_of(&r, "proxy"),
+            [format!("{socket} baseline")],
+            "{image}"
         );
-        for role in [&granted, &admin()] {
-            for verb in ["up", "start", "restart"] {
-                let r = fx.call_as("compose.run", json!({"project": "web", "verb": verb}), role);
-                assert_eq!(ok(&r)["exit_code"], 0, "{image} {verb}: {r}");
-            }
+        for verb in ["up", "start", "restart"] {
+            let r = fx.call_as(
+                "compose.run",
+                json!({"project": "web", "verb": verb}),
+                &web_tenant(),
+            );
+            assert_eq!(ok(&r)["exit_code"], 0, "{image} {verb}: {r}");
         }
+
+        // A changed definition is no longer the recorded one: refused again.
+        fx.set_config(config(json!({"environment": {"A": "1"}})));
+        let r = fx.up_as(&web_tenant());
+        assert_eq!(err_kind(&r), "bind_denied", "{image}: {r}");
         assert!(!pulled_or_overrode(&fx), "{image}: {:?}", fx.runs());
     }
 }

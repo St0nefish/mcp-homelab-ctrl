@@ -260,8 +260,7 @@ shared:
 Each entry takes the allowance fields of a grant rule's `compose` (`AllowanceFields` in
 `crates/hlctrl-priv/src/proto/role.rs`; `homelab_grant_schema` lists them as
 `compose_fields`). An elevated item refuses the whole file: `privileged`, `host_network`,
-`host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`, `socket_proxy` (either
-tier), a root-equivalent `cap_add`, a bind (or bind class) of the docker socket or a host
+`host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`, a root-equivalent `cap_add`, a bind (or bind class) of the docker socket or a host
 directory, a writable bind of a host path, and `secret_mounts`. Grant such an item in the one grant
 that needs it. A node name not in the inventory is logged at `warn` at each load, not refused.
 The admin (operator sessions and the CLI) is not limited by `shared`: it needs neither
@@ -1180,9 +1179,11 @@ ops list. Outside them it gets only:
   `homelab_grant_schema`'s `compose_fields` (`AllowanceFields`): `networks`, `volumes`,
   `binds`, `bind_classes`, `devices`, `gpu`, `cap_add`, `group_add`, `privileged`,
   `host_network`, `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
-  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`.
+  `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`.
   An empty allowance is refused, and so is one naming `image` (a removed field: an allowance
-  applies to its services whatever image they run).
+  applies to its services whatever image they run) or `socket_proxy` (a removed field: no
+  allowance admits the docker socket; a tenant has it only from the baseline an admin run or
+  `homelab_compose_baseline_set` recorded, pinned to the service's definition).
 - **`secret_mounts: true`** (in `compose`): a bind this same allowance admits by `binds` skips
   the secret checks (the project directory's ancestors, the `secrets/` scan, other projects'
   `secrets/`), for a backup service reading whole pools. A `binds` source at or above a

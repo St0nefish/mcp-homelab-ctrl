@@ -89,6 +89,27 @@ const MIGRATIONS: &[&str] = &[
         SELECT 1 FROM json_each(grants.spec, '$.allow') AS r
         WHERE json_type(r.value, '$.compose.image') IS NOT NULL);
     "#,
+    // 5: no compose allowance admits the docker socket. The socket (root on
+    // the node) reaches a tenant only through the baseline, pinned to the
+    // service's definition, so each stored rule's `compose.socket_proxy` is
+    // dropped (a grant that carried it keeps every other field; a `compose`
+    // left with nothing but `services` is dropped whole, as with 4).
+    r#"
+    UPDATE grants SET spec = json_set(spec, '$.allow', json((
+        SELECT json_group_array(json(
+            CASE
+                WHEN json_type(r.value, '$.compose.socket_proxy') IS NULL THEN r.value
+                WHEN (SELECT count(*) FROM json_each(
+                        json_remove(r.value, '$.compose.socket_proxy', '$.compose.services'),
+                        '$.compose')) = 0
+                    THEN json_remove(r.value, '$.compose')
+                ELSE json_remove(r.value, '$.compose.socket_proxy')
+            END) ORDER BY r.key)
+        FROM json_each(grants.spec, '$.allow') AS r)))
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(grants.spec, '$.allow') AS r
+        WHERE json_type(r.value, '$.compose.socket_proxy') IS NOT NULL);
+    "#,
 ];
 
 /// The schema version this build migrates to.
@@ -357,7 +378,7 @@ mod tests {
         for t in ["audit", "grant_reports", "grants"] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
-        assert_eq!(SCHEMA_VERSION, 4);
+        assert_eq!(SCHEMA_VERSION, 5);
     }
 
     /// A fresh store enforces the schema's constraints: foreign keys are on,
@@ -530,6 +551,58 @@ mod tests {
         );
         assert_eq!(spec("plain"), plain);
         for id in ["pinned", "plain"] {
+            serde_json::from_str::<crate::grants::GrantSpec>(&spec(id))
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
+    }
+
+    /// A version-4 database whose grants carry a compose allowance
+    /// `socket_proxy` loses the field on migration: a rule with other fields
+    /// keeps them, one left with nothing but `services` loses its `compose`,
+    /// and every stored spec then loads. A grant without one is left as it
+    /// was, byte for byte.
+    #[test]
+    fn the_socket_proxy_migration_drops_every_allowance_socket_proxy() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for m in &MIGRATIONS[..4] {
+            tx.execute_batch(m).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 4).unwrap();
+        let target = r#"{"type":"project","node":"box4","project":"app"}"#;
+        let proxied = format!(
+            r#"{{"allow":[{{"ops":["compose.up"],"target":{target},"compose":{{"services":["web"],"networks":["net-a"],"socket_proxy":"read"}}}},{{"ops":["compose.restart"],"target":{target}}},{{"ops":["compose.up"],"target":{target},"compose":{{"services":["proxy"],"socket_proxy":"write"}}}}]}}"#
+        );
+        let plain = format!(
+            r#"{{"allow":[{{"ops":["compose.up"],"target":{target},"compose":{{"networks":["net-b"]}}}}]}}"#
+        );
+        for (id, spec) in [("proxied", &proxied), ("plain", &plain)] {
+            tx.execute(
+                "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by) \
+                 VALUES (?1, 'l', ?1, ?2, 0, 'op')",
+                rusqlite::params![id, spec],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        let spec = |id: &str| -> String {
+            conn.query_row("SELECT spec FROM grants WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let got: serde_json::Value = serde_json::from_str(&spec("proxied")).unwrap();
+        let target: serde_json::Value = serde_json::from_str(target).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({"allow": [
+                {"ops": ["compose.up"], "target": target,
+                 "compose": {"services": ["web"], "networks": ["net-a"]}},
+                {"ops": ["compose.restart"], "target": target},
+                {"ops": ["compose.up"], "target": target},
+            ]})
+        );
+        assert_eq!(spec("plain"), plain);
+        for id in ["proxied", "plain"] {
             serde_json::from_str::<crate::grants::GrantSpec>(&spec(id))
                 .unwrap_or_else(|e| panic!("{id}: {e}"));
         }

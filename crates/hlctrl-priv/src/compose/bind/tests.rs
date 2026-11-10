@@ -26,8 +26,8 @@ use crate::compose::judge::Findings;
 use crate::ops::caller::Caller;
 use crate::proto::docker_ops::HostPathReport;
 use crate::proto::role::{
-    AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, Mode, ProjectSet, ProxyTier,
-    Role, TenantRole,
+    AbsPath, Allowance, AllowanceFields, BindClassName, BindGrant, Mode, ProjectSet, Role,
+    TenantRole,
 };
 use crate::proto::types::ServiceName;
 
@@ -2140,26 +2140,22 @@ fn proxy_verdicts(
     [&m.admin, &m.bare, &m.granted].map(|v| v[0].clone())
 }
 
-/// A tenant's socket proxy is admitted by the allowance's `socket_proxy`:
-/// `read` for a read-tier one, `write` for either.
+/// An allowance with every field but `binds` a socket mount could be thought
+/// to need, for every service of the project, and `binds` on the socket for
+/// two of them: none of it admits the docker socket.
 fn proxy_allowance() -> Allowance {
+    let broad = AllowanceFields {
+        privileged: true,
+        host_network: true,
+        annotations: true,
+        oom: true,
+        gpu: true,
+        secret_mounts: true,
+        ..AllowanceFields::default()
+    };
     allowance(
-        AllowanceFields::default(),
+        broad,
         vec![
-            (
-                "rw-proxy",
-                AllowanceFields {
-                    socket_proxy: ProxyTier::Write,
-                    ..AllowanceFields::default()
-                },
-            ),
-            (
-                "ro-proxy",
-                AllowanceFields {
-                    socket_proxy: ProxyTier::Read,
-                    ..AllowanceFields::default()
-                },
-            ),
             ("granted-proxy", binds(vec![rw("/var/run/docker.sock")])),
             ("agent", binds(vec![rw("/var/run/docker.sock")])),
         ],
@@ -2167,14 +2163,13 @@ fn proxy_allowance() -> Allowance {
 }
 
 /// The docker socket of a socket proxy is an item at either tier: an admin
-/// is admitted, a tenant needs `socket_proxy` (`read` for a read-tier proxy,
-/// `write` for either) or the baseline. Nothing in the project's scope
-/// admits it, whatever image the proxy runs.
+/// is admitted, a tenant only through the baseline (these verdicts are the
+/// allowance's and the project's scope's). No allowance field admits it:
+/// not `binds` on the socket, not every other field at once.
 #[test]
 fn a_socket_proxy_is_an_item_by_tier() {
     let a = proxy_allowance();
     let sock = "/var/run/docker.sock";
-    let allowed = "ok:allowance:socket_proxy";
     // Read tier.
     let read = "socket_proxy_not_allowed";
     assert_eq!(
@@ -2186,10 +2181,10 @@ fn a_socket_proxy_is_an_item_by_tier() {
         [ADMIN, read, read],
         "the socket's real path"
     );
-    for svc in ["ro-proxy", "rw-proxy"] {
+    for svc in ["proxy", "granted-proxy", "agent"] {
         assert_eq!(
             proxy_verdicts(&a, svc, proxy(&[("POST", "0")]), sock, &[]),
-            [ADMIN, read, allowed],
+            [ADMIN, read, read],
             "{svc}"
         );
     }
@@ -2197,46 +2192,23 @@ fn a_socket_proxy_is_an_item_by_tier() {
     assert_eq!(
         proxy_verdicts(
             &a,
-            "ro-proxy",
+            "proxy",
             proxy(&[("POST", "0")]),
             sock,
             &[(K::EnvFile, "/pool1/docker/web/app.env")]
         ),
-        [ADMIN, read, allowed]
+        [ADMIN, read, read]
     );
-    // Write tier: a tenant needs `socket_proxy: write`.
+    // Write tier.
     let post = || proxy(&[("POST", "1")]);
     let refused = "socket_proxy_write_not_allowed";
-    assert_eq!(
-        proxy_verdicts(&a, "proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
-    assert_eq!(
-        proxy_verdicts(&a, "rw-proxy", post(), sock, &[]),
-        [ADMIN, refused, allowed]
-    );
-    // A read-tier allowance does not admit a write-tier proxy.
-    assert_eq!(
-        proxy_verdicts(&a, "ro-proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
-    // The same for every service of the project.
-    let all_write = allowance(
-        AllowanceFields {
-            socket_proxy: ProxyTier::Write,
-            ..AllowanceFields::default()
-        },
-        vec![],
-    );
-    assert_eq!(
-        proxy_verdicts(&all_write, "proxy", post(), sock, &[]),
-        [ADMIN, refused, allowed]
-    );
-    // `binds` on the socket do not admit a proxy; only `socket_proxy` does.
-    assert_eq!(
-        proxy_verdicts(&a, "granted-proxy", post(), sock, &[]),
-        [ADMIN, refused, refused]
-    );
+    for svc in ["proxy", "granted-proxy"] {
+        assert_eq!(
+            proxy_verdicts(&a, svc, post(), sock, &[]),
+            [ADMIN, refused, refused],
+            "{svc}"
+        );
+    }
     // The `-allow<METHOD>` flags, whatever the image.
     let flags = |args: &[&str]| ServiceFacts {
         image: Some("ghcr.io/wollomatic/socket-proxy".into()),
@@ -2244,19 +2216,19 @@ fn a_socket_proxy_is_an_item_by_tier() {
         ..ServiceFacts::default()
     };
     assert_eq!(
-        proxy_verdicts(&a, "ro-proxy", flags(&["-allowGET=.*"]), sock, &[]),
-        [ADMIN, read, allowed]
+        proxy_verdicts(&a, "proxy", flags(&["-allowGET=.*"]), sock, &[]),
+        [ADMIN, read, read]
     );
     assert_eq!(
-        proxy_verdicts(&a, "ro-proxy", flags(&["-allowPOST=.*"]), sock, &[]),
+        proxy_verdicts(&a, "proxy", flags(&["-allowPOST=.*"]), sock, &[]),
         [ADMIN, refused, refused]
     );
 }
 
 /// A socket proxy of any image is judged by the same rule: a lookalike
 /// registry, another repository, a digest reference, a local build or a
-/// tag the project builds. No image makes it in scope, and none takes the
-/// tier away.
+/// tag the project builds. No image makes it in scope, none takes the
+/// tier away, and no allowance admits any of them.
 #[test]
 fn a_socket_proxy_of_any_image_is_judged_alike() {
     let a = proxy_allowance();
@@ -2286,16 +2258,16 @@ fn a_socket_proxy_of_any_image_is_judged_alike() {
             "{image:?}"
         );
         assert_eq!(
-            proxy_verdicts(&a, "ro-proxy", facts(&[]), sock, &[]),
+            proxy_verdicts(&a, "granted-proxy", facts(&[]), sock, &[]),
             [
                 ADMIN,
                 "socket_proxy_not_allowed",
-                "ok:allowance:socket_proxy"
+                "socket_proxy_not_allowed"
             ],
             "{image:?}"
         );
         assert_eq!(
-            proxy_verdicts(&a, "ro-proxy", facts(&[("POST", "1")]), sock, &[]),
+            proxy_verdicts(&a, "granted-proxy", facts(&[("POST", "1")]), sock, &[]),
             [
                 ADMIN,
                 "socket_proxy_write_not_allowed",

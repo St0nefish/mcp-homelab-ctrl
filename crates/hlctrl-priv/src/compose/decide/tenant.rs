@@ -10,7 +10,9 @@
 //!   holds its item, or the allowance admits it. The field that admits each
 //!   item is [`Fields::admits`] (capabilities, volumes, networks, drivers)
 //!   or [`Fields::admits_path`] (host paths: `binds`, `bind_classes`,
-//!   `devices`, `socket_proxy`);
+//!   `devices`). The docker socket (an elevated `socket_proxy` item) has no
+//!   allowance field: it reaches a tenant only through a baseline that holds
+//!   it under the service's recorded definition;
 //! - a host path's secret checks (`floor:secret_dir`, `floor:scan_limit`,
 //!   `floor:project_dir`, `writable_contains_*`) are never lifted by the
 //!   item alone: a mount one allowance entry admits by its own `binds`,
@@ -47,8 +49,7 @@ use crate::policy::classes::BindClass;
 use crate::policy::{HostPathEntry, caps, is_at_or_beneath, is_docker_state_path};
 use crate::proto::docker_ops::{BindRule, FixedBindRule as Fixed, HostPathKind};
 use crate::proto::role::{
-    AllowanceFields, BindClassName, Mode, NetworkDriverKind, ProxyTier, TenantRole,
-    VolumeDriverKind,
+    AllowanceFields, BindClassName, Mode, NetworkDriverKind, TenantRole, VolumeDriverKind,
 };
 use crate::proto::types::ServiceName;
 
@@ -233,13 +234,17 @@ impl Tenant<'_> {
                 state.then_some("bind_classes")
             }
             (r, _) if never_by_item(r) => None,
-            (_, Item::SocketProxy { tier, .. }) => fields.admits_proxy(*tier),
-            // Another container's mounts, another project's secret and a
-            // compose file outside the project: no allowance field names
-            // them.
-            (_, Item::ContainerRef { .. } | Item::ForeignSecret { .. } | Item::Include { .. }) => {
-                None
-            }
+            // Another container's mounts, another project's secret, a
+            // compose file outside the project and the docker socket: no
+            // allowance field names them. The socket (root on the node) is
+            // the baseline's alone, pinned to the service's definition.
+            (
+                _,
+                Item::ContainerRef { .. }
+                | Item::ForeignSecret { .. }
+                | Item::Include { .. }
+                | Item::SocketProxy { .. },
+            ) => None,
             (_, Item::Bind { .. }) if state => Some("bind_classes"),
             _ => path,
         });
@@ -310,15 +315,6 @@ impl Fields<'_> {
 
     fn has_class(&self, class: BindClassName) -> bool {
         self.any(|a| a.bind_classes.contains(&class))
-    }
-
-    fn admits_proxy(&self, tier: ProxyTier) -> Option<&'static str> {
-        let ok = |a: &AllowanceFields| match tier {
-            ProxyTier::None => false,
-            ProxyTier::Read => matches!(a.socket_proxy, ProxyTier::Read | ProxyTier::Write),
-            ProxyTier::Write => a.socket_proxy == ProxyTier::Write,
-        };
-        self.any(ok).then_some("socket_proxy")
     }
 
     /// The field that admits a host path: a device by `devices` (its path)
@@ -411,7 +407,6 @@ impl Fields<'_> {
                 None => !a.log_drivers.is_empty(),
             }),
             Item::Oom { .. } => field("oom", &|a| a.oom),
-            Item::SocketProxy { tier, .. } => self.admits_proxy(*tier),
             Item::VolumeDef {
                 driver, fs_type, ..
             } => {
@@ -431,6 +426,7 @@ impl Fields<'_> {
             | Item::BuildContext { .. }
             | Item::ContainerRef { .. }
             | Item::ForeignSecret { .. }
+            | Item::SocketProxy { .. }
             | Item::UnknownKey { .. }
             | Item::Include { .. }
             | Item::TopLevel { .. } => None,

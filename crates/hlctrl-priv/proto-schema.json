@@ -327,14 +327,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -890,14 +882,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -1325,14 +1309,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -1683,14 +1659,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -1994,14 +1962,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -2377,14 +2337,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -2982,14 +2934,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -4685,14 +4629,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -6379,14 +6315,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -7617,14 +7545,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -8849,14 +8769,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -9133,14 +9045,6 @@
                 },
                 "type": "array"
               },
-              "socket_proxy": {
-                "enum": [
-                  "none",
-                  "read",
-                  "write"
-                ],
-                "type": "string"
-              },
               "volume_drivers": {
                 "items": {
                   "enum": [
@@ -9319,14 +9223,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -11161,14 +11057,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -11504,14 +11392,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -11964,14 +11844,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -12251,14 +12123,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -12512,14 +12376,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -12877,14 +12733,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -13312,14 +13160,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -13662,14 +13502,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -14074,14 +13906,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -14490,14 +14314,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -14944,14 +14760,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -15250,14 +15058,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -15646,14 +15446,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -16119,14 +15911,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -16392,14 +16176,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -16645,14 +16421,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -17077,14 +16845,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -17400,14 +17160,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -17817,14 +17569,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -18193,14 +17937,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -18605,14 +18341,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -19129,14 +18857,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -19662,14 +19382,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -20662,14 +20374,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -20923,14 +20627,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -21199,14 +20895,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -21528,14 +21216,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -22481,14 +22161,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -22922,14 +22594,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -23322,14 +22986,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -23575,14 +23231,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -23870,14 +23518,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -24340,14 +23980,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -24750,14 +24382,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -25124,14 +24748,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -25481,14 +25097,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -25960,14 +25568,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -26307,14 +25907,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -26570,14 +26162,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -26842,14 +26426,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -27263,14 +26839,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -27551,14 +27119,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -28057,14 +27617,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -28300,14 +27852,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -28547,14 +28091,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -28814,14 +28350,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -29148,14 +28676,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -29407,14 +28927,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -29692,14 +29204,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -29944,14 +29448,6 @@
                                         "type": "string"
                                       },
                                       "type": "array"
-                                    },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
                                     },
                                     "volume_drivers": {
                                       "items": {
@@ -30297,14 +29793,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -30537,14 +30025,6 @@
                                       },
                                       "type": "array"
                                     },
-                                    "socket_proxy": {
-                                      "enum": [
-                                        "none",
-                                        "read",
-                                        "write"
-                                      ],
-                                      "type": "string"
-                                    },
                                     "volume_drivers": {
                                       "items": {
                                         "enum": [
@@ -30638,5 +30118,5 @@
       }
     }
   },
-  "protocol": 8
+  "protocol": 9
 }

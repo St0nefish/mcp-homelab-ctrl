@@ -3299,14 +3299,17 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `volumes` `{name, mode}`, `binds` `{source, mode}`, `bind_classes`,
   `devices`, `gpu`, `cap_add`, `group_add`, `privileged`, `host_network`,
   `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
-  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
+  `volume_drivers`, `network_drivers`, `annotations`, `oom`,
   `secret_mounts`), each optional, plus `services`, the compose
   services the fields apply to (omitted: every service). Every value is
   validated by the helper's own types: no wildcard, at most 256 entries per
   list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
   absolute path in normal form; anything else is `malformed_spec`, and so
-  is an `image` key, refused by name as a removed field: an allowance
-  applies to its services whatever image they run. A
+  is an `image` key, refused by name as a removed field (an allowance
+  applies to its services whatever image they run), and a `socket_proxy` key
+  (removed: no allowance admits the docker socket, which is root on the node;
+  a tenant has it only from the baseline an admin recorded, pinned to the
+  service's definition). A
   `compose` on a `path`, `dataset` or `global` rule is
   `allowance_target_mismatch`; `services` on a `container` rule (its service
   is its container's) is `allowance_services_on_container`; one that allows
@@ -3454,7 +3457,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `remove_rules` and add the rule again in the same patch) and adding a key
   only the patch sets as written, has its `compose` allowance unioned
   field by field into that rule's (lists keep each entry once, flags are
-  OR-ed, `socket_proxy` keeps the wider tier) and its
+  OR-ed) and its
   `exec_privileged` OR-ed in, so a patch cannot remove an allowance item (to
   remove one, name the target in `remove_rules` and add the rule again); a
   rule whose `compose` names other `services` than the existing rule's is
@@ -6432,7 +6435,7 @@ grant's changes are always recorded*).
   refuses the whole file, judged by the helper's one definition (the items
   each key admits, `elevated`): `privileged`, `host_network`, any
   `host_namespaces`, `security_opt`, `devices` or `device_cgroup_rules`,
-  `socket_proxy` (either tier: the docker socket), a root-equivalent capability in `cap_add` (`ALL`,
+  a root-equivalent capability in `cap_add` (`ALL`,
   `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
   `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
   `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`), a

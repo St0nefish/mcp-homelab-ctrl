@@ -354,8 +354,6 @@ pub struct AllowanceFields {
         deserialize_with = "bounded"
     )]
     pub log_drivers: Vec<LogDriverName>,
-    #[serde(default, skip_serializing_if = "ProxyTier::is_none")]
-    pub socket_proxy: ProxyTier,
     #[serde(
         default,
         skip_serializing_if = "Vec::is_empty",
@@ -801,7 +799,7 @@ mod tests {
                 web(),
                 AllowanceFields {
                     host_network: true,
-                    socket_proxy: ProxyTier::Read,
+                    annotations: true,
                     ..AllowanceFields::default()
                 },
             )],
@@ -834,7 +832,7 @@ mod tests {
                             "secret_mounts": true,
                         }},
                         {"services": ["web"],
-                         "fields": {"host_network": true, "socket_proxy": "read"}},
+                         "fields": {"host_network": true, "annotations": true}},
                         {"services": ["web"], "fields": {"oom": true}},
                     ],
                     "exec_privileged": true,
@@ -885,6 +883,22 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("image"), "{e}");
+    }
+
+    /// No allowance field admits the docker socket (root on the node): it
+    /// reaches a tenant only through the baseline, pinned to the service's
+    /// definition, so a role that still sends `socket_proxy` is refused.
+    #[test]
+    fn an_allowance_socket_proxy_is_refused() {
+        for tier in ["read", "write"] {
+            let e = role(
+                json!({"tenant": {"projects": ["app"], "allowance": {"entries": [
+                    {"services": ["proxy"], "fields": {"socket_proxy": tier}}
+                ]}}}),
+            )
+            .unwrap_err();
+            assert!(e.contains("socket_proxy"), "{e}");
+        }
     }
 
     #[test]

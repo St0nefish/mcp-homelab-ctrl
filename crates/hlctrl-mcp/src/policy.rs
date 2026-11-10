@@ -109,7 +109,7 @@
 //! (`hlctrl_priv::baseline::item::elevated`, applied to the items each key
 //! admits by `elevated_allowance`): `privileged`, `host_network`,
 //! `host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`,
-//! `socket_proxy` (either tier: the docker socket), a root-equivalent `cap_add`, a bind (or bind
+//! a root-equivalent `cap_add`, a bind (or bind
 //! class) of the docker socket or a host directory, and a writable bind of a
 //! benign host path; and `secret_mounts`, which admits no item of its
 //! own. The server does not know a node's roots, so a bind grant
@@ -1168,8 +1168,6 @@ mod tests {
             "shared:\n  nodes:\n    nas: {host_network: true}",
             "shared:\n  nodes:\n    nas: {host_namespaces: [pid]}",
             "shared:\n  nodes:\n    nas: {security_opt: [apparmor=unconfined]}",
-            "shared:\n  nodes:\n    nas: {socket_proxy: write}",
-            "shared:\n  nodes:\n    nas: {socket_proxy: read}",
             "shared:\n  nodes:\n    nas: {secret_mounts: true}",
             "shared:\n  nodes:\n    nas: {cap_add: [SYS_ADMIN]}",
             "shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, DAC_OVERRIDE]}",
@@ -1193,10 +1191,21 @@ mod tests {
             "shared:\n  nodes:\n    nas: {networks: [\"net-*\"]}",
             "shared:\n  nodes:\n    nas: {cap_add: [ALL]}",
             "shared:\n  nodes:\n    nas: {image: nginx}",
+            "shared:\n  nodes:\n    nas: {socket_proxy: read}",
+            "shared:\n  nodes:\n    nas: {socket_proxy: write}",
         ] {
             assert!(
                 matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),
                 "{bad:?} must not parse"
+            );
+        }
+        // The removed fields are named in the refusal.
+        for key in ["image: nginx", "socket_proxy: read"] {
+            let e = PolicyConfig::from_yaml(&format!("shared:\n  nodes:\n    nas: {{{key}}}"))
+                .unwrap_err();
+            assert!(
+                e.to_string().contains(key.split(':').next().unwrap()),
+                "{e}"
             );
         }
     }

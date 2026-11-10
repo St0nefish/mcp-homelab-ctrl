@@ -136,8 +136,9 @@ Everything else is **out of the project's scope**:
   fields are `binds` (a source and everything beneath it, mode `ro` or `rw`; `rw` also
   admits `ro`), `bind_classes` (`gpu` admits GPU device nodes; `host_metrics`, `host_logs`
   and `docker_state` admit read-only, non-device mounts), `devices` (a device node by
-  path), `socket_proxy` (a socket proxy's docker socket: `read` admits a read-tier one,
-  `write` either) and `secret_mounts`.
+  path) and `secret_mounts`. No field admits the docker socket (root on the node): a
+  tenant has a socket proxy's socket only when an admin recorded it in the project's
+  baseline (below). An allowance naming `socket_proxy` is refused as a removed field.
 - **Socket proxy.** A service whose only host mount is the docker socket
   (`/var/run/docker.sock` or `/run/docker.sock`; an `env_file` or `label_file` aside) and
   that nothing widens (no `privileged`, `cap_add`, `devices`, host namespace, unconfining
@@ -161,8 +162,8 @@ Everything else is **out of the project's scope**:
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other host path outside the project | `not_allowed` | admitted | Refused unless `binds` covers it (a device node: `devices`, or the `gpu` class; a read-only metrics or log path: `bind_classes`). |
 | `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a socket proxy (it has another host mount, or something widens it) | `not_allowed` | admitted | Refused unless `binds` names the socket. Mount the socket in a separate socket-proxy service instead. |
-| The docker socket mounted by a read-tier socket proxy, any image | `socket_proxy_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy` (`read` or `write`) or the baseline holds it. |
-| The docker socket mounted by a write-tier socket proxy, any image (root-equivalent) | `socket_proxy_write_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy: write` or the baseline holds it. Run the proxy read-only. |
+| The docker socket mounted by a read-tier socket proxy, any image | `socket_proxy_not_allowed` | admitted | Refused unless the baseline holds it under the service's definition: no allowance admits the socket. Ask the admin to run `homelab_compose_baseline_set` for the service (or an approved `up`). |
+| The docker socket mounted by a write-tier socket proxy, any image (root-equivalent) | `socket_proxy_write_not_allowed` | admitted | Refused unless the baseline holds it under the service's definition: no allowance admits the socket. Run the proxy read-only, and ask the admin to run `homelab_compose_baseline_set` for the service (or an approved `up`). |
 | A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | admitted | Refused: use a plain named volume or a bind mount. A `local` volume of type `nfs`/`nfs4` or `cifs`/`smb3` is admitted by `volume_drivers` (`nfs`, `cifs`); nothing admits another driver. |
 | A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | admitted | Refused unless `volumes` lists it (by name, `ro` or `rw`). |
 | An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | admitted | Refused unless `volumes` lists it; or let compose create the volume (drop `external` and `name`). |

@@ -407,8 +407,9 @@ project bindclass 'services:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
 # A read-tier proxy whose image is a local tag the registry has never served (the
-# suite tags alpine with it): it runs as written, for a tenant holding
-# `socket_proxy: read` and for an admin; the helper pulls and pins nothing.
+# suite tags alpine with it): it runs as written, for an admin and then for a tenant
+# once the admin's run recorded its socket in the baseline; the helper pulls and pins
+# nothing.
 project proxylocal 'services:
   localproxy:
     image: tecnativa/docker-socket-proxy:hlctrl-local

@@ -214,7 +214,7 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
         "bind",
         "an admin's binds need no node policy; a tenant's host paths outside its \
          project go in its grant's compose allowance (`binds`, `bind_classes`, \
-         `devices`, `socket_proxy`, `secret_mounts`) or the `server.yaml` `shared` \
+         `devices`, `secret_mounts`) or the `server.yaml` `shared` \
          section",
     ),
     (

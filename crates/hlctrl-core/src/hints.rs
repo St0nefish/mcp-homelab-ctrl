@@ -176,13 +176,13 @@ fn bind_hint(rule: &str) -> Option<Hint> {
         ),
         B::Fixed(F::SocketProxyNotAllowed) => h(
             "bind-mounts",
-            "The docker socket, whatever image mounts it, needs `socket_proxy: read` (or \
-             `write`) in the grant, which only the owner sets.",
+            "No grant admits the docker socket: ask the admin to run \
+             `homelab_compose_baseline_set` for this service or an approved `up`.",
         ),
         B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
-            "Use the socket proxy's read tier; the write tier needs `socket_proxy: write` in \
-             the grant, which only the owner sets.",
+            "Use the read tier; the socket still needs the admin to run \
+             `homelab_compose_baseline_set` for this service or an approved `up`.",
         ),
         B::Fixed(F::CapPrivileged) => h(
             "capabilities",
@@ -717,13 +717,28 @@ mod tests {
             ("unowned_network", "`networks`"),
             ("other_project_volume", "`volumes`"),
             ("floor:docker_system", "`bind_classes`"),
-            ("socket_proxy_not_allowed", "`socket_proxy: read`"),
-            ("socket_proxy_write_not_allowed", "`socket_proxy: write`"),
             ("volume_driver", "`volume_drivers`"),
         ] {
             let h = hint(Refusal::BindDenied, rule).unwrap();
             assert!(h.text.contains(field), "{rule}: {}", h.text);
             assert!(!h.text.contains("node policy"), "{rule}: {}", h.text);
+        }
+    }
+
+    /// The docker socket has no allowance field: a tenant is sent to the
+    /// admin's baseline (`homelab_compose_baseline_set` or an approved `up`),
+    /// never to a grant field.
+    #[test]
+    fn the_socket_hints_send_the_tenant_to_the_admins_baseline() {
+        for rule in ["socket_proxy_not_allowed", "socket_proxy_write_not_allowed"] {
+            let h = hint(Refusal::BindDenied, rule).unwrap();
+            assert!(
+                h.text.contains("homelab_compose_baseline_set"),
+                "{rule}: {}",
+                h.text
+            );
+            assert!(h.text.contains("admin"), "{rule}: {}", h.text);
+            assert!(!h.text.contains("`socket_proxy"), "{rule}: {}", h.text);
         }
     }
 

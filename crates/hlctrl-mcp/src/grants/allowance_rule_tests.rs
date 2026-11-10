@@ -68,7 +68,6 @@ fn allowance_values_are_validated() {
         json!({"cap_add": ["CAP_NET_ADMIN"]}),
         json!({"binds": [{"source": "/srv/../etc", "mode": "ro"}]}),
         json!({"binds": [{"source": "/srv", "mode": "rwx"}]}),
-        json!({"socket_proxy": "root"}),
         json!({"networks": "net-a"}),
         json!({"extra": true}),
         json!({"services": ["web", "web"], "oom": true}),
@@ -365,4 +364,28 @@ fn an_allowance_image_is_refused_as_removed() {
     .unwrap_err();
     assert!(e.to_string().contains("`image`"), "{e}");
     assert!(!REFUSAL_CODES.contains(&"patch_allowance_image_conflict"));
+}
+
+/// A compose allowance that names `socket_proxy` is refused by name as a
+/// removed field (no allowance admits the docker socket; the baseline an
+/// admin set does), in a spec and in a patch alike, whatever else it holds.
+#[test]
+fn an_allowance_socket_proxy_is_refused_as_removed() {
+    for compose in [
+        json!({"socket_proxy": "read"}),
+        json!({"services": ["proxy"], "socket_proxy": "write"}),
+        json!({"networks": ["net-a"], "socket_proxy": "none"}),
+    ] {
+        let e = refusal(rule(project("app"), json!({"compose": compose.clone()})));
+        assert_eq!(e.code(), MALFORMED_SPEC, "{compose}");
+        let text = e.to_string();
+        assert!(
+            text.contains("`socket_proxy`") && text.contains("removed"),
+            "{compose}: {text}"
+        );
+    }
+    let e = GrantPatch::parse(json!({"add_rules": [{"ops": ["compose.up"],
+        "target": project("app"), "compose": {"socket_proxy": "read", "oom": true}}]}))
+    .unwrap_err();
+    assert!(e.to_string().contains("`socket_proxy`"), "{e}");
 }

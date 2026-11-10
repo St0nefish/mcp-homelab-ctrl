@@ -10,13 +10,16 @@
 //! (CLAUDE.md, "Image Tags: The Owner's Policy"): which image a proxy runs
 //! is the project's, and the socket it mounts is contained as an item
 //! instead (an elevated [`crate::baseline::item::Item::SocketProxy`] for a
-//! tenant, admitted by the grant's `socket_proxy` or the baseline).
+//! tenant, admitted only by a baseline that holds it under the service's
+//! recorded definition: no allowance field admits the docker socket).
 //!
 //! Its tier says whether the definition configures it to forward writes,
 //! read from its environment and `command` under the conventions socket
 //! proxies use ([`tier`]); a tier that cannot be read is [`Tier::Write`].
 //! The tier is what the definition asks for, not a property of the image:
-//! the helper does not vouch that an image honours it.
+//! the helper does not vouch that an image honours it. It is reported (the
+//! item, the approval summary) and tells a `read` item from a `write` one in
+//! the baseline; it never admits anything.
 
 use super::extract::ServiceFacts;
 

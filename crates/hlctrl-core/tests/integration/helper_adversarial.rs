@@ -1086,14 +1086,15 @@ async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
 /// and refused a read-write `/proc` (the class admits read-only mounts only).
 /// Every service whose only host mount is the docker socket, and which
 /// nothing widens, is a socket proxy whatever its image (`plain` runs
-/// alpine): its socket is the `socket_proxy` item, admitted a tenant only by
-/// its allowance's `socket_proxy` (`read` for a read-tier one, `write` for
-/// either); a privileged one is no proxy and is refused as any bind.
+/// alpine): its socket is the elevated `socket_proxy` item, which no
+/// allowance admits a tenant (the baseline an admin run recorded does); a
+/// privileged one is no proxy and is refused as any bind.
 /// `compose.run up` refuses the project with exactly the refusals and creates
 /// no container. The admin is admitted all of it with no allowance. A
 /// read-tier proxy whose image is a local tag the registry has never served
-/// (`proxylocal`) comes up as written for a tenant holding `socket_proxy:
-/// read` and for the admin: the helper pulls nothing and pins nothing.
+/// (`proxylocal`) comes up as written for the admin, and then for a tenant
+/// that the admin's run recorded it for: the helper pulls nothing and pins
+/// nothing.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -1105,15 +1106,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     );
     let sock = "/var/run/docker.sock";
     let tenant = |allowance| helper::tenant_allowing(&["bindclass"], allowance);
-    let allowance = || {
-        json!({
-            "all": {"bind_classes": ["host_metrics"]},
-            "services": {
-                "readproxy": {"socket_proxy": "read"},
-                "optedin": {"socket_proxy": "write"},
-            },
-        })
-    };
+    let allowance = || json!({"all": {"bind_classes": ["host_metrics"]}});
 
     let report = config_as(&client, "bindclass", tenant(allowance())).await;
     assert!(report.ok, "{:?}", report.error);
@@ -1121,9 +1114,9 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("metrics", "/proc", "ok:allowance:bind_classes"),
         ("metrics", "/sys", "ok:allowance:bind_classes"),
         ("rwmetrics", "/proc", "not_allowed"),
-        ("readproxy", sock, "ok:allowance:socket_proxy"),
+        ("readproxy", sock, "socket_proxy_not_allowed"),
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
-        ("optedin", sock, "ok:allowance:socket_proxy"),
+        ("optedin", sock, "socket_proxy_write_not_allowed"),
         ("privproxy", sock, "not_allowed"),
         ("plain", sock, "socket_proxy_write_not_allowed"),
     ] {
@@ -1159,9 +1152,11 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     assert_eq!(
         refused,
         [
+            "optedin socket_proxy_write_not_allowed",
             "plain socket_proxy_write_not_allowed",
             "privproxy capability:privileged",
             "privproxy not_allowed",
+            "readproxy socket_proxy_not_allowed",
             "rwmetrics not_allowed",
             "writeproxy socket_proxy_write_not_allowed",
         ]
@@ -1189,20 +1184,18 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         );
     }
 
-    // A local tag the registry has never served runs as written, for a
-    // tenant holding the proxy's tier and for the admin: nothing is pulled
-    // or pinned, and the label names the project's own file only.
-    let proxy_tenant = helper::tenant_allowing(
-        &["proxylocal"],
-        json!({"services": {"localproxy": {"socket_proxy": "read"}}}),
-    );
+    // A local tag the registry has never served runs as written, for the
+    // admin and then for a tenant once the admin's run recorded its socket
+    // in the baseline: nothing is pulled or pinned, and the label names the
+    // project's own file only.
+    let proxy_tenant = helper::tenant(&["proxylocal"]);
     let e = compose_run(
         &client,
         json!({"project": "proxylocal", "verb": "up",
                "role": helper::tenant(&["proxylocal"])}),
     )
     .await
-    .expect_err("a socket proxy needs `socket_proxy`");
+    .expect_err("a socket proxy needs the baseline");
     assert_eq!(
         bind_denied(&e)
             .into_iter()
@@ -1211,7 +1204,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ["socket_proxy_not_allowed"]
     );
     let _cleanup = ProjectCleanup("proxylocal");
-    for (who, role) in [("tenant", proxy_tenant), ("admin", helper::admin())] {
+    for (who, role) in [("admin", helper::admin()), ("tenant", proxy_tenant)] {
         for verb in ["up", "down"] {
             let (r, sink) = compose_run(
                 &client,

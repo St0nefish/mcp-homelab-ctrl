@@ -1760,10 +1760,11 @@ pub struct HostPathReport {
     pub read_only: bool,
     pub allowed: bool,
     /// The rule that allowed it or refused it (§10.3, §10.10). Allowed: what
-    /// the project may use on its own (`project_local`, `secrets_delivery`,
-    /// `socket_proxy:read`); for an admin, `admin` for anything else short of
-    /// the floor; for a tenant, `allowance:<field>` for what its grant's
-    /// allowance admits (`allowance:binds`, `allowance:networks`, ...).
+    /// the project may use on its own (`project_local`, `secrets_delivery`);
+    /// for an admin, `admin` for anything else short of the floor; for a
+    /// tenant, `allowance:<field>` for what its grant's allowance admits
+    /// (`allowance:binds`, `allowance:networks`, ...) and `baseline` for what
+    /// the project's baseline holds.
     /// Refused: a [`BindRule`] id.
     pub rule: String,
     /// A path compose reads written with variables (`${VAR}`) that the
@@ -1890,10 +1891,12 @@ crate::floor::id_enum! {
         /// No rule admits the path.
         NotAllowed => "not_allowed",
         /// The docker socket mounted by a read-tier socket proxy, which the
-        /// tenant's allowance (`socket_proxy`) does not admit.
+        /// tenant's baseline does not hold under the service's definition
+        /// (no allowance admits the socket).
         SocketProxyNotAllowed => "socket_proxy_not_allowed",
         /// The docker socket mounted by a write-tier socket proxy, which the
-        /// tenant's allowance (`socket_proxy: write`) does not admit.
+        /// tenant's baseline does not hold under the service's definition
+        /// (no allowance admits the socket).
         SocketProxyWriteNotAllowed => "socket_proxy_write_not_allowed",
         /// The path cannot be resolved (empty, `~user`).
         InvalidPath => "invalid_path",

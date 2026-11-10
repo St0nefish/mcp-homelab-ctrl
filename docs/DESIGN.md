@@ -1459,7 +1459,8 @@ controller decides:
     pulls or pins an image: a service runs the image its tag names (CLAUDE.md,
     "Image Tags"). A socket proxy (a service whose only host mount is the
     docker socket, whatever its image) is contained by its item: for a
-    tenant the socket needs `socket_proxy` or the baseline. A stale
+    tenant the socket is admitted only by the baseline, under the service's
+    recorded definition (no allowance field admits it). A stale
     container is refused on `start`/`restart`.
   - **Exec into a privileged container** (`docker.exec`, `compose.oneshot`):
     an admin's runs, behind the server's `exec_privileged` approval (§6.2);
