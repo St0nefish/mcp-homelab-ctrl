@@ -242,7 +242,7 @@ An image-based safety check is never the answer to a security finding. Contain t
   itself is `crates/hlctrl-core/tests/integration/helper_*.rs`. See
   `integration/README.md` for the full boot/test/teardown sequence and config
   reference.
-- `docs/DESIGN.md` — architecture, auth model, build phasing (source of
+- `docs/DESIGN.md` — architecture, auth model, components and verification (source of
   truth for how the pieces fit together). `docs/TOOLS.md` — MCP tool
   inventory/spec. `docs/setup.md` — the runbook for standing up a controller and
   its nodes (written for a coding agent to execute). The other `docs/*.md` files
@@ -465,8 +465,8 @@ A per-line parse function therefore removes nothing. Every byte it receives is
 data. **Do not wrap `str::lines()` and do not re-trim its output** — a
 defensive trim layered on the splitter is not belt-and-braces, it is a second,
 subtly different rule applied to bytes the splitter already ruled on. That is
-not hypothetical: four private `trim_row` helpers, one per backend file, each
-stripping *all* trailing `\r` rather than one, disagreed with the transport on
+not hypothetical: private trim helpers, one per backend file, each
+stripping *all* trailing `\r` rather than one, would disagree with the transport on
 `"a\r\r\n"`.
 
 **2. Trimming a stream is not the same as trimming a value.** `.trim()` is
@@ -483,9 +483,9 @@ restore a byte a lower layer already discarded — which is why the minimum is
 the only safe default at the transport, and why this is a project rule rather
 than a per-parser preference.
 
-**4. The danger is silence, not failure.** A row with a trailing space used to
-fail name validation and raise a loud parse error. Now that ZFS dataset names
-and btrfs subvolume names legitimately admit spaces, the same row parses — so
+**4. The danger is silence, not failure.** A row with a trailing space would
+fail name validation and raise a loud parse error, but ZFS dataset names
+and btrfs subvolume names legitimately admit spaces, so the same row parses, and
 an over-trim produces a confident wrong answer instead of a visible error:
 a rollback pre-check reporting a snapshot the node never listed, retention
 handing a trimmed name to `zfs destroy` and reaping the wrong snapshot
@@ -543,9 +543,14 @@ Three rules for how, not just whether:
 3. **Docs never carry this project's own release, protocol or store-schema
    numbers.** Say "the previous release" or "the current protocol"; the code and
    the generated `crates/hlctrl-priv/proto-schema.json` carry the numbers. A
-   version in a doc rots into a correctness bug. Placeholders (`X.Y.Z`) in
-   examples, the workspace-version rules above and third-party versions a doc
-   genuinely depends on are not this project's numbers and may stay.
+   version in a doc rots into a correctness bug. The same goes for counts that
+   grow with the code (tools, ops, rules, tests: point at the list that
+   generates them instead) and for the version of other software a fact was
+   tested with or measured on (say what the behaviour is, and that it is to be
+   re-checked on upgrades). Placeholders (`X.Y.Z`) in examples, the
+   workspace-version rules above, and a third-party version that is a hard
+   requirement or minimum, written as one ("needs Engine 28 or newer"), may
+   stay.
 
 ## Node Operations (project-wide, non-negotiable)
 
@@ -667,7 +672,7 @@ of this section.
   Never push to master; no squash/rebase.
 - **Minimize the number of PRs: one PR per working session or task, however many
   fixes it holds.** CI is long-running and expensive (a full `ci-slow` with the VM
-  suite is about 15 minutes), so never split work into several PRs. Barely related
+  suite runs for many minutes), so never split work into several PRs. Barely related
   changes go in as separate **commits** of the one PR, each with its own
   Conventional Commits message. Do not open a second PR for a follow-up while the
   first is open: add the commit to the first branch. This is the project owner's
@@ -693,7 +698,7 @@ history with `git log --first-parent`); the branch is deleted on merge. A merge
 ships nothing durable: **releases are created only by the owner, by hand.**
 
 **`.gitea/workflows/ci.yml`** (`pull_request`: opened, synchronize, reopened,
-labeled; concurrency `pr-<n>`), three jobs:
+labeled; concurrency `pr-<n>`), with these jobs:
 
 - **`ci-fast`** — always runs; the gate over `lint` (general runner) and `rust`
   (`heavy` runner), which run side by side. `lint`: YAML lint, actionlint (pinned, checksum-verified,
@@ -834,7 +839,7 @@ repaired: `tea releases delete --repo <owner>/homelab-ctrl --confirm
 --delete-tag vX.Y.Z`, merge the fix (master still names X.Y.Z), release again.
 
 **Settings** (Gitea API): merge commits only, delete branch on merge; branch
-protection `master` with `enable_push=false`, the two required checks,
+protection `master` with `enable_push=false`, the required checks,
 `block_on_outdated_branch=false`, 0 approvals; the CI bot as collaborator; label
 `automerge`; tag protection `v*` whitelisting the owner and the CI bot
 (a resume path only — no workflow creates a tag).
