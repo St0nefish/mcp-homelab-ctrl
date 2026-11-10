@@ -2080,6 +2080,53 @@ fn format_baseline(
     }
 }
 
+/// What a baseline change did (`hlctrl compose-baseline-set|add|remove`): one
+/// block per service (or the project items) with the items added (`+`) and
+/// removed (`-`).
+fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let changed = v.get("changed").and_then(|c| c.as_bool()).unwrap_or(false);
+    let created = v.get("created").and_then(|c| c.as_bool()).unwrap_or(false);
+    let _ = writeln!(
+        out,
+        "{} on {}: baseline {}{}",
+        str_field(v, "project"),
+        str_field(v, "node"),
+        if changed { "changed" } else { "unchanged" },
+        if created {
+            " (no record before: seeded from the containers first)"
+        } else {
+            ""
+        }
+    );
+    for c in changes {
+        match c.get("service").and_then(|s| s.as_str()) {
+            Some(s) => {
+                let _ = writeln!(out, "service {s}");
+            }
+            None => out.push_str("project\n"),
+        }
+        for (mark, key) in [("+", "added"), ("-", "removed")] {
+            for entry in c
+                .get(key)
+                .and_then(|a| a.as_array())
+                .map(|a| a.as_slice())
+                .unwrap_or(&[])
+            {
+                let item = entry.get("item").unwrap_or(&serde_json::Value::Null);
+                let elevated = entry
+                    .get("elevated")
+                    .and_then(|e| e.as_bool())
+                    .unwrap_or(false);
+                let _ = writeln!(out, "  {mark} {}", baseline_item_line(item, elevated));
+            }
+        }
+        if c.get("repinned").and_then(|r| r.as_bool()).unwrap_or(false) {
+            out.push_str("  (the definition tenants' elevated items are held to moved)\n");
+        }
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2096,6 +2143,15 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("services").and_then(|s| s.as_object()),
     ) {
         format_baseline(&mut out, v, project_items, services);
+        return out;
+    }
+
+    // A baseline change: `changes` beside `changed`, which no other result has.
+    if let (Some(changes), Some(_)) = (
+        v.get("changes").and_then(|c| c.as_array()),
+        v.get("changed").and_then(|c| c.as_bool()),
+    ) {
+        format_baseline_change(&mut out, v, changes);
         return out;
     }
 
@@ -2574,6 +2630,35 @@ mod tests {
         let empty = serde_json::json!({"node": "box4", "project": "myapp", "exists": false,
             "origin": "seed", "project_items": [], "services": {}});
         assert!(format_table_value_raw(&empty).contains("(no out-of-scope items)"));
+    }
+
+    #[test]
+    fn a_baseline_change_renders_what_was_added_and_removed() {
+        let v = serde_json::json!({
+            "node": "box4", "project": "myapp", "created": false, "changed": true,
+            "changes": [{
+                "node": "box4", "project": "myapp", "service": "web",
+                "added": [{"item": {"kind": "privileged"}, "elevated": true}],
+                "removed": [{"item": {"kind": "cap", "name": "NET_RAW\u{1b}[2J"},
+                             "elevated": false}],
+                "repinned": true
+            }]
+        });
+        let raw = format_table_value_raw(&v);
+        assert!(
+            raw.starts_with("myapp on box4: baseline changed\n"),
+            "{raw}"
+        );
+        assert!(
+            raw.contains("service web\n  + privileged  (elevated)\n"),
+            "{raw}"
+        );
+        assert!(raw.contains("  - cap name=NET_RAW"), "{raw}");
+        assert!(raw.contains("moved"), "{raw}");
+        assert!(!format_table_value(&v).contains('\u{1b}'));
+        let none = serde_json::json!({"node": "box4", "project": "myapp", "created": false,
+            "changed": false, "changes": []});
+        assert!(format_table_value_raw(&none).contains("baseline unchanged"));
     }
 
     #[test]

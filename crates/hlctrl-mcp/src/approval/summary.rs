@@ -215,7 +215,12 @@ fn command_line(argv: &Value) -> Option<String> {
 
 /// One compose item: its kind and its fields (`bind source=/srv rw=true`).
 fn item_text(i: &RenderItem) -> String {
-    let v = serde_json::to_value(&i.item).unwrap_or_default();
+    baseline_item_text(&i.item)
+}
+
+/// [`item_text`] of an item itself.
+fn baseline_item_text(item: &hlctrl_priv::baseline::item::Item) -> String {
+    let v = serde_json::to_value(item).unwrap_or_default();
     let Value::Object(m) = v else {
         return escape_line(&v.to_string()).into_owned();
     };
@@ -436,6 +441,7 @@ fn reason_short(r: &Reason) -> String {
         Reason::LifecycleSteps { steps, .. } => format!("{} steps, listed", steps.len()),
         Reason::RpChange { add: true, .. } => "adds a reverse-proxy network".to_string(),
         Reason::RpChange { add: false, .. } => "removes a reverse-proxy network".to_string(),
+        Reason::BaselineChange { .. } => "changes what tenants may run".to_string(),
     }
 }
 
@@ -489,6 +495,45 @@ fn reason_long(r: &Reason) -> String {
             shown_str(network, false),
             shown_str(node, false)
         ),
+        Reason::BaselineChange {
+            project,
+            service,
+            removed,
+            repinned,
+        } => {
+            let whose = match service {
+                Some(s) => format!(
+                    "service {} of {}",
+                    shown_str(s, false),
+                    shown_str(project, false)
+                ),
+                None => format!("the project items of {}", shown_str(project, false)),
+            };
+            let mut parts = Vec::new();
+            if !removed.is_empty() {
+                parts.push(format!(
+                    "it removes {} item(s) (listed below) from the baseline of {whose}: a \
+                     tenant is admitted them no more and cannot put them back until an admin \
+                     adds them again",
+                    removed.len()
+                ));
+            }
+            if *repinned {
+                parts.push(format!(
+                    "it pins {whose} to its definition as it is now: a tenant keeps an \
+                     elevated item of it only while the definition stays this one"
+                ));
+            }
+            parts.join("; ")
+        }
+    }
+}
+
+/// Whose baseline a baseline tool changes, for its headline.
+fn baseline_scope(service: Option<String>, project: &str) -> String {
+    match service {
+        Some(s) => format!("service {s} of {project}"),
+        None => format!("the project items of {project}"),
     }
 }
 
@@ -538,6 +583,18 @@ fn headline(req: &ApprovalRequest) -> String {
         "homelab_project_create" => at(format!("Create project {}", gs("project"))),
         "homelab_project_teardown" => at(format!("Tear down project {}", gs("project"))),
         "homelab_project_rename" => at(format!("Rename project {}", gs("project"))),
+        "homelab_compose_baseline_set" => at(format!(
+            "Set the baseline of {} from its current definition",
+            baseline_scope(g("service"), &gs("project"))
+        )),
+        "homelab_compose_baseline_add" => at(format!(
+            "Add to the baseline of {}",
+            baseline_scope(g("service"), &gs("project"))
+        )),
+        "homelab_compose_baseline_remove" => at(format!(
+            "Remove from the baseline of {}",
+            baseline_scope(g("service"), &gs("project"))
+        )),
         "homelab_sanoid_set" => at(format!("Set the sanoid policy of {}", dataset())),
         "homelab_sanoid_remove" => at(format!("Remove the sanoid policy of {}", dataset())),
         "homelab_secret_set" => at(format!("Set secret {}{}{}", gs("name"), key(), of())),
@@ -616,6 +673,19 @@ fn gist(req: &ApprovalRequest) -> Option<String> {
         .collect();
     if !elevated.is_empty() {
         parts.push(format!("ELEVATED: {}", elevated.join(", ")));
+    }
+    let removed: Vec<String> = req
+        .reasons
+        .iter()
+        .filter_map(|r| match r {
+            Reason::BaselineChange { removed, .. } => Some(removed),
+            _ => None,
+        })
+        .flatten()
+        .map(|i| baseline_item_text(&i.item))
+        .collect();
+    if !removed.is_empty() {
+        parts.push(format!("REMOVES: {}", removed.join(", ")));
     }
     if let Some(cmd) = t.get("argv").and_then(command_line) {
         parts.push(format!("command: {cmd}"));
@@ -827,6 +897,25 @@ fn render(req: &ApprovalRequest, diff_budget: usize) -> Vec<String> {
     for r in &req.reasons {
         if let Reason::NewItems { items, omitted } = r {
             out.extend(items_lines(items, *omitted));
+        }
+    }
+    for r in &req.reasons {
+        if let Reason::BaselineChange {
+            service, removed, ..
+        } = r
+            && !removed.is_empty()
+        {
+            out.push(match service {
+                Some(s) => format!("Baseline items removed (service {}):", shown_str(s, false)),
+                None => "Baseline items removed (project-wide):".to_string(),
+            });
+            for i in removed {
+                out.push(format!(
+                    "    - {}{}",
+                    baseline_item_text(&i.item),
+                    if i.elevated { ELEVATED } else { "" }
+                ));
+            }
         }
     }
     if let Some(Value::Array(lines)) = t.get(STANDARDS)

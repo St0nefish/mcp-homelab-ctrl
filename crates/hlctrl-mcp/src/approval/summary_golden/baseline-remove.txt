@@ -1,0 +1,14 @@
+Remove from the baseline of service jellyfin of media on box1
+Why it asks: this tool always asks; changes what tenants may run
+REMOVES: device name=/dev/dri/renderD128
+
+Reasons:
+  - every call of this tool asks for approval
+  - it removes 1 item(s) (listed below) from the baseline of service jellyfin of media: a tenant is admitted them no more and cannot put them back until an admin adds them again
+Target (as the server resolved it):
+  node: box1
+  project: media
+  service: jellyfin
+Baseline items removed (service jellyfin):
+    - device name=/dev/dri/renderD128  [ELEVATED: root-equivalent on the node]
+Tool: homelab_compose_baseline_remove (compose.baseline_remove)

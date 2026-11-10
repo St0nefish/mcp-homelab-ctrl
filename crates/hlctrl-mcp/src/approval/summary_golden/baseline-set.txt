@@ -1,0 +1,20 @@
+Set the baseline of service wg of vpn from its current definition on box1
+Why it asks: this tool always asks; changes what tenants may run; new compose content (2 items, 1 elevated)
+ELEVATED: privileged (wg) · REMOVES: cap name=SYS_ADMIN
+
+Reasons:
+  - every call of this tool asks for approval
+  - it removes 1 item(s) (listed below) from the baseline of service wg of vpn: a tenant is admitted them no more and cannot put them back until an admin adds them again; it pins service wg of vpn to its definition as it is now: a tenant keeps an elevated 
+      item of it only while the definition stays this one
+  - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+Target (as the server resolved it):
+  node: box1
+  project: vpn
+  service: wg
+New compose items (nothing established them yet):
+  service wg:
+    - privileged  [ELEVATED: root-equivalent on the node]
+    - cap name=NET_ADMIN
+Baseline items removed (service wg):
+    - cap name=SYS_ADMIN  [ELEVATED: root-equivalent on the node]
+Tool: homelab_compose_baseline_set (compose.baseline_set)

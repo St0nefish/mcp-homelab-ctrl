@@ -461,7 +461,8 @@ impl crate::HomelabServer {
     }
 
     /// Record `approved` in its project's baseline (`compose.baseline_add`):
-    /// the response's `baseline` value, `{added, created}` or `{error}`
+    /// the response's `baseline` value, `{added, created, changes}` (the
+    /// structured `BaselineChange`s the helper reported) or `{error}`
     /// (the call itself already succeeded and is not failed by it); `None`
     /// when nothing was approved.
     /// Only the items the approval showed in full are recorded
@@ -482,7 +483,9 @@ impl crate::HomelabServer {
             )
             .await
             {
-                Ok(r) => json!({"added": r.added, "created": r.created}),
+                Ok(r) => {
+                    json!({"added": r.added, "created": r.created, "changes": r.changes})
+                }
                 Err(e) => {
                     tracing::warn!(project = %a.project.as_str(), error = %e,
                         "approved items were not recorded in the baseline");

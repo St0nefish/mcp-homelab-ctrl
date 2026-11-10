@@ -32,6 +32,7 @@ const ENVELOPE: &[&str] = &["/message", "/data", "/holders/*/holder/reason"];
 const WRITE_WITH_STANDARDS: &[&str] = &[
     "/diff",
     "/baseline/error",
+    "/baseline/changes",
     "/standards/findings/*/quote",
     "/standards/findings/*/message",
     "/standards/findings/*/fix",
@@ -171,7 +172,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ("homelab_docker_exec", &["/stdout", "/stderr"]),
     (
         "homelab_compose_run",
-        &["/stdout", "/stderr", "/baseline/error"],
+        &["/stdout", "/stderr", "/baseline/error", "/baseline/changes"],
     ),
     ("homelab_lock_status", &["/locks/*/holder/reason"]),
     (
@@ -193,6 +194,7 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/stdout",
             "/containers/*/reported",
             "/baseline/error",
+            "/baseline/changes",
             "/standards/findings/*/quote",
             "/standards/findings/*/message",
             "/standards/findings/*/fix",
@@ -203,6 +205,10 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
     ),
     // Item values come from compose files; service names are the keys.
     ("homelab_compose_baseline", &["/project_items", "/services"]),
+    // The changes quote the items of a compose file and the record.
+    ("homelab_compose_baseline_set", &["/changes"]),
+    ("homelab_compose_baseline_add", &["/changes"]),
+    ("homelab_compose_baseline_remove", &["/changes"]),
     // A finding quotes and names what a compose file holds.
     (
         "homelab_compose_standards",
@@ -1090,9 +1096,15 @@ mod tests {
             standards: None,
         };
         // After an approval whose `compose.baseline_add` failed, the
-        // handler adds `baseline: {error: <envelope>}`.
+        // handler adds `baseline: {error: <envelope>}`; after one that
+        // succeeded, `baseline: {added, created, changes}`.
         let with_baseline = |mut v: Value| {
             v["baseline"] = json!({"error": {"error": "helper", "message": "m"}});
+            v
+        };
+        let with_changes = |mut v: Value| {
+            v["baseline"] = json!({"added": 1, "created": false, "changes": [{
+                "project": "app", "service": "web", "added": [], "removed": []}]});
             v
         };
         // An admin's write with an excepted standards finding.
@@ -1108,6 +1120,7 @@ mod tests {
             &[
                 edit.clone(),
                 with_baseline(edit.clone()),
+                with_changes(edit.clone()),
                 with_standards(edit),
             ],
         );
@@ -1117,6 +1130,7 @@ mod tests {
             &[
                 write.clone(),
                 with_baseline(write.clone()),
+                with_changes(write.clone()),
                 with_standards(write),
             ],
         );
