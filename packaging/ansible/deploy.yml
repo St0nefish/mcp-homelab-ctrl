@@ -1,7 +1,7 @@
 ---
 # Install hlctrl-priv on the Ubuntu nodes. From the repository root:
-#   ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
-#   ansible-playbook -i "$(hlctrl config path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
+#   ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass --check --diff
+#   ansible-playbook -i "$(hlctrl state path)/ansible/inventory" packaging/ansible/deploy.yml --ask-become-pass
 #
 # Registry credentials (all optional; without them the download is anonymous and root's
 # docker config is left alone), from the inventory:
@@ -60,7 +60,7 @@
           - hlctrl_priv_authorized_keys | reject('match', hlctrl_deploy_key_pattern) | list | length == 0
           - hlctrl_priv_sha256 is match('^[0-9a-f]{64}$')
         fail_msg: >-
-          hlctrl_key.pub in homelab-ctrl-config must hold the controller's OpenSSH public key(s),
+          hlctrl_key.pub in homelab-state must hold the controller's OpenSSH public key(s),
           one per line, with no options; and the .sha256 of release {{ hlctrl_priv_version }}
           must be published.
       vars:

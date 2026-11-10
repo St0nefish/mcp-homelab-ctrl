@@ -346,7 +346,7 @@ fn refuse_helper_mounts(
                 &d.to_string(),
                 format!(
                     "{d} is mounted at {mp}, which holds the helper's own files; they change \
-                     only through the config repo and helper.update"
+                     only through the state repo and helper.update"
                 ),
             )
             .with("mountpoint", mp));

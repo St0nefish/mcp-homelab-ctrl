@@ -198,7 +198,7 @@ pub const fn refuses(rule: FloorRule, op: Operation, caller: CallerKind) -> bool
     match (rule, Direction::of(op), caller) {
         // A write there creates or destroys a snapshot, corrupts dockerd's
         // layer store, or changes the helper's own files (which move only
-        // through the config repo and `helper.update`): refused for every
+        // through the homelab-state repo and `helper.update`): refused for every
         // role, whatever approved it.
         (
             FloorRule::SnapshotDir | FloorRule::DockerSystem | FloorRule::HelperIntegrity,
