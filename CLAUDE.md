@@ -328,7 +328,7 @@ armed PR that touches a code path, on the PR merged onto master
 ## Conventions
 
 - Rust edition 2024; the toolchain version is written in exactly one place,
-  `channel` in `rust-toolchain.toml` (currently 1.98.0). Bumping it means
+  `channel` in `rust-toolchain.toml`. Bumping it means
   editing that line and nothing else: the workflows read it with
   `.gitea/scripts/rust-version.sh` and pass it to `dtolnay/rust-toolchain`
   (`toolchain:`), and `.gitea/scripts/build-image.sh` passes it to the
@@ -529,7 +529,7 @@ caller were an untrusted agent. The usage text served to agents
 (`service-usage.md`) tells an admin session that anything short of the floor
 can be approved, and tells a tenant that its scope is final.
 
-Two rules for how, not just whether:
+Three rules for how, not just whether:
 
 1. **Specs describe what the system is — never how it got there.** No rejected
    alternatives, no evolution narratives, no "previously this said X", no
@@ -540,6 +540,12 @@ Two rules for how, not just whether:
    mark it explicitly as unverified. Point-in-time records — completed migration
    plans, review write-ups, campaign trackers — belong in `docs/decisions/`,
    not alongside the living specs.
+3. **Docs never carry this project's own release, protocol or store-schema
+   numbers.** Say "the previous release" or "the current protocol"; the code and
+   the generated `crates/hlctrl-priv/proto-schema.json` carry the numbers. A
+   version in a doc rots into a correctness bug. Placeholders (`X.Y.Z`) in
+   examples, the workspace-version rules above and third-party versions a doc
+   genuinely depends on are not this project's numbers and may stay.
 
 ## Node Operations (project-wide, non-negotiable)
 
