@@ -7,8 +7,10 @@
 > `security-review-upgrade-steps.md`, whose node-policy allowlists are retired. The living
 > specs (`docs/setup.md`, `docs/TOOLS.md`, `docs/operation-safety-architecture.md`,
 > `crates/hlctrl-core/docs/service-usage.md`) describe the resulting system. Apply the
-> steps from a session that reaches the controller host, the nodes, the config repo and the
-> forge; tick each box as it is done.
+> steps from a session that reaches the controller host, the nodes, the config and state
+> repos and the forge; tick each box as it is done. The release also merges the config repo
+> (`homelab-ctrl-config`) into `homelab-state` (1.10, 3.9): before 1.10, "the config repo"
+> is `homelab-ctrl-config`; from 1.10 on, configuration lives in `homelab-state`.
 >
 > Items marked **(unverified)** were not checked against the code or a live deployment
 > when this was written.
@@ -28,7 +30,8 @@
   crates and the signed `hlctrl-priv`, opens the NixOS bump PR when `NIX_CONFIG_REPO` is
   set, then pokes Watchtower, which recreates the `hlctrl-mcp` container **with its existing
   compose config** and the new image, and gates on `/healthz`.
-- The new server, at startup, pulls the config clone, reconciles node policy (a
+- The new server, at startup, pulls its one clone, `homelab-state`, which holds the
+  configuration from 1.10 on, reconciles node policy (a
   `policy.sync` only where a node's policy digest differs from its file in the clone), then
   updates the helper on every node whose loaded policy has an `update:` section
   (`propagate.rs` `Propagator::update_helpers`), then reconciles each node it updated
@@ -200,8 +203,8 @@ longer, so update them soon after the canary checks pass:
       let the **old** server's webhook sync it (or restart the old server). Confirm with
       `hlctrl privileges --status --all-nodes` (old CLI) that only the canary is opted in.
 - [ ] Know how each other node will be updated afterwards:
-  - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`):
-    restore `update:` in the config repo and let the new server sync it (`policy.sync` to
+  - **Config-repo mode** (Ansible `hlctrl_priv_config_repo_url`, NixOS `configRepoUrl`;
+    renamed in 3.9): restore `update:` in `homelab-state` and let the new server sync it (`policy.sync` to
     an old helper is unchanged, so it is served); then `hlctrl privileges --update --node
     <n>`. **(unverified** as a sequence**)**
   - **Ansible, binary only:** `packaging/ansible/update-binary.yml` (needs
@@ -238,7 +241,8 @@ longer, so update them soon after the canary checks pass:
 ### 1.8 `server.yaml`: draft, do not commit
 
 - [ ] Draft the `shared` and `approval` sections (3.2) on a branch of the config repo. The
-      0.3.32 server rejects both keys.
+      0.3.32 server rejects both keys. After 1.10 the file lives in `homelab-state`: carry
+      the draft onto a branch there.
 - [ ] Write the draft in the release's shapes only: the release accepts no older form and
       refuses the whole file on one. `approval.gate.unavailable` is the map
       `{dynamic: allow|refuse, always: allow|refuse}` (a scalar `allow`/`refuse` is
@@ -354,6 +358,78 @@ longer, so update them soon after the canary checks pass:
         already accepted as JWTs, and dbm's client-credentials token is one (checked
         2026-11-09).
 
+### 1.10 One state repo: copy the configuration, freeze it, retire `HL_CONFIG_*`
+
+The release also merges `homelab-ctrl-config` into `homelab-state`
+(`docs/setup.md`, the state repo). The new server and CLI read the inventory, `server.yaml`
+and the node policies from the state clone, commit only under `changes/` and `baseline/`
+(`hlctrl_core::git::GitRepo::land_tool_commit`), and **refuse to start** while any retired
+variable is set (`hlctrl_core::config::RETIRED_VARS`: every `HL_CONFIG_*`, and
+`HL_STATE_WEBHOOK_BRANCH`). The 0.3.32 server still reads the config clone until its
+redeploy, and Watchtower recreates the container with the compose config it finds, so the
+compose change below is made just before the release and must leave the old server
+serving. Do this after 1.5 (it copies the policies 1.5 produced) and after the canary's
+`update:` edits of 1.6, as the last step before the release. From here until 3.9, edit
+configuration nowhere: the copy below is the one the new server starts from.
+
+- [ ] **Check the state repo's pre-receive hook.** It validates changelog Markdown; it must
+      accept a push that adds files outside `changes/`. If it rejects other paths, change
+      the hook first. **(unverified:** the hook's rules are not in this repository**)**
+- [ ] **Copy the configuration in one commit.** In a working copy of `homelab-state`
+      (current with its remote), copy every tracked file of `homelab-ctrl-config` at the
+      same relative path: `inventory/`, `server.yaml`, `nodes/`, and whatever else that
+      repo holds at its root (`hlctrl_key.pub`, the Ansible `ansible/` directory, per
+      `packaging/README.md`). First check that none of those paths exists in
+      `homelab-state`, and that the config repo has no `changes/` or `baseline/`.
+
+      ```bash
+      git -C <config-wc> pull --ff-only && git -C <state-wc> pull --ff-only
+      git -C <config-wc> ls-files > /tmp/config-files
+      git -C <state-wc> ls-files | grep -Fxf /tmp/config-files  # must print nothing
+      git -C <config-wc> archive HEAD | tar -x -C <state-wc>
+      git -C <state-wc> add -A
+      git -C <state-wc> commit -m "config: move homelab-ctrl-config into homelab-state (<config sha>)"
+      git -C <state-wc> push
+      ```
+
+      The 0.3.32 server pulls this into its state clone and ignores it (it reads
+      configuration from its config clone only). Record the config repo's head sha in the
+      message: it is what 3.9 compares against.
+- [ ] **`HL_STATE_TOKEN` can push to `homelab-state`.** It already pushes the changelog;
+      confirm it is still scoped `write:repository` with write access to the repo, since
+      the new server's only clone is this one. A server that cannot push reports changelog
+      entries `logged: false`; nothing else needs write.
+- [ ] **Controller compose: remove every `HL_CONFIG_*` variable** (`HL_CONFIG_REPO`,
+      `HL_CONFIG_URL`, `HL_CONFIG_BRANCH`, `HL_CONFIG_SYNC`, `HL_CONFIG_TOKEN` and its
+      `_FILE`/`_OP_REF`, `HL_CONFIG_WEBHOOK_SECRET` and its `_FILE`/`_OP_REF`,
+      `HL_CONFIG_WEBHOOK_REPO`) and `HL_STATE_WEBHOOK_BRANCH`, and their `secrets:`
+      entries. If `HL_STATE_WEBHOOK_BRANCH` was not `master`, set `HL_CHANGELOG_BRANCH` to
+      it. Keep `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_TOKEN`,
+      `HL_STATE_WEBHOOK_SECRET` (and `HL_STATE_WEBHOOK_REPO` if set).
+
+      Without `HL_CONFIG_REPO` the 0.3.32 server looks for its config clone at its default
+      path, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else
+      `$HOME/.local/share/hlctrl/homelab-ctrl-config` (`HOME` is `/root` in the old image).
+      To keep it serving the inventory until the redeploy, mount the existing config clone
+      there (for example the volume that held `HL_CONFIG_REPO`, at
+      `/root/.local/share/hlctrl/homelab-ctrl-config`); the new server never reads that path.
+      Without the mount the old server starts without a config clone: no inventory, the
+      last-good policy, until the redeploy. Either way it can no longer pull the config
+      repo (no token, no webhook secret), which is what freezes it.
+      **(unverified:** the old image's `HOME`/`XDG_DATA_HOME` and its startup without the
+      variables were not run**)**
+
+      `docker compose up -d`, then check the old server: `/healthz` `checks.config_repo`
+      is `ok` (with the mount) and one read tool answers.
+- [ ] **Gitea webhooks: one hook, on `homelab-state`.** Delete the push webhook of
+      `homelab-ctrl-config` (the old server now refuses its deliveries anyway). Keep the
+      `homelab-state` hook: push events, target `https://<server>/webhook/gitea`, secret
+      `HL_STATE_WEBHOOK_SECRET`, branch filter the repo's branch (`HL_CHANGELOG_BRANCH`,
+      default `master`). The new server handles every path on it: a push that changed only
+      `changes/` or `baseline/` is pulled, any other push is applied (`server.yaml` reload,
+      `nodes/<host>/**` policy.sync, inventory reload).
+- [ ] Keep `homelab-ctrl-config` itself until 3.9 (a 0.3.32 rollback needs it, section 4).
+
 ## 2. The release
 
 - [ ] The owner runs
@@ -463,7 +539,7 @@ network is refused it; operator sessions are unaffected.
       `hlctrl privileges --check --node <canary>` lists no refused op.
 - [ ] `hlctrl-priv check-policy /etc/hlctrl/policy.yaml` on the node prints `policy ok`.
       A `policy refused` naming a retired key means 1.5 missed this node: remove the key in
-      the config repo and let it sync.
+      `homelab-state` and let it sync.
 - [ ] Baseline directory: `stat -c '%U %a' /var/lib/hlctrl-priv/baseline` is `root 700`.
       The Ansible role and the NixOS module install it through
       `packaging/systemd/hlctrl-priv.tmpfiles.conf`; `helper.update` replaces only the
@@ -673,6 +749,60 @@ Both:
   new approval trigger, `rp_change` (default `ask`), asks before a route is added or
   removed. Route, teardown and rename are not grantable; create and drift are.
 
+### 3.9 One state repo: workstations, nodes, archive
+
+After 3.1 passes, finish the move started in 1.10. Configuration edits are made in
+`homelab-state` from now on, by hand and push, as before; the server and the CLI never
+write them.
+
+- [ ] **The new server reads the merged repo.** `/healthz` has `checks.state_repo: ok` and
+      no `config_repo`; the startup report's `policy_sync` steps are `skipped` (in sync) or
+      `ok`, none `no_policy_file`; `homelab_status` lists the inventory's nodes.
+- [ ] **The configuration matches.** With the config working copy at the sha recorded in
+      1.10, `diff -r <config-wc> <state-wc> -x .git -x changes -x baseline` reports only
+      files that `homelab-state` alone has (`Only in <state-wc>`), or edits made in
+      `homelab-state` since.
+- [ ] **Workstations.** Remove every `HL_CONFIG_*` variable (and `HL_STATE_WEBHOOK_BRANCH`)
+      from each shell profile, direnv or service unit that runs `hlctrl`; the new CLI
+      refuses to start while one is set, naming its replacement. Then delete the CLI's old
+      clone, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (default
+      `~/.local/share/hlctrl/homelab-ctrl-config`), and run `hlctrl state sync`.
+      `hlctrl config path|sync` no longer exists; scripts use `hlctrl state path|sync`.
+- [ ] **Nodes in policy-repo mode** (they pull their own policy; formerly "config-repo
+      mode"). The option is renamed, with no alias:
+  - Ansible: `hlctrl_priv_config_repo_url` is `hlctrl_priv_policy_repo_url`, and
+    `hlctrl_priv_config_git_credentials` is `hlctrl_priv_policy_git_credentials` (its value
+    stays `/root/.config/git/credentials-hlctrl-config`); the role fails on the old names.
+    `hlctrl_priv_config_dir` is unchanged.
+  - NixOS: `services.hlctrl-priv.configRepoUrl` is `policyRepoUrl`; the old name fails
+    evaluation naming the new one. `configDir` is unchanged. Rename it in the flake that
+    takes the release's `nixbump` PR, or that PR's evaluation fails.
+
+  For each such node, one at a time:
+
+  - [ ] The git-credentials file (`/root/.config/git/credentials-hlctrl-config`) holds a
+        **read-only** token that can read `homelab-state` (a token scoped to the config repo
+        alone, or a line carrying that repo's path, is replaced). Root-owned, 0600.
+  - [ ] Set the renamed option to the `homelab-state` URL and apply (the role, or
+        `nixos-rebuild switch`).
+  - [ ] Move the node's clone off the old repo. Its `policy.sync` fetches from the clone's
+        own `origin` and refuses a commit that does not descend from the installed one, so
+        the clone of `homelab-ctrl-config` is replaced, not repointed: remove
+        `/var/lib/hlctrl-config` (or the node's `configDir`). Ansible: re-run the role,
+        which clones `homelab-state` shallow and sparse. NixOS: `hlctrl privileges --check
+        --node <n>` or the next push touching `nodes/<n>/` runs `policy.sync`, whose
+        bootstrap clones it from the new URL. Between the removal and the new clone the
+        helper has no policy and serves `policy.sync` only.
+        **(unverified:** the bootstrap after removal was not run on a node**)**
+  - [ ] `git -C /var/lib/hlctrl-config remote get-url origin` names `homelab-state`, and
+        `hlctrl-priv check-policy <policyPath>` prints `policy ok`.
+
+- [ ] **Drop the old config clone's mount** from the controller compose, if 1.10 added one.
+- [ ] **Archive `homelab-ctrl-config`** in Gitea (Settings, archive) once every node and
+      workstation reads `homelab-state` and the release is confirmed healthy. Revoke the
+      read-only token that was `HL_CONFIG_TOKEN`, and any node token scoped to that repo
+      only.
+
 ## 4. Rollback limits
 
 - **The server and the helpers roll back together.** A 0.3.32 server and a protocol 7
@@ -691,6 +821,9 @@ Both:
   both images, so only the dropped `/root/.ssh` mount (3.1) comes back. Root reads the
   `PUID`-owned files, so nothing is chowned back.
 - **Baseline records** on the nodes are ignored by a 0.3.32 helper and harmless.
+- **The repo merge** (1.10): a 0.3.32 server needs its `HL_CONFIG_*` variables and the
+  config repo back. Until 3.9 archives it, `homelab-ctrl-config` is unchanged since 1.10;
+  carry any configuration committed to `homelab-state` since then back to it by hand.
 
 ## Appendix A. For this deployment
 

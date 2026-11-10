@@ -35,14 +35,14 @@
 
 use super::*;
 
-/// The directory the config repo is cloned into, unless
+/// The directory the policy repo is cloned into, unless
 /// [`CONFIG_DIR_ENV`] names another.
 pub const DEFAULT_CONFIG_DIR: &str = "/var/lib/hlctrl-config";
 
 /// Names the config clone's directory.
 pub const CONFIG_DIR_ENV: &str = "HLCTRL_CONFIG_DIR";
 
-/// Names the config repository to clone. Bootstrap is on only when it is
+/// Names the policy repository (homelab-state) to clone. Bootstrap is on only when it is
 /// set.
 pub const CONFIG_URL_ENV: &str = "HLCTRL_CONFIG_URL";
 
@@ -91,7 +91,7 @@ impl ArgValue for RepoUrl {
     }
 }
 
-/// The node's name in the config repo, the `<host>` of
+/// The node's name in the policy repo, the `<host>` of
 /// `nodes/<host>/policy.yaml`: `[A-Za-z0-9._-]`, at most 253 bytes, starting
 /// with a letter or digit, no `..`.
 #[derive(Debug, Clone, PartialEq, Eq)]

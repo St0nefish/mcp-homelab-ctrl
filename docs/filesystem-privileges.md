@@ -177,9 +177,10 @@ other peer with `unauthorized`, when:
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
 running node (the packagings use it at build and install time, with `--no-owner-check`).
 
-**Clone mode.** With the Ansible role's `hlctrl_priv_config_repo_url`, the file is
+**Clone mode.** With the Ansible role's `hlctrl_priv_policy_repo_url` (the NixOS module's
+`policyRepoUrl`), the file is
 `<hlctrl_priv_config_dir>/nodes/<host>/policy.yaml` (default directory
-`/var/lib/hlctrl-config`) in a root-owned clone of the config repo `homelab-ctrl-config`,
+`/var/lib/hlctrl-config`) in a root-owned clone of the state repo `homelab-state`,
 named by `HLCTRL_POLICY_PATH`. The clone is shallow (cloned with `--depth 1`, then holding
 the commits fetched since) and sparse (that directory only), so the node never holds the
 inventory, the server policy or other nodes' policy; it is root-owned, mode 0755, and the
@@ -192,7 +193,7 @@ branch, `rev-parse FETCH_HEAD^{commit}` once to pin the fetched commit, `merge-b
 --hard <commit>`, after which the live file is read back and must match the validated
 blob. The credentials are the file `/root/.config/git/credentials-hlctrl-config`
 (root-owned, mode 0600 or 0400, placed by the operator, holding a read-only token or the
-equivalent of a read-only deploy key for the config repo), read by a get-only credential
+equivalent of a read-only deploy key for the state repo), read by a get-only credential
 helper passed per command and never stored in the clone: git cannot rewrite or erase the
 file, so a `401` leaves the token in place. The fetch needs the network, so the unit allows
 `AF_INET` and `AF_INET6` as well as `AF_UNIX`.
@@ -248,18 +249,20 @@ What the helper refuses, leaving the work tree and the live policy as they were:
   the fetch fails and the link now resolves elsewhere (a secrets manager switched
   generations mid-sync), the fetch is run once more with the new target.
 
-**The controller holds no write credential for the config repo.** Validation is a syntax
-and host check, not an authorization check: a node applies any valid policy that reaches its
-branch. Node policy therefore lives in its own repo, `homelab-ctrl-config`, which only the
-human admin writes. The server reads it with a read-only token (`HL_CONFIG_TOKEN`) and
-triggers `policy.sync`, but holds nothing that can push to it, so a compromised server cannot
-widen a node's `roots` or `allow_paths` — the boundary is structural
-(which repo a credential is authorized on), not a Gitea path pattern or pre-receive hook.
-The server's other credential, the state token (`HL_STATE_TOKEN`), can push changelog commits
-to `homelab-state`; it **must not be authorized on the config repo** (the server refuses to
-start when the two tokens are one, but cannot see what Gitea grants a token). The nodes'
-credentials are read-only as well. The helper does not and cannot check any of this;
-`docs/decisions/config-repo-split.md` is the setup runbook.
+**The controller never writes node policy.** Validation is a syntax and host check, not an
+authorization check: a node applies any valid policy that reaches its branch. Node policy
+is configuration in `homelab-state` (`nodes/<host>/policy.yaml`), which only the human
+admin writes, by hand. The server's credential (`HL_STATE_TOKEN`) has write access to the
+repo, because the server pushes the changelog (`changes/`) and the compose baselines
+(`baseline/`); the boundary that keeps it off the configuration is the controller's write
+guard (`GitRepo::land_tool_commit` in `hlctrl-core`, the only code that writes to the
+repo, server and CLI alike): it refuses, as `write_refused` and before anything is pushed,
+any change to a path outside `changes/` and `baseline/`, and never force-pushes or rewrites
+a human commit. The guard is a property of the controller's code, not of the token: a
+process that holds `HL_STATE_TOKEN` and does not use the guard can push anywhere in the
+repo, and the nodes would apply a valid policy it pushed. The nodes' credentials are
+read-only. The helper does not and cannot check any of this; `docs/setup.md` is the setup
+runbook.
 
 ### 2.5 Sysctl
 
@@ -561,7 +564,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   `/root/.config/git/credentials-hlctrl-config`).
   No mutating op changes them, nor a directory above them (renaming or re-owning it would
   move them); an admin still reads them, except the two credentials. They change through
-  the config repo (`policy.sync`), `helper.update` and the node's own provisioning. The
+  the state repo (`policy.sync`), `helper.update` and the node's own provisioning. The
   rule is judged on the path the resolver reached, so a root that happens to cover one of
   them does not lift it.
 

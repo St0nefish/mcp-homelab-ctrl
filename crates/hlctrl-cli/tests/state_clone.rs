@@ -1,10 +1,10 @@
-//! Hermetic tests of the CLI-managed clones: `homelab-ctrl-config` (the
-//! inventory) and `homelab-state` (the changelog).
+//! Hermetic tests of the CLI-managed clone of `homelab-state` (the
+//! inventory, the server and node policy, the changelog).
 //!
-//! They run the real `hlctrl` binary against throwaway local git repos used
-//! as `HL_CONFIG_URL` and `HL_STATE_URL`; nothing touches the network or the
-//! user's own clones. An explicit `HL_*_REPO` turns syncing off, so tests
-//! that exercise it also set `HL_*_SYNC=auto`.
+//! They run the real `hlctrl` binary against a throwaway local git repo used
+//! as `HL_STATE_URL`; nothing touches the network or the user's own clone. An
+//! explicit `HL_STATE_REPO` turns syncing off, so tests that exercise it also
+//! set `HL_STATE_SYNC=auto`.
 
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
@@ -22,61 +22,46 @@ fn git(dir: &Path, args: &[&str]) {
     assert!(st.success(), "git {args:?} failed");
 }
 
-/// A local origin with `rel` committed on `master`.
-fn origin_with(rel: &str, text: &str) -> tempfile::TempDir {
+/// A local origin of the state repo on `master`: the inventory and a
+/// changelog entry.
+fn origin() -> tempfile::TempDir {
     let o = tempfile::tempdir().unwrap();
     git(o.path(), &["init", "-q", "-b", "master"]);
-    let p = o.path().join(rel);
-    std::fs::create_dir_all(p.parent().unwrap()).unwrap();
-    std::fs::write(p, text).unwrap();
+    for (rel, text) in [
+        ("inventory/nodes.yaml", NODES_YAML),
+        ("changes/first.md", "entry\n"),
+    ] {
+        let p = o.path().join(rel);
+        std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+        std::fs::write(p, text).unwrap();
+    }
     git(o.path(), &["add", "."]);
     git(o.path(), &["commit", "-q", "-m", "base"]);
     o
 }
 
-/// The config origin (the inventory) and the state origin (a changelog
-/// entry).
-struct Origins {
-    config: tempfile::TempDir,
-    state: tempfile::TempDir,
+/// Where the clone goes under `t`.
+fn root(t: &Path) -> PathBuf {
+    t.join("state")
 }
 
-fn origins() -> Origins {
-    Origins {
-        config: origin_with("inventory/nodes.yaml", NODES_YAML),
-        state: origin_with("changes/first.md", "entry\n"),
-    }
+/// `hlctrl` with a clean environment, pointed at `root` / `url`, synced.
+fn hlctrl(root: &Path, url: &Path, args: &[&str]) -> Output {
+    hlctrl_env(root, url, &[], args)
 }
 
-/// Where the two clones go under `t`.
-struct Roots {
-    config: PathBuf,
-    state: PathBuf,
-}
-
-fn roots(t: &Path) -> Roots {
-    Roots {
-        config: t.join("config"),
-        state: t.join("state"),
-    }
-}
-
-/// `hlctrl` with a clean environment, pointed at `r` / `o`, both clones
-/// synced.
-fn hlctrl(r: &Roots, config_url: &Path, state_url: &Path, args: &[&str]) -> Output {
-    Command::new(env!("CARGO_BIN_EXE_hlctrl"))
-        .env_clear()
+fn hlctrl_env(root: &Path, url: &Path, env: &[(&str, &str)], args: &[&str]) -> Output {
+    let mut cmd = Command::new(env!("CARGO_BIN_EXE_hlctrl"));
+    cmd.env_clear()
         .env("PATH", std::env::var_os("PATH").unwrap_or_default())
-        .env("HOME", r.state.parent().unwrap())
-        .env("HL_STATE_REPO", &r.state)
-        .env("HL_STATE_URL", state_url)
-        .env("HL_STATE_SYNC", "auto")
-        .env("HL_CONFIG_REPO", &r.config)
-        .env("HL_CONFIG_URL", config_url)
-        .env("HL_CONFIG_SYNC", "auto")
-        .args(args)
-        .output()
-        .expect("hlctrl runs")
+        .env("HOME", root.parent().unwrap())
+        .env("HL_STATE_REPO", root)
+        .env("HL_STATE_URL", url)
+        .env("HL_STATE_SYNC", "auto");
+    for (k, v) in env {
+        cmd.env(k, v);
+    }
+    cmd.args(args).output().expect("hlctrl runs")
 }
 
 fn stdout(o: &Output) -> String {
@@ -94,211 +79,139 @@ fn commit_extra(origin: &Path) {
 }
 
 #[test]
-fn state_and_config_path_print_their_roots_without_cloning() {
+fn state_path_prints_the_root_without_cloning() {
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-    let unused = Path::new("unused");
-    let out = hlctrl(&r, unused, unused, &["state", "path"]);
+    let r = root(t.path());
+    let out = hlctrl(&r, Path::new("unused"), &["state", "path"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).trim_end(), r.state.display().to_string());
-    let out = hlctrl(&r, unused, unused, &["config", "path"]);
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert_eq!(stdout(&out).trim_end(), r.config.display().to_string());
-    assert!(
-        !r.state.exists() && !r.config.exists(),
-        "`path` must not clone"
-    );
+    assert_eq!(stdout(&out).trim_end(), r.display().to_string());
+    assert!(!r.exists(), "`path` must not clone");
 }
 
 #[test]
-fn both_paths_default_under_xdg_data_home() {
+fn the_path_defaults_under_xdg_data_home() {
     let t = tempfile::tempdir().unwrap();
-    for (cmd, dir) in [
-        ("state", "homelab-state"),
-        ("config", "homelab-ctrl-config"),
-    ] {
-        let out = Command::new(env!("CARGO_BIN_EXE_hlctrl"))
-            .env_clear()
-            .env("XDG_DATA_HOME", t.path())
-            .args([cmd, "path"])
-            .output()
-            .expect("hlctrl runs");
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert_eq!(
-            stdout(&out).trim_end(),
-            t.path().join("hlctrl").join(dir).display().to_string()
-        );
+    let out = Command::new(env!("CARGO_BIN_EXE_hlctrl"))
+        .env_clear()
+        .env("XDG_DATA_HOME", t.path())
+        .args(["state", "path"])
+        .output()
+        .expect("hlctrl runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert_eq!(
+        stdout(&out).trim_end(),
+        t.path()
+            .join("hlctrl")
+            .join("homelab-state")
+            .display()
+            .to_string()
+    );
+}
+
+/// `hlctrl config` is gone: no subcommand of that name parses.
+#[test]
+fn there_is_no_config_subcommand() {
+    let t = tempfile::tempdir().unwrap();
+    for sub in ["path", "sync"] {
+        let out = hlctrl(&root(t.path()), Path::new("unused"), &["config", sub]);
+        assert!(!out.status.success(), "`config {sub}` must not parse");
     }
 }
 
+/// A retired `HL_CONFIG_*` variable stops every command, naming its
+/// replacement, before anything is cloned.
 #[test]
-fn state_sync_clones_then_updates_the_state_clone_only() {
-    let o = origins();
+fn a_retired_config_variable_stops_the_cli() {
+    let o = origin();
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "state", "sync"],
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("\"cloned\""), "{}", stdout(&out));
-    assert!(r.state.join("changes/first.md").is_file());
-    assert!(
-        !r.config.exists(),
-        "`state sync` does not touch the config clone"
-    );
-
-    commit_extra(o.state.path());
-    // `state sync` is forced: it pulls even inside the freshness window.
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "state", "sync"],
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    assert!(stdout(&out).contains("\"updated\""), "{}", stdout(&out));
-    assert!(r.state.join("extra").is_file());
+    let r = root(t.path());
+    for (var, replacement) in [
+        ("HL_CONFIG_REPO", "HL_STATE_REPO"),
+        ("HL_CONFIG_URL", "HL_STATE_URL"),
+        ("HL_CONFIG_SYNC", "HL_STATE_SYNC"),
+    ] {
+        let out = hlctrl_env(&r, o.path(), &[(var, "x")], &["--output", "json", "nodes"]);
+        assert!(!out.status.success(), "{var}");
+        let err = stderr(&out);
+        assert!(err.contains(&format!("{var} (use {replacement})")), "{err}");
+    }
+    assert!(!r.exists(), "nothing was cloned");
 }
 
 #[test]
-fn config_sync_clones_then_updates_the_config_clone_only() {
-    let o = origins();
+fn state_sync_clones_then_updates_the_clone() {
+    let o = origin();
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
+    let r = root(t.path());
 
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "config", "sync"],
-    );
+    let out = hlctrl(&r, o.path(), &["--output", "json", "state", "sync"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("\"cloned\""), "{}", stdout(&out));
-    assert!(r.config.join("inventory/nodes.yaml").is_file());
-    assert!(
-        !r.state.exists(),
-        "`config sync` does not touch the state clone"
-    );
+    assert!(r.join("changes/first.md").is_file());
+    assert!(r.join("inventory/nodes.yaml").is_file());
 
-    commit_extra(o.config.path());
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "config", "sync"],
-    );
+    commit_extra(o.path());
+    // `state sync` is forced: it pulls even inside the freshness window.
+    let out = hlctrl(&r, o.path(), &["--output", "json", "state", "sync"]);
     assert!(out.status.success(), "{}", stderr(&out));
     assert!(stdout(&out).contains("\"updated\""), "{}", stdout(&out));
-    assert!(r.config.join("extra").is_file());
+    assert!(r.join("extra").is_file());
 }
 
 #[test]
 fn sync_off_touches_nothing() {
-    let o = origins();
+    let o = origin();
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-    for (cmd, sync_var) in [("state", "HL_STATE_SYNC"), ("config", "HL_CONFIG_SYNC")] {
-        let out = Command::new(env!("CARGO_BIN_EXE_hlctrl"))
-            .env_clear()
-            .env("HL_STATE_REPO", &r.state)
-            .env("HL_STATE_URL", o.state.path())
-            .env("HL_CONFIG_REPO", &r.config)
-            .env("HL_CONFIG_URL", o.config.path())
-            .env(sync_var, "off")
-            .args(["--output", "json", cmd, "sync"])
-            .output()
-            .expect("hlctrl runs");
-        assert!(out.status.success(), "{}", stderr(&out));
-        assert!(stdout(&out).contains("\"disabled\""), "{}", stdout(&out));
-    }
-    assert!(!r.state.exists() && !r.config.exists());
+    let r = root(t.path());
+    let out = Command::new(env!("CARGO_BIN_EXE_hlctrl"))
+        .env_clear()
+        .env("HL_STATE_REPO", &r)
+        .env("HL_STATE_URL", o.path())
+        .env("HL_STATE_SYNC", "off")
+        .args(["--output", "json", "state", "sync"])
+        .output()
+        .expect("hlctrl runs");
+    assert!(out.status.success(), "{}", stderr(&out));
+    assert!(stdout(&out).contains("\"disabled\""), "{}", stdout(&out));
+    assert!(!r.exists());
 }
 
 #[test]
 fn a_sync_fails_when_the_remote_is_unreachable_and_there_is_no_clone() {
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
     let none = t.path().join("no-such-origin");
-    let out = hlctrl(&r, &none, &none, &["state", "sync"]);
+    let out = hlctrl(&root(t.path()), &none, &["state", "sync"]);
     assert!(!out.status.success());
     assert!(stderr(&out).contains("failed to sync the state repo"));
-    let out = hlctrl(&r, &none, &none, &["config", "sync"]);
-    assert!(!out.status.success());
-    assert!(stderr(&out).contains("failed to sync the config repo"));
 }
 
-/// A normal command syncs both clones and reads the inventory from the
-/// config clone.
+/// A normal command syncs the clone and reads the inventory from it.
 #[test]
-fn a_normal_command_syncs_both_clones_first() {
-    let o = origins();
+fn a_normal_command_syncs_the_clone_first() {
+    let o = origin();
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
+    let r = root(t.path());
 
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "nodes"],
-    );
+    let out = hlctrl(&r, o.path(), &["--output", "json", "nodes"]);
     assert!(out.status.success(), "{}", stderr(&out));
-    assert!(
-        r.config.join(".git").exists(),
-        "the command cloned the config"
-    );
-    assert!(
-        r.state.join(".git").exists(),
-        "the command cloned the state"
-    );
+    assert!(r.join(".git").exists(), "the command cloned the state repo");
     let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(json["nodes"][0]["name"], "alpha");
 }
 
-/// The inventory comes from the config clone, never the state clone: a
-/// state repo that still carries an inventory is not read.
+/// A missing clone whose remote cannot be reached stops the command: there
+/// is no inventory to fall back on.
 #[test]
-fn the_inventory_is_read_from_the_config_clone_not_the_state_clone() {
-    let o = origins();
-    let other = NODES_YAML.replace("alpha", "from-state");
-    std::fs::create_dir_all(o.state.path().join("inventory")).unwrap();
-    std::fs::write(o.state.path().join("inventory/nodes.yaml"), other).unwrap();
-    git(o.state.path(), &["add", "."]);
-    git(o.state.path(), &["commit", "-q", "-m", "stale inventory"]);
+fn a_command_without_a_clone_or_remote_fails() {
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-
     let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "nodes"],
-    );
-    assert!(out.status.success(), "{}", stderr(&out));
-    let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
-    assert_eq!(json["nodes"].as_array().unwrap().len(), 1);
-    assert_eq!(json["nodes"][0]["name"], "alpha");
-}
-
-/// A missing config clone whose remote cannot be reached stops the command:
-/// there is no inventory to fall back on.
-#[test]
-fn a_command_without_a_config_clone_or_remote_fails() {
-    let o = origins();
-    let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-    let out = hlctrl(
-        &r,
+        &root(t.path()),
         &t.path().join("no-such-origin"),
-        o.state.path(),
         &["--output", "json", "nodes"],
     );
     assert!(!out.status.success());
     assert!(
-        stderr(&out).contains("failed to sync the config repo"),
+        stderr(&out).contains("failed to sync the state repo"),
         "{}",
         stderr(&out)
     );
@@ -306,38 +219,24 @@ fn a_command_without_a_config_clone_or_remote_fails() {
 
 #[test]
 fn an_unreachable_remote_with_an_existing_clone_warns_and_proceeds() {
-    let o = origins();
+    let o = origin();
     let t = tempfile::tempdir().unwrap();
-    let r = roots(t.path());
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "nodes"],
-    );
+    let r = root(t.path());
+    let out = hlctrl(&r, o.path(), &["--output", "json", "nodes"]);
     assert!(out.status.success(), "{}", stderr(&out));
 
-    // Both origins vanish, and the freshness windows are made to have lapsed.
-    let (gone_c, gone_s) = (t.path().join("gone-c"), t.path().join("gone-s"));
-    std::fs::rename(o.config.path(), &gone_c).unwrap();
-    std::fs::rename(o.state.path(), &gone_s).unwrap();
-    std::fs::remove_file(r.config.join(".git/FETCH_HEAD")).ok();
-    std::fs::remove_file(r.state.join(".git/FETCH_HEAD")).ok();
+    // The origin vanishes, and the freshness window is made to have lapsed.
+    let gone = t.path().join("gone");
+    std::fs::rename(o.path(), &gone).unwrap();
+    std::fs::remove_file(r.join(".git/FETCH_HEAD")).ok();
 
-    let out = hlctrl(
-        &r,
-        o.config.path(),
-        o.state.path(),
-        &["--output", "json", "nodes"],
-    );
+    let out = hlctrl(&r, o.path(), &["--output", "json", "nodes"]);
     assert!(out.status.success(), "{}", stderr(&out));
     let err = stderr(&out);
-    assert!(err.contains("warning: config repo not refreshed"), "{err}");
     assert!(err.contains("warning: state repo not refreshed"), "{err}");
     let json: serde_json::Value = serde_json::from_str(&stdout(&out)).unwrap();
     assert_eq!(json["nodes"][0]["name"], "alpha");
 
-    // Put them back so the TempDir drops find their directories.
-    std::fs::rename(&gone_c, o.config.path()).unwrap();
-    std::fs::rename(&gone_s, o.state.path()).unwrap();
+    // Put it back so the TempDir drop finds its directory.
+    std::fs::rename(&gone, o.path()).unwrap();
 }

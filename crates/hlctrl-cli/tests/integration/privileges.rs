@@ -41,7 +41,6 @@ fn privileges_check(root: &PathBuf) -> std::process::Output {
     let vm = vm::vm_node();
     Command::new(hl_bin())
         .env("HL_STATE_REPO", root)
-        .env("HL_CONFIG_REPO", root)
         .env("HL_SSH_USER", helper::helper_user())
         .env("SSH_IDENTITY_FILE", &vm.ssh_key_path)
         .env("SSH_PORT", vm.port.to_string())

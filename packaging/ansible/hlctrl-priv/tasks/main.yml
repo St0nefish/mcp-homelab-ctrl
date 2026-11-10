@@ -1,17 +1,23 @@
 ---
-# The helper reads the policy from homelab-ctrl-config, never homelab-state; a variable of
-# the state-repo layout would otherwise be ignored without a word.
-- name: Refuse the variables of the state-repo layout
+# The helper reads the policy from the homelab-state repo at nodes/<host>/policy.yaml; a
+# variable of a retired layout would otherwise be ignored without a word.
+- name: Refuse the retired repo variables
   ansible.builtin.assert:
     that:
+      - hlctrl_priv_config_repo_url is not defined
+      - hlctrl_priv_config_git_credentials is not defined
       - hlctrl_priv_state_repo_url is not defined
       - hlctrl_priv_state_git_credentials is not defined
       - hlctrl_priv_state_dir is not defined
     fail_msg: >-
-      hlctrl_priv_state_repo_url, hlctrl_priv_state_git_credentials and hlctrl_priv_state_dir
-      are retired: the node policy lives in homelab-ctrl-config. Set
-      hlctrl_priv_config_repo_url (and, if not at their defaults, hlctrl_priv_config_dir)
-      instead; see docs/decisions/config-repo-split.md.
+      hlctrl_priv_config_repo_url, hlctrl_priv_config_git_credentials,
+      hlctrl_priv_state_repo_url, hlctrl_priv_state_git_credentials and
+      hlctrl_priv_state_dir are retired: the node policy lives in the homelab-state repo, at
+      nodes/<host>/policy.yaml. Set hlctrl_priv_policy_repo_url in place of
+      hlctrl_priv_config_repo_url, hlctrl_priv_policy_git_credentials in place of
+      hlctrl_priv_config_git_credentials (it must stay at its default), and, if not at its
+      default, hlctrl_priv_config_dir; drop the hlctrl_priv_state_* variables. See
+      docs/decisions/two-caller-roles-upgrade.md.
 
 - name: Require the role variables
   ansible.builtin.assert:
@@ -19,8 +25,8 @@
       - hlctrl_priv_version is defined
       - hlctrl_priv_sha256 is defined
       - hlctrl_priv_uid is defined
-      - hlctrl_priv_config_repo_url | length > 0 or hlctrl_priv_policy is defined
-      - hlctrl_priv_config_repo_url | length > 0
+      - hlctrl_priv_policy_repo_url | length > 0 or hlctrl_priv_policy is defined
+      - hlctrl_priv_policy_repo_url | length > 0
         or hlctrl_priv_policy is search('(?m)^peer_uid\s*[=:]\s*' ~ hlctrl_priv_uid ~ '\s*$')
       - hlctrl_priv_allowed_sources is defined
       - hlctrl_priv_allowed_sources is not string
@@ -30,7 +36,7 @@
     fail_msg: >-
       hlctrl_priv_version, hlctrl_priv_sha256, hlctrl_priv_uid and
       hlctrl_priv_allowed_sources are required, and hlctrl_priv_policy unless
-      hlctrl_priv_config_repo_url is set; the policy text must set peer_uid to
+      hlctrl_priv_policy_repo_url is set; the policy text must set peer_uid to
       hlctrl_priv_uid, and hlctrl_priv_allowed_sources must be a non-empty list of
       addresses or CIDR ranges. The download needs hlctrl_priv_registry_base (the
       generic package base, e.g. https://git.example.org/api/packages/acme/generic)
@@ -92,7 +98,7 @@
   ansible.builtin.set_fact:
     hlctrl_priv_policy_key: >-
       {{ (((hlctrl_priv_policy | from_yaml) or {}).update | default({}, true)).public_key | default('', true)
-         if hlctrl_priv_policy is defined and hlctrl_priv_config_repo_url | length == 0 else '' }}
+         if hlctrl_priv_policy is defined and hlctrl_priv_policy_repo_url | length == 0 else '' }}
 
 - name: Work out the release public key
   ansible.builtin.set_fact:
@@ -180,7 +186,7 @@
         - "{{ hlctrl_priv_binary_path }}.sig.new"
 
 - name: Install the templated policy
-  when: hlctrl_priv_config_repo_url | length == 0
+  when: hlctrl_priv_policy_repo_url | length == 0
   block:
     - name: Create /etc/hlctrl
       ansible.builtin.file:
@@ -203,12 +209,12 @@
 
 # The helper requires the policy file and every directory above it to be root-owned and
 # not group- or other-writable, so the clone is root's and made under umask 022.
-- name: Clone the policy from the config repo
-  when: hlctrl_priv_config_repo_url | length > 0
+- name: Clone the policy from the state repo
+  when: hlctrl_priv_policy_repo_url | length > 0
   vars:
-    hlctrl_priv_config_credential_helper: >-
+    hlctrl_priv_policy_repo_credential_helper: >-
       credential.helper=!f() { if test "$1" = get; then exec git credential-store
-      --file={{ hlctrl_priv_config_git_credentials }} get; fi; }; f
+      --file={{ hlctrl_priv_policy_git_credentials }} get; fi; }; f
   block:
     - name: Install git
       ansible.builtin.apt:
@@ -219,33 +225,33 @@
     - name: Require the credentials path the helper reads
       ansible.builtin.assert:
         that:
-          - hlctrl_priv_config_git_credentials == '/root/.config/git/credentials-hlctrl-config'
+          - hlctrl_priv_policy_git_credentials == '/root/.config/git/credentials-hlctrl-config'
         fail_msg: >-
-          hlctrl_priv_config_git_credentials must stay /root/.config/git/credentials-hlctrl-config:
+          hlctrl_priv_policy_git_credentials must stay /root/.config/git/credentials-hlctrl-config:
           the helper's policy.sync reads that path.
 
-    - name: Look up the config repo credentials
+    - name: Look up the policy repo credentials
       ansible.builtin.stat:
-        path: "{{ hlctrl_priv_config_git_credentials }}"
+        path: "{{ hlctrl_priv_policy_git_credentials }}"
         follow: true
-      register: hlctrl_priv_config_creds
+      register: hlctrl_priv_policy_repo_creds
 
-    - name: Require the config repo credentials
+    - name: Require the policy repo credentials
       ansible.builtin.assert:
         that:
-          - hlctrl_priv_config_creds.stat.exists
-          - hlctrl_priv_config_creds.stat.pw_name == 'root'
-          - hlctrl_priv_config_creds.stat.mode in ['0400', '0600']
+          - hlctrl_priv_policy_repo_creds.stat.exists
+          - hlctrl_priv_policy_repo_creds.stat.pw_name == 'root'
+          - hlctrl_priv_policy_repo_creds.stat.mode in ['0400', '0600']
         fail_msg: >-
-          {{ hlctrl_priv_config_git_credentials }} must exist on {{ inventory_hostname }},
+          {{ hlctrl_priv_policy_git_credentials }} must exist on {{ inventory_hostname }},
           owned by root, mode 0600 or 0400, holding a read-only git-credentials line for
-          {{ hlctrl_priv_config_repo_url }} (a token that cannot write to it). The role does
+          {{ hlctrl_priv_policy_repo_url }} (a token that cannot write to it). The role does
           not create it.
 
     - name: Look up an existing clone
       ansible.builtin.stat:
         path: "{{ hlctrl_priv_config_dir }}/.git"
-      register: hlctrl_priv_config_git
+      register: hlctrl_priv_policy_repo_git
 
     # The node's clone is shallow and sparse (its own directory only). A full clone is
     # replaced; the clone holds nothing but fetched state.
@@ -255,30 +261,30 @@
       ansible.builtin.shell: >-
         git -C {{ hlctrl_priv_config_dir | quote }} rev-parse --is-shallow-repository &&
         { git -C {{ hlctrl_priv_config_dir | quote }} config --get core.sparseCheckout || test $? -eq 1; }
-      register: hlctrl_priv_config_shape
+      register: hlctrl_priv_policy_repo_shape
       changed_when: false
       check_mode: false
-      when: hlctrl_priv_config_git.stat.exists
+      when: hlctrl_priv_policy_repo_git.stat.exists
 
     - name: Remove a full clone so it is re-cloned shallow and sparse
       ansible.builtin.file:
         path: "{{ hlctrl_priv_config_dir }}"
         state: absent
       when:
-        - hlctrl_priv_config_git.stat.exists
-        - hlctrl_priv_config_shape.stdout_lines != ['true', 'true']
+        - hlctrl_priv_policy_repo_git.stat.exists
+        - hlctrl_priv_policy_repo_shape.stdout_lines != ['true', 'true']
 
     # The credential helper is passed per command and never stored in .git/config. The
     # clone is blobless, so every command that checks files out carries the helper. It is
     # the get-only wrapper policy.sync uses: it answers `get` from the credentials file and
     # ignores `store` and `erase`, so a 401 never empties the file.
-    - name: Clone the config repo (shallow, sparse)
+    - name: Clone the state repo (shallow, sparse)
       ansible.builtin.shell: >-
         umask 022 &&
         GIT_TERMINAL_PROMPT=0 git clone --quiet --depth 1 --filter=blob:none --sparse
         -c credential.helper=
-        -c {{ hlctrl_priv_config_credential_helper | quote }}
-        -- {{ hlctrl_priv_config_repo_url | quote }} {{ hlctrl_priv_config_dir | quote }}
+        -c {{ hlctrl_priv_policy_repo_credential_helper | quote }}
+        -- {{ hlctrl_priv_policy_repo_url | quote }} {{ hlctrl_priv_config_dir | quote }}
       args:
         creates: "{{ hlctrl_priv_config_dir }}/.git"
 
@@ -287,10 +293,10 @@
         umask 022 &&
         GIT_TERMINAL_PROMPT=0 git -C {{ hlctrl_priv_config_dir | quote }}
         -c credential.helper=
-        -c {{ hlctrl_priv_config_credential_helper | quote }}
+        -c {{ hlctrl_priv_policy_repo_credential_helper | quote }}
         sparse-checkout set --no-cone {{ ('/nodes/' ~ inventory_hostname ~ '/') | quote }}
       changed_when: false
-      when: not ansible_check_mode or hlctrl_priv_config_git.stat.exists
+      when: not ansible_check_mode or hlctrl_priv_policy_repo_git.stat.exists
 
     - name: Set the clone's ownership and mode
       ansible.builtin.file:
@@ -303,28 +309,28 @@
     - name: Look up the node's policy in the clone
       ansible.builtin.stat:
         path: "{{ hlctrl_priv_policy_path }}"
-      register: hlctrl_priv_config_policy
+      register: hlctrl_priv_policy_repo_policy
 
     # In check mode on a first run the clone is not made, so there is nothing to check.
     - name: Validate the node's policy
       ansible.builtin.command: "{{ hlctrl_priv_binary_path }} check-policy {{ hlctrl_priv_policy_path }}"
       changed_when: false
       check_mode: false
-      when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
+      when: not ansible_check_mode or hlctrl_priv_policy_repo_policy.stat.exists
 
     - name: Read the node's policy
       ansible.builtin.slurp:
         src: "{{ hlctrl_priv_policy_path }}"
-      register: hlctrl_priv_config_policy_text
-      when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
+      register: hlctrl_priv_policy_repo_policy_text
+      when: not ansible_check_mode or hlctrl_priv_policy_repo_policy.stat.exists
 
     - name: Require peer_uid to be the hlctrl uid
       ansible.builtin.assert:
         that:
-          - hlctrl_priv_config_policy_text.content | b64decode
+          - hlctrl_priv_policy_repo_policy_text.content | b64decode
             is search('(?m)^peer_uid\s*[=:]\s*' ~ hlctrl_priv_uid ~ '\s*$')
         fail_msg: "{{ hlctrl_priv_policy_path }} must set peer_uid to {{ hlctrl_priv_uid }}."
-      when: not ansible_check_mode or hlctrl_priv_config_policy.stat.exists
+      when: not ansible_check_mode or hlctrl_priv_policy_repo_policy.stat.exists
 
 - name: Install the systemd units
   ansible.builtin.copy:
@@ -362,25 +368,25 @@
     mode: "0644"
   notify: hlctrl-priv daemon-reload
 
-- name: Point the helper at the policy in the config repo
+- name: Point the helper at the policy in the state repo clone
   ansible.builtin.copy:
     dest: /etc/systemd/system/hlctrl-priv@.service.d/20-policy-path.conf
     content: |
       [Service]
       Environment=HLCTRL_POLICY_PATH={{ hlctrl_priv_policy_path }}
       Environment=HLCTRL_CONFIG_DIR={{ hlctrl_priv_config_dir }}
-      Environment=HLCTRL_CONFIG_URL={{ hlctrl_priv_config_repo_url | replace('%', '%%') }}
+      Environment=HLCTRL_CONFIG_URL={{ hlctrl_priv_policy_repo_url | replace('%', '%%') }}
     owner: root
     group: root
     mode: "0644"
-  when: hlctrl_priv_config_repo_url | length > 0
+  when: hlctrl_priv_policy_repo_url | length > 0
   notify: hlctrl-priv daemon-reload
 
 - name: Read the policy from /etc/hlctrl
   ansible.builtin.file:
     path: /etc/systemd/system/hlctrl-priv@.service.d/20-policy-path.conf
     state: absent
-  when: hlctrl_priv_config_repo_url | length == 0
+  when: hlctrl_priv_policy_repo_url | length == 0
   notify: hlctrl-priv daemon-reload
 
 - name: Install the tmpfiles rules

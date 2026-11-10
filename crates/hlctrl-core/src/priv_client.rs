@@ -1290,7 +1290,7 @@ impl PrivClient {
         Ok(digest)
     }
 
-    /// `policy.sync`: the helper brings its config clone up to date and
+    /// `policy.sync`: the helper brings its clone of the state repo up to date and
     /// validates the node policy it now holds. Returns the digest of that
     /// policy and forgets the policy cached for this node, so the next
     /// operation runs on the new one.
@@ -1302,7 +1302,7 @@ impl PrivClient {
     /// # Errors
     ///
     /// As [`call`](Self::call): the helper's `validation_failed` (the synced
-    /// policy is refused), `unavailable` (no config clone, credentials or
+    /// policy is refused), `unavailable` (no clone, credentials or
     /// git), `denied`, `conflict` and `command_failed` as
     /// [`map_helper_error`] maps them; a lost transport as `unreachable`.
     pub async fn sync_policy(&self) -> Result<String, HlError> {

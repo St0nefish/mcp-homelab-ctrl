@@ -39,7 +39,7 @@ use chrono::Local;
 
 use crate::config::Config;
 use crate::error::{HlError, Result};
-use crate::git::{GitRepo, PushFailureKind, classify_push_stderr};
+use crate::git::{GitRepo, StagedChange, ToolArea};
 use crate::inventory::Inventory;
 use crate::types::{ChangelogAddResult, ChangelogEntrySummary, ChangelogListResult};
 
@@ -49,7 +49,7 @@ use crate::types::{ChangelogAddResult, ChangelogEntrySummary, ChangelogListResul
 const MAX_PUSH_RETRIES: u32 = 3;
 
 /// Directory, relative to the repository root, that holds changelog entries.
-const CHANGES_DIR: &str = "changes";
+const CHANGES_DIR: &str = ToolArea::Changelog.dir();
 
 // ---------------------------------------------------------------------------
 // Public filter / report types (defined here, not in types.rs)
@@ -201,23 +201,20 @@ pub async fn changelog_add(
 
     // Step 4: stage the entry in scratch space OUTSIDE the repository.
     //
-    // The rendered entry is never written into the working tree, and the index
-    // it is staged through is never `.git/index`.  Both live under `scratch`,
-    // which is removed when it drops — on the error paths as much as on
-    // success.
+    // The rendered entry is never written into the working tree. It lives
+    // under `scratch`, which is removed when it drops — on the error paths as
+    // much as on success.
     let scratch = tempfile::Builder::new()
         .prefix("hlctrl-changelog-")
         .tempdir()?;
     let entry_path = scratch.path().join("entry.md");
-    let index_path = scratch.path().join("index");
     std::fs::write(&entry_path, &content)?;
 
-    // Step 5: build the commit against origin/<base> and push it.
+    // Step 5: land it under `changes/`, the one area this commit may write.
     let slug = slug::derive_slug(summary);
     let entropy = slug::entropy_suffix(&content);
     let pending = PendingEntry {
         body: &entry_path,
-        index: &index_path,
         date: &date_str,
         hms: &hms,
         slug: &slug,
@@ -238,13 +235,11 @@ pub async fn changelog_add(
 
 /// An entry that has been rendered and is waiting to be committed.
 ///
-/// `body` and `index` are both paths into scratch space outside the
-/// repository; the landing path opens no other files.
+/// `body` is a path into scratch space outside the repository; the landing
+/// path opens no other file.
 struct PendingEntry<'a> {
     /// The rendered entry's bytes, on disk outside the repository.
     body: &'a std::path::Path,
-    /// Scratch index to stage through, so `.git/index` is never opened.
-    index: &'a std::path::Path,
     date: &'a str,
     hms: &'a str,
     slug: &'a str,
@@ -252,15 +247,12 @@ struct PendingEntry<'a> {
     summary: &'a str,
 }
 
-/// Build the entry's commit out of tree and push it to `branch`, rebuilding
-/// against the new tip on each non-fast-forward rejection.
+/// Land the entry on `branch` through [`GitRepo::land_tool_commit`], allowed
+/// to write [`ToolArea::Changelog`] only: built out of tree on the fetched
+/// tip, judged by the write guard, pushed, and rebuilt against the new tip on
+/// each non-fast-forward rejection.
 ///
 /// Returns the filename the entry landed under.
-///
-/// Nothing here reads or writes HEAD, the index, or a working-tree file.  The
-/// only local state that changes is the object database (gaining unreferenced
-/// objects, which `git gc` reaps) and the remote-tracking refs that `git fetch`
-/// updates.
 async fn land_entry(
     git: &GitRepo,
     branch: &str,
@@ -270,71 +262,33 @@ async fn land_entry(
     // The blob's bytes do not depend on the branch tip, so it is written once
     // and reused across retries.
     let blob = git.hash_object(entry.body).await?;
+    let message = format!("changelog: {}", entry.summary);
 
-    let mut last_err: Option<HlError> = None;
-
-    for attempt in 0..max_attempts {
-        // Re-read the remote tip on every attempt.  On a retry that is the
-        // entire point: the commit gets rebuilt against the tip that rejected
-        // it, so the entry lands *beside* the concurrent writer's entry.
-        git.fetch(branch).await?;
-        let tip = git.rev_parse(&format!("origin/{branch}")).await?;
-
-        // Derive the filename from the tip's `changes/` listing rather than
-        // from the working tree, so it reflects what the remote actually has.
-        // Re-deriving on each attempt is a correctness requirement, not
-        // housekeeping: `update-index --add` *replaces* a path already in the
-        // tree, so reusing a name that appeared on the remote since the last
-        // attempt would silently drop the other writer's entry.
-        let existing: HashSet<String> = git
-            .ls_tree_names(&tip, CHANGES_DIR)
-            .await?
-            .into_iter()
-            .collect();
-        let filename =
-            slug::unique_filename(entry.date, entry.hms, entry.slug, entry.entropy, &existing);
-
-        let path = format!("{CHANGES_DIR}/{filename}");
-        git.read_tree_into(entry.index, &tip).await?;
-        git.update_index_cacheinfo(entry.index, &blob, &path)
-            .await?;
-        let tree = git.write_tree_from(entry.index).await?;
-        let message = format!("changelog: {}", entry.summary);
-        let commit = git.commit_tree(&tree, &tip, &message).await?;
-
-        match git.push_commit_to_branch(&commit, branch).await {
-            Ok(()) => return Ok(filename),
-
-            Err(HlError::Git(ref msg)) => match classify_push_stderr(msg) {
-                PushFailureKind::HookRejected => {
-                    // A permanent server-side decision.  Nothing local was
-                    // modified, so there is nothing to roll back.
-                    return Err(HlError::Schema {
-                        field: "pre-receive".to_string(),
-                        message: format!("server pre-receive hook rejected the push: {msg}"),
-                    });
-                }
-
-                PushFailureKind::NonFastForward if attempt + 1 < max_attempts => {
-                    // A concurrent push landed first — loop and rebuild.
-                    last_err = Some(HlError::Git(msg.clone()));
-                }
-
-                _ => {
-                    // Either an `Other` error, or NFF with retries exhausted.
-                    last_err = Some(HlError::Git(msg.clone()));
-                    break;
-                }
-            },
-
-            Err(other) => {
-                last_err = Some(other);
-                break;
-            }
-        }
-    }
-
-    Err(last_err.unwrap_or_else(|| HlError::Git("push failed (unknown reason)".to_string())))
+    git.land_tool_commit(
+        branch,
+        &[ToolArea::Changelog],
+        &message,
+        max_attempts,
+        Some(CHANGES_DIR),
+        |tip| {
+            // Derive the filename from the tip's `changes/` listing rather
+            // than from the working tree, so it reflects what the remote
+            // actually has. Re-deriving on each attempt is a correctness
+            // requirement, not housekeeping: staging a path *replaces* one
+            // already in the tree, so reusing a name that appeared on the
+            // remote since the last attempt would silently drop the other
+            // writer's entry.
+            let existing: HashSet<String> = tip.listing.iter().cloned().collect();
+            let filename =
+                slug::unique_filename(entry.date, entry.hms, entry.slug, entry.entropy, &existing);
+            let put = StagedChange::Put {
+                path: format!("{CHANGES_DIR}/{filename}"),
+                blob: blob.clone(),
+            };
+            Ok((vec![put], filename))
+        },
+    )
+    .await
 }
 
 // ---------------------------------------------------------------------------

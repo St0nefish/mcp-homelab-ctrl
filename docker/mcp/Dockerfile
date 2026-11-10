@@ -4,34 +4,26 @@
 #   HOMELAB_MCP_TOKEN           Static bearer token (transitional; accepted alongside OAuth). With
 #                               neither this nor OAuth configured: loopback-only, no auth
 #   MCP_BIND                    Override bind address (default: 0.0.0.0:8080 if token set, else 127.0.0.1:8080)
-#   HL_CONFIG_REPO              Filesystem PATH of the homelab-ctrl-config working tree
-#                               (inventory/nodes.yaml, server.yaml, nodes/<host>/policy.yaml;
-#                               default: $XDG_DATA_HOME/hlctrl/homelab-ctrl-config, else
-#                               $HOME/.local/share/hlctrl/homelab-ctrl-config).  NOT a URL.
-#                               Read-only to the server. Must differ from HL_STATE_REPO.
-#                               When the path is missing or an empty directory and
-#                               HL_CONFIG_URL is set, the server clones it at startup (a
-#                               failed clone stops the server); an existing clone is left
-#                               alone and the Gitea webhook keeps it current. Without a
-#                               config clone nothing is applied.
-#   HL_CONFIG_URL               Remote the server clones HL_CONFIG_REPO from when it is
-#                               missing (unset → no clone is attempted)
-#   HL_CONFIG_TOKEN             READ-ONLY Gitea access token for the config repo, sent as an
-#                               HTTP header by every git command the server runs on that
-#                               clone (never in argv or .git/config). Must differ from
-#                               HL_STATE_TOKEN; the server holds no write credential for the
-#                               config repo
-#   HL_CONFIG_BRANCH            Branch of the config repo cloned and applied (default: master)
-#   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree (the
-#                               changelog only; default: $XDG_DATA_HOME/hlctrl/homelab-state,
-#                               else $HOME/.local/share/hlctrl/homelab-state).  NOT a URL.
-#                               Cloned at startup from HL_STATE_URL as HL_CONFIG_REPO is.
+#   HL_STATE_REPO               Filesystem PATH of the homelab-state working tree
+#                               (inventory/nodes.yaml, server.yaml, nodes/<host>/policy.yaml,
+#                               the changelog under changes/ and baseline/; default:
+#                               $XDG_DATA_HOME/hlctrl/homelab-state, else
+#                               $HOME/.local/share/hlctrl/homelab-state).  NOT a URL. When the
+#                               path is missing or an empty directory and HL_STATE_URL is set,
+#                               the server clones it at startup (a failed clone stops the
+#                               server); an existing clone is left alone and the Gitea webhook
+#                               keeps it current. Without a clone nothing is applied.
 #   HL_STATE_URL                Remote the server clones HL_STATE_REPO from when it is
 #                               missing (unset → no clone is attempted)
-#   HL_STATE_TOKEN              Gitea access token for the state repo's remote (pushes the
-#                               changelog), sent as an HTTP header by every git command the
-#                               server runs on that clone. Must not be authorized on the
-#                               config repo
+#   HL_STATE_TOKEN              Gitea access token for the state repo with write access, sent
+#                               as an HTTP header by every git command the server runs on the
+#                               clone (never in argv or .git/config). The server commits only
+#                               under changes/ and baseline/ (a write guard refuses any other
+#                               path); the configuration is never written
+#   HL_CHANGELOG_BRANCH         Branch of the state repo cloned, applied and committed to
+#                               (default: master)
+#   HL_CONFIG_*, HL_STATE_WEBHOOK_BRANCH
+#                               Retired: a set one stops the server, naming its replacement
 #   HL_SSH_USER                 SSH user for node operations (default: hlctrl)
 #   SSH_IDENTITY_FILE           Path to the SSH private key (e.g. /run/secrets/id_ed25519);
 #                               owned by the server's uid (PUID, default 10001), mode 0400
@@ -39,8 +31,8 @@
 #   SSH_IDENTITY_OP_REF         op://vault/item/field of the SSH private key, fetched at startup
 #                               and written to tmpfs (instead of SSH_IDENTITY_FILE; needs the
 #                               service-account token below)
-#   <VAR>_OP_REF                op://vault/item/field for HL_STATE_TOKEN, HL_CONFIG_TOKEN,
-#                               HL_CONFIG_WEBHOOK_SECRET or HL_STATE_WEBHOOK_SECRET, fetched
+#   <VAR>_OP_REF                op://vault/item/field for HL_STATE_TOKEN or
+#                               HL_STATE_WEBHOOK_SECRET, fetched
 #                               at startup (instead of <VAR> / <VAR>_FILE; setting two forms of
 #                               one secret stops the server; a failed fetch stops it too)
 #   HOMELAB_MCP_SECRET_DIR      tmpfs directory for the fetched SSH key (default: /dev/shm);
@@ -76,15 +68,12 @@
 #                               Further owner/name repositories an infra issue's backlink may
 #                               name, comma- or space-separated (default: none besides the
 #                               infra-issue repository); an invalid entry fails startup
-#   HL_CONFIG_WEBHOOK_SECRET    HMAC-SHA256 secret of the config repo's Gitea push webhook (unset →
-#                               config pushes refused); a config push is applied
 #   HL_STATE_WEBHOOK_SECRET     HMAC-SHA256 secret of the state repo's Gitea push webhook (unset →
-#                               state pushes refused; neither set → the route returns 503);
-#                               a state push only pulls the state clone
-#   HL_CONFIG_WEBHOOK_REPO      owner/name of the config repo as the webhook payload names it
-#                               (default: derived from HL_CONFIG_URL)
-#   HL_STATE_WEBHOOK_REPO       owner/name of the state repo (default: derived from HL_STATE_URL)
-#   HL_STATE_WEBHOOK_BRANCH     State-repo branch whose push pulls the clone (default: master)
+#                               the route returns 503). A push that changed only changes/ or
+#                               baseline/ is pulled; any other push is applied (server.yaml
+#                               reload, node policy.sync, inventory check)
+#   HL_STATE_WEBHOOK_REPO       owner/name of the state repo as the webhook payload names it
+#                               (default: derived from HL_STATE_URL)
 #   HOMELAB_MCP_OAUTH_ISSUER            OAuth issuer, byte-exact as in the provider's discovery document
 #   HOMELAB_MCP_OAUTH_JWKS_URI          OAuth JWKS URI (optional; discovered from the issuer)
 #   HOMELAB_MCP_OAUTH_AUDIENCE          OAuth token audience = the provider's `aud` value (see below)
@@ -285,7 +274,7 @@ RUN rm -f /var/run && mkdir -p /var/run && chmod 755 /var/run
 
 # Runtime package set — intentionally lean:
 #   openssh-client  — hlctrl-mcp SSHes to nodes to run docker compose ops
-#   git             — local homelab-ctrl-config and homelab-state clones + webhook-triggered `git pull`
+#   git             — the local homelab-state clone + webhook-triggered `git pull`
 #   git-crypt       — a repo may be git-crypt'd
 #   ca-certificates — TLS verification for Gitea API calls and webhook HTTPS
 #   curl            — healthcheck probes and debug

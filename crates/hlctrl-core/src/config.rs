@@ -1,23 +1,20 @@
 //! Runtime configuration for the homelab-ctrl control plane.
 //!
-//! [`Config`] holds two clone pointers — the **state root** (a
-//! `homelab-state` working tree: the changelog, the one repo the tools write)
-//! and the **config root** (a `homelab-ctrl-config` working tree: inventory,
-//! server policy, node policy; read-only to every tool) — plus SSH connection
-//! settings and the changelog branch.  It stores pointers and policy, never
-//! homelab data itself.
+//! [`Config`] holds one clone pointer — the **state root**, a `homelab-state`
+//! working tree — plus SSH connection settings and the branch.  The repo holds
+//! the configuration (`inventory/nodes.yaml`, `server.yaml`,
+//! `nodes/<host>/policy.yaml`: written by the human admin only, read-only to
+//! every tool) and the tool-owned directories (`changes/`, the changelog, and
+//! `baseline/`; [`crate::git::ToolArea`]), the only paths a tool commits to.
+//! It stores pointers and policy, never homelab data itself.
 //!
 //! # Environment variables
 //!
 //! | Variable | Default | Notes |
 //! |---|---|---|
-//! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone (changelog) |
+//! | `HL_STATE_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-state` (else `$HOME/.local/share/hlctrl/homelab-state`) | Path to the `homelab-state` clone (inventory, `server.yaml`, node policy, changelog) |
 //! | `HL_STATE_URL` | _(none)_ | Git remote of the state repo (e.g. `ssh://git@git.example.org/acme/homelab-state.git`). Required only when the CLI has to clone the path because it is missing; an existing clone pulls from its own `origin` |
 //! | `HL_STATE_SYNC` | `auto` for the default path, `off` when `HL_STATE_REPO` is set | `auto`/`off` forces the CLI to clone/pull the state repo or not (the server ignores it) |
-//! | `HL_CONFIG_REPO` | `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config` (else `$HOME/.local/share/hlctrl/homelab-ctrl-config`) | Path to the `homelab-ctrl-config` clone (inventory, `server.yaml`, `nodes/<host>/policy.yaml`) |
-//! | `HL_CONFIG_URL` | _(none)_ | Git remote of the config repo (e.g. `ssh://git@git.example.org/acme/homelab-ctrl-config.git`). Required only when the CLI has to clone the path because it is missing, as for `HL_STATE_URL` |
-//! | `HL_CONFIG_SYNC` | `auto` for the default path, `off` when `HL_CONFIG_REPO` is set | As `HL_STATE_SYNC`, for the config clone |
-//! | `HL_CONFIG_BRANCH` | `master` | Branch of the config repo that is cloned and applied |
 //! | `HL_SSH_USER` | `hlctrl` | SSH login user (DESIGN §3.1) |
 //! | `SSH_IDENTITY_FILE` | _(none)_ | Optional `-i` key path |
 //! | `LOG_TAIL_MAX` | `500` | Hard cap for `homelab_logs` |
@@ -30,10 +27,15 @@
 //! | `SSH_STRICT_HOST_CHECKING` | `false` | `true` → strict; `false` → accept-new (DESIGN §6.6 SSH host-key trust) |
 //! | `SSH_KNOWN_HOSTS_FILE` | _(none)_ | `UserKnownHostsFile` path; absent → `~/.ssh/known_hosts` (DESIGN §6.6) |
 //! | `SSH_PORT` | _(none)_ | Global SSH port override; absent → ssh default (22) |
-//! | `HL_CHANGELOG_BRANCH` | `master` | Base branch for direct-push changelog landing |
+//! | `HL_CHANGELOG_BRANCH` | `master` | Branch of the state repo that is cloned, applied and committed to |
 //! | `LOKI_TOKEN` / `LOKI_TOKEN_FILE` | _(none)_ | Optional bearer token sent to Loki; setting both is an error. A token without `loki.url` in `server.yaml` enables nothing |
 //! | `LOKI_TIMEOUT_SECS` | `20` | Whole-request timeout of a Loki query (seconds, at least 1) |
 //! | `LOKI_MAX_RANGE_HOURS` | `168` | Widest `since`..`until` window a Loki query may span (hours, at least 1) |
+//!
+//! A retired variable of the former config repo ([`RETIRED_VARS`]:
+//! `HL_CONFIG_*`, `HL_STATE_WEBHOOK_BRANCH`) that is set is refused, naming
+//! its replacement, so a stale deployment fails at startup instead of
+//! silently reading nothing.
 //!
 //! Loki is optional. Its URL is not an environment variable: it is `loki.url`
 //! in `server.yaml` ([`crate::loki::LokiSection`]); a `LOKI_URL` that is set
@@ -46,11 +48,11 @@ use std::path::PathBuf;
 use crate::error::{HlError, Result};
 use crate::ssh::SshOpts;
 
-/// Where the server's policy lives, relative to the config clone. YAML is the
+/// Where the server's policy lives, relative to the state clone. YAML is the
 /// only format; no other file name is read.
 pub const SERVER_CONFIG_FILE: &str = "server.yaml";
 
-/// The directory of the node policies in the config repo; a node's file is
+/// The directory of the node policies in the state repo; a node's file is
 /// `<NODES_DIR>/<host>/<NODE_POLICY_FILE>`.
 pub const NODES_DIR: &str = "nodes";
 
@@ -70,25 +72,11 @@ pub const DEFAULT_LOKI_MAX_RANGE_HOURS: u32 = 168;
 /// Runtime configuration for the homelab-ctrl control plane.
 #[derive(Debug, Clone)]
 pub struct Config {
-    /// Path to the `homelab-state` clone / checkout: the changelog. The only
-    /// clone a tool writes to (by pushing changelog entries).
+    /// Path to the `homelab-state` clone / checkout: the inventory,
+    /// `server.yaml`, `nodes/<host>/policy.yaml` (the human admin's, read-only
+    /// to every tool) and the tool-owned `changes/` and `baseline/`, the only
+    /// paths a tool commits to ([`crate::git::GitRepo::land_tool_commit`]).
     pub state_root: PathBuf,
-    /// Path to the `homelab-ctrl-config` clone / checkout: the inventory,
-    /// `server.yaml` and `nodes/<host>/policy.yaml`. Read-only to every tool:
-    /// nothing in this codebase commits or pushes to it.
-    pub config_root: PathBuf,
-    /// Remote the standalone CLI clones `config_root` from when it does not
-    /// exist (`HL_CONFIG_URL`; `None` when unset or empty, and then a missing
-    /// clone is a config error). As for `state_url`, the server reads the
-    /// variable itself.
-    pub config_url: Option<String>,
-    /// Whether the standalone CLI keeps `config_root` current, with the
-    /// semantics of [`state_sync`](Self::state_sync) (`HL_CONFIG_SYNC`,
-    /// `HL_CONFIG_REPO`).
-    pub config_sync: bool,
-    /// Branch of the config repo that is cloned and applied (default
-    /// `"master"`). Set via `HL_CONFIG_BRANCH`.
-    pub config_branch: String,
     /// Remote the standalone CLI clones `state_root` from when it does not
     /// exist (`HL_STATE_URL`; `None` when unset or empty, and then a missing
     /// clone is a config error). An existing clone pulls from its own
@@ -140,8 +128,9 @@ pub struct Config {
     /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
     /// Applies to ALL nodes — there is no per-node port today.
     pub ssh_port: Option<u16>,
-    /// Base branch for direct-push changelog landing (default `"master"`).
-    /// Set via `HL_CHANGELOG_BRANCH`.
+    /// Branch of the state repo (default `"master"`): the one the server
+    /// clones and applies, the webhook acts on, and the tools commit to. Set
+    /// via `HL_CHANGELOG_BRANCH`.
     pub changelog_branch: String,
     /// Whole-request timeout of a Loki query, in seconds (default 20).  Set
     /// via `LOKI_TIMEOUT_SECS`.
@@ -154,29 +143,15 @@ pub struct Config {
 impl Config {
     // ── Constructors ──────────────────────────────────────────────────────────
 
-    /// Create a [`Config`] whose state root **and** config root are both
-    /// `state_root`, with all other fields at their defaults: a fixture
-    /// directory holding the changelog and the inventory side by side.
-    /// Primary constructor for tests; [`with_roots`](Self::with_roots) keeps
-    /// the two apart.
+    /// Create a [`Config`] whose state root is `state_root`, with all other
+    /// fields at their defaults. Primary constructor for tests.
     pub fn with_state_root(state_root: impl Into<PathBuf>) -> Self {
-        let root = state_root.into();
-        Self::with_roots(root.clone(), root)
-    }
-
-    /// Create a [`Config`] with the given state and config roots and every
-    /// other field at its default.
-    pub fn with_roots(state_root: impl Into<PathBuf>, config_root: impl Into<PathBuf>) -> Self {
         Self {
             state_root: state_root.into(),
             state_url: None,
             // An explicit path is used as given: tests and read-only callers
             // never want a network clone or pull behind their back.
             state_sync: false,
-            config_root: config_root.into(),
-            config_url: None,
-            config_sync: false,
-            config_branch: "master".to_string(),
             deploy_user: "hlctrl".to_string(),
             identity_file: None,
             log_tail_max: 500,
@@ -216,14 +191,12 @@ impl Config {
     ///
     /// [`HashMap`]: std::collections::HashMap
     fn from_getter(get: impl Fn(&str) -> Option<String>) -> Result<Self> {
-        // ── state_root / config_root, their URLs and sync modes ──────────────
-        // The defaults live under the XDG data dir, outside any project
+        check_retired_vars(&get)?;
+
+        // ── state_root, its URL and sync mode ─────────────────────────────────
+        // The default lives under the XDG data dir, outside any project
         // checkout, so nothing edits the files by hand: the tools own them.
         let state = clone_settings(&get, "HL_STATE", "homelab-state")?;
-        let config = clone_settings(&get, "HL_CONFIG", "homelab-ctrl-config")?;
-        let config_branch = get("HL_CONFIG_BRANCH")
-            .filter(|s| !s.is_empty())
-            .unwrap_or_else(|| "master".to_string());
 
         // ── deploy_user ───────────────────────────────────────────────────────
         let deploy_user = deploy_user_from(&get);
@@ -295,10 +268,6 @@ impl Config {
             state_root: state.root,
             state_url: state.url,
             state_sync: state.sync,
-            config_root: config.root,
-            config_url: config.url,
-            config_sync: config.sync,
-            config_branch,
             deploy_user,
             identity_file,
             log_tail_max,
@@ -319,19 +288,19 @@ impl Config {
 
     // ── Derived paths ─────────────────────────────────────────────────────────
 
-    /// Path to the inventory node list: `<config_root>/inventory/nodes.yaml`.
+    /// Path to the inventory node list: `<state_root>/inventory/nodes.yaml`.
     pub fn inventory_path(&self) -> PathBuf {
-        self.config_root.join("inventory").join("nodes.yaml")
+        self.state_root.join("inventory").join("nodes.yaml")
     }
 
-    /// Path to the server policy: `<config_root>/server.yaml`.
+    /// Path to the server policy: `<state_root>/server.yaml`.
     pub fn server_config_path(&self) -> PathBuf {
-        self.config_root.join(SERVER_CONFIG_FILE)
+        self.state_root.join(SERVER_CONFIG_FILE)
     }
 
     /// Path to the changes directory: `<state_root>/changes`.
     pub fn changes_dir(&self) -> PathBuf {
-        self.state_root.join("changes")
+        self.state_root.join(crate::git::ToolArea::Changelog.dir())
     }
 
     // ── SSH helpers ───────────────────────────────────────────────────────────
@@ -383,6 +352,50 @@ impl Config {
 // Private helpers
 // ---------------------------------------------------------------------------
 
+/// Variables of the former `homelab-ctrl-config` repo and its webhook, each
+/// with what replaces it now that the configuration lives in `homelab-state`.
+/// Setting one is refused ([`check_retired_vars`]), by the server and the CLI
+/// alike: read silently it would point at a repo nothing reads any more.
+pub const RETIRED_VARS: &[(&str, &str)] = &[
+    ("HL_CONFIG_REPO", "HL_STATE_REPO"),
+    ("HL_CONFIG_URL", "HL_STATE_URL"),
+    ("HL_CONFIG_SYNC", "HL_STATE_SYNC"),
+    ("HL_CONFIG_BRANCH", "HL_CHANGELOG_BRANCH"),
+    ("HL_CONFIG_TOKEN", "HL_STATE_TOKEN"),
+    ("HL_CONFIG_TOKEN_FILE", "HL_STATE_TOKEN_FILE"),
+    ("HL_CONFIG_TOKEN_OP_REF", "HL_STATE_TOKEN_OP_REF"),
+    ("HL_CONFIG_WEBHOOK_SECRET", "HL_STATE_WEBHOOK_SECRET"),
+    (
+        "HL_CONFIG_WEBHOOK_SECRET_FILE",
+        "HL_STATE_WEBHOOK_SECRET_FILE",
+    ),
+    (
+        "HL_CONFIG_WEBHOOK_SECRET_OP_REF",
+        "HL_STATE_WEBHOOK_SECRET_OP_REF",
+    ),
+    ("HL_CONFIG_WEBHOOK_REPO", "HL_STATE_WEBHOOK_REPO"),
+    ("HL_STATE_WEBHOOK_BRANCH", "HL_CHANGELOG_BRANCH"),
+];
+
+/// Refuse every variable of [`RETIRED_VARS`] that is set (an empty value
+/// counts: the deployment still names it), naming each one's replacement.
+fn check_retired_vars(get: &impl Fn(&str) -> Option<String>) -> Result<()> {
+    let set: Vec<String> = RETIRED_VARS
+        .iter()
+        .filter(|(var, _)| get(var).is_some())
+        .map(|(var, replacement)| format!("{var} (use {replacement})"))
+        .collect();
+    if set.is_empty() {
+        return Ok(());
+    }
+    Err(HlError::Config(format!(
+        "retired variable(s) set: {}. The inventory, server.yaml and node policies live in \
+         the homelab-state repo now, beside the changelog; there is no separate config repo. \
+         Remove these variables (docs/setup.md)",
+        set.join(", ")
+    )))
+}
+
 /// One clone's path, remote and sync mode, from `<PREFIX>_REPO`,
 /// `<PREFIX>_URL` and `<PREFIX>_SYNC`.
 struct CloneSettings {
@@ -392,7 +405,7 @@ struct CloneSettings {
 }
 
 /// Read the [`CloneSettings`] of the clone whose variables start with
-/// `prefix` (`HL_STATE`, `HL_CONFIG`). The default path is
+/// `prefix` (`HL_STATE`). The default path is
 /// `<data home>/hlctrl/<dir_name>`; the URL has no default.
 fn clone_settings(
     get: &impl Fn(&str) -> Option<String>,
@@ -488,19 +501,8 @@ mod tests {
 
     // ── Helpers ───────────────────────────────────────────────────────────────
 
-    /// Build a getter closure from a `HashMap<&str, &str>`. When the map
-    /// sets `HL_STATE_REPO` but neither `HL_CONFIG_REPO` nor `HOME`,
-    /// `HL_CONFIG_REPO` is `/data/homelab-ctrl-config`, so a test about
-    /// another variable need not name the config clone; [`raw_getter`] adds
-    /// nothing.
+    /// Build a getter closure from a `HashMap<&str, &str>`.
     fn map_getter(map: HashMap<&str, &str>) -> impl Fn(&str) -> Option<String> {
-        let mut map = map;
-        if map.contains_key("HL_STATE_REPO")
-            && !map.contains_key("HL_CONFIG_REPO")
-            && !map.contains_key("HOME")
-        {
-            map.insert("HL_CONFIG_REPO", "/data/homelab-ctrl-config");
-        }
         raw_getter(map)
     }
 
@@ -514,73 +516,58 @@ mod tests {
         move |key: &str| owned.get(key).cloned()
     }
 
-    // ── config clone settings ─────────────────────────────────────────────────
+    // ── one clone ─────────────────────────────────────────────────────────────
 
     #[test]
-    fn config_root_defaults_beside_the_state_root_and_syncs() {
-        let map = HashMap::from([("XDG_DATA_HOME", "/x/data")]);
-        let cfg = Config::from_getter(raw_getter(map)).expect("should succeed");
-        assert_eq!(
-            cfg.state_root,
-            PathBuf::from("/x/data/hlctrl/homelab-state")
-        );
-        assert_eq!(
-            cfg.config_root,
-            PathBuf::from("/x/data/hlctrl/homelab-ctrl-config")
-        );
-        assert!(cfg.config_sync, "managed default path syncs");
-        assert_eq!(cfg.config_url, None, "the URL has no default");
-        assert_eq!(cfg.config_branch, "master");
-    }
-
-    #[test]
-    fn config_settings_are_independent_of_the_state_settings() {
-        let map = HashMap::from([
-            ("HL_STATE_REPO", "/s"),
-            ("HL_STATE_URL", "ssh://example/state.git"),
-            ("HL_CONFIG_REPO", "/c"),
-            ("HL_CONFIG_URL", "ssh://example/config.git"),
-            ("HL_CONFIG_SYNC", "auto"),
-            ("HL_CONFIG_BRANCH", "main"),
-        ]);
-        let cfg = Config::from_getter(raw_getter(map)).expect("should succeed");
-        assert_eq!(cfg.state_root, PathBuf::from("/s"));
-        assert!(!cfg.state_sync, "an explicit HL_STATE_REPO does not sync");
-        assert_eq!(cfg.config_root, PathBuf::from("/c"));
-        assert_eq!(cfg.config_url.as_deref(), Some("ssh://example/config.git"));
-        assert!(cfg.config_sync);
-        assert_eq!(cfg.config_branch, "main");
-    }
-
-    #[test]
-    fn the_inventory_and_server_config_are_read_from_the_config_root() {
-        let cfg = Config::with_roots("/s", "/c");
+    fn the_inventory_server_config_and_changes_are_read_from_the_state_root() {
+        let cfg = Config::with_state_root("/s");
         assert_eq!(
             cfg.inventory_path(),
-            PathBuf::from("/c/inventory/nodes.yaml")
+            PathBuf::from("/s/inventory/nodes.yaml")
         );
-        assert_eq!(cfg.server_config_path(), PathBuf::from("/c/server.yaml"));
+        assert_eq!(cfg.server_config_path(), PathBuf::from("/s/server.yaml"));
         assert_eq!(cfg.changes_dir(), PathBuf::from("/s/changes"));
     }
 
+    /// Every retired variable is refused, even empty, and the error names
+    /// its replacement; with none set the config loads.
     #[test]
-    fn a_bad_config_sync_names_its_variable() {
-        let map = HashMap::from([("HOME", "/h"), ("HL_CONFIG_SYNC", "maybe")]);
-        let err = Config::from_getter(raw_getter(map)).expect_err("should fail");
+    fn a_retired_config_repo_variable_is_refused_naming_its_replacement() {
+        for (var, replacement) in RETIRED_VARS {
+            for value in ["/c", ""] {
+                let map = HashMap::from([("HL_STATE_REPO", "/s"), (*var, value)]);
+                let err = Config::from_getter(raw_getter(map)).expect_err(var);
+                assert!(
+                    matches!(&err, HlError::Config(m)
+                        if m.contains(&format!("{var} (use {replacement})"))),
+                    "{err:?}"
+                );
+            }
+        }
+        let map = HashMap::from([
+            ("HL_STATE_REPO", "/s"),
+            ("HL_CONFIG_URL", "ssh://example/config.git"),
+            ("HL_CONFIG_TOKEN", "t"),
+        ]);
+        let err = Config::from_getter(raw_getter(map)).expect_err("two retired");
         assert!(
-            matches!(&err, HlError::Config(m) if m.contains("HL_CONFIG_SYNC") && m.contains("maybe")),
+            matches!(&err, HlError::Config(m)
+                if m.contains("HL_CONFIG_URL (use HL_STATE_URL)")
+                    && m.contains("HL_CONFIG_TOKEN (use HL_STATE_TOKEN)")
+                    && !m.contains(" t ")),
             "{err:?}"
         );
+        let map = HashMap::from([("HL_STATE_REPO", "/s")]);
+        assert!(Config::from_getter(raw_getter(map)).is_ok());
     }
 
     #[test]
-    fn an_explicit_config_repo_without_home_is_enough() {
-        let map = HashMap::from([("HL_STATE_REPO", "/s"), ("HL_CONFIG_REPO", "/c")]);
-        assert!(Config::from_getter(raw_getter(map)).is_ok());
+    fn an_explicit_state_repo_without_home_is_enough() {
         let map = HashMap::from([("HL_STATE_REPO", "/s")]);
-        let err = Config::from_getter(raw_getter(map)).expect_err("should fail");
+        assert!(Config::from_getter(raw_getter(map)).is_ok());
+        let err = Config::from_getter(raw_getter(HashMap::new())).expect_err("should fail");
         assert!(
-            matches!(&err, HlError::Config(m) if m.contains("HL_CONFIG_REPO unset and HOME unavailable")),
+            matches!(&err, HlError::Config(m) if m.contains("HL_STATE_REPO unset and HOME unavailable")),
             "{err:?}"
         );
     }

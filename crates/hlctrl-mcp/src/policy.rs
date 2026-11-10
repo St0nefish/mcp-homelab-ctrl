@@ -17,7 +17,7 @@
 //!
 //! # Config file format
 //!
-//! The policy is `server.yaml` in the config clone
+//! The policy is `server.yaml` in the state clone
 //! ([`SERVER_CONFIG_PATH`]), parsed as **YAML** by [`PolicyConfig::from_yaml`]
 //! (anchors and aliases refused) and read by [`SharedPolicy::load`]. YAML is the
 //! only format: no other file name is read.
@@ -206,7 +206,7 @@ use serde::{Deserialize, Serialize};
 use crate::approval::config::ApprovalSection;
 use crate::propagate::file_digest;
 
-/// Where the server's policy lives, relative to the config clone.
+/// Where the server's policy lives, relative to the state clone.
 pub const SERVER_CONFIG_PATH: &str = hlctrl_core::config::SERVER_CONFIG_FILE;
 
 // ---------------------------------------------------------------------------

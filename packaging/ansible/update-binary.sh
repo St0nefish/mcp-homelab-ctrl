@@ -11,8 +11,8 @@
 # the 1Password reference HLCTRL_REGISTRY_TOKEN_OP, or anonymously when neither is set.
 # The playbook reads its own registry settings from the inventory, as deploy.yml does.
 # --no-become-pass skips the sudo password prompt, for nodes with passwordless sudo.
-# The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl config path)/ansible/inventory
-# (homelab-ctrl-config).
+# The inventory is HLCTRL_ANSIBLE_INVENTORY, default $(hlctrl state path)/ansible/inventory
+# (homelab-state).
 set -euo pipefail
 shopt -s inherit_errexit
 
@@ -103,10 +103,10 @@ if ! [[ "${version}" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
 fi
 
 if [ -z "${inventory}" ]; then
-  inventory="$(hlctrl config path)/ansible/inventory"
+  inventory="$(hlctrl state path)/ansible/inventory"
 fi
 [ -d "${inventory}" ] || {
-  echo "ansible inventory not found: ${inventory} (set HLCTRL_ANSIBLE_INVENTORY or run hlctrl config sync)" >&2
+  echo "ansible inventory not found: ${inventory} (set HLCTRL_ANSIBLE_INVENTORY or run hlctrl state sync)" >&2
   exit 1
 }
 

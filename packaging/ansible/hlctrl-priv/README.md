@@ -21,10 +21,10 @@ used from this repository's layout (a checkout or a submodule, e.g. `roles_path`
 | `hlctrl_priv_uid` | required | uid and gid of `hlctrl`; must equal `peer_uid` in the policy |
 | `hlctrl_priv_authorized_keys` | `[]` | controller public keys, each installed with `restrict,from="<hlctrl_priv_allowed_sources>"` |
 | `hlctrl_priv_allowed_sources` | required | non-empty list of addresses or CIDR ranges the controller connects from, joined into each key's `from=`; a key used from anywhere else is refused. Set it to the LAN plus the Tailnet (`100.64.0.0/10`) |
-| `hlctrl_priv_policy` | required unless `hlctrl_priv_config_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.yaml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
-| `hlctrl_priv_config_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-ctrl-config`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Config repo mode), validates `nodes/<inventory_hostname>/policy.yaml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
-| `hlctrl_priv_config_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the config repo; the operator places it on the node (root, 0600 or 0400; a symlink to such a file, as agenix installs, is accepted) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
-| `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | where the config repo is cloned (root:root 0755) |
+| `hlctrl_priv_policy` | required unless `hlctrl_priv_policy_repo_url` is set | the policy file text, written to `/etc/hlctrl/policy.yaml` (root:root 0444, validated with `hlctrl-priv check-policy`) |
+| `hlctrl_priv_policy_repo_url` | `""` | when set, the policy is not templated: the role installs git, clones this repo (`homelab-state`) as root to `hlctrl_priv_config_dir` (shallow and sparse, see Policy-repo mode), validates `nodes/<inventory_hostname>/policy.yaml` in it and points the helper at that file (`HLCTRL_POLICY_PATH`, with `HLCTRL_CONFIG_DIR` and `HLCTRL_CONFIG_URL` from this variable and `hlctrl_priv_config_dir`, in `hlctrl-priv@.service.d/20-policy-path.conf`; the helper clones the repo itself only when the clone is missing, which the role has already made) |
+| `hlctrl_priv_policy_git_credentials` | `/root/.config/git/credentials-hlctrl-config` | git-credentials file with a read-only token for the homelab-state repo; the operator places it on the node (root, 0600 or 0400; a symlink to such a file, as agenix installs, is accepted) and the role only checks it is there. The helper's `policy.sync` reads this exact path, so the role refuses any other value |
+| `hlctrl_priv_config_dir` | `/var/lib/hlctrl-config` | where the homelab-state repo is cloned (root:root 0755) |
 | `hlctrl_priv_registry_auth_json` | unset | docker `config.json` text for root, written to `/root/.docker/config.json` (0600); keep it in a vault |
 | `hlctrl_priv_binary_path` | `/usr/local/libexec/hlctrl-priv` | install path; written into the unit's `ExecStart` and the sshd block's `ForceCommand <path> relay` |
 
@@ -34,26 +34,29 @@ drop-in the role checks, with `sshd -T -C user=hlctrl,...`, that every keyword o
 is in effect (`ForceCommand <path> relay`, every forwarding off, no TTY, no user rc), and that
 the block does not apply to another user.
 
-The variables `hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_credentials` and
-`hlctrl_priv_state_dir` are refused; use the `hlctrl_priv_config_*` variables
-(`docs/decisions/config-repo-split.md`).
+The variables `hlctrl_priv_config_repo_url`, `hlctrl_priv_config_git_credentials`,
+`hlctrl_priv_state_repo_url`, `hlctrl_priv_state_git_credentials` and `hlctrl_priv_state_dir`
+are refused; the node policy lives in the homelab-state repo, so use
+`hlctrl_priv_policy_repo_url` and `hlctrl_priv_policy_git_credentials` (and
+`hlctrl_priv_config_dir` when not at its default)
+(`docs/decisions/two-caller-roles-upgrade.md`).
 
 ## Self-update policy block
 
 The policy may carry an `update` section for the helper's `helper.update` op (`registry_url`,
 `public_key` of the Ed25519 key releases are signed with, `channel`; see
 `packaging/policy.example.yaml`). The role has no variable for it: the template is
-`{{ hlctrl_priv_policy }}` verbatim, and in Config repo mode the policy is the node's file in
-the config repo, so the block is written into that text and nothing else is needed. The role
+`{{ hlctrl_priv_policy }}` verbatim, and in policy-repo mode the policy is the node's file in
+the homelab-state repo, so the block is written into that text and nothing else is needed. The role
 also does not place the optional `/root/.config/hlctrl/registry-token` that `helper.update`
 reads when the registry needs a token; `hlctrl_priv_registry_token` is only for the role's own
 download. A helper that predates `helper.update` is updated with
 `packaging/ansible/update-binary.sh`.
 
-## Config repo mode
+## Policy-repo mode
 
-With `hlctrl_priv_config_repo_url` set, a push to the config repo (`homelab-ctrl-config`)
-is the policy deploy. The role clones the repo with `--depth 1 --filter=blob:none --sparse`
+With `hlctrl_priv_policy_repo_url` set, a push to the homelab-state repo that changes
+`nodes/<inventory_hostname>/` is the policy deploy. The role clones the repo with `--depth 1 --filter=blob:none --sparse`
 and runs `git sparse-checkout set --no-cone /nodes/<inventory_hostname>/`, so the node holds
 only its own directory. A clone that is not shallow and sparse is
 removed and cloned again. The git credentials are passed to each command and never stored
@@ -61,7 +64,7 @@ in the clone's `.git/config`, through the same get-only credential helper `polic
 uses (it answers `get` from the credentials file and ignores `store` and `erase`), so git
 never rewrites or erases the file.
 
-No timer runs on the node. The server's webhook, on a config-repo change under
+No timer runs on the node. The server's webhook, on a homelab-state change under
 `nodes/<host>/`, calls the helper's `policy.sync` op: the helper runs `git fetch` in the clone with the
 credentials file (read by a get-only credential helper, so git never rewrites or erases
 it), requires the fetched commit to descend from the installed one, validates the fetched
@@ -69,11 +72,11 @@ node policy as `check-policy` does and requires its `peer_uid` to be the running
 and only then runs `git reset --hard <fetched commit>` and reads the file back. A rewound
 branch, a `peer_uid` change, or a git lock file left in the clone's `.git` is refused and
 needs a step by hand on the node (`docs/filesystem-privileges.md`, clone mode). Only the
-human admin writes the config repo: the controller holds no write credential for it at all
-(its config token is read-only; this is structural, not a Gitea path-pattern requirement),
-and its state token, which pushes the changelog to `homelab-state`, must not be authorized
-on the config repo. The nodes' credentials are read-only tokens (or deploy keys) for the
-config repo. The helper reads the
+human admin writes the policy files (`nodes/<host>/policy.yaml`, with `inventory/` and
+`server.yaml`). The server's token can push to the repo, but the server and the CLI commit only
+under `changes/` and `baseline/`, a guard in their code. The nodes' credentials are
+read-only tokens (or deploy keys) for the homelab-state repo, so a node holds no write access to
+it. The helper reads the
 policy once per connection, so the new file takes effect on the next one. The server
 compares policy digests at startup and re-syncs a node that differs; a webhook contacts
 only the nodes whose own `nodes/<host>/` changed, plus those whose sync failed in
