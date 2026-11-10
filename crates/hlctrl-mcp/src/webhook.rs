@@ -1,25 +1,21 @@
 //! Gitea push-webhook receiver for `hlctrl-mcp`.
 //!
-//! One route serves two repositories, each with a webhook of its own in
-//! Gitea:
+//! One route serves the one repository, `homelab-state`: the inventory,
+//! `server.yaml`, the node policies, and the tool-owned changelog
+//! (`changes/`) and `baseline/`. A push to its branch hands the work to
+//! [`Propagator::apply`], which pulls the clone and acts on the changed
+//! paths: `server.yaml` reloads the server policy, `nodes/<host>/**` runs
+//! that node's `policy.sync`, `inventory/**` reloads the inventory, and a push
+//! that changed only tool-owned paths (the server's and the CLI's own
+//! commits among them) is only pulled, so a tool commit never triggers an
+//! apply of its own.
 //!
-//! - the **config repo** (`homelab-ctrl-config`): a push to its branch is
-//!   applied ([`Propagator::apply`]): the config clone is pulled and the
-//!   changed paths routed (a server policy reload, a node's `policy.sync`,
-//!   an inventory check);
-//! - the **state repo** (`homelab-state`, the changelog): a push to its
-//!   branch only pulls the state clone ([`Propagator::refresh_state`]);
-//!   nothing is applied.
-//!
-//! Each repo is a [`RepoHook`]: its kind, its `owner/name` as Gitea reports
-//! it in the payload's `repository.full_name`, its branch, and its own HMAC
-//! secret. Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the
-//! `X-Gitea-Signature` header (lowercase hex, no prefix). A delivery is acted
-//! on only when its signature verifies under the secret **of the repository
-//! the payload names**: a body signed with the state repo's secret that names
-//! the config repo is refused (`401`), as is a payload naming a repository
-//! that is not configured at all (`403`). Configuring both secrets with the
-//! same value is accepted; the repository name then decides alone.
+//! The repository is a [`RepoHook`]: its `owner/name` as Gitea reports it in
+//! the payload's `repository.full_name`, its branch, and its HMAC secret.
+//! Gitea POSTs `HMAC-SHA256(secret, raw_body)` in the `X-Gitea-Signature`
+//! header (lowercase hex, no prefix). A delivery whose signature does not
+//! verify is refused (`401`); a signed payload naming another repository is
+//! refused (`403`).
 //!
 //! On a valid push the handler answers 200 at once and spawns the work.
 //! Its outcome is not in the HTTP response — Gitea does not retry a
@@ -27,7 +23,7 @@
 //! `/healthz` (`propagate.rs`); a failed node is retried by the next apply,
 //! or caught up by the startup reconcile.
 //!
-//! When neither secret is configured the route is still mounted but every
+//! When the secret is not configured the route is still mounted but every
 //! request gets `503 Service Unavailable` — this prevents a silently
 //! unauthenticated endpoint when the operator forgets the secret.
 //!
@@ -78,28 +74,9 @@ const MAX_DELIVERY_CACHE: usize = 512;
 // Repositories
 // ---------------------------------------------------------------------------
 
-/// Which of the two repositories a delivery concerns.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum RepoKind {
-    /// `homelab-ctrl-config`: a push is applied.
-    Config,
-    /// `homelab-state`: a push only refreshes the state clone.
-    State,
-}
-
-impl RepoKind {
-    pub fn as_str(self) -> &'static str {
-        match self {
-            RepoKind::Config => "config",
-            RepoKind::State => "state",
-        }
-    }
-}
-
-/// One repository the webhook acts on.
+/// The repository the webhook acts on.
 #[derive(Clone)]
 pub struct RepoHook {
-    pub kind: RepoKind,
     /// `owner/name`, compared ASCII-case-insensitively with the payload's
     /// `repository.full_name` (Gitea's names are case-insensitive).
     pub full_name: String,
@@ -112,7 +89,6 @@ pub struct RepoHook {
 impl std::fmt::Debug for RepoHook {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("RepoHook")
-            .field("kind", &self.kind)
             .field("full_name", &self.full_name)
             .field("branch", &self.branch)
             .finish_non_exhaustive()
@@ -156,10 +132,9 @@ pub fn repo_full_name(url: &str) -> Option<String> {
 /// State injected into the webhook route via `axum::extract::State`.
 #[derive(Clone)]
 pub struct WebhookState {
-    /// The repositories acted on; empty means the webhook is disabled.
-    pub repos: Arc<Vec<RepoHook>>,
-    /// Applies a verified config push; pulls the state clone on a verified
-    /// state push.
+    /// The repository acted on; `None` means the webhook is disabled.
+    pub repo: Option<Arc<RepoHook>>,
+    /// Pulls the clone and applies a verified push.
     pub propagator: Propagator,
     /// De-duplication set: maps delivery UUID → arrival Instant.
     /// Protected by a `std::sync::Mutex` (microsecond hold only; never across
@@ -173,9 +148,9 @@ pub struct WebhookState {
 
 impl WebhookState {
     /// Create a new `WebhookState`, constructing the shared seen-deliveries set.
-    pub fn new(repos: Vec<RepoHook>, propagator: Propagator) -> Self {
+    pub fn new(repo: Option<RepoHook>, propagator: Propagator) -> Self {
         Self {
-            repos: Arc::new(repos),
+            repo: repo.map(Arc::new),
             propagator,
             seen_deliveries: Arc::new(Mutex::new(HashMap::new())),
             #[cfg(test)]
@@ -191,14 +166,13 @@ impl WebhookState {
 /// Outcome of [`verify_and_decide`].
 #[derive(Debug, PartialEq, Eq)]
 pub enum WebhookDecision {
-    /// A push to the branch of this repository: act on it.
-    Pull(RepoKind),
+    /// A push to the repository's branch: pull and apply it.
+    Pull,
     /// Valid request but nothing to do; carries a human-readable reason.
     Ignore(&'static str),
-    /// Signature missing or invalid, or not valid under the secret of the
-    /// repository the payload names.
+    /// Signature missing or invalid.
     Unauthorized,
-    /// Signed, but the payload names no configured repository.
+    /// Signed, but the payload names another repository, or none.
     Forbidden(&'static str),
     /// Valid delivery UUID already seen — idempotent success, skip pull.
     AlreadySeen,
@@ -207,7 +181,7 @@ pub enum WebhookDecision {
 /// Pure function: verify the HMAC over `body`, inspect event + ref +
 /// repository, and decide what to do — with no I/O.
 ///
-/// * `repos` — the configured repositories, each with its secret and branch
+/// * `repo` — the configured repository, with its secret and branch
 /// * `signature_header` — value of `X-Gitea-Signature` (lowercase hex)
 /// * `event_header` — value of `X-Gitea-Event` (e.g. `"push"`, `"ping"`)
 /// * `delivery_header` — value of `X-Gitea-Delivery` UUID (de-duplication of
@@ -216,7 +190,7 @@ pub enum WebhookDecision {
 /// * `seen_deliveries` — mutable map of UUID → arrival time; pruned here
 /// * `now` — current instant (injectable for testing)
 pub fn verify_and_decide(
-    repos: &[RepoHook],
+    repo: &RepoHook,
     signature_header: Option<&str>,
     event_header: Option<&str>,
     delivery_header: Option<&str>,
@@ -235,18 +209,11 @@ pub fn verify_and_decide(
     };
 
     // 2. Verify HMAC-SHA256 (constant-time via `Mac::verify_slice`) under
-    //    each repository's secret; the ones it verifies under are the only
-    //    repositories this delivery may concern.
-    let signed_by: Vec<&RepoHook> = repos
-        .iter()
-        .filter(|r| {
-            let mut mac =
-                Hmac::<Sha256>::new_from_slice(&r.secret).expect("HMAC accepts any key length");
-            mac.update(body);
-            mac.verify_slice(&sig_bytes).is_ok()
-        })
-        .collect();
-    if signed_by.is_empty() {
+    //    the repository's secret.
+    let mut mac =
+        Hmac::<Sha256>::new_from_slice(&repo.secret).expect("HMAC accepts any key length");
+    mac.update(body);
+    if mac.verify_slice(&sig_bytes).is_err() {
         return WebhookDecision::Unauthorized;
     }
 
@@ -297,22 +264,16 @@ pub fn verify_and_decide(
         return WebhookDecision::Forbidden("payload names no repository");
     };
 
-    // 6. The repository must be one this delivery is signed for; one that is
-    //    configured but signed with another repository's secret is refused
-    //    as unauthenticated, one that is not configured at all as forbidden.
-    let names = |r: &RepoHook| r.full_name.eq_ignore_ascii_case(full_name);
-    let Some(repo) = signed_by.iter().find(|r| names(r)) else {
-        if repos.iter().any(names) {
-            return WebhookDecision::Unauthorized;
-        }
+    // 6. The payload must name the configured repository.
+    if !repo.full_name.eq_ignore_ascii_case(full_name) {
         return WebhookDecision::Forbidden("unknown repository");
-    };
+    }
 
     // 7. Branch.
     if pushed_ref != format!("refs/heads/{}", repo.branch) {
         return WebhookDecision::Ignore("other branch");
     }
-    WebhookDecision::Pull(repo.kind)
+    WebhookDecision::Pull
 }
 
 // ---------------------------------------------------------------------------
@@ -322,8 +283,8 @@ pub fn verify_and_decide(
 /// Axum handler for `POST /webhook/gitea`.
 ///
 /// Extracts raw body bytes, delegates to [`verify_and_decide`], then for a
-/// push answers 200 and spawns [`Propagator::apply`] (config) or
-/// [`Propagator::refresh_state`] (state). Gitea's delivery timeout is short
+/// push answers 200 and spawns [`Propagator::apply`]. Gitea's delivery
+/// timeout is short
 /// and a node sync can take minutes, so nothing of the work is awaited here.
 pub async fn handle(
     State(state): State<WebhookState>,
@@ -331,17 +292,14 @@ pub async fn handle(
     body: Bytes,
 ) -> impl IntoResponse {
     // With no repository configured, return 503 immediately.
-    if state.repos.is_empty() {
-        warn!(
-            "gitea webhook received but neither HL_CONFIG_WEBHOOK_SECRET nor \
-             HL_STATE_WEBHOOK_SECRET is set — returning 503"
-        );
+    let Some(repo) = state.repo.as_deref() else {
+        warn!("gitea webhook received but HL_STATE_WEBHOOK_SECRET is not set — returning 503");
         return (
             StatusCode::SERVICE_UNAVAILABLE,
             "webhook disabled: no webhook secret configured",
         )
             .into_response();
-    }
+    };
 
     let sig = headers
         .get("x-gitea-signature")
@@ -364,15 +322,13 @@ pub async fn handle(
             );
             e.into_inner()
         });
-        verify_and_decide(&state.repos, sig, event, delivery, &body, &mut seen, now)
+        verify_and_decide(repo, sig, event, delivery, &body, &mut seen, now)
         // Lock released here.
     };
 
     match decision {
         WebhookDecision::Unauthorized => {
-            warn!(
-                "gitea webhook: unauthorized (bad/missing signature, or not the named repository's)"
-            );
+            warn!("gitea webhook: unauthorized (bad or missing signature)");
             (StatusCode::UNAUTHORIZED, "unauthorized").into_response()
         }
 
@@ -391,21 +347,15 @@ pub async fn handle(
             (StatusCode::OK, reason).into_response()
         }
 
-        WebhookDecision::Pull(kind) => {
+        WebhookDecision::Pull => {
             // `verify_and_decide` refused a missing delivery id already.
             let delivery = delivery.unwrap_or_default().to_string();
             info!(
                 delivery = %delivery,
-                repo = kind.as_str(),
                 "gitea webhook: valid push, handling it in the background"
             );
             let propagator = state.propagator.clone();
-            let task = tokio::spawn(async move {
-                match kind {
-                    RepoKind::Config => propagator.apply(&delivery).await,
-                    RepoKind::State => propagator.refresh_state(&delivery).await,
-                }
-            });
+            let task = tokio::spawn(async move { propagator.apply(&delivery).await });
             #[cfg(test)]
             state
                 .spawned
@@ -429,27 +379,16 @@ mod tests {
     use hmac::{Hmac, KeyInit, Mac};
     use sha2::Sha256;
 
-    const SECRET: &[u8] = b"config-secret";
-    const STATE_SECRET: &[u8] = b"state-secret";
+    const SECRET: &[u8] = b"state-secret";
     const BRANCH: &str = "master";
-    const CONFIG_REPO: &str = "example-org/homelab-ctrl-config";
     const STATE_REPO: &str = "example-org/homelab-state";
 
-    fn hooks() -> Vec<RepoHook> {
-        vec![
-            RepoHook {
-                kind: RepoKind::Config,
-                full_name: CONFIG_REPO.into(),
-                branch: BRANCH.into(),
-                secret: SECRET.to_vec(),
-            },
-            RepoHook {
-                kind: RepoKind::State,
-                full_name: STATE_REPO.into(),
-                branch: BRANCH.into(),
-                secret: STATE_SECRET.to_vec(),
-            },
-        ]
+    fn hook() -> RepoHook {
+        RepoHook {
+            full_name: STATE_REPO.into(),
+            branch: BRANCH.into(),
+            secret: SECRET.to_vec(),
+        }
     }
 
     /// Compute HMAC-SHA256(secret, body) and return lowercase hex.
@@ -459,9 +398,9 @@ mod tests {
         hex::encode(mac.finalize().into_bytes())
     }
 
-    /// A push of `branch` to the config repo.
+    /// A push of `branch` to the state repo.
     fn push_body(branch: &str) -> Vec<u8> {
-        repo_push(CONFIG_REPO, branch)
+        repo_push(STATE_REPO, branch)
     }
 
     fn repo_push(full_name: &str, branch: &str) -> Vec<u8> {
@@ -478,18 +417,18 @@ mod tests {
         delivery: Option<&str>,
         body: &[u8],
     ) -> WebhookDecision {
-        decide_with(&hooks(), sig, event, delivery, body)
+        decide_with(&hook(), sig, event, delivery, body)
     }
 
     fn decide_with(
-        repos: &[RepoHook],
+        repo: &RepoHook,
         sig: Option<&str>,
         event: Option<&str>,
         delivery: Option<&str>,
         body: &[u8],
     ) -> WebhookDecision {
         let mut seen = HashMap::new();
-        verify_and_decide(repos, sig, event, delivery, body, &mut seen, Instant::now())
+        verify_and_decide(repo, sig, event, delivery, body, &mut seen, Instant::now())
     }
 
     // ---------------------------------------------------------------------------
@@ -500,7 +439,7 @@ mod tests {
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-001"), &body),
-            WebhookDecision::Pull(RepoKind::Config),
+            WebhookDecision::Pull,
         );
     }
 
@@ -584,7 +523,7 @@ mod tests {
 
         // First delivery → Pull.
         let first = verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some(delivery),
@@ -594,13 +533,13 @@ mod tests {
         );
         assert_eq!(
             first,
-            WebhookDecision::Pull(RepoKind::Config),
+            WebhookDecision::Pull,
             "first delivery should be Pull"
         );
 
         // Replay of same delivery UUID → AlreadySeen.
         let replay = verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some(delivery),
@@ -624,7 +563,7 @@ mod tests {
         let mut seen = HashMap::new();
 
         let first = verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some("uuid-first"),
@@ -632,11 +571,11 @@ mod tests {
             &mut seen,
             now,
         );
-        assert_eq!(first, WebhookDecision::Pull(RepoKind::Config));
+        assert_eq!(first, WebhookDecision::Pull);
 
         // Re-sign the same body (valid) with a NEW delivery UUID.
         let second = verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some("uuid-second"),
@@ -646,7 +585,7 @@ mod tests {
         );
         assert_eq!(
             second,
-            WebhookDecision::Pull(RepoKind::Config),
+            WebhookDecision::Pull,
             "a different delivery UUID must not be blocked by replay protection"
         );
     }
@@ -693,7 +632,7 @@ mod tests {
 
         // First delivery recorded at `now`.
         verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some(delivery),
@@ -705,7 +644,7 @@ mod tests {
         // Re-deliver after the retention window has elapsed.
         let after_expiry = now + DELIVERY_WINDOW + Duration::from_secs(1);
         let result = verify_and_decide(
-            &hooks(),
+            &hook(),
             Some(&sig),
             Some("push"),
             Some(delivery),
@@ -715,7 +654,7 @@ mod tests {
         );
         assert_eq!(
             result,
-            WebhookDecision::Pull(RepoKind::Config),
+            WebhookDecision::Pull,
             "delivery UUID should be accepted again after retention window expires"
         );
     }
@@ -724,34 +663,14 @@ mod tests {
     // Repository discrimination
     // ---------------------------------------------------------------------------
 
+    /// A payload signed with another secret (another repository's hook)
+    /// is refused.
     #[test]
-    fn a_state_push_signed_with_the_state_secret_pulls_the_state_clone() {
-        let body = repo_push(STATE_REPO, BRANCH);
-        let sig = make_sig(STATE_SECRET, &body);
-        assert_eq!(
-            decide(Some(&sig), Some("push"), Some("uuid-s1"), &body),
-            WebhookDecision::Pull(RepoKind::State),
-        );
-    }
-
-    /// The state repo's secret cannot trigger a config apply: a payload that
-    /// names the config repo must verify under the config repo's secret.
-    #[test]
-    fn a_config_payload_signed_with_the_state_secret_is_unauthorized() {
+    fn a_payload_signed_with_another_secret_is_unauthorized() {
         let body = push_body(BRANCH);
-        let sig = make_sig(STATE_SECRET, &body);
+        let sig = make_sig(b"another-secret", &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-x1"), &body),
-            WebhookDecision::Unauthorized,
-        );
-    }
-
-    #[test]
-    fn a_state_payload_signed_with_the_config_secret_is_unauthorized() {
-        let body = repo_push(STATE_REPO, BRANCH);
-        let sig = make_sig(SECRET, &body);
-        assert_eq!(
-            decide(Some(&sig), Some("push"), Some("uuid-x2"), &body),
             WebhookDecision::Unauthorized,
         );
     }
@@ -776,69 +695,31 @@ mod tests {
         ));
     }
 
-    /// A repository whose webhook is not configured (no secret) is unknown:
-    /// with only the config repo configured, a state push is refused even
-    /// when signed with the config secret.
-    #[test]
-    fn a_repository_without_a_configured_hook_is_forbidden() {
-        let only_config: Vec<RepoHook> = hooks()
-            .into_iter()
-            .filter(|h| h.kind == RepoKind::Config)
-            .collect();
-        let body = repo_push(STATE_REPO, BRANCH);
-        let sig = make_sig(SECRET, &body);
-        assert_eq!(
-            decide_with(&only_config, Some(&sig), Some("push"), Some("u3"), &body),
-            WebhookDecision::Forbidden("unknown repository"),
-        );
-    }
-
     #[test]
     fn the_repository_name_matches_without_regard_to_ascii_case() {
-        let body = repo_push("Example-Org/Homelab-Ctrl-Config", BRANCH);
+        let body = repo_push("Example-Org/Homelab-State", BRANCH);
         let sig = make_sig(SECRET, &body);
         assert_eq!(
             decide(Some(&sig), Some("push"), Some("uuid-c1"), &body),
-            WebhookDecision::Pull(RepoKind::Config),
+            WebhookDecision::Pull,
         );
     }
 
-    /// One secret shared by both hooks verifies under both; the payload's
-    /// repository then decides.
     #[test]
-    fn with_one_shared_secret_the_repository_name_decides() {
-        let mut shared = hooks();
-        for h in &mut shared {
-            h.secret = b"shared".to_vec();
-        }
-        for (name, kind) in [
-            (CONFIG_REPO, RepoKind::Config),
-            (STATE_REPO, RepoKind::State),
-        ] {
-            let body = repo_push(name, BRANCH);
-            let sig = make_sig(b"shared", &body);
-            assert_eq!(
-                decide_with(&shared, Some(&sig), Some("push"), Some(name), &body),
-                WebhookDecision::Pull(kind),
-            );
-        }
-    }
-
-    #[test]
-    fn each_repository_is_acted_on_at_its_own_branch() {
-        let mut repos = hooks();
-        repos[1].branch = "main".into();
+    fn the_repository_is_acted_on_at_its_own_branch() {
+        let mut repo = hook();
+        repo.branch = "main".into();
         let body = repo_push(STATE_REPO, "master");
-        let sig = make_sig(STATE_SECRET, &body);
+        let sig = make_sig(SECRET, &body);
         assert_eq!(
-            decide_with(&repos, Some(&sig), Some("push"), Some("b1"), &body),
+            decide_with(&repo, Some(&sig), Some("push"), Some("b1"), &body),
             WebhookDecision::Ignore("other branch"),
         );
         let body = repo_push(STATE_REPO, "main");
-        let sig = make_sig(STATE_SECRET, &body);
+        let sig = make_sig(SECRET, &body);
         assert_eq!(
-            decide_with(&repos, Some(&sig), Some("push"), Some("b2"), &body),
-            WebhookDecision::Pull(RepoKind::State),
+            decide_with(&repo, Some(&sig), Some("push"), Some("b2"), &body),
+            WebhookDecision::Pull,
         );
     }
 
@@ -846,8 +727,8 @@ mod tests {
     fn repo_full_name_table() {
         let cases: &[(&str, Option<&str>)] = &[
             (
-                "ssh://git@git.example.org:222/example-org/homelab-ctrl-config.git",
-                Some("example-org/homelab-ctrl-config"),
+                "ssh://git@git.example.org:222/example-org/homelab-state.git",
+                Some("example-org/homelab-state"),
             ),
             (
                 "https://git.example.org/example-org/homelab-state.git",

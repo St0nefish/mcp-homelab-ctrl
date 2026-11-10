@@ -12,9 +12,9 @@
 //! missing state repo, 1Password not wired up — is reported in the body via
 //! `status: "degraded"` and the `checks` object, never via a non-200 status.
 //! An unauthenticated caller only ever learns the version, the build SHA,
-//! whether the two clones (config and state) and the secret backend look
+//! whether the clone and the secret backend look
 //! sane, where the policy in force came from, the outcome of the last
-//! config-repo apply and of the last state-repo pull (heads, actions, node
+//! apply and of the last tool-only pull (heads, actions, node
 //! names, error codes — never an error's message); nothing path-shaped or
 //! secret-shaped is in the response.
 
@@ -31,7 +31,6 @@ use crate::propagate::{ApplyReport, LastApply};
 /// resolved secret backend, and shared as `Arc` across requests.
 pub struct HealthState {
     state_root: PathBuf,
-    config_root: PathBuf,
     secret_backend_configured: bool,
     sha: Option<String>,
     last_apply: LastApply,
@@ -40,15 +39,9 @@ pub struct HealthState {
 }
 
 impl HealthState {
-    pub fn new(
-        state_root: PathBuf,
-        config_root: PathBuf,
-        secret_backend_configured: bool,
-        sha: Option<String>,
-    ) -> Self {
+    pub fn new(state_root: PathBuf, secret_backend_configured: bool, sha: Option<String>) -> Self {
         Self {
             state_root,
-            config_root,
             secret_backend_configured,
             sha,
             last_apply: LastApply::default(),
@@ -57,7 +50,7 @@ impl HealthState {
         }
     }
 
-    /// Report `last`, the last pull of the state clone, as
+    /// Report `last`, the last push that changed only tool-owned paths, as
     /// `last_state_pull`.
     pub fn with_last_state_pull(mut self, last: LastApply) -> Self {
         self.last_state_pull = last;
@@ -91,7 +84,7 @@ pub enum HealthStatus {
     Degraded,
 }
 
-/// Result of inspecting a clone (`Config::state_root`, `Config::config_root`)
+/// Result of inspecting the clone (`Config::state_root`)
 /// on disk.
 ///
 /// A small enum rather than a string, per CLAUDE.md's "errors keep their
@@ -124,10 +117,9 @@ pub enum SecretBackendCheck {
 
 #[derive(Debug, Serialize)]
 pub struct HealthChecks {
-    /// The `homelab-state` clone (changelog).
+    /// The `homelab-state` clone (inventory, server and node policy, the
+    /// changelog).
     pub state_repo: RepoCheck,
-    /// The `homelab-ctrl-config` clone (inventory, server and node policy).
-    pub config_repo: RepoCheck,
     pub secret_backend: SecretBackendCheck,
     /// Where the policy in force came from: `file`, `last_good` (the file
     /// is gone and its last-good copy is in force; degrades `status`) or
@@ -142,14 +134,15 @@ pub struct HealthResponse {
     pub version: &'static str,
     pub sha: Option<String>,
     pub checks: HealthChecks,
-    /// The last config-repo apply (`propagate.rs`): a webhook's, or the
+    /// The last apply of a push that changed configuration (`propagate.rs`):
+    /// a webhook's, or the
     /// startup reconcile's (delivery `startup`); `null` before the first.
     /// It never changes `status`: a failed apply leaves the previous
     /// configuration in force, which is still a serving configuration.
     pub last_apply: Option<ApplyReport>,
-    /// The last pull of the state clone: a state-repo webhook's, or the
-    /// startup pull's (delivery `startup`); `null` before the first. It
-    /// never changes `status`.
+    /// The last push that changed only tool-owned paths (`changes/`,
+    /// `baseline/`), which is pulled and not applied; `null` before the first.
+    /// It never changes `status`.
     pub last_state_pull: Option<ApplyReport>,
 }
 
@@ -165,7 +158,7 @@ pub fn normalize_sha(raw: Option<String>) -> Option<String> {
     raw.filter(|s| !s.is_empty() && s != "unknown")
 }
 
-/// Classify a clone's path for the `state_repo` / `config_repo` check.
+/// Classify the clone's path for the `state_repo` check.
 ///
 /// `missing` when it is not a directory (nonexistent or not a directory at
 /// all); `not_a_git_repo` when it is a directory without a `.git` entry;
@@ -191,21 +184,17 @@ async fn classify_repo(root: &Path) -> RepoCheck {
 }
 
 /// Build the response body for a single request. `status` is `degraded` iff
-/// `state_repo != Ok`, `config_repo != Ok` or `server_config` is
+/// `state_repo != Ok` or `server_config` is
 /// `last_good`; `secret_backend: Absent` alone never degrades it.
 async fn build_response(state: &HealthState) -> HealthResponse {
     let state_repo = classify_repo(&state.state_root).await;
-    let config_repo = classify_repo(&state.config_root).await;
     let secret_backend = if state.secret_backend_configured {
         SecretBackendCheck::Configured
     } else {
         SecretBackendCheck::Absent
     };
     let server_config = state.policy.as_ref().map(SharedPolicy::source);
-    let status = if state_repo == RepoCheck::Ok
-        && config_repo == RepoCheck::Ok
-        && server_config != Some(PolicySource::LastGood)
-    {
+    let status = if state_repo == RepoCheck::Ok && server_config != Some(PolicySource::LastGood) {
         HealthStatus::Ok
     } else {
         HealthStatus::Degraded
@@ -216,7 +205,6 @@ async fn build_response(state: &HealthState) -> HealthResponse {
         sha: state.sha.clone(),
         checks: HealthChecks {
             state_repo,
-            config_repo,
             secret_backend,
             server_config,
         },
@@ -366,12 +354,7 @@ mod tests {
     #[tokio::test]
     async fn status_is_degraded_when_state_repo_is_bad() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            None,
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), true, None);
         let resp = build_response(&state).await;
         assert_eq!(resp.checks.state_repo, RepoCheck::NotAGitRepo);
         assert_eq!(resp.status, HealthStatus::Degraded);
@@ -381,12 +364,7 @@ mod tests {
     async fn status_is_ok_when_secret_backend_absent_alone() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            false,
-            None,
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), false, None);
         let resp = build_response(&state).await;
         assert_eq!(resp.checks.secret_backend, SecretBackendCheck::Absent);
         assert_eq!(
@@ -399,12 +377,7 @@ mod tests {
     #[tokio::test]
     async fn status_is_degraded_when_state_repo_is_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(
-            dir.path().join("does-not-exist"),
-            dir.path().join("does-not-exist"),
-            true,
-            None,
-        );
+        let state = HealthState::new(dir.path().join("does-not-exist"), true, None);
         let resp = build_response(&state).await;
         assert_eq!(resp.checks.state_repo, RepoCheck::Missing);
         assert_eq!(resp.status, HealthStatus::Degraded);
@@ -415,12 +388,7 @@ mod tests {
         // The state repo can be cloned or removed after startup; the probe
         // must reflect the disk now, not the disk at boot.
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            None,
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), true, None);
         assert_eq!(build_response(&state).await.status, HealthStatus::Degraded);
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
         assert_eq!(build_response(&state).await.status, HealthStatus::Ok);
@@ -435,12 +403,7 @@ mod tests {
     async fn healthy_body_serializes_exactly() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            Some("abc1234".into()),
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), true, Some("abc1234".into()));
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(
             body,
@@ -448,7 +411,7 @@ mod tests {
                 "status": "ok",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": "abc1234",
-                "checks": {"state_repo": "ok", "config_repo": "ok", "secret_backend": "configured"},
+                "checks": {"state_repo": "ok", "secret_backend": "configured"},
                 "last_apply": null,
                 "last_state_pull": null,
             })
@@ -478,13 +441,7 @@ mod tests {
                 detail: Some("/srv/config/server.yaml: secret detail".into()),
             }],
         });
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            None,
-        )
-        .with_last_apply(last);
+        let state = HealthState::new(dir.path().to_path_buf(), true, None).with_last_apply(last);
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(body["status"], "ok");
         assert_eq!(
@@ -512,13 +469,7 @@ mod tests {
         let file = dir.path().join("server.yaml");
         let last_good = dir.path();
         let body = |policy: SharedPolicy| {
-            let state = HealthState::new(
-                dir.path().to_path_buf(),
-                dir.path().to_path_buf(),
-                true,
-                None,
-            )
-            .with_policy(policy);
+            let state = HealthState::new(dir.path().to_path_buf(), true, None).with_policy(policy);
             async move { serde_json::to_value(build_response(&state).await).expect("serialize") }
         };
 
@@ -542,12 +493,7 @@ mod tests {
     #[tokio::test]
     async fn degraded_body_serializes_exactly_with_null_sha() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            false,
-            None,
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), false, None);
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(
             body,
@@ -555,7 +501,7 @@ mod tests {
                 "status": "degraded",
                 "version": env!("CARGO_PKG_VERSION"),
                 "sha": null,
-                "checks": {"state_repo": "not_a_git_repo", "config_repo": "not_a_git_repo", "secret_backend": "absent"},
+                "checks": {"state_repo": "not_a_git_repo", "secret_backend": "absent"},
                 "last_apply": null,
                 "last_state_pull": null,
             })
@@ -565,12 +511,7 @@ mod tests {
     #[tokio::test]
     async fn missing_state_repo_serializes_as_missing() {
         let dir = tempfile::tempdir().expect("tempdir");
-        let state = HealthState::new(
-            dir.path().join("does-not-exist"),
-            dir.path().join("does-not-exist"),
-            true,
-            None,
-        );
+        let state = HealthState::new(dir.path().join("does-not-exist"), true, None);
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(body["checks"]["state_repo"], "missing");
     }
@@ -590,7 +531,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("tempdir");
         let root = dir.path().to_path_buf();
         let path_str = root.to_string_lossy().into_owned();
-        let state = HealthState::new(root.clone(), root.clone(), true, None);
+        let state = HealthState::new(root.clone(), true, None);
         let degraded = serde_json::to_string(&build_response(&state).await).expect("serialize");
         std::fs::create_dir(root.join(".git")).expect("mkdir .git");
         let healthy = serde_json::to_string(&build_response(&state).await).expect("serialize");
@@ -603,35 +544,9 @@ mod tests {
     async fn version_matches_cargo_pkg_version() {
         let dir = tempfile::tempdir().expect("tempdir");
         std::fs::create_dir(dir.path().join(".git")).expect("mkdir .git");
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            None,
-        );
+        let state = HealthState::new(dir.path().to_path_buf(), true, None);
         let resp = build_response(&state).await;
         assert_eq!(resp.version, env!("CARGO_PKG_VERSION"));
-    }
-
-    /// The two clones are checked separately: a missing config clone
-    /// degrades `status` though the state clone is fine, and is reported as
-    /// `config_repo`, not `state_repo`.
-    #[tokio::test]
-    async fn a_missing_config_clone_degrades_and_is_reported_as_config_repo() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let state_root = dir.path().join("state");
-        std::fs::create_dir_all(state_root.join(".git")).expect("mkdir .git");
-        let config_root = dir.path().join("config");
-        let state = HealthState::new(state_root, config_root.clone(), true, None);
-        let resp = build_response(&state).await;
-        assert_eq!(resp.checks.state_repo, RepoCheck::Ok);
-        assert_eq!(resp.checks.config_repo, RepoCheck::Missing);
-        assert_eq!(resp.status, HealthStatus::Degraded);
-
-        std::fs::create_dir_all(config_root.join(".git")).expect("mkdir .git");
-        let resp = build_response(&state).await;
-        assert_eq!(resp.checks.config_repo, RepoCheck::Ok);
-        assert_eq!(resp.status, HealthStatus::Ok);
     }
 
     /// The last state pull is served beside the last apply, without detail,
@@ -657,13 +572,8 @@ mod tests {
                 detail: Some("https://git.example.com/ secret detail".into()),
             }],
         });
-        let state = HealthState::new(
-            dir.path().to_path_buf(),
-            dir.path().to_path_buf(),
-            true,
-            None,
-        )
-        .with_last_state_pull(pulls);
+        let state =
+            HealthState::new(dir.path().to_path_buf(), true, None).with_last_state_pull(pulls);
         let body = serde_json::to_value(build_response(&state).await).expect("serialize");
         assert_eq!(body["status"], "ok");
         assert_eq!(body["last_apply"], serde_json::Value::Null);

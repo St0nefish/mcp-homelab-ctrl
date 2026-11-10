@@ -369,7 +369,7 @@ fn denied_hint(rule: &str) -> Option<Hint> {
         ),
         "helper_integrity" => h(
             "limits",
-            "Leave the helper's binary, policy, state and units alone: the config repo and \
+            "Leave the helper's binary, policy, state and units alone: the state repo and \
              `helper.update` change them, and no approval lifts this.",
         ),
         // Only a tenant (a grant token) is refused this.

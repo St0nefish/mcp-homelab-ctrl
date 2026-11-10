@@ -3604,7 +3604,7 @@ impl GatedLoki {
 /// the policy, one store after the other.
 ///
 /// The token is read once at startup and kept here; a change to it (or to
-/// its file) takes a restart. The URL follows the config repo.
+/// its file) takes a restart. The URL follows the state repo.
 #[derive(Clone)]
 pub(crate) struct LiveLoki {
     state: Arc<std::sync::RwLock<LiveState>>,

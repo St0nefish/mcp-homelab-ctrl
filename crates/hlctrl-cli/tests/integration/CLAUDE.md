@@ -44,4 +44,4 @@ Or `integration/vm-test.sh` with no args for the full local boot→test→teardo
 ## Note
 
 `tests/integration.rs` (the `live_homelab` target) is a SEPARATE suite that runs
-against the real homelab via `HL_STATE_REPO` and `HL_CONFIG_REPO` — not the CI VM. Don't confuse the two.
+against the real homelab via `HL_STATE_REPO` — not the CI VM. Don't confuse the two.

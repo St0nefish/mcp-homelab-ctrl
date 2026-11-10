@@ -8,10 +8,9 @@
 //! function. `hlctrl usage` is the exception: it prints compiled-in text and
 //! loads nothing.
 //!
-//! The `homelab-ctrl-config` clone (`HL_CONFIG_REPO`: inventory) and the
-//! `homelab-state` clone (`HL_STATE_REPO`: changelog) are cloned/refreshed
-//! before every command; see `hlctrl config`, `hlctrl state` and
-//! `hlctrl_core::state`.
+//! The `homelab-state` clone (`HL_STATE_REPO`: inventory, `server.yaml`,
+//! node policy, changelog) is cloned/refreshed before every command; see
+//! `hlctrl state` and `hlctrl_core::state`.
 
 mod compose_ops;
 mod dataset_destroy;
@@ -433,17 +432,12 @@ enum Cmd {
         all_nodes: bool,
     },
 
-    /// Manage the local `homelab-state` clone that backs the changelog.
+    /// Manage the local `homelab-state` clone that backs the inventory,
+    /// the server and node policy (read-only to every command) and the
+    /// changelog.
     State {
         #[command(subcommand)]
         subcommand: StateCmd,
-    },
-
-    /// Manage the local `homelab-ctrl-config` clone that backs the
-    /// inventory (read-only to every command).
-    Config {
-        #[command(subcommand)]
-        subcommand: ConfigCmd,
     },
 
     /// The service-usage rules (layout, bind mounts, secrets, compose): the
@@ -559,14 +553,6 @@ enum StateCmd {
     /// Clone or fast-forward the state repo now (ignores the 60s freshness window).
     Sync,
     /// Print the path of the state clone.
-    Path,
-}
-
-#[derive(Debug, Subcommand)]
-enum ConfigCmd {
-    /// Clone or fast-forward the config repo now (ignores the 60s freshness window).
-    Sync,
-    /// Print the path of the config clone.
     Path,
 }
 
@@ -720,49 +706,23 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
 
     let cfg = Config::from_env().context("failed to load configuration from environment")?;
 
-    // `state` and `config` manage their clone themselves; every other
-    // command first makes sure both exist and are reasonably current — the
-    // config clone (inventory) first, then the state clone (changelog).
-    match &cli.command {
-        Cmd::State { subcommand } => {
-            match subcommand {
-                StateCmd::Path => println!("{}", cfg.state_root.display()),
-                StateCmd::Sync => {
-                    let outcome = hlctrl_core::state::sync(&cfg, true)
-                        .await
-                        .map_err(|e| sync_failed("state", e))?;
-                    emit(out, &outcome);
-                }
+    // `state` manages the clone itself; every other command first makes sure
+    // it exists and is reasonably current.
+    if let Cmd::State { subcommand } = &cli.command {
+        match subcommand {
+            StateCmd::Path => println!("{}", cfg.state_root.display()),
+            StateCmd::Sync => {
+                let outcome = hlctrl_core::state::sync(&cfg, true)
+                    .await
+                    .map_err(|e| sync_failed("state", e))?;
+                emit(out, &outcome);
             }
-            return Ok(());
         }
-        Cmd::Config { subcommand } => {
-            match subcommand {
-                ConfigCmd::Path => println!("{}", cfg.config_root.display()),
-                ConfigCmd::Sync => {
-                    let outcome = hlctrl_core::state::sync_config(&cfg, true)
-                        .await
-                        .map_err(|e| sync_failed("config", e))?;
-                    emit(out, &outcome);
-                }
-            }
-            return Ok(());
-        }
-        _ => {}
+        return Ok(());
     }
-    // The two clones are independent: refresh them concurrently, report in
-    // order (config first).
-    let (config_sync, state_sync) = tokio::join!(
-        hlctrl_core::state::sync_config(&cfg, false),
-        hlctrl_core::state::sync(&cfg, false),
-    );
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
-        config_sync.context("failed to sync the config repo")?
-    {
-        eprintln!("warning: config repo not refreshed, using the local clone: {reason}");
-    }
-    if let hlctrl_core::state::SyncOutcome::Stale { reason } =
-        state_sync.context("failed to sync the state repo")?
+    if let hlctrl_core::state::SyncOutcome::Stale { reason } = hlctrl_core::state::sync(&cfg, false)
+        .await
+        .context("failed to sync the state repo")?
     {
         eprintln!("warning: state repo not refreshed, using the local clone: {reason}");
     }
@@ -1131,7 +1091,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
         }
 
         // Handled before the inventory loads, above.
-        Cmd::State { .. } | Cmd::Config { .. } | Cmd::Usage { .. } => {}
+        Cmd::State { .. } | Cmd::Usage { .. } => {}
 
         Cmd::Changelog { subcommand } => match subcommand {
             ChangelogCmd::List {
@@ -1756,7 +1716,7 @@ fn parse_line_range(s: &str) -> Result<(u32, u32)> {
 /// fields (`section`, `content`, `sections`) with `-o json`.
 /// `doc` with section `standards`'s live per-node `gw_priority` table, as
 /// `homelab_usage` serves it to the admin, when the configuration, the
-/// config clone's `server.yaml` and the inventory can be read and the
+/// state clone's `server.yaml` and the inventory can be read and the
 /// standards are on. The compiled-in text needs none of them: anything
 /// missing leaves it alone (a note on stderr says why).
 async fn with_live_usage(doc: hlctrl_core::usage::UsageDoc) -> hlctrl_core::usage::UsageDoc {
@@ -1828,7 +1788,7 @@ fn logs_loki(
 }
 
 /// The compose standards the CLI checks, read as the MCP server reads them:
-/// the `standards` section of `server.yaml` in the config clone
+/// the `standards` section of `server.yaml` in the state clone
 /// ([`hlctrl_core::standards::StandardsConfig::load`], that key only).
 /// Absent (no clone, no file, no section): the checks are off.
 ///
@@ -1847,10 +1807,10 @@ fn load_standards(cfg: &Config) -> Result<Option<hlctrl_core::standards::Standar
 }
 
 /// The CLI's Loki settings, read as the MCP server reads them: the `loki`
-/// section of `server.yaml` in the config clone ([`LokiSection::load`],
+/// section of `server.yaml` in the state clone ([`LokiSection::load`],
 /// which reads that key only and leaves the rest of the file to the
 /// server), and the token from the environment (`token`; `lookup` reads the rest).
-/// A config clone or `server.yaml` that is absent, or one without a `loki`
+/// A state clone or `server.yaml` that is absent, or one without a `loki`
 /// section, is Loki disabled. A set `LOKI_URL` is `warn`ed about and ignored.
 ///
 /// # Errors
@@ -4567,9 +4527,9 @@ mod tests {
             "loki:\n  url: gopher://loki\n",
         ] {
             let dir = tempfile::tempdir().unwrap();
-            let config = dir.path().join("config");
+            let config = dir.path().join("state");
             std::fs::create_dir_all(&config).unwrap();
-            let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+            let cfg = hlctrl_core::config::Config::with_state_root(&config);
             std::fs::write(cfg.server_config_path(), text).unwrap();
             let setup = || loki_setup(&cfg, |_| None, || Ok(None), |_| {});
 
@@ -4619,9 +4579,9 @@ mod tests {
 
         // A valid section: enabled.
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(&config).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         std::fs::write(
             cfg.server_config_path(),
             "default:\n  require_reason: true\nloki:\n  url: http://loki:3100\n",
@@ -4636,16 +4596,16 @@ mod tests {
         assert!(loki.is_some());
     }
 
-    /// `loki_setup` over a config clone holding `server_yaml` (`None`: no
+    /// `loki_setup` over a state clone holding `server_yaml` (`None`: no
     /// file), with `env` as the environment: the setup and the warnings.
     fn cli_loki(
         server_yaml: Option<&str>,
         env: &[(&str, &str)],
     ) -> (anyhow::Result<LokiSetup>, Vec<String>) {
         let dir = tempfile::tempdir().unwrap();
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(&config).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         if let Some(text) = server_yaml {
             std::fs::write(cfg.server_config_path(), text).unwrap();
         }
@@ -4663,10 +4623,10 @@ mod tests {
         (r, warnings)
     }
 
-    /// The CLI reads `loki.url` from its config clone's server.yaml, and
+    /// The CLI reads `loki.url` from its state clone's server.yaml, and
     /// only that key; Loki stays optional.
     #[test]
-    fn loki_setup_reads_the_config_clone() {
+    fn loki_setup_reads_the_state_clone() {
         // The section enables Loki; every other key is the server's.
         let (r, w) = cli_loki(
             Some(
@@ -4706,23 +4666,20 @@ mod tests {
         assert!(w[0].contains("loki.url"), "{w:?}");
     }
 
-    /// A config clone that is absent leaves Loki disabled; a server.yaml
+    /// A state clone that is absent leaves Loki disabled; a server.yaml
     /// that cannot be read is an error of the setup, which `auto` turns into
     /// a warning and Loki disabled instead of failing a docker read.
     #[test]
     fn loki_setup_without_a_readable_file_is_disabled() {
         let dir = tempfile::tempdir().unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(
-            dir.path().join("state"),
-            dir.path().join("no-such-clone"),
-        );
+        let cfg = hlctrl_core::config::Config::with_state_root(dir.path().join("no-such-clone"));
         let r = loki_setup(&cfg, |_| None, || unreachable!("no section"), |_| {});
         assert!(matches!(r, Ok(LokiSetup::Disabled)));
 
         // server.yaml a directory: unreadable.
-        let config = dir.path().join("config");
+        let config = dir.path().join("state");
         std::fs::create_dir_all(config.join("server.yaml")).unwrap();
-        let cfg = hlctrl_core::config::Config::with_roots(dir.path().join("state"), &config);
+        let cfg = hlctrl_core::config::Config::with_state_root(&config);
         let setup = || loki_setup(&cfg, |_| None, || unreachable!("no section"), |_| {});
         let err = format!("{:#}", setup().err().expect("unreadable"));
         assert!(err.contains("could not be read as a Loki setting"), "{err}");

@@ -24,7 +24,7 @@
 //!
 //! The MCP server validates the section as part of `server.yaml` and
 //! rebuilds its client on every reload of that file; the CLI reads only the
-//! `loki` key of its config clone's copy ([`LokiSection::load`]).
+//! `loki` key of its state clone's copy ([`LokiSection::load`]).
 //! [`IGNORED_URL_VAR`] in the environment is not a setting:
 //! [`ignored_url_var_warning`] is the warning both print when it is set.
 //!
@@ -1032,7 +1032,7 @@ pub fn ignored_url_var_warning(lookup: impl Fn(&str) -> Option<String>) -> Optio
         .map(|_| {
             format!(
                 "{IGNORED_URL_VAR} is set but is not a setting and is ignored: Loki's URL is \
-                 `{SECTION_KEY}.url` in {} in the config repo; unset {IGNORED_URL_VAR}",
+                 `{SECTION_KEY}.url` in {} in the state repo; unset {IGNORED_URL_VAR}",
                 crate::config::SERVER_CONFIG_FILE
             )
         })

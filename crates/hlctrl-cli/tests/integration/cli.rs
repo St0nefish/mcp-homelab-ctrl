@@ -14,8 +14,7 @@
 //!    `<temp>/inventory/nodes.yaml`  — a one-node inventory pointing at the VM.
 //!
 //! 2. The subprocess gets env vars:
-//!    - `HL_STATE_REPO`          → the temp dir  (Config::state_root)
-//!    - `HL_CONFIG_REPO`         → the temp dir  (Config::config_root: the inventory)
+//!    - `HL_STATE_REPO`          → the temp dir  (Config::state_root: the inventory)
 //!    - `SSH_IDENTITY_FILE`     → VM_GUEST_SSH_KEY
 //!    - `SSH_PORT`              → VM_GUEST_PORT
 //!    - `HL_SSH_USER`           → the helper account (`VM_HELPER_USER`, default `hlctrl`)
@@ -117,8 +116,7 @@ fn make_state_root(tag: &str) -> PathBuf {
 /// that point it at the test VM through the given temp state-root.
 ///
 /// Sets:
-///   - `HL_STATE_REPO`      → the temp state root
-///   - `HL_CONFIG_REPO`     → the same directory (it holds the inventory)
+///   - `HL_STATE_REPO`      → the temp state root (it holds the inventory)
 ///   - `SSH_IDENTITY_FILE` → `vm.ssh_key_path`
 ///   - `SSH_PORT`          → `vm.port`
 ///   - `HL_SSH_USER`       → the helper account
@@ -129,7 +127,6 @@ fn hl_cmd(state_root: &PathBuf) -> Command {
     let vm = vm::vm_node();
     let mut cmd = Command::new(hl_bin());
     cmd.env("HL_STATE_REPO", state_root)
-        .env("HL_CONFIG_REPO", state_root)
         .env("SSH_IDENTITY_FILE", vm.ssh_key_path.to_str().unwrap())
         .env("SSH_PORT", vm.port.to_string())
         .env("HL_SSH_USER", helper_user());
