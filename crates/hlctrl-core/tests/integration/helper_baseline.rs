@@ -236,15 +236,13 @@ async fn helper_baseline_ratchet() {
     .await
     .expect("the admin's down");
     clear_baseline(PROJECT);
-    guest_root_ok(&format!(
-        "docker run -d --name {PROJECT}-app-1 --privileged --cap-add SYS_NICE \
-         -v /etc:/host-etc:ro \
-         --label com.docker.compose.project={PROJECT} \
-         --label com.docker.compose.service=app \
-         --label com.docker.compose.container-number=1 \
-         --label com.docker.compose.oneoff=False \
-         alpine:3.21 sleep 600"
-    ));
+    // Started by hand the way the owner would over ssh: `docker compose up`
+    // itself, so the container carries every label compose writes. A plain
+    // `docker run` named like compose's container lacks the config hash,
+    // which compose ignores a container without: the admin's `up` below
+    // would then try to create a second `ratchet-app-1` and fail on the
+    // name.
+    guest_root_ok(&format!("docker compose -p {PROJECT} -f {FILE} up -d"));
     let v = view(&client, tenant()).await;
     assert!(!v.exists, "a preview");
     assert_eq!(v.origin, BaselineOrigin::Seed);
