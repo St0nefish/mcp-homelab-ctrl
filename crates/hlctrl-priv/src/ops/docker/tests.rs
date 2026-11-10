@@ -5950,6 +5950,158 @@ fn baseline_add_reports_its_changes() {
     assert_eq!(fx.record_text().as_deref(), Some(text.as_str()));
 }
 
+/// A change that creates the record reports the seed too: the items taken
+/// from the running containers join the ceiling a tenant works up to, so
+/// they are listed as additions marked `seeded`, ahead of the change's own,
+/// in the preview and in the change alike.
+#[test]
+fn a_change_that_creates_the_record_reports_the_seed_it_records() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    let row = format!(
+        "{}\n",
+        json!({
+            "id": id('a'), "name": "/web-1", "running": true, "privileged": false,
+            "cap_add": null, "network_mode": "bridge", "pid_mode": "", "ipc_mode": "private",
+            "uts_mode": "", "cgroupns_mode": "private", "userns_mode": "", "security_opt": null,
+            "devices": null, "device_cgroup_rules": null,
+            "log_config": {"Type": "json-file", "Config": {}}, "group_add": null,
+            "mounts": [{"Type": "bind", "Source": shared, "Destination": "/data", "RW": true}],
+            "networks": {},
+            "labels": {"com.docker.compose.project": "web", "com.docker.compose.service": "web"}
+        })
+    );
+    std::fs::write(fx.path("fx/inspect.out"), row).unwrap();
+    fx.set_config(config_json(&r, "./data"));
+    let seed_bind = json!([{"item": {"kind": "bind", "source": shared, "rw": true},
+                            "elevated": false}]);
+
+    let calls = [
+        (
+            "compose.baseline_set",
+            json!({"project": "web", "service": "web"}),
+        ),
+        (
+            "compose.baseline_add",
+            json!({"project": "web", "items": [{"service": "web", "item": {"kind": "cap", "name": "NET_RAW"}}]}),
+        ),
+    ];
+    for (op, params) in calls {
+        let _ = std::fs::remove_file(fx.path("baseline/web.json"));
+        let mut dry = params.clone();
+        dry["dry_run"] = json!(true);
+        let preview = ok(&fx.call_as(op, dry, &admin())).clone();
+        assert_eq!(preview["created"], true, "{op}: {preview}");
+        let first = &preview["changes"][0];
+        assert_eq!(first["seeded"], true, "{op}: {preview}");
+        assert_eq!(first["service"], "web");
+        assert_eq!(first["added"], seed_bind, "{op}: {preview}");
+        assert!(fx.record().is_none(), "{op}: a preview writes no record");
+
+        let done = ok(&fx.call_as(op, params, &admin())).clone();
+        assert_eq!(done["changes"], preview["changes"], "{op}");
+        assert_eq!(done["plan"], preview["plan"], "{op}");
+        assert!(fx.record().is_some(), "{op}: the record is written");
+
+        // The record exists now: nothing is seeded, nothing is marked.
+        let again = ok(&fx.call_as(
+            "compose.baseline_add",
+            json!({"project": "web", "items": [{"service": "web", "item": {"kind": "cap", "name": "SYS_NICE"}}], "dry_run": true}),
+            &admin(),
+        ))
+        .clone();
+        assert_eq!(again["created"], false);
+        assert!(
+            again["changes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .all(|c| c.get("seeded").is_none()),
+            "{again}"
+        );
+    }
+}
+
+/// A change applied with the `plan` of its preview as `expect` writes only
+/// that plan: when the compose files (or the record) changed since the
+/// preview, the helper answers `conflict` (reason `changed`) and writes
+/// nothing, for `set`, `add` and `remove` alike. An `expect` that still
+/// holds is applied.
+#[test]
+fn a_change_whose_plan_is_not_the_expected_one_writes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    set_web_config(&fx, &r, json!({"privileged": true}));
+    let set = json!({"project": "web", "service": "web"});
+    let add =
+        json!({"project": "web", "items": [{"service": "web", "item": {"kind": "privileged"}}]});
+    for (op, params) in [("compose.baseline_set", set), ("compose.baseline_add", add)] {
+        let _ = std::fs::remove_file(fx.path("baseline/web.json"));
+        set_web_config(&fx, &r, json!({"privileged": true}));
+        let mut dry = params.clone();
+        dry["dry_run"] = json!(true);
+        let plan = ok(&fx.call_as(op, dry, &admin()))["plan"].clone();
+        assert!(
+            plan.as_str().is_some_and(|p| p.starts_with("sha256:")),
+            "{plan}"
+        );
+
+        // The service's definition changes after the preview (it would be
+        // re-pinned to a definition nobody approved).
+        set_web_config(
+            &fx,
+            &r,
+            json!({"privileged": true, "environment": {"A": "1"}}),
+        );
+        let mut stale = params.clone();
+        stale["expect"] = plan.clone();
+        let res = fx.call_as(op, stale, &admin());
+        assert_eq!(err_kind(&res), "conflict", "{op}: {res}");
+        assert_eq!(res["error"]["data"]["reason"], "changed", "{op}: {res}");
+        assert!(fx.record().is_none(), "{op}: nothing was written");
+
+        // Previewed again, the new plan applies.
+        let mut dry = params.clone();
+        dry["dry_run"] = json!(true);
+        let fresh = ok(&fx.call_as(op, dry, &admin()))["plan"].clone();
+        assert_ne!(fresh, plan, "{op}: the plan covers the definition pin");
+        let mut apply = params;
+        apply["expect"] = fresh;
+        ok(&fx.call_as(op, apply, &admin()));
+        assert!(fx.record().is_some(), "{op}");
+    }
+
+    // `remove`: the record changed since the preview.
+    set_web_config(&fx, &r, json!({"privileged": true}));
+    let item = json!({"kind": "privileged"});
+    let remove = |extra: Value| {
+        let mut p = json!({"project": "web", "service": "web", "item": item});
+        for (k, v) in extra.as_object().unwrap() {
+            p[k] = v.clone();
+        }
+        fx.call_as("compose.baseline_remove", p, &admin())
+    };
+    let plan = ok(&remove(json!({"dry_run": true})))["plan"].clone();
+    ok(&fx.baseline_add_as(
+        &admin(),
+        json!([{"service": "web", "item": {"kind": "cap", "name": "NET_RAW"}}]),
+    ));
+    let before = fx.record_text().unwrap();
+    let res = remove(json!({"expect": plan}));
+    assert_eq!(err_kind(&res), "conflict", "{res}");
+    assert_eq!(res["error"]["data"]["reason"], "changed");
+    assert_eq!(fx.record_text().unwrap(), before, "nothing was removed");
+    let plan = ok(&remove(json!({"dry_run": true})))["plan"].clone();
+    ok(&remove(json!({"expect": plan})));
+}
+
 /// `compose.baseline_set` and `compose.baseline_remove` are the admin's: a
 /// tenant is denied before anything is read, and no record is written or
 /// changed.
@@ -6026,7 +6178,10 @@ fn baseline_set_replaces_the_services_entry_with_its_render() {
     // Unchanged: no change, no write.
     let text = fx.record_text().unwrap();
     let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
-    assert_eq!(res, json!({"created": false, "changes": []}));
+    assert_eq!(
+        (&res["created"], &res["changes"]),
+        (&json!(false), &json!([]))
+    );
     assert_eq!(fx.record_text().as_deref(), Some(text.as_str()));
 
     // The service now needs `privileged` and no longer the bind: the entry
@@ -6128,12 +6283,13 @@ fn baseline_remove_drops_one_item_from_the_ceiling() {
 
     let res =
         ok(&fx.baseline_remove_as(&admin(), Some("web"), json!({"kind": "privileged"}))).clone();
+    assert_eq!(res["created"], false);
     assert_eq!(
-        res,
-        json!({"created": false, "changes": [{
+        res["changes"],
+        json!([{
             "project": "web", "service": "web", "added": [],
             "removed": [{"item": {"kind": "privileged"}, "elevated": true}],
-            "repinned": true}]}),
+            "repinned": true}]),
     );
     let rec = fx.record().unwrap();
     assert_eq!(rec["origin"], "admin_run");

@@ -720,7 +720,12 @@ beyond it.
     leaves it ("we don't need `allow-sudo` any more"); name it exactly as
     `homelab_compose_baseline` reports it.
   Each answers with `changes`: per service, what was `added` and `removed`, with the node,
-  the project and your `reason`. They are operator-only; a grant never has them. After
+  the project and your `reason`. A project with no record gets one from its running
+  containers first: that seed is listed first, marked `seeded`, in the question and in
+  `changes`, since it becomes the tenant's ceiling. The change is made exactly as the
+  question showed it: if a compose file or the record changed in between, it is refused
+  (`conflict`, reason `changed`) and nothing is written; ask again. They are
+  operator-only; a grant never has them. After
   such a change, or an operator's `up` or `rebuild`, the server copies the project's record to
   the state repo (`baseline/<node>/<project>.json`, one commit with your `reason`), so the
   owner can read how the ceiling came to be; the result's `history` says `committed`,

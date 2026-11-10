@@ -88,10 +88,11 @@ pub async fn add(
         created: false,
         added: 0,
         changes: Vec::new(),
+        plan: String::new(),
     };
     for chunk in items.chunks(BASELINE_ADD_ITEMS_MAX) {
         let r = client
-            .compose_baseline_add(project, &Role::Admin, chunk.to_vec(), false)
+            .compose_baseline_add(project, &Role::Admin, chunk.to_vec(), false, None)
             .await?;
         out.created |= r.created;
         out.added += r.added;
@@ -121,6 +122,11 @@ pub struct BaselineChanged {
     pub project: String,
     pub created: bool,
     pub changes: Vec<BaselineChangeRecord>,
+    /// The helper's digest of everything the call writes (not part of a
+    /// tool's or the CLI's output): a [`Run::DryRun`]'s is what
+    /// [`Run::Expect`] passes back.
+    #[serde(skip)]
+    pub plan: String,
 }
 
 impl BaselineChanged {
@@ -132,11 +138,13 @@ impl BaselineChanged {
         reason: Option<&str>,
         created: bool,
         changes: Vec<BaselineChange>,
+        plan: String,
     ) -> Self {
         Self {
             node: node.to_string(),
             project: project.as_str().to_string(),
             created,
+            plan,
             changes: changes
                 .into_iter()
                 .map(|change| BaselineChangeRecord {
@@ -247,14 +255,45 @@ impl ChangeTarget<'_> {
         self.runner.priv_client(self.host, self.user)
     }
 
-    fn changed(&self, created: bool, changes: Vec<BaselineChange>) -> BaselineChanged {
-        BaselineChanged::new(self.node, self.project, self.reason, created, changes)
+    fn changed(
+        &self,
+        created: bool,
+        changes: Vec<BaselineChange>,
+        plan: String,
+    ) -> BaselineChanged {
+        BaselineChanged::new(self.node, self.project, self.reason, created, changes, plan)
+    }
+}
+
+/// How a baseline change is made.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Run<'a> {
+    /// Report what it would change (and the plan of it) and write nothing.
+    DryRun,
+    /// Write it.
+    Apply,
+    /// Write it only if the helper, recomputing under the project's lock,
+    /// reaches this plan: the one a `DryRun` reported and a human approved.
+    /// Otherwise nothing is written and the helper answers `conflict` (reason
+    /// `changed`): the compose files or the record changed since the preview.
+    Expect(&'a str),
+}
+
+impl<'a> Run<'a> {
+    /// The helper's `dry_run` and `expect` for this mode.
+    fn params(self) -> (bool, Option<&'a str>) {
+        match self {
+            Run::DryRun => (true, None),
+            Run::Apply => (false, None),
+            Run::Expect(plan) => (false, Some(plan)),
+        }
     }
 }
 
 /// Make `service`'s rendered definition its ceiling in the project's baseline
-/// (`compose.baseline_set`). With `dry_run`, report what it would change and
-/// write nothing.
+/// (`compose.baseline_set`). With [`Run::DryRun`], report what it would change
+/// and write nothing; with [`Run::Expect`], write it only if it is the plan a
+/// preview reported.
 ///
 /// # Errors
 ///
@@ -264,18 +303,20 @@ impl ChangeTarget<'_> {
 pub async fn set(
     t: &ChangeTarget<'_>,
     service: &ServiceName,
-    dry_run: bool,
+    run: Run<'_>,
 ) -> Result<BaselineChanged> {
+    let (dry_run, expect) = run.params();
     let r = t
         .client()
-        .compose_baseline_set(t.project, t.role, service, dry_run)
+        .compose_baseline_set(t.project, t.role, service, dry_run, expect)
         .await?;
-    Ok(t.changed(r.created, r.changes))
+    Ok(t.changed(r.created, r.changes, r.plan))
 }
 
 /// Drop `item` from `service`'s entry (`None`: the project items) of the
-/// project's baseline (`compose.baseline_remove`). With `dry_run`, report
-/// what it would change and write nothing.
+/// project's baseline (`compose.baseline_remove`). With [`Run::DryRun`], report
+/// what it would change and write nothing; with [`Run::Expect`], write it only
+/// if it is the plan a preview reported.
 ///
 /// # Errors
 ///
@@ -286,18 +327,20 @@ pub async fn remove(
     t: &ChangeTarget<'_>,
     service: Option<&ServiceName>,
     item: Item,
-    dry_run: bool,
+    run: Run<'_>,
 ) -> Result<BaselineChanged> {
+    let (dry_run, expect) = run.params();
     let r = t
         .client()
-        .compose_baseline_remove(t.project, t.role, service, item, dry_run)
+        .compose_baseline_remove(t.project, t.role, service, item, dry_run, expect)
         .await?;
-    Ok(t.changed(r.created, r.changes))
+    Ok(t.changed(r.created, r.changes, r.plan))
 }
 
 /// Add one `item` to `service`'s entry (`None`: the project items) of the
 /// project's baseline as the admin's own change (`compose.baseline_add`).
-/// With `dry_run`, report what it would change and write nothing.
+/// With [`Run::DryRun`], report what it would change and write nothing; with
+/// [`Run::Expect`], write it only if it is the plan a preview reported.
 ///
 /// # Errors
 ///
@@ -308,8 +351,9 @@ pub async fn add_item(
     t: &ChangeTarget<'_>,
     service: Option<&ServiceName>,
     item: Item,
-    dry_run: bool,
+    run: Run<'_>,
 ) -> Result<BaselineChanged> {
+    let (dry_run, expect) = run.params();
     let r = t
         .client()
         .compose_baseline_add(
@@ -320,9 +364,10 @@ pub async fn add_item(
                 item,
             }],
             dry_run,
+            expect,
         )
         .await?;
-    Ok(t.changed(r.created, r.changes))
+    Ok(t.changed(r.created, r.changes, r.plan))
 }
 
 #[cfg(test)]
@@ -450,6 +495,7 @@ mod tests {
             added: added.into_iter().map(view).collect(),
             removed: removed.into_iter().map(view).collect(),
             repinned: false,
+            seeded: false,
         }
     }
 
@@ -524,7 +570,7 @@ mod tests {
             role: &Role::Admin,
             reason: Some("re-pin after the env change"),
         };
-        let got = set(&t, &web, false).await.unwrap();
+        let got = set(&t, &web, Run::Apply).await.unwrap();
         assert_eq!((got.node.as_str(), got.project.as_str()), ("box4", "myapp"));
         assert!(!got.created);
         assert_eq!(got.changes.len(), 1);
@@ -546,7 +592,7 @@ mod tests {
         assert_eq!(calls[0].params.get("dry_run"), None);
 
         // A preview is asked with `dry_run`.
-        set(&t, &web, true).await.unwrap();
+        set(&t, &web, Run::DryRun).await.unwrap();
         assert_eq!(
             h.calls_of(Method::ComposeBaselineSet)[1].params["dry_run"],
             true
@@ -558,7 +604,7 @@ mod tests {
             reason: None,
             ..t
         };
-        match set(&as_tenant, &web, false).await.unwrap_err() {
+        match set(&as_tenant, &web, Run::Apply).await.unwrap_err() {
             HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
             other => panic!("expected Denied; got {other:?}"),
         }
@@ -585,12 +631,12 @@ mod tests {
             role: &Role::Admin,
             reason: None,
         };
-        let got = remove(&t, Some(&web), Item::Privileged, false)
+        let got = remove(&t, Some(&web), Item::Privileged, Run::Apply)
             .await
             .unwrap();
         assert_eq!(got.changes[0].change.removed[0].item, Item::Privileged);
         assert_eq!(got.changes[0].reason, None);
-        let got = remove(&t, None, inc.clone(), true).await.unwrap();
+        let got = remove(&t, None, inc.clone(), Run::DryRun).await.unwrap();
         assert_eq!(got.changes[0].change.service, None);
         let calls = h.calls_of(Method::ComposeBaselineRemove);
         assert_eq!(calls[0].params["service"], "web");
@@ -606,7 +652,7 @@ mod tests {
             reason: Some("owner asked"),
             ..t
         };
-        let got = add_item(&with_reason, Some(&web), Item::Privileged, false)
+        let got = add_item(&with_reason, Some(&web), Item::Privileged, Run::Apply)
             .await
             .unwrap();
         assert_eq!(got.changes[0].change.added[0].item, Item::Privileged);
@@ -616,10 +662,10 @@ mod tests {
         let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
         let as_tenant = ChangeTarget { role: &tenant, ..t };
         for err in [
-            remove(&as_tenant, Some(&web), Item::Privileged, false)
+            remove(&as_tenant, Some(&web), Item::Privileged, Run::Apply)
                 .await
                 .unwrap_err(),
-            add_item(&as_tenant, Some(&web), Item::Privileged, false)
+            add_item(&as_tenant, Some(&web), Item::Privileged, Run::Apply)
                 .await
                 .unwrap_err(),
         ] {

@@ -2163,11 +2163,18 @@ fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[se
         }
     );
     for c in changes {
+        let seeded = if c.get("seeded").and_then(|s| s.as_bool()).unwrap_or(false) {
+            " (seeded from the running containers)"
+        } else {
+            ""
+        };
         match c.get("service").and_then(|s| s.as_str()) {
             Some(s) => {
-                let _ = writeln!(out, "service {s}");
+                let _ = writeln!(out, "service {s}{seeded}");
             }
-            None => out.push_str("project\n"),
+            None => {
+                let _ = writeln!(out, "project{seeded}");
+            }
         }
         for (mark, key) in [("+", "added"), ("-", "removed")] {
             for entry in c
@@ -2721,6 +2728,25 @@ mod tests {
         );
         assert!(raw.contains("  - cap name=NET_RAW"), "{raw}");
         assert!(raw.contains("moved"), "{raw}");
+        // The seed of a record the change created is listed as additions,
+        // marked, ahead of the change's own.
+        let seeded = serde_json::json!({
+            "node": "box4", "project": "myapp", "created": true, "changed": true,
+            "changes": [
+                {"node": "box4", "project": "myapp", "service": "web", "seeded": true,
+                 "added": [{"item": {"kind": "cap", "name": "NET_RAW"}, "elevated": false}],
+                 "removed": []},
+                {"node": "box4", "project": "myapp", "service": "web",
+                 "added": [{"item": {"kind": "privileged"}, "elevated": true}],
+                 "removed": []}
+            ]
+        });
+        let raw = format_table_value_raw(&seeded);
+        assert!(
+            raw.contains("service web (seeded from the running containers)\n  + cap name=NET_RAW"),
+            "{raw}"
+        );
+        assert!(raw.contains("service web\n  + privileged"), "{raw}");
         assert!(!format_table_value(&v).contains('\u{1b}'));
         let none = serde_json::json!({"node": "box4", "project": "myapp", "created": false,
             "changed": false, "changes": []});

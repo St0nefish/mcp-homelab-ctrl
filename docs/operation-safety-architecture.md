@@ -412,7 +412,7 @@ means the tool opens a `lock.session` and holds it across the operations listed.
 | `homelab_dataset_destroy` | session on `zfs.destroy_keys`; the preflight again; `zfs.unshare`, `nfsd.unlock_filesystem`, `nfsd.clients`, `zfs.unmount`, `zfs.release`, `zfs.destroy`, `zfs.list{names}`; on btrfs `btrfs.destroy_preflight`, then `btrfs.subvolume_delete`, which re-checks under its lock | irreversible; approval |
 | `homelab_compose` | `compose.discover`; for an operator's `up` and `rebuild` the dry run `compose.config` (and `compose.locate` when a bind needs the project directory); `compose.run` (`up`, `rebuild`, `start`, `stop`, `restart`, `pull`, `kill` of named services with one signal of a closed set) and, before a `rebuild` with `no_cache`/`pull`, `compose.build`; after an approval `compose.baseline_add`; for an operator's `up` and `rebuild`, then the history copy (`compose.baseline`, `secret.scrub`, and a commit to the state repo) | recoverable by hand |
 | `homelab_compose_baseline` | `compose.discover`, `compose.baseline` | read |
-| `homelab_compose_baseline_set`, `_add`, `_remove` | `compose.discover`, the preview `compose.baseline_set{dry_run}` / `compose.baseline_add{dry_run}` / `compose.baseline_remove{dry_run}`, then the same op without `dry_run`; then the history copy (`compose.baseline`, `secret.scrub`, and a commit to the state repo) | recoverable by hand (`add`/`set` the other way); approval, always |
+| `homelab_compose_baseline_set`, `_add`, `_remove` | `compose.discover`, the preview `compose.baseline_set{dry_run}` / `compose.baseline_add{dry_run}` / `compose.baseline_remove{dry_run}`, then the same op without `dry_run` and with the preview's `plan` as `expect`; then the history copy (`compose.baseline`, `secret.scrub`, and a commit to the state repo) | recoverable by hand (`add`/`set` the other way); approval, always |
 | `homelab_compose_standards` | `compose.discover`, the dry run `compose.config` per project (and of an owner project for a missing external network), `docker.ps` and `docker.container_detail` per running container (drift) | read |
 | `homelab_compose_remove` | `compose.discover`, `compose.run` (`down`, `rm`, `rmi`) | irreversible (`rmi` removes images; they return by pull or rebuild); approval |
 | `homelab_docker_usage` | `docker.image_ls` or `docker.df` | read |
@@ -1899,7 +1899,15 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   `dry_run` (the changes they would make, nothing written, which the server shows
   the owner before asking once) and report their changes as structured
   `BaselineChange`s (project, service, items added and removed with their
-  `elevated` mark, whether the service's definition digest moved). They are served
+  `elevated` mark, whether the service's definition digest moved). A dry run also
+  reports a `plan`, a digest of everything the call writes (the changes and the
+  items and definition pins of the record they leave); the server's change then
+  carries it as `expect`, and the helper recomputes the plan under the EX lock and
+  writes only if it is the same (`conflict`, reason `changed`, nothing written,
+  when a compose file or the record changed since the owner approved). When the
+  call creates the record, the seed taken from the running containers is reported
+  first as additions marked `seeded`, in the dry run and the change alike, so the
+  owner is shown it: it becomes the ceiling. They are served
   as `homelab_compose_baseline_set`, `_add` and `_remove`, operator-only, always
   asked.
 - **An admin approval adds to it.** `compose.baseline_add` (admin only; a

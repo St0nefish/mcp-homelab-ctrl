@@ -140,6 +140,33 @@ fn admin_only(op: &str, project: &hlctrl_priv::proto::types::ProjectName) -> Hel
     .with("target", project.as_str())
 }
 
+/// The plan the fake baseline ops report for `changes`: what the real
+/// helper's digest is to its writes, here the changes' JSON.
+fn fake_plan(changes: &[hlctrl_priv::proto::docker_ops::BaselineChange]) -> String {
+    format!(
+        "plan:{}",
+        serde_json::to_string(changes).unwrap_or_default()
+    )
+}
+
+/// A baseline op's refusal of a stale `expect`, as the helper answers it
+/// (`conflict`, reason `changed`).
+fn expected(
+    expect: Option<&str>,
+    plan: &str,
+    project: &hlctrl_priv::proto::types::ProjectName,
+) -> Result<(), HelperError> {
+    match expect {
+        Some(e) if e != plan => Err(HelperError::new(
+            hlctrl_priv::proto::ErrorKind::Conflict,
+            "the baseline change is not the one that was approved",
+        )
+        .with("reason", "changed")
+        .with("target", project.as_str())),
+        _ => Ok(()),
+    }
+}
+
 impl FakeHelper {
     /// A helper with no ops but the server's own (`meta.hello`,
     /// `lock.session`).
@@ -210,13 +237,17 @@ impl FakeHelper {
                             added: vec![view],
                             removed: Vec::new(),
                             repinned: false,
+                            seeded: false,
                         }),
                     }
                 }
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
                 Ok(BaselineAddResult {
                     created: false,
                     added: p.items.len(),
                     changes,
+                    plan,
                 })
             }
             Role::Tenant(_) => Err(admin_only("compose.baseline_add", &p.project)),
@@ -233,10 +264,15 @@ impl FakeHelper {
         use hlctrl_priv::proto::docker_ops::{BaselineChangeResult, ComposeBaselineSet};
         use hlctrl_priv::proto::role::Role;
         self.on::<ComposeBaselineSet, _>(move |p| match p.role {
-            Role::Admin => Ok(BaselineChangeResult {
-                created: false,
-                changes: changes.clone(),
-            }),
+            Role::Admin => {
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
+                Ok(BaselineChangeResult {
+                    created: false,
+                    changes: changes.clone(),
+                    plan,
+                })
+            }
             Role::Tenant(_) => Err(admin_only("compose.baseline_set", &p.project)),
         })
     }
@@ -251,9 +287,8 @@ impl FakeHelper {
         };
         use hlctrl_priv::proto::role::Role;
         self.on::<ComposeBaselineRemove, _>(|p| match p.role {
-            Role::Admin => Ok(BaselineChangeResult {
-                created: false,
-                changes: vec![BaselineChange {
+            Role::Admin => {
+                let changes = vec![BaselineChange {
                     project: p.project.clone(),
                     service: p.service.as_ref().map(|s| s.as_str().to_string()),
                     added: Vec::new(),
@@ -262,8 +297,16 @@ impl FakeHelper {
                         item: p.item,
                     }],
                     repinned: false,
-                }],
-            }),
+                    seeded: false,
+                }];
+                let plan = fake_plan(&changes);
+                expected(p.expect.as_deref(), &plan, &p.project)?;
+                Ok(BaselineChangeResult {
+                    created: false,
+                    changes,
+                    plan,
+                })
+            }
             Role::Tenant(_) => Err(admin_only("compose.baseline_remove", &p.project)),
         })
     }
@@ -1235,7 +1278,7 @@ mod tests {
             item: Item::Privileged,
         }];
         let r = c
-            .compose_baseline_add(&project, &Role::Admin, items.clone(), false)
+            .compose_baseline_add(&project, &Role::Admin, items.clone(), false, None)
             .await
             .unwrap();
         assert_eq!((r.created, r.added), (false, 1));
@@ -1248,7 +1291,7 @@ mod tests {
         );
         let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
         let err = c
-            .compose_baseline_add(&project, &tenant, items, false)
+            .compose_baseline_add(&project, &tenant, items, false, None)
             .await
             .unwrap_err();
         match err {

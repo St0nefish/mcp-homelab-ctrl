@@ -29,6 +29,7 @@ fn web_change(added: Vec<Item>, removed: Vec<Item>, repinned: bool) -> BaselineC
         added: added.into_iter().map(view).collect(),
         removed: removed.into_iter().map(view).collect(),
         repinned,
+        seeded: false,
     }
 }
 
@@ -310,6 +311,87 @@ async fn a_malformed_item_is_refused_before_anything_is_sent() {
     assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
     assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
     assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
+}
+
+/// A change that creates the record shows the owner the seed it records, marked,
+/// before anything else it does: the seeded items become the tenant's ceiling.
+#[tokio::test]
+async fn the_approval_lists_the_seed_of_a_record_the_change_creates() {
+    let (_d, server, h) = compose_server_fixture();
+    h.with_baseline_set(vec![
+        BaselineChange {
+            seeded: true,
+            ..web_change(vec![cap("SYS_NICE")], vec![], false)
+        },
+        web_change(vec![cap("NET_RAW")], vec![], false),
+    ]);
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[Answer::Approved],
+        server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(out.0["changes"][0]["seeded"], true, "{}", out.0);
+    let s = &asked[0];
+    assert!(
+        s.contains("    - cap name=SYS_NICE  [seeded from the running containers]"),
+        "{s}"
+    );
+    assert!(s.contains("    - cap name=NET_RAW\n"), "{s}");
+}
+
+/// What the owner approved is what is applied: the change is asked of the
+/// helper with the plan of the preview as `expect`, and when the helper finds
+/// the project changed since (it computes another plan) the call fails with the
+/// helper's `conflict` (reason `changed`), the owner having been asked once
+/// and nothing written.
+#[tokio::test]
+async fn the_change_is_applied_only_as_it_was_previewed() {
+    use hlctrl_priv::proto::docker_ops::{BaselineChangeResult, ComposeBaselineSet};
+    use hlctrl_priv::proto::{ErrorKind, HelperError};
+    let (_d, server, h) = compose_server_fixture();
+    let changes = vec![web_change(vec![cap("NET_RAW")], vec![], false)];
+    // The files change between the preview and the change: the plan the
+    // helper computes for the change is another.
+    h.on::<ComposeBaselineSet, _>(move |p| {
+        if p.dry_run {
+            return Ok(BaselineChangeResult {
+                created: false,
+                changes: changes.clone(),
+                plan: "plan-as-previewed".into(),
+            });
+        }
+        match p.expect.as_deref() {
+            Some("plan-as-previewed") => Err(HelperError::new(
+                ErrorKind::Conflict,
+                "the baseline change is not the one that was approved",
+            )
+            .with("reason", "changed")),
+            other => Ok(BaselineChangeResult {
+                created: false,
+                changes: vec![],
+                plan: format!("applied with {other:?}"),
+            }),
+        }
+    });
+    let (Json(out), asked) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[Answer::Approved],
+        server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert_eq!(asked.len(), 1, "{asked:?}");
+    let sent = h.calls_of(Method::ComposeBaselineSet);
+    assert_eq!(sent.len(), 2, "preview and change");
+    assert_eq!(sent[0].params["dry_run"], true);
+    assert_eq!(sent[0].params.get("expect"), None);
+    assert_eq!(sent[1].params.get("dry_run"), None);
+    assert_eq!(sent[1].params["expect"], "plan-as-previewed");
+    assert_eq!(out.0["error"], "helper", "{}", out.0);
+    assert_eq!(out.0["kind"], "conflict", "{}", out.0);
+    assert_eq!(out.0["data"]["reason"], "changed", "{}", out.0);
+    assert!(out.0.get("changes").is_none(), "{}", out.0);
 }
 
 /// A project item (a network definition) takes no `compose_service`: both

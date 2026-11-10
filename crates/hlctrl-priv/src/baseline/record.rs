@@ -570,6 +570,7 @@ fn scope_change(
         added,
         removed,
         repinned,
+        seeded: false,
     })
 }
 
@@ -613,6 +614,48 @@ pub fn changes(
         ));
     }
     out
+}
+
+/// What an admin's change did: when the record `created` (it was seeded from
+/// the containers, `before` is the seed), the seed first as additions marked
+/// `seeded`, since it becomes the ceiling a tenant works up to; then what the
+/// change itself did to `before`.
+pub fn admin_changes(
+    project: &ProjectName,
+    created: bool,
+    before: &Record,
+    after: &Record,
+    roots: &HostRoots,
+) -> Vec<BaselineChange> {
+    let mut out: Vec<BaselineChange> = if created {
+        changes(project, None, before, roots)
+            .into_iter()
+            .map(|c| BaselineChange { seeded: true, ..c })
+            .collect()
+    } else {
+        Vec::new()
+    };
+    out.extend(changes(project, Some(before), after, roots));
+    out
+}
+
+/// The digest of an admin's change as the helper would make it: whether the
+/// record is `created`, the `changes` it reports and the items and definition
+/// pins of the `after` record. `compose.baseline_*` answers it as `plan` for a
+/// `dry_run`, and a call that passes it back as `expect` writes only if
+/// recomputing it under the project's lock gives the same.
+/// `sha256:<hex>`.
+pub fn plan_digest(created: bool, changes: &[BaselineChange], after: &Record) -> String {
+    let doc = serde_json::json!({
+        "created": created,
+        "changes": changes,
+        "project_items": after.project_items,
+        "services": after.services,
+    });
+    format!(
+        "sha256:{}",
+        Sha256Hex::of(crate::proto::digest::canonical_json(&doc).as_bytes())
+    )
 }
 
 /// What a tenant's run is decided with: the record's ceiling for `render`,

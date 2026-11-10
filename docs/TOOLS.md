@@ -4154,10 +4154,17 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   asks nothing. Otherwise the operator is asked **once**, and the summary
   lists the items that would join the baseline (grouped per service, elevated
   ones marked) and those that would leave it (and that the definition pin
-  moves); a change that adds more items than one summary shows is refused
+  moves; the items a created record is seeded with come first, marked
+  `[seeded from the running containers]`); a change that adds more items than one summary shows is refused
   before the owner is asked, and nothing is written (`approval_unavailable`,
   `too_many_items`: add them in smaller steps). Declined or cancelled, nothing is written
-  (`approval_declined`). Approved, the op runs and its changes are returned.
+  (`approval_declined`). Approved, the op runs and its changes are returned:
+  it is asked of the helper with the preview's `plan` (a digest of the
+  changes and of the records they leave) as `expect`, and the helper
+  recomputes it under the project's lock and writes only if it is the same, so
+  what is applied is what the owner was shown; a compose file or record that
+  changed in between is the helper's `conflict` (reason `changed`), nothing
+  is written, and the call is made again.
   A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
   `<project>/<service>`) is written when `reason` is given.
 - **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
@@ -4167,8 +4174,9 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   (`service` absent). `repinned` is true when the service's recorded
   definition digest changed. `created` is true when the project had no
   readable record: it was seeded from the running containers (no elevated
-  item) first. `history` is absent when nothing changed; see **History**
-  below.
+  item) first, and the seed comes first among the changes, one entry per scope
+  with `seeded: true` and its items as `added`, ahead of the call's own.
+  `history` is absent when nothing changed; see **History** below.
 - **History** (operators and the CLI; a grant never reaches these tools). The
   node's record stays authoritative for enforcement; the server also keeps a
   copy in the state repo, `baseline/<node>/<project>.json`, one commit per
@@ -4212,8 +4220,10 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
 - **Errors:** `not_found` (a project or service the node does not define; an
   item the record does not hold), `validation_failed` (a project that does
   not render, `set` and `add`), `schema` (an item that does not fit its
-  scope), `invalid_input` (a malformed item or service name), the approval's
-  errors, `locked`.
+  scope), `invalid_input` (a malformed item or service name, or a
+  `compose_service` given with a project item), the approval's errors,
+  `locked`, the helper's `conflict` (reason `changed`: the compose files or
+  the record changed after the owner approved; nothing was written).
 - Tier: write, mode `always` (handler-gated: the tool asks once, from its
   handler, with the changes in the summary). Ops `compose.baseline_set`,
   `compose.baseline_add`, `compose.baseline_remove`, target `project`, not
@@ -4224,7 +4234,9 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   <text>]` and `hlctrl compose-baseline-remove` (same arguments), over the same
   `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
   admin. The CLI asks nothing (the owner is at the terminal), makes the change
-  without the preview, and prints the tool's body (`-o json`) or a table. The
+  without the preview (so with no `expect`), and prints the tool's body
+  (`-o json`) or a table whose blocks list the items added (`+`) and removed
+  (`-`), the seed of a record it created first, marked. The
   history is written through the CLI's own state clone with the same
   `hlctrl_core::baseline_history::record`; an admin `hlctrl compose up` or
   `rebuild` writes it the same way (a pending one is a warning on stderr).

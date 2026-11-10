@@ -28,8 +28,8 @@ use super::caller::{Caller, CallerKind};
 use crate::baseline::item::{HostRoots, Item};
 use crate::baseline::store::BaselineKey;
 use crate::baseline::{
-    Baseline, Record, Render, add_items, admin_baseline, admin_record, ceiling, changes, item,
-    remove_item, seed, seed_record, set_service,
+    Baseline, Record, Render, add_items, admin_baseline, admin_changes, admin_record, ceiling,
+    item, plan_digest, remove_item, seed, seed_record, set_service,
 };
 use crate::compose::hostfs::RealHostFs;
 use crate::lock::ExclusiveProjectLock;
@@ -1852,11 +1852,15 @@ fn baseline_add(
         .map(|a| (a.service.as_ref().map(|s| s.as_str()), &a.item))
         .collect();
     let added = add_items(&mut record, &render, &wanted);
+    let changes = admin_changes(&o.project.name, created, &before, &record, &roots);
+    let plan = plan_digest(created, &changes, &record);
+    check_expected(p.expect.as_deref(), &plan, &o.project.name)?;
     write_admin_change(rt, &lock, &key, &mut record, &before, created, p.dry_run)?;
     Ok(BaselineAddResult {
         created,
         added,
-        changes: changes(&o.project.name, Some(&before), &record, &roots),
+        changes,
+        plan,
     })
 }
 
@@ -1940,10 +1944,14 @@ fn baseline_set(
         )
         .with("target", p.service.as_str()));
     }
+    let changes = admin_changes(&o.project.name, created, &before, &record, &roots);
+    let plan = plan_digest(created, &changes, &record);
+    check_expected(p.expect.as_deref(), &plan, &o.project.name)?;
     write_admin_change(rt, &lock, &key, &mut record, &before, created, p.dry_run)?;
     Ok(BaselineChangeResult {
         created,
-        changes: changes(&o.project.name, Some(&before), &record, &roots),
+        changes,
+        plan,
     })
 }
 
@@ -1999,11 +2007,39 @@ fn baseline_remove(
             ),
         }));
     }
+    let changes = admin_changes(&project.name, false, &before, &record, &roots);
+    let plan = plan_digest(false, &changes, &record);
+    check_expected(p.expect.as_deref(), &plan, &project.name)?;
     write_admin_change(rt, &lock, &key, &mut record, &before, false, p.dry_run)?;
     Ok(BaselineChangeResult {
         created: false,
-        changes: changes(&project.name, Some(&before), &record, &roots),
+        changes,
+        plan,
     })
+}
+
+/// Refuse (`conflict`, reason `changed`, nothing written) a change whose
+/// `plan` is not the `expect`ed one: the plan a human approved from a
+/// `dry_run` no longer is what the project's files and record make of the
+/// call, so applying it would write what nobody saw. No `expect` is no check
+/// (the CLI, which asks nobody).
+fn check_expected(
+    expect: Option<&str>,
+    plan: &str,
+    project: &ProjectName,
+) -> Result<(), HelperError> {
+    match expect {
+        Some(e) if e != plan => Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "the baseline change for project {project} is not the one that was approved: \
+                 the compose files or the record changed since the preview; nothing was written"
+            ),
+        )
+        .with("reason", "changed")
+        .with("target", project.as_str())),
+        _ => Ok(()),
+    }
 }
 
 /// Write `record` as the admin's (origin `admin_run`) when it differs from

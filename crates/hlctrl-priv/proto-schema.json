@@ -4062,6 +4062,12 @@
           "dry_run": {
             "type": "boolean"
           },
+          "expect": {
+            "type": [
+              "string",
+              "null"
+            ]
+          },
           "items": {
             "items": {
               "additionalProperties": false,
@@ -5727,6 +5733,9 @@
                 "repinned": {
                   "type": "boolean"
                 },
+                "seeded": {
+                  "type": "boolean"
+                },
                 "service": {
                   "type": [
                     "string",
@@ -5745,6 +5754,10 @@
           },
           "created": {
             "type": "boolean"
+          },
+          "plan": {
+            "default": "",
+            "type": "string"
           }
         },
         "required": [
@@ -5760,6 +5773,12 @@
         "properties": {
           "dry_run": {
             "type": "boolean"
+          },
+          "expect": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "item": {
             "oneOf": [
@@ -7408,6 +7427,9 @@
                 "repinned": {
                   "type": "boolean"
                 },
+                "seeded": {
+                  "type": "boolean"
+                },
                 "service": {
                   "type": [
                     "string",
@@ -7426,6 +7448,10 @@
           },
           "created": {
             "type": "boolean"
+          },
+          "plan": {
+            "default": "",
+            "type": "string"
           }
         },
         "required": [
@@ -7441,6 +7467,12 @@
         "properties": {
           "dry_run": {
             "type": "boolean"
+          },
+          "expect": {
+            "type": [
+              "string",
+              "null"
+            ]
           },
           "project": {
             "type": "string"
@@ -8630,6 +8662,9 @@
                 "repinned": {
                   "type": "boolean"
                 },
+                "seeded": {
+                  "type": "boolean"
+                },
                 "service": {
                   "type": [
                     "string",
@@ -8648,6 +8683,10 @@
           },
           "created": {
             "type": "boolean"
+          },
+          "plan": {
+            "default": "",
+            "type": "string"
           }
         },
         "required": [

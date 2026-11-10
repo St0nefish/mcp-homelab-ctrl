@@ -2802,6 +2802,12 @@ pub struct BaselineAddParams {
     /// is created either): what an approval shows before the call is made.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// The `plan` of this call's `dry_run` that a human approved. The helper
+    /// recomputes the plan under the project's lock and, when it differs (the
+    /// compose files or the record changed since the preview), writes nothing
+    /// and answers `conflict` with reason `changed`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
 }
 
 /// One item to add: a service's (`service` set) or a project item.
@@ -2826,6 +2832,10 @@ pub struct BaselineAddResult {
     /// What the call changed, per service and for the project's own items.
     #[serde(default)]
     pub changes: Vec<BaselineChange>,
+    /// A digest of everything the call writes (the changes and the records
+    /// they leave): pass a `dry_run`'s as the next call's `expect`.
+    #[serde(default)]
+    pub plan: String,
 }
 
 /// One change to a project's baseline record, in one scope: the project's
@@ -2847,6 +2857,11 @@ pub struct BaselineChange {
     /// elevated items are now pinned to another definition (or to none).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub repinned: bool,
+    /// The record did not exist and was seeded from the project's running
+    /// containers: `added` is that seed, what a tenant is admitted without
+    /// the owner having named it. Reported ahead of the call's own changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub seeded: bool,
 }
 
 /// `compose.baseline_set`: a service's ceiling becomes what the project's
@@ -2879,6 +2894,10 @@ pub struct BaselineSetParams {
     /// Report the changes the call would make and write nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// The `plan` of this call's `dry_run` that a human approved: see
+    /// [`BaselineAddParams::expect`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
 }
 
 /// `compose.baseline_remove`: one item dropped from a service's ceiling (or
@@ -2911,6 +2930,10 @@ pub struct BaselineRemoveParams {
     /// Report the changes the call would make and write nothing.
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub dry_run: bool,
+    /// The `plan` of this call's `dry_run` that a human approved: see
+    /// [`BaselineAddParams::expect`].
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect: Option<String>,
 }
 
 /// What `compose.baseline_set` and `compose.baseline_remove` did.
@@ -2923,6 +2946,10 @@ pub struct BaselineChangeResult {
     /// What changed (with `dry_run`, what would); empty when the record
     /// already is as asked.
     pub changes: Vec<BaselineChange>,
+    /// A digest of everything the call writes (the changes and the records
+    /// they leave): pass a `dry_run`'s as the next call's `expect`.
+    #[serde(default)]
+    pub plan: String,
 }
 
 /// One baseline item, and whether it is elevated (root equivalent on the

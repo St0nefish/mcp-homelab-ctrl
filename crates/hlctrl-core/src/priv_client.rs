@@ -1351,19 +1351,22 @@ impl PrivClient {
     /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
     /// `schema` for an empty, oversized or malformed item list, `not_found`
     /// for an unknown project or service, `validation_failed` when the
-    /// project does not render, `locked`.
+    /// project does not render, `locked`, `conflict` (reason `changed`) when
+    /// `expect` is not the plan the helper now computes.
     pub async fn compose_baseline_add(
         &self,
         project: &ProjectName,
         role: &Role,
         items: Vec<BaselineAddItem>,
         dry_run: bool,
+        expect: Option<&str>,
     ) -> Result<BaselineAddResult, HlError> {
         self.call::<ComposeBaselineAdd>(&BaselineAddParams {
             project: project.clone(),
             role: role.clone(),
             items,
             dry_run,
+            expect: expect.map(str::to_string),
         })
         .await
     }
@@ -1376,19 +1379,22 @@ impl PrivClient {
     ///
     /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
     /// `not_found` for an unknown project or service, `validation_failed`
-    /// when the project does not render, `locked`.
+    /// when the project does not render, `locked`, `conflict` (reason
+    /// `changed`) when `expect` is not the plan the helper now computes.
     pub async fn compose_baseline_set(
         &self,
         project: &ProjectName,
         role: &Role,
         service: &ServiceName,
         dry_run: bool,
+        expect: Option<&str>,
     ) -> Result<BaselineChangeResult, HlError> {
         self.call::<ComposeBaselineSet>(&BaselineSetParams {
             project: project.clone(),
             role: role.clone(),
             service: service.clone(),
             dry_run,
+            expect: expect.map(str::to_string),
         })
         .await
     }
@@ -1401,7 +1407,9 @@ impl PrivClient {
     ///
     /// As [`call`](Self::call): `denied` (rule `admin_only`) for a tenant,
     /// `schema` for a malformed item or one that does not fit its scope,
-    /// `not_found` when the record does not hold exactly that item, `locked`.
+    /// `not_found` when the record does not hold exactly that item, `locked`,
+    /// `conflict` (reason `changed`) when `expect` is not the plan the helper
+    /// now computes.
     pub async fn compose_baseline_remove(
         &self,
         project: &ProjectName,
@@ -1409,6 +1417,7 @@ impl PrivClient {
         service: Option<&ServiceName>,
         item: Item,
         dry_run: bool,
+        expect: Option<&str>,
     ) -> Result<BaselineChangeResult, HlError> {
         self.call::<ComposeBaselineRemove>(&BaselineRemoveParams {
             project: project.clone(),
@@ -1416,6 +1425,7 @@ impl PrivClient {
             service: service.cloned(),
             item,
             dry_run,
+            expect: expect.map(str::to_string),
         })
         .await
     }

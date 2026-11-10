@@ -19715,6 +19715,7 @@ nodes:
                     created: false,
                     added: n,
                     changes: Vec::new(),
+                    plan: String::new(),
                 })
             });
             added

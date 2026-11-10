@@ -1516,12 +1516,19 @@ impl crate::HomelabServer {
         let mut reasons = Vec::new();
         let mut added: Vec<RenderItem> = Vec::new();
         for c in changes {
-            added.extend(c.added.iter().map(|a| RenderItem {
-                service: c.service.clone(),
-                item: a.item.clone(),
-                elevated: a.elevated,
-                rule: "baseline".to_string(),
-                status: ItemStatus::New,
+            added.extend(c.added.iter().map(|a| {
+                RenderItem {
+                    service: c.service.clone(),
+                    item: a.item.clone(),
+                    elevated: a.elevated,
+                    rule: if c.seeded {
+                        summary::SEEDED_RULE
+                    } else {
+                        "baseline"
+                    }
+                    .to_string(),
+                    status: ItemStatus::New,
+                }
             }));
             if !c.removed.is_empty() || c.repinned {
                 reasons.push(Reason::BaselineChange {
@@ -1568,13 +1575,20 @@ impl crate::HomelabServer {
                     .sum();
                 if omitted > 0 {
                     let shown = added.len() - omitted;
+                    let seeded = if changes.iter().any(|c| c.seeded) {
+                        " The project has no baseline record yet, so the change records \
+                         what it runs now too; `hlctrl compose-baseline-*` makes it without \
+                         this summary."
+                    } else {
+                        ""
+                    };
                     return Err(HlError::ApprovalUnavailable {
                         reason: "too_many_items",
                         message: format!(
                             "this change adds {} baseline items and one approval can show \
                              only {shown} of them; nothing ran. Add the items in smaller \
                              steps with homelab_compose_baseline_add, so each approval shows \
-                             every item",
+                             every item.{seeded}",
                             added.len()
                         ),
                         config: None,

@@ -3539,7 +3539,7 @@ async fn baseline_change(
     reason: Option<&str>,
     cmd: BaselineChangeCmd,
 ) -> Result<Value> {
-    use hlctrl_core::compose_baseline::{self, ChangeTarget};
+    use hlctrl_core::compose_baseline::{self, ChangeTarget, Run};
     let m = resolve_target(
         which_with(
             env.runner.as_ref(),
@@ -3571,7 +3571,7 @@ async fn baseline_change(
         BaselineChangeCmd::Set(svc) => {
             let subject = format!("{}/{}", m.project, svc.as_str());
             (
-                compose_baseline::set(&t, &svc, false).await?,
+                compose_baseline::set(&t, &svc, Run::Apply).await?,
                 "set",
                 subject,
             )
@@ -3582,7 +3582,7 @@ async fn baseline_change(
                 |s| format!("{}/{}", m.project, s.as_str()),
             );
             (
-                compose_baseline::add_item(&t, svc.as_ref(), item, false).await?,
+                compose_baseline::add_item(&t, svc.as_ref(), item, Run::Apply).await?,
                 "add",
                 subject,
             )
@@ -3593,7 +3593,7 @@ async fn baseline_change(
                 |s| format!("{}/{}", m.project, s.as_str()),
             );
             (
-                compose_baseline::remove(&t, svc.as_ref(), item, false).await?,
+                compose_baseline::remove(&t, svc.as_ref(), item, Run::Apply).await?,
                 "remove",
                 subject,
             )
@@ -4896,6 +4896,7 @@ mod tests {
             }],
             removed: vec![],
             repinned: true,
+            seeded: false,
         }]);
         h.with_baseline_add();
         h.with_baseline_remove();
@@ -5030,6 +5031,7 @@ mod tests {
             }],
             removed: vec![],
             repinned: false,
+            seeded: false,
         }]);
         h.with_baseline_add();
         let inv = inventory();

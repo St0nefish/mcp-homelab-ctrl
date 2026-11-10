@@ -234,10 +234,17 @@ fn baseline_item_text(item: &hlctrl_priv::baseline::item::Item) -> String {
 
 const ELEVATED: &str = "  [ELEVATED: root-equivalent on the node]";
 
+/// The `rule` of an item a baseline change seeds from the project's running
+/// containers when it creates the record.
+pub const SEEDED_RULE: &str = "baseline_seed";
+
+const SEEDED: &str = "  [seeded from the running containers]";
+
 fn item_line(i: &RenderItem) -> String {
     format!(
-        "    - {}{}",
+        "    - {}{}{}",
         item_text(i),
+        if i.rule == SEEDED_RULE { SEEDED } else { "" },
         if i.elevated { ELEVATED } else { "" }
     )
 }
