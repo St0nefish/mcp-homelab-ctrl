@@ -1,8 +1,15 @@
-//! Local git operations on the state and config clones.
+//! Local git operations on the `homelab-state` clone.
 //!
 //! All operations shell out to the system `git` binary via `tokio::process::Command`
 //! using `git -C <dir> ...` so the struct can be constructed for any directory
 //! without changing the process working directory.
+//!
+//! The one way this codebase writes to a repository is
+//! [`GitRepo::land_tool_commit`]: an out-of-tree commit built on the freshly
+//! fetched tip, whose diff the write guard ([`judge_diff`]) must accept before
+//! the commit object is made — every changed path a regular file inside a
+//! tool-owned [`ToolArea`] (`changes/`, `baseline/`). Configuration in the same
+//! repository (`inventory/`, `server.yaml`, `nodes/`) is never written.
 
 use std::path::PathBuf;
 
@@ -541,11 +548,17 @@ impl GitRepo {
     // -----------------------------------------------------------------------
     // Plumbing: build a commit without a working tree
     //
-    // These five primitives exist so a commit can be composed entirely from
+    // These primitives exist so a commit can be composed entirely from
     // objects and a scratch index, against a revision the caller names, and
     // pushed — without HEAD, `.git/index`, or a single working-tree file being
-    // read or written.  That is what lets the changelog land an entry into a
+    // read or written.  That is what lets the tools land a change into a
     // repository whose working tree belongs to somebody else.
+    //
+    // The ones that stage, commit and push are private: the only public way
+    // to write is `land_tool_commit`, which passes every commit through the
+    // write guard (`judge_diff`), and the push accepts only the
+    // `GuardedCommit` that guard produces. There is no working-tree `add`,
+    // `commit` or `push`.
     // -----------------------------------------------------------------------
 
     /// `git ls-tree -z --name-only <rev> -- <dir>/` — list the entries of
@@ -605,7 +618,7 @@ impl GitRepo {
     ///
     /// `index` must be a path outside the repository; the repository's own
     /// `.git/index` is never opened.
-    pub async fn read_tree_into(&self, index: &std::path::Path, rev: &str) -> Result<()> {
+    async fn read_tree_into(&self, index: &std::path::Path, rev: &str) -> Result<()> {
         validate_git_ref(rev)?;
         self.run_git_env(&[("GIT_INDEX_FILE", index)], &["read-tree", rev])
             .await?;
@@ -615,7 +628,7 @@ impl GitRepo {
     /// `GIT_INDEX_FILE=<index> git update-index --add --cacheinfo
     /// 100644,<blob>,<path>` — add or replace one regular-file entry in a
     /// scratch index.
-    pub async fn update_index_cacheinfo(
+    async fn update_index_cacheinfo(
         &self,
         index: &std::path::Path,
         blob: &str,
@@ -632,9 +645,21 @@ impl GitRepo {
         Ok(())
     }
 
+    /// `GIT_INDEX_FILE=<index> git update-index --force-remove -- <path>` —
+    /// drop one entry from a scratch index.
+    async fn update_index_remove(&self, index: &std::path::Path, path: &str) -> Result<()> {
+        validate_git_ref(path)?;
+        self.run_git_env(
+            &[("GIT_INDEX_FILE", index)],
+            &["update-index", "--force-remove", "--", path],
+        )
+        .await?;
+        Ok(())
+    }
+
     /// `GIT_INDEX_FILE=<index> git write-tree` — write a scratch index out as a
     /// tree object and return its object id.
-    pub async fn write_tree_from(&self, index: &std::path::Path) -> Result<String> {
+    async fn write_tree_from(&self, index: &std::path::Path) -> Result<String> {
         let oid = self
             .run_git_env(&[("GIT_INDEX_FILE", index)], &["write-tree"])
             .await?;
@@ -648,7 +673,7 @@ impl GitRepo {
     /// `commit-tree` does not move HEAD, write a ref, or touch the index or
     /// working tree.  Nothing points at the returned commit until a caller
     /// pushes it.
-    pub async fn commit_tree(&self, tree: &str, parent: &str, message: &str) -> Result<String> {
+    async fn commit_tree(&self, tree: &str, parent: &str, message: &str) -> Result<String> {
         validate_object_id(tree)?;
         validate_object_id(parent)?;
         let oid = self
@@ -666,73 +691,335 @@ impl GitRepo {
     /// so a concurrent push that landed first is *rejected* rather than
     /// overwritten.  That rejection is the signal to rebuild against the new
     /// tip and try again.
-    pub async fn push_commit_to_branch(&self, commit: &str, branch: &str) -> Result<()> {
-        validate_object_id(commit)?;
+    ///
+    /// Takes a [`GuardedCommit`] only: a commit the write guard has judged.
+    async fn push_commit_to_branch(&self, commit: &GuardedCommit, branch: &str) -> Result<()> {
+        validate_object_id(&commit.0)?;
         validate_git_ref(branch)?;
-        let refspec = format!("{commit}:refs/heads/{branch}");
+        let refspec = format!("{}:refs/heads/{branch}", commit.0);
         self.run_git(&["push", "origin", &refspec]).await?;
         Ok(())
     }
 
-    /// `git checkout -b <name>` — create and switch to a new branch.
+    /// `git diff-tree -r -z --raw --no-renames --no-abbrev <parent> <tree> --`
+    /// — every entry of `tree` that differs from `parent`'s tree, with its
+    /// old and new mode, as NUL-separated records ([`judge_diff`] reads them).
     ///
-    /// `name` is validated by [`validate_git_ref`] to reject flag injection
-    /// (CE-4): a name starting with `-` would be parsed as a git option flag.
-    ///
-    /// Note: `--` is NOT used here because `git checkout -b -- <name>` treats
-    /// the name as a pathspec/starting-point, not a branch name.  The
-    /// `validate_git_ref` check (rejects leading `-` and `..`) is the guard.
-    pub async fn checkout_new_branch(&self, name: &str) -> Result<()> {
-        validate_git_ref(name)?;
-        self.run_git(&["checkout", "-b", name]).await?;
-        Ok(())
+    /// `--no-renames` reports a rename as the deletion of the old path and
+    /// the addition of the new one, so both sides are judged.
+    async fn diff_tree_raw(&self, parent: &str, tree: &str) -> Result<String> {
+        validate_object_id(parent)?;
+        validate_object_id(tree)?;
+        self.run_git(&[
+            "diff-tree",
+            "-r",
+            "-z",
+            "--raw",
+            "--no-renames",
+            "--no-abbrev",
+            parent,
+            tree,
+            "--",
+        ])
+        .await
     }
 
-    /// `git add <pathspec>` — stage changes matching `pathspec`.
+    /// Write `index` out as a tree, judge that tree's diff against `parent`
+    /// with [`judge_diff`] under `allow`, and only then make the commit
+    /// object. The one constructor of a [`GuardedCommit`].
     ///
-    /// `pathspec` is validated by [`validate_git_ref`] to reject flag
-    /// injection (CE-4): `--all`, `-A`, etc. would be parsed as git options.
-    /// The `--` separator is used to ensure the argument is treated as a
-    /// pathspec even if it starts with a non-`-` character that git might
-    /// otherwise misinterpret.
-    pub async fn add(&self, pathspec: &str) -> Result<()> {
-        validate_git_ref(pathspec)?;
-        // `--` separates options from pathspecs; safe for `git add`.
-        self.run_git(&["add", "--", pathspec]).await?;
-        Ok(())
+    /// The judged diff is the diff of the very tree the commit records, not
+    /// of a working tree or of `.git/index`, so nothing can change between
+    /// the check and the commit.
+    async fn commit_guarded(
+        &self,
+        index: &std::path::Path,
+        parent: &str,
+        message: &str,
+        allow: &[ToolArea],
+    ) -> Result<GuardedCommit> {
+        let tree = self.write_tree_from(index).await?;
+        let raw = self.diff_tree_raw(parent, &tree).await?;
+        judge_diff(&raw, allow).map_err(|e| HlError::WriteRefused(Box::new(e)))?;
+        let oid = self.commit_tree(&tree, parent, message).await?;
+        Ok(GuardedCommit(oid))
     }
 
-    /// `git commit -m <message>` — record staged changes with `message`.
-    pub async fn commit(&self, message: &str) -> Result<()> {
-        self.run_git(&["commit", "-m", message]).await?;
-        Ok(())
-    }
-
-    /// `git push -u origin <branch>` — push `branch` and set its upstream.
+    /// Land one tool commit on `branch` of the remote: the only way this
+    /// codebase writes to a repository.
     ///
-    /// `branch` is validated by [`validate_git_ref`] to reject flag injection
-    /// (CE-4): `--delete`, `--force`, etc. would alter push semantics.
-    pub async fn push(&self, branch: &str) -> Result<()> {
+    /// Each attempt fetches `origin/<branch>`, fills a scratch index (outside
+    /// the repository) with that tip's tree, asks `plan` for its changes —
+    /// given the tip ([`TipView`]: its id, and the names in `list_dir` as
+    /// the tip has them) — and stages them ([`StagedChange`]: a regular file
+    /// put, or a path removed), then judges the resulting tree's diff against the tip under
+    /// `allow` ([`judge_diff`]: every changed path must be a regular file
+    /// strictly inside one of the [`ToolArea`]s named) and pushes the commit,
+    /// whose only parent is the tip. A refused diff is
+    /// [`HlError::WriteRefused`] and nothing is pushed.
+    ///
+    /// Building on the freshly fetched tip is the rebase: a commit a human
+    /// pushed since (a config edit included) is the new commit's parent, kept
+    /// as it is. The push is never forced; a non-fast-forward rejection (a
+    /// concurrent push landed first) re-runs the attempt against the new tip,
+    /// `plan` included, up to `max_attempts` in all. A rejection by the
+    /// remote's pre-receive hook is permanent: [`HlError::Schema`] (field
+    /// `pre-receive`), no retry.
+    ///
+    /// HEAD, `.git/index` and the working tree are never read or written;
+    /// the only local state that changes is the object database (unreferenced
+    /// objects, reaped by `git gc`) and the remote-tracking ref the fetch
+    /// moves. Returns what the successful attempt's `plan` returned beside
+    /// its changes.
+    pub async fn land_tool_commit<T>(
+        &self,
+        branch: &str,
+        allow: &[ToolArea],
+        message: &str,
+        max_attempts: u32,
+        list_dir: Option<&str>,
+        mut plan: impl FnMut(&TipView) -> Result<(Vec<StagedChange>, T)>,
+    ) -> Result<T> {
         validate_git_ref(branch)?;
-        self.run_git(&["push", "-u", "origin", branch]).await?;
-        Ok(())
-    }
+        let scratch = tempfile::Builder::new()
+            .prefix("hlctrl-commit-")
+            .tempdir()?;
+        let index = scratch.path().join("index");
+        let mut last_err: Option<HlError> = None;
 
-    /// Returns the name of the current branch via `git rev-parse --abbrev-ref HEAD`.
-    pub async fn current_branch(&self) -> Result<String> {
-        self.run_git(&["rev-parse", "--abbrev-ref", "HEAD"]).await
+        for attempt in 0..max_attempts.max(1) {
+            self.fetch(branch).await?;
+            let tip = self.rev_parse(&format!("origin/{branch}")).await?;
+            self.read_tree_into(&index, &tip).await?;
+            let listing = match list_dir {
+                Some(dir) => self.ls_tree_names(&tip, dir).await?,
+                None => Vec::new(),
+            };
+            let (changes, staged) = plan(&TipView {
+                tip: &tip,
+                listing: &listing,
+            })?;
+            for change in &changes {
+                match change {
+                    StagedChange::Put { path, blob } => {
+                        self.update_index_cacheinfo(&index, blob, path).await?;
+                    }
+                    StagedChange::Remove { path } => self.update_index_remove(&index, path).await?,
+                }
+            }
+            let commit = self.commit_guarded(&index, &tip, message, allow).await?;
+
+            match self.push_commit_to_branch(&commit, branch).await {
+                Ok(()) => return Ok(staged),
+                Err(HlError::Git(msg)) => match classify_push_stderr(&msg) {
+                    PushFailureKind::HookRejected => {
+                        return Err(HlError::Schema {
+                            field: "pre-receive".to_string(),
+                            message: format!("server pre-receive hook rejected the push: {msg}"),
+                        });
+                    }
+                    PushFailureKind::NonFastForward if attempt + 1 < max_attempts => {
+                        last_err = Some(HlError::Git(msg));
+                    }
+                    _ => {
+                        last_err = Some(HlError::Git(msg));
+                        break;
+                    }
+                },
+                Err(other) => {
+                    last_err = Some(other);
+                    break;
+                }
+            }
+        }
+
+        Err(last_err.unwrap_or_else(|| HlError::Git("push failed (unknown reason)".to_string())))
     }
 }
 
-/// A clone this codebase only ever reads and fast-forwards: the
-/// `homelab-ctrl-config` clone. It offers the commands the config apply
-/// needs — [`clone_with_auth`](Self::clone_with_auth), [`pull`](Self::pull),
-/// [`head`](Self::head), [`diff_names`](Self::diff_names) — and no way to
-/// commit or push: there is no method that writes to its remote, and the
-/// wrapped [`GitRepo`] is private. For the config clone the remote credential
-/// it carries is a read-only token and this type is the code-side half of that
-/// boundary; the type offers no write method whatever credential it is given
-/// (the server also wraps its state clone, whose token can push, to pull it).
+// ---------------------------------------------------------------------------
+// The tool write guard
+// ---------------------------------------------------------------------------
+
+/// A directory of the state repo that the tools own: the only places a
+/// commit made by this codebase may change. Everything else in the repo
+/// (`inventory/`, `server.yaml`, `nodes/`, anything added later) is the human
+/// admin's and is read-only to every tool. A closed set, so no caller can
+/// name another directory.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ToolArea {
+    /// `changes/`: the changelog.
+    Changelog,
+    /// `baseline/`: reserved for compose baselines (`baseline/<node>/<project>.json`).
+    Baseline,
+}
+
+impl ToolArea {
+    /// Every tool-owned area.
+    pub const ALL: [ToolArea; 2] = [ToolArea::Changelog, ToolArea::Baseline];
+
+    /// The area's directory, relative to the repository root.
+    pub const fn dir(self) -> &'static str {
+        match self {
+            ToolArea::Changelog => "changes",
+            ToolArea::Baseline => "baseline",
+        }
+    }
+
+    /// Whether `path` (repository-relative, as git names it) lies strictly
+    /// inside this area: `changes/a.md`, never `changes` itself nor
+    /// `changes-old/a.md`. Components are not checked here; [`judge_diff`]
+    /// checks them first.
+    pub fn holds(self, path: &str) -> bool {
+        path.strip_prefix(self.dir())
+            .and_then(|rest| rest.strip_prefix('/'))
+            .is_some_and(|rest| !rest.is_empty())
+    }
+}
+
+/// Whether `path` lies inside any [`ToolArea`]: a path a tool commit may
+/// have changed. The webhook uses it to tell a push that only the tools
+/// could have made from one that changes configuration.
+pub fn tool_owned(path: &str) -> bool {
+    ToolArea::ALL.iter().any(|a| a.holds(path))
+}
+
+/// Why [`judge_diff`] refused a path.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+pub enum WriteRefusal {
+    /// The path is outside every area the commit may write.
+    #[error("outside the paths this commit may write ({allowed})")]
+    OutsideAllowlist {
+        /// The allowed areas, as `changes/, baseline/`.
+        allowed: String,
+    },
+    /// The new entry is not a regular, non-executable file (a symlink, a
+    /// submodule, an executable or a directory entry).
+    #[error("not a regular file (mode {mode})")]
+    NotARegularFile { mode: String },
+    /// The path is absolute or has an empty, `.`, `..` or `.git` component.
+    #[error("not a plain repository path")]
+    MalformedPath,
+    /// A record git printed that this guard does not understand (a rename or
+    /// copy record included); refused rather than guessed at.
+    #[error("unrecognised diff record")]
+    MalformedDiff,
+}
+
+impl WriteRefusal {
+    /// The refusal's code, for the error envelope's `reason`.
+    pub fn code(&self) -> &'static str {
+        match self {
+            WriteRefusal::OutsideAllowlist { .. } => "outside_allowlist",
+            WriteRefusal::NotARegularFile { .. } => "not_regular_file",
+            WriteRefusal::MalformedPath => "malformed_path",
+            WriteRefusal::MalformedDiff => "malformed_diff",
+        }
+    }
+}
+
+/// A tool commit refused before it was made, let alone pushed: `path` is
+/// the first changed path the guard refused.
+#[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
+#[error("{path}: {reason}")]
+pub struct WriteRefused {
+    pub path: String,
+    pub reason: WriteRefusal,
+}
+
+/// A commit object whose diff against its parent [`judge_diff`] accepted.
+/// Only [`GitRepo::commit_guarded`] makes one, and the push takes nothing
+/// else, so no commit reaches a remote without the guard.
+#[derive(Debug)]
+pub struct GuardedCommit(String);
+
+/// What one attempt of [`GitRepo::land_tool_commit`] builds on: the fetched
+/// tip, and the names in the directory the caller asked to list, as the tip
+/// has them, so a new file's name can be chosen against what the remote holds.
+pub struct TipView<'a> {
+    pub tip: &'a str,
+    pub listing: &'a [String],
+}
+
+/// One change a tool commit stages. A put is always a regular,
+/// non-executable file: nothing else is representable. Whether the commit
+/// may make the change is judged when the attempt's tree is complete
+/// ([`judge_diff`]).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum StagedChange {
+    /// `blob` (from [`GitRepo::hash_object`]) at `path`, replacing what the
+    /// tip has there.
+    Put { path: String, blob: String },
+    /// `path` removed.
+    Remove { path: String },
+}
+
+/// Judge the raw diff `git diff-tree -r -z --raw --no-renames` printed
+/// ([`GitRepo::diff_tree_raw`]) against `allow`: every changed path, on
+/// both sides of an add, a modification, a type change or a deletion, must
+/// be a plain repository path strictly inside one of the areas, and every
+/// path that is not deleted must now be a regular non-executable file
+/// (mode `100644`). The first path that fails is the error.
+///
+/// Pure, so the rules are tested without git: a `..` or `.git` component
+/// git itself would never print is refused all the same.
+pub fn judge_diff(raw: &str, allow: &[ToolArea]) -> std::result::Result<(), WriteRefused> {
+    let mut records = raw.split('\0').filter(|r| !r.is_empty());
+    while let Some(meta) = records.next() {
+        let refuse = |path: &str, reason| WriteRefused {
+            path: path.to_string(),
+            reason,
+        };
+        let fields: Vec<&str> = meta
+            .strip_prefix(':')
+            .map(|m| m.split(' ').collect())
+            .unwrap_or_default();
+        let Some(path) = records.next() else {
+            return Err(refuse(meta, WriteRefusal::MalformedDiff));
+        };
+        let [_src_mode, dst_mode, _src, _dst, status] = fields.as_slice() else {
+            return Err(refuse(path, WriteRefusal::MalformedDiff));
+        };
+        if !matches!(*status, "A" | "M" | "D" | "T") {
+            return Err(refuse(path, WriteRefusal::MalformedDiff));
+        }
+        let plain = !path.starts_with('/')
+            && path
+                .split('/')
+                .all(|c| !c.is_empty() && c != "." && c != ".." && !c.eq_ignore_ascii_case(".git"));
+        if !plain {
+            return Err(refuse(path, WriteRefusal::MalformedPath));
+        }
+        if !allow.iter().any(|a| a.holds(path)) {
+            let allowed = allow
+                .iter()
+                .map(|a| format!("{}/", a.dir()))
+                .collect::<Vec<_>>()
+                .join(", ");
+            return Err(refuse(path, WriteRefusal::OutsideAllowlist { allowed }));
+        }
+        let deleted = *status == "D";
+        if !deleted && *dst_mode != "100644" {
+            return Err(refuse(
+                path,
+                WriteRefusal::NotARegularFile {
+                    mode: (*dst_mode).to_string(),
+                },
+            ));
+        }
+    }
+    Ok(())
+}
+
+/// A view of a clone that only reads and fast-forwards it: what the server's
+/// push apply (`propagate.rs`) holds of the `homelab-state` clone. It offers
+/// the commands the apply needs — [`clone_with_auth`](Self::clone_with_auth),
+/// [`pull`](Self::pull), [`head`](Self::head),
+/// [`diff_names`](Self::diff_names) — and no way to commit or push: there is
+/// no method that writes to its remote, and the wrapped [`GitRepo`] is
+/// private. The clone's token can push, but only through
+/// [`GitRepo::land_tool_commit`] and its write guard; the apply has no write
+/// path at all.
 #[derive(Debug, Clone)]
 pub struct ReadOnlyClone(GitRepo);
 
@@ -798,7 +1085,7 @@ mod tests {
     }
 
     /// Initialize a minimal git repo with one commit so that operations like
-    /// `current_branch` have something to return.
+    /// `head` have something to return.
     fn init_repo(dir: &std::path::Path) {
         git_sync(dir, &["init"]);
         git_sync(dir, &["config", "user.email", "test@example.com"]);
@@ -814,55 +1101,6 @@ mod tests {
         let tmp = tempfile::tempdir().unwrap();
         let _repo = GitRepo::new(tmp.path());
     }
-
-    #[tokio::test]
-    async fn current_branch_returns_non_empty_string() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-
-        let repo = GitRepo::new(tmp.path());
-        let branch = repo
-            .current_branch()
-            .await
-            .expect("current_branch should succeed on an initialized repo");
-
-        assert!(!branch.is_empty(), "branch name must not be empty");
-    }
-
-    #[tokio::test]
-    async fn add_commit_changes_current_branch_head() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-
-        let repo = GitRepo::new(tmp.path());
-
-        // Write a new file, stage and commit it.
-        std::fs::write(tmp.path().join("changelog.md"), "entry").unwrap();
-        repo.add("changelog.md").await.expect("add should succeed");
-        repo.commit("add changelog entry")
-            .await
-            .expect("commit should succeed");
-
-        // After commit, current_branch should still resolve cleanly.
-        let branch = repo.current_branch().await.expect("current_branch ok");
-        assert!(!branch.is_empty());
-    }
-
-    #[tokio::test]
-    async fn checkout_new_branch_switches_branch() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-
-        let repo = GitRepo::new(tmp.path());
-
-        repo.checkout_new_branch("feature/test")
-            .await
-            .expect("checkout_new_branch should succeed");
-
-        let new_branch = repo.current_branch().await.unwrap();
-        assert_eq!(new_branch, "feature/test");
-    }
-
     /// `run_git` is a local subprocess, not the SSH transport — nothing
     /// upstream has stripped its output, so it must apply the same
     /// one-line-ending minimum itself rather than `.trim()`'s full sweep.
@@ -890,7 +1128,7 @@ mod tests {
     #[tokio::test]
     async fn run_git_returns_error_on_bad_dir() {
         let repo = GitRepo::new("/tmp/nonexistent-hlctrl-core-test-dir-xyz");
-        let result = repo.current_branch().await;
+        let result = repo.head().await;
         assert!(result.is_err(), "should fail on non-git directory");
         if let Err(HlError::Git(msg)) = result {
             assert!(!msg.is_empty(), "error message should not be empty: {msg}");
@@ -973,54 +1211,6 @@ mod tests {
                 "validate_git_ref must accept {name:?}; got: {result:?}"
             );
         }
-    }
-
-    /// CE-4 end-to-end: `push` with a flag-like branch name must return Err.
-    #[tokio::test]
-    async fn push_rejects_flag_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
-
-        let result = repo.push("--delete").await;
-        assert!(
-            result.is_err(),
-            "push(\"--delete\") must return Err (flag injection); got Ok"
-        );
-        match result.unwrap_err() {
-            HlError::InvalidInput { .. } => {}
-            other => panic!("expected InvalidInput for push(\"--delete\"); got: {other:?}"),
-        }
-    }
-
-    /// CE-4 end-to-end: `add` with a flag-like pathspec must return Err.
-    #[tokio::test]
-    async fn add_rejects_flag_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
-
-        for name in ["--all", "-A", "--update"] {
-            let result = repo.add(name).await;
-            assert!(
-                result.is_err(),
-                "add({name:?}) must return Err (flag injection); got Ok"
-            );
-        }
-    }
-
-    /// CE-4 end-to-end: `checkout_new_branch` with a flag-like name must return Err.
-    #[tokio::test]
-    async fn checkout_new_branch_rejects_flag_injection() {
-        let tmp = tempfile::tempdir().unwrap();
-        init_repo(tmp.path());
-        let repo = GitRepo::new(tmp.path());
-
-        let result = repo.checkout_new_branch("--orphan").await;
-        assert!(
-            result.is_err(),
-            "checkout_new_branch(\"--orphan\") must return Err; got Ok"
-        );
     }
 
     // -----------------------------------------------------------------------
@@ -1300,27 +1490,26 @@ mod tests {
         let head_before = repo.rev_parse("HEAD").await.unwrap();
         let status_before = git_stdout(&work, &["status", "--porcelain"]);
 
-        // Build and push a commit adding `new.md`, entirely out of tree.
+        // Build and push a commit adding `changes/new.md`, entirely out of tree.
         let scratch = tempfile::tempdir().unwrap();
         let body = scratch.path().join("body");
         std::fs::write(&body, "brand new file\n").unwrap();
-        let index = scratch.path().join("index");
-
-        repo.fetch("master").await.unwrap();
-        let tip = repo.rev_parse("origin/master").await.unwrap();
         let blob = repo.hash_object(&body).await.unwrap();
-        repo.read_tree_into(&index, &tip).await.unwrap();
-        repo.update_index_cacheinfo(&index, &blob, "new.md")
-            .await
-            .unwrap();
-        let tree = repo.write_tree_from(&index).await.unwrap();
-        let commit = repo.commit_tree(&tree, &tip, "add new.md").await.unwrap();
-        repo.push_commit_to_branch(&commit, "master").await.unwrap();
+        repo.land_tool_commit(
+            "master",
+            &[ToolArea::Changelog],
+            "add new.md",
+            1,
+            None,
+            |_| Ok((vec![put("changes/new.md", &blob)], ())),
+        )
+        .await
+        .unwrap();
 
         // The remote has the new file.
-        let remote_listing = git_stdout(&bare, &["ls-tree", "--name-only", "master"]);
+        let remote_listing = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
         assert!(
-            remote_listing.contains("new.md"),
+            remote_listing.contains("changes/new.md"),
             "remote should carry the pushed file: {remote_listing}"
         );
 
@@ -1346,7 +1535,7 @@ mod tests {
             "an untracked file must survive"
         );
         assert!(
-            !work.join("new.md").exists(),
+            !work.join("changes/new.md").exists(),
             "the pushed file must NOT appear in the local working tree"
         );
     }
@@ -1538,17 +1727,26 @@ mod tests {
                 .await
                 .is_err()
         );
+        assert!(repo.update_index_remove(&index, "--force").await.is_err());
         assert!(repo.commit_tree("--force", good_oid, "m").await.is_err());
         assert!(repo.commit_tree(good_oid, "--force", "m").await.is_err());
         assert!(
-            repo.push_commit_to_branch("--force", "master")
+            repo.push_commit_to_branch(&GuardedCommit("--force".into()), "master")
                 .await
                 .is_err()
         );
         assert!(
-            repo.push_commit_to_branch(good_oid, "--force")
+            repo.push_commit_to_branch(&GuardedCommit(good_oid.into()), "--force")
                 .await
                 .is_err()
+        );
+        assert!(
+            repo.land_tool_commit("--force", &ToolArea::ALL, "m", 1, None, |_| Ok((
+                vec![],
+                ()
+            )))
+            .await
+            .is_err()
         );
     }
 
@@ -1670,5 +1868,362 @@ mod tests {
         let err = GitRepo::new(&clone).pull().await.unwrap_err();
         assert_eq!(err.kind, PullFailureKind::Other, "{err:?}");
         assert_eq!(err.kind.code(), "git");
+    }
+
+    // -----------------------------------------------------------------------
+    // The tool write guard
+    // -----------------------------------------------------------------------
+
+    /// A bare origin and a clone of it holding the state repo's layout:
+    /// configuration (`server.yaml`, `inventory/`, `nodes/`) beside the
+    /// tool-owned `changes/` and `baseline/`.
+    fn state_fixture(tmp: &std::path::Path) -> (std::path::PathBuf, GitRepo) {
+        let bare = tmp.join("bare.git");
+        let work = tmp.join("work");
+        std::fs::create_dir_all(&bare).unwrap();
+        git_sync(&bare, &["init", "--bare", "-b", "master"]);
+        git_sync(tmp, &["clone", "-q", bare.to_str().unwrap(), "work"]);
+        git_sync(&work, &["config", "user.email", "admin@example.com"]);
+        git_sync(&work, &["config", "user.name", "Admin"]);
+        for (path, body) in [
+            ("server.yaml", "version: 1\n"),
+            ("inventory/nodes.yaml", "nodes: {}\n"),
+            ("nodes/a/policy.yaml", "version: 1\n"),
+            ("changes/old.md", "old entry\n"),
+            ("baseline/a/app.json", "{}\n"),
+        ] {
+            let p = work.join(path);
+            std::fs::create_dir_all(p.parent().unwrap()).unwrap();
+            std::fs::write(p, body).unwrap();
+        }
+        git_sync(&work, &["add", "-A"]);
+        git_sync(&work, &["commit", "-q", "-m", "layout"]);
+        git_sync(&work, &["push", "-q", "-u", "origin", "master"]);
+        (bare, GitRepo::new(&work))
+    }
+
+    fn tip_of(bare: &std::path::Path) -> String {
+        git_stdout(bare, &["rev-parse", "master"])
+    }
+
+    fn put(path: &str, blob: &str) -> StagedChange {
+        StagedChange::Put {
+            path: path.to_string(),
+            blob: blob.to_string(),
+        }
+    }
+
+    fn remove(path: &str) -> StagedChange {
+        StagedChange::Remove {
+            path: path.to_string(),
+        }
+    }
+
+    /// Land `changes` under `allow` in one attempt.
+    async fn land(repo: &GitRepo, allow: &[ToolArea], changes: Vec<StagedChange>) -> Result<()> {
+        let mut changes = Some(changes);
+        repo.land_tool_commit("master", allow, "m", 1, None, |_| {
+            Ok((changes.take().unwrap_or_default(), ()))
+        })
+        .await
+    }
+
+    /// The write was refused at `path` for `code`, and the remote did not move.
+    fn assert_refused(
+        result: Result<()>,
+        bare: &std::path::Path,
+        tip: &str,
+        path: &str,
+        code: &str,
+    ) {
+        match result {
+            Err(HlError::WriteRefused(r)) => {
+                assert_eq!(r.path, path, "{r}");
+                assert_eq!(r.reason.code(), code, "{r}");
+            }
+            other => panic!("expected write_refused at {path}, got {other:?}"),
+        }
+        assert_eq!(tip_of(bare), tip, "nothing may be pushed");
+    }
+
+    async fn blob(repo: &GitRepo, body: &str) -> String {
+        let scratch = tempfile::tempdir().unwrap();
+        let p = scratch.path().join("b");
+        std::fs::write(&p, body).unwrap();
+        repo.hash_object(&p).await.unwrap()
+    }
+
+    /// The object id of `path` in the origin's `master`.
+    fn object_at(bare: &std::path::Path, path: &str) -> String {
+        let oid = git_stdout(bare, &["rev-parse", &format!("master:{path}")]);
+        oid.trim_end_matches('\n').to_string()
+    }
+
+    #[tokio::test]
+    async fn the_guard_lands_files_inside_the_allowed_areas_only() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let b = blob(&repo, "new\n").await;
+
+        land(
+            &repo,
+            &ToolArea::ALL,
+            vec![put("changes/new.md", &b), put("baseline/a/new.json", &b)],
+        )
+        .await
+        .unwrap();
+        let files = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
+        assert!(files.contains("changes/new.md") && files.contains("baseline/a/new.json"));
+
+        // A changelog commit may not write the baseline area.
+        let tip = tip_of(&bare);
+        let r = land(
+            &repo,
+            &[ToolArea::Changelog],
+            vec![put("baseline/a/other.json", &b)],
+        )
+        .await;
+        assert_refused(r, &bare, &tip, "baseline/a/other.json", "outside_allowlist");
+    }
+
+    #[tokio::test]
+    async fn the_guard_refuses_a_config_edit() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let tip = tip_of(&bare);
+        let b = blob(&repo, "version: 2\n").await;
+        for path in [
+            "server.yaml",
+            "nodes/a/policy.yaml",
+            "inventory/nodes.yaml",
+            "new.md",
+        ] {
+            let r = land(
+                &repo,
+                &ToolArea::ALL,
+                vec![put("changes/fine.md", &b), put(path, &b)],
+            )
+            .await;
+            assert_refused(r, &bare, &tip, path, "outside_allowlist");
+        }
+    }
+
+    /// A rename is a deletion and an addition: out of an allowed area into
+    /// config is refused at the new path, from config into an allowed area
+    /// at the old one.
+    #[tokio::test]
+    async fn the_guard_refuses_a_rename_across_the_allowlist() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let tip = tip_of(&bare);
+        let old_md = object_at(&bare, "changes/old.md");
+        let r = land(
+            &repo,
+            &ToolArea::ALL,
+            vec![remove("changes/old.md"), put("nodes/a/old.md", &old_md)],
+        )
+        .await;
+        assert_refused(r, &bare, &tip, "nodes/a/old.md", "outside_allowlist");
+
+        let server = object_at(&bare, "server.yaml");
+        let r = land(
+            &repo,
+            &ToolArea::ALL,
+            vec![remove("server.yaml"), put("changes/server.yaml", &server)],
+        )
+        .await;
+        assert_refused(r, &bare, &tip, "server.yaml", "outside_allowlist");
+    }
+
+    #[tokio::test]
+    async fn the_guard_refuses_deleting_config_and_allows_deleting_its_own_files() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let tip = tip_of(&bare);
+        let r = land(&repo, &ToolArea::ALL, vec![remove("nodes/a/policy.yaml")]).await;
+        assert_refused(r, &bare, &tip, "nodes/a/policy.yaml", "outside_allowlist");
+
+        land(&repo, &ToolArea::ALL, vec![remove("changes/old.md")])
+            .await
+            .unwrap();
+        let files = git_stdout(&bare, &["ls-tree", "-r", "--name-only", "master"]);
+        assert!(!files.contains("changes/old.md") && files.contains("nodes/a/policy.yaml"));
+    }
+
+    /// A `..` path never reaches the index: the plumbing refuses it, and the
+    /// remote does not move.
+    #[tokio::test]
+    async fn a_dotdot_path_is_refused() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let tip = tip_of(&bare);
+        let b = blob(&repo, "x\n").await;
+        for path in ["changes/../server.yaml", "../escape.md", "changes/./a.md"] {
+            let r = land(&repo, &ToolArea::ALL, vec![put(path, &b)]).await;
+            assert!(r.is_err(), "{path}: {r:?}");
+            assert_eq!(tip_of(&bare), tip, "nothing may be pushed");
+        }
+    }
+
+    /// A symlink, even inside an allowed area, is not a regular file (an
+    /// index holding one, staged around [`StagedChange`], which cannot
+    /// express one); and a human-committed symlink standing in for an area
+    /// cannot be written through.
+    #[tokio::test]
+    async fn the_guard_refuses_a_symlink() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let target = blob(&repo, "../nodes/a/policy.yaml").await;
+        let scratch = tempfile::tempdir().unwrap();
+        let index = scratch.path().join("index");
+        repo.fetch("master").await.unwrap();
+        let tip = repo.rev_parse("origin/master").await.unwrap();
+        repo.read_tree_into(&index, &tip).await.unwrap();
+        let info = format!("120000,{target},changes/link");
+        let st = std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo.dir)
+            .args(["update-index", "--add", "--cacheinfo", &info])
+            .env("GIT_INDEX_FILE", &index)
+            .status()
+            .unwrap();
+        assert!(st.success());
+        match repo.commit_guarded(&index, &tip, "m", &ToolArea::ALL).await {
+            Err(HlError::WriteRefused(r)) => {
+                assert_eq!(r.path, "changes/link");
+                assert_eq!(r.reason.code(), "not_regular_file");
+            }
+            other => panic!("expected write_refused, got {other:?}"),
+        }
+
+        // The admin replaces `baseline/` with a symlink to `nodes`.
+        let work = &repo.dir;
+        git_sync(work, &["pull", "-q"]);
+        git_sync(work, &["rm", "-q", "-r", "baseline"]);
+        std::os::unix::fs::symlink("nodes", work.join("baseline")).unwrap();
+        git_sync(work, &["add", "baseline"]);
+        git_sync(work, &["commit", "-q", "-m", "baseline is nodes"]);
+        git_sync(work, &["push", "-q"]);
+        let tip = tip_of(&bare);
+        let b = blob(&repo, "{}\n").await;
+        let r = land(
+            &repo,
+            &ToolArea::ALL,
+            vec![put("baseline/a/policy.yaml", &b)],
+        )
+        .await;
+        assert!(
+            r.is_err(),
+            "a write through a symlinked area must fail: {r:?}"
+        );
+        assert_eq!(tip_of(&bare), tip, "nothing may be pushed");
+    }
+
+    /// The commit is built on the freshly fetched tip: a config commit the
+    /// admin pushed after this clone last pulled stays, as the parent.
+    #[tokio::test]
+    async fn a_tool_commit_is_rebased_onto_the_admins_work() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (bare, repo) = state_fixture(tmp.path());
+        let admin = tmp.path().join("admin");
+        git_sync(
+            tmp.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "admin"],
+        );
+        git_sync(&admin, &["config", "user.email", "admin@example.com"]);
+        git_sync(&admin, &["config", "user.name", "Admin"]);
+        std::fs::write(admin.join("server.yaml"), "version: 1\n# edited\n").unwrap();
+        git_sync(&admin, &["commit", "-q", "-am", "admin edit"]);
+        git_sync(&admin, &["push", "-q"]);
+        let admin_tip = tip_of(&bare);
+
+        let b = blob(&repo, "entry\n").await;
+        land(
+            &repo,
+            &[ToolArea::Changelog],
+            vec![put("changes/after.md", &b)],
+        )
+        .await
+        .unwrap();
+        assert_eq!(git_stdout(&bare, &["rev-parse", "master^"]), admin_tip);
+        assert_eq!(
+            git_stdout(&bare, &["show", "master:server.yaml"]),
+            "version: 1\n# edited\n"
+        );
+    }
+
+    /// One raw `diff-tree` record.
+    fn rec(src: &str, dst: &str, status: &str, path: &str) -> String {
+        let z = "0".repeat(40);
+        format!(":{src} {dst} {z} {z} {status}\0{path}\0")
+    }
+
+    #[test]
+    fn judge_diff_refuses_malformed_paths_and_entries() {
+        let all = &ToolArea::ALL;
+        let code = |raw: &str| judge_diff(raw, all).unwrap_err().reason.code();
+        assert!(judge_diff("", all).is_ok());
+        assert!(judge_diff(&rec("000000", "100644", "A", "changes/a.md"), all).is_ok());
+        assert!(judge_diff(&rec("100644", "000000", "D", "baseline/n/p.json"), all).is_ok());
+        for path in [
+            "changes/../server.yaml",
+            "changes/./a.md",
+            "changes//a.md",
+            "/changes/a.md",
+            "changes/.git/config",
+            "changes/.GIT/hooks/x",
+            ".git/config",
+        ] {
+            assert_eq!(
+                code(&rec("000000", "100644", "A", path)),
+                "malformed_path",
+                "{path}"
+            );
+        }
+        for path in [
+            "changes",
+            "changes-old/a.md",
+            "baselines/a",
+            "Changes/a.md",
+            "nodes/a/p",
+        ] {
+            assert_eq!(
+                code(&rec("000000", "100644", "A", path)),
+                "outside_allowlist",
+                "{path}"
+            );
+        }
+        for mode in ["120000", "160000", "100755", "040000"] {
+            assert_eq!(
+                code(&rec("000000", mode, "A", "changes/a")),
+                "not_regular_file"
+            );
+        }
+        assert_eq!(
+            code(&rec("100644", "120000", "T", "changes/a")),
+            "not_regular_file"
+        );
+        // A rename or copy record, or a truncated one, is not guessed at.
+        assert_eq!(
+            code(&rec("100644", "100644", "R100", "changes/a")),
+            "malformed_diff"
+        );
+        assert_eq!(code(":100644 100644 x y M\0"), "malformed_diff");
+        assert_eq!(code(":100644 M\0changes/a\0"), "malformed_diff");
+        // The first offending record is the error, after allowed ones.
+        let raw = rec("000000", "100644", "A", "changes/a.md")
+            + &rec("100644", "100644", "M", "server.yaml");
+        assert_eq!(judge_diff(&raw, all).unwrap_err().path, "server.yaml");
+    }
+
+    #[test]
+    fn tool_owned_is_strictly_inside_an_area() {
+        assert!(tool_owned("changes/a.md"));
+        assert!(tool_owned("baseline/n/p.json"));
+        assert!(!tool_owned("changes"));
+        assert!(!tool_owned("changes/"));
+        assert!(!tool_owned("server.yaml"));
+        assert!(!tool_owned("nodes/a/policy.yaml"));
+        assert!(!tool_owned("inventory/nodes.yaml"));
     }
 }

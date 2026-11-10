@@ -255,6 +255,12 @@ pub enum HlError {
     },
     #[error("git: {0}")]
     Git(String),
+    /// A tool commit the write guard refused before it was made
+    /// (`hlctrl_core::git::judge_diff`): it changed a path outside the
+    /// tool-owned directories of the state repo, or wrote something other than
+    /// a regular file. Nothing was pushed.
+    #[error("write_refused: {0}")]
+    WriteRefused(#[source] Box<crate::git::WriteRefused>),
     #[error("config: {0}")]
     Config(String),
     #[error("compose: {0}")]
@@ -950,6 +956,12 @@ fn body(e: &HlError) -> Value {
         HlError::Git(msg) => json!({
             "error": "git",
             "message": msg,
+        }),
+        HlError::WriteRefused(refused) => json!({
+            "error": "write_refused",
+            "path": refused.path,
+            "reason": refused.reason.code(),
+            "message": refused.to_string(),
         }),
         HlError::Config(msg) => json!({
             "error": "config",
