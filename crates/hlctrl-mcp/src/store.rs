@@ -68,6 +68,27 @@ const MIGRATIONS: &[&str] = &[
     // 3: the audit rows of each principal in id order, for the per-principal
     // row cap (`audit::prune_rows`; the expression is `audit::OWNER`'s).
     "CREATE INDEX audit_owner ON audit(coalesce(grant_id, principal_kind || ':' || principal), id);",
+    // 4: no compose allowance names an image (CLAUDE.md, "Image Tags: The
+    // Owner's Policy"). Each stored rule's `compose.image` is dropped, so the
+    // rule applies to its services whatever image they run; a `compose` left
+    // with nothing but `services` allowed nothing of its own and is dropped
+    // whole, as a spec may not hold an empty allowance.
+    r#"
+    UPDATE grants SET spec = json_set(spec, '$.allow', json((
+        SELECT json_group_array(json(
+            CASE
+                WHEN json_type(r.value, '$.compose.image') IS NULL THEN r.value
+                WHEN (SELECT count(*) FROM json_each(
+                        json_remove(r.value, '$.compose.image', '$.compose.services'),
+                        '$.compose')) = 0
+                    THEN json_remove(r.value, '$.compose')
+                ELSE json_remove(r.value, '$.compose.image')
+            END) ORDER BY r.key)
+        FROM json_each(grants.spec, '$.allow') AS r)))
+    WHERE EXISTS (
+        SELECT 1 FROM json_each(grants.spec, '$.allow') AS r
+        WHERE json_type(r.value, '$.compose.image') IS NOT NULL);
+    "#,
 ];
 
 /// The schema version this build migrates to.
@@ -336,7 +357,7 @@ mod tests {
         for t in ["audit", "grant_reports", "grants"] {
             assert!(names.iter().any(|n| n == t), "missing table {t}: {names:?}");
         }
-        assert_eq!(SCHEMA_VERSION, 3);
+        assert_eq!(SCHEMA_VERSION, 4);
     }
 
     /// A fresh store enforces the schema's constraints: foreign keys are on,
@@ -461,6 +482,57 @@ mod tests {
             .query_row("SELECT client_id FROM audit", [], |r| r.get(0))
             .unwrap();
         assert_eq!(client, None);
+    }
+
+    /// A version-3 database whose grants name a compose allowance `image`
+    /// loses the field on migration: a rule with other fields keeps them, one
+    /// left with nothing but `services` loses its `compose`, and every stored
+    /// spec then loads. A grant without one is left as it was, byte for byte.
+    #[test]
+    fn the_image_migration_drops_every_allowance_image() {
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for m in &MIGRATIONS[..3] {
+            tx.execute_batch(m).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 3).unwrap();
+        let target = r#"{"type":"project","node":"box4","project":"app"}"#;
+        let pinned = format!(
+            r#"{{"allow":[{{"ops":["compose.up"],"target":{target},"compose":{{"services":["web"],"networks":["net-a"],"image":"nginx:1"}}}},{{"ops":["compose.restart"],"target":{target}}},{{"ops":["compose.up"],"target":{target},"compose":{{"services":["db"],"image":"postgres"}}}}]}}"#
+        );
+        let plain = format!(
+            r#"{{"allow":[{{"ops":["compose.up"],"target":{target},"compose":{{"networks":["net-b"]}}}}]}}"#
+        );
+        for (id, spec) in [("pinned", &pinned), ("plain", &plain)] {
+            tx.execute(
+                "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by) \
+                 VALUES (?1, 'l', ?1, ?2, 0, 'op')",
+                rusqlite::params![id, spec],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        let spec = |id: &str| -> String {
+            conn.query_row("SELECT spec FROM grants WHERE id = ?1", [id], |r| r.get(0))
+                .unwrap()
+        };
+        let got: serde_json::Value = serde_json::from_str(&spec("pinned")).unwrap();
+        let target: serde_json::Value = serde_json::from_str(target).unwrap();
+        assert_eq!(
+            got,
+            serde_json::json!({"allow": [
+                {"ops": ["compose.up"], "target": target,
+                 "compose": {"services": ["web"], "networks": ["net-a"]}},
+                {"ops": ["compose.restart"], "target": target},
+                {"ops": ["compose.up"], "target": target},
+            ]})
+        );
+        assert_eq!(spec("plain"), plain);
+        for id in ["pinned", "plain"] {
+            serde_json::from_str::<crate::grants::GrantSpec>(&spec(id))
+                .unwrap_or_else(|e| panic!("{id}: {e}"));
+        }
     }
 
     async fn count_grants(store: &Store) -> i64 {
