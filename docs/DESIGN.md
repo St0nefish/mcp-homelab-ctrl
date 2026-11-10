@@ -1409,8 +1409,8 @@ controller decides:
     `baseline`) or the grant's allowance (the grant's fields merged with
     `server.yaml` `shared`, resolved by the server, §6.1) admits it
     (reported `allowance:<field>`); a refusal's violation carries the item.
-  - **The baseline ratchet.** The helper keeps each project's baseline on the
-    node (`/var/lib/hlctrl-priv/baseline/<project>.json`, root 0700, written
+  - **The baseline ceiling.** The helper keeps each project's baseline, the
+    ceiling the admin set for each service, on the node (`/var/lib/hlctrl-priv/baseline/<project>.json`, root 0700, written
     under the project's EX lock), because the CLI never goes through the
     server. An **admin** run grows it: `up`, `rebuild` and `compose.build`
     replace the record's items for the services the run deploys (the named
@@ -1420,10 +1420,14 @@ controller decides:
     `compose.oneshot` record nothing: the first two run the containers that
     exist and deploy no new content, and a one-shot's items are the owner's
     approval alone (the server adds only the items the owner approved, with
-    `compose.baseline_add`). A **tenant**'s run only shrinks it: it intersects
-    the record with its own render and writes the smaller set back, so a
-    tenant can drop an item, never add one or get a dropped one back. With no
-    record, a tenant's first run seeds one from the project's running
+    `compose.baseline_add`). A **tenant**'s run never changes it: it reads the
+    record against its own render, so a tenant can run with less (drop an
+    item) and put it back later up to the ceiling, never add one beyond it.
+    The admin changes it on purpose with `compose.baseline_set` (a service's
+    current rendered definition becomes its ceiling), `compose.baseline_add`
+    and `compose.baseline_remove` (`homelab_compose_baseline_set`, `_add`,
+    `_remove`; operator-only, asked once with the changes listed, each
+    reporting structured `BaselineChange`s). With no record, a tenant's first run seeds one from the project's running
     containers (what the owner set up by hand is the status quo), seeing only
     what containers show: no project item, no unknown key and no elevated item,
     since a container does not show the definition it was started from; an
@@ -1435,7 +1439,9 @@ controller decides:
     service's definition: it keeps it
     only while the definition, minus the image tag and digest, is the one
     recorded and the service builds no image, unless its allowance names the
-    item itself. The image's content is never checked: nothing is pulled,
+    item itself. Dropping the item and restoring it in the approved definition
+    passes; restoring it with another definition field changed is refused.
+    The image's content is never checked: nothing is pulled,
     inspected or compared to a digest, so a new image under the same tag
     keeps the item. An admin is not held to the definition pin at all.
     `compose.config` writes nothing, and

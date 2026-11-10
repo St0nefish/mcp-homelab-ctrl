@@ -283,6 +283,63 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "baseline-set",
+            target(
+                "homelab_compose_baseline_set",
+                "compose.baseline_set",
+                json!({"node": "box1", "project": "vpn", "service": "wg"}),
+                vec![
+                    Reason::AlwaysTool,
+                    Reason::BaselineChange {
+                        project: "vpn".into(),
+                        service: Some("wg".into()),
+                        removed: vec![hlctrl_priv::proto::docker_ops::BaselineItemView {
+                            item: Item::Cap {
+                                name: "SYS_ADMIN".into(),
+                            },
+                            elevated: true,
+                        }],
+                        repinned: true,
+                    },
+                    Reason::NewItems {
+                        items: vec![
+                            item(Some("wg"), Item::Privileged, true),
+                            item(
+                                Some("wg"),
+                                Item::Cap {
+                                    name: "NET_ADMIN".into(),
+                                },
+                                false,
+                            ),
+                        ],
+                        omitted: 0,
+                    },
+                ],
+            ),
+        ),
+        (
+            "baseline-remove",
+            target(
+                "homelab_compose_baseline_remove",
+                "compose.baseline_remove",
+                json!({"node": "box1", "project": "media", "service": "jellyfin"}),
+                vec![
+                    Reason::AlwaysTool,
+                    Reason::BaselineChange {
+                        project: "media".into(),
+                        service: Some("jellyfin".into()),
+                        removed: vec![hlctrl_priv::proto::docker_ops::BaselineItemView {
+                            item: Item::Device {
+                                name: "/dev/dri/renderD128".into(),
+                            },
+                            elevated: true,
+                        }],
+                        repinned: false,
+                    },
+                ],
+            ),
+        ),
+        (
             "project-route-add",
             target(
                 "homelab_project_route",

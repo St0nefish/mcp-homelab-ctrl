@@ -692,12 +692,13 @@ name, judged here.
 
 ### The baseline
 
-A project's **baseline** is what the owner set up outside the project's scope: the binds,
-networks, volumes, capabilities and other out-of-scope items each service has, and the
-project's network and volume definitions. The node helper keeps it per project and decides
-a tenant's runs with it.
+A project's **baseline** is the **ceiling** the owner set for each of its services: the
+binds, networks, volumes, capabilities, devices and other out-of-scope items each service
+may have, and the project's network and volume definitions. The node helper keeps it per
+project and decides a tenant's runs with it. A tenant works up to the ceiling and never
+beyond it.
 
-- **Admin:** every `up`, `rebuild` or build of a project records its baseline: what the
+- **Admin:** every `up`, `rebuild` or build of a project records the ceiling: what the
   run's compose files hand each service outside the project, and each service's current
   definition, after the check passes and before compose runs. A later admin run replaces
   it. A run naming `services` records only the services it deploys (those and what they
@@ -707,17 +708,31 @@ a tenant's runs with it.
   the user approved (a compose-file write or a run that added new items) is added to it
   as well, a profiled service the run did not start included. For you the baseline holds
   an item whatever the service's definition is now: the definition pin below protects
-  against a tenant, and your next run records the new definition.
+  against a tenant, and your next run records the new definition. You also change the
+  ceiling on purpose, each asked once with the items listed:
+  - `homelab_compose_baseline_set` (`hlctrl compose-baseline-set`): the service's current
+    rendered definition becomes its ceiling, replacing its entry, nothing run. Use it
+    after changing a service you already set up (an environment variable on a privileged
+    service, say) so tenants keep working with it.
+  - `homelab_compose_baseline_add` (`hlctrl compose-baseline-add`): one item joins the
+    ceiling.
+  - `homelab_compose_baseline_remove` (`hlctrl compose-baseline-remove`): one item
+    leaves it ("we don't need `allow-sudo` any more"); name it exactly as
+    `homelab_compose_baseline` reports it.
+  Each answers with `changes`: per service, what was `added` and `removed`, with the node,
+  the project and your `reason`. They are operator-only; a grant never has them.
 - **Tenant:**
   - **What the owner set up stays usable.** An item the baseline holds for a service is
     admitted with no allowance field (reported `baseline`), so editing an unrelated part
     of the project and running `up` again works.
-  - **A removed item cannot come back.** Each run keeps only what both the baseline and
-    the compose files still have: drop a bind, a network or a capability and run, and it
-    is gone for every later run of yours; a writable mount made read-only stays
-    read-only. Putting it back is refused like any new item, until the owner runs the
-    project again or grants the allowance field. A renamed service starts with nothing.
-    Never remove an item to "test" a change.
+  - **Less is fine, and it comes back.** Your runs never change the baseline. Drop a
+    bind, a network, a device, a capability or `privileged` and run, and the ceiling still
+    holds it: put it back in a later run, up to what the owner set (a writable mount you
+    made read-only may be made writable again), without asking. Nothing beyond the
+    ceiling is admitted: a new item, a path the owner never mounted or a service the
+    owner never set up is refused like any new item, until the owner adds it to the
+    ceiling or grants the allowance field. A renamed service starts with nothing: the
+    old name's entry stays in the baseline, unused, until the owner's next run.
   - **The owner's elevated services are held to their definition.** For an item that is root on the host or
     reaches it (`privileged`; a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
     `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
@@ -736,8 +751,11 @@ a tenant's runs with it.
     writable recursive bind), the baseline holds only while the service's definition is unchanged
     apart from its image's tag or digest: changing its `command`, `entrypoint`, `user`,
     `environment`, mounts, image repository or anything else, or building its image (or
-    running an image another service of the project builds), loses the item (refused as
-    `capability:privileged`, ...), and restoring the definition does not bring it back.
+    running an image another service of the project builds), is refused the item
+    (`capability:privileged`, ...) until the definition is the approved one again. The
+    ceiling still holds the item, so restoring the definition admits it again. You may
+    drop the item and put it back too, but only in the approved definition: restoring
+    `privileged` while `command` is still changed is refused.
     A new tag of the same repository is fine, and so is whatever content the tag names
     after the next `pull`: the image itself is never inspected, pulled or compared. Only an allowance
     field that names the item admits it then. Everything else is not held to it: a read-only
@@ -748,7 +766,8 @@ a tenant's runs with it.
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
     `:ro`.
   - **A project the owner never ran through the tools** starts from its running
-    containers: the first run of yours records the non-elevated items they show (mounts,
+    containers: the first run of yours that deploys (an `up` or `rebuild`; a one-shot,
+    `start` and `restart` record nothing) writes the non-elevated items they show (mounts,
     networks, capabilities, security options, logging, groups), but no elevated item (a
     container's `privileged`, host namespaces, devices and the rest of the list above are
     left out, because a container does not show the definition it was started from), not

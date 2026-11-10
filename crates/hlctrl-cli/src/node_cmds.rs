@@ -90,6 +90,7 @@ use hlctrl_core::resolver::OpRef;
 use hlctrl_core::resolver::op_cli::OpResolver;
 use hlctrl_core::resolver::transform::SecretTransform;
 use hlctrl_core::ssh::SshRunner;
+use hlctrl_priv::proto::types::ServiceName;
 
 use crate::{OutputFormat, emit};
 
@@ -478,6 +479,34 @@ pub struct FileAddrArgs {
     pub root: Option<String>,
 }
 
+/// Where a `compose-baseline-set|add|remove` change lands.
+#[derive(Debug, clap::Args)]
+pub struct BaselineScopeArgs {
+    /// The compose project, service or container name that locates the
+    /// project; also the compose service unless `--compose-service` says.
+    service: String,
+    /// The compose service whose entry changes (default: SERVICE); for an
+    /// item, leave out for a project item.
+    #[arg(long)]
+    compose_service: Option<String>,
+    /// Needed only when the service exists on more than one node.
+    #[arg(long)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[arg(long)]
+    reason: Option<String>,
+}
+
+/// [`BaselineScopeArgs`] and the item `compose-baseline-add|remove` takes.
+#[derive(Debug, clap::Args)]
+pub struct BaselineItemArgs {
+    #[command(flatten)]
+    scope: BaselineScopeArgs,
+    /// The item, as JSON exactly as `compose-baseline -o json` reports it.
+    #[arg(long)]
+    item: String,
+}
+
 /// The node-helper commands.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
@@ -745,6 +774,27 @@ pub enum NodeCmd {
         #[arg(long)]
         node: Option<String>,
     },
+
+    /// Make a compose service's current rendered definition its baseline
+    /// ceiling (`homelab_compose_baseline_set`): the service's entry is
+    /// replaced by the out-of-scope items the project's compose files render
+    /// for it now, and a service with an elevated item is pinned to today's
+    /// definition. Nothing is run. Prints what was added and removed.
+    #[command(name = "compose-baseline-set")]
+    ComposeBaselineSet(BaselineScopeArgs),
+
+    /// Add one item to a compose project's baseline ceiling
+    /// (`homelab_compose_baseline_add`). ITEM is JSON as
+    /// `hlctrl compose-baseline -o json` reports it, e.g.
+    /// '{"kind":"cap","name":"NET_RAW"}'.
+    #[command(name = "compose-baseline-add")]
+    ComposeBaselineAdd(BaselineItemArgs),
+
+    /// Drop one item from a compose project's baseline ceiling
+    /// (`homelab_compose_baseline_remove`). ITEM is JSON exactly as
+    /// `hlctrl compose-baseline -o json` reports it.
+    #[command(name = "compose-baseline-remove")]
+    ComposeBaselineRemove(BaselineItemArgs),
 
     /// List a service's docker secrets without their values
     /// (`homelab_secret_list`): name, kind (`env`, `file`, `private_key`,
@@ -1836,6 +1886,52 @@ pub async fn execute(
             body["node"] = json!(m.node);
             body["project"] = json!(m.project);
             Ok(body)
+        }
+
+        NodeCmd::ComposeBaselineSet(BaselineScopeArgs {
+            service,
+            compose_service,
+            node,
+            reason,
+        }) => {
+            let name = compose_service.as_deref().unwrap_or(&service);
+            let compose_service = ServiceName::parse(name).map_err(|e| HlError::InvalidInput {
+                message: format!("compose service {name:?}: {e}"),
+            })?;
+            baseline_change(
+                env,
+                &service,
+                node.as_deref(),
+                reason.as_deref(),
+                BaselineChangeCmd::Set(compose_service),
+            )
+            .await
+        }
+
+        NodeCmd::ComposeBaselineAdd(BaselineItemArgs { scope, item }) => {
+            let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
+            let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
+            baseline_change(
+                env,
+                &scope.service,
+                scope.node.as_deref(),
+                scope.reason.as_deref(),
+                BaselineChangeCmd::Add(svc, item),
+            )
+            .await
+        }
+
+        NodeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
+            let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
+            let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
+            baseline_change(
+                env,
+                &scope.service,
+                scope.node.as_deref(),
+                scope.reason.as_deref(),
+                BaselineChangeCmd::Remove(svc, item),
+            )
+            .await
         }
 
         NodeCmd::SecretList { service, node } => {
@@ -3321,6 +3417,124 @@ fn change_value(node: &str, subject: Value, change: &file_remove::Change) -> Val
     body
 }
 
+/// What a `compose-baseline-*` command changes.
+enum BaselineChangeCmd {
+    Set(ServiceName),
+    Add(Option<ServiceName>, hlctrl_priv::baseline::item::Item),
+    Remove(Option<ServiceName>, hlctrl_priv::baseline::item::Item),
+}
+
+/// The compose service an item is under, as the MCP tools read it
+/// ([`hlctrl_core::compose_baseline`]): none for a project item, else
+/// `compose_service` or the locator `service`.
+fn baseline_scope(
+    service: &str,
+    compose_service: Option<&str>,
+    item: &hlctrl_priv::baseline::item::Item,
+) -> std::result::Result<Option<ServiceName>, HlError> {
+    let name = if hlctrl_priv::baseline::item::is_project_item(item) {
+        compose_service
+    } else {
+        Some(compose_service.unwrap_or(service))
+    };
+    name.map(|n| {
+        ServiceName::parse(n).map_err(|e| HlError::InvalidInput {
+            message: format!("compose service {n:?}: {e}"),
+        })
+    })
+    .transpose()
+}
+
+/// `compose-baseline-set`, `-add` and `-remove`: locate the project, make the
+/// admin's change through the same `hlctrl_core::compose_baseline` functions
+/// as the MCP tools (the CLI asks nothing; the owner is at the terminal), and
+/// log it to the changelog when a reason was given. The body is the tool's:
+/// `node`, `project`, `created`, `changed` and `changes`.
+async fn baseline_change(
+    env: &Env<'_>,
+    service: &str,
+    node: Option<&str>,
+    reason: Option<&str>,
+    cmd: BaselineChangeCmd,
+) -> Result<Value> {
+    use hlctrl_core::compose_baseline::{self, ChangeTarget};
+    let m = resolve_target(
+        which_with(
+            env.runner.as_ref(),
+            env.inv,
+            env.cfg,
+            service,
+            node,
+            NameMatch::Fuzzy,
+        )
+        .await?
+        .matches,
+        node,
+    )?;
+    let project = node_ops::oneshot_project(&m)?;
+    let entry = env.inv.get(&m.node).ok_or_else(|| HlError::UnknownNode {
+        node: m.node.clone(),
+    })?;
+    let role = hlctrl_priv::proto::role::Role::Admin;
+    let t = ChangeTarget {
+        runner: env.runner.as_ref(),
+        node: &m.node,
+        host: &entry.ssh_host,
+        user: &env.cfg.deploy_user,
+        project: &project,
+        role: &role,
+        reason,
+    };
+    let (done, op, subject) = match cmd {
+        BaselineChangeCmd::Set(svc) => {
+            let subject = format!("{}/{}", m.project, svc.as_str());
+            (
+                compose_baseline::set(&t, &svc, false).await?,
+                "set",
+                subject,
+            )
+        }
+        BaselineChangeCmd::Add(svc, item) => {
+            let subject = svc.as_ref().map_or_else(
+                || m.project.clone(),
+                |s| format!("{}/{}", m.project, s.as_str()),
+            );
+            (
+                compose_baseline::add_item(&t, svc.as_ref(), item, false).await?,
+                "add",
+                subject,
+            )
+        }
+        BaselineChangeCmd::Remove(svc, item) => {
+            let subject = svc.as_ref().map_or_else(
+                || m.project.clone(),
+                |s| format!("{}/{}", m.project, s.as_str()),
+            );
+            (
+                compose_baseline::remove(&t, svc.as_ref(), item, false).await?,
+                "remove",
+                subject,
+            )
+        }
+    };
+    let mut body = serde_json::to_value(&done).unwrap_or_else(|_| json!({}));
+    body["changed"] = json!(!done.changes.is_empty());
+    if !done.changes.is_empty() {
+        body["changelog"] = env
+            .log(
+                ChangeRecord {
+                    area: "baseline",
+                    op,
+                    node: &m.node,
+                    subject: &subject,
+                },
+                reason,
+            )
+            .await;
+    }
+    Ok(body)
+}
+
 /// Proceed when `--yes` was given; otherwise ask `confirm` for `target`.
 fn confirmed(yes: bool, target: &str, confirm: &dyn Fn(&str) -> Result<()>) -> Result<()> {
     if yes { Ok(()) } else { confirm(target) }
@@ -3539,6 +3753,23 @@ mod tests {
                 "why",
             ],
             &["compose-baseline", "myapp", "--node", "box4"],
+            &["compose-baseline-set", "myapp", "--node", "box4"],
+            &[
+                "compose-baseline-add",
+                "myapp",
+                "--node",
+                "box4",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &[
+                "compose-baseline-remove",
+                "myapp",
+                "--node",
+                "box4",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
             &["secret-list", "myapp", "--node", "box4"],
             &[
                 "secret-check",
@@ -4546,6 +4777,145 @@ mod tests {
         let calls = h.calls_of(Method::ComposeBaseline);
         assert_eq!(calls.len(), 1);
         assert_eq!(calls[0].params["role"], "admin");
+    }
+
+    /// `compose-baseline-set`, `-add` and `-remove` locate the project, ask
+    /// the helper as the admin (no preview, no question: the owner is at the
+    /// terminal) and print the tool's body: node, project, `changed` and the
+    /// structured changes with the reason.
+    #[tokio::test]
+    async fn compose_baseline_set_add_and_remove_report_their_changes() {
+        use hlctrl_core::priv_client::proto::docker_ops::{
+            BaselineChange, BaselineItemView, ComposeLocate,
+        };
+        use hlctrl_priv::baseline::item::Item;
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.on::<ComposeLocate, _>(|_| Err(HelperError::new(ErrorKind::NotFound, "no project")));
+        h.with_baseline_set(vec![BaselineChange {
+            project: hlctrl_priv::proto::types::ProjectName::parse("myapp").unwrap(),
+            service: Some("web".into()),
+            added: vec![BaselineItemView {
+                item: Item::Privileged,
+                elevated: true,
+            }],
+            removed: vec![],
+            repinned: true,
+        }]);
+        h.with_baseline_add();
+        h.with_baseline_remove();
+
+        let out = run_cmd(
+            &h,
+            &["compose-baseline-set", "web", "--reason", "re-pin"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4", "{out}");
+        assert_eq!(out["project"], "myapp", "{out}");
+        assert_eq!(out["changed"], true, "{out}");
+        let c = &out["changes"][0];
+        assert_eq!(c["service"], "web");
+        assert_eq!(c["node"], "box4");
+        assert_eq!(c["reason"], "re-pin");
+        assert_eq!(c["added"][0]["elevated"], true);
+        let sent = h.calls_of(Method::ComposeBaselineSet);
+        assert_eq!(sent.len(), 1);
+        assert_eq!(sent[0].params["role"], "admin");
+        assert_eq!(sent[0].params["service"], "web");
+        assert_eq!(sent[0].params.get("dry_run"), None);
+
+        let out = run_cmd(
+            &h,
+            &[
+                "compose-baseline-add",
+                "web",
+                "--item",
+                r#"{"kind":"cap","name":"NET_RAW"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["changes"][0]["added"][0]["item"]["name"], "NET_RAW");
+        let sent = h.calls_of(Method::ComposeBaselineAdd);
+        assert_eq!(sent[0].params["items"][0]["service"], "web");
+
+        // A project item is under no service; `--compose-service` names one.
+        run_cmd(
+            &h,
+            &[
+                "compose-baseline-remove",
+                "web",
+                "--item",
+                r#"{"kind":"include","path":"/srv/x.yml"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        run_cmd(
+            &h,
+            &[
+                "compose-baseline-remove",
+                "web",
+                "--compose-service",
+                "db",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        let sent = h.calls_of(Method::ComposeBaselineRemove);
+        assert_eq!(sent[0].params.get("service"), None);
+        assert_eq!(sent[1].params["service"], "db");
+        assert_eq!(sent[1].params["role"], "admin");
+    }
+
+    /// A malformed item or service name is refused before the helper is
+    /// asked, as the MCP tools refuse it.
+    #[tokio::test]
+    async fn compose_baseline_changes_refuse_bad_input_before_the_helper() {
+        let h = FakeHelper::new();
+        h.on::<DockerPs, _>(|_| Ok(vec![myapp_row("myapp-web-1", "running")]));
+        h.with_baseline_add();
+        h.with_baseline_remove();
+        for item in [
+            r#"{"kind":"cap"}"#,
+            r#"{"kind":"cap","name":"X","rw":true}"#,
+            "not json",
+            r#""privileged""#,
+        ] {
+            for cmd in ["compose-baseline-add", "compose-baseline-remove"] {
+                let e = run_cmd(&h, &[cmd, "web", "--item", item], &never_asked)
+                    .await
+                    .unwrap_err();
+                assert!(
+                    matches!(hl(&e), HlError::InvalidInput { .. }),
+                    "{item}: {e:?}"
+                );
+            }
+        }
+        let e = run_cmd(
+            &h,
+            &[
+                "compose-baseline-add",
+                "web",
+                "--compose-service",
+                "bad name!",
+                "--item",
+                r#"{"kind":"privileged"}"#,
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+        assert!(h.calls_of(Method::ComposeBaselineAdd).is_empty());
+        assert!(h.calls_of(Method::ComposeBaselineRemove).is_empty());
     }
 
     #[tokio::test]

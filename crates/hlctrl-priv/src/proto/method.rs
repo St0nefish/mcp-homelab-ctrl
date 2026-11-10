@@ -133,6 +133,8 @@ methods! {
     ComposePs => "compose.ps",
     ComposeBaseline => "compose.baseline",
     ComposeBaselineAdd => "compose.baseline_add",
+    ComposeBaselineSet => "compose.baseline_set",
+    ComposeBaselineRemove => "compose.baseline_remove",
     ComposeDrift => "compose.drift",
     ComposeNetworks => "compose.networks",
     // §11.12
@@ -245,7 +247,9 @@ impl Method {
             | Method::ComposeRun
             | Method::ComposeBuild
             | Method::ComposeOneshot
-            | Method::ComposeBaselineAdd => true,
+            | Method::ComposeBaselineAdd
+            | Method::ComposeBaselineSet
+            | Method::ComposeBaselineRemove => true,
         }
     }
 
@@ -317,6 +321,8 @@ impl Method {
             | Method::ComposePs
             | Method::ComposeBaseline
             | Method::ComposeBaselineAdd
+            | Method::ComposeBaselineSet
+            | Method::ComposeBaselineRemove
             | Method::ComposeDrift
             | Method::SecretDirEnsure
             | Method::HostRefScan

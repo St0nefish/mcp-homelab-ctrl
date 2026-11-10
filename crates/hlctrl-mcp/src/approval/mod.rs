@@ -117,6 +117,9 @@ pub const HANDLER_GATED: &[&str] = &[
     "homelab_project_create",
     "homelab_project_teardown",
     "homelab_project_rename",
+    "homelab_compose_baseline_set",
+    "homelab_compose_baseline_add",
+    "homelab_compose_baseline_remove",
 ];
 
 /// Every tool's compiled-in mode: every tool flagged before the server
@@ -134,6 +137,9 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
         ("homelab_compose", Dynamic),
         ("homelab_compose_remove", Always),
         ("homelab_compose_baseline", Never),
+        ("homelab_compose_baseline_set", Always),
+        ("homelab_compose_baseline_add", Always),
+        ("homelab_compose_baseline_remove", Always),
         ("homelab_compose_standards", Never),
         ("homelab_file_read", Never),
         ("homelab_file_edit", Dynamic),
@@ -248,6 +254,17 @@ pub enum Reason {
         network: String,
         add: bool,
     },
+    /// `baseline_change`: the call changes the baseline (the ceiling a
+    /// tenant may work up to) of `service` of `project` (`None`: the
+    /// project's own items): it drops `removed` from it and/or moves the
+    /// service's definition pin (`repinned`). The items it adds are asked
+    /// with it as [`Reason::NewItems`].
+    BaselineChange {
+        project: String,
+        service: Option<String>,
+        removed: Vec<hlctrl_priv::proto::docker_ops::BaselineItemView>,
+        repinned: bool,
+    },
 }
 
 impl Reason {
@@ -265,6 +282,7 @@ impl Reason {
             Reason::DatasetProps { .. } => "dataset_props",
             Reason::LifecycleSteps { .. } => "lifecycle_steps",
             Reason::RpChange { .. } => "rp_change",
+            Reason::BaselineChange { .. } => "baseline_change",
         }
     }
 
@@ -296,6 +314,13 @@ impl Reason {
             Reason::RpChange { node, network, add } => {
                 json!({"kind": self.kind(), "node": node, "network": network, "add": add})
             }
+            Reason::BaselineChange {
+                project,
+                service,
+                removed,
+                repinned,
+            } => json!({"kind": self.kind(), "project": project, "service": service,
+                        "removed": removed, "repinned": repinned}),
         }
     }
 }
@@ -1451,6 +1476,94 @@ impl crate::HomelabServer {
         .await
     }
 
+    /// The approval of an admin's change to a project's baseline (the three
+    /// `homelab_compose_baseline_*` tools): `changes` are what a `dry_run` of
+    /// the helper op said it would do, so the prompt lists exactly the items
+    /// that would join the baseline (elevated ones marked) and those that
+    /// would leave it. Asked once, with the tool's `always` reason. A grant
+    /// is never asked (it cannot call these tools).
+    ///
+    /// What an approval covers is what its summary showed: the items it
+    /// cannot show in full are not approved, and a change that would add one
+    /// of them is refused (`approval_unavailable`, `too_many_items`) before
+    /// anything is written.
+    pub(crate) async fn approve_baseline_change(
+        &self,
+        principal: &Principal,
+        tool: &'static str,
+        op: &'static str,
+        node: &str,
+        changes: &[hlctrl_priv::proto::docker_ops::BaselineChange],
+    ) -> Result<(), HlError> {
+        use hlctrl_priv::proto::docker_ops::{ItemStatus, RenderItem};
+        if matches!(principal, Principal::Grant(_)) {
+            return Ok(());
+        }
+        if self.policy.current().approval().tool_mode(tool) == ToolMode::Never {
+            return Ok(());
+        }
+        let Some(first) = changes.first() else {
+            return Ok(());
+        };
+        let mut target = Map::new();
+        target.insert("node".to_string(), json!(node));
+        target.insert("project".to_string(), json!(first.project.as_str()));
+        if let [one] = changes
+            && let Some(service) = &one.service
+        {
+            target.insert("service".to_string(), json!(service));
+        }
+        let mut reasons = Vec::new();
+        let mut added: Vec<RenderItem> = Vec::new();
+        for c in changes {
+            added.extend(c.added.iter().map(|a| RenderItem {
+                service: c.service.clone(),
+                item: a.item.clone(),
+                elevated: a.elevated,
+                rule: "baseline".to_string(),
+                status: ItemStatus::New,
+            }));
+            if !c.removed.is_empty() || c.repinned {
+                reasons.push(Reason::BaselineChange {
+                    project: c.project.as_str().to_string(),
+                    service: c.service.clone(),
+                    removed: c.removed.clone(),
+                    repinned: c.repinned,
+                });
+            }
+        }
+        if !added.is_empty() {
+            reasons.push(Reason::NewItems {
+                items: added.clone(),
+                omitted: 0,
+            });
+        }
+        self.require_approval(
+            principal,
+            ApprovalRequest {
+                tool: tool.to_string(),
+                op: op.to_string(),
+                target_label: "Target",
+                target,
+                reasons,
+            },
+        )
+        .await?;
+        let shown = approved_items(added.clone()).len();
+        if shown != added.len() {
+            return Err(HlError::ApprovalUnavailable {
+                reason: "too_many_items",
+                message: format!(
+                    "this change adds {} baseline items and one approval could show only {shown}                      of them; nothing ran. Add the items in smaller steps with \
+                     homelab_compose_baseline_add, so each approval shows every item",
+                    added.len()
+                ),
+                config: None,
+            });
+        }
+        Ok(())
+    }
+
     /// An `expired` row for each held call the store swept.
     pub(crate) async fn audit_expired(
         &self,
@@ -1639,6 +1752,9 @@ mod tests {
             always,
             [
                 "homelab_compose_remove",
+                "homelab_compose_baseline_set",
+                "homelab_compose_baseline_add",
+                "homelab_compose_baseline_remove",
                 "homelab_file_remove",
                 "homelab_secret_set",
                 "homelab_dataset_destroy",

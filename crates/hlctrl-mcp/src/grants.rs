@@ -95,6 +95,10 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "project.teardown_preflight",
     "project.rename",
     "project.rename_preflight",
+    // The baseline is the ceiling a grant works up to; only the admin moves it.
+    "compose.baseline_set",
+    "compose.baseline_add",
+    "compose.baseline_remove",
 ];
 const UNGRANTABLE_CATEGORIES: &[&str] = &["grant", "sandbox", "audit", "approval"];
 

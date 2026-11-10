@@ -47,7 +47,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 | Tier | Tools |
 | --- | --- |
 | base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -257,7 +257,7 @@ and disagree resolve to `required`.
     operator's dry run reads the baseline without the tenant's definition
     pin, so an env var or a build on a service with an established elevated
     item asks nothing either); the response's `baseline` says what that did (`{"added": n, "created":
-    bool}`, or `{"error": <envelope>}`: the call itself succeeded and is not
+    bool, "changes": [...]}`, or `{"error": <envelope>}`: the call itself succeeded and is not
     failed by it). It is absent when nothing was asked. Declined or
     cancelled, nothing runs (`approval_declined`); a dry run that cannot
     render is the call's error (`validation_failed`). A write renders its
@@ -3956,10 +3956,11 @@ digest.
   records in the baseline the items of the services it deploys; the approved
   items are then added on top (`compose.baseline_add`, which also covers a
   profiled service the run did not enable), and the success body carries
-  `baseline` (`{"added", "created"}` or `{"error"}`) when something was
-  asked. `stop`, `kill` and `pull` render nothing. A tenant's run is judged
-  by the helper alone and never grows the baseline: it narrows it to what
-  the current render still holds.
+  `baseline` (`{"added", "created", "changes"}` or `{"error"}`; `changes` are
+  the structured changes `homelab_compose_baseline_set` returns) when
+  something was asked. `stop`, `kill` and `pull` render nothing. A tenant's
+  run is judged by the helper alone and never changes the baseline: it reads
+  it as the ceiling it may work up to (`homelab_compose_baseline`).
 - **Compose standards.** While the standards are on, `up` and `rebuild`
   dry-run the project for the caller's role first (§Conventions, *Compose
   standards*; an operator's content approval reuses that render): a grant
@@ -4063,10 +4064,21 @@ digest.
 
 ### `homelab_compose_baseline`
 
-Reads a compose project's baseline: the out-of-scope items the owner
-established, which a tenant may keep and which an operator is not asked about
-again (§Conventions, *Content approval*). Never writes.
+Reads a compose project's baseline: the **ceiling** the owner set for each
+service, the out-of-scope items (binds, networks, capabilities, devices, ...)
+a tenant may work up to and an operator is not asked about again
+(§Conventions, *Content approval*). Never writes.
 
+- **The ceiling.** A tenant's run reads it and never changes it: a tenant may
+  run with less than the ceiling (drop a bind, a capability, a device,
+  `privileged`) and put the item back in a later run without asking, and is
+  refused anything beyond it. An elevated item is admitted only while the
+  service's definition is the one recorded with it (see `definition_digest`),
+  so restoring it in the approved definition passes, and restoring it while
+  another definition field is changed is refused until that field is back.
+  Only an operator changes the ceiling: an `up` or `rebuild` records what it
+  deploys, an approval adds the approved items, and
+  `homelab_compose_baseline_set`, `_add` and `_remove` change it on purpose.
 - Arguments: `service` (a project, service or container name, resolved as for
   `homelab_secret_list`), `node?`.
 - The node's helper answers `compose.baseline` for the caller's role: the
@@ -4075,8 +4087,8 @@ again (§Conventions, *Content approval*). Never writes.
 - **Returns:** `{ "node", "project", "exists", "origin", "updated"?,
   "project_items", "services" }`. `exists: false` is a preview: no record yet,
   and the view is what seeding it from the project's running containers would
-  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`,
-  `seed` or `tenant_narrow`; `updated` is RFC 3339 UTC, absent for a preview.
+  record (no elevated item, so no definition digest; no project items). `origin` is `admin_run`
+  (an operator wrote it) or `seed`; `updated` is RFC 3339 UTC, absent for a preview.
   `project_items` are the project-level items (network and volume
   definitions, top-level keys, include and extends files); `services` maps
   each compose service to `{ "definition_digest"?, "built", "items": [{ "item",
@@ -4085,7 +4097,8 @@ again (§Conventions, *Content approval*). Never writes.
   reaches the host (a bind outside the node's roots included), and
   `definition_digest` present when the service holds an elevated item (it
   stays the tenant's only while the definition keeps that digest and the
-  service runs a registry image; an admin is not held to it).
+  service runs a registry image; an admin is not held to it). The `item` objects
+  are the names `homelab_compose_baseline_add` and `_remove` take.
 - **Secret scrub.** Every text the items carry (an unjudged key's value, a
   definition's options, a bind source) is scrubbed by the helper with the
   project's set, as `homelab_compose`'s output is; an unjudged key's value is
@@ -4097,13 +4110,75 @@ again (§Conventions, *Content approval*). Never writes.
 - Tier: base, read. Mode `never` (no approval). Op `compose.baseline`,
   grantable on a `project`, `root` or `node` target. Policy key
   `compose.baseline`, no reason required.
-- There is no tool that adds to a baseline: an operator grows it by running
-  the project or approving a change, and an item meant for a tenant belongs
-  in its grant's allowance.
 - **CLI.** `hlctrl compose-baseline <SERVICE> [--node <name>] [-o json]`, over
   the same `hlctrl_core::compose_baseline::baseline`, for the admin. The table
   prints the record's state, then the project items and each service's items
   (`elevated` marked), escaped for the terminal; `-o json` is the tool's body.
+
+### `homelab_compose_baseline_set`, `_add`, `_remove`
+
+An operator's own changes to a project's baseline (the ceiling of
+`homelab_compose_baseline`). Operators only: the ops are not grantable, a grant
+neither sees the tools nor can be given them (`forbidden_by_grant`), and the
+helper refuses a tenant role (`denied`, rule `admin_only`).
+
+- **`homelab_compose_baseline_set`**: the service's current rendered
+  definition becomes its ceiling, replacing its entry. The project is rendered
+  with every profile enabled and judged for the admin (the floor refuses what
+  no caller may run); the service's entry becomes the out-of-scope items that
+  render holds for it, with the definition digest when one is elevated, so a
+  tenant keeps an elevated item only while the service keeps today's
+  definition. Use it after changing a service the owner set up. Nothing is run.
+  Other services' entries and the project items stay.
+- **`homelab_compose_baseline_add`**: one item joins the ceiling.
+- **`homelab_compose_baseline_remove`**: one item leaves it, "we don't need
+  `allow-sudo` any more". The item must be exactly one the record holds
+  (`not_found` otherwise, also when the project has no record); nothing is
+  rendered or seeded. An entry left with no item is removed; one left with no
+  elevated item loses its definition digest.
+- Arguments: `service` (the project, service or container name that locates
+  the project, as for `homelab_compose_baseline`), `compose_service?` (the
+  compose service whose entry changes; default `service`; leave out for a
+  project item), `item` (`add` and `remove`: the item object exactly as
+  `homelab_compose_baseline` reports it, e.g. `{"kind": "cap", "name":
+  "SYS_ADMIN"}`; a member its kind does not take is `invalid_input`, not
+  dropped; a project item takes no `compose_service`), `node?`, `reason?`.
+- **Flow.** The helper op is first asked with `dry_run` for the changes it
+  would make. A change that would change nothing answers `changed: false` and
+  asks nothing. Otherwise the operator is asked **once**, and the summary
+  lists the items that would join the baseline (grouped per service, elevated
+  ones marked) and those that would leave it (and that the definition pin
+  moves); a change that adds more items than one summary shows is refused
+  before anything is written (`approval_unavailable`, `too_many_items`: add
+  them in smaller steps). Declined or cancelled, nothing is written
+  (`approval_declined`). Approved, the op runs and its changes are returned.
+  A changelog entry (area `baseline`, op `set`, `add` or `remove`, subject
+  `<project>/<service>`) is written when `reason` is given.
+- **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
+  "project", "service"?, "added": [{ "item", "elevated" }], "removed": [{
+  "item", "elevated" }], "repinned"?, "reason"? }], "changelog"? }`. One
+  change per scope that differs: each service, and the project's own items
+  (`service` absent). `repinned` is true when the service's recorded
+  definition digest changed. `created` is true when the project had no
+  readable record: it was seeded from the running containers (no elevated
+  item) first. The changes are the data a history of the baseline is kept
+  from.
+- **Errors:** `not_found` (a project or service the node does not define; an
+  item the record does not hold), `validation_failed` (a project that does
+  not render, `set` and `add`), `schema` (an item that does not fit its
+  scope), `invalid_input` (a malformed item or service name), the approval's
+  errors, `locked`.
+- Tier: write, mode `always` (handler-gated: the tool asks once, from its
+  handler, with the changes in the summary). Ops `compose.baseline_set`,
+  `compose.baseline_add`, `compose.baseline_remove`, target `project`, not
+  grantable. The helper takes the project's EX lock.
+- **CLI.** `hlctrl compose-baseline-set <SERVICE> [--compose-service <name>]
+  [--node <name>] [--reason <text>]`, `hlctrl compose-baseline-add <SERVICE>
+  --item '<json>' [--compose-service <name>] [--node <name>] [--reason
+  <text>]` and `hlctrl compose-baseline-remove` (same arguments), over the same
+  `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
+  admin. The CLI asks nothing (the owner is at the terminal), makes the change
+  without the preview, and prints the tool's body (`-o json`) or a table.
 
 ### `homelab_compose_standards`
 
@@ -7325,6 +7400,9 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose` | `compose.up`, `compose.start`, `compose.stop`, `compose.restart`, `compose.pull`, `compose.rebuild`, `compose.kill` | project (also container, when `services` are named) | yes |
 | `homelab_compose_remove` | `compose.down`, `compose.rm`, `compose.rmi` | project | yes |
 | `homelab_compose_baseline` | `compose.baseline` | project | yes |
+| `homelab_compose_baseline_set` | `compose.baseline_set` | project | **no** (operators) |
+| `homelab_compose_baseline_add` | `compose.baseline_add` | project | **no** (operators) |
+| `homelab_compose_baseline_remove` | `compose.baseline_remove` | project | **no** (operators) |
 | `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |

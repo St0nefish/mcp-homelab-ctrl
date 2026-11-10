@@ -131,6 +131,13 @@ pub(crate) struct Authorized<T> {
     caller: CallerRole,
 }
 
+impl Authorized<Project> {
+    /// The project this witness authorizes an action on.
+    pub(crate) fn project(&self) -> &hlctrl_core::types::ServiceMatch {
+        &self.subject.0
+    }
+}
+
 impl<T> Authorized<T> {
     /// The op this witness authorizes.
     pub(crate) fn op(&self) -> &'static str {

@@ -77,6 +77,7 @@ mod admin;
 mod approval;
 mod audit;
 mod authz;
+mod baseline_change;
 mod descriptions;
 mod fleet;
 mod grant_report;
@@ -1165,6 +1166,48 @@ struct ComposeBaselineParams {
     /// Needed only when the service exists on more than one node (optional).
     #[serde(default)]
     node: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineSetParams {
+    /// The compose project, service or container name that locates the
+    /// project, as for homelab_compose_baseline. Also the compose service
+    /// whose ceiling is set, unless `compose_service` names it.
+    service: String,
+    /// The compose service of the project whose ceiling is set (default:
+    /// `service`).
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ComposeBaselineItemParams {
+    /// The compose project, service or container name that locates the
+    /// project, as for homelab_compose_baseline. Also the compose service
+    /// the item is under, unless `compose_service` names it.
+    service: String,
+    /// The compose service whose entry holds the item (default: `service`);
+    /// leave it out for a project item (a network or volume definition, an
+    /// include, a top-level key).
+    #[serde(default)]
+    compose_service: Option<String>,
+    /// The item exactly as homelab_compose_baseline reports it under
+    /// `items[].item` or `project_items[]`: an object with a `kind` and that
+    /// kind's fields, e.g. `{"kind": "cap", "name": "SYS_ADMIN"}` or
+    /// `{"kind": "bind", "source": "/srv/media", "rw": false}`.
+    item: serde_json::Value,
+    /// Needed only when the service exists on more than one node (optional).
+    #[serde(default)]
+    node: Option<String>,
+    /// Why; recorded in the changelog.
+    #[serde(default)]
+    reason: Option<String>,
 }
 
 /// Add or remove a reverse-proxy network.
@@ -5680,6 +5723,125 @@ impl HomelabServer {
             body["node"] = json!(node);
             body["project"] = json!(name);
             Ok::<_, HlError>(body)
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_set",
+        description = "Make a compose service's current rendered definition its ceiling: \
+                       the baseline entry of that service is replaced by the out-of-scope \
+                       items (binds, networks, capabilities, devices, ...) the project's \
+                       compose files render for it now, and a service with an elevated \
+                       item is pinned to today's definition. Use it after changing a \
+                       service the owner already set up, so tenants keep working with it. \
+                       The baseline is the ceiling a tenant works up to: a tenant may run \
+                       with less and put items back, never more. `service` locates the \
+                       project (as for homelab_compose_baseline) and, unless \
+                       `compose_service` says otherwise, is the compose service. Nothing \
+                       is run and no container touched. Asks the owner once, listing the \
+                       items that join the baseline (elevated ones marked) and those that \
+                       leave it; a call that would change nothing answers `changed: false` \
+                       and asks nothing. Returns `changes`: one per service with `node`, \
+                       `project`, `service`, `added`, `removed`, `repinned` and your \
+                       `reason`. Operators only; never grantable."
+    )]
+    async fn homelab_compose_baseline_set(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineSetParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_set";
+        let result = async {
+            let name = p.compose_service.as_deref().unwrap_or(&p.service);
+            let service = hlctrl_priv::proto::types::ServiceName::parse(name).map_err(|e| {
+                HlError::InvalidInput {
+                    message: format!("compose_service {name:?}: {e}"),
+                }
+            })?;
+            self.baseline_change(
+                "homelab_compose_baseline_set",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Set { service },
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_add",
+        description = "Add one item to a compose project's baseline, the ceiling a tenant \
+                       works up to: a tenant is then admitted that item for the service \
+                       (an elevated one only while the service keeps today's definition). \
+                       `item` is written as homelab_compose_baseline reports it, e.g. \
+                       `{\"kind\": \"cap\", \"name\": \"NET_RAW\"}`; a project item (network \
+                       or volume definition, include, top-level key) takes no \
+                       `compose_service`. Asks the owner once with the item listed \
+                       (elevated marked); an item the baseline already holds answers \
+                       `changed: false` and asks nothing. Returns `changes` as \
+                       homelab_compose_baseline_set does. Operators only; never grantable."
+    )]
+    async fn homelab_compose_baseline_add(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineItemParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_add";
+        let result = async {
+            let (service, item) =
+                baseline_change::parse_scope(&p.service, p.compose_service.as_deref(), &p.item)?;
+            self.baseline_change(
+                "homelab_compose_baseline_add",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Add { service, item },
+            )
+            .await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_compose_baseline_remove",
+        description = "Drop one item from a compose project's baseline, the ceiling a tenant \
+                       works up to: a tenant is admitted it no more, and cannot put it back \
+                       (an admin adds it again with homelab_compose_baseline_add). `item` \
+                       is written exactly as homelab_compose_baseline reports it; an item \
+                       the baseline does not hold for that service is `not_found`. Nothing \
+                       is run. Asks the owner once with the item listed (elevated marked). \
+                       Returns `changes` as homelab_compose_baseline_set does. Operators \
+                       only; never grantable."
+    )]
+    async fn homelab_compose_baseline_remove(
+        &self,
+        Parameters(p): Parameters<ComposeBaselineItemParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "compose.baseline_remove";
+        let result = async {
+            let (service, item) =
+                baseline_change::parse_scope(&p.service, p.compose_service.as_deref(), &p.item)?;
+            self.baseline_change(
+                "homelab_compose_baseline_remove",
+                OP,
+                baseline_change::Call {
+                    locator: &p.service,
+                    node: p.node.as_deref(),
+                    reason: p.reason.as_deref(),
+                },
+                baseline_change::Change::Remove { service, item },
+            )
+            .await
         }
         .await;
         reply(result)
@@ -19502,6 +19664,7 @@ nodes:
                 Ok(BaselineAddResult {
                     created: false,
                     added: n,
+                    changes: Vec::new(),
                 })
             });
             added
@@ -19579,7 +19742,10 @@ nodes:
                     "{}",
                     asked[0]
                 );
-                assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
+                assert_eq!(
+                    out.0["baseline"],
+                    json!({"added": 1, "created": false, "changes": []})
+                );
                 assert_eq!(
                     *added.lock().unwrap(),
                     [json!({"service": "web", "item": {"kind": "network", "name": "net-ext"}})]
@@ -19690,7 +19856,10 @@ nodes:
             assert_eq!(asked.len(), 1, "{asked:?}");
             assert!(asked[0].contains("net-ext"), "{}", asked[0]);
             assert!(asked[0].contains("  service web:\n"), "{}", asked[0]);
-            assert_eq!(out.0["baseline"], json!({"added": 1, "created": false}));
+            assert_eq!(
+                out.0["baseline"],
+                json!({"added": 1, "created": false, "changes": []})
+            );
             assert_eq!(
                 *added.lock().unwrap(),
                 [json!({"service": "web", "item": {"kind": "network", "name": "net-ext"}})]
@@ -30641,6 +30810,7 @@ nodes:
     /// only revisions with an `initialize` handshake, so a 2026-07-28 client's
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
+    mod baseline_edge;
     mod lifecycle_edge;
 
     mod protocol_pin {

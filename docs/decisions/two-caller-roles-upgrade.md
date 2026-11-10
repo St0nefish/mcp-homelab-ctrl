@@ -38,8 +38,10 @@
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 7.** The new controller speaks helper protocol 7 (0.3.32 speaks 4; the
-  unreleased 1.0.0 work spoke 6, and the image-pin removal took fields off the wire).
+- **Helper protocol 8.** The new controller speaks helper protocol 8 (0.3.32 speaks 4; the
+  unreleased 1.0.0 work spoke 6 and 7, the image-pin removal took fields off the wire, and the
+  baseline ceiling removed the `tenant_narrow` origin and added the `compose.baseline_set` and
+  `compose.baseline_remove` ops).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
@@ -595,7 +597,7 @@ network is refused it; operator sessions are unaffected.
       A rule's `secret_mounts` widens only that rule's own `binds`. Check the grants listed
       in 1.7 for a backup-style bind whose `secret_mounts` sits on a different rule from the
       `binds` entry: put both on one rule, or the mount is refused (`floor:secret_dir`,
-      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 7: every node's
+      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 8: every node's
       helper is updated with the release (`hlctrl privileges --update`).
 - [ ] No grant allowance names `image`: an allowance applies to its services whatever
       image they run. A spec or patch that still names it is refused `malformed_spec`
@@ -631,7 +633,15 @@ run or an approved change.
       example) also needs an admin `up` before a grant runs it, or the grant's
       `network_drivers` allowance.
 - [ ] Check each with `homelab_compose_baseline {service}` (`hlctrl compose-baseline
-      <service>`): a recorded record, the elevated items marked.
+      <service>`): a recorded record, the elevated items marked. The baseline is the
+      ceiling a grant works up to, so a service the owner changed since its last `up`
+      (an environment variable on a privileged service) loses its elevated items for the
+      grant until the owner records it again: `homelab_compose_baseline_set {service}`
+      (`hlctrl compose-baseline-set <service>`) makes the current rendered definition the
+      ceiling without a run; `_add` and `_remove` (`hlctrl compose-baseline-add|remove
+      <service> --item '<json>'`) change one item. A record an earlier build wrote with
+      origin `tenant_narrow` is unreadable to this helper (`baseline_unreadable`): an admin
+      `up` or `baseline_set` rewrites it.
 
 ### 3.7 Verify per role
 
@@ -684,6 +694,13 @@ Both:
   broken `network_mode: service:` chain, the path floor, `helper_integrity`). The file
   tools take an absolute path on a node (`--path /… --node` on the CLI), and a change
   outside the roots asks.
+- Tenant: the baseline is a ceiling, not a status quo that only shrinks. A tenant's run
+  (`up`, `start`, `restart`, a one-shot) never changes the record: it may drop a bind, a
+  device, a capability or `privileged` and put it back in a later run, up to what the owner
+  set, without asking (a read-only mount may be made writable again). An elevated item
+  still needs the approved definition: restoring it while another definition field is
+  changed is refused until the field is back. Nothing beyond the ceiling is admitted. The
+  owner's tools to change it: `homelab_compose_baseline_set`, `_add`, `_remove`.
 - Tenant: the 0.4.0 compose refusals (`unjudged_key`, `floor:foreign_secret`,
   `writable_contains_mount`, `stale_container` on start/restart, non-registry
   `build.cache_from`/`cache_to`) now apply to grants only, and the baseline and allowance
@@ -733,7 +750,8 @@ Both:
   `approval_mismatch` with the stored text and the call stays held for two such
   answers. The summary of a `homelab_file_write` lists an owner, group or mode change
   passed with the write as a `chown <owner>:<group>` / `chmod <mode>` line in its detail.
-- New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`.
+- New: `homelab_approve` (in `approve_tool` sessions), `homelab_compose_baseline`,
+  `homelab_compose_baseline_set`, `_add` and `_remove` (operator-only).
 - Server: `HOMELAB_MCP_AUDIT_MAX_ROWS` caps rows per principal; `HOMELAB_MCP_ALLOWED_HOSTS`
   optionally restricts the `Host` header; MCP request bodies over 16 MiB are answered 413.
 - CI runner isolation (the runners hand the host's Docker socket to every job) is tracked
@@ -805,7 +823,7 @@ write them.
 
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 7
+- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 8
   helper refuse each other's ops, as the new server and an old helper do.
 - **The state database** is at schema 4 once the new server opened it; 0.3.32 aborts on
   it. Restore the 1.2 backup (grants and audit rows made since are lost).

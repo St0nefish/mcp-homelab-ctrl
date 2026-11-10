@@ -245,9 +245,9 @@ wrong peer uid, and what the `hlctrl` key cannot do over SSH). The node policy h
 no compose content rules, so each tenant case carries its allowance in the request's
 `role`, and the admin cases need no policy entry. Each refusal is checked against the
 guest afterwards. `helper_baseline.rs` runs the baseline
-ratchet on the `ratchet` fixture: an admin run records it, a tenant keeps and narrows it,
-a changed definition loses a privileged item, and a project with no record is seeded from
-a container started over ssh. `hlctrl privileges --check` is in
+ceiling on the `ratchet` fixture: an admin run records it, a tenant keeps it and may drop
+an item and put it back, a changed definition loses a privileged item until it is
+restored, and a project with no record is seeded from a container started over ssh. `hlctrl privileges --check` is in
 the cli suite (`crates/hlctrl-cli/tests/integration/privileges.rs`).
 
 ### Step 5 — Tear down

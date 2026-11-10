@@ -239,7 +239,7 @@ project privshot 'services:
     privileged: true
 '
 
-# The baseline ratchet (helper_baseline_ratchet): a privileged service binding /etc
+# The baseline ceiling (helper_baseline_ceiling): a privileged service binding /etc
 # read-only. The test rewrites its compose file and restores it.
 project ratchet 'services:
   app:
