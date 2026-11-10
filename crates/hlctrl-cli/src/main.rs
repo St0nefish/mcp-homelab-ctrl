@@ -4377,6 +4377,33 @@ mod tests {
         }
     }
 
+    /// Building and parsing the command tree takes about 1 MiB of stack in a
+    /// debug build: clap's derive makes one function per enum whose frame grows
+    /// with its variants and arguments. Every test thread has 2 MiB, so this
+    /// holds the tree to 1.5 MiB. An overflow aborts the test binary, so a
+    /// failure here means "split the enum that grew", never "raise the stack".
+    #[test]
+    fn parsing_the_command_tree_fits_a_small_stack() {
+        use clap::{CommandFactory, FromArgMatches};
+        std::thread::Builder::new()
+            .stack_size(1536 * 1024)
+            .spawn(|| {
+                for args in [
+                    vec!["hlctrl", "compose", "pull", "myapp"],
+                    vec!["hlctrl", "file-remove", "--path", "x", "myapp"],
+                    vec!["hlctrl", "lock-status", "n"],
+                ] {
+                    let matches = Cli::command()
+                        .try_get_matches_from(args)
+                        .expect("the command tree builds and matches");
+                    Cli::from_arg_matches(&matches).expect("converts");
+                }
+            })
+            .expect("spawn")
+            .join()
+            .expect("no panic");
+    }
+
     #[test]
     fn compose_accepts_reason() {
         let cli =

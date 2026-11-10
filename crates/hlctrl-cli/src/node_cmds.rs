@@ -507,9 +507,40 @@ pub struct BaselineItemArgs {
     item: String,
 }
 
-/// The node-helper commands.
+/// The node-helper commands. Four groups, flattened into one command set:
+/// clap builds each enum's subcommands in one function whose debug-build
+/// frame grows with the variant count, so one enum of all of them would
+/// need more stack than a 2 MiB test thread has.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
+    /// The files, directories, sanoid configuration and compose baseline.
+    #[command(flatten)]
+    Files(FilesCmd),
+
+    /// File removal and rename, directories and the compose baseline.
+    #[command(flatten)]
+    FileTree(FileTreeCmd),
+
+    /// The docker secrets.
+    #[command(flatten)]
+    Secrets(SecretsCmd),
+
+    /// Snapshots and datasets.
+    #[command(flatten)]
+    Storage(StorageCmd),
+
+    /// Datasets.
+    #[command(flatten)]
+    Datasets(DatasetCmd),
+
+    /// Containers, compose one-shots, infra issues and locks.
+    #[command(flatten)]
+    Runtime(RuntimeCmd),
+}
+
+/// The sanoid and file write commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum FilesCmd {
     /// The node's sanoid configuration: `get`, `set` and `remove`.
     #[command(subcommand)]
     Sanoid(SanoidCmd),
@@ -644,7 +675,11 @@ pub enum NodeCmd {
         #[arg(long)]
         no_changelog: bool,
     },
+}
 
+/// The file removal, rename, directory and compose-baseline commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum FileTreeCmd {
     /// Remove a regular file under a service's directory. IRREVERSIBLE except
     /// through the pre-removal snapshot it prints.
     ///
@@ -795,14 +830,18 @@ pub enum NodeCmd {
     /// `hlctrl compose-baseline -o json` reports it.
     #[command(name = "compose-baseline-remove")]
     ComposeBaselineRemove(BaselineItemArgs),
+}
 
+/// The docker-secret commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum SecretsCmd {
     /// List a service's docker secrets without their values
     /// (`homelab_secret_list`): name, kind (`env`, `file`, `private_key`,
     /// `other`), size, mtime, owner, group, mode and value length, and the
     /// keys an env file assigns with each value's length. Never content,
     /// never a hash.
     #[command(name = "secret-list")]
-    SecretList {
+    List {
         /// Service name.
         service: String,
         /// Limit to a single node.
@@ -820,7 +859,7 @@ pub enum NodeCmd {
     /// `secret-set` would, so a passing check means that set will not fail
     /// on the value. Touches no node.
     #[command(name = "secret-check")]
-    SecretCheck {
+    Check {
         /// The 1Password reference, `op://vault/item/field`.
         #[arg(long)]
         op_ref: String,
@@ -841,7 +880,7 @@ pub enum NodeCmd {
     /// printed, logged or recorded. With `--key`, sets that one key of the env
     /// file `--name` (ending `.env`). An existing secret is replaced.
     #[command(name = "secret-set")]
-    SecretSet {
+    Set {
         /// Service name.
         service: String,
         /// Limit to a single node.
@@ -888,7 +927,7 @@ pub enum NodeCmd {
     /// logged or recorded, and never leaves the node. An existing secret or
     /// key is refused unless `--replace`.
     #[command(name = "secret-generate")]
-    SecretGenerate(SecretGenerateArgs),
+    Generate(SecretGenerateArgs),
 
     /// Copy a docker secret's value from one service to another on the same
     /// node (`homelab_secret_copy`), inside the node's helper.
@@ -898,7 +937,7 @@ pub enum NodeCmd {
     /// logged or recorded, and never leaves the node. An existing destination
     /// secret or key is refused unless `--replace`.
     #[command(name = "secret-copy")]
-    SecretCopy(SecretCopyArgs),
+    Copy(SecretCopyArgs),
 
     /// Delete a docker secret of a service (`homelab_secret_delete`).
     ///
@@ -908,7 +947,7 @@ pub enum NodeCmd {
     /// only way back. Nothing of the value is read out or printed. A missing
     /// secret or key is `not_found`.
     #[command(name = "secret-delete")]
-    SecretDelete(SecretDeleteArgs),
+    Delete(SecretDeleteArgs),
 
     /// Deliver a docker secret to a compose service without a value in the
     /// compose file (`homelab_secret_wire`).
@@ -921,8 +960,12 @@ pub enum NodeCmd {
     /// under the project lock after a `pre-` snapshot; recreate the service
     /// with `hlctrl compose up` to apply it.
     #[command(name = "secret-wire")]
-    SecretWire(SecretWireArgs),
+    Wire(SecretWireArgs),
+}
 
+/// The snapshot commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum StorageCmd {
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
     /// userrefs and user holds (read-only).
     ///
@@ -1017,7 +1060,11 @@ pub enum NodeCmd {
         #[arg(long)]
         reason: Option<String>,
     },
+}
 
+/// The dataset commands of [`NodeCmd`] (and the removal of a snapshot).
+#[derive(Debug, Subcommand)]
+pub enum DatasetCmd {
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
     /// `--reason` is recorded in the changelog.
     ///
@@ -1181,7 +1228,11 @@ pub enum NodeCmd {
         #[arg(long, short = 'y')]
         yes: bool,
     },
+}
 
+/// The container, compose one-shot, infra-issue and lock commands of [`NodeCmd`].
+#[derive(Debug, Subcommand)]
+pub enum RuntimeCmd {
     /// Inspect one container (read-only): state, exit code, restart count,
     /// OOM kill, health and its last probes, env, mounts, networks, compose
     /// labels and restart policy.
@@ -1438,7 +1489,7 @@ impl Env<'_> {
 pub fn infra_issues_for(cmd: &NodeCmd) -> Result<InfraSetup> {
     if !matches!(
         cmd,
-        NodeCmd::InfraIssueFile { .. } | NodeCmd::InfraIssueSearch { .. }
+        NodeCmd::Runtime(RuntimeCmd::InfraIssueFile { .. } | RuntimeCmd::InfraIssueSearch { .. })
     ) {
         return Ok((None, Vec::new()));
     }
@@ -1489,7 +1540,10 @@ fn cli_identity() -> String {
 /// [`HlError::SecretBackendUnavailable`] when the token's variables are
 /// unusable (set both ways, or an unreadable file).
 pub fn op_resolver_for(cmd: &NodeCmd) -> Result<Option<Arc<OpResolver>>> {
-    if !matches!(cmd, NodeCmd::SecretSet { .. } | NodeCmd::SecretCheck { .. }) {
+    if !matches!(
+        cmd,
+        NodeCmd::Secrets(SecretsCmd::Set { .. } | SecretsCmd::Check { .. })
+    ) {
         return Ok(None);
     }
     let resolver = OpResolver::from_env().map_err(|e| HlError::SecretBackendUnavailable {
@@ -1581,7 +1635,19 @@ pub async fn execute(
     confirm: &dyn Fn(&str) -> Result<()>,
 ) -> Result<Value> {
     match cmd {
-        NodeCmd::FileEdit {
+        NodeCmd::Files(cmd) => execute_files(cmd, env).await,
+        NodeCmd::FileTree(cmd) => execute_file_tree(cmd, env).await,
+        NodeCmd::Secrets(cmd) => execute_secrets(cmd, env).await,
+        NodeCmd::Storage(cmd) => execute_storage(cmd, env).await,
+        NodeCmd::Datasets(cmd) => execute_datasets(cmd, env, confirm).await,
+        NodeCmd::Runtime(cmd) => execute_runtime(cmd, env).await,
+    }
+}
+
+/// [`execute`] for the file, directory, sanoid and compose-baseline commands.
+async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        FilesCmd::FileEdit {
             addr,
             node,
             path,
@@ -1638,7 +1704,7 @@ pub async fn execute(
             Ok(changed.to_edit_value(changelog))
         }
 
-        NodeCmd::FileWrite {
+        FilesCmd::FileWrite {
             addr,
             node,
             path,
@@ -1681,7 +1747,7 @@ pub async fn execute(
             Ok(changed.to_value(changelog))
         }
 
-        NodeCmd::FileAttrs {
+        FilesCmd::FileAttrs {
             addr,
             node,
             path,
@@ -1706,7 +1772,14 @@ pub async fn execute(
             Ok(changed.to_value(changelog))
         }
 
-        NodeCmd::FileRemove {
+        FilesCmd::Sanoid(cmd) => sanoid_command(cmd, env).await,
+    }
+}
+
+/// [`execute`] for the file removal, rename, directory and compose-baseline commands.
+async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        FileTreeCmd::FileRemove {
             addr,
             node,
             path,
@@ -1738,7 +1811,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DirCreate {
+        FileTreeCmd::DirCreate {
             addr,
             node,
             path,
@@ -1780,7 +1853,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DirRemove {
+        FileTreeCmd::DirRemove {
             addr,
             node,
             path,
@@ -1809,7 +1882,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::FileRename {
+        FileTreeCmd::FileRename {
             addr,
             node,
             from,
@@ -1856,7 +1929,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::ComposeBaseline { service, node } => {
+        FileTreeCmd::ComposeBaseline { service, node } => {
             let m = resolve_target(
                 which_with(
                     env.runner.as_ref(),
@@ -1888,7 +1961,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::ComposeBaselineSet(BaselineScopeArgs {
+        FileTreeCmd::ComposeBaselineSet(BaselineScopeArgs {
             service,
             compose_service,
             node,
@@ -1908,7 +1981,7 @@ pub async fn execute(
             .await
         }
 
-        NodeCmd::ComposeBaselineAdd(BaselineItemArgs { scope, item }) => {
+        FileTreeCmd::ComposeBaselineAdd(BaselineItemArgs { scope, item }) => {
             let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
             let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
             baseline_change(
@@ -1921,7 +1994,7 @@ pub async fn execute(
             .await
         }
 
-        NodeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
+        FileTreeCmd::ComposeBaselineRemove(BaselineItemArgs { scope, item }) => {
             let item = hlctrl_core::compose_baseline::parse_item_text(&item)?;
             let svc = baseline_scope(&scope.service, scope.compose_service.as_deref(), &item)?;
             baseline_change(
@@ -1933,8 +2006,13 @@ pub async fn execute(
             )
             .await
         }
+    }
+}
 
-        NodeCmd::SecretList { service, node } => {
+/// [`execute`] for the docker-secret commands.
+async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        SecretsCmd::List { service, node } => {
             let listed = secret_list(
                 env.runner.as_ref(),
                 env.inv,
@@ -1947,7 +2025,7 @@ pub async fn execute(
             Ok(serde_json::to_value(listed).unwrap_or_else(|_| json!({})))
         }
 
-        NodeCmd::SecretCheck {
+        SecretsCmd::Check {
             op_ref,
             key,
             transform,
@@ -1970,7 +2048,7 @@ pub async fn execute(
             Ok(serde_json::to_value(checked).unwrap_or_else(|_| json!({})))
         }
 
-        NodeCmd::SecretSet {
+        SecretsCmd::Set {
             service,
             node,
             name,
@@ -2047,7 +2125,7 @@ pub async fn execute(
             Ok(written.to_value(changelog))
         }
 
-        NodeCmd::SecretGenerate(SecretGenerateArgs {
+        SecretsCmd::Generate(SecretGenerateArgs {
             service,
             node,
             name,
@@ -2109,7 +2187,7 @@ pub async fn execute(
             Ok(written.to_value(changelog))
         }
 
-        NodeCmd::SecretWire(SecretWireArgs {
+        SecretsCmd::Wire(SecretWireArgs {
             service,
             node,
             compose_service,
@@ -2174,7 +2252,7 @@ pub async fn execute(
             Ok(wired.to_value(changelog))
         }
 
-        NodeCmd::SecretDelete(SecretDeleteArgs {
+        SecretsCmd::Delete(SecretDeleteArgs {
             service,
             node,
             name,
@@ -2226,7 +2304,7 @@ pub async fn execute(
             Ok(deleted.to_value(changelog))
         }
 
-        NodeCmd::SecretCopy(SecretCopyArgs {
+        SecretsCmd::Copy(SecretCopyArgs {
             from_service,
             to_service,
             node,
@@ -2299,8 +2377,13 @@ pub async fn execute(
                 .await;
             Ok(written.to_value(changelog))
         }
+    }
+}
 
-        NodeCmd::SnapshotList {
+/// [`execute`] for the snapshot and dataset commands.
+async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        StorageCmd::SnapshotList {
             dataset,
             node,
             recursive,
@@ -2318,7 +2401,7 @@ pub async fn execute(
             Ok(with_node(&node, &listing))
         }
 
-        NodeCmd::SnapshotList {
+        StorageCmd::SnapshotList {
             dataset,
             node,
             recursive,
@@ -2337,7 +2420,7 @@ pub async fn execute(
             Ok(with_node(&node, &listing))
         }
 
-        NodeCmd::DatasetDiff {
+        StorageCmd::DatasetDiff {
             dataset,
             from,
             to,
@@ -2357,7 +2440,7 @@ pub async fn execute(
             Ok(with_node(&node, &diff))
         }
 
-        NodeCmd::SnapshotCreate {
+        StorageCmd::SnapshotCreate {
             dataset,
             slug,
             hold,
@@ -2403,7 +2486,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotCreate {
+        StorageCmd::SnapshotCreate {
             dataset,
             slug,
             hold,
@@ -2503,8 +2586,17 @@ pub async fn execute(
             body["changelog"] = changelog;
             Ok(body)
         }
+    }
+}
 
-        NodeCmd::DatasetCreate {
+/// [`execute`] for the dataset commands and a snapshot's removal.
+async fn execute_datasets(
+    cmd: DatasetCmd,
+    env: &Env<'_>,
+    confirm: &dyn Fn(&str) -> Result<()>,
+) -> Result<Value> {
+    match cmd {
+        DatasetCmd::DatasetCreate {
             dataset,
             node,
             mountpoint,
@@ -2547,7 +2639,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetCreate {
+        DatasetCmd::DatasetCreate {
             dataset,
             node,
             mountpoint,
@@ -2591,7 +2683,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetSet {
+        DatasetCmd::DatasetSet {
             dataset,
             prop,
             value,
@@ -2627,9 +2719,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::Sanoid(cmd) => sanoid_command(cmd, env).await,
-
-        NodeCmd::DatasetInherit {
+        DatasetCmd::DatasetInherit {
             dataset,
             prop,
             node,
@@ -2663,7 +2753,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetShare {
+        DatasetCmd::DatasetShare {
             dataset,
             node,
             reason,
@@ -2694,7 +2784,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DatasetRollback {
+        DatasetCmd::DatasetRollback {
             snapshot,
             node,
             destroy_later,
@@ -2728,7 +2818,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: Some(_),
             ..
@@ -2736,7 +2826,7 @@ pub async fn execute(
             "--release-hold is ZFS-only: btrfs has no user holds",
         )),
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: None,
             node,
@@ -2769,7 +2859,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: Some(tag),
             node,
@@ -2807,7 +2897,7 @@ pub async fn execute(
             }))
         }
 
-        NodeCmd::SnapshotDestroy {
+        DatasetCmd::SnapshotDestroy {
             snapshot,
             release_hold: None,
             node,
@@ -2842,8 +2932,13 @@ pub async fn execute(
                 "changelog": changelog,
             }))
         }
+    }
+}
 
-        NodeCmd::DockerImageLs { node } => {
+/// [`execute`] for the container, infra-issue and lock commands.
+async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
+    match cmd {
+        RuntimeCmd::DockerImageLs { node } => {
             let images = node_ops::docker_image_ls(
                 env.runner.as_ref(),
                 env.inv,
@@ -2854,13 +2949,13 @@ pub async fn execute(
             Ok(json!({"node": node, "images": images}))
         }
 
-        NodeCmd::DockerDf { node } => {
+        RuntimeCmd::DockerDf { node } => {
             let df = node_ops::docker_df(env.runner.as_ref(), env.inv, &env.cfg.deploy_user, &node)
                 .await?;
             Ok(with_node(&node, &df))
         }
 
-        NodeCmd::DockerImagePrune {
+        RuntimeCmd::DockerImagePrune {
             node,
             unused_older_than_hours,
             reason,
@@ -2895,7 +2990,7 @@ pub async fn execute(
             Ok(body)
         }
 
-        NodeCmd::DockerExec {
+        RuntimeCmd::DockerExec {
             service,
             node,
             user,
@@ -2950,7 +3045,7 @@ pub async fn execute(
             .map_err(Into::into)
         }
 
-        NodeCmd::ComposeRun(ComposeRunArgs {
+        RuntimeCmd::ComposeRun(ComposeRunArgs {
             service,
             compose_service,
             node,
@@ -3012,7 +3107,7 @@ pub async fn execute(
             .map_err(Into::into)
         }
 
-        NodeCmd::InfraIssueFile {
+        RuntimeCmd::InfraIssueFile {
             title,
             body,
             body_file,
@@ -3051,7 +3146,7 @@ pub async fn execute(
                 .await?)
         }
 
-        NodeCmd::InfraIssueSearch {
+        RuntimeCmd::InfraIssueSearch {
             query,
             state,
             limit,
@@ -3066,7 +3161,7 @@ pub async fn execute(
                 .await?)
         }
 
-        NodeCmd::Inspect { service, node } => {
+        RuntimeCmd::Inspect { service, node } => {
             let result = hlctrl_core::inspect::inspect(
                 env.runner.as_ref(),
                 env.inv,
@@ -3079,7 +3174,7 @@ pub async fn execute(
             Ok(serde_json::to_value(result)?)
         }
 
-        NodeCmd::LockStatus {
+        RuntimeCmd::LockStatus {
             node,
             projects,
             datasets,
