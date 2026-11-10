@@ -376,9 +376,9 @@ pub async fn destroy(
     if !exists {
         return Ok(StepEnd::Skipped(format!("{dir} does not exist")));
     }
-    let mut s = client
-        .session(vec![project_key(at)], 5000, ctx.holder(op))
-        .await?;
+    // The project's lock, for the file removals only: a btrfs snapshot
+    // delete takes the same key itself, so the session opens after those.
+    let session = || client.session(vec![project_key(at)], 5000, ctx.holder(op));
     let remove_file = |rel: RelPath| FileRemoveParams {
         path: PathRef {
             root: at.root.clone(),
@@ -399,6 +399,7 @@ pub async fn destroy(
                     .await?;
                 snapshots.push(snap.name);
             }
+            let mut s = session().await?;
             for name in COMPOSE_NAMES {
                 let rel = at.rel.join(name).map_err(|e| invalid(e.to_string()))?;
                 match s.call::<FileRemove>(&remove_file(rel)).await {
@@ -415,6 +416,7 @@ pub async fn destroy(
         }
         Storage::Directory => {
             let tree = walk(ctx, node, at, dir).await?;
+            let mut s = session().await?;
             if !tree.blockers.is_empty() {
                 let mut data = crate::error::ErrorData::new();
                 data.insert("rule".into(), "lifecycle:tree_blocked".into());
