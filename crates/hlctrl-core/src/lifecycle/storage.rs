@@ -8,7 +8,7 @@
 //! | | create | teardown | rename |
 //! | --- | --- | --- | --- |
 //! | `zfs` | `zfs.create` | `zfs.destroy` (its preflight, NFS release) | `zfs.rename` |
-//! | `btrfs` | `btrfs.subvolume_create`, `file.attrs` | `btrfs.snapshot_delete` of each `pre-` snapshot, `file.remove` of the compose files, `btrfs.subvolume_delete` | `dir.rename` |
+//! | `btrfs` | `btrfs.subvolume_create`, `file.attrs` | `btrfs.destroy_preflight`, `file.remove` of the compose files, `btrfs.snapshot_delete` of each `pre-` snapshot, `btrfs.subvolume_delete` | `dir.rename` |
 //! | `directory` | `dir.create` | `file.remove` and `dir.remove`, deepest first | `dir.rename` |
 //!
 //! The ZFS steps live in the lifecycle modules (they also handle sanoid, the
@@ -347,14 +347,69 @@ pub async fn btrfs_blockers(
         .collect())
 }
 
-/// Tear the storage down: a subvolume's `pre-` snapshots, its compose
-/// files, then the subvolume; a directory's files, then its directories,
+/// What a storage teardown has done so far, kept when it stops part-way so
+/// the journal can say what is gone.
+#[derive(Debug, Default, Clone, PartialEq, Eq)]
+pub struct Progress {
+    /// The compose files removed from a btrfs project directory.
+    pub compose_files: Vec<String>,
+    /// The `pre-` snapshots deleted, oldest first.
+    pub snapshots: Vec<String>,
+}
+
+impl Progress {
+    /// A sentence for the journal when something was removed, else `None`.
+    pub fn describe(&self, dir: &str) -> Option<String> {
+        if self.compose_files.is_empty() && self.snapshots.is_empty() {
+            return None;
+        }
+        let list = |v: &[String]| {
+            if v.is_empty() {
+                "none".to_string()
+            } else {
+                v.join(", ")
+            }
+        };
+        Some(format!(
+            "the storage teardown of {dir} stopped part-way; already removed (not restorable): \
+             compose files [{}], `pre-` snapshots [{}]; the subvolume still exists. Once the \
+             cause is fixed, delete it with `homelab_dataset_destroy` (`hlctrl dataset-destroy`) \
+             on {dir}: this call cannot be repeated, the compose files it plans from are gone",
+            list(&self.compose_files),
+            list(&self.snapshots)
+        ))
+    }
+}
+
+/// The leaf of a snapshot path, when it is one of the `pre-` snapshots a
+/// teardown owns.
+fn pre_snapshot(path: &str) -> Option<&str> {
+    path.rsplit('/').next().filter(|l| l.starts_with("pre-"))
+}
+
+/// Tear the storage down: a subvolume's compose files, its `pre-`
+/// snapshots, then the subvolume; a directory's files, then its directories,
 /// deepest first, then itself. Skipped when it is gone.
+///
+/// A subvolume is first checked as `btrfs.subvolume_delete` will check it
+/// (the preflight, less the compose files and `pre-` snapshots this removes
+/// itself), so a holder, a mount, a snapshot that is not a `pre-` one or any
+/// other blocker refuses the step **before anything is removed**. What then
+/// goes, goes in the order that keeps the most restorable for the longest:
+/// the compose files (the directory stops being a project), the `pre-`
+/// snapshots oldest first (only those: they are the ones the teardown owns),
+/// and last the subvolume. A failure after the preflight (a race, an I/O
+/// error) leaves the subvolume with whatever was removed so far recorded in
+/// `progress`. The compose files are removed before the delete because the
+/// helper refuses a subvolume that is still a project, so a call that fails
+/// after them cannot be repeated (it plans from those files): the journal
+/// says what is gone and points at the dataset-destroy tool for the rest.
 ///
 /// # Errors
 ///
-/// The helper's, the first that refuses; `conflict` (`blocked`) for a tree
-/// that holds what the file tools cannot remove.
+/// The helper's, the first that refuses; `denied` (`lifecycle:destroy_blocked`)
+/// for a subvolume with a blocker and `conflict` (`blocked`) for a tree that
+/// holds what the file tools cannot remove.
 pub async fn destroy(
     ctx: &LifecycleCtx<'_>,
     node: &str,
@@ -362,6 +417,7 @@ pub async fn destroy(
     at: &PathRef,
     dir: &str,
     op: &str,
+    progress: &mut Progress,
 ) -> Result<StepEnd> {
     let client = ctx.client(node)?;
     let exists = client
@@ -393,25 +449,44 @@ pub async fn destroy(
         Storage::Btrfs => {
             let m = btrfs(ctx, node).await?;
             let sub = subvolume(dir)?;
-            let mut snapshots = Vec::new();
-            for snap in m.list_snapshots(&sub).await?.snapshots {
-                m.destroy_snapshot(&BtrfsSnapshotPath::parse(&snap.name)?)
-                    .await?;
-                snapshots.push(snap.name);
+            // Everything that would refuse the delete, found while nothing
+            // is removed. The project's containers are down by now (the
+            // lifecycle stopped them), so none is excused.
+            let binding =
+                btrfs_blockers(ctx, node, dir, &std::collections::BTreeSet::new()).await?;
+            if !binding.is_empty() {
+                return Err(super::teardown::blocked(
+                    dir,
+                    serde_json::to_value(&binding).unwrap_or_default(),
+                ));
             }
             let mut s = session().await?;
             for name in COMPOSE_NAMES {
                 let rel = at.rel.join(name).map_err(|e| invalid(e.to_string()))?;
                 match s.call::<FileRemove>(&remove_file(rel)).await {
-                    Ok(_) | Err(HlError::NotFound { .. }) => {}
+                    Ok(_) => progress.compose_files.push((*name).to_string()),
+                    Err(HlError::NotFound { .. }) => {}
                     Err(e) => return Err(e),
                 }
             }
+            // A snapshot delete takes the project's key itself.
             drop(s);
+            for snap in m.list_snapshots(&sub).await?.snapshots {
+                // Only the `pre-` snapshots are the teardown's to delete; the
+                // preflight above refused any other nested subvolume.
+                let Some(leaf) = pre_snapshot(&snap.name) else {
+                    continue;
+                };
+                m.destroy_snapshot(&BtrfsSnapshotPath::parse(&snap.name)?)
+                    .await?;
+                progress.snapshots.push(leaf.to_string());
+            }
             let gone = m.destroy_subvolume(&sub).await?;
             Ok(StepEnd::Done(json!({
                 "backend": "btrfs", "subvolume": dir,
-                "subvolume_id": gone.subvolume_id, "snapshots_deleted": snapshots,
+                "subvolume_id": gone.subvolume_id,
+                "compose_files_removed": progress.compose_files,
+                "snapshots_deleted": progress.snapshots,
             })))
         }
         Storage::Directory => {

@@ -148,6 +148,15 @@ pub struct LabState {
     /// btrfs: blockers a subvolume's delete preflight reports beyond its
     /// compose files and snapshots (a holder outside the project).
     pub btrfs_holders: BTreeMap<String, Vec<hlctrl_priv::proto::btrfs_ops::BtrfsBlocker>>,
+    /// btrfs: blockers that appear when the lifecycle's first compose run
+    /// happens (after its plan was made), by subvolume path.
+    pub late_holders: Vec<(String, hlctrl_priv::proto::btrfs_ops::BtrfsBlocker)>,
+    /// btrfs: snapshots (any name) created under a subvolume's `.snapshots`
+    /// when the lifecycle's first compose run happens, by absolute path.
+    pub late_snapshots: Vec<String>,
+    /// btrfs: `btrfs.subvolume_delete` fails (an I/O error after the
+    /// preflight passed).
+    pub fail_subvolume_delete: bool,
     next_guid: u64,
 }
 
@@ -1446,6 +1455,13 @@ impl ComposeStep for LabCompose {
         let mut st = self.state.lock().unwrap_or_else(|e| e.into_inner());
         st.compose
             .push((project.to_string(), verb, services.clone()));
+        for (abs, b) in std::mem::take(&mut st.late_holders) {
+            st.btrfs_holders.entry(abs).or_default().push(b);
+        }
+        for snap in std::mem::take(&mut st.late_snapshots) {
+            std::fs::create_dir(&snap).unwrap();
+            st.btrfs_snapshots.insert(snap);
+        }
         if st.fail_compose.contains(&verb) {
             return Err(HlError::Compose(format!("{verb:?} failed (test)")));
         }
@@ -1586,6 +1602,31 @@ impl Lab {
     pub fn btrfs_holder(&self, project: &str, b: hlctrl_priv::proto::btrfs_ops::BtrfsBlocker) {
         let abs = self.apps().join(project).display().to_string();
         self.st().btrfs_holders.entry(abs).or_default().push(b);
+    }
+
+    /// A blocker that appears on project `project`'s subvolume once the
+    /// lifecycle's compose runs start: after the plan's preflight passed.
+    pub fn btrfs_late_holder(&self, project: &str, b: hlctrl_priv::proto::btrfs_ops::BtrfsBlocker) {
+        let abs = self.apps().join(project).display().to_string();
+        self.st().late_holders.push((abs, b));
+    }
+
+    /// Make `btrfs.subvolume_delete` fail from now on.
+    pub fn fail_subvolume_delete(&self) {
+        self.st().fail_subvolume_delete = true;
+    }
+
+    /// A snapshot named `name` that appears under project `project`'s
+    /// `.snapshots` once the lifecycle's compose runs start.
+    pub fn btrfs_late_snapshot(&self, project: &str, name: &str) {
+        let abs = self
+            .apps()
+            .join(project)
+            .join(".snapshots")
+            .join(name)
+            .display()
+            .to_string();
+        self.st().late_snapshots.push(abs);
     }
 
     /// The `btrfs.*` ops over [`LabState::subvolumes`], and a `dir.rename`
@@ -1754,6 +1795,9 @@ impl Lab {
                     .get(&abs)
                     .cloned()
                     .ok_or_else(|| not_found(abs.clone()))?;
+                if st.fail_subvolume_delete {
+                    return Err(HelperError::new(ErrorKind::Internal, "btrfs failed (test)"));
+                }
                 let (_, blockers) = btrfs_check(&st, &abs);
                 if !blockers.is_empty() {
                     return Err(HelperError::new(ErrorKind::Conflict, "blocked")

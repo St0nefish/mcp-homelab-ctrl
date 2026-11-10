@@ -5998,7 +5998,7 @@ subvolume or directory (`dir.rename`):
 | `filesystem` | storage | create | teardown (irreversible) | rename |
 | --- | --- | --- | --- | --- |
 | `zfs` | a dataset mounted at the project directory | `zfs.create`, a sanoid section | `zfs destroy -r`, its sanoid sections, its syncoid replica | `zfs.rename` of the dataset and its replica |
-| `btrfs` | a subvolume | `btrfs.subvolume_create` (with `.snapshots`), `file.attrs` | each `pre-` snapshot (`btrfs.snapshot_delete`), the compose files (`file.remove`), the subvolume (`btrfs.subvolume_delete`): its snapshots go with it, nothing can be restored | `dir.rename`, the subvolume UUID checked after |
+| `btrfs` | a subvolume | `btrfs.subvolume_create` (with `.snapshots`), `file.attrs` | the destroy preflight again (`btrfs.destroy_preflight`, nothing removed if it finds a blocker), the compose files (`file.remove`), each `pre-` snapshot (`btrfs.snapshot_delete`, oldest first), the subvolume (`btrfs.subvolume_delete`): its snapshots go with it, nothing can be restored | `dir.rename`, the subvolume UUID checked after |
 | `directory` | a plain directory | `dir.create` | every file (`file.remove`), then every directory deepest first (`dir.remove`): no snapshot, nothing can be restored | `dir.rename` |
 
 Sanoid and the replica are ZFS's. On btrfs this tool configures no snapshot
@@ -6191,9 +6191,17 @@ dataset, with its own preflight, lock session and NFS release, then
 destroy: a failed destroy leaves the data snapshotted) and
 `destroy_replica` (`<replica prefix>/<dataset>` on the node's
 `standards.nodes.<node>.replica` node, unless `keep_replica`); on btrfs
-each `pre-` snapshot of the subvolume deleted, its compose files removed
-(the helper refuses to delete a subvolume that still holds one), then the
-subvolume deleted, the helper re-checking every blocker under its lock;
+the subvolume's delete preflight run again first (a holder, a mount or a
+snapshot that is not a `pre-` one that appeared since the plan fails the step
+with nothing removed), then its compose files removed (the helper refuses to
+delete a subvolume that still holds one), each `pre-` snapshot deleted
+(oldest first; only `pre-` snapshots are the teardown's), then the
+subvolume deleted, the helper re-checking every blocker under its lock. A
+failure after the preflight (a race, an I/O error) leaves the subvolume with
+what was removed so far named in the journal's `warnings` (the compose files
+and the snapshots, not restorable); the call cannot then be repeated (it plans
+from the compose files), so the warning points at `homelab_dataset_destroy`
+on the subvolume path for the rest;
 on a directory node, in one lock session over the project, every file
 removed (`file.remove`), then every directory deepest first and the
 project directory (`dir.remove`), the tree walked again first and the

@@ -1128,6 +1128,135 @@ async fn a_teardown_blocker_on_btrfs_or_directory_refuses_before_anything_runs()
     }
 }
 
+/// What appears on a btrfs subvolume after the plan's preflight (a holder
+/// outside the project, or a snapshot that is not a `pre-` one) fails the
+/// teardown's destroy step with **nothing removed**: the `pre-` snapshots and
+/// the compose files are still there, the subvolume is intact, and the
+/// journal has no partial-removal warning. Once the blocker is gone, the
+/// same call finishes.
+#[tokio::test]
+async fn a_blocker_that_appears_after_the_plan_removes_nothing_on_btrfs() {
+    use hlctrl_priv::proto::btrfs_ops::BtrfsBlocker;
+    for late in ["holder", "snapshot"] {
+        let Some(t) = T::on(Filesystem::Btrfs) else {
+            return;
+        };
+        let media = t.lab.apps().join("media");
+        for n in ["pre-old-1", "pre-old-2"] {
+            let snap = media.join(".snapshots").join(n);
+            std::fs::create_dir(&snap).unwrap();
+            t.lab
+                .st()
+                .btrfs_snapshots
+                .insert(snap.display().to_string());
+        }
+        match late {
+            "holder" => t.lab.btrfs_late_holder(
+                "media",
+                BtrfsBlocker::OpenReference {
+                    pid: 4242,
+                    comm: "sh".into(),
+                    container: Some("other-app-1".into()),
+                },
+            ),
+            _ => t.lab.btrfs_late_snapshot("media", "manual-1"),
+        }
+        let e = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap_err();
+        let (j, cause) = partial(e);
+        let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+        assert_eq!(destroy.status, Failed, "{late}: {}", j.render());
+        assert_eq!(
+            rule(&cause).as_deref(),
+            Some("lifecycle:destroy_blocked"),
+            "{late}: {cause:?}"
+        );
+        {
+            let st = t.lab.st();
+            let under = format!("{}/.snapshots/pre-", media.display());
+            assert_eq!(
+                st.btrfs_snapshots
+                    .iter()
+                    .filter(|s| s.starts_with(&under))
+                    .count(),
+                2,
+                "{late}: the pre- snapshots are kept"
+            );
+            assert!(st.subvolumes.contains_key(&media.display().to_string()));
+        }
+        assert!(media.join("compose.yaml").is_file(), "{late}: files kept");
+        assert!(
+            j.warnings.iter().all(|w| !w.contains("part-way")),
+            "{late}: {:?}",
+            j.warnings
+        );
+
+        // The blocker goes: the same call finishes the teardown.
+        {
+            let mut st = t.lab.st();
+            st.btrfs_holders.clear();
+            let manual = media.join(".snapshots/manual-1");
+            if manual.exists() {
+                st.btrfs_snapshots.remove(&manual.display().to_string());
+                std::fs::remove_dir_all(&manual).unwrap();
+            }
+        }
+        let j = super::teardown::teardown(&t.ctx(), teardown_req())
+            .await
+            .unwrap();
+        assert_eq!(
+            j.outcome,
+            super::Outcome::Complete,
+            "{late}: {}",
+            j.render()
+        );
+        assert!(!media.exists(), "{late}");
+    }
+}
+
+/// A destroy that fails after the preflight (here the helper refuses the
+/// last delete) leaves the subvolume with the compose files and the
+/// `pre-` snapshots already removed, and the journal says exactly which.
+#[tokio::test]
+async fn a_btrfs_destroy_that_stops_part_way_names_what_is_gone() {
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let media = t.lab.apps().join("media");
+    for n in ["pre-old-1", "pre-old-2"] {
+        let snap = media.join(".snapshots").join(n);
+        std::fs::create_dir(&snap).unwrap();
+        t.lab
+            .st()
+            .btrfs_snapshots
+            .insert(snap.display().to_string());
+    }
+    t.lab.fail_subvolume_delete();
+    let e = super::teardown::teardown(&t.ctx(), teardown_req())
+        .await
+        .unwrap_err();
+    let (j, _) = partial(e);
+    let destroy = j.steps.iter().find(|s| s.id == "destroy").unwrap();
+    assert_eq!(destroy.status, Failed, "{}", j.render());
+    let warning = j
+        .warnings
+        .iter()
+        .find(|w| w.contains("part-way"))
+        .unwrap_or_else(|| panic!("{:?}", j.warnings));
+    assert!(warning.contains("compose.yaml"), "{warning}");
+    assert!(warning.contains("pre-old-1, pre-old-2"), "{warning}");
+    assert!(
+        t.lab
+            .st()
+            .subvolumes
+            .contains_key(&media.display().to_string()),
+        "the subvolume is kept"
+    );
+    assert!(warning.contains("homelab_dataset_destroy"), "{warning}");
+    assert!(!media.join("compose.yaml").exists());
+}
+
 /// A teardown that fails part-way on btrfs or a directory node stops there,
 /// keeps the storage, and says so in a journal that re-running finishes.
 #[tokio::test]

@@ -335,7 +335,7 @@ pub struct TeardownPlan {
 
 /// `denied` (`lifecycle:destroy_blocked`): what keeps `dir` from being torn
 /// down, in `data.blockers`; nothing was changed.
-fn blocked(dir: &str, blockers: serde_json::Value) -> HlError {
+pub(super) fn blocked(dir: &str, blockers: serde_json::Value) -> HlError {
     let n = blockers.as_array().map_or(0, Vec::len);
     let mut data = crate::error::ErrorData::new();
     data.insert("rule".into(), "lifecycle:destroy_blocked".into());
@@ -527,7 +527,7 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         (None, Storage::Btrfs) => steps.push(PlannedStep::new(
             "destroy",
             format!(
-                "delete btrfs subvolume {} with its pre- snapshots and compose files ({gone})",
+                "delete btrfs subvolume {} with its compose files and pre- snapshots ({gone})",
                 at.dir
             ),
         )),
@@ -682,6 +682,7 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
         .await;
     }
     if p.at.dataset.is_none() && p.at.storage != Storage::Zfs {
+        let mut progress = super::storage::Progress::default();
         run.step("destroy", async {
             super::storage::destroy(
                 ctx,
@@ -690,10 +691,18 @@ pub async fn teardown(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<Journa
                 &p.at.dir_ref,
                 &p.at.dir,
                 Lifecycle::Teardown.op(),
+                &mut progress,
             )
             .await
         })
         .await;
+        // What a step that stopped part-way already removed is not
+        // restorable: the journal says so beside the step's error.
+        if run.failed()
+            && let Some(w) = progress.describe(&p.at.dir)
+        {
+            run.warn(w);
+        }
     }
     if let Some((rn, rd)) = &p.replica {
         run.step("destroy_replica", async {
