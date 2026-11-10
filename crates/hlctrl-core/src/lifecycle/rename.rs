@@ -1,24 +1,31 @@
-//! `homelab_project_rename` / `hlctrl project-rename`: move a dataset-backed
-//! project to a new directory and dataset name, with its replica.
+//! `homelab_project_rename` / `hlctrl project-rename`: move a project to a
+//! new directory name, on any node filesystem ([`super::storage::Storage`]):
+//! on ZFS its dataset and replica with it.
 //!
-//! The plan refuses (nothing done): a project whose directory is not the
-//! mountpoint of its own dataset (rename it by hand), the traefik project,
-//! the server's own, a source and replica with no common snapshot (same
-//! `guid`; syncoid would send everything again, `conflict`, reason
-//! `no_common_snapshot`). It records the running services, the dataset's
-//! `sharenfs` and every dependent of the old path.
+//! The plan refuses (nothing done): a new name that exists, the traefik
+//! project, the server's own; on ZFS a project whose directory is not the
+//! mountpoint of its own dataset (rename it by hand) and a source and
+//! replica with no common snapshot (same `guid`; syncoid would send
+//! everything again, reason `no_common_snapshot`); on btrfs or a directory
+//! node one that is not a first-level directory of its projects root. It
+//! records the running services, the dataset's `sharenfs` (ZFS), the
+//! subvolume's UUID (btrfs), and every dependent of the old path, the
+//! project's own compose and `.env` lines naming it included.
 //!
-//! Steps: `stop` (compose `stop`, then `rm`); `rename_source` (one lock
-//! session over `zfs.rename_keys`: `zfs.unshare`, `nfsd.unlock_filesystem`,
-//! `zfs.rename`; when it fails, the share and the services are put back and
-//! `stop` reads `compensated`); `rename_replica`; `verify_common`;
-//! `env` (`PROJECT_BASE_PATH` in the new `.env`, in any form the shared
-//! env parser reads, appended when missing); `sanoid` (each section
-//! at or under the old name moved, keys kept: set under the new name, then
-//! removed under the old); `start` (`up` of the services
-//! that ran); `rescan` (what still names the old path, for the owner).
-//! Every other dependent is left for the owner too: nothing outside the
-//! dataset, its replica, `.env` and the sanoid sections is rewritten.
+//! Steps: `stop` (compose `stop`, then `rm`); `rename_source` (ZFS: one
+//! lock session over `zfs.rename_keys`: `zfs.unshare`,
+//! `nfsd.unlock_filesystem`, `zfs.rename`; btrfs and directory: one
+//! `dir.rename`; when it fails, the share and the services are put back and
+//! `stop` reads `compensated`); `rename_replica` and `verify_common` (ZFS);
+//! `verify_uuid` (btrfs); `env` (`PROJECT_BASE_PATH` in the new `.env`, in
+//! any form the shared env parser reads, appended when missing); `sanoid`
+//! (ZFS: each section at or under the old name moved, keys kept: set under
+//! the new name, then removed under the old); `fix_references` (the compose
+//! and `.env` files beneath a root that name the old path, rewritten
+//! through the file tools: [`FixReferences`]); `start` (`up` of the
+//! services that ran); `rescan` (what still names the old path, for the
+//! owner). Every other dependent is left for the owner: a host file outside
+//! every root and a policy entry are never rewritten.
 //!
 //! The compose `name:` and the project's own network names are not
 //! rewritten: with `name:` set nothing changes; without it the project name
@@ -28,10 +35,11 @@
 use std::collections::BTreeSet;
 
 use hlctrl_priv::proto::docker_ops::{ComposeVerb, LabelKeys, WellKnownLabel};
+use hlctrl_priv::proto::fs_ops::{PathResolve, PathResolveParams};
 use hlctrl_priv::proto::host_ops::{Needle, NeedlePath, Needles, RefScope, Scopes};
 use hlctrl_priv::proto::ops::LockKey;
 use hlctrl_priv::proto::role::Role;
-use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, ServiceName};
 use hlctrl_priv::proto::zfs_ops::{
     Dataset, DatasetParams, NfsdUnlockFilesystem, ZfsShare, ZfsSnapshots, ZfsSnapshotsParams,
     ZfsUnshare,
@@ -40,6 +48,7 @@ use serde_json::json;
 
 use super::ctx::LifecycleCtx;
 use super::judge::ApprovalAsk;
+use super::storage::Storage;
 use super::teardown::{Located, locate};
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, Run, StepEnd, scan};
 use crate::error::{HlError, Result};
@@ -52,6 +61,56 @@ pub struct RenameReq {
     pub project: String,
     /// The new directory and dataset leaf.
     pub to: String,
+    /// Which dependents' references to the old path are rewritten.
+    pub fix_references: FixReferences,
+}
+
+/// Which references a rename rewrites (`fix_references`): the lines of
+/// compose and `.env` files in a policy root that name the old directory,
+/// each named by its dependent's id (`ref-3`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum FixReferences {
+    /// Every one the preflight lists as fixable.
+    #[default]
+    All,
+    /// None: each is left for the owner.
+    None,
+    /// These ids only.
+    Ids(Vec<String>),
+}
+
+impl FixReferences {
+    /// `["all"]`, `["none"]`, or dependent ids.
+    ///
+    /// # Errors
+    ///
+    /// `invalid_input` for an empty list or a word that is not an id.
+    pub fn parse(words: &[String]) -> Result<Self> {
+        match words {
+            [w] if w == "all" => Ok(FixReferences::All),
+            [w] if w == "none" => Ok(FixReferences::None),
+            [] => Err(invalid(
+                "fix_references names no id; use \"none\" or \"all\"",
+            )),
+            ids => {
+                if let Some(bad) = ids.iter().find(|i| !i.starts_with("ref-")) {
+                    return Err(invalid(format!(
+                        "fix_references: {bad:?} is not a dependent id (ref-N), \"all\" or \
+                         \"none\""
+                    )));
+                }
+                Ok(FixReferences::Ids(ids.to_vec()))
+            }
+        }
+    }
+
+    fn wants(&self, id: &str) -> bool {
+        match self {
+            FixReferences::All => true,
+            FixReferences::None => false,
+            FixReferences::Ids(ids) => ids.iter().any(|i| i == id),
+        }
+    }
 }
 
 fn invalid(m: impl Into<String>) -> HlError {
@@ -98,8 +157,17 @@ async fn common_guid(
 pub struct RenamePlan {
     pub req: RenameReq,
     pub at: Located,
-    pub from: DatasetName,
-    pub to: DatasetName,
+    /// The dataset and its new name (ZFS only).
+    pub from: Option<DatasetName>,
+    pub to: Option<DatasetName>,
+    /// The new directory beneath its root.
+    pub to_ref: PathRef,
+    /// The subvolume's UUID (btrfs only): what a rename keeps, as a ZFS
+    /// rename keeps its snapshots' guids.
+    pub uuid: Option<String>,
+    /// The references the `fix_references` step rewrites: `(dependent id,
+    /// its file as it is named after the rename)`.
+    pub fixes: Vec<(String, String)>,
     pub new_dir: String,
     /// The compose project name after the rename.
     pub new_project: ProjectName,
@@ -120,20 +188,13 @@ pub struct RenamePlan {
 ///
 /// # Errors
 ///
-/// `unsupported`, `denied` (`lifecycle:traefik_project`,
-/// `lifecycle:no_common_snapshot`, `self_target`), `invalid_input`, and the
-/// helper's refusals of the rename (`zfs.rename_keys`).
+/// `denied` (`lifecycle:traefik_project`, `lifecycle:no_common_snapshot`,
+/// `lifecycle:exists`, `self_target`), `invalid_input`, and the helper's
+/// refusals of the rename (`zfs.rename_keys`).
 pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> {
     let node = req.node.clone();
     let to_leaf = super::create::parse_project(&req.to)?;
     let at = locate(ctx, &node, &req.project).await?;
-    let Some(from) = at.dataset.clone() else {
-        return Err(invalid(format!(
-            "{} is not the mountpoint of its own dataset: a plain-directory project is \
-             renamed by hand",
-            at.dir
-        )));
-    };
     if let Ok((tp, _)) = ctx.traefik(&node)
         && tp == at.project.as_str()
     {
@@ -143,26 +204,68 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         ));
     }
     ctx.judge.refuse_self(&node, at.project.as_str())?;
-    let parent = from
-        .parent()
-        .ok_or_else(|| invalid("a pool root is not a project dataset"))?;
-    let to =
-        DatasetName::parse(&format!("{parent}/{to_leaf}")).map_err(|e| invalid(e.to_string()))?;
     let new_dir = match at.dir.rsplit_once('/') {
         Some((base, _)) => format!("{base}/{to_leaf}"),
         None => return Err(invalid("the project directory has no parent")),
     };
+    let to_ref = PathRef {
+        root: at.dir_ref.root.clone(),
+        rel: match at.dir_ref.rel.parent() {
+            Some(p) => p.join(to_leaf.as_str()),
+            None => RelPath::parse(to_leaf.as_str()),
+        }
+        .map_err(|e| invalid(e.to_string()))?,
+    };
     let client = ctx.client(&node)?;
-    let keys = client
-        .zfs_rename_keys(&ds(&from)?, &ds(&to)?, &Role::Admin)
-        .await?;
-    let replica = match ctx.node_standards(&node).replica {
-        Some(r) => {
+    let mut uuid = None;
+    let (from, to, keys) = match at.storage {
+        Storage::Zfs => {
+            let Some(from) = at.dataset.clone() else {
+                return Err(invalid(format!(
+                    "{} is not the mountpoint of its own dataset: a plain-directory project on \
+                     a ZFS node is renamed by hand",
+                    at.dir
+                )));
+            };
+            let parent = from
+                .parent()
+                .ok_or_else(|| invalid("a pool root is not a project dataset"))?;
+            let to = DatasetName::parse(&format!("{parent}/{to_leaf}"))
+                .map_err(|e| invalid(e.to_string()))?;
+            let keys = client
+                .zfs_rename_keys(&ds(&from)?, &ds(&to)?, &Role::Admin)
+                .await?;
+            (Some(from), Some(to), keys)
+        }
+        Storage::Btrfs | Storage::Directory => {
+            if at.dir_ref.rel.depth() != 1 {
+                return Err(invalid(format!(
+                    "{} is not a first-level directory of its projects root: rename it by hand",
+                    at.dir
+                )));
+            }
+            let there = client
+                .call::<PathResolve>(&PathResolveParams {
+                    path: to_ref.clone().into(),
+                    role: Role::Admin,
+                })
+                .await?;
+            if there.exists {
+                return Err(conflict("exists", format!("{new_dir} already exists")));
+            }
+            if at.storage == Storage::Btrfs {
+                uuid = super::storage::subvolume_uuid(ctx, &node, &at.dir_ref).await?;
+            }
+            (None, None, Vec::new())
+        }
+    };
+    let replica = match (ctx.node_standards(&node).replica, &from, &to) {
+        (Some(r), Some(from), Some(to)) => {
             let old = DatasetName::parse(&format!("{}/{from}", r.prefix))
                 .map_err(|e| invalid(e.to_string()))?;
             let new = DatasetName::parse(&format!("{}/{to}", r.prefix))
                 .map_err(|e| invalid(e.to_string()))?;
-            match common_guid(ctx, (&node, &from), (&r.node, &old)).await {
+            match common_guid(ctx, (&node, from), (&r.node, &old)).await {
                 Ok(Some(_)) => Some((r.node.clone(), old, new)),
                 Ok(None) => {
                     return Err(conflict(
@@ -179,11 +282,14 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
                 Err(e) => return Err(e),
             }
         }
-        None => None,
+        _ => None,
     };
-    let sharenfs = zfs_prop(ctx, &node, &from, "sharenfs")
-        .await
-        .unwrap_or_else(|_| "off".to_string());
+    let sharenfs = match &from {
+        Some(from) => zfs_prop(ctx, &node, from, "sharenfs")
+            .await
+            .unwrap_or_else(|_| "off".to_string()),
+        None => "off".to_string(),
+    };
     let keys_svc =
         LabelKeys::new(vec![WellKnownLabel::ComposeService]).map_err(|e| invalid(e.to_string()))?;
     let mut running: Vec<ServiceName> = client
@@ -208,17 +314,38 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
     if let Some(w) = at.compose.warning(&at.project, "whether it sets `name:`") {
         warnings.push(w);
     }
-    let dependents = scan::dependents(
+    let mut dependents = scan::dependents(
         ctx,
         &scan::Subject {
             node: &node,
             project: &at.project,
             dir: &at.dir,
-            dataset: Some(&from.to_string()),
+            dataset: from.as_ref().map(ToString::to_string).as_deref(),
             networks: &at.networks,
         },
     )
     .await?;
+    dependents.extend(own_references(ctx, &node, &at, dependents.len()).await);
+    if let FixReferences::Ids(ids) = &req.fix_references
+        && let Some(bad) = ids
+            .iter()
+            .find(|i| !dependents.iter().any(|d| d.fixable && &d.id == *i))
+    {
+        return Err(invalid(format!(
+            "fix_references: {bad} is not a fixable dependent of this rename (see the preflight)"
+        )));
+    }
+    // A file in the project directory is named by its new path.
+    let moved = |path: &str| match scan::path_spans(path, &at.dir).first() {
+        Some(0) => format!("{new_dir}{}", &path[at.dir.len()..]),
+        _ => path.to_string(),
+    };
+    let fixes: Vec<(String, String)> = dependents
+        .iter()
+        .filter(|d| d.fixable && req.fix_references.wants(&d.id))
+        .filter(|d| matches!(d.kind.as_str(), "compose_reference" | "env_reference"))
+        .map(|d| (d.id.clone(), moved(&d.where_)))
+        .collect();
     let mut steps = vec![
         PlannedStep::new(
             "stop",
@@ -226,7 +353,18 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         ),
         PlannedStep::new(
             "rename_source",
-            format!("zfs rename {from} {to} (unshare and release NFS state first)"),
+            match (&from, &to, at.storage) {
+                (Some(from), Some(to), _) => {
+                    format!("zfs rename {from} {to} (unshare and release NFS state first)")
+                }
+                (_, _, Storage::Btrfs) => {
+                    format!(
+                        "rename btrfs subvolume {} to {new_dir} (dir.rename)",
+                        at.dir
+                    )
+                }
+                _ => format!("rename directory {} to {new_dir} (dir.rename)", at.dir),
+            },
         ),
     ];
     if let Some((rn, old, new)) = &replica {
@@ -239,14 +377,31 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
             "check source and replica still share a snapshot",
         ));
     }
+    if uuid.is_some() {
+        steps.push(PlannedStep::new(
+            "verify_uuid",
+            format!("check {new_dir} is the same subvolume (its UUID)"),
+        ));
+    }
     steps.push(PlannedStep::new(
         "env",
         format!("set PROJECT_BASE_PATH={new_dir} in {new_dir}/.env"),
     ));
-    steps.push(PlannedStep::new(
-        "sanoid",
-        format!("move the sanoid sections of {from} to {to}"),
-    ));
+    if let (Some(from), Some(to)) = (&from, &to) {
+        steps.push(PlannedStep::new(
+            "sanoid",
+            format!("move the sanoid sections of {from} to {to}"),
+        ));
+    }
+    let mut files: Vec<&str> = fixes.iter().map(|(_, f)| f.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    if !files.is_empty() {
+        steps.push(PlannedStep::new(
+            "fix_references",
+            format!("replace {} with {new_dir} in {}", at.dir, files.join(", ")),
+        ));
+    }
     steps.push(PlannedStep::new(
         "start",
         format!(
@@ -278,6 +433,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         at,
         from,
         to,
+        to_ref,
+        uuid,
+        fixes,
         new_dir,
         new_project,
         replica,
@@ -290,6 +448,50 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         named,
         warnings,
     })
+}
+
+/// The project's own compose and `.env` lines that name its directory by
+/// its absolute path, as dependents numbered on from `after` (the
+/// `PROJECT_BASE_PATH` line is the env step's).
+async fn own_references(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    at: &Located,
+    after: usize,
+) -> Vec<super::Dependent> {
+    let mut own = Vec::new();
+    for f in at.compose.files.iter().filter(|f| !f.included) {
+        for (line, text) in scan::text_references(&f.text, &at.dir) {
+            own.push(("compose_reference", f.path.clone(), line, text));
+        }
+    }
+    let env_path = format!("{}/.env", at.dir);
+    if let Some(text) = scan::read_text(ctx, node, &env_path).await {
+        let base = crate::standards::BASE_PATH_VAR;
+        for (line, l) in scan::text_references(&text, &at.dir) {
+            let l = l.trim_start();
+            let l = l.strip_prefix("export ").unwrap_or(l).trim_start();
+            if !l.starts_with(base) {
+                own.push((
+                    "env_reference",
+                    env_path.clone(),
+                    line,
+                    scan::env_line_name(&text, line),
+                ));
+            }
+        }
+    }
+    own.into_iter()
+        .enumerate()
+        .map(|(i, (kind, where_, line, text))| super::Dependent {
+            kind: kind.to_string(),
+            where_,
+            line: Some(line),
+            text,
+            id: format!("ref-{}", after + i + 1),
+            fixable: true,
+        })
+        .collect()
 }
 
 /// The preflight alone.
@@ -366,12 +568,28 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
     .await;
     let shared = p.sharenfs != "off" && p.sharenfs != "-";
     run.step("rename_source", async {
-        let exists = zfs_prop(ctx, node, &p.to, "type").await.is_ok();
+        let (Some(from), Some(to)) = (&p.from, &p.to) else {
+            // A subvolume or a plain directory: one `dir.rename`.
+            let there = ctx
+                .client(node)?
+                .call::<PathResolve>(&PathResolveParams {
+                    path: p.to_ref.clone().into(),
+                    role: Role::Admin,
+                })
+                .await?;
+            if there.exists {
+                return Ok(StepEnd::Skipped(format!("{} exists", p.new_dir)));
+            }
+            return Ok(StepEnd::Done(
+                super::storage::rename(ctx, node, &p.at.dir_ref, &p.to_ref).await?,
+            ));
+        };
+        let exists = zfs_prop(ctx, node, to, "type").await.is_ok();
         if exists {
-            return Ok(StepEnd::Skipped(format!("{} exists", p.to)));
+            return Ok(StepEnd::Skipped(format!("{to} exists")));
         }
         Ok(StepEnd::Done(
-            rename_in_session(ctx, node, p.keys.clone(), &p.from, &p.to, shared).await?,
+            rename_in_session(ctx, node, p.keys.clone(), from, to, shared).await?,
         ))
     })
     .await;
@@ -382,7 +600,10 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
             .is_some_and(|s| s.status == super::StepStatus::Failed)
     {
         // Put back what the rename took away.
-        if shared && let (Ok(dataset), Ok(c)) = (ds(&p.from), ctx.client(node)) {
+        if shared
+            && let Some(from) = &p.from
+            && let (Ok(dataset), Ok(c)) = (ds(from), ctx.client(node))
+        {
             let params = DatasetParams {
                 dataset,
                 role: Role::Admin,
@@ -399,16 +620,44 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
             "stop",
             json!({"why": "the source was not renamed: shares and services put back"}),
         );
-        run.left(LeftItem::new(
-            "nfs",
-            node,
-            format!(
-                "on each NFS client: findmnt -rn -t nfs4 -o TARGET | grep {} | sort -r, unmount \
-                 deepest first; then re-run",
-                p.at.dir
-            ),
-            "NFS state may still hold the dataset",
-        ));
+        if p.at.storage == Storage::Zfs {
+            run.left(LeftItem::new(
+                "nfs",
+                node,
+                format!(
+                    "on each NFS client: findmnt -rn -t nfs4 -o TARGET | grep {} | sort -r, \
+                     unmount deepest first; then re-run",
+                    p.at.dir
+                ),
+                "NFS state may still hold the dataset",
+            ));
+        } else {
+            run.left(LeftItem::new(
+                "held",
+                node,
+                format!(
+                    "stop what holds {} (the error's data.holders names it), then re-run",
+                    p.at.dir
+                ),
+                "the directory was in use, so it was not renamed",
+            ));
+        }
+    }
+    if let Some(before) = &p.uuid {
+        run.step("verify_uuid", async {
+            match super::storage::subvolume_uuid(ctx, node, &p.to_ref).await? {
+                Some(u) if &u == before => Ok(StepEnd::Done(json!({"uuid": u}))),
+                Some(u) => Err(HlError::Fs(format!(
+                    "{} is subvolume {u}, not the {before} that was renamed",
+                    p.new_dir
+                ))),
+                None => Err(HlError::Fs(format!(
+                    "{} is not a btrfs subvolume after the rename",
+                    p.new_dir
+                ))),
+            }
+        })
+        .await;
     }
     if let Some((rn, old, new)) = &p.replica {
         run.step("rename_replica", async {
@@ -434,7 +683,10 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
             ));
         }
         run.step("verify_common", async {
-            match common_guid(ctx, (node, &p.to), (rn, new)).await? {
+            let to =
+                p.to.as_ref()
+                    .ok_or_else(|| invalid("a replica without a dataset"))?;
+            match common_guid(ctx, (node, to), (rn, new)).await? {
                 Some(g) => Ok(StepEnd::Done(json!({"guid": g}))),
                 None => Ok(StepEnd::Skipped(
                     "no common snapshot after the rename".into(),
@@ -445,11 +697,23 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
     }
     run.step("env", async { rewrite_env(ctx, &p).await }).await;
     let mut sanoid_left = Vec::new();
-    run.step("sanoid", async {
-        move_sanoid(ctx, &p, &mut sanoid_left).await
-    })
-    .await;
+    if let (Some(from), Some(to)) = (&p.from, &p.to) {
+        run.step("sanoid", async {
+            move_sanoid(ctx, &p, from, to, &mut sanoid_left).await
+        })
+        .await;
+    }
     for l in sanoid_left {
+        run.left(l);
+    }
+    let mut fixed_left = Vec::new();
+    if !p.fixes.is_empty() {
+        run.step("fix_references", async {
+            Ok(fix_references(ctx, &p, &mut fixed_left).await)
+        })
+        .await;
+    }
+    for l in fixed_left {
         run.left(l);
     }
     run.step("start", async {
@@ -491,7 +755,9 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
     // Every dependent the rename does not change itself (it moves the
     // sanoid sections; the rescan re-reads the host references).
     for d in &p.dependents {
-        if matches!(d.kind.as_str(), "sanoid_section" | "host_reference") {
+        if matches!(d.kind.as_str(), "sanoid_section" | "host_reference")
+            || p.fixes.iter().any(|(id, _)| *id == d.id)
+        {
             continue;
         }
         run.left(LeftItem::new(
@@ -506,7 +772,8 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
             "host_reference",
             format!("{path}:{line}"),
             text,
-            "still names the old path: replace it, then systemctl daemon-reload and restart the unit",
+            "still names the old path (a host file outside every root, never rewritten): replace it \
+             with the new path, then systemctl daemon-reload and restart the unit",
         ));
     }
     if p.new_project != p.at.project {
@@ -539,6 +806,91 @@ pub async fn rename(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<Journal> {
         run.left(LeftItem::new(kind, node, what, "not changed by the rename"));
     }
     run.finish()
+}
+
+/// Rewrite each file `p.fixes` names: every whole-path occurrence of the
+/// old directory replaced by the new one ([`scan::replace_path`]), through
+/// the file tools' validated write, compare-and-swapped on the content read
+/// (a compose file faces the content gate and the standards as any write).
+/// A file that cannot be rewritten does not fail the rename: it is left for
+/// the owner, with why. Another project whose files changed is left an
+/// `up` to apply them.
+async fn fix_references(
+    ctx: &LifecycleCtx<'_>,
+    p: &RenamePlan,
+    left: &mut Vec<LeftItem>,
+) -> StepEnd {
+    let node = p.req.node.as_str();
+    let mut files: Vec<&str> = p.fixes.iter().map(|(_, f)| f.as_str()).collect();
+    files.sort_unstable();
+    files.dedup();
+    let mut rewritten = Vec::new();
+    let mut unchanged = Vec::new();
+    for path in files {
+        match rewrite_one(ctx, node, path, &p.at.dir, &p.new_dir).await {
+            Ok(0) => unchanged.push(path.to_string()),
+            Ok(n) => {
+                rewritten.push(json!({"path": path, "replaced": n}));
+                if !path.starts_with(&format!("{}/", p.new_dir)) {
+                    left.push(LeftItem::new(
+                        "compose_up",
+                        path,
+                        "homelab_compose up of the project this file belongs to",
+                        "its file now names the new path; its containers still run with the old",
+                    ));
+                }
+            }
+            Err(e) => left.push(LeftItem::new(
+                "reference",
+                path,
+                format!("replace {} with {} by hand", p.at.dir, p.new_dir),
+                &format!("the rename could not rewrite it: {e}"),
+            )),
+        }
+    }
+    StepEnd::Done(json!({"rewritten": rewritten, "already": unchanged}))
+}
+
+/// `path` with `old` replaced by `new`; how many were.
+async fn rewrite_one(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    path: &str,
+    old: &str,
+    new: &str,
+) -> Result<usize> {
+    let policy = ctx.client(node)?.policy().await?;
+    let pref = policy.path_ref_str(path)?;
+    let resolved = crate::files::target::resolve_root_file(
+        ctx.runner.as_ref(),
+        ctx.inv,
+        ctx.cfg,
+        ctx.caller.clone(),
+        node,
+        &pref.root,
+        &crate::files::target::FileSelector::Relative(pref.rel.to_string()),
+        crate::fs::guard::Operation::Mutate,
+    )
+    .await?;
+    let read = crate::files::read::read_write_base(ctx.runner.as_ref(), &resolved).await?;
+    let (after, n) = scan::replace_path(&read.content, old, new);
+    if n == 0 {
+        return Ok(0);
+    }
+    let entry = ctx.entry(node)?.clone();
+    crate::files::change::write_validated(
+        ctx.runner.as_ref(),
+        &entry,
+        &resolved,
+        &read.content,
+        &after,
+        &crate::files::attrs::AttrRequest::default(),
+        ctx.holder(Lifecycle::Rename.op()),
+        None,
+        ctx.judge.write_gate().with_standards(ctx.standards),
+    )
+    .await?;
+    Ok(n)
 }
 
 /// One property of `d` on `node` (`zfs.get`).
@@ -652,19 +1004,21 @@ fn set_base_path(content: &str, dir: &str) -> Result<Option<(String, bool)>> {
 async fn move_sanoid(
     ctx: &LifecycleCtx<'_>,
     p: &RenamePlan,
+    from_ds: &DatasetName,
+    to_ds: &DatasetName,
     left: &mut Vec<LeftItem>,
 ) -> Result<StepEnd> {
     let node = p.req.node.as_str();
-    let names = scan::sanoid_sections(ctx, node, &p.from.to_string()).await?;
+    let names = scan::sanoid_sections(ctx, node, &from_ds.to_string()).await?;
     if names.is_empty() {
         return Ok(StepEnd::Skipped("no section".into()));
     }
     let zfs = ctx.zfs(node, Lifecycle::Rename.op()).await?;
-    let from = p.from.to_string();
+    let from = from_ds.to_string();
     let mut moved = Vec::new();
     let mut stale = Vec::new();
     for name in names {
-        let new_name = format!("{}{}", p.to, &name[from.len()..]);
+        let new_name = format!("{to_ds}{}", &name[from.len()..]);
         let old = Dataset::parse(&name).map_err(|e| invalid(e.to_string()))?;
         let new = Dataset::parse(&new_name).map_err(|e| invalid(e.to_string()))?;
         let got = zfs.sanoid_get(&old).await?;

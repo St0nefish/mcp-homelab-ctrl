@@ -5818,6 +5818,25 @@ lifecycle tool whose plan fires none runs unasked.
 **Grants.** The lifecycle ops that reach beyond one project
 (`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
 
+**Storage, per node filesystem.** Create, teardown and rename work on every
+filesystem the inventory supports. The node's inventory `filesystem` decides
+how a project's storage is made, removed and renamed, in one place
+(`lifecycle::storage::Storage`); everything else a lifecycle does is the same
+on every node. Each verb is an existing helper op, but for the rename of a
+subvolume or directory (`dir.rename`):
+
+| `filesystem` | storage | create | teardown (irreversible) | rename |
+| --- | --- | --- | --- | --- |
+| `zfs` | a dataset mounted at the project directory | `zfs.create`, a sanoid section | `zfs destroy -r`, its sanoid sections, its syncoid replica | `zfs.rename` of the dataset and its replica |
+| `btrfs` | a subvolume | `btrfs.subvolume_create` (with `.snapshots`), `file.attrs` | each `pre-` snapshot (`btrfs.snapshot_delete`), the compose files (`file.remove`), the subvolume (`btrfs.subvolume_delete`): its snapshots go with it, nothing can be restored | `dir.rename`, the subvolume UUID checked after |
+| `directory` | a plain directory | `dir.create` | every file (`file.remove`), then every directory deepest first (`dir.remove`): no snapshot, nothing can be restored | `dir.rename` |
+
+Sanoid and the replica are ZFS's. On btrfs this tool configures no snapshot
+retention (snapper or btrbk, where used, are configured by hand), and a
+create says so in `warnings`; on a directory node there is no snapshot at all.
+The approval prompt's step lines name the backend and what cannot be
+undone.
+
 ### `homelab_project_route`
 
 Give a project its own reverse-proxy network on a node's traefik, or take
@@ -5861,15 +5880,17 @@ attached: `lifecycle_incomplete` with the cause `conflict`, reason
 
 ### `homelab_project_create`
 
-A new compose project on a ZFS node, in the homelab's layout. Ops
+A new compose project in the node's projects root, in the homelab's layout,
+on any node filesystem. Ops
 `project.create` and (with `preflight: true`) `project.create_preflight`;
 mode `dynamic`. Grantable on a root rule, or a project rule naming the new
 project; never on a node rule.
 
 **Arguments:** `node`; `project` (`[a-z0-9][a-z0-9_-]*`, the name compose
 derives from the directory); `owner?`, `group?`, `mode?` (of the project
-directory, as `homelab_dataset_create`); `props?` (properties beyond the
-node's configured ones); `route?: {slug?}` (slug default the project's
+directory, as `homelab_dataset_create`, on every backend); `props?` (ZFS
+properties beyond the node's configured ones; `invalid_input` on a btrfs or
+directory node); `route?: {slug?}` (slug default the project's
 name, at most 16 characters); `scaffold?: {services: [{name, image,
 pin_reason?, healthcheck?, no_healthcheck?, probe?, publish?: [{host,
 container}], routed?, egress?, port?}]}`; `preflight?`; `reason?`; `changelog?`. Each
@@ -5882,16 +5903,22 @@ true` mounts the static busybox of `busybox:musl` at `/probe` (an image
 mount, Docker Engine 28 or newer), for an argv healthcheck of an image
 without a shell or HTTP client (**standards**).
 
-The node needs exactly one projects root, mounted from a ZFS dataset
-(else `invalid_input`; a node without ZFS is `unsupported`). The node's
+The node needs exactly one projects root (else `invalid_input`); on ZFS it
+is the mountpoint of a dataset. On ZFS the node's
 `standards.nodes.<node>.datasets` give the properties (`props`) and the
 sanoid template (`sanoid_template`) of every create; they never ask.
 
-**Steps:** `dataset` (`<the root's dataset>/<project>`, its mountpoint
-inherited; skipped when it exists holding only what a create writes);
+**Steps:** the storage step, by the node's filesystem: `dataset` on ZFS
+(`<the root's dataset>/<project>`, its mountpoint inherited), then
 `sanoid` (a section `use_template = <sanoid_template>`; skipped without a
 template, a sanoid section in the node policy, or when a recursive
-ancestor covers it; on NixOS left for you as a nix-config edit); `env`
+ancestor covers it; on NixOS left for you as a nix-config edit);
+`subvolume` on btrfs (`btrfs.subvolume_create`, the node policy's
+`btrfs.subvolumes` must cover the projects root; then `file.attrs` for
+`owner`/`group`/`mode`); `directory` on a directory node (`dir.create`
+with them). The storage step is skipped when the project directory
+exists holding only what a create writes (`.env`, `secrets`,
+`compose.yaml`, `.snapshots`); `env`
 (`.env` holding `PROJECT_BASE_PATH=<project dir>`, through the file write
 path; another content is `denied`, rule `lifecycle:file_differs`);
 `secrets_dir` (`secret.dir_ensure`); with `route` the
@@ -5913,15 +5940,15 @@ written; a grant's render with a refusal fails the step.
 **Refused before anything runs:** a bad name, slug or scaffold
 (`invalid_input`), a scaffold service with neither `healthcheck` nor
 `no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); a node
-without ZFS (`unsupported`, with a hint); a directory that exists and is
-not the project's
-dataset (`denied`, `lifecycle:project_exists`) or a dataset holding other
-files (`lifecycle:dataset_not_empty`); a grant's `route`
+`props` on a btrfs or directory node (`invalid_input`); a directory that
+exists and is not the project's dataset (ZFS) or subvolume (btrfs), or is
+not a directory (`denied`, `lifecycle:project_exists`), or one holding
+other files (`lifecycle:dataset_not_empty`); a grant's `route`
 (`forbidden_by_grant`: routing edits the owner's traefik, ask the owner to
 run `homelab_project_route`) or a property it may not set.
 
-**Approval:** the owner is asked once, every step listed, when the dataset
-is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
+**Approval:** the owner is asked once, every step listed, when the ZFS
+dataset is outside `fs.allow_datasets` (`write_unlisted_dataset`), a property
 beyond a grant's is given (`dataset_props`), or a route is added
 (`rp_change`); an unrouted create with the configured properties runs
 unasked. **Left for you:** router rules and host labels, the services'
@@ -5948,37 +5975,60 @@ grantable.
 `EnvironmentFile=` name, systemd-networkd, cron, `/usr/local/{bin,sbin}`
 and `authorized_keys.d` lines naming the project directory:
 `host.ref_scan`), `sanoid_section` (sections at or under the dataset:
-`sanoid.get`), `foreign_attachment` (other projects' containers on its
+`sanoid.get`, ZFS), `foreign_attachment` (other projects' containers on its
 networks), `external_network_consumer` (other projects joining one of its
 networks as `external`, with file and line), `bind_into_project` (other
-projects binding a path under its directory), `named_volume`, and
+projects binding a path under its directory), `compose_reference` and
+`env_reference` (lines of other projects' compose and `.env` files naming
+the directory at a path boundary, with file and line; an `.env` line is
+shown by its key only, never its value), `named_volume`, and
 `policy_entry` (node policy entries naming the directory or dataset, in
 the config repo). Grants, `server.yaml` exceptions, kopia policies and
 application allowlists are not checked (said in `warnings`).
 
 **Refused before anything runs, for every caller:** a destroy blocker the
 call does not resolve (`denied`, rule `lifecycle:destroy_blocked`,
-`data.blockers`): a hold not in `release_holds`, a clone, a mount or a
-holder that is not one of the project's own containers (those the
-`compose_down` step resolves); the traefik project
+`data.blockers`). On ZFS: a hold not in `release_holds`, a clone, a mount
+or a holder that is not one of the project's own containers (those the
+`compose_down` step resolves). On btrfs: `btrfs.destroy_preflight`'s
+blockers less those the teardown resolves itself (its `pre-` snapshots,
+its compose files, its own containers): a nested subvolume, a mount of it
+or beneath it, a holder outside the project, the default subvolume. On a
+directory node: a mount at or beneath it (`proc.mounts`), a symlink, a
+hard-linked file, a device, FIFO or socket, an entry the policy hides, more
+than 100000 entries (the file tools remove none of those: remove them by
+hand), and another project's container binding a path in it; the traefik
+project
 (`lifecycle:traefik_project`); this server's own project (`self_target`:
 use the CLI).
 
 **Steps:** `compose_down`; `own_networks` (each network labelled with the
 project still present, `docker.network_remove`); the
-`homelab_project_route` remove steps for its `net-rp-*` network when no
-other project joins it (the network its compose files join as `external`;
-when compose cannot render the project, read from the files as written,
-without includes or interpolation, plus any `net-rp-*` one of its
-containers is attached to now, and `warnings` names the render error;
-when the files cannot be read either, only the attached one, and
-`left_for_you` has an `rp_network` item for one it could not see);
-`destroy` (`zfs destroy -r` of the dataset, with
-its own preflight, lock session and NFS release); `sanoid` (every section
-at or under the dataset, removed after the destroy: a failed destroy
-leaves the data snapshotted); `destroy_replica` (`<replica prefix>/<dataset>`
-on the node's `standards.nodes.<node>.replica` node, unless
-`keep_replica`). **Left for you:** every dependent, the named volumes
+`homelab_project_route` remove steps for every `net-rp-*` network of the
+project no other project joins, all taken out of traefik's compose file in
+one `edit` and one `up`, then each removed (`network_remove`, and
+`network_remove:<network>` for each one after the first); one another
+project joins is left for you (`rp_network`). Its networks are the ones its
+compose files join as `external` (when compose cannot render the project,
+read from the files as written, without includes or interpolation, plus any
+`net-rp-*` one of its containers is attached to now, and `warnings` names
+the render error; when the files cannot be read either, only the attached
+ones, and `left_for_you` has an `rp_network` item for one it could not
+see);
+`destroy`, by the node's filesystem: on ZFS `zfs destroy -r` of the
+dataset, with its own preflight, lock session and NFS release, then
+`sanoid` (every section at or under the dataset, removed after the
+destroy: a failed destroy leaves the data snapshotted) and
+`destroy_replica` (`<replica prefix>/<dataset>` on the node's
+`standards.nodes.<node>.replica` node, unless `keep_replica`); on btrfs
+each `pre-` snapshot of the subvolume deleted, its compose files removed
+(the helper refuses to delete a subvolume that still holds one), then the
+subvolume deleted, the helper re-checking every blocker under its lock;
+on a directory node, in one lock session over the project, every file
+removed (`file.remove`), then every directory deepest first and the
+project directory (`dir.remove`), the tree walked again first and the
+step failed, nothing removed, if it now holds what the plan would have
+refused. A directory that is gone is `skipped`. **Left for you:** every dependent, the named volumes
 (compose `down` keeps them), `systemctl disable` of referencing units,
 policy entries, kopia policies.
 
@@ -5989,32 +6039,46 @@ prints the preflight, then asks for `<node>/<project>` typed unless
 
 ### `homelab_project_rename`
 
-Move a dataset-backed project to a new directory and dataset name, with
-its replica. Ops `project.rename` and (with `preflight: true`)
+Move a project to a new directory name, on any node filesystem: on ZFS its
+dataset and replica are renamed with it. Ops `project.rename` and (with `preflight: true`)
 `project.rename_preflight`; mode `always`; not grantable.
 
 **Arguments:** `project`; `node`; `to` (the new directory and dataset
-leaf, `[a-z0-9][a-z0-9_-]*`); `preflight?`; `reason?`; `changelog?`.
+leaf, `[a-z0-9][a-z0-9_-]*`); `fix_references?` (`["all"]`, the default;
+`["none"]`; or dependent ids from the preflight, `["ref-3", "ref-5"]`; an
+id that is not a fixable dependent is `invalid_input`); `preflight?`;
+`reason?`; `changelog?`.
 
-**Plan:** the project's directory must be the mountpoint of its own
-dataset (else `unsupported`: rename it by hand); the helper's
+**Plan:** the new directory must not exist (`denied`, rule
+`lifecycle:exists`). On ZFS the project's directory must be the
+mountpoint of its own dataset (else `invalid_input`: rename it by hand); the helper's
 `zfs.rename_keys` must accept the rename (same pool, target absent, its
 mountpoint absent or empty, the dataset policy; the admin needs no
 `allow_datasets` entry). With a `standards.nodes.<node>.replica`, the
 replica `<prefix>/<dataset>` and the source must share a snapshot (the
 newest replica snapshot whose `guid` the source also has), else `denied`,
 rule `lifecycle:no_common_snapshot` (syncoid would send everything again);
-a replica that does not exist is not renamed. The traefik project and the
-server's own (`self_target`) are refused. It records the running services
-and `sharenfs`, and reports the dependents of the old path as teardown
-does.
+a replica that does not exist is not renamed. On btrfs or a directory
+node the project directory must be a first-level entry of its projects
+root, and a btrfs subvolume's UUID is recorded. The traefik project and
+the server's own (`self_target`) are refused. It records the running
+services and (ZFS) `sharenfs`, and reports the dependents of the old path
+as teardown does, plus the project's own compose and `.env` lines that
+name its directory by its absolute path (`compose_reference`,
+`env_reference`; the `PROJECT_BASE_PATH` line is the `env` step's).
 
 **Steps:** `stop` (compose `stop`, then `rm`; networks kept);
-`rename_source` (one `lock.session` over the rename keys: `zfs.unshare`
-and `nfsd.unlock_filesystem` when the dataset is shared, then
-`zfs.rename`; when it fails, the share and the services are put back,
-`stop` reads `compensated`, and `left_for_you` names the NFS unmount to do
-on each client); `rename_replica` (on the replica node; a failure leaves
+`rename_source`: on ZFS one `lock.session` over the rename keys,
+`zfs.unshare` and `nfsd.unlock_filesystem` when the dataset is shared, then
+`zfs.rename`; on btrfs or a directory node one `dir.rename`, which refuses
+while anything holds the directory (`conflict`, reason `held`,
+`data.holders`: a mount at or beneath it, a mount of it in a container's
+namespace, a process working in it), across filesystems
+(`cross_device`) and onto a name that exists. When it fails, the share
+(ZFS) and the services are put back, `stop` reads `compensated`, and
+`left_for_you` names the NFS unmount to do on each client (ZFS) or what
+to stop (`held`); `verify_uuid` (btrfs: the subvolume at the new path has
+the recorded UUID, the counterpart of the ZFS guid check); `rename_replica` (on the replica node; a failure leaves
 the exact `zfs rename` and warns that the next syncoid run sends
 everything); `verify_common` (the guid check again under the new names);
 `env` (`PROJECT_BASE_PATH` rewritten in the new `.env`, compare-and-swapped
@@ -6031,9 +6095,29 @@ set under the new one, its keys kept, then the old one removed: a set
 that fails fails the step with the old section intact and a
 `sanoid_section` item saying the new name has no snapshots configured; a
 remove that fails after it leaves the step done, its `not_removed` listing
-the old section, and a `sanoid_section` item naming it); `start` (`up` of
+the old section, and a `sanoid_section` item naming it; ZFS only);
+`fix_references` (when a selected reference exists: every file a selected
+`compose_reference` or `env_reference` names has each whole-path
+occurrence of the old directory replaced with the new one, through the
+file tools' validated write, compare-and-swapped on the content read, so a
+compose file faces the content gate and the standards as any write; a
+file that cannot be rewritten is left for you with why, and the step still
+completes; another project whose file changed is left a `compose_up`
+item, its containers still running with the old path); `start` (`up` of
 the services that ran); `rescan` (`host.ref_scan` of the old path: each
 line still naming it is left for you).
+
+**What `fix_references` rewrites, and what it never does.** It rewrites
+only lines of compose and `.env` files beneath a policy root: this
+project's and other projects' on the node. A host file outside every root
+(systemd units, the scripts they run, cron, `/usr/local/bin`,
+`authorized_keys.d`) is never rewritten: it stays in `left_for_you`
+(`host_reference`) with the replacement to make, then a `systemctl
+daemon-reload`. Node policy entries (`fs.allow_paths`, `fs.block_paths`,
+`allow_datasets`) are the config repo's and stay `policy_entry` items;
+sanoid sections are moved by the `sanoid` step (ZFS); a NixOS-managed unit
+is not fixable. Other files inside project directories (an application's
+own configuration naming the path) are not scanned.
 
 The compose `name:` and the project's own network names are not
 rewritten: with `name:` set nothing changes; without it the project name
@@ -6046,8 +6130,9 @@ every dependent the rename does not change itself (all but the sanoid
 sections it moves and the host references the rescan reports), and policy
 entries, grants and kopia policies naming the old path.
 
-**CLI:** `hlctrl project-rename <project> --node N --to NEW [--preflight]
-[--reason R] [--no-changelog]`.
+**CLI:** `hlctrl project-rename <project> --node N --to NEW
+[--fix-references all|none|ref-1,ref-2] [--preflight] [--reason R]
+[--no-changelog]`.
 
 ### `homelab_drift`
 

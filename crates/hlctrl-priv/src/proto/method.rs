@@ -53,6 +53,7 @@ methods! {
     DirList => "dir.list",
     DirCreate => "dir.create",
     DirRemove => "dir.remove",
+    DirRename => "dir.rename",
     FileRead => "file.read",
     FileWrite => "file.write",
     FileAttrs => "file.attrs",
@@ -206,6 +207,7 @@ impl Method {
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRename
             | Method::FileWrite
             | Method::FileAttrs
             | Method::FileRemove
@@ -262,6 +264,7 @@ impl Method {
             | Method::DirList
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRename
             | Method::FileRead
             | Method::FileWrite
             | Method::FileAttrs

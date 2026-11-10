@@ -1,7 +1,9 @@
 //! Helper VM suite, the project lifecycle ops: `zfs.rename` in a session
 //! over `zfs.rename_keys` and back, a snapshot's `guid`,
 //! `docker.network_remove` refusing a network with a container attached,
-//! and `host.ref_scan` over a planted unit and the script it runs.
+//! `host.ref_scan` over a planted unit and the script it runs, `dir.rename`
+//! of a plain project directory (`itest`) and of a btrfs subvolume
+//! (`lcapps`), and a project subvolume's delete in the teardown's order.
 //!
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   ./integration/vm-local-test.sh helper_lifecycle
@@ -149,4 +151,119 @@ async fn helper_lifecycle_ref_scan_finds_a_planted_unit() {
         .map(|m| (m.path.as_str(), m.line))
         .collect();
     assert_eq!(hits, vec![(script.as_str(), 2)], "{r:?}");
+}
+
+/// `dir.rename` of a plain project directory in the `itest` projects root:
+/// refused while a process works in it (`held`, naming it), refused onto
+/// a name that exists, then renamed with its content and back.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_lifecycle_dir_rename_of_a_plain_project_directory() {
+    use hlctrl_core::priv_client::proto::fs_ops::DirRename;
+    let client = helper::client();
+    let a = unique("lcdir");
+    let b = unique("lcdir");
+    let base = "/srv/hlctrl-compose-itest";
+    guest_root_ok(&format!(
+        "install -d {base}/{a}/data {base}/{b}-taken && printf 'x\\n' > {base}/{a}/data/f"
+    ));
+    let rename = |from: &str, to: &str| {
+        call::<DirRename>(
+            &client,
+            json!({"from": {"root": "itest", "rel": from}, "to": {"root": "itest", "rel": to}}),
+        )
+    };
+    // A process with its cwd in it holds it.
+    let pidfile = format!("/tmp/{a}.pid");
+    guest_root_ok(&format!(
+        "cd {base}/{a}/data && (sleep 60 </dev/null >/dev/null 2>&1 & echo $! > {pidfile}) && sleep 1"
+    ));
+    let e = rename(&a, &b).await.unwrap_err();
+    let data = expect_kind(&e, "conflict");
+    assert_eq!(data["reason"], "held", "{data:?}");
+    guest_root_ok(&format!("kill $(cat {pidfile}); rm -f {pidfile}; sleep 1"));
+    let e = rename(&a, &format!("{b}-taken")).await.unwrap_err();
+    assert_eq!(expect_kind(&e, "conflict")["reason"], "exists");
+    rename(&a, &b).await.expect("renamed once free");
+    assert_eq!(guest_root_ok(&format!("cat {base}/{b}/data/f")), "x\n");
+    assert!(guest_root(&format!("test -e {base}/{a}")).status != 0);
+    // Deeper than a project directory, or the root itself: refused.
+    let e = rename(&format!("{b}/data"), "elsewhere").await.unwrap_err();
+    expect_kind(&e, "schema");
+    rename(&b, &a).await.expect("renamed back");
+    guest_root_ok(&format!("rm -rf {base}/{a} {base}/{b}-taken"));
+}
+
+/// A subvolume-backed project in the btrfs projects root `lcapps`: created
+/// with `btrfs.subvolume_create`, renamed with `dir.rename` (the same
+/// subvolume, UUID unchanged), its delete blocked while it holds a compose
+/// file and a `pre-` snapshot, then deleted once both are gone — the
+/// teardown's order.
+#[tokio::test]
+#[ignore]
+#[serial]
+async fn helper_lifecycle_btrfs_project_subvolume_rename_and_teardown() {
+    use hlctrl_core::priv_client::proto::btrfs_ops::{
+        BtrfsBlocker, BtrfsDestroyPreflight, BtrfsSnapshot, BtrfsSnapshotDelete,
+        BtrfsSubvolumeCreate, BtrfsSubvolumeDelete, BtrfsSubvolumeShow,
+    };
+    use hlctrl_core::priv_client::proto::fs_ops::DirRename;
+    let client = helper::client();
+    let a = unique("lcbt");
+    let b = unique("lcbt");
+    let base = "/testbtrfs/lcapps";
+    let at = |n: &str| json!({"root": "lcapps", "rel": n});
+    call::<BtrfsSubvolumeCreate>(&client, json!({"subvolume": at(&a)}))
+        .await
+        .expect("subvolume create");
+    let uuid = call::<BtrfsSubvolumeShow>(&client, json!({"path": at(&a)}))
+        .await
+        .expect("show")
+        .expect("a subvolume")
+        .uuid;
+    guest_root_ok(&format!(
+        "printf 'services: {{}}\\n' > {base}/{a}/compose.yaml"
+    ));
+    call::<DirRename>(&client, json!({"from": at(&a), "to": at(&b)}))
+        .await
+        .expect("dir.rename of a subvolume");
+    let after = call::<BtrfsSubvolumeShow>(&client, json!({"path": at(&b)}))
+        .await
+        .expect("show")
+        .expect("still a subvolume");
+    assert_eq!(after.uuid, uuid, "a rename keeps the subvolume");
+    let snap = call::<BtrfsSnapshot>(&client, json!({"subvolume": at(&b), "slug": "lc"}))
+        .await
+        .expect("pre- snapshot");
+    let pre = call::<BtrfsDestroyPreflight>(&client, json!({"subvolume": at(&b)}))
+        .await
+        .expect("preflight");
+    assert!(
+        pre.blockers
+            .iter()
+            .any(|x| matches!(x, BtrfsBlocker::ProjectDirectory { .. })),
+        "{pre:?}"
+    );
+    assert!(
+        pre.blockers
+            .iter()
+            .any(|x| matches!(x, BtrfsBlocker::NestedSubvolume { .. })),
+        "{pre:?}"
+    );
+    call::<BtrfsSnapshotDelete>(&client, json!({"snapshot": snap.snapshot}))
+        .await
+        .expect("snapshot delete");
+    guest_root_ok(&format!("rm {base}/{b}/compose.yaml"));
+    let pre = call::<BtrfsDestroyPreflight>(&client, json!({"subvolume": at(&b)}))
+        .await
+        .expect("preflight");
+    assert!(pre.blockers.is_empty(), "{pre:?}");
+    call::<BtrfsSubvolumeDelete>(
+        &client,
+        json!({"subvolume": at(&b), "subvolume_id": pre.subvolume_id}),
+    )
+    .await
+    .expect("subvolume delete");
+    assert!(guest_root(&format!("test -e {base}/{b}")).status != 0);
 }

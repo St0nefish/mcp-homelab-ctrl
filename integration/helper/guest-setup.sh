@@ -162,6 +162,9 @@ install -d -o root -g root -m 0755 /testbtrfs/hl/vol1/.snapshots
 # Where the mcp suite's btrfs_node creates and deletes subvolumes
 # (`btrfs.subvolumes` in policy.yaml).
 install -d -o root -g root -m 0755 /testbtrfs/hl/itest
+# A btrfs projects root (`lcapps` in policy.yaml): the lifecycle suite's
+# subvolume-backed projects (helper_lifecycle.rs).
+install -d -o root -g root -m 0755 /testbtrfs/lcapps
 printf 'btrfs data\n' >/testbtrfs/hl/vol1/data.txt
 
 # ---------------------------------------------------------------------------

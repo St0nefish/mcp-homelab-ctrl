@@ -11,6 +11,7 @@
 pub mod btrfs;
 pub mod caller;
 pub mod compose;
+pub mod dir_rename;
 pub mod docker;
 pub mod file;
 pub mod host;
@@ -109,6 +110,7 @@ impl PolicySource for RuntimePolicySource {
 pub fn register_all(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     meta::register(d, rt);
     path::register(d, rt);
+    dir_rename::register(d, rt);
     file::register(d, rt);
     secret::register(d, rt);
     scrub::register(d, rt);

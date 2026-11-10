@@ -11,6 +11,13 @@
 //! `tank/apps/media`, service `web` routed through `net-rp-media`, its own
 //! `net-media`, a snapshot shared with its replica under [`REPLICA_PREFIX`],
 //! and a sanoid section).
+//!
+//! [`Lab::with`] builds the same node on another inventory `filesystem`:
+//! on `btrfs` both projects are subvolumes (with `.snapshots`), served by
+//! canned `btrfs.*` ops and a `dir.rename` that moves the subvolume's
+//! record with it; on `directory` they are plain directories and the
+//! storage ops are the helper's real `dir.*`, `file.*` and `dir.rename`
+//! over the tempdir. Neither has datasets, sanoid or a replica.
 
 #![allow(clippy::unwrap_used, clippy::missing_panics_doc, clippy::expect_used)]
 
@@ -53,6 +60,7 @@ use serde_json::Value;
 
 use super::compose_step::ComposeStep;
 use crate::error::{HlError, Result};
+pub use crate::fs::capability::Filesystem;
 use crate::priv_client::testing::{FakeHelper, RuntimeFixture, role_holds, tenant_scope};
 
 /// The node's name, and its ssh host.
@@ -133,6 +141,13 @@ pub struct LabState {
     /// Projects compose cannot render (`compose.config` reports `ok:
     /// false` for the project as it stands).
     pub unrenderable: BTreeSet<String>,
+    /// btrfs: each subvolume by absolute path, with its id and UUID.
+    pub subvolumes: BTreeMap<String, (u64, String)>,
+    /// btrfs: the `pre-` snapshots, by absolute path.
+    pub btrfs_snapshots: BTreeSet<String>,
+    /// btrfs: blockers a subvolume's delete preflight reports beyond its
+    /// compose files and snapshots (a holder outside the project).
+    pub btrfs_holders: BTreeMap<String, Vec<hlctrl_priv::proto::btrfs_ops::BtrfsBlocker>>,
     next_guid: u64,
 }
 
@@ -313,16 +328,28 @@ pub struct Lab {
     pub fx: RuntimeFixture,
     pub h: FakeHelper,
     pub state: Arc<Mutex<LabState>>,
+    /// The inventory `filesystem` it is built as.
+    pub fs: Filesystem,
 }
 
 impl Lab {
-    /// The node, or `None` where the helper runtime cannot run (see
+    /// The ZFS node, or `None` where the helper runtime cannot run (see
     /// [`RuntimeFixture::new`]).
     pub fn new() -> Option<Self> {
+        Self::with(Filesystem::Zfs)
+    }
+
+    /// The node on `fs` (see the module docs).
+    pub fn with(fs: Filesystem) -> Option<Self> {
         let fx = RuntimeFixture::new(
             |t| {
                 let apps = t.join("apps");
                 std::fs::create_dir_all(apps.join("traefik")).unwrap();
+                if fs == Filesystem::Btrfs {
+                    for p in ["traefik", "media"] {
+                        std::fs::create_dir_all(apps.join(p).join(".snapshots")).unwrap();
+                    }
+                }
                 std::fs::write(apps.join("traefik/compose.yaml"), TRAEFIK_COMPOSE).unwrap();
                 std::fs::create_dir_all(apps.join("media/secrets")).unwrap();
                 std::fs::write(apps.join("media/compose.yaml"), MEDIA_COMPOSE).unwrap();
@@ -338,6 +365,12 @@ impl Lab {
         )?;
         let apps = fx.path().join("apps").display().to_string();
         let mut st = LabState::default();
+        if fs == Filesystem::Btrfs {
+            for (i, p) in ["traefik", "media"].iter().enumerate() {
+                st.subvolumes
+                    .insert(format!("{apps}/{p}"), (256 + i as u64, format!("uuid-{p}")));
+            }
+        }
         st.datasets.insert("tank".into(), Ds::at(None));
         st.datasets
             .insert(APPS_DS.into(), Ds::at(Some(apps.clone())));
@@ -387,12 +420,20 @@ impl Lab {
                 .into(),
             },
         ];
+        if fs != Filesystem::Zfs {
+            st.datasets.clear();
+            st.sanoid.clear();
+        }
         let lab = Self {
             h: fx.helper(),
             fx,
             state: Arc::new(Mutex::new(st)),
+            fs,
         };
         lab.register();
+        if fs == Filesystem::Btrfs {
+            lab.register_btrfs();
+        }
         Some(lab)
     }
 
@@ -410,9 +451,10 @@ impl Lab {
     pub fn inventory_yaml(&self) -> String {
         format!(
             "nodes:\n    {NODE}:\n        ssh_host: {NODE}\n        ssh_user: admin\n        \
-             docker_root: {}\n        filesystem: zfs\n        lan_ip: 192.168.1.10\n        \
+             docker_root: {}\n        filesystem: {}\n        lan_ip: 192.168.1.10\n        \
              enabled: true\n",
-            self.apps().display()
+            self.apps().display(),
+            self.fs.as_str()
         )
     }
 
@@ -1499,5 +1541,264 @@ impl Lab {
             .lines()
             .map(str::to_string)
             .collect()
+    }
+}
+
+/// The `.snapshots` names and the blockers of deleting the subvolume at
+/// `abs`, as `btrfs.destroy_preflight` reports them.
+fn btrfs_check(
+    st: &LabState,
+    abs: &str,
+) -> (
+    Vec<String>,
+    Vec<hlctrl_priv::proto::btrfs_ops::BtrfsBlocker>,
+) {
+    use hlctrl_priv::proto::btrfs_ops::BtrfsBlocker;
+    let dir = Path::new(abs);
+    let mut blockers = Vec::new();
+    if hlctrl_priv::ops::project::COMPOSE_FILENAMES
+        .iter()
+        .any(|f| dir.join(f).is_file())
+    {
+        blockers.push(BtrfsBlocker::ProjectDirectory {
+            project: dir.file_name().unwrap().to_string_lossy().to_string(),
+        });
+    }
+    let prefix = format!("{abs}/.snapshots/");
+    let snaps: Vec<String> = st
+        .btrfs_snapshots
+        .iter()
+        .filter_map(|s| s.strip_prefix(&prefix).map(str::to_string))
+        .collect();
+    for (i, s) in snaps.iter().enumerate() {
+        blockers.push(BtrfsBlocker::NestedSubvolume {
+            path: format!(".snapshots/{s}"),
+            subvolume_id: 900 + i as u64,
+        });
+    }
+    blockers.extend(st.btrfs_holders.get(abs).cloned().unwrap_or_default());
+    (snaps, blockers)
+}
+
+impl Lab {
+    /// A blocker a btrfs delete preflight of project `project` reports
+    /// beyond its own snapshots and compose files.
+    pub fn btrfs_holder(&self, project: &str, b: hlctrl_priv::proto::btrfs_ops::BtrfsBlocker) {
+        let abs = self.apps().join(project).display().to_string();
+        self.st().btrfs_holders.entry(abs).or_default().push(b);
+    }
+
+    /// The `btrfs.*` ops over [`LabState::subvolumes`], and a `dir.rename`
+    /// that moves a subvolume's record with its directory.
+    fn register_btrfs(&self) {
+        use hlctrl_priv::proto::btrfs_ops::{
+            BtrfsDeleteResult, BtrfsDestroyCheck, BtrfsDestroyPreflight, BtrfsSnapshot,
+            BtrfsSnapshotDelete, BtrfsSnapshotResult, BtrfsSnapshotRow, BtrfsSnapshots,
+            BtrfsSnapshotsResult, BtrfsSubvolumeCreate, BtrfsSubvolumeCreateResult,
+            BtrfsSubvolumeDelete, BtrfsSubvolumeInfo, BtrfsSubvolumeShow,
+        };
+        use hlctrl_priv::proto::fs_ops::DirRename;
+        let h = &self.h;
+        let root = self.apps();
+        let state = self.state.clone();
+        let info = |id: u64, uuid: &str| BtrfsSubvolumeInfo {
+            uuid: uuid.to_string(),
+            name: None,
+            parent_uuid: None,
+            received_uuid: None,
+            creation_time: None,
+            subvolume_id: Some(id),
+            generation: None,
+            parent_id: None,
+            top_level_id: None,
+            flags: None,
+        };
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSubvolumeShow, _>(move |p| {
+                let abs = abs_of(&root, &p.path);
+                Ok(state
+                    .lock()
+                    .unwrap()
+                    .subvolumes
+                    .get(&abs)
+                    .map(|(id, u)| info(*id, u)))
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSubvolumeCreate, _>(move |p| {
+                let abs = abs_of(&root, &p.subvolume);
+                if Path::new(&abs).exists() {
+                    return Err(
+                        HelperError::new(ErrorKind::Conflict, "exists").with("reason", "exists")
+                    );
+                }
+                std::fs::create_dir(&abs).map_err(|_| not_found(abs.clone()))?;
+                std::fs::create_dir(format!("{abs}/.snapshots")).unwrap();
+                let mut st = state.lock().unwrap();
+                let id = 300 + st.subvolumes.len() as u64;
+                let uuid = format!("uuid-new-{id}");
+                st.subvolumes.insert(abs, (id, uuid.clone()));
+                Ok(BtrfsSubvolumeCreateResult {
+                    subvolume: p.subvolume.clone(),
+                    subvolume_id: Some(id),
+                    uuid: Some(uuid),
+                    snapshot_dir: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p.subvolume.rel.join(".snapshots").unwrap(),
+                    },
+                    after: None,
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSnapshot, _>(move |p| {
+                let abs = abs_of(&root, &p.subvolume);
+                let mut st = state.lock().unwrap();
+                if !st.subvolumes.contains_key(&abs) {
+                    return Err(not_found(abs));
+                }
+                let slug = serde_json::to_value(&p.slug).unwrap();
+                let name = format!(
+                    "pre-{}-{}",
+                    slug.as_str().unwrap_or("x"),
+                    st.btrfs_snapshots.len()
+                );
+                std::fs::create_dir(format!("{abs}/.snapshots/{name}")).unwrap();
+                st.btrfs_snapshots
+                    .insert(format!("{abs}/.snapshots/{name}"));
+                Ok(BtrfsSnapshotResult {
+                    snapshot: PathRef {
+                        root: p.subvolume.root.clone(),
+                        rel: p
+                            .subvolume
+                            .rel
+                            .join(".snapshots")
+                            .unwrap()
+                            .join(&name)
+                            .unwrap(),
+                    },
+                    before: None,
+                    after: None,
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSnapshots, _>(move |p| {
+                let abs = abs_of(&root, &p.subvolume);
+                let st = state.lock().unwrap();
+                let (snaps, _) = btrfs_check(&st, &abs);
+                Ok(BtrfsSnapshotsResult {
+                    snapshot_dir: true,
+                    snapshots: snaps
+                        .into_iter()
+                        .enumerate()
+                        .map(|(i, name)| BtrfsSnapshotRow {
+                            name,
+                            subvolume_id: 900 + i as u64,
+                            uuid: format!("snap-{i}"),
+                            creation_time: None,
+                        })
+                        .collect(),
+                    ..BtrfsSnapshotsResult::default()
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSnapshotDelete, _>(move |p| {
+                let abs = abs_of(&root, &p.snapshot);
+                let mut st = state.lock().unwrap();
+                if !st.btrfs_snapshots.remove(&abs) {
+                    return Err(not_found(abs));
+                }
+                std::fs::remove_dir_all(&abs).unwrap();
+                Ok(BtrfsDeleteResult {
+                    deleted: p.snapshot.clone(),
+                    subvolume_id: 900,
+                    before: None,
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsDestroyPreflight, _>(move |p| {
+                let abs = abs_of(&root, &p.subvolume);
+                let st = state.lock().unwrap();
+                let (id, uuid) = st
+                    .subvolumes
+                    .get(&abs)
+                    .cloned()
+                    .ok_or_else(|| not_found(abs.clone()))?;
+                let (snaps, blockers) = btrfs_check(&st, &abs);
+                Ok(BtrfsDestroyCheck {
+                    subvolume_id: id,
+                    uuid,
+                    fs_path: abs.trim_start_matches('/').to_string(),
+                    snapshots: snaps,
+                    containers_known: true,
+                    blockers,
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<BtrfsSubvolumeDelete, _>(move |p| {
+                let abs = abs_of(&root, &p.subvolume);
+                let mut st = state.lock().unwrap();
+                let (id, _) = st
+                    .subvolumes
+                    .get(&abs)
+                    .cloned()
+                    .ok_or_else(|| not_found(abs.clone()))?;
+                let (_, blockers) = btrfs_check(&st, &abs);
+                if !blockers.is_empty() {
+                    return Err(HelperError::new(ErrorKind::Conflict, "blocked")
+                        .with("reason", "blocked")
+                        .with("blockers", serde_json::to_value(&blockers).unwrap()));
+                }
+                std::fs::remove_dir_all(&abs).unwrap();
+                st.subvolumes.remove(&abs);
+                Ok(BtrfsDeleteResult {
+                    deleted: p.subvolume.clone(),
+                    subvolume_id: id,
+                    before: None,
+                })
+            });
+        }
+        {
+            let (state, root) = (state.clone(), root.clone());
+            h.on::<DirRename, _>(move |p| {
+                let (from, to) = (abs_of(&root, &p.from), abs_of(&root, &p.to));
+                if Path::new(&to).exists() {
+                    return Err(
+                        HelperError::new(ErrorKind::Conflict, "exists").with("reason", "exists")
+                    );
+                }
+                std::fs::rename(&from, &to).map_err(|_| not_found(from.clone()))?;
+                let mut st = state.lock().unwrap();
+                if let Some(v) = st.subvolumes.remove(&from) {
+                    st.subvolumes.insert(to.clone(), v);
+                }
+                let moved: Vec<String> = st
+                    .btrfs_snapshots
+                    .iter()
+                    .filter(|s| s.starts_with(&format!("{from}/")))
+                    .cloned()
+                    .collect();
+                for s in moved {
+                    st.btrfs_snapshots.remove(&s);
+                    st.btrfs_snapshots
+                        .insert(format!("{to}{}", &s[from.len()..]));
+                }
+                Ok(hlctrl_priv::proto::types::Mutated {
+                    before: None,
+                    after: None,
+                })
+            });
+        }
     }
 }

@@ -395,7 +395,13 @@ pub fn plan_remove(before: &str, service: &str, slug: &str) -> Result<Option<RpE
                 "the service's {akey} entry is not a plain line"
             )));
         };
-        let (change, warning) = doc.remove_block(hit);
+        // A list item is one entry of the list; a mapping key is its block.
+        let item = doc.body(hit)[ind..].starts_with("- ");
+        let (change, warning) = if item {
+            doc.remove_item(hit)
+        } else {
+            doc.remove_block(hit)
+        };
         changes.push(change);
         warnings.extend(warning);
         let s = expected
@@ -446,6 +452,24 @@ networks:
     name: net-socket-proxy
     internal: true
 ";
+
+    /// A slug that is a prefix of another (`media`, `mediaapi`) takes out
+    /// only its own declaration and attachment, wherever they sit.
+    #[test]
+    fn remove_of_a_slug_that_prefixes_another_takes_out_only_its_own() {
+        let two = "services:\n  proxy:\n    image: traefik:latest\n    networks:\n      \
+                   - net-traefik\n      - net-rp-media\n      - net-rp-mediaapi\n\nnetworks:\n  \
+                   net-traefik:\n    name: net-traefik\n  net-rp-media:\n    name: net-rp-media\n    \
+                   internal: true\n  net-rp-mediaapi:\n    name: net-rp-mediaapi\n    internal: true\n";
+        let after = plan_remove(two, "proxy", "media").unwrap().unwrap().after;
+        assert!(after.contains("net-rp-mediaapi"), "{after}");
+        assert!(!after.contains("net-rp-media\n"), "{after}");
+        let after = plan_remove(&after, "proxy", "mediaapi")
+            .unwrap()
+            .unwrap()
+            .after;
+        assert!(!after.contains("net-rp-"), "{after}");
+    }
 
     fn add(before: &str, svc: &str, slug: &str) -> String {
         plan_add(before, svc, slug).unwrap().unwrap().after
