@@ -1096,13 +1096,11 @@ server's hand-written `tools/list` and `tools/call` (`ServerHandler` for
   `services` (a container rule's narrowed to its container's service), plus
   `server.yaml` `shared` for the node as an entry for every service (TOOLS.md,
   Configuration); a rule on another project adds nothing. Entries are never
-  merged: the helper judges each alone, so one rule's `image` pin or
-  `secret_mounts` never reaches another rule's items, and two rules may pin
-  different images. A grant's `compose` bind at or above a projects root is
-  refused when the grant is written unless that rule sets `secret_mounts`
-  (`secret_mounts_required`). A patch adding a second image to an existing
-  rule's allowance (`add_rules` merging into a rule with the same target) is
-  `patch_allowance_image_conflict`.
+  merged: the helper judges each alone, so one rule's `secret_mounts` never
+  reaches another rule's items. No entry names an image: each applies to its
+  services whatever image they run (CLAUDE.md, "Image Tags"). A grant's
+  `compose` bind at or above a projects root is refused when the grant is
+  written unless that rule sets `secret_mounts` (`secret_mounts_required`).
   Nothing else in `hlctrl-mcp` puts an allowance into a role.
 - Every refusal of a grant, and every failure before authorization that
   would tell whether something exists (not found, unknown node, refused by
@@ -1397,8 +1395,8 @@ controller decides:
     the project's own, a broken `network_mode: service:` chain). Interpolation
     from a file directly in the project's own `secrets/` is admitted for both
     roles (`secrets_source`): the scrub covers the values it supplies.
-    Everything else is admitted and reported `admin`; an admin's run pins and
-    pulls no image, and `start`/`restart` runs the containers that exist. The
+    Everything else is admitted and reported `admin`, and `start`/`restart`
+    runs the containers that exist. The
     owner decides about elevated content through the server's approval (§6.2),
     never through a node-policy edit; the CLI, which has no server, asks
     nothing.
@@ -1434,8 +1432,9 @@ controller decides:
     service's definition: it keeps it
     only while the definition, minus the image tag and digest, is the one
     recorded and the service builds no image, unless its allowance names the
-    item itself. The baseline is not held to an allowance `image` pin; only
-    this definition pin applies to it, and an admin is not held to it at all.
+    item itself. The image's content is never checked: nothing is pulled,
+    inspected or compared to a digest, so a new image under the same tag
+    keeps the item. An admin is not held to the definition pin at all.
     `compose.config` writes nothing, and
     `compose.baseline` reads the record (or a seed preview), served as
     `homelab_compose_baseline` (grantable on a project, root or node rule) and
@@ -1447,10 +1446,12 @@ controller decides:
     on a compose write or `up`/`rebuild`; the admin gets every finding as a
     warning and is never refused. Node policy holds nothing for it.
     What the helper cannot vouch for between check and verb (symlinks, remote
-    includes, `$` paths, unverified socket proxies) is refused whatever the
-    allowance holds. A tenant's vetted socket proxies and allowance-pinned
-    images are pulled and pinned to their registry digest per run, and a
-    stale container is refused on `start`/`restart`.
+    includes, `$` paths) is refused whatever the allowance holds. No run
+    pulls or pins an image: a service runs the image its tag names (CLAUDE.md,
+    "Image Tags"). A socket proxy (a service whose only host mount is the
+    docker socket, whatever its image) is contained by its item: for a
+    tenant the socket needs `socket_proxy` or the baseline. A stale
+    container is refused on `start`/`restart`.
   - **Exec into a privileged container** (`docker.exec`, `compose.oneshot`):
     an admin's runs, behind the server's `exec_privileged` approval (§6.2);
     a tenant's needs `exec_privileged` in its allowance (`denied`, rule

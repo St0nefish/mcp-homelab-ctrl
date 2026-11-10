@@ -1,5 +1,7 @@
 # P3 Deploy Migration Design: `hlctrl-deploy`
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 **Status:** Historical decision record. This document was the pre-implementation design
 gate for absorbing the legacy `homelab-deployer` (~57k LOC, sync) into the async workspace
 crate `crates/hlctrl-deploy` (lib + bin). **The work it describes is complete** — the

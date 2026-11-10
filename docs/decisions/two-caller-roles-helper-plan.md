@@ -1,5 +1,7 @@
 # Two caller roles: helper and protocol implementation plan
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 This is the point-in-time plan for the helper side of
 [`two-caller-roles.md`](two-caller-roles.md), implemented; where a statement here and the
 code differ, the code is the truth, and the places that differ are corrected in the text

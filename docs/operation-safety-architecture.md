@@ -141,11 +141,12 @@ Node policy holds no per-caller rule.
   namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add` and
   GPU device requests unless its grant's allowance admits them. The compose
   file is writable through the file tools, so a tenant can change the command
-  or image of a service its allowance admits items for and use them: pinning
-  `image` in the allowance limits the image swap (each run is pinned to the
-  digest the registry serves for that tag, §8.6), and nothing limits the
-  command beyond the allowance itself. Images, environment and commands are
-  not otherwise judged.
+  or image of a service its allowance admits items for and use them: nothing
+  limits the image or the command beyond the allowance itself (no image is
+  pinned: CLAUDE.md, "Image Tags"). An admin-approved elevated item in the
+  baseline is held to the service's definition, image repository included,
+  but not to the image's content (§8.7). Images, environment and commands
+  are not otherwise judged.
 - A secret deliberately given to a container (`env_file`, compose `secrets:`,
   always from that project's own `secrets/`, §8.5 rule 3):
   it can be revealed through `homelab_docker_exec` (whose output scrub covers the
@@ -510,9 +511,8 @@ container (§8) and a privileged one is refused; an admin's is not judged. Then 
 entrypoint, label, build, detach, TTY or privilege flag is representable, so
 the container is the service exactly as its definition renders it; the name is
 the helper's own (`<project>-<service>-oneshot-<16 hex>`), never a caller's.
-Compose pulls no image and starts no dependency; an image the helper pins
-(§8.5 "vetted socket proxy", §8.6 image pins) is pulled by the helper before
-the check, and the run uses the same override file as `up`. Bounds, the
+Compose pulls no image and starts no dependency, and neither does the helper:
+the one-shot runs the image the node has for the service's tag. Bounds, the
 output scrub, the audit row (with the compose service) and the changelog entry
 (`<project>/<service>: <program>`) are `docker.exec`'s; the scrub covers the
 project's `secrets/` files and the service's rendered values of every variable a
@@ -1158,8 +1158,7 @@ authoritative; the controller's copy is an early error only.
 1. **Node policy** (`/etc/hlctrl/policy.yaml`, owned by root, written by Nix or
    Ansible and unreachable from the helper's own roots): `roots`, the `fs`
    allow/block lists for paths and datasets, `fs.redact`, and the node's
-   other facts (`compose.pull_budget_secs`, `update`, `snapshots`, `sanoid`,
-   `btrfs`). It holds no compose content rule and nothing per caller. Any
+   other facts (`update`, `snapshots`, `sanoid`, `btrfs`). It holds no compose content rule and nothing per caller. Any
    unknown key fails the load; the former per-project allowlists
    (`exec_into_privileged`, `bind`, `compose.grants`, `compose.networks`)
    are unknown keys, refused with an error naming where their content goes. The
@@ -1380,9 +1379,9 @@ the request's `role` names:
 | Class | Rules | Admin (operator sessions, the CLI) | Tenant (grant token) |
 |---|---|---|---|
 | Keep | `invalid_path`, `io`, `secrets_interpolation` (from another directory's `secrets/`), a `network_mode: service:` chain that names no service or loops (§8.6) | refused | refused |
-| Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file`, `socket_proxy_unverified` | admitted (`admin`) | refused, whatever the allowance holds |
+| Strict | `symlink`, `remote_include`, `interpolated`, `not_regular_file` | admitted (`admin`) | refused, whatever the allowance holds |
 | OutOfScope | every other bind, capability, volume, network, network-driver, unjudged-key and volume-driver rule | admitted (`admin`) | refused unless the project's baseline holds the item (`baseline`, §8.7) or the grant's allowance admits it (`allowance:<field>`) |
-| InScope | `project_local`, `secrets_delivery`, `socket_proxy:read` | admitted (its own rule) | admitted (its own rule) |
+| InScope | `project_local`, `secrets_delivery` | admitted (its own rule) | admitted (its own rule) |
 
 Keep is the floor: what the helper cannot judge at all. Strict is what the
 helper cannot vouch for between the check and the verb; it is refused to a
@@ -1445,10 +1444,11 @@ later Strict one:
    component (an scp-like git ref `user@host:path`, whatever the user).
    Compose would fetch it, and nothing it names could be pre-checked.
 6. **Scope.** In scope: strictly beneath the project directory
-   (`project_local`); the docker socket mounted by a vetted socket proxy of
-   the read tier (`socket_proxy:read`). The socket mounted by a vetted proxy
-   of the write tier is `socket_proxy_write_not_allowed` (elevated: root on
-   the host); any other path is `not_allowed`.
+   (`project_local`). The docker socket mounted by a socket proxy is the
+   elevated `socket_proxy` item (root on the host at either tier):
+   `socket_proxy_not_allowed` for the read tier,
+   `socket_proxy_write_not_allowed` for the write tier; any other path is
+   `not_allowed`.
 7. **Tenant allowance.** For a tenant the decider admits an out-of-scope
    path by its allowance: `binds` (the source and everything beneath it, as
    written, by its real path or by the entry's own real path; mode `ro` or
@@ -1574,56 +1574,23 @@ tenant they are named in the allowance rather than path by path:
   admit read-only, non-device mounts only. The paths are matched component
   by component in code; no class names a raw block device or the docker
   socket.
-- A **vetted socket proxy** — a `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` image from Docker Hub or `ghcr.io`, not built
-  locally, not privileged, with no
-  added capabilities, devices, host namespaces, unconfined security options,
-  `annotations`, `volumes_from` or lifecycle hooks, whose only host mount is the docker
-  socket — mounts the raw socket in scope at the read tier. Its tier is read
-  from its rendered environment and command; undetermined is `write`. A
-  write-tier proxy is out of scope (a tenant needs `socket_proxy: write`).
-  Every other service mounting the socket is judged by rule 6 like any path.
-
-  For a **tenant's** run the helper also pins each such proxy, because a tag
-  is a name any local build or tag on the node can take, and nothing the
-  node records about a local image proves where it came from (on the
-  containerd image store, `RepoDigests` is derived from the local image
-  record). So the compose file names the proxy by tag, and the helper pins
-  it per run (`hlctrl_priv::compose::image`, candidates from
-  `compose::pin_candidates`):
-  (1) no service of the project may build an image of that repository (its
-  `image` or a `build.tags` entry); (2) a verb that creates or starts
-  containers (`up`, `rebuild`, `start`, `restart`, and `compose.oneshot`)
-  first runs `docker pull -- <tag>` itself, for each such service it starts
-  (with `services`: the named ones for `restart` and `compose.oneshot`, which
-  run `--no-deps`, and for the others the named ones and every service they depend on,
-  `compose::dependency_closure`; without: every one), and takes the manifest digest
-  from that pull's own `Digest: sha256:<hex>` line, which is what the
-  registry resolved the tag to in that pull on either image store (the local
-  image's `RepoDigests` are not read: forgeable on the containerd store, and
-  free to change between the pull and any later inspect); (3) it writes an
-  override compose file, root-owned in a fresh mode-0700 directory beside the
-  lock directory, setting `image: <repository>@sha256:<digest>` for exactly
-  those services, and passes it as the last `-f` (compose records it in the
-  `config_files` label; the helper's `docker ps` parser drops that trailing
-  entry, `compose::ends_in_pin_override`). A proxy of a service the run does
-  not start is judged as `compose.config` judges it, pinned from its name,
-  and is pulled by the run that starts it. The check judges the config
-  rendered with that override and the verb runs with the same files, so what
-  was judged and what runs name the same content. A pull that fails
-  (`command_failed`, reason `image_pull_failed`) or prints no single digest
-  (`internal`, reason `image_pull_digest`) refuses the operation before
-  compose runs. All the pulls of one operation share one deadline (the
-  node policy's `compose.pull_budget_secs`: 15 minutes when absent, 1 second
-  to 2 hours, else the policy fails to load; `limit_exceeded`, limit
-  `image_pull_budget_ms`), so a stalled registry holds the project's
-  exclusive lock that long at most; a one-shot's own timeout covers its `run`
-  only. A render that does not show the pin, or a proxy whose repository the
-  project builds, is no vetted proxy: its socket mount is refused to the
-  tenant, and a `socket_proxy_unverified` report (Strict) beside it says why.
-  `compose.config` and `compose.build`, which start no container, pull
-  nothing and judge each such service as the run will pin it. An **admin's**
-  run pins and pulls nothing: an admin is not held to a vetted proxy.
+- A **socket proxy** is a service that is not privileged, with no added
+  capabilities, devices, host namespaces, unconfined security options,
+  `group_add`, device requests, `annotations`, `volumes_from` or lifecycle
+  hooks, whose only host mount is the docker socket, whatever image it runs.
+  No image is recognized, vetted or pinned (CLAUDE.md, "Image Tags"): an
+  image-based check is not a control, so the socket is contained as an item
+  instead. Its tier is read from its rendered environment and command (`POST`
+  unset or false, no non-empty `SP_ALLOW_<write method>`, no `-allow<write
+  method>` flag with a value, no replaced `entrypoint`, a `command` of flags
+  only); undetermined is `write`. The tier is what the definition asks for,
+  not something the helper vouches the image honours, so both tiers are
+  elevated: a tenant needs `socket_proxy: read` (or `write`) for a read-tier
+  proxy, `socket_proxy: write` for a write-tier one, or the baseline; an
+  admin is admitted. Every other service mounting the socket is judged by
+  rule 6 like any path (`not_allowed`, admitted to a tenant by `binds`).
+  No verb pulls an image or rewrites one: every run names the project's own
+  files.
 
 Classes and the proxy rule are allowances at rule 7: every Strict finding
 still wins over them for a tenant.
@@ -1643,8 +1610,7 @@ the ZFS graph driver; both only read.
 **Secret mounts (tenant).** A mount (not a device) one entry of a tenant's
 allowance (one grant rule's, for the services it names or every service) admits
 by its own `binds`, with
-`secret_mounts` set in that same entry and the entry's `image` pin holding,
-is judged by its wide trail (one entry's `secret_mounts` never widens
+`secret_mounts` set in that same entry, is judged by its wide trail (one entry's `secret_mounts` never widens
 another entry's bind), which skips four checks: the ancestor half of rule 2 (it
 may contain the project directory, though not be it or one of its files),
 the scan of rule 3, the check against other projects' `secrets/` directories
@@ -1760,17 +1726,13 @@ in the render are compared (compose starts no other); with `services`, for
 the render, transitively and `required: false` edges included (compose
 starts those too, `compose::dependency_closure`), and for `restart`, which
 runs `--no-deps`, only the named services'. The render compared is the
-one judged, with the run's image pins (§8.5), and the same files rendered
-without them: an admin's `up` pins nothing, so a container it created from
-the current file carries the unpinned render's hash and is not stale. The hash covers the service definition compose renders, not the
+one judged, the project's own files as every run renders them, so a
+container an admin's `up` created from the current file is not stale. The hash covers the service definition compose renders, not the
 allowance: a container created under a wider allowance from the same file has
 the same hash and is not caught, so an allowance that narrows what is admitted
 takes effect on running containers only at their next `up`. Compose's hash
 function can change between compose releases; after such an upgrade every
-`start` and `restart` is `stale_container` until the next `up`. The same
-holds for a pinned service after its upstream tag moves: the run's pin names
-the new digest, so `start` or `restart` of that service (a whole-project one
-included) is `stale_container` until `up` recreates it.
+`start` and `restart` is `stale_container` until the next `up`.
 
 ### 8.6 Compose capabilities
 
@@ -1827,7 +1789,7 @@ contained); a device (`devices`, a host node or a CDI name) and a
 read-only bind at or beneath `/etc/localtime`, `/etc/timezone`,
 `/usr/share/zoneinfo`, `/etc/ssl/certs`, `/etc/ca-certificates`,
 `/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id` (public host data;
-a writable bind of one is elevated); a writable bind of `docker/system`; a write-tier proxy; a
+a writable bind of one is elevated); a writable bind of `docker/system`; a socket proxy's docker socket (either tier); a
 block-device or overlay volume; `use_api_socket`, `build.privileged`,
 `shared`/`rshared` propagation and `recursive: writable`. They are what the
 server may ask the owner about before an admin change runs (§6); the helper
@@ -1836,20 +1798,14 @@ capability is an OutOfScope item but not elevated: a tenant needs an allowance
 or a baseline for it, and the owner is asked through `triggers.other`.
 
 For a tenant, the allowance admits exactly what it lists: `NET_ADMIN` does not
-admit `SYS_ADMIN`, and a service entry covers that service only. An allowance
-may pin `image` (a tag, as the compose file writes it): it then admits
-anything only while the service's image equals the pin and the service does
-not `build`, or each item it would admit is `capability:image_mismatch`; and
-while the image qualifies, pinned per run as a vetted proxy's is (§8.5: no
-service of the project builds an image of its repository; the helper pulls
-the tag, and the run judges and runs the override that sets
-`<repository>@sha256:<digest>`, the digest that pull returned), or each is
-`capability:image_unverified`. A pull that fails refuses the operation. A tag
-is a name: another service's `build`, a build of another project or a
-`docker tag` on the node can give it to any image, and compose runs a local
-image of that name without pulling; the per-run digest pin keeps what runs the
-content the registry served for that tag. Only a tenant's run pins; an
-admin's pins and pulls nothing.
+admit `SYS_ADMIN`, and a service entry covers that service only. No
+allowance field names an image: an entry admits its items whatever image the
+service runs, and no run pulls, pins or compares one (CLAUDE.md, "Image
+Tags"). A tag is a name another service's `build` or a `docker tag` on the
+node can give to any image; that is not contained by an image check but by
+the items themselves, and by the baseline's definition pin (§8.7), which
+counts a build of the service's image (or of its repository elsewhere in the
+project) as a change of definition.
 
 The allowance's `volumes` lists, by docker name and mode, the named volumes
 a service may mount that are not its project's own (§8.5 "Named volumes");
@@ -1860,8 +1816,8 @@ admits the network's driver (§8.5 "Networks"); `volume_drivers` (`nfs`,
 the same fields for every grant on a node (shared networks such as a reverse
 proxy's); it refuses every elevated key at load, judged by the same definition
 (`baseline::item::elevated_allowance`: the items each key admits, a bind grant
-without the node's roots, which the server does not know), and `secret_mounts`
-and `image`. The allowance is resolved
+without the node's roots, which the server does not know), and
+`secret_mounts`. The allowance is resolved
 by the server, which no tool argument can widen. Residual risk: the compose
 file is writable through the file tools, so a tenant can change what a
 service its allowance admits items for runs (§1), within what the allowance
@@ -1914,24 +1870,13 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   status quo is what an admin `up` (or `compose.baseline_add`) recorded.
 - **Elevated items are pinned by definition (tenant).** An elevated item is
   kept for a tenant only while the service's definition, minus its image tag
-  and digest, is the one recorded, and the service builds no image: changing
-  `command`, `entrypoint`, `user` or `environment` on the admin's privileged
-  service, or building its image, loses the item. An allowance that names the
-  item itself admits it anyway, with its own `image` pin.
-- **They run a registry image (tenant).** A tenant's run that starts
-  containers pulls the image of each service it starts that the pin alone
-  keeps an elevated item for, and runs it pinned to the digest the registry
-  served, by the allowance pin's path (the per-run override, the same
-  `pull_budget_secs`; a failed pull refuses the run, `image_pull_failed`). The
-  config rendered with the pin is judged again and the verb runs with it. The
-  pulled image must then render its pin and have `RepoDigests` (an image
-  built or tagged on the node has none), or those items are lost, refused as
-  `capability:image_unverified`. A service the run does not start is not
-  checked: it runs no image, and the run that starts it is checked. The pull closes the race of a local build
-  under the name and the containerd store's `RepoDigests`, which are not
-  proof of a registry: what runs is the content the registry served. A
-  service the run does not start is inspected only; a report pulls nothing
-  and judges the image as the run will pin it.
+  and digest, is the one recorded, and the service builds no image (nor runs
+  one another service of the project builds): changing `command`,
+  `entrypoint`, `user`, `environment` or the image repository on the admin's
+  privileged service, or building its image, loses the item. An allowance
+  that names the item itself admits it anyway. The pin is the definition's,
+  never the image's: nothing is pulled, inspected or compared to a digest,
+  so a new image under the same tag (the next `pull`) keeps the item.
 - **A writable mount over a file compose reads is never admitted** to a
   tenant, though the record holds it (§8.5 rules 2 and 8).
 - **No pin for the admin.** An admin's dry run judges the baseline without
@@ -1974,8 +1919,7 @@ environment.
   decided for the request's role with the project's baseline: its record, or
   with none one seeded from the running containers in memory, intersected
   with the render. For a tenant an elevated item counts only while its
-  definition pin holds and its image passes the run's image check; for an
-  admin the pin does not apply. The admin's verdicts are its own (only `Keep`
+  definition pin holds; for an admin the pin does not apply. The admin's verdicts are its own (only `Keep`
   findings refused); the baseline only sets its items' statuses.
 - **What it reports.** `host_paths` (every entry's verdict); `refusals`, what a
   run by this role would refuse, as `bind_denied` carries them (each tenant
@@ -2011,8 +1955,9 @@ networks, egress and reverse-proxy networks and their owners, each
 attachment's `gw_priority` as its network expects (the network's
 `standards.gw_priority_label` label, else `-1` for a non-internal bridge;
 internal and non-bridge networks unchecked), pinned addressing inside the
-node's range, the docker socket only behind the vetted,
-hardened proxy, no digest pins and a comment on any other pin, published
+node's range, every service that mounts the docker socket hardened as a
+socket proxy (whatever its image), images on `latest` (a commented major tag
+only for a key service such as a database, never a digest), published
 ports on a named interface (the node's inventory `lan_ip`), an explicit
 `no-new-privileges`, a reason on every `cap_add` entry, an opt-out of the
 healthcheck only for a throwaway test endpoint (a commented `disable: true`
@@ -2355,7 +2300,7 @@ unless marked unverified.
 | Node helper (`hlctrl-priv`) | Done. Socket-activated root helper serving the `Method` enum (`crates/hlctrl-priv/src/proto/method.rs`): `meta`, `policy`, `helper`, `lock`, `path`, `dir`, `file`, `secret`, `zfs`, `btrfs`, `proc`, `nfsd`, `docker`, `compose`, `sanoid`. Peer check on `SO_PEERCRED`; policy loaded per connection. |
 | Relay transport | Done. Forced-command `hlctrl-priv relay`, one SSH session channel per connection through a pooled session, no forwarding (`hlctrl_core::priv_client`, `ssh_pool`). |
 | Controller-side remote shell | None on the ctrl surface: no production code path calls `SshRunner::run_remote*` (only trait definitions and test mocks reference `RemoteCmd`). The trait keeps its `&RemoteCmd` signature, and `frag!` rejects `sudo`. |
-| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `compose.pull_budget_secs`, `update`, `snapshots`, `sanoid`, `btrfs`; any other key, the former `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` included, fails the load), fetched with `meta.policy_get` (digest, `peer_uid`, `roots`, `fs`, `compose`), controller `PathGuard` built from it (`hlctrl_core::node_policy`). A `nodes.yaml` that carries `fs_rules` (or the boolean `zfs`) fails to load. |
+| Node policy | Done. `/etc/hlctrl/policy.yaml` (`roots`, `fs`, `fs.redact`, `update`, `snapshots`, `sanoid`, `btrfs`; any other key, the former `exec_into_privileged`, `bind`, `compose.grants`, `compose.networks` and `compose.pull_budget_secs` included, fails the load), fetched with `meta.policy_get` (digest, `peer_uid`, `roots`, `fs`), controller `PathGuard` built from it (`hlctrl_core::node_policy`). A `nodes.yaml` that carries `fs_rules` (or the boolean `zfs`) fails to load. |
 | Policy propagation (`policy.sync` + reconcile) | Done in code. The helper op `policy.sync` creates the node's shallow, sparse clone of the config repo when it is missing (given `HLCTRL_CONFIG_URL`), fetches it, validates the fetched node policy and only then updates the work tree; the server's change-aware webhook requests it for `nodes/<host>/**` pushes to the config repo (a push to the state repo only pulls the server's state clone) and reconciles node policy digests (`meta.hello`'s `policy_digest` against the file in the clone) at startup only; a webhook contacts just the nodes whose own `nodes/<host>/` changed plus those whose sync failed in the previous apply that reached its node phase (a failed diff reconciles every node); there is no reconcile on a node reconnect. `server.yaml` is reloaded after any config-repo push that changes its digest; the server holds the config repo read-only (`ReadOnlyClone`, read-only token). **Unverified** against live nodes. |
 | Helper self-update (`helper.update`, `helper.update_status`) | Done in code; **no VM or live-node test**. Debian: signed release downloaded with `curl` from the policy's `update.registry_url`, Ed25519 verified against the policy's `update.public_key` before anything runs, staged file's `--version` and `check-policy` run, `.prev` kept, atomic rename (`crates/hlctrl-priv/src/ops/update.rs`). NixOS: starts `nixos-upgrade.service`. Opt-in per node by the `update` policy section. Controller: `hlctrl privileges --update`, `hlctrl privileges --status`, `homelab_helper_update`, `homelab_helper_status`, and the server's startup auto-reconcile of helpers older than the server (`Propagator::update_helpers`). Release signing (`HLCTRL_SIGNING_KEY`) is in `release.yml`. **Unverified:** the anonymous download and the `Bearer` token header against the live Gitea registry; the NixOS path on a node. |
 | Path guard | Done. Shared grammar and evaluation in `hlctrl_priv::guard`; helper policy is closed for paths, broad-read for datasets; compiled-in `ALWAYS_BLOCKED`. |
@@ -2366,9 +2311,9 @@ unless marked unverified.
 | By-reference secret write | Done. `homelab_secret_set` resolves `op://` with the `op` CLI under its own service-account token; plaintext only in a zeroizing buffer and the helper's stdin stream. |
 | Helper-side secret values | Done. `homelab_secret_generate` and `homelab_secret_copy` (`hlctrl secret-generate`, `secret-copy`) over `secret.generate` and `secret.copy`: the value is drawn or copied inside the helper and never reaches the controller; grantable (a copy on project or root rules covering both projects, never a node rule); pre-write snapshot of the destination. Unit-tested against the real helper ops over a tempdir; VM suite cases `helper_secret_generate_and_copy` and `helper_secret_copy_and_generate_stay_in_secrets`. |
 | Caller roles | Done. Every helper request that judges or touches content carries a `role` (`hlctrl_priv::proto::role::Role`: `admin`, or `tenant` with its projects and `Allowance`), asserted by the controller (`hlctrl_core::caller::CallerRole`, no default): `admin` for operator sessions and the CLI, `tenant` with the grant's resolved allowance for grant tokens. The helper trusts it. The floor is one table of rule, direction and role (`hlctrl_priv::floor::refuses`); compose findings are classed and decided per role (§8.5); the baseline is per project on the node (§8.7). Node policy holds no per-role rule. |
-| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. Vetted docker-socket proxies are in scope at the read tier; only a tenant's run pins them. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition and a registry image (`ops::compose::unverified_images`), judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
-| Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, with an optional pinned `image` that each tenant run pulls and pins to its registry digest through a helper-owned override file (`compose::image`, `compose::pin_candidates`). A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
-| Compose standards (§8.9) | Done in code. `hlctrl_core::standards` (`config`, `yaml` on `saphyr-parser`, `rules`) over the `compose.config` report's additive `standards` sources; `server.yaml` `standards` (MCP and CLI read the same section); a tenant refused on compose-file writes, `homelab_secret_wire` and `up`/`rebuild`, the admin warned; `homelab_compose_standards` and `hlctrl compose standards`, which add `drift` findings (a running container's live `GwPriority`, from `docker.container_detail`); the live per-node `gw_priority` table in `homelab_usage` and `hlctrl usage` (`docker.networks`, read as the admin); the second round (published ports against the inventory's `lan_ip`, `no-new-privileges`, `cap_add` reasons, `privileged` named, a healthcheck of each service's own with the image's HEALTHCHECK as the suggestion, a comment on every pin), the healthcheck opt-out (`healthcheck_disabled`, a warning, a real check suggested from the image's files: the helper reads the image's overlay2 layers with `fsops::layers`, existence only, no symlink followed, whiteouts and opaque directories honoured; any other store gives no suggestion), image mounts admitted and their sources pinned like images, and health drift (an `unhealthy` container, or one with no health that is not a commented opt-out), line comments read from the raw file through anchors and merge keys. Golden unit tests per rule, the role verdicts on each edge against canned helpers; no VM test exercises it. Partly checked: `extends` from a file outside the project and anchors are judged from the render but located only at the nearest raw key; an IPv6 subnet is not range-checked; an external network that does not exist and has no configured owner gets no `gw_priority` check; a cross-project network's single owner is checked only as "no project declares a reserved name". |
+| Bind policy | Done. `compose::bind::check` judges every host path into classed findings (`compose::judge`, `class_of`) with no node policy and no caller; `compose::decide` gives the verdicts per role: an admin is refused only Keep findings (`invalid_path`, `io`, `secrets_interpolation`) and reports the rest `admin`; a tenant is refused Strict findings and every out-of-scope one its allowance (`binds`, `bind_classes` incl. `docker_state`, `devices`, `socket_proxy`, `secret_mounts`) does not admit, reported `allowance:<field>`, a refusal carrying its `item`. A socket proxy (any image) is the elevated `socket_proxy` item at either tier (`compose::proxy`); no image is pulled, pinned or vetted. A tenant's out-of-scope items are admitted by its allowance or by the project's baseline (§8.7: recorded by admin runs, seeded from the running containers without elevated items, intersected by tenant runs, elevated items pinned for a tenant by the service definition alone, judged without the pin for an admin (`baseline::admin_baseline`); a writable mount over a compose-read file never admitted to a tenant, nor by the baseline a path reaching another project's `secrets/` or a writable mount above another mount's source; `baseline::store`, `ops::compose::prepare`; read op `compose.baseline`, served as `homelab_compose_baseline` and `hlctrl compose-baseline` (`hlctrl_core::compose_baseline::baseline`), grantable on a project; admin-only `compose.baseline_add`). The dry run `compose.config` (§8.8) renders every profile and reports each out-of-scope item with `elevated` and its status, and the refusals a run by the role would meet; the server's content approval (§6) reads them. |
+| Compose capabilities | Done. `compose::content::check` names `privileged`, `cap_add`, host namespaces, unconfined `security_opt`, `device_cgroup_rules`, `group_add`, device requests (each `gpus` or reservation entry, CDI names in `devices`), `annotations`, an off-node `logging` driver or option and an OOM exemption as out-of-scope items; `content::volumes` and `content::networks` the existing volumes and networks that are not the project's own. An admin is admitted all of them but a broken `network_mode: service:` chain; a tenant only what its allowance names, whatever image the service runs. A tenant's `start`/`restart` refuses a `stale_container`. Covered by unit tests and the VM suite (`helper_judges_compose_capabilities`). |
+| Compose standards (§8.9) | Done in code. `hlctrl_core::standards` (`config`, `yaml` on `saphyr-parser`, `rules`) over the `compose.config` report's additive `standards` sources; `server.yaml` `standards` (MCP and CLI read the same section); a tenant refused on compose-file writes, `homelab_secret_wire` and `up`/`rebuild`, the admin warned; `homelab_compose_standards` and `hlctrl compose standards`, which add `drift` findings (a running container's live `GwPriority`, from `docker.container_detail`); the live per-node `gw_priority` table in `homelab_usage` and `hlctrl usage` (`docker.networks`, read as the admin); the second round (published ports against the inventory's `lan_ip`, `no-new-privileges`, `cap_add` reasons, `privileged` named, a healthcheck of each service's own with the image's HEALTHCHECK as the suggestion, a comment on every non-`latest` tag), the healthcheck opt-out (`healthcheck_disabled`, a warning, a real check suggested from the image's files: the helper reads the image's overlay2 layers with `fsops::layers`, existence only, no symlink followed, whiteouts and opaque directories honoured; any other store gives no suggestion), image mounts admitted and their sources held to the image tag rules, and health drift (an `unhealthy` container, or one with no health that is not a commented opt-out), line comments read from the raw file through anchors and merge keys. Golden unit tests per rule, the role verdicts on each edge against canned helpers; no VM test exercises it. Partly checked: `extends` from a file outside the project and anchors are judged from the render but located only at the nearest raw key; an IPv6 subnet is not range-checked; an external network that does not exist and has no configured owner gets no `gw_priority` check; a cross-project network's single owner is checked only as "no project declares a reserved name". |
 | Compose build and limits | Done. `compose.build` (`docker compose build [--no-cache] [--pull] [--with-dependencies -- <service>…]`, Compose 2.24.0 or newer when services are named) is its own op with the pre-check, bind check and EX project lock of `compose.run`; `homelab_compose`/`hlctrl compose rebuild` with `no_cache`/`pull` call it before the `rebuild` in one lock session that holds the project lock across both steps (30 s wait, `locked` when busy) and report which `stage` failed. A helper without the op is answered with a hint to update it. Every streamed compose child is killed after 2 hours (`build`, `up`, `pull`, `rebuild`) or 1 hour (every other verb), or 64 MiB of output (`limit_exceeded`), and the controller keeps the last 2000 lines of each stream. |
 | Compose one-shot | Done in code; **VM suite cases written but not yet run against the guest** (`helper_compose_oneshot_runs_reports_and_leaves_no_container`, `helper_compose_oneshot_runs_nothing_the_checks_refuse`). `compose.oneshot` (`ops::compose::oneshot`) under the EX project lock, after the pre-check, render and bind and capability checks of `up` and, for a tenant without `exec_privileged`, the privileged judgement of the rendered service; `docker compose run --rm --no-deps -T --pull never --name <helper's own>`, bounded and scrubbed as `docker.exec`, a killed run's container removed by name (`container_left` when that fails). `homelab_compose_run` and `hlctrl compose-run` over `node_ops::compose_oneshot` and `run_recorded_exec`; grantable on project and root rules only. A node needs a helper that serves `compose.oneshot` (`hlctrl privileges --update`). |
 | Locks | Done. Helper `flock` keys, global order, `lock.session`, implied keys, destroy set, `lock.status`; the controller holds no lock of its own. |

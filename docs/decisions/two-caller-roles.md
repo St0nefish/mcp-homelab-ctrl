@@ -1,5 +1,7 @@
 # Two caller roles: admin and tenant
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 Status: **implemented on `feature/two-caller-model`; open points marked.** Written 2026-11-07,
 against master 0.4.0 (`9863c21`), and brought in line with the code afterwards. 0.4.0 is
 not released, and it will not be released until this lands. Three callers appear in it:
@@ -120,7 +122,6 @@ record, section 1.5).
 - `version`, `peer_uid`
 - `roots`
 - `fs.*`
-- `compose.pull_budget_secs`
 - `update.*`
 - `snapshots.pre_ttl`
 - `sanoid`
@@ -212,32 +213,27 @@ set costs usability:
   `/etc/ssl/certs`, `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or
   `/etc/machine-id` (or beneath one) is not elevated: public, non-secret data a container
   reads to agree with its host. A writable bind of one is;
-- a writable `docker/system` bind, a write-tier socket proxy, block or overlay volumes,
+- a writable `docker/system` bind, a socket proxy's docker socket (either tier, any
+  image), block or overlay volumes,
   `use_api_socket`, `build.privileged`, shared propagation and writable recursive binds.
 
 The server's `shared` section refuses an elevated key by this same definition
 (`baseline::item::elevated_allowance`, in the helper's library).
 
-A grant allowance may pin a compose `image` for a service. The server sends a tenant's
-allowance as one entry per grant rule (and one for the server's `shared` set), each with the
-rule's own `services`, never merged (`hlctrl-mcp` `role::resolve_allowance`). The helper
-judges each entry on its own: an item is admitted by one entry that applies to its service
-and admits it, and an entry's `image` pin and `secret_mounts` bind only that entry's own
-items (`compose/decide/tenant.rs` `Tenant::usable`, `Fields::secret_bind`). A pinned entry
-admits its items only while the service runs that entry's image; an unpinned entry's items
-hold for any image. Two rules may therefore pin different images for one service, and one
-rule's `secret_mounts` never widens another rule's bind. A patch that adds a second image to
-an existing rule's allowance is `patch_allowance_image_conflict`.
+The server sends a tenant's allowance as one entry per grant rule (and one for the server's
+`shared` set), each with the rule's own `services`, never merged (`hlctrl-mcp`
+`role::resolve_allowance`). The helper judges each entry on its own: an item is admitted by
+one entry that applies to its service and admits it, whatever image the service runs, and
+an entry's `secret_mounts` widens only that entry's own binds (`compose/decide/tenant.rs`
+`Fields::secret_bind`). No allowance field names an image.
 
 Per role:
 
 - **Tenant:** a baseline elevated item is pinned by the service's definition (minus the
-  image tag and digest) and holds only while the service builds nothing. The image the
-  service runs must have come from a registry: a run that starts it pulls the image and
-  runs it pinned to the digest the registry served (within `pull_budget_secs`; a failed
-  pull refuses the run), and the pulled image must have non-empty `RepoDigests` and be
-  produced by no `build:`. So a tenant can update the image but can't swap a locally
-  built one, or a different image, into the admin's `privileged` service. A writable bind over the
+  image tag and digest) and holds only while the service builds nothing (nor runs an image
+  another service of the project builds). The image's content is never checked: nothing is
+  pulled, inspected or compared to a digest, so the service takes whatever its tag names
+  after the next `pull`; changing its repository is a definition change. A writable bind over the
   project's own compose files or the `.env`/`env_file`s compose reads is never admitted,
   by the baseline or an allowance. Nor does the baseline admit a path that reaches
   another project's `secrets/` (`floor:secret_dir`, `floor:foreign_secret`,

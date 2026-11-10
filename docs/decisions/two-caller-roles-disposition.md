@@ -1,5 +1,7 @@
 # Disposition table: two-role model (admin / tenant)
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), master 0.4.0
 (`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is the table the
 two-caller model was built from; it classifies each rule of the 0.4.0 code (the "Today"

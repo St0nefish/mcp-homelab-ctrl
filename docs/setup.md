@@ -205,7 +205,6 @@ caller or per project. Its keys (`PolicyFile` in `crates/hlctrl-priv/src/policy/
 | `peer_uid` | the `hlctrl` account's uid; not 0 |
 | `roots.<name>` | `path`, and `projects: true` for a root compose projects live in; `projects: false` (the default) for a data location containers bind |
 | `fs` | `allow_paths`, `block_paths`, `allow_datasets`, `block_datasets`, `redact`; absent or empty, a tenant writes and reads nothing in a root and every admin write there asks; a tenant changes no dataset outside `allow_datasets`, while an admin's dataset change there asks (`block_datasets` binds both) |
-| `compose.pull_budget_secs` | longest all image pulls of one compose operation may take together; absent, 15 minutes; 1 to 7200 |
 | `update` | `registry_url`, `public_key`, `channel` (default `release`); absent, `helper.update` is unavailable |
 | `snapshots.pre_ttl` | the `dredge:ttl` of pre-op ZFS snapshots; absent, the built-in default |
 | `sanoid.config` | where the node's `sanoid.conf` lives; absent, every `sanoid.*` op is refused |
@@ -246,9 +245,9 @@ shared:
 Each entry takes the allowance fields of a grant rule's `compose` (`AllowanceFields` in
 `crates/hlctrl-priv/src/proto/role.rs`; `homelab_grant_schema` lists them as
 `compose_fields`). An elevated item refuses the whole file: `privileged`, `host_network`,
-`host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`, `socket_proxy: write`, a
-root-equivalent `cap_add`, a bind (or bind class) of the docker socket or a host directory, a
-writable bind of a host path, `secret_mounts` and `image`. Grant such an item in the one grant
+`host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`, `socket_proxy` (either
+tier), a root-equivalent `cap_add`, a bind (or bind class) of the docker socket or a host
+directory, a writable bind of a host path, and `secret_mounts`. Grant such an item in the one grant
 that needs it. A node name not in the inventory is logged at `warn` at each load, not refused.
 The admin (operator sessions and the CLI) is not limited by `shared`: it needs neither
 `shared` nor a grant. For the admin, `shared` only narrows what asks: a compose item it
@@ -398,7 +397,6 @@ standards:
   enabled: true
   traefik_project: traefik                   # owns net-rp-*, net-socket-proxy, net-traefik
   gw_priority_label: com.example.gw-priority    # the network label that says its gw_priority
-  socket_proxy_images: [wollomatic/socket-proxy]   # repositories, no tag: may mount the socket
   nodes:
     charlie:
       pinned_range: 198.51.128.0/17           # where ipam subnets and ipv4_address pins go
@@ -445,7 +443,7 @@ standards:
       reason: a /scratch/tdarr/test stack, not converted
     - node: charlie
       project: mcp-devbox
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: docker socket mount (homelab-admin 284 and 286)
 ```
 
@@ -1130,8 +1128,9 @@ ops list. Outside them it gets only:
   `homelab_grant_schema`'s `compose_fields` (`AllowanceFields`): `networks`, `volumes`,
   `binds`, `bind_classes`, `devices`, `gpu`, `cap_add`, `group_add`, `privileged`,
   `host_network`, `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
-  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`,
-  `image`. An empty allowance is refused.
+  `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`.
+  An empty allowance is refused, and so is one naming `image` (a removed field: an allowance
+  applies to its services whatever image they run).
 - **`secret_mounts: true`** (in `compose`): a bind this same allowance admits by `binds` skips
   the secret checks (the project directory's ancestors, the `secrets/` scan, other projects'
   `secrets/`), for a backup service reading whole pools. A `binds` source at or above a
@@ -1149,10 +1148,9 @@ ops list. Outside them it gets only:
 ]}
 ```
 
-Each allow rule's `compose` allowance stands alone: a rule's `image` pin and `secret_mounts`
-apply to that rule's own fields only, so give a backup service's bind and its `secret_mounts`
-on the same rule. A patch that adds a second image to an existing rule's allowance is refused
-`patch_allowance_image_conflict`.
+Each allow rule's `compose` allowance stands alone: a rule's `secret_mounts` applies to that
+rule's own `binds` only, so give a backup service's bind and its `secret_mounts` on the same
+rule.
 
 Give the token to the sandbox's setup. Its own runbook, `docs/setup.md` in the agent-sandbox
 repository, covers the rest, including registering the `controller` MCP route in the box.

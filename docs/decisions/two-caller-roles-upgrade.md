@@ -12,6 +12,12 @@
 >
 > Items marked **(unverified)** were not checked against the code or a live deployment
 > when this was written.
+>
+> Image pinning was removed before the release, per the owner's image policy (`CLAUDE.md`,
+> "Image Tags: The Owner's Policy"): no allowance `image`, no pull-and-pin of a socket proxy
+> or an elevated baseline service, no vetted proxy by image, no `compose.pull_budget_secs`,
+> no `standards.socket_proxy_images` or `standards:socket_mount`. The steps below are
+> written for that release.
 
 ## How the release behaves
 
@@ -29,7 +35,8 @@
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 6.** The new controller speaks helper protocol 6 (0.3.32 speaks 4).
+- **Helper protocol 7.** The new controller speaks helper protocol 7 (0.3.32 speaks 4; the
+  unreleased 1.0.0 work spoke 6, and the image-pin removal took fields off the wire).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
   a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
@@ -52,7 +59,7 @@
   The keys must be gone from every `nodes/<host>/policy.yaml` before the release; the order
   is section 1.5.
 - **Two config files reject unknown keys on the old build.** A 0.3.32 helper refuses any
-  node-policy key it does not know (`compose.pull_budget_secs` included), and a 0.3.32
+  node-policy key it does not know, and a 0.3.32
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
   and reports `server_config` degraded). So nothing new goes into either file before the
   component that reads it runs the new version.
@@ -133,8 +140,10 @@ The two helpers cannot share one policy: the new helper refuses the retired keys
 0.3.32 helper enforces them. Remove them while the old helpers run, as the last step before
 the release, so the gap is only the release workflow's run plus the startup helper update.
 
-- [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. In
-      particular do not add `compose.pull_budget_secs` yet: the 0.3.32 helper rejects it.
+- [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. Never add
+      `compose.pull_budget_secs`: no helper knows it (the 0.3.32 helper rejects it as
+      unknown, the new one as removed). A node policy that a 1.0.0 test deployment gave it
+      drops it now.
 - [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table;
       this deployment's rewrite is Appendix A). The `bind.allow` paths become data roots
       (`roots.<name>: {path, projects: false}`); the rest is needed only for grants.
@@ -397,8 +406,9 @@ network is refused it; operator sessions are unaffected.
       ```
 
       It takes a grant rule's allowance fields; an elevated item (`privileged`,
-      `host_network`, host namespaces, `security_opt`, `socket_proxy: write`,
-      `secret_mounts`, `image`, a root-equivalent capability) refuses the whole file. A node
+      `host_network`, host namespaces, `security_opt`, `socket_proxy` (either tier),
+      `secret_mounts`, a root-equivalent capability) refuses the whole file; an `image` key
+      does not parse. A node
       name not in the inventory is logged at `warn`.
 - [ ] `approval`: how an operator session's calls are approved. An absent section gives the
       defaults; write it out only to change one:
@@ -460,15 +470,9 @@ network is refused it; operator sessions are unaffected.
       binary, so on other installs run the tmpfiles step of `setup.md` §2.1 with the new
       file. Without it the first baseline write creates it at 0700 (`baseline/store.rs`), so
       it is recommended, not required.
-- [ ] Optional: `compose.pull_budget_secs` (default 900, 1 to 7200) for a node that pulls
-      large pinned images. In this release only a tenant's runs pull: a vetted socket proxy
-      and an elevated service the baseline keeps run pinned to the registry digest; an admin
-      run pins and pulls nothing.
-- [ ] For a project grants will run, on a node using Docker's containerd image store,
-      `docker pull` of a pinned image prints a `Digest:` line, and a tenant `restart` of an
-      unchanged service is not refused `stale_container` (the config-hash label must match
-      `docker compose config --hash` on this compose version). **(unverified** on the live
-      nodes**)**
+- [ ] For a project grants will run, a tenant `restart` of an unchanged service is not
+      refused `stale_container` (the config-hash label must match `docker compose config
+      --hash` on this compose version). **(unverified** on the live nodes**)**
 - [ ] Run the per-role checks of 3.7 on this node.
 
 ### 3.4 Remaining nodes, and where the retired keys' content goes
@@ -490,8 +494,8 @@ network is refused it; operator sessions are unaffected.
   | `bind.allow` (shared data locations) | **node policy data roots**, `roots.<name>: {path, projects: false}` (1.5). Node layout, not a grant: it keeps every bind inside them non-elevated for both roles. Paths that may not nest with an existing root are split or merged (1.5, Appendix A) |
   | `bind.profiles`, `bind.global_profiles` that name a data location | data roots, as `bind.allow` |
   | `bind.classes`; `bind.profiles` and `bind.grants` that name specific services, devices or host paths | gone. Admin: one approval each (trigger `elevated`, or `new_bind`/`other` for a non-elevated item). Tenant: only a grant that needs one sets it: `compose.binds` (`{source, mode}`), `bind_classes` (`gpu`, `host_metrics`, `host_logs`, `docker_state`), `devices`, `secret_mounts` |
-  | `bind.write_proxies` | gone. A write-tier socket proxy is an elevated item: the admin approves it once; a tenant needs `compose.socket_proxy: write` |
-  | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom`, `image` |
+  | `bind.write_proxies` | gone. Every socket proxy (any image, either tier) is an elevated item: the admin approves it once; a tenant needs `compose.socket_proxy` (`read` for a read-tier proxy, `write` for a write-tier one) or the baseline |
+  | `compose.grants."<project>/<service>"` | gone. Admin: one approval each. Tenant: the `compose` allowance of the grant rule covering that project, with `services: [<service>]`: `privileged`, `cap_add`, `host_network`, `host_pid`/`ipc`/`uts`/`cgroup`/`userns` -> `host_namespaces`, `unconfined` -> `security_opt` (the entries), `device_cgroup_rules` -> the rules, `gpu`, `devices`, `group_add`, `volumes` -> `{name, mode}`, `networks`, `annotations`, `logging` -> `log_drivers` (the drivers), `oom` |
   | `compose.networks` | `server.yaml` `shared.nodes.<node>.networks` (admitted for every tenant, and asked of no admin under `new_network: unshared`), or a grant's `networks` |
 
   Most of the tenant column needs no allowance at all: an item an admin `up` recorded in
@@ -512,14 +516,22 @@ network is refused it; operator sessions are unaffected.
       `homelab_grant_validate`). A compose bind at or above a `projects: true` root needs
       `secret_mounts` (`secret_mounts_required`).
 - [ ] Each allow rule's `compose` allowance is judged on its own: rules no longer merge.
-      A rule's `image` pin binds only that rule's fields, and its `secret_mounts` widens
-      only that rule's own `binds`. Check the grants listed in 1.7 for a backup-style bind
-      whose `secret_mounts` sits on a different rule from the `binds` entry: put both on one
-      rule, or the mount is refused (`floor:secret_dir`, `floor:scan_limit` or
-      `floor:project_dir`). Two rules may now pin different images for one service. A patch
-      that adds a second image to an existing rule's allowance is still
-      `patch_allowance_image_conflict`. The helper protocol is 6: every node's helper is
-      updated with the release (`hlctrl privileges --update`).
+      A rule's `secret_mounts` widens only that rule's own `binds`. Check the grants listed
+      in 1.7 for a backup-style bind whose `secret_mounts` sits on a different rule from the
+      `binds` entry: put both on one rule, or the mount is refused (`floor:secret_dir`,
+      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 7: every node's
+      helper is updated with the release (`hlctrl privileges --update`).
+- [ ] No grant allowance names `image`: an allowance applies to its services whatever
+      image they run. A spec or patch that still names it is refused `malformed_spec`
+      (its message says the field `image` was removed); store migration 4 drops it from
+      every stored grant at the server's first start (a rule left with nothing but
+      `services` loses its `compose`), so a grant made on a 1.0.0 test deployment keeps
+      loading, wider than before. Check each such grant with `homelab_grant_get` and drop
+      the rules the image alone justified. The grant callers (agent-sandbox and any other
+      script) send no `image` either.
+- [ ] Each tenant socket proxy needs `socket_proxy` in its grant rule's allowance, or an
+      admin `up` that records it in the baseline (3.6): a read-tier proxy is no longer in
+      the project's own scope.
 - [ ] Re-read `homelab_usage` in each grant's agent: the refusal rules and hints are now
       written per role, and a tenant refusal names the allowance field that would admit the
       item.
@@ -598,8 +610,9 @@ Both:
   outside the roots asks.
 - Tenant: the 0.4.0 compose refusals (`unjudged_key`, `floor:foreign_secret`,
   `writable_contains_mount`, `stale_container` on start/restart, non-registry
-  `build.cache_from`/`cache_to`, socket-proxy pinning and `image_pull_failed`) now apply to
-  grants only, and the baseline and allowance admit what they name.
+  `build.cache_from`/`cache_to`) now apply to grants only, and the baseline and allowance
+  admit what they name. No run pulls or pins an image: run `pull` before `up` to take the
+  newest image.
 - Secrets: a file is secret by content when it holds a PEM private-key block
   (`secret_content`), and by name for `*.key`, `*.ppk`, `*.jks`, `*.keystore`, `*.p12`,
   `*.pfx`, `id_*` (not `id_*.pub`), `.htpasswd`, `acme.json`; certificates and public keys
@@ -662,15 +675,15 @@ Both:
 
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 6
+- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 7
   helper refuse each other's ops, as the new server and an old helper do.
-- **The state database** is at schema 3 once the new server opened it; 0.3.32 aborts on
+- **The state database** is at schema 4 once the new server opened it; 0.3.32 aborts on
   it. Restore the 1.2 backup (grants and audit rows made since are lost).
 - **A helper downgrade** is refused by `helper.update` (`validation_failed`, `downgrade`).
   Reinstall 0.3.32 by hand (the update leaves the previous binary beside the installed one
   as `.prev`, `packaging/policy.example.yaml`), by the Ansible role, or by the NixOS flake.
 - **Node policy** needs the retired keys back for a 0.3.32 helper to admit what they
-  admitted, and must not hold `compose.pull_budget_secs`. Restore them only after the node's
+  admitted. Restore them only after the node's
   helper is back on 0.3.32: the new helper refuses a policy that sets them (1.5).
 - **`server.yaml`** must lose `shared` and `approval` for a 0.3.32 server, or it runs on
   its last good copy, degraded.
@@ -743,7 +756,8 @@ profiles and grants for specific services, not shared data locations.
 
 **delta.** Delete the whole `bind:` section. No data roots.
 
-On every node: add nothing else (not `compose.pull_budget_secs`) until its new helper runs.
+On every node: add nothing else until its new helper runs, and never
+`compose.pull_budget_secs` (removed).
 
 ### A.2 `server.yaml` (3.2)
 
@@ -798,11 +812,11 @@ the seed.
   - alpha: watchtower, traefik/socket-proxy;
   - delta: traefik/socket-proxy and watchtower/watchtower-socket-proxy.
 
-  A vetted socket proxy (`tecnativa/docker-socket-proxy` or `wollomatic/socket-proxy`) of
-  the read tier is in scope, not elevated; its tier is read from its environment, which the
-  audit did not record. watchtower-socket-proxy on delta was the node's `write_proxies`
-  entry, so it is write tier and elevated; check the other proxies' tier with
-  `homelab_compose_baseline` (or the `compose.config` report) after the update.
+  Every socket proxy, whatever its image and tier, is elevated: each asks once at its
+  admin `up`. Its tier is read from its environment, which the audit did not record;
+  watchtower-socket-proxy on delta was the node's `write_proxies` entry, so it is write
+  tier. Check the proxies' tier with `homelab_compose_baseline` (or the `compose.config`
+  report) after the update.
 - **Devices:** charlie `/dev/dri` and `/dev/kfd` on llm, llama-cpp, llm-router and radiance;
   charlie `/dev/kvm` on github-runners nix-config-1; alpha `/dev/ttyUSB0` on homeassistant.
 - **Capabilities:** `SYS_ADMIN` on charlie changedetection/sockpuppet.
@@ -888,8 +902,18 @@ New rules (`homelab_usage` section `standards` teaches each): `port_bind` and
 `port_bind_address` (published ports name an interface), `no_new_privileges` (explicit in
 `security_opt`), `cap_add_reason` and `cap_add_dangerous`, `privileged` (a warning: the
 compose check already refuses a tenant), `healthcheck` (present, or disabled with a
-comment), and `image_pin` (any tag but `latest` carries a comment), which replaces
+comment), and `image_pin` (any tag but `latest` carries a comment; the owner's policy
+allows only a major tag, on a key service such as a database), which replaces
 `image_version_pin`. `include:` paths count as `paths_relative` like every other path.
+
+**No image list.** `standards.socket_proxy_images` and the rule `standards:socket_mount`
+are removed: every service that mounts the docker socket is held to the proxy hardening
+(`standards:socket_proxy`), whatever its image. A `server.yaml` that still sets
+`socket_proxy_images`, or an exception naming `standards:socket_mount`, fails to load.
+
+- [ ] Drop `socket_proxy_images` from `server.yaml` `standards`, and name
+      `standards:socket_proxy` where an exception named `standards:socket_mount` (the
+      entries below already do).
 
 **Inventory.** `nodes.yaml` gains an optional `lan_ip` per node (validated as an address, no
 default): what `port_bind_address` compares a published port's address with. Add it per
@@ -933,15 +957,15 @@ standards:
       reason: a /scratch/tdarr/test stack, not converted
     - node: charlie
       project: <the Gitea CI runners' project>
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: CI runner socket mount (homelab-admin 284)
     - node: charlie
       project: <the GitHub CI runners' project>
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: CI runner socket mount (homelab-admin 286)
     - node: charlie
       project: mcp-devbox
-      rules: [standards:socket_mount]
+      rules: [standards:socket_proxy]
       reason: docker socket mount (homelab-admin 284 and 286)
 ```
 

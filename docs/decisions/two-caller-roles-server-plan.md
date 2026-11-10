@@ -1,5 +1,7 @@
 # Server and controller plan for the two caller roles
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 This is the point-in-time plan for the controller side of
 [`two-caller-roles.md`](two-caller-roles.md). Callers: the **admin** (OAuth operator
 sessions and the `hlctrl` CLI), the **tenant** (grant tokens, `hlg_`) and **trusted
