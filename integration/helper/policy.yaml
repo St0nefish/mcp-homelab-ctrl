@@ -11,6 +11,9 @@
 #          /etc/shadow can be planted inside a root
 #   itest  the projects root of the compose, cli and mcp suites (owned by the login
 #          user, which seeds and removes their projects over plain SSH)
+#   lcapps a btrfs projects root (/testbtrfs/lcapps, on the btrfs disk beside `bt`;
+#          subvolumes may be created and deleted in it): the lifecycle suite's
+#          subvolume-backed projects
 #
 # The policy holds no compose content rules: what a compose project may mount, attach to
 # or run as is decided by the request's role. The suites send the admin, who is admitted
@@ -32,6 +35,9 @@ roots:
   itest:
     path: /srv/hlctrl-compose-itest
     projects: true
+  lcapps:
+    path: /testbtrfs/lcapps
+    projects: true
 
 fs:
   allow_paths:
@@ -40,6 +46,7 @@ fs:
     - /testbtrfs/hl
     - /srv/hlctrl-itest
     - /srv/hlctrl-compose-itest
+    - /testbtrfs/lcapps
   block_paths:
     - /testpool/hl/files/blocked
   allow_datasets:
@@ -50,6 +57,7 @@ fs:
 btrfs:
   subvolumes:
     - /testbtrfs/hl/itest
+    - /testbtrfs/lcapps
 
 sanoid:
   config: /etc/sanoid/sanoid.conf
