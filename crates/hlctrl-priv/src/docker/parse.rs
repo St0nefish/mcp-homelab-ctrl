@@ -100,24 +100,34 @@ pub const PID_FORMAT: &str =
 /// docker executes an image template against the raw inspect JSON with
 /// `missingkey=error`, and the engine omits `Variant` when it is empty (every
 /// amd64 image), so `.Variant` fails the whole command. `index` on a map
-/// returns the zero value for a missing key, which `json` renders as `null`.
-/// `Id`, `RepoDigests`, `Os` and `Architecture` are always present.
+/// returns the zero value for a missing key, which `json` renders as `null`;
+/// the engine omits `Config.Healthcheck` the same way, for an image without
+/// one. `Id`, `RepoDigests`, `Os`, `Architecture` and `Config` are always
+/// present; every other key is read with `index`.
 pub const IMAGE_FORMAT: &str = concat!(
     r#"{"id":{{json .Id}},"repo_digests":{{json .RepoDigests}},"os":{{json .Os}},"#,
     r#""arch":{{json .Architecture}},"variant":{{json (index . "Variant")}},"#,
-    r#""healthcheck":{{json .Config.Healthcheck}}}"#
+    r#""healthcheck":{{json (index .Config "Healthcheck")}}}"#
 );
 
 /// `docker image inspect --format`: the graph driver and its data (layer
-/// directories), for [`crate::fsops::layers`].
-pub const IMAGE_LAYERS_FORMAT: &str =
-    r#"{"driver":{{json .GraphDriver.Name}},"data":{{json .GraphDriver.Data}}}"#;
+/// directories), for [`crate::fsops::layers`]. The whole `GraphDriver`
+/// object through `index`: the engine may omit it (the containerd image
+/// store), and `.GraphDriver.Name` would then fail the command (see
+/// [`IMAGE_FORMAT`]).
+pub const IMAGE_LAYERS_FORMAT: &str = r#"{"graph_driver":{{json (index . "GraphDriver")}}}"#;
 
 #[derive(Deserialize)]
 struct LayersLine {
     #[serde(default)]
-    driver: Option<String>,
-    #[serde(default)]
+    graph_driver: Option<GraphDriver>,
+}
+
+#[derive(Deserialize)]
+struct GraphDriver {
+    #[serde(rename = "Name", default)]
+    name: Option<String>,
+    #[serde(rename = "Data", default)]
     data: Option<std::collections::BTreeMap<String, String>>,
 }
 
@@ -131,11 +141,11 @@ pub fn image_layers(bytes: &[u8]) -> Option<Vec<String>> {
     if lines.len() != 1 {
         return None;
     }
-    let l = lines.remove(0);
-    if l.driver.as_deref() != Some("overlay2") {
+    let g = lines.remove(0).graph_driver?;
+    if g.name.as_deref() != Some("overlay2") {
         return None;
     }
-    let data = l.data?;
+    let data = g.data?;
     let mut dirs = vec![data.get("UpperDir")?.clone()];
     if let Some(lower) = data.get("LowerDir").filter(|s| !s.is_empty()) {
         dirs.extend(lower.split(':').map(str::to_string));
@@ -2005,7 +2015,7 @@ mod tests {
     #[test]
     fn image_layers_rows() {
         let up = "/var/lib/docker/overlay2/aaa/diff";
-        let got = image_layers(format!(r#"{{"driver":"overlay2","data":{{"UpperDir":"{up}","LowerDir":"/var/lib/docker/overlay2/bbb/diff:/var/lib/docker/overlay2/ccc/diff","MergedDir":"/m","WorkDir":"/w"}}}}"#).as_bytes());
+        let got = image_layers(format!(r#"{{"graph_driver":{{"Name":"overlay2","Data":{{"UpperDir":"{up}","LowerDir":"/var/lib/docker/overlay2/bbb/diff:/var/lib/docker/overlay2/ccc/diff","MergedDir":"/m","WorkDir":"/w"}}}}}}"#).as_bytes());
         assert_eq!(
             got,
             Some(vec![
@@ -2017,20 +2027,45 @@ mod tests {
         // One layer: no LowerDir.
         assert_eq!(
             image_layers(
-                format!(r#"{{"driver":"overlay2","data":{{"UpperDir":"{up}"}}}}"#).as_bytes()
+                format!(r#"{{"graph_driver":{{"Name":"overlay2","Data":{{"UpperDir":"{up}"}}}}}}"#)
+                    .as_bytes()
             ),
             Some(vec![up.to_string()])
         );
-        // The containerd store, an odd path: not known.
-        assert_eq!(image_layers(br#"{"driver":"","data":null}"#), None);
+        // The containerd store (another driver, or no GraphDriver at all,
+        // which `index` renders as null), an odd path: not known.
         assert_eq!(
-            image_layers(br#"{"driver":"overlay2","data":{"UpperDir":"/var/lib/docker/overlay2/../x/diff"}}"#),
+            image_layers(br#"{"graph_driver":{"Name":"","Data":null}}"#),
+            None
+        );
+        assert_eq!(image_layers(br#"{"graph_driver":null}"#), None);
+        assert_eq!(
+            image_layers(br#"{"graph_driver":{"Name":"overlay2","Data":{"UpperDir":"/var/lib/docker/overlay2/../x/diff"}}}"#),
             None
         );
         assert_eq!(
-            image_layers(br#"{"driver":"overlay2","data":{"UpperDir":"rel/diff"}}"#),
+            image_layers(br#"{"graph_driver":{"Name":"overlay2","Data":{"UpperDir":"rel/diff"}}}"#),
             None
         );
+    }
+
+    /// docker runs an image template against the raw inspect JSON with
+    /// `missingkey=error` (see [`IMAGE_FORMAT`]): a key the engine may omit
+    /// is read only with `index`, which yields `null` for it, never with a
+    /// field path, which fails the whole command.
+    #[test]
+    fn image_templates_index_what_may_be_absent() {
+        assert!(IMAGE_FORMAT.contains(r#""variant":{{json (index . "Variant")}}"#));
+        assert!(IMAGE_FORMAT.contains(r#""healthcheck":{{json (index .Config "Healthcheck")}}"#));
+        assert_eq!(
+            IMAGE_LAYERS_FORMAT,
+            r#"{"graph_driver":{{json (index . "GraphDriver")}}}"#
+        );
+        for t in [IMAGE_FORMAT, IMAGE_LAYERS_FORMAT] {
+            for path in [".Variant", ".Healthcheck", ".GraphDriver"] {
+                assert!(!t.contains(path), "{path} in {t}");
+            }
+        }
     }
 
     #[test]
