@@ -341,3 +341,374 @@ async fn a_grant_is_refused_and_cannot_be_given_these_tools() {
         assert!(!ops::for_tool(tool).unwrap().grantable, "{tool}");
     }
 }
+
+// ---------------------------------------------------------------------------
+// The history in git: every change copies the node's record to
+// `baseline/<node>/<project>.json` of the state repo, best effort.
+// ---------------------------------------------------------------------------
+
+use hlctrl_priv::proto::docker_ops::{
+    BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline,
+};
+use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubResult};
+use std::sync::Mutex as StdMutex;
+
+fn run_git(dir: &std::path::Path, args: &[&str]) {
+    let st = std::process::Command::new("git")
+        .args(["-c", "user.name=t", "-c", "user.email=t@t"])
+        .arg("-C")
+        .arg(dir)
+        .args(args)
+        .status()
+        .expect("git runs");
+    assert!(st.success(), "git {args:?} failed");
+}
+
+/// A server whose state root is a clone of a bare `state.git` holding the
+/// inventory, over a helper that serves a `myapp` record (the one in
+/// `record`, which a test changes to change the node) and an identity scrub.
+struct HistoryFixture {
+    dir: tempfile::TempDir,
+    server: HomelabServer,
+    helper: hlctrl_core::priv_client::testing::FakeHelper,
+    record: Arc<StdMutex<BaselineView>>,
+}
+
+impl HistoryFixture {
+    fn new() -> Self {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let bare = dir.path().join("state.git");
+        std::fs::create_dir_all(&bare).unwrap();
+        run_git(&bare, &["init", "--bare", "-q", "-b", "master"]);
+        let seed = dir.path().join("seed");
+        run_git(dir.path(), &["clone", "-q", bare.to_str().unwrap(), "seed"]);
+        run_git(&seed, &["checkout", "-q", "-b", "master"]);
+        write_inventory(
+            &seed,
+            &format!("nodes:\n{}", zfs_node_yaml("nodeA", "nodea-host")),
+        );
+        run_git(&seed, &["add", "-A"]);
+        run_git(&seed, &["commit", "-q", "-m", "inventory"]);
+        run_git(&seed, &["push", "-q", "-u", "origin", "master"]);
+        let clone = dir.path().join("state");
+        run_git(
+            dir.path(),
+            &["clone", "-q", bare.to_str().unwrap(), "state"],
+        );
+        run_git(&clone, &["config", "user.name", "tools"]);
+        run_git(&clone, &["config", "user.email", "tools@t"]);
+        // A global `core.hooksPath` would shadow the bare repo's own hooks.
+        run_git(
+            &bare,
+            &[
+                "config",
+                "core.hooksPath",
+                bare.join("hooks").to_str().unwrap(),
+            ],
+        );
+
+        let h = compose_helper(vec![compose_row("myapp", "web")]);
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeLocate, _>(|_| {
+            use hlctrl_priv::proto::types::{PathRef, RelPath, RootName};
+            Ok(hlctrl_priv::proto::docker_ops::LocateResult {
+                dir: PathRef {
+                    root: RootName::parse("apps").unwrap(),
+                    rel: RelPath::parse("myapp").unwrap(),
+                },
+                files: vec![RelPath::parse("compose.yaml").unwrap()],
+                from: hlctrl_priv::proto::docker_ops::ProjectSource::Probe,
+            })
+        });
+        let record = Arc::new(StdMutex::new(record_with(&[cap("NET_RAW")])));
+        let r = record.clone();
+        h.on::<ComposeBaseline, _>(move |_| Ok(r.lock().unwrap().clone()));
+        h.on::<SecretScrub, _>(|p| {
+            Ok(SecretScrubResult {
+                lines: p.lines,
+                redactions: 0,
+                scrub_incomplete: false,
+            })
+        });
+        h.on::<hlctrl_priv::proto::docker_ops::ComposeDiscover, _>(|_| {
+            use hlctrl_priv::proto::docker_ops::{
+                DiscoverResult, DiscoveredProject, ProjectSource,
+            };
+            use hlctrl_priv::proto::types::{PathRef, ProjectName, RelPath, RootName};
+            Ok(DiscoverResult {
+                projects: vec![DiscoveredProject {
+                    project: ProjectName::parse("myapp").unwrap(),
+                    root: RootName::parse("apps").unwrap(),
+                    dir: PathRef {
+                        root: RootName::parse("apps").unwrap(),
+                        rel: RelPath::parse("myapp").unwrap(),
+                    },
+                    files: vec![RelPath::parse("compose.yaml").unwrap()],
+                    from: ProjectSource::Probe,
+                }],
+                skipped: vec![],
+            })
+        });
+        let server = test_server(&clone, Arc::new(h.clone()));
+        Self {
+            dir,
+            server,
+            helper: h,
+            record,
+        }
+    }
+
+    fn bare(&self) -> std::path::PathBuf {
+        self.dir.path().join("state.git")
+    }
+
+    /// The text of `path` on the remote's `master`.
+    fn remote_file(&self, path: &str) -> Option<String> {
+        let out = std::process::Command::new("git")
+            .args(["show", &format!("master:{path}")])
+            .current_dir(self.bare())
+            .output()
+            .unwrap();
+        out.status
+            .success()
+            .then(|| String::from_utf8(out.stdout).unwrap())
+    }
+
+    /// The newest commit's message on the remote's `master`.
+    fn last_message(&self) -> String {
+        let out = std::process::Command::new("git")
+            .args(["log", "-1", "--format=%B", "master"])
+            .current_dir(self.bare())
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap()
+    }
+}
+
+/// The record `myapp` has with `items` under service `web`.
+fn record_with(items: &[Item]) -> BaselineView {
+    BaselineView {
+        exists: true,
+        origin: BaselineOrigin::AdminRun,
+        updated: None,
+        project_items: vec![],
+        services: [(
+            "web".to_string(),
+            BaselineServiceView {
+                definition_digest: None,
+                built: false,
+                items: items.iter().cloned().map(view).collect(),
+            },
+        )]
+        .into(),
+    }
+}
+
+const RECORD_PATH: &str = "baseline/nodeA/myapp.json";
+
+/// Each of the three tools copies the record to git once its change is made
+/// and says so in `history`: committed, with the reason and the tool in the
+/// commit; a change that changes nothing writes no history.
+#[tokio::test]
+async fn each_baseline_tool_commits_the_record_to_git() {
+    let f = HistoryFixture::new();
+    f.helper.with_baseline_add();
+    f.helper.with_baseline_remove();
+    f.helper
+        .with_baseline_set(vec![web_change(vec![cap("NET_RAW")], vec![], false)]);
+
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[Answer::Approved],
+        f.server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(out.0["history"]["status"], "committed", "{}", out.0);
+    assert_eq!(out.0["history"]["path"], RECORD_PATH);
+    let text = f.remote_file(RECORD_PATH).expect("the record is in git");
+    assert!(text.contains("NET_RAW") && text.ends_with("}\n"), "{text}");
+    let msg = f.last_message();
+    assert!(
+        msg.starts_with("baseline(nodeA/myapp): record created"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("reason: re-pin after the env change\n"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("tool: homelab_compose_baseline_set\n"),
+        "{msg}"
+    );
+
+    // An add, the node now holding one more item.
+    *f.record.lock().unwrap() = record_with(&[cap("NET_RAW"), cap("SYS_NICE")]);
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_add",
+        &[Answer::Approved],
+        f.server.homelab_compose_baseline_add(args(json!({
+            "service": "web", "item": {"kind": "cap", "name": "SYS_NICE"},
+            "reason": "needs nice"}))),
+    )
+    .await;
+    assert_eq!(out.0["history"]["status"], "committed", "{}", out.0);
+    let msg = f.last_message();
+    assert!(
+        msg.starts_with("baseline(nodeA/myapp): +1 -0 items"),
+        "{msg}"
+    );
+    assert!(
+        msg.contains("tool: homelab_compose_baseline_add\n"),
+        "{msg}"
+    );
+    assert!(f.remote_file(RECORD_PATH).unwrap().contains("SYS_NICE"));
+
+    // A remove.
+    *f.record.lock().unwrap() = record_with(&[cap("SYS_NICE")]);
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_remove",
+        &[Answer::Approved],
+        f.server.homelab_compose_baseline_remove(args(json!({
+            "service": "web", "item": {"kind": "cap", "name": "NET_RAW"}}))),
+    )
+    .await;
+    assert_eq!(out.0["history"]["status"], "committed", "{}", out.0);
+    let msg = f.last_message();
+    assert!(
+        msg.starts_with("baseline(nodeA/myapp): +0 -1 items"),
+        "{msg}"
+    );
+    assert!(msg.contains("reason: (none given)\n"), "{msg}");
+    assert!(!f.remote_file(RECORD_PATH).unwrap().contains("NET_RAW"));
+
+    // Nothing changed: no history is written or reported.
+    f.helper.with_baseline_set(vec![]);
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[],
+        f.server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert_eq!(out.0["changed"], false);
+    assert!(out.0.get("history").is_none(), "{}", out.0);
+}
+
+/// A push the remote refuses leaves the change in place: the result is a
+/// success with `history.status` `pending` and the failure's code, and the
+/// reconcile commits it once the remote accepts.
+#[tokio::test]
+async fn a_refused_push_leaves_the_change_standing_and_the_reconcile_catches_up() {
+    let f = HistoryFixture::new();
+    f.helper
+        .with_baseline_set(vec![web_change(vec![cap("NET_RAW")], vec![], false)]);
+    let hook = f.bare().join("hooks/pre-receive");
+    std::fs::write(&hook, "#!/bin/sh\nexit 1\n").unwrap();
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+    let (Json(out), _) = in_asking_session(
+        "homelab_compose_baseline_set",
+        &[Answer::Approved],
+        f.server.homelab_compose_baseline_set(args(set_args())),
+    )
+    .await;
+    assert!(out.0.get("error").is_none(), "{}", out.0);
+    assert_eq!(out.0["changed"], true, "the change was made: {}", out.0);
+    assert_eq!(out.0["history"]["status"], "pending", "{}", out.0);
+    assert_eq!(out.0["history"]["kind"], "schema", "{}", out.0);
+    assert!(out.0["history"]["reason"].is_string());
+    assert_eq!(calls(&f.helper, Method::ComposeBaselineSet, false), 1);
+    assert!(f.remote_file(RECORD_PATH).is_none());
+
+    std::fs::remove_file(&hook).unwrap();
+    let report = f
+        .server
+        .reconcile_baseline_history("test")
+        .await
+        .expect("the reconcile ran");
+    assert_eq!(report.counts().0, 1, "{report:?}");
+    assert!(f.remote_file(RECORD_PATH).is_some());
+    assert!(f.last_message().contains("reason: reconcile\n"));
+}
+
+/// An admin's `up` writes the history on its own (the helper's run recorded
+/// the render; nothing was approved), and a tenant's does not.
+#[tokio::test]
+async fn an_admins_up_writes_the_history_and_a_grants_does_not() {
+    let f = HistoryFixture::new();
+    let Json(out) = f
+        .server
+        .homelab_compose(compose_params(
+            ComposeLifecycleOperation::Up,
+            &[],
+            Some("deploy"),
+        ))
+        .await;
+    assert_eq!(out.0["ok"], true, "{}", out.0);
+    assert!(out.0.get("baseline").is_none(), "nothing was approved");
+    assert_eq!(out.0["history"]["status"], "committed", "{}", out.0);
+    let msg = f.last_message();
+    assert!(
+        msg.contains("reason: deploy\ntool: homelab_compose\n"),
+        "{msg}"
+    );
+
+    // The same record again: unchanged, no commit.
+    let Json(out) = f
+        .server
+        .homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None))
+        .await;
+    assert_eq!(out.0["history"]["status"], "unchanged", "{}", out.0);
+
+    // Verbs that deploy nothing write none.
+    let Json(out) = f
+        .server
+        .homelab_compose(compose_params(
+            ComposeLifecycleOperation::Restart,
+            &["web"],
+            None,
+        ))
+        .await;
+    assert!(out.0.get("history").is_none(), "{}", out.0);
+
+    // A grant's up leaves the record to the reconcile.
+    *f.record.lock().unwrap() = record_with(&[cap("NET_RAW"), cap("SYS_NICE")]);
+    let g = grant_with(json!({"allow": [{"ops": ["compose.up"],
+        "target": {"type": "project", "node": "nodeA", "project": "myapp"}}]}));
+    let Json(out) = principal::scope(
+        g,
+        f.server
+            .homelab_compose(compose_params(ComposeLifecycleOperation::Up, &[], None)),
+    )
+    .await;
+    assert!(out.0.get("history").is_none(), "{}", out.0);
+    assert!(!f.remote_file(RECORD_PATH).unwrap().contains("SYS_NICE"));
+}
+
+/// The startup reconcile runs in a task of its own: the call returns before
+/// the work (here held back by a gate standing for the first pull and the node
+/// reconciles), and once released it copies every node's records to git.
+#[tokio::test]
+async fn the_startup_reconcile_runs_in_the_background_after_the_pull() {
+    let f = HistoryFixture::new();
+    let gate = Arc::new(tokio::sync::Notify::new());
+    let held = gate.clone();
+    let task = spawn_startup_tasks(f.server.clone(), async move {
+        held.notified().await;
+    });
+    tokio::task::yield_now().await;
+    assert!(!task.is_finished(), "startup does not wait for it");
+    assert!(
+        f.remote_file(RECORD_PATH).is_none(),
+        "nothing before the pull"
+    );
+
+    gate.notify_one();
+    tokio::time::timeout(std::time::Duration::from_secs(30), task)
+        .await
+        .expect("the task finishes")
+        .expect("the task does not panic");
+    assert!(f.remote_file(RECORD_PATH).is_some());
+    assert!(f.last_message().contains("origin: server start\n"));
+}

@@ -1792,12 +1792,41 @@ The MCP server and the CLI are backed by one git repo, never used directly:
     key and the Ansible inventory of `packaging/` (`packaging/README.md`).
 - **`changes/`** — the changelog, written and read only through the
   `changelog_*` tools (§7); nothing else writes entries.
-- **`baseline/`** — reserved for the tools' compose baselines
-  (`baseline/<node>/<project>.json`).
+- **`baseline/`** — the history of every compose project's baseline record,
+  `baseline/<node>/<project>.json` (below). The node's own record
+  (`/var/lib/hlctrl-priv/baseline/<project>.json`) stays authoritative for
+  enforcement; this is a copy for reading how a ceiling came to be.
 
 `changes/` and `baseline/` are the **tool-owned areas** (`hlctrl_core::git::ToolArea`).
 The repo has one branch, `HL_CHANGELOG_BRANCH` (default `master`): the clone's,
 the webhook's and the tools' commits'.
+
+**The baseline history** (`hlctrl_core::baseline_history`). After every change
+to a baseline the server or the CLI made, `record` reads the project's whole
+record through `compose.baseline` (admin role), renders it as stable JSON (sorted
+keys, no timestamps, a trailing newline) and, only when it differs from what the
+remote tip holds at `baseline/<node>/<project>.json`, commits it through
+`land_tool_commit` under `ToolArea::Baseline`: `baseline(<node>/<project>):
+<summary>`, the items that joined and left, the call's reason and the tool. The
+changes that call it are the three explicit tools (`homelab_compose_baseline_set`,
+`_add`, `_remove`), an approved write that recorded items and an operator's
+`up` or `rebuild` (admin), on the server, and the same commands on the CLI. It is
+best effort and its result is the tool's `history` field (`committed`,
+`unchanged`, `pending`): the baseline change already happened on the node, so a
+failed read, scrub, commit or push never fails it. `reconcile` is the catch-up: it
+walks the nodes (the projects each helper discovers plus those git holds), runs
+the same writer for each, skips a node it cannot reach, and is the one place a
+file is removed (a node that reports no record). The server runs it in the
+background after the first pull at start (it never delays or fails startup);
+`hlctrl state sync-baselines` runs it on demand. Every history write runs behind
+one process-wide lock, and `land_tool_commit` rebases onto the remote tip, so the
+server and a CLI on another machine do not conflict. No secret value is committed:
+the record comes from `compose.baseline`, whose helper-side exact-match scrub is
+the one every tool output passes, the rendered text passes `secret.scrub` once
+more, and the free-form values an item carries (an unjudged key's value, a
+network definition's options) are masked by name and shape; a scrub that fails
+or is incomplete commits nothing. The webhook pulls a push of `baseline/` only
+and applies nothing, so the server's own commit starts no loop.
 
 **The write guard.** `GitRepo::land_tool_commit` (`hlctrl_core::git`) is the only
 way the server and the CLI write to a repository; the staging, committing and

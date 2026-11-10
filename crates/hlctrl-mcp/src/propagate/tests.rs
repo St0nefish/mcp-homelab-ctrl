@@ -276,6 +276,116 @@ async fn a_tool_only_push_is_pulled_and_applies_nothing() {
     );
 }
 
+/// The server's own baseline-history commit (`hlctrl_core::baseline_history`,
+/// pushed through the write guard) reaches the webhook as a push of
+/// `baseline/` alone: it is pulled and nothing is applied, no node is
+/// contacted and the server commits nothing in answer, so a push cannot
+/// start a loop.
+#[tokio::test]
+async fn the_servers_own_baseline_commit_is_pulled_and_neither_applied_nor_repeated() {
+    use hlctrl_core::baseline_history::{Cause, History, HistoryNode, HistoryStore, record};
+    use hlctrl_core::git::GitRepo;
+    use hlctrl_priv::baseline::item::Item;
+    use hlctrl_priv::proto::docker_ops::{
+        BaselineItemView, BaselineOrigin, BaselineServiceView, BaselineView, ComposeBaseline,
+    };
+    use hlctrl_priv::proto::fs_ops::{SecretScrub, SecretScrubResult};
+    use hlctrl_priv::proto::types::ProjectName;
+
+    let repo = Repo::new();
+    git(&repo.clone, &["config", "user.name", "tools"]);
+    git(&repo.clone, &["config", "user.email", "tools@t"]);
+    let h = helper_syncing_to("sha256:x");
+    let p = propagator(&repo, &h, None);
+
+    // The node: one project with one item in its record.
+    let node = FakeHelper::new();
+    node.on::<ComposeBaseline, _>(|_| {
+        Ok(BaselineView {
+            exists: true,
+            origin: BaselineOrigin::AdminRun,
+            updated: None,
+            project_items: vec![],
+            services: [(
+                "web".to_string(),
+                BaselineServiceView {
+                    definition_digest: None,
+                    built: false,
+                    items: vec![BaselineItemView {
+                        item: Item::Cap {
+                            name: "NET_RAW".into(),
+                        },
+                        elevated: false,
+                    }],
+                },
+            )]
+            .into(),
+        })
+    });
+    node.on::<SecretScrub, _>(|p| {
+        Ok(SecretScrubResult {
+            lines: p.lines,
+            redactions: 0,
+            scrub_incomplete: false,
+        })
+    });
+    let git_repo = GitRepo::new(&repo.clone);
+    let guard = tokio::sync::RwLock::new(());
+    let store = HistoryStore {
+        git: &git_repo,
+        branch: "master",
+        guard: &guard,
+    };
+    let project = ProjectName::parse("app").unwrap();
+    let hn = HistoryNode {
+        runner: &node,
+        node: "box4",
+        host: "box4-host",
+        user: "hlctrl",
+    };
+    let cause = Cause::Tool {
+        tool: "homelab_compose_baseline_set",
+        reason: Some("pin"),
+    };
+    let landed = record(&store, &hn, &project, &cause).await;
+    assert!(matches!(landed, History::Committed { .. }), "{landed:?}");
+    let commits = |dir: &Path| {
+        let out = Command::new("git")
+            .args(["-C"])
+            .arg(dir)
+            .args(["rev-list", "--count", "master"])
+            .output()
+            .unwrap();
+        String::from_utf8(out.stdout).unwrap().trim().to_string()
+    };
+    let at_push = commits(&repo.origin);
+
+    // The webhook delivers that push.
+    let report = p.apply("d-bl1").await;
+    assert_eq!(report.outcome, Outcome::Ok, "{report:#?}");
+    assert_eq!(report.actions.len(), 1, "{:#?}", report.actions);
+    assert_eq!(report.actions[0].action, "pull");
+    assert!(
+        repo.clone.join("baseline/box4/app.json").is_file(),
+        "pulled"
+    );
+    assert!(
+        h.calls().is_empty() && h.sessions().is_empty(),
+        "no node policy was synced or contacted"
+    );
+    assert_eq!(p.last_state_pull().get(), Some(report));
+    assert!(p.last_apply().get().is_none(), "not an apply");
+
+    // Nothing answered the push: the origin has no further commit, and the
+    // same record is already in git, so a second write would commit nothing.
+    assert_eq!(commits(&repo.origin), at_push);
+    assert_eq!(
+        record(&store, &hn, &project, &cause).await,
+        History::Unchanged
+    );
+    assert_eq!(commits(&repo.origin), at_push);
+}
+
 /// A push that changed tool-owned paths and anything else is applied.
 #[tokio::test]
 async fn a_push_mixing_tool_and_config_paths_is_applied() {

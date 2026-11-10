@@ -83,6 +83,7 @@ mod fleet;
 mod grant_report;
 mod grants;
 mod health;
+mod history;
 mod infra_issue;
 mod keepalive;
 mod lifecycle;
@@ -3238,7 +3239,9 @@ impl HomelabServer {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let baseline = self.record_approved(judge.approved(&resolved)).await;
+        let baseline = self
+            .record_approved(judge.approved(&resolved), p.reason.as_deref())
+            .await;
         let changelog = self
             .log_file_change(
                 "file.edit",
@@ -3249,8 +3252,8 @@ impl HomelabServer {
             )
             .await;
         let mut body = change.to_edit_value(changelog);
-        if let Some(b) = baseline {
-            body["baseline"] = b;
+        if let Some(r) = baseline {
+            r.attach(&mut body);
         }
         Json(ToolOutput::ok(body))
     }
@@ -3359,7 +3362,9 @@ impl HomelabServer {
             Ok(c) => c,
             Err(e) => return Json(ToolOutput::err(&e)),
         };
-        let baseline = self.record_approved(judge.approved(&resolved)).await;
+        let baseline = self
+            .record_approved(judge.approved(&resolved), p.reason.as_deref())
+            .await;
         let changelog = self
             .log_file_change(
                 "file.write",
@@ -3370,8 +3375,8 @@ impl HomelabServer {
             )
             .await;
         let mut body = change.to_value(changelog);
-        if let Some(b) = baseline {
-            body["baseline"] = b;
+        if let Some(r) = baseline {
+            r.attach(&mut body);
         }
         Json(ToolOutput::ok(body))
     }
@@ -3804,7 +3809,9 @@ impl HomelabServer {
                 // the call; it settles here, as it does when it writes.
                 self.settle_approval(&principal).await?;
             }
-            let baseline = self.record_approved(judge.approved(&wired.resolved)).await;
+            let baseline = self
+                .record_approved(judge.approved(&wired.resolved), p.reason.as_deref())
+                .await;
             let changelog = match wired.change {
                 Some(_) => {
                     self.log_file_change(
@@ -3819,8 +3826,8 @@ impl HomelabServer {
                 None => Value::Null,
             };
             let mut body = wired.to_value(changelog);
-            if let Some(b) = baseline {
-                body["baseline"] = b;
+            if let Some(r) = baseline {
+                r.attach(&mut body);
             }
             Ok(body)
         }
@@ -5032,8 +5039,8 @@ impl HomelabServer {
                 self.compose_oneshot_on(&inv, &project, compose_service.clone(), req),
             )
             .await?;
-            if let Some(b) = self.record_approved(approved).await {
-                body["baseline"] = b;
+            if let Some(r) = self.record_approved(approved, p.reason.as_deref()).await {
+                r.attach(&mut body);
             }
             Ok(body)
         }
@@ -5745,7 +5752,10 @@ impl HomelabServer {
                        leave it; a call that would change nothing answers `changed: false` \
                        and asks nothing. Returns `changes`: one per service with `node`, \
                        `project`, `service`, `added`, `removed`, `repinned` and your \
-                       `reason`. Operators only; never grantable."
+                       `reason`, and `history`: whether the project's record was then \
+                       copied to the baseline history in git (`committed`, `unchanged`, or \
+                       `pending` with a `reason` when git could not be reached; the change \
+                       stands either way). Operators only; never grantable."
     )]
     async fn homelab_compose_baseline_set(
         &self,
@@ -6125,8 +6135,28 @@ impl HomelabServer {
         // The run recorded the render it ran in the baseline already (R11);
         // the approved items are added on top, so an item of a service the
         // run did not enable (a profile) is not asked about again either.
-        if let Some(b) = self.record_approved(approved).await {
-            body["baseline"] = b;
+        // Either way the operator's deploy may have changed the record, so
+        // its history is brought up to date (it diffs against git, so it
+        // needs no list of changes): with the approval's, or on its own.
+        match self.record_approved(approved, p.reason.as_deref()).await {
+            Some(r) => r.attach(&mut body),
+            None if deploys && matches!(principal, Principal::Operator { .. }) => {
+                if let (Ok(entry), Ok(project)) = (
+                    crate::authz::node_entry(&inv, &target_node),
+                    hlctrl_priv::proto::types::ProjectName::parse(&auth.project.project),
+                ) {
+                    body["history"] = self
+                        .baseline_history(
+                            &target_node,
+                            &entry.ssh_host,
+                            &project,
+                            TOOL_COMPOSE,
+                            p.reason.as_deref(),
+                        )
+                        .await;
+                }
+            }
+            None => {}
         }
         if let Some(r) = &standards {
             body["standards"] = r.to_value();
@@ -7896,6 +7926,21 @@ async fn bootstrap_clone(
     Ok(())
 }
 
+/// The server's startup work, in a task of its own so startup is neither
+/// delayed nor failed by it: `after_pull` first (the first pull of the state
+/// clone and the node reconciles that follow it), then the baseline history
+/// reconcile, which reads the inventory that pull brought in. The returned
+/// handle is for tests; `main` lets the task run.
+fn spawn_startup_tasks<F>(server: HomelabServer, after_pull: F) -> tokio::task::JoinHandle<()>
+where
+    F: std::future::Future<Output = ()> + Send + 'static,
+{
+    tokio::spawn(async move {
+        after_pull.await;
+        server.reconcile_baseline_history("server start").await;
+    })
+}
+
 /// The webhook's repository, configured when its secret is set
 /// (`HL_STATE_WEBHOOK_SECRET`, `_FILE` accepted): its name is
 /// `HL_STATE_WEBHOOK_REPO` when set, else derived from `HL_STATE_URL`; a
@@ -8343,9 +8388,14 @@ async fn main() -> anyhow::Result<()> {
     // The repo and node policy may have changed while the server was down:
     // pull the clone and reconcile every node, in the background, without
     // holding up startup.
+    //
+    // After that, in the same background task, the baseline history is
+    // reconciled (every node's records copied to git where git differs): it
+    // only catches up what an earlier run could not push, and never delays or
+    // fails startup.
     {
         let propagator = propagator.clone();
-        tokio::spawn(async move {
+        spawn_startup_tasks(server.clone(), async move {
             let report = propagator.reconcile().await;
             info!(
                 summary = %propagate::summary(&report.actions),
@@ -19997,6 +20047,9 @@ nodes:
             assert!(asked[0].contains("net-ext"), "{}", asked[0]);
             assert_eq!(h.calls_of(Method::ComposeRun).len(), 1);
             assert_eq!(out.0["baseline"]["added"], 1, "{}", out.0);
+            // The record is copied to the history: this fixture's state
+            // root is no git clone, so it is `pending`, and the up stands.
+            assert_eq!(out.0["history"]["status"], "pending", "{}", out.0);
             assert_eq!(added.lock().unwrap().len(), 1);
             let dry = &h.calls_of(Method::ComposeConfig)[0].params;
             assert_eq!(dry.get("candidate"), None, "{dry}");

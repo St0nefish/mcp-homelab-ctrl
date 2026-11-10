@@ -129,7 +129,7 @@ NixOS), root-owned. A snap or `/usr/local/bin` Docker is not found.
 | `nodes/<host>/policy.yaml` | people | each node's helper policy (below) |
 | `hlctrl_key.pub`, `ansible/inventory/` | people | the controller's public key and the Ansible inventory of `packaging/` |
 | `changes/` | the tools | the changelog |
-| `baseline/` | the tools | reserved for compose baselines (`baseline/<node>/<project>.json`) |
+| `baseline/` | the tools | the history of every compose project's baseline record: `baseline/<node>/<project>.json`, one commit per change (below) |
 
 The configuration (everything but the last two rows) is written only by people, by hand and a
 push. The server and the CLI hold clones and commit only under `changes/` and `baseline/`:
@@ -502,12 +502,29 @@ here as `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
 `changes/` and `baseline/` need no content; the server writes them. The remote must accept
 pushes from the server's token, and a pre-receive hook on the repo (the Markdown validation of
 changelog entries) must accept pushes that touch paths outside `changes/`: the admin's
-configuration pushes are exactly that.
+configuration pushes are exactly that. It must accept pushes that touch `baseline/` as well
+(`baseline/<node>/<project>.json` is JSON, not Markdown): a hook that validates every pushed
+file as a changelog entry refuses the baseline history, which then stays `pending`.
+
+**The baseline history.** The node keeps each project's baseline record
+(`/var/lib/hlctrl-priv/baseline/<project>.json`) and enforces it; that stays authoritative. The
+server and the CLI also copy each record into `baseline/<node>/<project>.json` of this repo,
+one commit per change, so the owner can read how a ceiling came to be with `git log -p`. The
+commit message is `baseline(<node>/<project>): <summary>`, the items that joined and left, the
+call's `reason` and the tool (`homelab_compose_baseline_set`, `hlctrl compose up`, ...); an
+automatic catch-up says `reconcile`. The files hold the record's items (binds, networks,
+capabilities, devices, ...) and no secret value: they are scrubbed and masked before they are
+written. Nodes never push. A commit that could not be pushed (the remote unreachable, a hook
+refusing) does not fail the change; the tool reports `history.status: pending` and the next
+reconcile commits it. The server reconciles every node at start, in the background; `hlctrl
+state sync-baselines [--node <name> | --all-nodes]` does it on demand and is how the first
+history is created after an upgrade.
 
 Credential rules (three roles, one repo):
 
 - The server's `HL_STATE_TOKEN` has **write** access to `homelab-state`: it pushes the
-  `changes/` and `baseline/` commits. It is repo-wide, so what keeps the server off the
+  `changes/` and `baseline/` commits (the baseline history needs this write access too: with a
+  read-only token every history commit is `pending`). It is repo-wide, so what keeps the server off the
   configuration files is the controller's write guard, not the token; give it no other repo.
 - Each node in policy-repo mode (Stage 2.1) gets a **read-only** token on `homelab-state`.
 - The human admin pushes the configuration (`inventory/`, `server.yaml`, `nodes/`) with their
@@ -759,7 +776,7 @@ compose); setting both forms of one variable stops the server.
 | What | Setting | Notes |
 |---|---|---|
 | Operator bearer token | `HOMELAB_MCP_TOKEN(_FILE)` | `openssl rand -hex 32`. Full operator access. It carries no OAuth scope, so it cannot use the grant-admin tools. |
-| State repo token | `HL_STATE_TOKEN(_FILE)` | **Write** access to `homelab-state` (the server pushes `changes/` and `baseline/` commits) and to nothing else. The nodes' read-only tokens are a different token (Stage 2). |
+| State repo token | `HL_STATE_TOKEN(_FILE)` | **Write** access to `homelab-state` (the server pushes the changelog under `changes/` and the baseline history under `baseline/`) and to nothing else. The nodes' read-only tokens are a different token (Stage 2). |
 | SSH private key | `SSH_IDENTITY_FILE` | The key whose public half is on every node. |
 | `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it the pins live in the image's `/home/hlctrl-mcp/.ssh` volume and are lost with it (an anonymous volume does not survive `docker rm -v`, `compose down -v` or a prune), after which every node is trusted again on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. With accept-new and no `SSH_KNOWN_HOSTS_FILE`, the server logs a warning at startup saying so. |
 

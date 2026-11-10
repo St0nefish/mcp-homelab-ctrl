@@ -16,7 +16,9 @@
 //!    `BaselineChange` per service with the node and the call's reason.
 //!
 //! A change that goes through is logged to the changelog when a `reason` was
-//! given.
+//! given, and its record is copied to the history in git (`history`:
+//! `committed`, `unchanged` or `pending`; best effort, never failing the
+//! change, see `hlctrl_core::baseline_history`).
 
 use hlctrl_core::HlError;
 use hlctrl_core::compose_baseline::{self, BaselineChanged, ChangeTarget};
@@ -162,7 +164,15 @@ impl HomelabServer {
         let logged = self
             .log_change("baseline", change.tag(), &m.node, &subject, &reason)
             .await;
-        Ok(body(&done, !done.changes.is_empty(), Some(logged)))
+        let mut out = body(&done, !done.changes.is_empty(), Some(logged));
+        // The change is made; its history is best effort (`history` says
+        // whether git has it, `pending` that a reconcile will).
+        if !done.changes.is_empty() {
+            out["history"] = self
+                .baseline_history(&m.node, &host, &project, tool, call.reason)
+                .await;
+        }
+        Ok(out)
     }
     /// The helper op for `change` on the node `node` (at `host`), a preview
     /// with `dry_run`.
