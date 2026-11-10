@@ -208,7 +208,7 @@ impl Secrets {
 
     /// `project`'s own set, `None` when the project does not resolve
     /// (outside every policy root: no `secrets/` this helper manages).
-    fn own(rt: &Runtime, project: &ProjectName) -> Result<Option<Self>, HelperError> {
+    pub(super) fn own(rt: &Runtime, project: &ProjectName) -> Result<Option<Self>, HelperError> {
         match scan_project_secrets(rt, project)? {
             Some(scan) => Self::from_scan(scan).map(Some),
             None => Ok(None),

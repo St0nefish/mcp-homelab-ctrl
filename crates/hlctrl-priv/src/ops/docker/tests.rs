@@ -998,6 +998,22 @@ fn container_detail_withholds_every_value_when_secrets_are_unknown() {
     // No compose project label.
     let r = fx.call("docker.container_detail", json!({"container": "priv-1"}));
     all_withheld(ok(&r));
+    // No compose project label, with a node-wide set that is complete: the
+    // names other projects' files assign say nothing of this container's
+    // env, so every value is still withheld.
+    std::fs::remove_file(fx.path("apps/web/secrets/db.env")).unwrap();
+    std::fs::write(fx.path("apps/web/secrets/db.env"), "PW=other\n").unwrap();
+    let r = fx.call("docker.container_detail", json!({"container": "priv-1"}));
+    all_withheld(ok(&r));
+    assert!(ok(&r).get("scrub_incomplete").is_none(), "{r}");
+    let r = fx.call("docker.container_detail", json!({"container": "web-1"}));
+    assert_eq!(
+        ok(&r)["env"],
+        json!([
+            {"name": "PW", "value": "", "withheld": true},
+            {"name": "A", "value": "1"},
+        ])
+    );
 }
 
 #[test]

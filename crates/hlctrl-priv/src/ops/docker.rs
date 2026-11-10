@@ -196,8 +196,12 @@ fn withhold_detail_text(detail: &mut ContainerDetail) -> u32 {
 /// What an op on a container scrubs with ([`container_scrub`]).
 pub(super) struct ContainerScrub {
     pub set: Arc<SecretSet>,
-    /// The env names whose values are secret (`None` when they could not
-    /// all be read).
+    /// The env names whose values are secret: `None` when they could not
+    /// all be read, or when the container has no project directory of its
+    /// own (no project label, or a project outside every projects root). The
+    /// node-wide set it is then scrubbed with names what other projects'
+    /// files assign, which says nothing of which of its env values are
+    /// secret.
     pub names: Option<BTreeSet<String>>,
     /// A lenient part of the set was skipped ([`Secrets::incomplete`]).
     pub incomplete: bool,
@@ -209,8 +213,7 @@ pub(super) struct ContainerScrub {
 /// files), or the node-wide set for a container in no project (the
 /// admin's); plus the container's own values of the env names those files
 /// assign and of `extra`. `detail` is the container's inspect when the
-/// caller already read it. Also returns those names (`None` when they could
-/// not all be read).
+/// caller already read it. Also returns those names ([`ContainerScrub::names`]).
 ///
 /// # Errors
 ///
@@ -228,9 +231,15 @@ pub(super) fn container_scrub(
         .project
         .as_deref()
         .and_then(|p| ProjectName::parse(p).ok());
-    let mut secrets = match &project {
-        Some(p) => Secrets::for_project(rt, caller, p)?,
-        None => Secrets::node_for(rt, caller, found.id.as_str())?,
+    let own = match &project {
+        Some(p) => Secrets::own(rt, p)?,
+        None => None,
+    };
+    let node_wide = own.is_none();
+    let mut secrets = match (own, &project) {
+        (Some(s), _) => s,
+        (None, Some(p)) => Secrets::node_for(rt, caller, p.as_str())?,
+        (None, None) => Secrets::node_for(rt, caller, found.id.as_str())?,
     };
     // The container's mounts and env: read when the caller has not, and
     // only when something needs them.
@@ -271,7 +280,7 @@ pub(super) fn container_scrub(
     Ok(ContainerScrub {
         set: secrets.set()?,
         incomplete: secrets.is_incomplete(),
-        names: secrets.names,
+        names: if node_wide { None } else { secrets.names },
     })
 }
 
