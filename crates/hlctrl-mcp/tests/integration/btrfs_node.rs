@@ -180,12 +180,16 @@ fn test_btrfs_subvolume_lifecycle_e2e() {
         blocker_kinds(&pre).contains(&"nested_subvolume".to_string()),
         "{pre}"
     );
+    // An `always` tool: the server asks the owner (the client's form
+    // elicitation, approved) before the handler runs and refuses.
+    let asked = client.asked().len();
     let refused = call(
         &client,
         &session,
         "homelab_dataset_destroy",
         json!({"dataset": SUBVOLUME, "node": node}),
     );
+    assert_eq!(client.asked().len(), asked + 1, "asked once: {refused}");
     assert_eq!(refused["kind"], "conflict", "{refused}");
     assert!(refused.to_string().contains("blocked"), "{refused}");
 

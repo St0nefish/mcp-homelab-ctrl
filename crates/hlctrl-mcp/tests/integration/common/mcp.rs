@@ -32,6 +32,8 @@ use std::io::{BufRead, BufReader};
 use std::net::TcpListener;
 use std::path::Path;
 use std::process::{Child, Command, Stdio};
+use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::thread;
 use std::time::Duration;
 
@@ -267,6 +269,19 @@ impl Drop for McpServer {
 ///   The response includes `Mcp-Session-Id` header.
 /// - POST `/` with the same session header for subsequent requests
 ///   (notifications, `tools/call`, etc.).
+///
+/// # Approval
+///
+/// The client declares form elicitation at `initialize`, so the server's
+/// approval gate is `elicitation` (`auto`; the client's name is not in
+/// `approval.gate.honours_flag`): every call that needs the owner's approval
+/// (an `always` tool, a trigger) sends one `elicitation/create` on the
+/// call's own SSE stream before it runs. [`McpClient::call_tool`] answers it
+/// as a human at the dialog would: `accept` with `approve: true`, or
+/// `decline` after [`McpClient::set_approve`]`(false)`, and records each
+/// summary it was shown ([`McpClient::asked`]). The server's keep-alive
+/// pings on that stream are answered too.
+///
 /// # Tests using this client must be `#[test]`, never `#[tokio::test]`
 ///
 /// [`reqwest::blocking::Client`] owns an internal tokio runtime. Dropping a
@@ -280,6 +295,9 @@ impl Drop for McpServer {
 pub struct McpClient {
     client: Client,
     base_url: String,
+    next_id: AtomicU64,
+    approve: AtomicBool,
+    asked: Mutex<Vec<String>>,
 }
 
 impl McpClient {
@@ -287,114 +305,176 @@ impl McpClient {
     pub fn new(base_url: &str) -> Self {
         McpClient {
             client: Client::builder()
-                .timeout(Duration::from_secs(60))
+                .timeout(Duration::from_secs(120))
                 .build()
                 .expect("failed to build reqwest client"),
             base_url: base_url.to_string(),
+            next_id: AtomicU64::new(1),
+            approve: AtomicBool::new(true),
+            asked: Mutex::new(Vec::new()),
         }
     }
 
-    /// Send an MCP `initialize` request and return the session ID.
+    /// Whether the next approval elicitations are approved (the default) or
+    /// declined.
+    pub fn set_approve(&self, approve: bool) {
+        self.approve.store(approve, Ordering::SeqCst);
+    }
+
+    /// The summary of every approval elicitation answered so far, in order.
+    pub fn asked(&self) -> Vec<String> {
+        self.asked.lock().expect("asked lock").clone()
+    }
+
+    fn post(&self, body: &Value, session_id: Option<&str>) -> reqwest::blocking::Response {
+        let mut req = self
+            .client
+            .post(format!("{}/", self.base_url))
+            .header("Content-Type", "application/json")
+            // The MCP Streamable-HTTP transport requires the client to accept
+            // BOTH JSON and SSE; rmcp returns 406 (and allocates no session)
+            // otherwise.
+            .header("Accept", "application/json, text/event-stream");
+        if let Some(id) = session_id {
+            req = req.header("Mcp-Session-Id", id);
+        }
+        req.json(body)
+            .send()
+            .unwrap_or_else(|e| panic!("POST {} failed: {e}", body["method"]))
+    }
+
+    /// Send an MCP `initialize` request declaring form elicitation, then the
+    /// `notifications/initialized` notification, and return the session ID.
     ///
-    /// The MCP Streamable HTTP transport issues `initialize` as a standard
-    /// JSON-RPC POST to `/`.  The server allocates a session and returns its
-    /// ID in the `Mcp-Session-Id` response header.
+    /// The server allocates a session and returns its ID in the
+    /// `Mcp-Session-Id` response header.
     pub fn initialize(&self) -> String {
         let body = json!({
             "jsonrpc": "2.0",
-            "id": 1,
+            "id": 0,
             "method": "initialize",
             "params": {
-                "protocolVersion": "2024-11-05",
-                "capabilities": {},
+                "protocolVersion": "2025-11-25",
+                "capabilities": {"elicitation": {"form": {}}},
                 "clientInfo": {
                     "name": "hlctrl-mcp-integration-test",
                     "version": "0.1.0"
                 }
             }
         });
-
-        let resp = self
-            .client
-            .post(format!("{}/", self.base_url))
-            .header("Content-Type", "application/json")
-            // The MCP Streamable-HTTP transport requires the client to accept
-            // BOTH JSON and SSE; rmcp returns 406 (and allocates no session)
-            // otherwise. The server replies with an SSE stream (text/event-stream).
-            .header("Accept", "application/json, text/event-stream")
-            .json(&body)
-            .send()
-            .expect("initialize POST failed");
-
+        let resp = self.post(&body, None);
         let session_id = resp
             .headers()
             .get("mcp-session-id")
             .and_then(|v| v.to_str().ok())
             .unwrap_or("")
             .to_string();
-
         // Consume the body (required to release the connection).
-        let _body: Value = resp.json().unwrap_or(json!({}));
-
+        let _ = resp.text();
         assert!(
             !session_id.is_empty(),
             "initialize response did not include Mcp-Session-Id header"
         );
-
+        let resp = self.post(
+            &json!({"jsonrpc": "2.0", "method": "notifications/initialized"}),
+            Some(&session_id),
+        );
+        assert!(
+            resp.status().is_success(),
+            "notifications/initialized: {}",
+            resp.status()
+        );
         session_id
     }
 
-    /// Call a tool via `tools/call` JSON-RPC and return the response body.
-    ///
-    /// Sends a standard JSON-RPC `tools/call` request to `/` with the
-    /// `Mcp-Session-Id` header set.  Returns the full response JSON.
-    pub fn call_tool(&self, tool_name: &str, arguments: Value, session_id: &str) -> Value {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 2,
-            "method": "tools/call",
-            "params": {
-                "name": tool_name,
-                "arguments": arguments
+    /// Send the JSON-RPC request `method` and return its response, answering
+    /// every server request that arrives on its stream first (see the type's
+    /// docs, *Approval*).
+    fn request(&self, method: &str, params: Value, session_id: &str) -> Value {
+        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let body = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
+        let resp = self.post(&body, Some(session_id));
+        let is_sse = resp
+            .headers()
+            .get("content-type")
+            .and_then(|v| v.to_str().ok())
+            .is_some_and(|v| v.starts_with("text/event-stream"));
+        if !is_sse {
+            let text = resp.text().expect("response body read failed");
+            return serde_json::from_str(&text)
+                .unwrap_or_else(|e| panic!("{method}: not JSON ({e}): {text}"));
+        }
+        // rmcp frames the stream as SSE events: a priming event (`data:`
+        // empty) and then one `data: {json}` line per message.
+        for line in BufReader::new(resp).lines() {
+            let line = line.unwrap_or_else(|e| panic!("{method}: reading the stream: {e}"));
+            let Some(payload) = line.strip_prefix("data:") else {
+                continue;
+            };
+            let payload = payload.strip_prefix(' ').unwrap_or(payload);
+            let Ok(msg) = serde_json::from_str::<Value>(payload) else {
+                continue;
+            };
+            if msg.get("method").is_some() {
+                // A server request is answered; a notification (progress,
+                // a log line) is skipped.
+                if msg.get("id").is_some() {
+                    self.answer(&msg, session_id);
+                }
+                continue;
             }
-        });
+            if msg.get("id") == Some(&json!(id)) {
+                return msg;
+            }
+        }
+        panic!("{method}: the stream ended without its response");
+    }
 
-        let resp = self
-            .client
-            .post(format!("{}/", self.base_url))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("Mcp-Session-Id", session_id)
-            .json(&body)
-            .send()
-            .expect("tools/call POST failed");
+    /// Answer one server request: an approval elicitation as
+    /// [`Self::set_approve`] says, a ping, anything else method-not-found.
+    fn answer(&self, msg: &Value, session_id: &str) {
+        let id = msg["id"].clone();
+        let reply = match msg["method"].as_str() {
+            Some("elicitation/create") => {
+                let summary = msg["params"]["message"].as_str().unwrap_or_default();
+                eprintln!("[mcp client] approval asked:\n{summary}");
+                self.asked
+                    .lock()
+                    .expect("asked lock")
+                    .push(summary.to_string());
+                let result = if self.approve.load(Ordering::SeqCst) {
+                    json!({"action": "accept", "content": {"approve": true}})
+                } else {
+                    json!({"action": "decline"})
+                };
+                json!({"jsonrpc": "2.0", "id": id, "result": result})
+            }
+            Some("ping") => json!({"jsonrpc": "2.0", "id": id, "result": {}}),
+            m => json!({"jsonrpc": "2.0", "id": id,
+                        "error": {"code": -32601, "message": format!("not handled: {m:?}")}}),
+        };
+        let resp = self.post(&reply, Some(session_id));
+        assert!(
+            resp.status().is_success(),
+            "answering {}: {}",
+            msg["method"],
+            resp.status()
+        );
+    }
 
-        // rmcp answers a tools/call over Streamable-HTTP with an SSE stream
-        // (text/event-stream), not a bare JSON body, so parse the JSON-RPC
-        // payload out of the `data:` frame.
-        let text = resp.text().expect("tools/call response body read failed");
-        sse_extract_json(&text)
+    /// Call a tool via `tools/call` JSON-RPC and return the response body,
+    /// answering an approval elicitation on the way (see the type's docs).
+    pub fn call_tool(&self, tool_name: &str, arguments: Value, session_id: &str) -> Value {
+        self.request(
+            "tools/call",
+            json!({"name": tool_name, "arguments": arguments}),
+            session_id,
+        )
     }
 
     /// The names of the tools `tools/list` serves this session.
     pub fn list_tools(&self, session_id: &str) -> Vec<String> {
-        let body = json!({
-            "jsonrpc": "2.0",
-            "id": 3,
-            "method": "tools/list",
-            "params": {}
-        });
-        let resp = self
-            .client
-            .post(format!("{}/", self.base_url))
-            .header("Content-Type", "application/json")
-            .header("Accept", "application/json, text/event-stream")
-            .header("Mcp-Session-Id", session_id)
-            .json(&body)
-            .send()
-            .expect("tools/list POST failed");
-        let text = resp.text().expect("tools/list response body read failed");
-        sse_extract_json(&text)["result"]["tools"]
+        self.request("tools/list", json!({}), session_id)["result"]["tools"]
             .as_array()
             .expect("tools/list result has tools")
             .iter()
@@ -417,27 +497,6 @@ impl McpClient {
             .as_str()?;
         serde_json::from_str(text).ok()
     }
-}
-
-/// Extract the JSON-RPC payload from a Streamable-HTTP SSE response body.
-///
-/// rmcp frames the response as `text/event-stream`: an initial keep-alive event
-/// (`data:` empty, `id:`, `retry:`) is followed by the real payload on a
-/// `data: {json}` line. Scan for the first `data:` line whose contents parse as
-/// JSON and return it.
-fn sse_extract_json(body: &str) -> Value {
-    for line in body.lines() {
-        if let Some(rest) = line.strip_prefix("data:") {
-            let payload = rest.trim_start();
-            if payload.is_empty() {
-                continue;
-            }
-            if let Ok(v) = serde_json::from_str::<Value>(payload) {
-                return v;
-            }
-        }
-    }
-    panic!("no JSON `data:` payload found in SSE response body:\n{body}");
 }
 
 // ---------------------------------------------------------------------------
