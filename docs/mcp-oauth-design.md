@@ -31,8 +31,8 @@ client declared. A **trusted-automation** client (agent-sandbox's `dbm`) is
 named gate `none` under `clients`: it is asked nothing, and every call that
 would have asked is an audit row `approved_upstream`. A grant token (the
 **tenant** role, `/mcp/grant`) never meets a gate; OAuth plays no part on that
-route. The approval page, which would need an OIDC login of the server's own,
-is not built, so a `link` gate asks no one.
+route. The server has no approval page (it would need an OIDC login of its own),
+so a `link` gate asks no one.
 Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 
 ## 2. Server
@@ -115,7 +115,7 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
     `authorization_code` and `refresh_token`) registers
     `http://127.0.0.1/callback` (Authelia matches any port on `127.0.0.1`) and
     `http://localhost:41234/callback` (exact port). The path is fixed at
-    `/callback`; the host has changed between Claude Code versions.
+    `/callback`; the host depends on the Claude Code version.
   - Claude Code sends an RFC 8707 `resource` parameter. Authelia ignores it, so
     the audience comes from the client's configured `audience`.
   - **Nothing deployment-specific is hardcoded in the `homelab` plugin** — the
@@ -147,20 +147,19 @@ Break-glass and the accepted residual risk are in `DESIGN.md` §6.1.
 so clients are pre-registered in its configuration. Setting `clientId` in the
 Claude Code `oauth` block skips registration entirely. Providers that do
 support registration create a new client per registration, and Claude Code has
-been reported to re-register on every authentication
-(anthropics/claude-code#59460), orphaning the previous client; a
-pre-registered client avoids this.
+been reported to re-register on every authentication, orphaning the previous
+client; a pre-registered client avoids this.
 
 **To verify on the deployed versions before relying on it:**
 
 - The redirect host Claude Code actually sends (`localhost` or `127.0.0.1`) —
   both are registered, so this only confirms the setup.
-- That `callbackPort` is honoured on re-authentication, not only first sign-in
-  (anthropics/claude-code#55067): test sign-in → token expiry → re-auth.
+- That `callbackPort` is honoured on re-authentication, not only first sign-in:
+  test sign-in → token expiry → re-auth.
 - That `authServerMetadataUrl` is honoured on token refresh after a restart
-  (fixed in a recent Claude Code release; confirm on the installed version).
+  (confirm on the installed Claude Code).
 - Whether a **plugin-bundled** MCP server can declare the `oauth` block. The
-  Claude Code docs are contradictory. If it cannot, the `homelab` plugin's setup
+  Claude Code docs are contradictory on it. If it cannot, the `homelab` plugin's setup
   skill registers the server at user scope with
   `claude mcp add --transport http --client-id … --callback-port …` instead of
   bundling it.
@@ -169,10 +168,10 @@ pre-registered client avoids this.
 
 - **Static bearer token:** transitional; it is removed once every client
   authenticates by OAuth (`HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false` turns
-  it off today). Until then it is an admin session whose approval gate is
+  it off). Until then it is an admin session whose approval gate is
   `approval.gate.static_token`, else the default; it cannot use a `link` gate
   (no OAuth subject to check an approval against).
-- **Traefik forward-auth** (#52): whether any forward-auth layer remains in front
+- **Traefik forward-auth:** whether any forward-auth layer remains in front
   of the server once it validates tokens itself.
 
 ## 6. Per-tool restriction
