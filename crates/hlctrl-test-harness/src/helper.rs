@@ -65,9 +65,14 @@ pub fn tenant_with(
     )))
 }
 
-/// [`tenant_with`] for an allowance written as its wire JSON
+/// [`tenant_with`] for an allowance written as a JSON shorthand
 /// (`{"all": {..}, "services": {"web": {..}}, "exec_privileged": true}`), so a
-/// test reads like the request it sends.
+/// test reads like the grant it stands for. `all` becomes one entry for every
+/// service and each `services` key one entry for that service alone
+/// ([`Allowance::from_parts`](hlctrl_core::priv_client::proto::Allowance::from_parts)):
+/// each entry is judged on its own, so a service that needs fields of both
+/// is not covered. An object with `entries` is taken as the wire allowance
+/// as it is.
 ///
 /// # Panics
 ///
@@ -77,9 +82,47 @@ pub fn tenant_allowing(
     projects: &[&str],
     allowance: Value,
 ) -> hlctrl_core::priv_client::proto::Role {
-    let allowance = serde_json::from_value(allowance.clone())
-        .unwrap_or_else(|e| panic!("not an allowance ({e}): {allowance}"));
-    tenant_with(projects, allowance)
+    tenant_with(projects, allowance_from(&allowance))
+}
+
+/// The allowance [`tenant_allowing`] reads `json` as.
+///
+/// # Panics
+///
+/// As [`tenant_allowing`].
+pub fn allowance_from(json: &Value) -> hlctrl_core::priv_client::proto::Allowance {
+    use hlctrl_core::priv_client::proto::{Allowance, AllowanceFields, types::ServiceName};
+    let bad = |e: &dyn std::fmt::Display| -> ! { panic!("not an allowance ({e}): {json}") };
+    let obj = json.as_object().unwrap_or_else(|| bad(&"not an object"));
+    if obj.contains_key("entries") {
+        return serde_json::from_value(json.clone()).unwrap_or_else(|e| bad(&e));
+    }
+    if let Some(k) = obj
+        .keys()
+        .find(|k| !matches!(k.as_str(), "all" | "services" | "exec_privileged"))
+    {
+        bad(&format!("unknown field `{k}`"));
+    }
+    let fields = |v: &Value| -> AllowanceFields {
+        serde_json::from_value(v.clone()).unwrap_or_else(|e| bad(&e))
+    };
+    let all = obj.get("all").map(fields).unwrap_or_default();
+    let services: Vec<(ServiceName, AllowanceFields)> = match obj.get("services") {
+        None => Vec::new(),
+        Some(Value::Object(m)) => m
+            .iter()
+            .map(|(s, f)| (ServiceName::parse(s).unwrap_or_else(|e| bad(&e)), fields(f)))
+            .collect(),
+        Some(_) => bad(&"`services` is not an object"),
+    };
+    let mut allowance = Allowance::from_parts(all, services);
+    allowance.exec_privileged = match obj.get("exec_privileged") {
+        None => false,
+        Some(v) => v
+            .as_bool()
+            .unwrap_or_else(|| bad(&"`exec_privileged` is not a bool")),
+    };
+    allowance
 }
 
 /// The account the helper suites connect as: `VM_HELPER_USER`, default
@@ -263,4 +306,48 @@ pub fn guest_sha256(path: &str) -> String {
 /// Whether a guest path exists (without following a final symlink).
 pub fn guest_exists(path: &str) -> bool {
     guest_root(&format!("test -e '{path}' || test -L '{path}'")).status == 0
+}
+
+#[cfg(test)]
+mod tests {
+    use serde_json::{Value, json};
+
+    use super::allowance_from;
+
+    /// The shorthand becomes one entry for `all` and one per service, as the
+    /// controller sends a grant's rules.
+    #[test]
+    fn the_shorthand_becomes_one_entry_per_rule() {
+        let wire = serde_json::to_value(allowance_from(&json!({
+            "all": {"privileged": true},
+            "services": {"web": {"socket_proxy": "write"}},
+            "exec_privileged": true,
+        })))
+        .unwrap();
+        assert_eq!(
+            wire,
+            json!({
+                "entries": [
+                    {"fields": {"privileged": true}},
+                    {"services": ["web"], "fields": {"socket_proxy": "write"}},
+                ],
+                "exec_privileged": true,
+            })
+        );
+        let wire_in = json!({"entries": [{"services": ["a"], "fields": {"privileged": true}}]});
+        assert_eq!(
+            serde_json::to_value(allowance_from(&wire_in)).unwrap(),
+            wire_in
+        );
+        assert_eq!(
+            serde_json::to_value(allowance_from(&json!({}))).unwrap(),
+            json!({})
+        );
+    }
+
+    #[test]
+    #[should_panic(expected = "unknown field `bogus`")]
+    fn an_unknown_shorthand_field_is_a_test_bug() {
+        allowance_from(&json!({"bogus": Value::Null}));
+    }
 }
