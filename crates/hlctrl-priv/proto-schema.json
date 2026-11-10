@@ -10129,12 +10129,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
