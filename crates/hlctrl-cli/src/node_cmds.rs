@@ -507,13 +507,13 @@ pub struct BaselineItemArgs {
     item: String,
 }
 
-/// The node-helper commands. Four groups, flattened into one command set:
+/// The node-helper commands. Six groups, flattened into one command set:
 /// clap builds each enum's subcommands in one function whose debug-build
 /// frame grows with the variant count, so one enum of all of them would
 /// need more stack than a 2 MiB test thread has.
 #[derive(Debug, Subcommand)]
 pub enum NodeCmd {
-    /// The files, directories, sanoid configuration and compose baseline.
+    /// The sanoid configuration and the file edit, write and attribute commands.
     #[command(flatten)]
     Files(FilesCmd),
 
@@ -525,20 +525,24 @@ pub enum NodeCmd {
     #[command(flatten)]
     Secrets(SecretsCmd),
 
-    /// Snapshots and datasets.
+    /// Listing and creating snapshots, and the dataset diff.
     #[command(flatten)]
     Storage(StorageCmd),
 
-    /// Datasets.
+    /// Creating, changing, sharing and rolling back datasets, and removing a
+    /// snapshot.
     #[command(flatten)]
     Datasets(DatasetCmd),
 
-    /// Containers, compose one-shots, infra issues and locks.
+    /// Container inspection and exec, docker images and disk use, compose
+    /// one-shots, infra issues and locks.
     #[command(flatten)]
     Runtime(RuntimeCmd),
 }
 
-/// The sanoid and file write commands of [`NodeCmd`].
+/// The sanoid, file-edit, file-write and file-attrs commands of [`NodeCmd`].
+/// File removal and rename, directories and the compose baseline are
+/// [`FileTreeCmd`]'s.
 #[derive(Debug, Subcommand)]
 pub enum FilesCmd {
     /// The node's sanoid configuration: `get`, `set` and `remove`.
@@ -963,7 +967,9 @@ pub enum SecretsCmd {
     Wire(SecretWireArgs),
 }
 
-/// The snapshot commands of [`NodeCmd`].
+/// The snapshot-list, snapshot-create and dataset-diff commands of [`NodeCmd`].
+/// The commands that change a dataset, and the removal of a snapshot, are
+/// [`DatasetCmd`]'s.
 #[derive(Debug, Subcommand)]
 pub enum StorageCmd {
     /// List a ZFS dataset's snapshots in creation order, with age, createtxg,
@@ -1062,7 +1068,9 @@ pub enum StorageCmd {
     },
 }
 
-/// The dataset commands of [`NodeCmd`] (and the removal of a snapshot).
+/// The commands of [`NodeCmd`] that create, change, share, roll back or remove
+/// a dataset or a snapshot (`snapshot-destroy` lives here, not in
+/// [`StorageCmd`]).
 #[derive(Debug, Subcommand)]
 pub enum DatasetCmd {
     /// Create a ZFS dataset (`zfs create`; its parent must exist).
@@ -1230,7 +1238,8 @@ pub enum DatasetCmd {
     },
 }
 
-/// The container, compose one-shot, infra-issue and lock commands of [`NodeCmd`].
+/// The container, docker image, compose one-shot, infra-issue and lock commands
+/// of [`NodeCmd`].
 #[derive(Debug, Subcommand)]
 pub enum RuntimeCmd {
     /// Inspect one container (read-only): state, exit code, restart count,
@@ -1644,7 +1653,7 @@ pub async fn execute(
     }
 }
 
-/// [`execute`] for the file, directory, sanoid and compose-baseline commands.
+/// [`execute`] for the sanoid, file-edit, file-write and file-attrs commands.
 async fn execute_files(cmd: FilesCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
         FilesCmd::FileEdit {
@@ -2388,7 +2397,7 @@ async fn execute_secrets(cmd: SecretsCmd, env: &Env<'_>) -> Result<Value> {
     }
 }
 
-/// [`execute`] for the snapshot and dataset commands.
+/// [`execute`] for the snapshot-list, snapshot-create and dataset-diff commands.
 async fn execute_storage(cmd: StorageCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
         StorageCmd::SnapshotList {
@@ -2943,7 +2952,8 @@ async fn execute_datasets(
     }
 }
 
-/// [`execute`] for the container, infra-issue and lock commands.
+/// [`execute`] for the container, docker image, compose one-shot, infra-issue and
+/// lock commands.
 async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
     match cmd {
         RuntimeCmd::DockerImageLs { node } => {
