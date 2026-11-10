@@ -1,8 +1,8 @@
-# Two caller roles: upgrade steps from 0.3.x
+# Two caller roles: upgrade steps from the previous release
 
 > **Point-in-time record.** The ordered steps that move a running deployment from the last
-> release (0.3.32) to the first release that ships the two-caller rework
-> (`docs/decisions/two-caller-roles.md`). The 0.4.0 security review (PR #339) was never
+> release (the "previous release" below) to the first release that ships the two-caller
+> rework (`docs/decisions/two-caller-roles.md`). The security review (PR #339) was never
 > released, so this release carries its work too; this record supersedes
 > `security-review-upgrade-steps.md`, whose node-policy allowlists are retired. The living
 > specs (`docs/setup.md`, `docs/TOOLS.md`, `docs/operation-safety-architecture.md`,
@@ -12,8 +12,7 @@
 > (`homelab-ctrl-config`) into `homelab-state` (1.10, 3.9): before 1.10, "the config repo"
 > is `homelab-ctrl-config`; from 1.10 on, configuration lives in `homelab-state`.
 >
-> Items marked **(unverified)** were not checked against the code or a live deployment
-> when this was written.
+> Items marked **(unverified)** were not checked against the code or a live deployment.
 >
 > Image pinning was removed before the release, per the owner's image policy (`CLAUDE.md`,
 > "Image Tags: The Owner's Policy"): no allowance `image`, no pull-and-pin of a socket proxy
@@ -25,7 +24,7 @@
 
 - The owner creates the release by hand (`CLAUDE.md`, Workflow): tag `vX.Y.Z` equal to the
   workspace version of the verified master commit (`[workspace.package] version` in the root
-  `Cargo.toml`; 0.4.0 when this was written).
+  `Cargo.toml`).
 - The release workflow promotes the tested image to `:vX.Y.Z` and `:latest`, publishes the
   crates and the signed `hlctrl-priv`, opens the NixOS bump PR when `NIX_CONFIG_REPO` is
   set, then pokes Watchtower, which recreates the `hlctrl-mcp` container **with its existing
@@ -38,34 +37,36 @@
   again, so a `policy.sync` the old helper was refused runs on the new one in the same
   startup. Nodes without an `update:` section, and nodes it fails on, stay as they are until
   `hlctrl privileges --update` or the next server start.
-- **Helper protocol 9.** The new controller speaks helper protocol 9 (0.3.32 speaks 4; the
-  unreleased 1.0.0 work spoke 6, 7 and 8, the image-pin removal took fields off the wire, the
-  baseline ceiling removed the `tenant_narrow` origin and added the `compose.baseline_set` and
-  `compose.baseline_remove` ops, and the removal of the allowance `socket_proxy` field took
-  that field off the role).
+- **The helper protocol changed.** The new controller speaks the current helper protocol,
+  which the previous release's helper does not (the protocol advanced several times over
+  the unreleased work this release carries: the image-pin removal took fields off the wire,
+  the baseline ceiling removed the `tenant_narrow` origin and added the
+  `compose.baseline_set` and `compose.baseline_remove` ops, and the removal of the allowance
+  `socket_proxy` field took that field off the role).
   `PrivClient` compares per-op schema digests from `meta.hello` and refuses an op whose
   params differ, and a mutating op whose result differs. Between the server's redeploy and
-  a node's helper update, most ops on that node are refused (43 of 0.3.32's 73 ops changed
-  their params, every op that carries the caller's role among them, `docker.logs`
-  included). Running containers are not affected. `meta.hello`, `helper.update`,
-  `helper.update_status` and `policy.sync` are unchanged (params and result schemas
-  identical in the two `proto-schema.json` snapshots, so their digests are equal), so the
-  new server still updates an old helper, and syncs the policy of a helper it has not
-  updated yet (not run against a live 0.3.32 helper). With `update:` on every node, a fleet of 0.3.32
-  helpers is brought to the new version and its policy at the first startup with no
-  per-node step (the test `an_old_helper_refused_the_sync_is_updated_then_synced` in
-  `propagate/tests.rs` runs this against a fake helper whose `policy.sync` digest differs;
-  not run against a live 0.3.32 helper).
+  a node's helper update, most ops on that node are refused (a large share of the previous
+  release's ops changed their params, every op that carries the caller's role among them,
+  `docker.logs` included). Running containers are not affected. `meta.hello`,
+  `helper.update`, `helper.update_status` and `policy.sync` are unchanged (params and result
+  schemas identical in the previous release's `proto-schema.json` and the current one, so
+  their digests are equal), so the new server still updates an old helper, and syncs the
+  policy of a helper it has not updated yet (not run against a live previous-release
+  helper). With `update:` on every node, a fleet of previous-release helpers is brought to
+  the new version and its policy at the first startup with no per-node step (the test
+  `an_old_helper_refused_the_sync_is_updated_then_synced` in `propagate/tests.rs` runs this
+  against a fake helper whose `policy.sync` digest differs; not run against a live
+  previous-release helper).
 - **The retired node-policy keys are refused, with no compatibility window.** The new
   helper fails to load a policy that sets `exec_into_privileged`, `bind`, `compose.grants`
   or `compose.networks` (`LoadError::RetiredKey`, naming where the content goes): it serves
   no op but `policy.sync` until the policy is fixed, and `policy.sync` refuses to install
-  such a file. The 0.3.32 helper is the reverse: it enforces those keys for every caller,
+  such a file. The previous-release helper is the reverse: it enforces those keys for every caller,
   so without them it refuses the binds, networks and capability grants they admitted.
   The keys must be gone from every `nodes/<host>/policy.yaml` before the release; the order
   is section 1.5.
-- **Two config files reject unknown keys on the old build.** A 0.3.32 helper refuses any
-  node-policy key it does not know, and a 0.3.32
+- **Two config files reject unknown keys on the old build.** A previous-release helper refuses any
+  node-policy key it does not know, and a previous-release
   server refuses a `server.yaml` with `shared` or `approval` (it keeps its last good copy
   and reports `server_config` degraded). So nothing new goes into either file before the
   component that reads it runs the new version.
@@ -97,10 +98,10 @@
 ### 1.2 Back up the server state
 
 - [ ] Back up the volume behind `HOMELAB_MCP_STATE_DIR` (grants, audit log, status
-      reports). The new server migrates the SQLite database from schema 2 to 3 on open
-      (`store.rs` `MIGRATIONS`: an index for the per-principal audit cap), and a server
-      whose build knows an older schema aborts startup on it. Keep the backup until the new
-      release is confirmed healthy; it is the only way back to 0.3.32.
+      reports). The new server migrates the SQLite database on open to the current schema
+      (`store.rs` `MIGRATIONS`), and a server whose build predates that schema aborts startup
+      on it. Keep the backup until the new release is confirmed healthy; it is the only way
+      back to the previous release.
 
 ### 1.3 Controller container, compatible with both images
 
@@ -129,7 +130,7 @@ Follow `setup.md` §3.5 with these adjustments, apply with the old image still r
       `PUID:PGID`. Do not chown the state volume, the ssh volume or the default clones: the
       entrypoint does.
 - [ ] Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` (if not already) and the new
-      `HLCTRL_MCP_SELF_SERVICE` to the compose service the server runs as (0.3.32 does not
+      `HLCTRL_MCP_SELF_SERVICE` to the compose service the server runs as (the previous release does not
       read the last one). The new server refuses to start with the service set but not the
       pair. See 3.5 for what it changes.
 
@@ -143,12 +144,12 @@ Follow `setup.md` §3.5 with these adjustments, apply with the old image still r
 ### 1.5 Node policy: remove the retired keys, last before the release
 
 The two helpers cannot share one policy: the new helper refuses the retired keys, and the
-0.3.32 helper enforces them. Remove them while the old helpers run, as the last step before
+previous-release helper enforces them. Remove them while the old helpers run, as the last step before
 the release, so the gap is only the release workflow's run plus the startup helper update.
 
 - [ ] Add no key but the data roots below to any `nodes/<host>/policy.yaml`. Never add
-      `compose.pull_budget_secs`: no helper knows it (the 0.3.32 helper rejects it as
-      unknown, the new one as removed). A node policy that a 1.0.0 test deployment gave it
+      `compose.pull_budget_secs`: no helper knows it (the previous-release helper rejects it as
+      unknown, the new one as removed). A node policy that a test deployment of the unreleased work gave it
       drops it now.
 - [ ] Draft, on a branch, where each node's retired-key content goes (section 3.4's table;
       this deployment's rewrite is Appendix A). The `bind.allow` paths become data roots
@@ -157,13 +158,13 @@ the release, so the gap is only the release workflow's run plus the startup help
       normalized, an existing directory with no symlink component, not at, above or under
       a forbidden root (`policy::FORBIDDEN_ROOTS`), and must not overlap another root:
       roots may not nest (`PolicyError::RootsOverlap`, `Policy::from_file`), so a data
-      location at or above an existing root cannot be declared as written. The 0.3.32
+      location at or above an existing root cannot be declared as written. The previous-release
       helper accepts `projects: false` roots (its `RootEntry` is the same), so they may go
       in with the removal below or before it. Validate the drafted file on the node with
       the installed helper: `hlctrl-priv check-policy <draft>` (`--no-owner-check` for a
       draft root does not own) exits 0; it checks that every root exists with no symlink.
       A helper built from the release's commit catches a leftover retired key too (run
-      off the node with `--no-owner-check --no-host-check`); the 0.3.32 one accepts them.
+      off the node with `--no-owner-check --no-host-check`); the previous-release one accepts them.
 - [ ] Right before `tea releases create` (section 2), commit the removal of
       `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` from every
       `nodes/<host>/policy.yaml`, together with the data roots, and let the **old**
@@ -171,7 +172,7 @@ the release, so the gap is only the release workflow's run plus the startup help
       `hlctrl privileges --status --all-nodes` (old CLI) that every node's policy digest
       moved. A node with a hand-installed static policy: edit
       `/etc/hlctrl/policy.yaml` on the node the same way.
-- [ ] **The window.** From that sync until a node runs the new helper, its 0.3.32 helper
+- [ ] **The window.** From that sync until a node runs the new helper, its previous-release helper
       refuses, for every caller (it has no roles), each compose operation whose services
       need a bind, network or capability grant the removed keys admitted. Running
       containers are not touched. Run no `up`, `pull`, `rebuild` or one-shot of such a
@@ -181,7 +182,7 @@ the release, so the gap is only the release workflow's run plus the startup help
 - [ ] A node that is not updated at the new server's startup (no `update:` section, or its
       update failed, or the canary path below): it stays in the window until its helper is
       updated by hand (1.6), so update it right after the release. Its policy still syncs
-      from the new server (`policy.sync` is unchanged), so keep its policy one the 0.3.32
+      from the new server (`policy.sync` is unchanged), so keep its policy one the previous-release
       helper accepts until then.
 - [ ] Do not do it the other way round. Removing the keys after the helper update leaves
       every node's new helper refusing its policy, so every op on the node but
@@ -240,12 +241,12 @@ longer, so update them soon after the canary checks pass:
     off-node logging drivers, annotations, OOM settings): the allowance it may need (3.4,
     3.5). A socket proxy needs no allowance (there is no field for it): it needs an admin
     baseline for the project (3.5, 3.6).
-  Nothing can be applied yet: the 0.3.32 server does not know the fields.
+  Nothing can be applied yet: the previous-release server does not know the fields.
 
 ### 1.8 `server.yaml`: draft, do not commit
 
 - [ ] Draft the `shared` and `approval` sections (3.2) on a branch of the config repo. The
-      0.3.32 server rejects both keys. After 1.10 the file lives in `homelab-state`: carry
+      previous-release server rejects both keys. After 1.10 the file lives in `homelab-state`: carry
       the draft onto a branch there.
 - [ ] Write the draft in the release's shapes only: the release accepts no older form and
       refuses the whole file on one. `approval.gate.unavailable` is the map
@@ -280,7 +281,7 @@ longer, so update them soon after the canary checks pass:
       `require_reason` defaults (`compose.up`/`down`, `secret.generate`/`copy`, sanoid,
       exec) are gone: an admin is required a reason only where `server.yaml` opts in. A
       `server.yaml` that relied on them must set them (`ops.<op>.require_reason: true`, a
-      shape the 0.3.32 server also accepts, so this part may be committed now). Grants still
+      shape the previous-release server also accepts, so this part may be committed now). Grants still
       always need a reason.
 
 ### 1.9 OAuth (Authelia)
@@ -314,7 +315,7 @@ longer, so update them soon after the canary checks pass:
       Authelia client changes.
       - **Which claim the server reads.** The server takes the client id from the verified
       access token's claims: `client_id` (RFC 9068 section 2.2) first, else `azp`, the
-      first of the two that is a non-empty string (`oauth-resource-server` 0.4.0,
+      first of the two that is a non-empty string (`oauth-resource-server`,
       `token.rs` `client_id_of`, used for `AuthorizedToken::client_id` and for
       `allowed_client_ids`). `hlctrl-mcp` copies it into `Principal::Operator.client_id`
       (`principal.rs` `operator_principal`), and `approval::gate::select` looks it up in
@@ -369,7 +370,7 @@ The release also merges `homelab-ctrl-config` into `homelab-state`
 and the node policies from the state clone, commit only under `changes/` and `baseline/`
 (`hlctrl_core::git::GitRepo::land_tool_commit`), and **refuse to start** while any retired
 variable is set (`hlctrl_core::config::RETIRED_VARS`: every `HL_CONFIG_*`, and
-`HL_STATE_WEBHOOK_BRANCH`). The 0.3.32 server still reads the config clone until its
+`HL_STATE_WEBHOOK_BRANCH`). The previous-release server still reads the config clone until its
 redeploy, and Watchtower recreates the container with the compose config it finds, so the
 compose change below is made just before the release and must leave the old server
 serving. Do this after 1.5 (it copies the policies 1.5 produced) and after the canary's
@@ -396,7 +397,7 @@ configuration nowhere: the copy below is the one the new server starts from.
       git -C <state-wc> push
       ```
 
-      The 0.3.32 server pulls this into its state clone and ignores it (it reads
+      The previous-release server pulls this into its state clone and ignores it (it reads
       configuration from its config clone only). Record the config repo's head sha in the
       message: it is what 3.9 compares against.
 - [ ] **`HL_STATE_TOKEN` can push to `homelab-state`.** It already pushes the changelog;
@@ -411,7 +412,7 @@ configuration nowhere: the copy below is the one the new server starts from.
       it. Keep `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_TOKEN`,
       `HL_STATE_WEBHOOK_SECRET` (and `HL_STATE_WEBHOOK_REPO` if set).
 
-      Without `HL_CONFIG_REPO` the 0.3.32 server looks for its config clone at its default
+      Without `HL_CONFIG_REPO` the previous-release server looks for its config clone at its default
       path, `$XDG_DATA_HOME/hlctrl/homelab-ctrl-config`, else
       `$HOME/.local/share/hlctrl/homelab-ctrl-config` (`HOME` is `/root` in the old image).
       To keep it serving the inventory until the redeploy, mount the existing config clone
@@ -432,7 +433,7 @@ configuration nowhere: the copy below is the one the new server starts from.
       default `master`). The new server handles every path on it: a push that changed only
       `changes/` or `baseline/` is pulled, any other push is applied (`server.yaml` reload,
       `nodes/<host>/**` policy.sync, inventory reload).
-- [ ] Keep `homelab-ctrl-config` itself until 3.9 (a 0.3.32 rollback needs it, section 4).
+- [ ] Keep `homelab-ctrl-config` itself until 3.9 (a rollback to the previous release needs it, section 4).
 
 ## 2. The release
 
@@ -465,7 +466,7 @@ configuration nowhere: the copy below is the one the new server starts from.
 - [ ] One read tool per updated node (`homelab_status`, `homelab_which`) and the grant list
       work.
 - [ ] Drop the `/root/.ssh` mount from the compose file.
-- [ ] Install the new `hlctrl` CLI on every workstation that runs it: a 0.3.x CLI is
+- [ ] Install the new `hlctrl` CLI on every workstation that runs it: a previous-release CLI is
       refused by updated helpers as the new server is by old ones.
 - [ ] Known changes: changelog commits are authored as `hlctrl-mcp` instead of `root`
       **(unverified)**; `docker exec` into the container runs as root unless `--user` is
@@ -590,7 +591,7 @@ network is refused it; operator sessions are unaffected.
 - [ ] `exec_privileged: true` on each rule noted in 1.7 (`homelab_grant_update` with
       `patch.add_rules` naming the same target ORs it in). Without it a grant's
       `homelab_docker_exec` and `homelab_compose_run` no longer reach a privileged
-      container (`exec_into_privileged`, default true in 0.3.32, is ignored). The startup
+      container (`exec_into_privileged`, default true in the previous release, is ignored). The startup
       `warn` lines list the candidates.
 - [ ] The `compose` allowances from 3.4, by `homelab_grant_update` (preview with
       `homelab_grant_validate`). A compose bind at or above a `projects: true` root needs
@@ -599,20 +600,20 @@ network is refused it; operator sessions are unaffected.
       A rule's `secret_mounts` widens only that rule's own `binds`. Check the grants listed
       in 1.7 for a backup-style bind whose `secret_mounts` sits on a different rule from the
       `binds` entry: put both on one rule, or the mount is refused (`floor:secret_dir`,
-      `floor:scan_limit` or `floor:project_dir`). The helper protocol is 9: every node's
+      `floor:scan_limit` or `floor:project_dir`). The helper protocol changed: every node's
       helper is updated with the release (`hlctrl privileges --update`).
 - [ ] No grant allowance names `image`: an allowance applies to its services whatever
       image they run. A spec or patch that still names it is refused `malformed_spec`
-      (its message says the field `image` was removed); store migration 4 drops it from
+      (its message says the field `image` was removed); a store migration drops it from
       every stored grant at the server's first start (a rule left with nothing but
-      `services` loses its `compose`), so a grant made on a 1.0.0 test deployment keeps
+      `services` loses its `compose`), so a grant made on a test deployment of the unreleased work keeps
       loading, wider than before. Check each such grant with `homelab_grant_get` and drop
       the rules the image alone justified. The grant callers (agent-sandbox and any other
       script) send no `image` either.
 - [ ] No grant allowance names `socket_proxy`: the docker socket is root on the node, and a
       tenant has it only from the baseline an admin recorded. A spec or patch that still
       names it is refused `malformed_spec` (its message says the field `socket_proxy` was
-      removed); store migration 5 drops it from every stored grant at the server's first
+      removed); a store migration drops it from every stored grant at the server's first
       start (a rule left with nothing but `services` loses its `compose`), so a grant that
       carried it keeps loading, and its tenant is refused the socket
       (`socket_proxy_not_allowed`) until the project has a baseline that holds it. **A grant
@@ -725,7 +726,7 @@ Both:
   still needs the approved definition: restoring it while another definition field is
   changed is refused until the field is back. Nothing beyond the ceiling is admitted. The
   owner's tools to change it: `homelab_compose_baseline_set`, `_add`, `_remove`.
-- Tenant: the 0.4.0 compose refusals (`unjudged_key`, `floor:foreign_secret`,
+- Tenant: the security review's compose refusals (`unjudged_key`, `floor:foreign_secret`,
   `writable_contains_mount`, `stale_container` on start/restart, non-registry
   `build.cache_from`/`cache_to`) now apply to grants only, and the baseline and allowance
   admit what they name. No run pulls or pins an image: run `pull` before `up` to take the
@@ -847,23 +848,25 @@ write them.
 
 ## 4. Rollback limits
 
-- **The server and the helpers roll back together.** A 0.3.32 server and a protocol 9
-  helper refuse each other's ops, as the new server and an old helper do.
-- **The state database** is at schema 5 once the new server opened it; 0.3.32 aborts on
-  it. Restore the 1.2 backup (grants and audit rows made since are lost).
+- **The server and the helpers roll back together.** A previous-release server and a
+  current-protocol helper refuse each other's ops, as the new server and an old helper do.
+- **The state database** is migrated to the current schema once the new server has opened
+  it; the previous release aborts on that newer schema. Restore the 1.2 backup (grants and
+  audit rows made since are lost).
 - **A helper downgrade** is refused by `helper.update` (`validation_failed`, `downgrade`).
-  Reinstall 0.3.32 by hand (the update leaves the previous binary beside the installed one
-  as `.prev`, `packaging/policy.example.yaml`), by the Ansible role, or by the NixOS flake.
-- **Node policy** needs the retired keys back for a 0.3.32 helper to admit what they
+  Reinstall the previous release by hand (the update leaves the previous binary beside the
+  installed one as `.prev`, `packaging/policy.example.yaml`), by the Ansible role, or by the
+  NixOS flake.
+- **Node policy** needs the retired keys back for a previous-release helper to admit what they
   admitted. Restore them only after the node's
-  helper is back on 0.3.32: the new helper refuses a policy that sets them (1.5).
-- **`server.yaml`** must lose `shared` and `approval` for a 0.3.32 server, or it runs on
+  helper is back on the previous release: the new helper refuses a policy that sets them (1.5).
+- **`server.yaml`** must lose `shared` and `approval` for a previous-release server, or it runs on
   its last good copy, degraded.
 - **The controller container**: restore the previous image tag; the 1.3 changes work on
   both images, so only the dropped `/root/.ssh` mount (3.1) comes back. Root reads the
   `PUID`-owned files, so nothing is chowned back.
-- **Baseline records** on the nodes are ignored by a 0.3.32 helper and harmless.
-- **The repo merge** (1.10): a 0.3.32 server needs its `HL_CONFIG_*` variables and the
+- **Baseline records** on the nodes are ignored by a previous-release helper and harmless.
+- **The repo merge** (1.10): a previous-release server needs its `HL_CONFIG_*` variables and the
   config repo back. Until 3.9 archives it, `homelab-ctrl-config` is unchanged since 1.10;
   carry any configuration committed to `homelab-state` since then back to it by hand.
 
@@ -877,9 +880,9 @@ out of scope.
 
 | Node | OS | Helper | `update:` | Retired keys present |
 |---|---|---|---|---|
-| charlie | Ubuntu | 0.3.32 | yes | `bind:` (`allow`, `classes`, `profiles`, `grants`); `compose.grants` (about 30 service entries) |
-| alpha | Ubuntu | 0.3.32 | yes | `bind:` (`classes` host-logs; profiles docker-socket and homeassistant-serial; `grants`) |
-| delta | NixOS | 0.3.32 | yes | `bind:` (`classes` host-logs; `write_proxies: watchtower/watchtower-socket-proxy`) |
+| charlie | Ubuntu | previous release | yes | `bind:` (`allow`, `classes`, `profiles`, `grants`); `compose.grants` (about 30 service entries) |
+| alpha | Ubuntu | previous release | yes | `bind:` (`classes` host-logs; profiles docker-socket and homeassistant-serial; `grants`) |
+| delta | NixOS | previous release | yes | `bind:` (`classes` host-logs; `write_proxies: watchtower/watchtower-socket-proxy`) |
 
 No node sets `exec_into_privileged` or `compose.networks`. Every compose key in use is one
 `compose::keys` knows, so no project is refused `unjudged_key` for a key it uses today.
