@@ -93,11 +93,12 @@ this server's grant routes; `docs/setup.md` Stage 5 covers it.
 
 ## Configuration
 
-The CLI and the server read their settings from the environment. Two git repos hold
-the data: a config repo (inventory, `server.yaml`, `nodes/<host>/policy.yaml`) and a
-state repo (the changelog). Point the CLI at them with `HL_CONFIG_URL` and
-`HL_STATE_URL` (it clones them under `$XDG_DATA_HOME/hlctrl/` when missing), or at
-existing clones with `HL_CONFIG_REPO` and `HL_STATE_REPO`. There is no default remote.
+The CLI and the server read their settings from the environment. One git repo,
+`homelab-state`, holds the data: the configuration (inventory, `server.yaml`,
+`nodes/<host>/policy.yaml`, written by the human admin) and the tool-written changelog
+(`changes/`). Point the CLI at it with `HL_STATE_URL` (it clones it under
+`$XDG_DATA_HOME/hlctrl/` when missing), or at an existing clone with `HL_STATE_REPO`.
+There is no default remote.
 The full list is the module documentation of `hlctrl_core::config` and
 [`docs/DESIGN.md`](docs/DESIGN.md) §11; the server's is in
 [`docs/TOOLS.md`](docs/TOOLS.md) (Configuration).

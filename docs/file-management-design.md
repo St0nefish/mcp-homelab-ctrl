@@ -166,9 +166,9 @@ two match on case and depth; content is the helper's alone to judge:
   (`pseudo_fs`): a read there can have side effects or block the helper. Refused for
   every op and every caller.
 - the helper's own files (`helper_integrity`): its binary and install directory, the node
-  policy and its directory, the config clone, `/var/lib/hlctrl-priv`, the packaged units,
+  policy and its directory, the policy clone, `/var/lib/hlctrl-priv`, the packaged units,
   socket, tmpfiles entry and sshd drop-in, the `hlctrl` login's `authorized_keys` and the
-  helper's credentials, and any directory above them. They change only through the config
+  helper's credentials, and any directory above them. They change only through the state
   repo and `helper.update`.
 
 The snapshot, `docker/system` and `helper_integrity` rules are split by role, unlike the
@@ -219,7 +219,7 @@ and an admin's absolute path), and the CLI has no raw-read flag. The roles diffe
 which files they reach, not in what they see of a redacted one. A tenant reaches a file
 only inside its grant's projects and where `allow_paths` admits a read (§2); an admin
 reads anywhere inside the roots, a snapshot copy of the file included (§3.2). The rules
-themselves are node policy (`fs.redact`, changed by the owner in the config repo), and
+themselves are node policy (`fs.redact`, changed by the owner in the state repo), and
 no tool, for either role, adds or changes one. Both roles edit through the masked view
 under the same refusals (below); a tenant's edit also needs its grant to cover the
 project and a `reason`, while an admin's asks nothing for a redacted file as such (the

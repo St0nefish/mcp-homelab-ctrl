@@ -148,18 +148,27 @@ the owner needs neither a config edit nor ssh to get past it.
   version, plan against this build and update state (`homelab_helper_status`).
   `packaging/ansible/update-binary.sh` remains for a helper that predates
   the op.
-  The CLI owns two clones under `$XDG_DATA_HOME/hlctrl/`: `homelab-ctrl-config`
-  (`HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`: inventory, `server.yaml`,
-  `nodes/<host>/policy.yaml`; read-only to every tool, written only by the
-  human admin) and `homelab-state` (`HL_STATE_REPO`, `HL_STATE_URL`,
-  `HL_STATE_SYNC`: the changelog). `*_SYNC=auto|off`, unset = sync only when
-  the matching `*_REPO` is unset. It clones/pulls config then state before each
-  command (`hlctrl_core::state`); `hlctrl config|state sync|path` for scripts.
-  The `*_URL`s have no default: a clone that must be made without one is a
-  config error naming the variable; an existing clone pulls from its `origin`.
-  Never edit those clones by hand; the server clones its own at startup when
-  missing (`HL_CONFIG_URL` with the read-only `HL_CONFIG_TOKEN`, `HL_STATE_URL`
-  with `HL_STATE_TOKEN`) and the webhook keeps them current.
+  The CLI owns one clone, `$XDG_DATA_HOME/hlctrl/homelab-state`
+  (`HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_SYNC`, branch
+  `HL_CHANGELOG_BRANCH`): the configuration (`inventory/nodes.yaml`,
+  `server.yaml`, `nodes/<host>/policy.yaml`; read-only to every tool, written
+  only by the human admin) and the tool-owned `changes/` (the changelog) and
+  `baseline/`. `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
+  is unset. It clones/pulls before each command (`hlctrl_core::state`);
+  `hlctrl state sync|path` for scripts. `HL_STATE_URL` has no default: a clone
+  that must be made without it is a config error naming the variable; an
+  existing clone pulls from its `origin`. A retired variable of the former
+  config repo (`hlctrl_core::config::RETIRED_VARS`: `HL_CONFIG_*`,
+  `HL_STATE_WEBHOOK_BRANCH`) stops the CLI and the server, naming its
+  replacement. Never edit the clone by hand; the server clones its own at
+  startup when missing (`HL_STATE_URL` with `HL_STATE_TOKEN`, which can push)
+  and the webhook keeps it current. **Every commit the server or the CLI makes
+  goes through `hlctrl_core::git::GitRepo::land_tool_commit`**: built out of
+  tree on the fetched tip, its diff judged by `judge_diff` (every changed path
+  a regular file strictly inside a `ToolArea`, `changes/` or `baseline/`),
+  else `write_refused` and nothing pushed; never forced. The plumbing that
+  commits and pushes is private to `git.rs` and there is no working-tree
+  commit: keep it that way.
 - `crates/hlctrl-mcp` (bin `hlctrl-mcp`) — MCP server exposing homelab ops
   (inventory, discovery, compose operations, file and storage tools, changelog) to agents. See `docs/TOOLS.md`
   for the tool inventory (naming, auth tiers, error model). Besides operator
@@ -176,11 +185,13 @@ the owner needs neither a config edit nor ssh to get past it.
   refused. A new grantable tool needs an `ops::TOOL_OPS` entry and an
   `Authorized` witness from `HomelabServer::authorize` before it acts. Its policy
   (`require_reason`, `shared`, `approval`, Loki)
-  is `server.yaml` in the config clone, which it holds read-only
-  (`hlctrl_core::git::ReadOnlyClone`, no write credential). The Gitea webhook
-  serves both repos, each with its own secret: a config-repo push is applied
-  change-aware (`server.yaml` reload, `nodes/<host>/**` -> helper
-  `policy.sync`); a state-repo push only pulls the state clone.
+  is `server.yaml` in the state clone, which it never writes (the push apply
+  holds a `hlctrl_core::git::ReadOnlyClone` view; the tools' commits go through
+  the write guard). The Gitea webhook serves the one repo with one secret
+  (`HL_STATE_WEBHOOK_SECRET`) and is applied change-aware: a push whose every
+  changed path is tool-owned (`hlctrl_core::git::tool_owned`, e.g. the tools'
+  own commits) is only pulled; any other is applied (`server.yaml` reload,
+  `nodes/<host>/**` -> helper `policy.sync`, `inventory/**` reload).
 - `crates/hlctrl-test-harness` — shared integration-test harness used by the
   other crates' test suites.
 - `docker/mcp/` — Dockerfile for the

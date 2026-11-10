@@ -512,10 +512,10 @@ name, judged here.
     `block_paths`, a write under a snapshot directory and a change of `docker/system`.
     The helper's own files are refused for every change even after the user approves
     (`helper_integrity`): its binary and directory, the node policy and its directory, the
-    config clone, `/var/lib/hlctrl-priv`, the helper's units, socket, tmpfiles entry and
+    policy clone, `/var/lib/hlctrl-priv`, the helper's units, socket, tmpfiles entry and
     sshd drop-in, and the `hlctrl` login's `authorized_keys`, as is a directory above
     them. A change there could take the helper's own limits away, so it never goes
-    through a file tool: the node policy changes in the config repo, and the binary
+    through a file tool: the node policy changes in the state repo, and the binary
     through `helper.update`. Reading them is allowed, except the helper's credentials.
   - **tenant:** not available. A grant is refused (`forbidden_by_grant`); use the
     service or root form.

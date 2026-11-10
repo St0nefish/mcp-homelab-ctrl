@@ -35,7 +35,7 @@ links to it instead of copying it:
 
 | Topic | Owner doc |
 |---|---|
-| Architecture, auth model, deployment shape, config/state repos | [`DESIGN.md`](DESIGN.md) |
+| Architecture, auth model, deployment shape, the state repo | [`DESIGN.md`](DESIGN.md) |
 | Every server setting, route, auth tier and tool | [`TOOLS.md`](TOOLS.md) |
 | OAuth resource-server behaviour | [`mcp-oauth-design.md`](mcp-oauth-design.md) |
 | What the node helper may do, and the safety layering | [`operation-safety-architecture.md`](operation-safety-architecture.md), [`filesystem-privileges.md`](filesystem-privileges.md) |
@@ -48,8 +48,9 @@ links to it instead of copying it:
  agent (Claude Code, ...)
         |  MCP over HTTPS  (/mcp)
         v
- hlctrl-mcp  ----- git ----->  config repo (read-only: inventory, server.yaml, node policies)
- (container)   ----- git ----->  state repo  (read-write: the changelog)
+ hlctrl-mcp  ----- git ----->  state repo (homelab-state):
+ (container)                    inventory, server.yaml, node policies  (the admin writes, the server reads)
+                                changes/, baseline/                    (the server writes)
         |  SSH, one shared key, user `hlctrl`, forced command `hlctrl-priv relay`
         v
  node: sshd -> hlctrl-priv relay -> /run/hlctrl-priv.sock -> hlctrl-priv serve (root)
@@ -82,7 +83,7 @@ Ask the operator these and record the answers. Defaults are the simplest working
 
 | # | Question | Default | Why it matters |
 |---|---|---|---|
-| 1 | Where do the config repo and the state repo live? Any git remote works for cloning; live reload needs a Gitea webhook (see [Limits](#limits-and-sharp-edges)). | One Gitea or Forgejo instance, two private repos | Stage 1, Stage 3 |
+| 1 | Where does the state repo live? Any git remote works for cloning; live reload needs a Gitea webhook (see [Limits](#limits-and-sharp-edges)). | One Gitea or Forgejo instance, one private repo | Stage 1, Stage 3 |
 | 2 | How does the admin authenticate to the server? | Static bearer token (`HOMELAB_MCP_TOKEN`) for a first run; an OAuth client (Stage 4.2) for daily use | OAuth needs an identity provider; the grant tools and so tenants and automation (Stage 5) need OAuth |
 | 3 | Node OS: Ubuntu/Debian, or NixOS? | Ubuntu, manual install | Stage 2 |
 | 4 | Node filesystem: plain directories, ZFS or btrfs? | Plain directories (`filesystem: directory`) | Plain directories mean no pre-write snapshot safety net |
@@ -96,8 +97,8 @@ You need:
 - A controller host with Docker and a Rust toolchain (or a machine that can build the image).
 - At least one **x86_64 Linux** node with systemd, sshd, Docker with the compose plugin, and
   kernel 5.11 or newer. The node helper is built for `x86_64-unknown-linux-musl` only.
-- Two git repositories you can push to: the config repo and the state repo. Create the empty
-  repos now. Names used below: `homelab-ctrl-config` and `homelab-state`.
+- One git repository you can push to: the state repo. Create the empty repo now. Name used
+  below: `homelab-state`.
 - An SSH keypair for the controller (one key serves every node). **HUMAN** creates it:
   `ssh-keygen -t ed25519 -f hlctrl_key -N ''`; the private half stays on the controller.
 
@@ -117,10 +118,24 @@ Docker must be the distribution's package: the helper runs only programs at comp
 absolute paths (`/usr/bin/docker` on Debian and Ubuntu, `/run/current-system/sw/bin/docker` on
 NixOS), root-owned. A snap or `/usr/local/bin` Docker is not found.
 
-## Stage 1: the config repo and the state repo
+## Stage 1: the state repo
 
-**AGENT.** Work in a scratch clone of `homelab-ctrl-config`. This repo is written only by
-people; the server holds a read-only clone.
+**AGENT.** Work in a scratch clone of `homelab-state`. Its root holds:
+
+| Path | Written by | Holds |
+|---|---|---|
+| `inventory/nodes.yaml` | people | the nodes (below) |
+| `server.yaml` | people | the server's policy (below) |
+| `nodes/<host>/policy.yaml` | people | each node's helper policy (below) |
+| `hlctrl_key.pub`, `ansible/inventory/` | people | the controller's public key and the Ansible inventory of `packaging/` |
+| `changes/` | the tools | the changelog |
+| `baseline/` | the tools | reserved for compose baselines (`baseline/<node>/<project>.json`) |
+
+The configuration (everything but the last two rows) is written only by people, by hand and a
+push. The server and the CLI hold clones and commit only under `changes/` and `baseline/`:
+every commit they make passes a write guard that refuses (`write_refused`) a change to any
+other path, so they never commit a configuration file and never rewrite or revert a human
+commit.
 
 `inventory/nodes.yaml`: a top-level `nodes:` map, one entry per node. Fields are parsed by
 `NodeEntry` in `crates/hlctrl-core/src/inventory.rs`.
@@ -387,7 +402,7 @@ every compose-file write or edit, `homelab_secret_wire`, compose `up` and `rebui
 finding (`denied`, rule `standards`); the **admin** (operator sessions and the CLI) gets every
 finding as a warning and is never refused, so the section needs no entry for the admin to get
 past anything. Absent, or `enabled: false`, nothing is checked. The CLI reads the same
-section from its config clone. The section is validated whole at load: an unknown key, a rule
+section from its state clone. The section is validated whole at load: an unknown key, a rule
 id that is not a standards rule, a range that is not an IPv4 CIDR with no host bits, an
 egress network not named `net-*`, a `gw_priority_label` that is not a docker label key
 (lower-case letters, digits, `.` and `-`), a ZFS property name that is not one, or an
@@ -480,23 +495,33 @@ is read and every non-internal bridge network expects the derived `-1`.
 `homelab_usage` section `standards` (`hlctrl usage --section standards`) lists, per node,
 every live network with its expected value and source.
 
-Commit and push to `master`: the server reads the config repo's `HL_CONFIG_BRANCH` and pushes
-the changelog to the state repo's `HL_CHANGELOG_BRANCH`, both defaulting to `master`; set
-them (and `HL_STATE_WEBHOOK_BRANCH`, Stage 3.4) for repos on another branch. The operator also keeps the controller's **public** key here as
-`hlctrl_key.pub` (the Ansible role and the NixOS example read it).
+Commit and push to `master`: the repo has one branch, `HL_CHANGELOG_BRANCH` (default
+`master`), which the server clones, applies, pushes the changelog to and takes webhooks for;
+set it for a repo on another branch. The operator also keeps the controller's **public** key
+here as `hlctrl_key.pub` (the Ansible role and the NixOS example read it).
 
-The state repo needs no content; the server writes `changes/` into it. Its remote must accept
-pushes from the server's state token.
+`changes/` and `baseline/` need no content; the server writes them. The remote must accept
+pushes from the server's token, and a pre-receive hook on the repo (the Markdown validation of
+changelog entries) must accept pushes that touch paths outside `changes/`: the admin's
+configuration pushes are exactly that.
 
-Credential rules:
+Credential rules (three roles, one repo):
 
-- `HL_CONFIG_TOKEN` is read-only and `HL_STATE_TOKEN` is read-write. The server refuses to
-  start if they are equal. It does not check that the state token is unauthorized on the config
-  repo: that is yours to enforce.
-- `HL_CONFIG_REPO` and `HL_STATE_REPO` (the clone paths) must differ; the server refuses to
-  start otherwise.
+- The server's `HL_STATE_TOKEN` has **write** access to `homelab-state`: it pushes the
+  `changes/` and `baseline/` commits. It is repo-wide, so what keeps the server off the
+  configuration files is the controller's write guard, not the token; give it no other repo.
+- Each node in policy-repo mode (Stage 2.1) gets a **read-only** token on `homelab-state`.
+- The human admin pushes the configuration (`inventory/`, `server.yaml`, `nodes/`) with their
+  own credential.
 
-Gate: `git clone` of both repos works from the controller; `inventory/nodes.yaml` parses as
+Retired variables: setting any of `HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`,
+`HL_CONFIG_BRANCH`, `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET`, `HL_CONFIG_WEBHOOK_REPO` (or
+their `_FILE` / `_OP_REF` forms) or `HL_STATE_WEBHOOK_BRANCH` stops the server and the CLI at
+startup, the message naming the replacement: `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_SYNC`,
+`HL_CHANGELOG_BRANCH`, `HL_STATE_TOKEN`, `HL_STATE_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_REPO` and
+`HL_CHANGELOG_BRANCH`. Remove them from the environment.
+
+Gate: `git clone` of the repo works from the controller; `inventory/nodes.yaml` parses as
 YAML and `nodes/node1/policy.yaml` exists.
 
 **Untested:** a freshly initialised, empty state repo on the server's first run.
@@ -570,10 +595,16 @@ systemctl daemon-reload
 systemctl enable --now hlctrl-priv.socket
 ```
 
-A policy installed this way is static: the node has no config-repo clone, so a config-repo
-push does not update it (`policy.sync` answers `unavailable` for that node). Re-install the
-file by hand after a change, or use the config-repo mode of the Ansible role or the NixOS
-module ([`../packaging/README.md`](../packaging/README.md)).
+A policy installed this way is static: the node has no clone of the state repo, so a push
+to it does not update the policy (`policy.sync` answers `unavailable` for that node).
+Re-install the file by hand after a change, or use the policy-repo mode of the Ansible role
+(`hlctrl_priv_policy_repo_url`, with `hlctrl_priv_policy_git_credentials`) or the NixOS module
+(`services.hlctrl-priv.policyRepoUrl`): the node then keeps a shallow, sparse clone of
+`homelab-state` (only `nodes/<host>/`), fetched with a **read-only** token the operator places
+on the node, and the helper updates it on `policy.sync`
+([`../packaging/README.md`](../packaging/README.md)). The Ansible role refuses the old
+`hlctrl_priv_config_repo_url` / `hlctrl_priv_config_git_credentials`, and the NixOS option
+`configRepoUrl` fails evaluation, naming the new name.
 
 Your `sshd_config` must include `sshd_config.d/*.conf`. Ubuntu 22.04 and newer do by default;
 check other distributions (`grep -i '^Include' /etc/ssh/sshd_config`).
@@ -600,10 +631,9 @@ workspace crates are path dependencies and the build downloads only from crates.
 not contact that registry. Do not run `cargo publish`: every member crate is restricted to that
 registry.
 
-Point the CLI at your repos and key (add these to your shell profile):
+Point the CLI at your repo and key (add these to your shell profile):
 
 ```bash
-export HL_CONFIG_URL=ssh://git@git.example.org/acme/homelab-ctrl-config.git
 export HL_STATE_URL=ssh://git@git.example.org/acme/homelab-state.git
 export HL_SSH_USER=hlctrl                     # the default; set it when the login differs
 export SSH_IDENTITY_FILE=$HOME/.ssh/hlctrl_key
@@ -612,7 +642,12 @@ export SSH_IDENTITY_FILE=$HOME/.ssh/hlctrl_key
 The CLI is always the admin: its commands are refused only the floor, never asked through a
 gate, and its destructive commands take a typed confirmation (or `--yes`).
 
-The CLI clones both under `$XDG_DATA_HOME/hlctrl/` when missing. There is no default URL.
+The CLI clones the repo to `$XDG_DATA_HOME/hlctrl/homelab-state` (`HL_STATE_REPO` overrides the
+path) when missing, and syncs it before every command (a pull is skipped within 60 seconds of
+the last; an unreachable remote warns and the command uses the local clone). There is no
+default URL. `hlctrl state sync` forces a pull and `hlctrl state path` prints the clone's path.
+The CLI's commits (the changelog) land in the same repo through the write guard, so its
+token or ssh key needs push access to `homelab-state`.
 
 Gate:
 
@@ -679,13 +714,13 @@ What the server reads and writes at run time:
 |---|---|---|
 | `/home/hlctrl-mcp` (`HOME`) | the 1Password CLI's config directory, and the two below | `PUID:PGID` (the entrypoint sets it), 0700 |
 | `/home/hlctrl-mcp/.ssh` (a declared `VOLUME`) | `known_hosts` when `SSH_KNOWN_HOSTS_FILE` is unset | `PUID:PGID` (the entrypoint sets it), 0700 |
-| `/home/hlctrl-mcp/.local/share/hlctrl` | the default config and state clones | `PUID:PGID` (the entrypoint sets it) |
+| `/home/hlctrl-mcp/.local/share/hlctrl` | the default state clone | `PUID:PGID` (the entrypoint sets it) |
 | `HOMELAB_MCP_STATE_DIR` (the image's `/var/lib/hlctrl-mcp`, a declared `VOLUME`) | grants, audit log, sandboxes | `PUID:PGID` (the entrypoint sets it), 0700 |
 | `/tmp/homelab-ctrl-mux-<pid>` | ssh ControlMaster sockets; created by the server, 0700 | the server's uid |
 | `/run/secrets/*` | the `_FILE` secrets and `SSH_IDENTITY_FILE` | the host file's own (Stage 3.2); never chowned |
 
 The entrypoint changes owners only, never modes. It chowns nothing else: a git working tree
-you mount at an `HL_CONFIG_REPO` / `HL_STATE_REPO` outside `$HOME/.local/share/hlctrl`, a
+you mount at an `HL_STATE_REPO` outside `$HOME/.local/share/hlctrl`, a
 `SSH_KNOWN_HOSTS_FILE` outside `$HOME/.ssh` and every secret keep their own owner, and must
 be owned by `PUID` (git refuses a working tree owned by another uid, and the server cannot
 write a directory it does not own). A read-only mount inside the chowned directories must
@@ -725,15 +760,14 @@ compose); setting both forms of one variable stops the server.
 | What | Setting | Notes |
 |---|---|---|
 | Operator bearer token | `HOMELAB_MCP_TOKEN(_FILE)` | `openssl rand -hex 32`. Full operator access. It carries no OAuth scope, so it cannot use the grant-admin tools. |
-| Config repo read token | `HL_CONFIG_TOKEN(_FILE)` | Read-only. |
-| State repo write token | `HL_STATE_TOKEN(_FILE)` | Read-write on the state repo only. Different from the config token. |
+| State repo token | `HL_STATE_TOKEN(_FILE)` | **Write** access to `homelab-state` (the server pushes `changes/` and `baseline/` commits) and to nothing else. The nodes' read-only tokens are a different token (Stage 2). |
 | SSH private key | `SSH_IDENTITY_FILE` | The key whose public half is on every node. |
 | `known_hosts` | `SSH_KNOWN_HOSTS_FILE` | Persist it: without it the pins live in the image's `/home/hlctrl-mcp/.ssh` volume and are lost with it (an anonymous volume does not survive `docker rm -v`, `compose down -v` or a prune), after which every node is trusted again on first contact. `SSH_STRICT_HOST_CHECKING` defaults to accept-new. With accept-new and no `SSH_KNOWN_HOSTS_FILE`, the server logs a warning at startup saying so. |
 
 **Optional: keep these in 1Password instead.** Mount only a 1Password service-account token
 (`HOMELAB_MCP_OP_SERVICE_ACCOUNT_TOKEN_FILE`, `read_items` on a vault that holds nothing else the
-server should not read) and give `HL_CONFIG_TOKEN_OP_REF`, `HL_STATE_TOKEN_OP_REF`,
-`HL_CONFIG_WEBHOOK_SECRET_OP_REF`, `HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` as
+server should not read) and give `HL_STATE_TOKEN_OP_REF`,
+`HL_STATE_WEBHOOK_SECRET_OP_REF` and `SSH_IDENTITY_OP_REF` as
 `op://vault/item/field` references in place of the files above; the server fetches them once at
 startup ([`TOOLS.md`](TOOLS.md), Startup secrets from 1Password). The token file follows the rule
 above (owned by `PUID`, mode 0400). The fetched SSH key needs none: the server, already running as
@@ -775,15 +809,13 @@ services:
       PUID: "1000"                  # the host uid that owns ./secrets and the volumes (Stage 3.1)
       PGID: "1000"
       HOMELAB_MCP_TOKEN_FILE: /run/secrets/mcp_token
-      HL_CONFIG_URL: https://git.example.org/acme/homelab-ctrl-config.git
-      HL_CONFIG_TOKEN_FILE: /run/secrets/config_token
       HL_STATE_URL: https://git.example.org/acme/homelab-state.git
       HL_STATE_TOKEN_FILE: /run/secrets/state_token
       HL_SSH_USER: hlctrl
       SSH_IDENTITY_FILE: /run/secrets/hlctrl_key
       SSH_KNOWN_HOSTS_FILE: /home/hlctrl-mcp/.ssh/known_hosts
       HOMELAB_MCP_STATE_DIR: /var/lib/hlctrl-mcp
-    secrets: [mcp_token, config_token, state_token, hlctrl_key]
+    secrets: [mcp_token, state_token, hlctrl_key]
     volumes:
       - ssh:/home/hlctrl-mcp/.ssh
       - state:/var/lib/hlctrl-mcp
@@ -798,20 +830,20 @@ volumes:
   state:
 secrets:
   mcp_token:    {file: "${PROJECT_BASE_PATH}/secrets/mcp_token"}
-  config_token: {file: "${PROJECT_BASE_PATH}/secrets/config_token"}
   state_token:  {file: "${PROJECT_BASE_PATH}/secrets/state_token"}
   hlctrl_key:   {file: "${PROJECT_BASE_PATH}/secrets/hlctrl_key"}
 ```
 
 Notes:
 
-- `HL_CONFIG_URL` and `HL_STATE_URL` are remotes the server clones from when the clone path is
-  missing; the clone paths themselves (`HL_CONFIG_REPO`, `HL_STATE_REPO`) default under
-  `$HOME/.local/share/hlctrl/`. Use `https://` URLs: the token is sent as an HTTP header
+- `HL_STATE_URL` is the remote the server clones from when the clone path is
+  missing (a failed clone stops the server; unset, the server starts without the inventory,
+  node policies and changelog and applies nothing); the clone path itself (`HL_STATE_REPO`)
+  defaults to `$HOME/.local/share/hlctrl/homelab-state`. Use `https://` URLs: the token is sent as an HTTP header
   (Gitea semantics), so an `ssh://` URL ignores it, and the container holds no git SSH key
   (`SSH_IDENTITY_FILE` serves node connections only). Token-as-password on GitHub, GitLab or
   Forgejo is **Untested**.
-- To start from a clone you manage yourself, mount a git working tree at `HL_CONFIG_REPO`; an
+- To start from a clone you manage yourself, mount a git working tree at `HL_STATE_REPO`; an
   existing clone is left alone.
 - `MCP_BIND` defaults to `0.0.0.0:8080` when auth is configured and `127.0.0.1:8080`
   otherwise; a non-loopback bind without auth refuses to start. The image's `HEALTHCHECK`
@@ -838,7 +870,7 @@ Notes:
   variable is not read, and startup warns that it is ignored); `HOMELAB_MCP_DESCRIPTIONS_FILE`
   overrides tool descriptions.
 - `HOMELAB_MCP_POLICY_FILE` and `HOMELAB_MCP_POLICY_FILE_FILE` are not read: the server
-  refuses to start while either is set, naming `server.yaml` in the config repo as where its
+  refuses to start while either is set, naming `server.yaml` in the state repo as where its
   content goes.
 - Set `HLCTRL_MCP_SELF_PROJECT` and `HLCTRL_MCP_SELF_NODE` together (or neither), and
   optionally `HLCTRL_MCP_SELF_SERVICE` (the compose service the server runs as, e.g. `mcp`),
@@ -890,22 +922,24 @@ Gate:
 curl -fsS http://127.0.0.1:8080/healthz | jq .
 ```
 
-`status` is `ok`. `degraded` names a failing check among `config_repo`, `state_repo` and
+`status` is `ok`. `degraded` names a failing check among `state_repo` and
 `server_config` (a `server.yaml` that fell back to its last good copy); an absent secret
 backend (`secret_backend`) does not degrade it. `/healthz` is unauthenticated and always
 returns 200, so read the body.
 
 ### 3.4 Live reload (optional, Gitea only)
 
-Without a webhook the clones refresh only at server start: after pushing to the config repo,
-restart the container. With Gitea, add a push webhook on each repo to
+Without a webhook the clone refreshes only at server start: after pushing configuration to
+the state repo, restart the container. With Gitea, add one push webhook on `homelab-state` to
 `https://<server>/webhook/gitea` (content type JSON, a secret of your choosing set as
-`HL_CONFIG_WEBHOOK_SECRET` / `HL_STATE_WEBHOOK_SECRET`). The server verifies the
-`X-Gitea-Signature` HMAC-SHA256. The payload's repository name must match the last two path
-segments of `HL_CONFIG_URL` / `HL_STATE_URL`, or be set in `HL_CONFIG_WEBHOOK_REPO` /
-`HL_STATE_WEBHOOK_REPO`. A config push reloads `server.yaml`, re-reads the inventory and, for
-nodes that run in config-repo mode, syncs their policies to the helpers; a state push only
-pulls the state clone. GitHub-style
+`HL_STATE_WEBHOOK_SECRET`, branch filter `HL_CHANGELOG_BRANCH`, default `master`). The server
+verifies the `X-Gitea-Signature` HMAC-SHA256 (`401` on a bad one; `503` while the secret is
+unset). The payload's repository name must match the last two path segments of `HL_STATE_URL`,
+or be set in `HL_STATE_WEBHOOK_REPO`; a payload naming another repository is `403`. The
+server pulls the clone and diffs it. A push that changed only `changes/` and `baseline/` (the
+server's and the CLI's own commits) is only pulled: nothing is reloaded and no node is
+contacted. Any other push reloads `server.yaml`, re-reads the inventory and, for nodes that
+run in policy-repo mode, syncs their policies to the helpers. GitHub-style
 signatures are not supported; Forgejo compatibility is **Untested**.
 
 ### 3.5 Moving an existing deployment to the non-root image (HUMAN)
@@ -928,7 +962,7 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
    ```
 
    Note the volume or host path on `/root/.ssh`, on `/var/lib/hlctrl-mcp`, and on any
-   `HL_CONFIG_REPO` / `HL_STATE_REPO` / `SSH_KNOWN_HOSTS_FILE` path. A `volume` with a
+   `HL_STATE_REPO` / `SSH_KNOWN_HOSTS_FILE` path. A `volume` with a
    64-hex name is anonymous: it is discarded with the container unless step 3 copies it.
 2. Stop the server (`stop`, not `down -v`, so no volume is removed):
 
@@ -958,12 +992,12 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
    chmod 0400 ./secrets/*
    ```
 
-6. **Clones.** A clone at the default path lived in the old container's writable layer and
-   is cloned again from `HL_CONFIG_URL` / `HL_STATE_URL` under
+6. **Clone.** A clone at the default path lived in the old container's writable layer and
+   is cloned again from `HL_STATE_URL` under
    `/home/hlctrl-mcp/.local/share/hlctrl/` on first start; nothing to do. A clone you mount
    under `/home/hlctrl-mcp/.local/share/hlctrl` is chowned by the entrypoint; one mounted
    anywhere else: `chown -R "$PUID:$PGID"` it on the host or in its volume. An
-   `HL_CONFIG_REPO` / `HL_STATE_REPO` that names a path under `/root` must be changed: `/root`
+   `HL_STATE_REPO` that names a path under `/root` must be changed: `/root`
    is unreadable to the server.
 7. **`compose.yaml`.** In the `hlctrl-mcp` service:
    - `environment:` gains `PUID: "<uid>"` and `PGID: "<gid>"`;
@@ -1170,7 +1204,7 @@ can ask, and every `always` grant tool answers `approval_unavailable`.
    puts the client's id in the token's `client_id` claim (unverified here; the server reads
    `client_id`, else `azp`). The client secret goes to `dbm`'s own setup
    (agent-sandbox `docs/setup.md`, *The admin surface*).
-2. **AGENT**, in the config repo's `server.yaml`, map that client id to `none`:
+2. **AGENT**, in the state repo's `server.yaml`, map that client id to `none`:
 
    ```yaml
    approval:
@@ -1193,7 +1227,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 ## Limits and sharp edges
 
 - **Gitea assumptions.** The live-reload webhook and the infra-issue tools speak Gitea. Cloning
-  and pushing the two repos accept any git remote.
+  and pushing the state repo accept any git remote.
 - **x86_64 Linux nodes only** for the helper. The Ansible role supports Ubuntu only; the NixOS
   module is `x86_64-linux` on `nixos-unstable`. Debian outside Ubuntu is untested.
 - **No snapshot safety net on `filesystem: directory`.** File writes then return
@@ -1229,7 +1263,7 @@ See [`TOOLS.md`](TOOLS.md) (Administration tools; Routes and principals) and
 | Policy refused at load | `hlctrl-priv check-policy <file>`; off the node add `--no-owner-check --no-host-check` (skip the root-ownership check, and the `peer_uid`-in-passwd and roots-exist checks); no YAML anchors, duplicate keys or unknown keys |
 | `peer_uid` mismatch | The `hlctrl` account's uid equals `peer_uid` |
 | A compose or file operation is refused | Read the refusal's rule id, then `homelab_usage` / `hlctrl usage` |
-| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, equal config and state tokens, equal clone paths, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown or the same for both webhooks, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
+| Server exits at start | The log names the variable: both `X` and `X_FILE` (or `X_OP_REF`) set, a retired `HL_CONFIG_*` or `HL_STATE_WEBHOOK_BRANCH` variable set, a non-loopback `MCP_BIND` without auth, an incomplete OAuth set, `HOMELAB_MCP_POLICY_FILE(_FILE)` set, one of `HLCTRL_MCP_SELF_PROJECT` / `_NODE` without the other (or `_SELF_SERVICE` without them), a webhook secret whose repository is unknown, a bad `HOMELAB_MCP_ALLOWED_HOSTS` entry, a bad `PUID` / `PGID` (the entrypoint), or an invalid `server.yaml` (`default: none`, an elevated `shared` item, an invalid `standards` section, an unknown key) |
 | An admin call answers `approval_unavailable` | The session has no gate that can ask (a client with no elicitation outside `honours_flag`, or one mapped to `link`): map its `client_id` under `approval.gate.clients`, or set `gate.unavailable` |
 | Headless Claude Code is refused every approval | Expected: it cancels elicitation and denies flagged calls. Give it its own client mapped to `link`, `none` if it is trusted automation, or a grant |
 | `/healthz` is `degraded` | The failing check in `checks` |
