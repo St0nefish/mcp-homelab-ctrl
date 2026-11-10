@@ -50,7 +50,8 @@ server's `shared` set (`server.yaml`); the owner changes both.
 - In an operator (admin) session the server may ask the user to approve a call before it
   runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
   `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
-  destroy, sanoid changes, image prune, helper update, grant create, update, extend and
+  destroy, sanoid changes, image prune, helper update, compose baseline changes, project
+  rename and teardown, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
   something new outside the project (**compose-operations**), an exec or one-shot into a
   privileged container, a call on the server's own project, a change of a policy root's
@@ -138,7 +139,7 @@ Everything else is **out of the project's scope**:
   and `docker_state` admit read-only, non-device mounts), `devices` (a device node by
   path) and `secret_mounts`. No field admits the docker socket (root on the node): a
   tenant has a socket proxy's socket only when an admin recorded it in the project's
-  baseline (below). An allowance naming `socket_proxy` is refused as a removed field.
+  baseline (below). An allowance naming `socket_proxy` is refused by name: the field does not exist.
 - **Socket proxy.** A service whose only host mount is the docker socket
   (`/var/run/docker.sock` or `/run/docker.sock`; an `env_file` or `label_file` aside) and
   that nothing widens (no `privileged`, `cap_add`, `devices`, host namespace, unconfining
@@ -628,7 +629,7 @@ name, judged here.
   the other operations) or 64 MiB of output. The result keeps the last 2000 lines of
   output; `dropped_lines` counts the older ones left out.
 - A `rebuild` with `no_cache` or `pull` holds the project lock across its build and its
-  `up`. On a node whose helper predates the build step the error carries a hint to update
+  `up`. On a node whose helper does not serve the build step the error carries a hint to update
   the helper (`homelab_helper_update`).
 - `kill` sends `signal` (`KILL`, the default, or `TERM`, `HUP`, `INT`, `USR1`, `USR2`,
   `STOP`, `CONT`) to the named `services`, which it requires. It removes nothing: a
@@ -922,7 +923,7 @@ Each rule, with the right form:
 
   ```yaml
     socket-proxy:
-      image: wollomatic/socket-proxy:1
+      image: wollomatic/socket-proxy:latest
       user: 65534:999
       read_only: true
       cap_drop: [ALL]
@@ -973,7 +974,7 @@ Each rule, with the right form:
 
 - `standards:healthcheck` (error), `standards:healthcheck_disabled` (warning): every
   service has a `healthcheck:` of its own with a `test`. Opting out is rare and must be
-  justified: `disable: true` is for a throwaway test endpoint only (today the
+  justified: `disable: true` is for a throwaway test endpoint only (for example the
   `traefik/whoami` containers), with a comment on its line. A `disable: true` with no comment
   is an error; with one, a warning that suggests a real check. "The image has no shell" is not
   a reason: mount a probe instead (below). An image's own HEALTHCHECK does not count. For the
@@ -991,8 +992,8 @@ Each rule, with the right form:
   ```
 
   When an image has nothing usable (a scratch image: no shell, no curl or wget, no health
-  flag), mount a static probe from another image (an image mount: Docker Engine 28 or newer,
-  still marked experimental by Docker; a node below 28 cannot use it):
+  flag), mount a static probe from another image (an image mount: Docker Engine 28 or newer;
+  a node below 28 cannot use it):
 
   ```yaml
       volumes:
@@ -1114,7 +1115,7 @@ document that explains it.
 | `approval_mismatch` | `homelab_approve` was given another summary, or another session's id. With a `data.summary`, only the summary differed and the call is still held; `data.mismatches_left` says how many more mismatches it survives. | Retry `homelab_approve` with that answer's `data.approval_id` and `data.summary`, exactly as given, in the session that made the call. Without `data`, the call was held for another caller or session. | Never returned. |
 | `approval_expired`, `approval_stale` | The held call is gone, what it would do changed, or a third summary mismatch discarded it. | Redo the original call. | Never returned. |
 | `approval_unavailable` | No gate can ask the user in this session and the server refuses such calls (`approval.gate.unavailable.always: refuse`, the default for an `always` tool, or `.dynamic: refuse`); `config` names the setting. The call can also be refused with `reason` `link_unavailable` (the session's gate is `link`, which this server does not serve), `no_subject`, `no_session` or `too_many_pending` (the caller already holds the most calls waiting for approval). With `reason` `too_many_items`, the change adds more new compose items than one approval can show and an elevated one would be left out; with `too_large_to_show`, what the call would do (its target, command or grant rules) is too large for one approval to show whole. | Tell the user; the server's `approval` configuration has to change. For `too_many_items` and `too_large_to_show`, split the change into smaller ones. | Never returned. |
-| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper predates self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
+| `unsupported_operation` | The node's helper is older than this server and does not serve `op`. | Update the helper (`homelab_helper_update`, `hlctrl privileges --update`), then retry. When `op` is `helper.update`, the helper has no self-update: install it by hand with `packaging/ansible/update-binary.sh`. | Same. |
 
 ## limits
 

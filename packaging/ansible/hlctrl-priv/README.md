@@ -50,7 +50,7 @@ The policy may carry an `update` section for the helper's `helper.update` op (`r
 the homelab-state repo, so the block is written into that text and nothing else is needed. The role
 also does not place the optional `/root/.config/hlctrl/registry-token` that `helper.update`
 reads when the registry needs a token; `hlctrl_priv_registry_token` is only for the role's own
-download. A helper that predates `helper.update` is updated with
+download. A helper without `helper.update` is updated with
 `packaging/ansible/update-binary.sh`.
 
 ## Policy-repo mode
@@ -81,8 +81,8 @@ policy once per connection, so the new file takes effect on the next one. The se
 compares policy digests at startup and re-syncs a node that differs; a webhook contacts
 only the nodes whose own `nodes/<host>/` changed, plus those whose sync failed in
 the previous webhook. A policy `check-policy` refuses is never applied: the live policy
-stays as it was. A node's helper must be updated
-(`packaging/ansible/update-binary.sh`) before it serves `policy.sync`; until then a policy
+stays as it was. A node's helper must serve `policy.sync`; one that does not is updated
+(`packaging/ansible/update-binary.sh`), and until then a policy
 push does not reach it.
 
 The helper requires the file and every directory above it, up to `/`, to be root-owned and
