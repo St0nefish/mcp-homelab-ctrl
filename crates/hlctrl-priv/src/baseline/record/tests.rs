@@ -727,7 +727,9 @@ fn widened_elevated_items_are_pinned() {
     }
     assert!(n.baseline.admits(Some("web"), &inside));
     let n = narrow(&old, &render(&items, "d1", false), &none(), &never);
-    assert_eq!(n.pinned["web"], set(&[sock, outside, userns]));
+    for i in [&sock, &outside, &userns, &inside] {
+        assert!(n.baseline.admits(Some("web"), i), "{i:?}");
+    }
 }
 
 /// A `network_mode: service:vpn` share whose chain ends at the host's

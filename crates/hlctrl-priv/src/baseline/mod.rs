@@ -26,9 +26,10 @@
 //!   the one recorded and the service builds no image (by a `build` section,
 //!   or by running an image another service of the project builds), unless
 //!   the tenant's allowance names the item itself. The tenant never changes
-//!   the recorded digest. The run then checks that each such service runs a
-//!   registry image (`ops::compose`). An admin's report reads the record
-//!   without the pin ([`admin_baseline`]).
+//!   the recorded digest. The digest ignores the image's tag and digest, and
+//!   nothing checks the image's content: a new image under the same tag keeps
+//!   the items. An admin's report reads the record without the pin
+//!   ([`admin_baseline`]).
 //! - With no record, a tenant's run seeds one from the project's running
 //!   containers ([`seed`], [`seed_record`]), then intersects it as above.
 //!   Seeding sees only what containers show: no project item and no unknown

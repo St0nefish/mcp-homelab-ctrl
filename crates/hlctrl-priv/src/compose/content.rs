@@ -52,12 +52,8 @@
 //! judged like `host`; its item follows that key's `service:` chain the
 //! same way and, at a service that shares the host's namespace or a
 //! container's, names that end's value (`host`, `container:<name>`), so the
-//! share is elevated as that value is. A tenant allowance that pins `image` admits nothing
-//! unless the rendered `image` equals the pin, the service has no `build`
-//! section and the image qualifies ([`super::image`]): otherwise each item
-//! it would admit is `capability:image_mismatch` or
-//! `capability:image_unverified`. A service that sets none of these gets no
-//! report.
+//! share is elevated as that value is. No rule reads the service's image. A
+//! service that sets none of these gets no report.
 //!
 //! [`volumes`] names the named volumes a service mounts that are not its
 //! project's own (a tenant's allowance `volumes`, by name and mode);

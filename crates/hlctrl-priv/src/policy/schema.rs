@@ -42,9 +42,6 @@ pub struct PolicyFile {
     pub roots: BTreeMap<RootName, RootEntry>,
     #[serde(default)]
     pub fs: FsSection,
-    /// `compose` (§10.10): the node's compose facts (the pull budget).
-    #[serde(default, skip_serializing_if = "ComposeSection::is_empty")]
-    pub compose: ComposeSection,
     /// `helper.update` (§11.2): where signed releases of the helper are
     /// fetched from, and the key they must be signed with. Absent, the op is
     /// `unavailable`. Not part of `meta.policy_get`.
@@ -198,27 +195,6 @@ pub struct RedactRule {
     pub inline_secrets: InlineSecrets,
 }
 
-/// `compose` (§10.10): the node's compose facts. Absent or empty, the
-/// defaults.
-#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[cfg_attr(test, derive(schemars::JsonSchema))]
-#[serde(deny_unknown_fields)]
-pub struct ComposeSection {
-    /// `compose.pull_budget_secs`: the longest, in seconds, all the image
-    /// pulls of one compose operation may take together. Absent, 15
-    /// minutes; at least 1 and at most 7200 (two hours), else the load
-    /// fails.
-    #[serde(default, skip_serializing_if = "Option::is_none")]
-    pub pull_budget_secs: Option<u64>,
-}
-
-impl ComposeSection {
-    /// Nothing is set.
-    pub fn is_empty(&self) -> bool {
-        self.pull_budget_secs.is_none()
-    }
-}
-
 /// The keys that held the per-project allowlists node policy no longer
 /// has, dotted (`bind`, `compose.grants`), each with where its content is
 /// configured now. Node policy cannot tell the owner from a grant token, so
@@ -243,15 +219,20 @@ pub const RETIRED_KEYS: &[(&str, &str)] = &[
     ),
     (
         "compose.grants",
-        "an admin needs no grant; a tenant's capabilities, volumes, networks and \
-         image pin go in its grant's compose allowance (`privileged`, `cap_add`, \
-         `volumes`, `networks`, `image`, ...)",
+        "an admin needs no grant; a tenant's capabilities, volumes and networks go in \
+         its grant's compose allowance (`privileged`, `cap_add`, `volumes`, \
+         `networks`, ...)",
     ),
     (
         "compose.networks",
         "an admin attaches to any network; a tenant's shared networks go in the \
          `server.yaml` `shared` section (`shared.nodes.<node>.networks`) or its \
          grant's compose allowance (`networks`)",
+    ),
+    (
+        "compose.pull_budget_secs",
+        "the helper pulls no image of its own accord and pins none (no image is \
+         held to a digest); run `pull` before `up` to fetch the newest image",
     ),
 ];
 
@@ -276,6 +257,7 @@ mod tests {
             serde_json::json!({"version": 1, "peer_uid": 1000, "bind": {"allow": ["/srv"]}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"grants": {}}}),
             serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"networks": []}}),
+            serde_json::json!({"version": 1, "peer_uid": 1000, "compose": {"pull_budget_secs": 60}}),
         ] {
             assert!(
                 serde_json::from_value::<PolicyFile>(v.clone()).is_err(),
@@ -285,7 +267,8 @@ mod tests {
         for (key, _) in RETIRED_KEYS {
             assert!(retired_key(key).is_some());
         }
-        assert!(retired_key("compose.pull_budget_secs").is_none());
+        assert!(retired_key("compose.pull_budget_secs").is_some());
+        assert!(retired_key("compose").is_none());
     }
 
     #[test]
@@ -293,9 +276,6 @@ mod tests {
         let bad: Result<FsSection, _> = serde_json::from_value(serde_json::json!({
             "allow_paths": [], "alow_paths": ["/x"]
         }));
-        assert!(bad.is_err());
-        let bad: Result<ComposeSection, _> =
-            serde_json::from_value(serde_json::json!({"global": {}}));
         assert!(bad.is_err());
         // A retired section's sibling that never existed still fails.
         let bad: Result<PolicyFile, _> = serde_json::from_value(serde_json::json!({

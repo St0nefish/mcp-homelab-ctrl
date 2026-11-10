@@ -860,7 +860,8 @@ struct CheckParams {
     /// Also ask each image's registry, from this server, for its current
     /// manifest, populating `registry_digest` / `update_available`;
     /// `registry.state` says whether the lookup worked. Costs one or two
-    /// registry requests per unique non-pinned image, so it is opt-in.
+    /// registry requests per unique image not referenced by digest, so it is
+    /// opt-in.
     #[serde(default)]
     registry: bool,
 }
@@ -5588,7 +5589,7 @@ impl HomelabServer {
         description = "Check compose projects against the homelab compose standards (absolute \
                        ${PROJECT_BASE_PATH} paths, net-* networks, internal inner networks, \
                        egress and reverse-proxy networks, pinned addressing, the docker socket \
-                       behind a hardened proxy, image pins): one project (`service`), or every \
+                       behind a hardened proxy, `latest` tags and no digests): one project (`service`), or every \
                        project on `node` or on every node. Each finding has `rule`, \
                        `severity`, `file`, `line`, `quote`, `fix`, and `excepted` (the reason) \
                        when the owner accepted it. The same checks run on compose writes and \

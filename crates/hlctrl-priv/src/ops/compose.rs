@@ -11,15 +11,8 @@
 //! then runs on the **real** files (never the rendered config on stdin, so
 //! the `config_files` label names them). So does `compose.oneshot`
 //! (§10.5.1), a `docker compose run --rm` of one service with static flags.
-//! A tenant's run that creates or starts containers first pulls each image
-//! that qualifies a service (a vetted socket proxy's, its allowance's pinned
-//! `image`; an admin's run pins nothing) and
-//! judges and runs the project with a helper-owned override pinning those
-//! services to the digests the pulls returned (`compose::image`), passed as
-//! one more `-f` after the real files. Compose records it in the label too, as
-//! the last entry; the `docker ps` parser drops it
-//! (`compose::ends_in_pin_override`), so every reader of the label sees the
-//! real files only.
+//! No op pulls an image of its own accord or pins one: a run uses the image
+//! its tag names on the node (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
 //! The runs that judge a render also keep the project's baseline
 //! ([`crate::baseline`], [`prepare`]): an admin's records it, a tenant's
@@ -354,8 +347,7 @@ fn copy_name(i: usize, f: &crate::proto::types::RelPath) -> String {
 /// An admin's statuses read the baseline without the definition pin
 /// ([`admin_baseline`]): the pin is a tenant protection, and the admin's run
 /// records the new definition. A tenant's elevated baseline items are
-/// judged as its run judges them, the image check included
-/// ([`unverified_images`]).
+/// judged as its run judges them.
 fn config(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
@@ -471,13 +463,7 @@ fn config(
         candidate.as_ref().map(|(f, b)| (f, b.as_slice())),
         &rendered,
     )?;
-    // A report runs nothing and pulls nothing: each image a run would pin is
-    // judged as pinned from its name (`compose::image`).
-    let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
-        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
-        .facts;
-    let pins = compose::predicted_pins(&compose::pin_candidates(&caller, &facts));
-    let (services, findings) = compose::full_check(rt, &o, &rendered, &pre.read_files, &pins)?;
+    let (services, findings) = compose::full_check(rt, &o, &rendered, &pre.read_files)?;
     let render = render_items(&[&pre_findings, &findings], &rendered, &o, &roots)?;
     // The render enables every profile: its services are the project's.
     let defined: BTreeSet<String> = render.services.keys().cloned().collect();
@@ -492,15 +478,8 @@ fn config(
     } else {
         BaselineSource::Seeded
     };
-    let (baseline, unverified) = match &caller {
-        Caller::Tenant(t) => {
-            let (mut baseline, pinned) = tenant_baseline(&bctx, t, record, &render, None)?;
-            // A report pulls nothing: an elevated service whose image a run
-            // would pull and pin is judged as pinned from its name.
-            let unverified = unverified_images(rt, &facts, &pinned, None)?;
-            strip_unverified(&mut baseline, &unverified);
-            (baseline, unverified)
-        }
+    let baseline = match &caller {
+        Caller::Tenant(t) => tenant_baseline(&bctx, t, record, &render, None)?,
         // The admin's report is judged with nothing: only its statuses read
         // the baseline, which holds what was established whatever the
         // definition is now.
@@ -509,11 +488,10 @@ fn config(
                 Some(r) => r,
                 None => seeded_record(&bctx, &render)?,
             };
-            (admin_baseline(&old, &render), BTreeMap::new())
+            admin_baseline(&old, &render)
         }
     };
-    let mut decision = compose::decide_for(&caller, &baseline, &findings);
-    mark_unverified(&mut decision, &unverified);
+    let decision = compose::decide_for(&caller, &baseline, &findings);
     let mut all = pre.reports;
     all.extend(decision.reports);
     let mut seen = BTreeSet::new();
@@ -591,10 +569,10 @@ fn run(
     let judge = match p.verb {
         // `restart <service>` runs with `--no-deps` (below): it starts the
         // named services only.
-        ComposeVerb::Restart => Judge::Pin(Starts::Named),
+        ComposeVerb::Restart => Judge::Start(Starts::Named),
         // `up`, `rebuild` and `start <service>` also start what the named
         // services depend on.
-        v if v.starts_containers() => Judge::Pin(Starts::Closure),
+        v if v.starts_containers() => Judge::Start(Starts::Closure),
         _ => Judge::None,
     };
     let caller = Caller::of(&p.role);
@@ -609,7 +587,7 @@ fn run(
         &lock,
     )?;
     let profiles = prepared.profiles;
-    let files = Files::with_pins(prepared.pins.as_ref());
+    let files = Files::Real;
     // A tenant's `start`/`restart` compares the containers of the services
     // it starts: a stale one can hold an item the tenant may not bring back.
     // An admin's runs what exists.
@@ -647,10 +625,7 @@ fn run(
 /// and the tenant runs `up`, which recreates it from the judged config. An
 /// admin's `start` and `restart` run what exists.
 ///
-/// The config is the current files rendered both with the run's pins
-/// (`files`, what a tenant's `up` creates containers from) and without them
-/// (what an admin's `up`, which pins nothing, creates them from): a
-/// container of either was created from the files judged.
+/// The config is the current files, rendered as the verb runs them.
 fn refuse_stale(
     rt: &Runtime,
     o: &compose::Opened<'_>,
@@ -658,18 +633,9 @@ fn refuse_stale(
     profiles: &[ProfileName],
     services: Option<&BTreeSet<String>>,
 ) -> Result<(), HelperError> {
-    let hashes_of = |files: &Files<'_>| {
-        compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
-            validation_failed("docker compose config refused the project", &stderr)
-        })
-    };
-    let pinned = hashes_of(files)?;
-    let unpinned = match files {
-        Files::Pinned(_) => Some(hashes_of(&Files::Real)?),
-        Files::Real | Files::Copy(_) => None,
-    };
-    let hashes: Vec<&BTreeMap<String, String>> =
-        std::iter::once(&pinned).chain(unpinned.as_ref()).collect();
+    let hashes = compose::config_hashes(rt, o, files, profiles)?.map_err(|stderr| {
+        validation_failed("docker compose config refused the project", &stderr)
+    })?;
     let containers = docker::container_hashes(
         &rt.programs,
         &docker::args::LabelFilter::Project(o.project.name.clone()),
@@ -717,15 +683,14 @@ fn build(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let scope = rt.locker.scope(ctx, &keys)?;
 
-    // A build starts no container: the images the helper pins are judged as
-    // the run that starts them will pin them, and nothing is pulled.
+    // A build starts no container; it is judged as the run that starts it.
     let lock = exclusive(&scope, &o)?;
     let profiles = prepare(
         rt,
         &Caller::of(&p.role),
         &o,
         p.services.as_deref(),
-        Judge::Predict,
+        Judge::Check,
         Records::BUILD,
         &lock,
     )?
@@ -819,15 +784,15 @@ fn oneshot(
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let scope = rt.locker.scope(ctx, &keys)?;
 
-    // `run --pull never` runs the image the check judged: the helper's own
-    // pull, pinned by digest in the override, has already fetched it.
+    // `run --pull never` runs the image the node has for the service's tag:
+    // the one-shot fetches nothing (pull first).
     let lock = exclusive(&scope, &o)?;
     let prepared = prepare(
         rt,
         caller,
         &o,
         Some(std::slice::from_ref(&p.service)),
-        Judge::Pin(Starts::Named),
+        Judge::Start(Starts::Named),
         Records::ONESHOT,
         &lock,
     )?;
@@ -835,7 +800,7 @@ fn oneshot(
     let rendered = prepared
         .rendered
         .ok_or_else(|| HelperError::internal("a creating run judged no rendered config"))?;
-    let files = Files::with_pins(prepared.pins.as_ref());
+    let files = Files::Real;
     let r = compose::extract::rendered(&rendered, o.project.name.as_str())
         .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?;
     let facts = r.facts.get(p.service.as_str()).ok_or_else(|| {
@@ -1064,9 +1029,8 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 /// What `compose.run`, `compose.build` and `compose.oneshot` do under the
 /// project lock before their child runs: the pre-check, the services
 /// resolved against the project (the profiles they enable), and, unless
-/// `judge` is [`Judge::None`], the bind and content check — for a run that
-/// creates or starts containers ([`Judge::Pin`]) over the config rendered
-/// with the image pins the helper pulled for the services the verb starts.
+/// `judge` is [`Judge::None`], the bind and content check over the config
+/// the verb renders.
 ///
 /// The project's baseline ([`crate::baseline`]) is kept here, under the EX
 /// lock `lock` proves:
@@ -1081,15 +1045,9 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 ///   that then fails still leaves the admin's intent recorded;
 /// - a tenant's record (seeded from the containers when there is none) is
 ///   intersected with the render and written back when it changed, then the
-///   run is decided with it ([`tenant_baseline`]). A run that starts
-///   containers also pulls the image of each service it starts that an
-///   elevated baseline item is kept for on its definition pin alone, and
-///   pins the run to the digest the registry served (within the same
-///   `pull_budget_secs`; a failed pull refuses the run, reason
-///   `image_pull_failed`); then it checks each such image
-///   ([`unverified_images`]): one that does not render its pin or did not
-///   come from a registry loses those items, and the run is refused
-///   (`capability:image_unverified`).
+///   run is decided with it ([`tenant_baseline`]). Nothing reads the image
+///   a service runs: an elevated item the definition pin keeps holds
+///   whatever content the tag names now.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     rt: &Runtime,
@@ -1167,7 +1125,6 @@ fn prepare(
         return Ok(Prepared {
             profiles,
             rendered: None,
-            pins: None,
             started: None,
         });
     }
@@ -1184,53 +1141,19 @@ fn prepare(
         Some(g) if g.profiles == profiles => g.rendered,
         _ => compose::render(rt, o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?,
     };
-    let facts = compose::extract::rendered(&rendered, o.project.name.as_str())
-        .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
-        .facts;
-    let candidates = compose::pin_candidates(caller, &facts);
     let started = match (judge, services) {
-        (Judge::Pin(Starts::Named), Some(s)) => {
+        (Judge::Start(Starts::Named), Some(s)) => {
             Some(s.iter().map(|n| n.as_str().to_string()).collect())
         }
-        (Judge::Pin(Starts::Closure), Some(s)) => Some(compose::dependency_closure(&rendered, s)?),
+        (Judge::Start(Starts::Closure), Some(s)) => {
+            Some(compose::dependency_closure(&rendered, s)?)
+        }
         _ => None,
     };
-    // A run that starts containers pulls each image that qualifies a service
-    // it starts and pins the run to the digest the registry served
-    // (`compose::image`): the config judged is the one rendered with the pin
-    // override, and the verb runs with the same files. A candidate of a
-    // service the run does not start is judged with its predicted pin, as a
-    // report judges it: it is pulled when a run starts it.
-    let (pulled, predicted) = match judge {
-        Judge::Pin(_) => pinned_now(candidates, started.as_ref()),
-        _ => (BTreeMap::new(), candidates),
-    };
-    // Both pull passes (these pins, then the images of a tenant's elevated
-    // baseline services) share the one run budget.
-    let budget = rt.policy.compose().pull_budget();
-    let deadline = std::time::Instant::now() + budget;
-    let mut pulled_pins = if pulled.is_empty() {
-        compose::image::Pins::new()
-    } else {
-        compose::pull_pins_by(rt, &pulled, budget, deadline)?
-    };
-    let mut dir = compose::pin_dir(rt, &pulled_pins)?;
-    let mut rendered = if dir.is_none() {
-        rendered
-    } else {
-        compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
-            .map_err(|e| refused(&e))?
-    };
-    let judged_pins = |pulled: &compose::image::Pins| {
-        let mut pins = pulled.clone();
-        pins.extend(compose::predicted_pins(&predicted));
-        pins
-    };
-    let (_, mut findings) =
-        compose::full_check(rt, o, &rendered, &read_files, &judged_pins(&pulled_pins))?;
+    let (_, findings) = compose::full_check(rt, o, &rendered, &read_files)?;
     let render = render_items(&[&pre_findings, &findings], &rendered, o, &roots)?;
-    let (baseline, unverified) = match caller {
-        Caller::Admin => (Baseline::empty(), BTreeMap::new()),
+    let baseline = match caller {
+        Caller::Admin => Baseline::empty(),
         Caller::Tenant(t) => {
             let ctx = BaselineCtx {
                 rt,
@@ -1242,51 +1165,10 @@ fn prepare(
                 lock,
                 seed: records == Records::Deployed,
             };
-            let (mut baseline, pinned) = tenant_baseline(&ctx, t, record, &render, Some(write))?;
-            // A build starts nothing: the run that starts the service checks
-            // its image.
-            let unverified = if matches!(judge, Judge::Pin(_)) {
-                let facts = rendered_facts(&rendered, o)?;
-                // R2 (T2): each service the run starts that keeps an elevated
-                // item on its definition pin alone runs the image the
-                // registry serves now, pinned by digest, as an allowance's
-                // image is: a local image of that name (built by the tenant,
-                // or tagged over the registry's) is never what runs. The
-                // config is rendered and judged again with the new pins, and
-                // the verb runs with them.
-                let elevated = elevated_pin_candidates(&facts, &pinned, &pulled_pins);
-                let (now, _) = pinned_now(elevated, started.as_ref());
-                let facts = if now.is_empty() {
-                    facts
-                } else {
-                    pulled_pins.extend(compose::pull_pins_by(rt, &now, budget, deadline)?);
-                    dir = compose::pin_dir(rt, &pulled_pins)?;
-                    rendered = compose::render(rt, o, &Files::with_pins(dir.as_ref()), &profiles)?
-                        .map_err(|e| refused(&e))?;
-                    findings = compose::full_check(
-                        rt,
-                        o,
-                        &rendered,
-                        &read_files,
-                        &judged_pins(&pulled_pins),
-                    )?
-                    .1;
-                    rendered_facts(&rendered, o)?
-                };
-                // Only a service the run starts runs its image: one it does
-                // not start is not inspected (LOW-1), and its items wait
-                // for the run that starts it.
-                let starting = started_only(&pinned, started.as_ref());
-                unverified_images(rt, &facts, &starting, Some(&pulled_pins))?
-            } else {
-                BTreeMap::new()
-            };
-            strip_unverified(&mut baseline, &unverified);
-            (baseline, unverified)
+            tenant_baseline(&ctx, t, record, &render, Some(write))?
         }
     };
-    let mut decision = compose::decide_for(caller, &baseline, &findings);
-    mark_unverified(&mut decision, &unverified);
+    let decision = compose::decide_for(caller, &baseline, &findings);
     if decision.refused() {
         return Err(bind::denied(decision.refusals));
     }
@@ -1303,7 +1185,6 @@ fn prepare(
     Ok(Prepared {
         profiles,
         rendered: Some(rendered),
-        pins: dir,
         started,
     })
 }
@@ -1368,134 +1249,6 @@ fn render_items(
     Render::new(findings, rendered, &facts, roots.clone()).map_err(unparsable)
 }
 
-/// The service facts of a rendered config.
-fn rendered_facts(
-    rendered: &[u8],
-    o: &compose::Opened<'_>,
-) -> Result<BTreeMap<String, compose::extract::ServiceFacts>, HelperError> {
-    Ok(
-        compose::extract::rendered(rendered, o.project.name.as_str())
-            .map_err(|e| HelperError::internal(e.to_string()).with("reason", "unparsable_output"))?
-            .facts,
-    )
-}
-
-/// The services of `pinned` ([`Narrowed::pinned`]: those the definition pin
-/// alone keeps an elevated item for) whose image the run pulls and pins
-/// (R2): each with an elevated item and an image that is an
-/// [`ImageRef`](crate::proto::docker_ops::ImageRef), and not pinned already
-/// (`pulled`). A service without an image of that form keeps no pin: the
-/// image check refuses it ([`unverified_images`]).
-fn elevated_pin_candidates(
-    facts: &BTreeMap<String, compose::extract::ServiceFacts>,
-    pinned: &BTreeMap<String, BTreeSet<Item>>,
-    pulled: &compose::image::Pins,
-) -> BTreeMap<String, crate::proto::docker_ops::ImageRef> {
-    pinned
-        .iter()
-        .filter(|(svc, items)| !items.is_empty() && !pulled.contains_key(*svc))
-        .filter_map(|(svc, _)| {
-            let image = facts.get(svc)?.image.as_deref()?;
-            let r = crate::proto::docker_ops::ImageRef::parse(image).ok()?;
-            Some((svc.clone(), r))
-        })
-        .collect()
-}
-
-/// The image check of a tenant's elevated baseline items (R2): each
-/// service of `pinned` (the services the definition pin alone keeps an
-/// elevated item for, [`Narrowed::pinned`]; for a run, only those it starts,
-/// [`started_only`]) must run an image that came from
-/// a registry. A service the run pulled and pinned (`pulled`,
-/// [`elevated_pin_candidates`]) must render its pin; then its rendered
-/// image is inspected on the node: an
-/// image docker does not have, or whose `RepoDigests` are empty (built or
-/// tagged on the node), does not qualify. A service that builds its image,
-/// or runs one another service of the project builds, never keeps the pin
-/// ([`narrow`]). With `pulled` `None` (a report, which pulls nothing), a
-/// service whose image a run would pull and pin is judged as pinned and
-/// nothing is inspected. The services that fail, each with its elevated
-/// items and its image (as rendered).
-///
-/// # Errors
-///
-/// docker's.
-fn unverified_images(
-    rt: &Runtime,
-    facts: &BTreeMap<String, compose::extract::ServiceFacts>,
-    pinned: &BTreeMap<String, BTreeSet<Item>>,
-    pulled: Option<&compose::image::Pins>,
-) -> Result<BTreeMap<String, (String, BTreeSet<Item>)>, HelperError> {
-    let mut out = BTreeMap::new();
-    for (svc, items) in pinned {
-        if items.is_empty() {
-            continue;
-        }
-        let image = facts.get(svc).and_then(|f| f.image.clone());
-        let shows_pin = pulled.is_none_or(|p| {
-            p.get(svc)
-                .is_none_or(|p| image.as_deref() == Some(p.image.as_str()))
-        });
-        let ok = match image
-            .as_deref()
-            .and_then(|i| crate::proto::docker_ops::ImageRef::parse(i).ok())
-        {
-            Some(_) if pulled.is_none() => true,
-            Some(r) if shows_pin => {
-                docker::image_inspect(&rt.programs, &r)?.is_some_and(|i| !i.repo_digests.is_empty())
-            }
-            _ => false,
-        };
-        if !ok {
-            out.insert(svc.clone(), (image.unwrap_or_default(), items.clone()));
-        }
-    }
-    Ok(out)
-}
-
-/// The entries of `pinned` for the services a run starts (`started`;
-/// `None`: every service).
-fn started_only(
-    pinned: &BTreeMap<String, BTreeSet<Item>>,
-    started: Option<&BTreeSet<String>>,
-) -> BTreeMap<String, BTreeSet<Item>> {
-    pinned
-        .iter()
-        .filter(|(svc, _)| started.is_none_or(|s| s.contains(*svc)))
-        .map(|(svc, items)| (svc.clone(), items.clone()))
-        .collect()
-}
-
-/// `baseline` without the elevated items of the services whose image
-/// [`unverified_images`] refused.
-fn strip_unverified(
-    baseline: &mut Baseline,
-    unverified: &BTreeMap<String, (String, BTreeSet<Item>)>,
-) {
-    for (svc, (_, items)) in unverified {
-        baseline.without(svc, items);
-    }
-}
-
-/// Each refusal of an elevated item the image check took from the baseline
-/// names why: `capability:image_unverified`, its path the image.
-fn mark_unverified(
-    decision: &mut compose::decide::Decision,
-    unverified: &BTreeMap<String, (String, BTreeSet<Item>)>,
-) {
-    for v in &mut decision.refusals {
-        let Some((image, items)) = v.service.as_ref().and_then(|s| unverified.get(s)) else {
-            continue;
-        };
-        if v.item.as_ref().is_some_and(|i| items.contains(i)) {
-            v.rule = crate::proto::docker_ops::FixedBindRule::CapImageUnverified
-                .id()
-                .to_string();
-            v.path = format!("image:{image}");
-        }
-    }
-}
-
 /// A tenant's baseline for a judged render: its record (with none, one
 /// seeded from the project's containers, [`seed_record`]) intersected with
 /// the render ([`narrow`]); an elevated item survives only while its
@@ -1503,15 +1256,14 @@ fn mark_unverified(
 /// that existed is written back when the intersection changed it (origin
 /// `tenant_narrow`), and a seeded one is written (origin `seed`) when the
 /// run records what it deploys ([`Write::seed`]); without (`compose.config`),
-/// nothing is written. The elevated items the pin alone keeps ride along
-/// ([`Narrowed::pinned`]).
+/// nothing is written.
 fn tenant_baseline(
     ctx: &BaselineCtx<'_, '_>,
     t: &crate::proto::role::TenantRole,
     record: Option<Record>,
     render: &Render,
     write: Option<Write<'_, '_>>,
-) -> Result<(Baseline, BTreeMap<String, BTreeSet<Item>>), HelperError> {
+) -> Result<Baseline, HelperError> {
     let (n, seeded) = narrowed(ctx, record, render, &|svc, item| {
         compose::decide::allowance_names(t, svc, item)
     })?;
@@ -1525,7 +1277,7 @@ fn tenant_baseline(
         r.updated = crate::lock::now_rfc3339();
         ctx.rt.baseline.write(lock, ctx.key, &r)?;
     }
-    Ok((n.baseline, n.pinned))
+    Ok(n.baseline)
 }
 
 /// How a tenant's run writes its baseline back ([`tenant_baseline`]).
@@ -1607,7 +1359,7 @@ fn deployed_services(
         return Ok(None);
     };
     match (judge, started) {
-        (Judge::Pin(_), Some(s)) => Ok(Some(s.clone())),
+        (Judge::Start(_), Some(s)) => Ok(Some(s.clone())),
         _ => compose::dependency_closure(rendered, named).map(Some),
     }
 }
@@ -1645,38 +1397,20 @@ impl Records {
     }
 }
 
-/// `candidates` split into those of the services a run starts (`started`;
-/// `None`: every service), which it pulls and pins, and the rest, judged
-/// with their predicted pins.
-fn pinned_now(
-    candidates: BTreeMap<String, crate::proto::docker_ops::ImageRef>,
-    started: Option<&BTreeSet<String>>,
-) -> (
-    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
-    BTreeMap<String, crate::proto::docker_ops::ImageRef>,
-) {
-    candidates
-        .into_iter()
-        .partition(|(svc, _)| started.is_none_or(|s| s.contains(svc)))
-}
-
-/// What [`prepare`] judges, and how it treats the images the helper pins
-/// (`compose::image`).
+/// What [`prepare`] judges.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Judge {
     /// A verb that creates and starts nothing: the pre-check only.
     None,
     /// A verb that starts no container but is judged (`compose.build`): the
-    /// full check, each image the run would pin judged as pinned from its
-    /// name, nothing pulled.
-    Predict,
-    /// A verb that creates or starts containers: the full check over the
-    /// config rendered with the pins the helper pulled for the services it
-    /// starts.
-    Pin(Starts),
+    /// full check.
+    Check,
+    /// A verb that creates or starts containers: the full check, and the
+    /// services it starts.
+    Start(Starts),
 }
 
-/// Which services a [`Judge::Pin`] run starts, when it names services (a
+/// Which services a [`Judge::Start`] run starts, when it names services (a
 /// run naming none starts every service).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Starts {
@@ -1694,10 +1428,7 @@ struct Prepared {
     profiles: Vec<ProfileName>,
     /// The rendered config the full check judged, when it ran.
     rendered: Option<Vec<u8>>,
-    /// The pin override the verb must run with ([`Files::with_pins`]); held
-    /// until the verb ends.
-    pins: Option<CandidateDir>,
-    /// The services a [`Judge::Pin`] run starts; `None`: every service (or
+    /// The services a [`Judge::Start`] run starts; `None`: every service (or
     /// no run that starts any).
     started: Option<BTreeSet<String>>,
 }
@@ -1825,10 +1556,8 @@ fn ps(rt: &Runtime, p: &PsParams) -> Result<Vec<ComposePsRow>, HelperError> {
 }
 
 /// `compose.drift`: each container of the project against the config the
-/// current files render, as `start` compares them (`refuse_stale`): the
-/// render without pins, and the render with each service pinned to the
-/// digest reference its own container was created from (what a tenant's run
-/// creates containers from). Reads only; under the project's SH lock.
+/// current files render, as `start` compares them (`refuse_stale`). Reads
+/// only; under the project's SH lock.
 fn drift(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
@@ -1857,7 +1586,7 @@ fn drift(
         |stderr: String| validation_failed("docker compose config refused the project", &stderr);
     // Every profile: a profiled service's container is the project's.
     let profiles = compose::profiles(rt, &o, &Files::Real)?.map_err(refused)?;
-    let unpinned = compose::config_hashes(rt, &o, &Files::Real, &profiles)?.map_err(refused)?;
+    let hashes = compose::config_hashes(rt, &o, &Files::Real, &profiles)?.map_err(refused)?;
     let containers: Vec<docker::parse::ContainerHash> = docker::container_hashes(
         &rt.programs,
         &docker::args::LabelFilter::Project(o.project.name.clone()),
@@ -1865,39 +1594,14 @@ fn drift(
     .into_iter()
     .filter(|c| !c.oneoff.eq_ignore_ascii_case("true"))
     .collect();
-    let mut pins = compose::image::Pins::new();
-    for c in &containers {
-        if unpinned.contains_key(&c.service) && compose::image::named_digest(&c.image).is_some() {
-            pins.entry(c.service.clone())
-                .or_insert_with(|| compose::image::Pin {
-                    from: c.image.clone(),
-                    image: c.image.clone(),
-                });
-        }
-    }
-    let dir = compose::pin_dir(rt, &pins)?;
-    let pinned = match &dir {
-        Some(d) => {
-            Some(compose::config_hashes(rt, &o, &Files::Pinned(d), &profiles)?.map_err(refused)?)
-        }
-        None => None,
-    };
     let mut created = BTreeSet::new();
     let containers = containers
         .iter()
         .map(|c| {
             created.insert(c.service.clone());
-            let status = match unpinned.get(&c.service) {
+            let status = match hashes.get(&c.service) {
                 None => DriftStatus::OrphanService,
                 Some(h) if *h == c.config_hash => DriftStatus::Current,
-                Some(_)
-                    if pinned
-                        .as_ref()
-                        .and_then(|m| m.get(&c.service))
-                        .is_some_and(|h| *h == c.config_hash) =>
-                {
-                    DriftStatus::Current
-                }
                 Some(_) => DriftStatus::Stale,
             };
             DriftContainer {
@@ -1909,7 +1613,7 @@ fn drift(
         .collect();
     Ok(DriftResult {
         containers,
-        not_created: unpinned
+        not_created: hashes
             .keys()
             .filter(|s| !created.contains(*s))
             .cloned()
@@ -2152,7 +1856,7 @@ mod tests {
         assert_eq!(
             names(
                 deployed_services(
-                    Judge::Pin(Starts::Closure),
+                    Judge::Start(Starts::Closure),
                     Some(&web),
                     Some(&closure),
                     rendered
@@ -2162,14 +1866,14 @@ mod tests {
             Some(vec!["db".to_string(), "web".to_string()])
         );
         assert_eq!(
-            names(deployed_services(Judge::Predict, Some(&web), None, rendered).unwrap()),
+            names(deployed_services(Judge::Check, Some(&web), None, rendered).unwrap()),
             Some(vec!["db".to_string(), "web".to_string()])
         );
         let named: BTreeSet<String> = ["web".to_string()].into();
         assert_eq!(
             names(
                 deployed_services(
-                    Judge::Pin(Starts::Named),
+                    Judge::Start(Starts::Named),
                     Some(&web),
                     Some(&named),
                     rendered
@@ -2179,30 +1883,9 @@ mod tests {
             Some(vec!["web".to_string()])
         );
         assert_eq!(
-            deployed_services(Judge::Pin(Starts::Closure), None, None, rendered).unwrap(),
+            deployed_services(Judge::Start(Starts::Closure), None, None, rendered).unwrap(),
             None
         );
-    }
-
-    /// A tenant run's image check covers only the services it starts: an
-    /// elevated service `up web` does not start, on a local or not yet
-    /// pulled tag, does not refuse the run (LOW-1). A whole-project run
-    /// checks every one.
-    #[test]
-    fn the_image_check_covers_only_the_services_a_run_starts() {
-        let pinned: BTreeMap<String, BTreeSet<Item>> = [
-            ("web".to_string(), [Item::Privileged].into()),
-            ("tool".to_string(), [Item::Privileged].into()),
-        ]
-        .into();
-        let web: BTreeSet<String> = ["web".to_string()].into();
-        assert_eq!(
-            started_only(&pinned, Some(&web))
-                .into_keys()
-                .collect::<Vec<_>>(),
-            ["web"]
-        );
-        assert_eq!(started_only(&pinned, None), pinned);
     }
 
     fn judged(facts: &ServiceFacts, paths: &[HostPath]) -> bool {

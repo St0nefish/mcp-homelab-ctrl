@@ -2,7 +2,7 @@
 //! beyond what the helper's checks refuse (absolute paths written with
 //! `${PROJECT_BASE_PATH}`, `net-*` networks, internal inner networks, the
 //! egress and reverse-proxy network model, pinned addressing, the docker
-//! socket behind a hardened proxy, image pins).
+//! socket behind a hardened proxy, `latest` image tags and no digests).
 //!
 //! One shared function decides the findings for every surface: [`check`],
 //! over a `compose.config` report's [`StandardsSources`] (the raw compose
@@ -111,10 +111,8 @@ pub enum Rule {
     AddressRange,
     /// A pinned subnet or address with no comment on its line.
     AddressComment,
-    /// The docker socket mounted by an image that is not a vetted socket
-    /// proxy.
-    SocketMount,
-    /// A vetted socket proxy that is not hardened.
+    /// A service that mounts the docker socket (a socket proxy, whatever its
+    /// image) and is not hardened.
     SocketProxy,
     /// An image pinned by digest.
     ImageDigest,
@@ -176,7 +174,6 @@ impl Rule {
         Rule::ReservedNetwork,
         Rule::AddressRange,
         Rule::AddressComment,
-        Rule::SocketMount,
         Rule::SocketProxy,
         Rule::ImageDigest,
         Rule::ImagePin,
@@ -211,7 +208,6 @@ impl Rule {
             Rule::ReservedNetwork => "standards:reserved_network",
             Rule::AddressRange => "standards:address_range",
             Rule::AddressComment => "standards:address_comment",
-            Rule::SocketMount => "standards:socket_mount",
             Rule::SocketProxy => "standards:socket_proxy",
             Rule::ImageDigest => "standards:image_digest",
             Rule::ImagePin => "standards:image_pin",

@@ -1083,18 +1083,17 @@ async fn helper_compose_oneshot_into_a_privileged_service_follows_the_role() {
 
 /// Bind rules (§10.3) on the real compose renderer, judged per role. A tenant
 /// holding the `host_metrics` class is admitted read-only `/proc` and `/sys`
-/// and refused a read-write `/proc` (the class admits read-only mounts only);
-/// a vetted read-tier socket proxy mounts the socket with no allowance, a
-/// write-tier one only for a tenant whose allowance gives its service
-/// `socket_proxy: write`, and a privileged one or a plain service not at all.
+/// and refused a read-write `/proc` (the class admits read-only mounts only).
+/// Every service whose only host mount is the docker socket, and which
+/// nothing widens, is a socket proxy whatever its image (`plain` runs
+/// alpine): its socket is the `socket_proxy` item, admitted a tenant only by
+/// its allowance's `socket_proxy` (`read` for a read-tier one, `write` for
+/// either); a privileged one is no proxy and is refused as any bind.
 /// `compose.run up` refuses the project with exactly the refusals and creates
-/// no container. The admin is admitted all of it with no allowance. A read-tier
-/// proxy alone (`proxypin`) comes up for a tenant running the digest the
-/// helper pulled for its tag, not the tag, and for the admin running the tag
-/// (an admin run pins nothing); one whose tag exists only as a local tag
-/// (`proxylocal`, the registry has no such tag) is refused a tenant by the
-/// helper's failed pull, creating no container, and runs for the admin, which
-/// pulls nothing.
+/// no container. The admin is admitted all of it with no allowance. A
+/// read-tier proxy whose image is a local tag the registry has never served
+/// (`proxylocal`) comes up as written for a tenant holding `socket_proxy:
+/// read` and for the admin: the helper pulls nothing and pins nothing.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -1109,7 +1108,10 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     let allowance = || {
         json!({
             "all": {"bind_classes": ["host_metrics"]},
-            "services": {"optedin": {"socket_proxy": "write"}},
+            "services": {
+                "readproxy": {"socket_proxy": "read"},
+                "optedin": {"socket_proxy": "write"},
+            },
         })
     };
 
@@ -1119,22 +1121,21 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         ("metrics", "/proc", "ok:allowance:bind_classes"),
         ("metrics", "/sys", "ok:allowance:bind_classes"),
         ("rwmetrics", "/proc", "not_allowed"),
-        ("readproxy", sock, "ok:socket_proxy:read"),
+        ("readproxy", sock, "ok:allowance:socket_proxy"),
         ("writeproxy", sock, "socket_proxy_write_not_allowed"),
         ("optedin", sock, "ok:allowance:socket_proxy"),
         ("privproxy", sock, "not_allowed"),
-        ("plain", sock, "not_allowed"),
+        ("plain", sock, "socket_proxy_write_not_allowed"),
     ] {
         assert_eq!(verdict(&report, service, path), want, "{service} {path}");
     }
 
-    // With no allowance the class and the write opt-in are refused; the
-    // read-tier proxy needs none.
+    // With no allowance the class and every proxy's socket are refused.
     let report = config_as(&client, "bindclass", tenant(json!({}))).await;
     for (service, path, want) in [
         ("metrics", "/proc", "not_allowed"),
         ("metrics", "/sys", "not_allowed"),
-        ("readproxy", sock, "ok:socket_proxy:read"),
+        ("readproxy", sock, "socket_proxy_not_allowed"),
         ("optedin", sock, "socket_proxy_write_not_allowed"),
     ] {
         assert_eq!(
@@ -1158,7 +1159,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     assert_eq!(
         refused,
         [
-            "plain not_allowed",
+            "plain socket_proxy_write_not_allowed",
             "privproxy capability:privileged",
             "privproxy not_allowed",
             "rwmetrics not_allowed",
@@ -1167,11 +1168,7 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
     );
     assert_eq!(project_containers("bindclass"), "", "no container created");
 
-    // The admin needs no allowance: everything is admitted, as `admin`. The
-    // read-tier proxy too: a proxy is vetted only when the helper pinned its
-    // image to the registry's digest, and an admin's run pins nothing
-    // (`compose::pin_candidates`), so its socket bind is out of scope and
-    // admitted for the admin like any other.
+    // The admin needs no allowance: everything is admitted, as `admin`.
     let report = config_as(&client, "bindclass", helper::admin()).await;
     assert!(report.ok, "{:?}", report.error);
     assert_eq!(refusals(&report), Vec::<String>::new());
@@ -1192,17 +1189,33 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
         );
     }
 
-    // The helper pulls the tag and runs the digest the registry served, for
-    // a tenant; an admin's run pins nothing and runs the tag.
-    let _cleanup = ProjectCleanup("proxypin");
-    for (who, role) in [
-        ("tenant", helper::tenant(&["proxypin"])),
-        ("admin", helper::admin()),
-    ] {
+    // A local tag the registry has never served runs as written, for a
+    // tenant holding the proxy's tier and for the admin: nothing is pulled
+    // or pinned, and the label names the project's own file only.
+    let proxy_tenant = helper::tenant_allowing(
+        &["proxylocal"],
+        json!({"services": {"localproxy": {"socket_proxy": "read"}}}),
+    );
+    let e = compose_run(
+        &client,
+        json!({"project": "proxylocal", "verb": "up",
+               "role": helper::tenant(&["proxylocal"])}),
+    )
+    .await
+    .expect_err("a socket proxy needs `socket_proxy`");
+    assert_eq!(
+        bind_denied(&e)
+            .into_iter()
+            .map(|(_, _, _, rule)| rule)
+            .collect::<Vec<_>>(),
+        ["socket_proxy_not_allowed"]
+    );
+    let _cleanup = ProjectCleanup("proxylocal");
+    for (who, role) in [("tenant", proxy_tenant), ("admin", helper::admin())] {
         for verb in ["up", "down"] {
             let (r, sink) = compose_run(
                 &client,
-                json!({"project": "proxypin", "verb": verb, "role": role}),
+                json!({"project": "proxylocal", "verb": verb, "role": role}),
             )
             .await
             .unwrap_or_else(|e| panic!("compose.run {verb} as the {who}: {e:?}"));
@@ -1214,54 +1227,17 @@ async fn helper_judges_bind_classes_and_socket_proxies() {
             );
             if verb == "up" {
                 let image = guest_root_ok(
-                    "docker ps -a -q --filter label=com.docker.compose.project=proxypin \
-                     | xargs docker inspect --format '{{.Config.Image}}'",
+                    "docker ps -a -q --filter label=com.docker.compose.project=proxylocal \
+                     | xargs docker inspect --format '{{.Config.Image}} {{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
                 );
-                if who == "tenant" {
-                    assert!(
-                        image.starts_with("tecnativa/docker-socket-proxy@sha256:"),
-                        "{image:?}"
-                    );
-                } else {
-                    assert_eq!(image.trim(), "tecnativa/docker-socket-proxy:latest");
-                }
+                assert_eq!(
+                    image.trim(),
+                    "tecnativa/docker-socket-proxy:hlctrl-local \
+                     /testpool/hl/apps/proxylocal/compose.yaml",
+                    "{who}"
+                );
             }
         }
-    }
-
-    // A local tag of the proxy's name is never what a tenant runs: the
-    // registry has no such tag, the helper's pull fails, and nothing is
-    // created. The admin's run pulls nothing.
-    let report = config_as(&client, "proxylocal", helper::tenant(&["proxylocal"])).await;
-    assert!(report.ok, "{:?}", report.error);
-    let e = compose_run(
-        &client,
-        json!({"project": "proxylocal", "verb": "up", "role": helper::tenant(&["proxylocal"])}),
-    )
-    .await
-    .expect_err("a tag the registry does not serve");
-    let d = expect_kind(&e, "command_failed");
-    assert_eq!(
-        d.get("reason").and_then(Value::as_str),
-        Some("image_pull_failed"),
-        "{e:?}"
-    );
-    assert_eq!(project_containers("proxylocal"), "", "no container created");
-
-    let _cleanup = ProjectCleanup("proxylocal");
-    for verb in ["up", "down"] {
-        let (r, sink) = compose_run(
-            &client,
-            json!({"project": "proxylocal", "verb": verb, "role": helper::admin()}),
-        )
-        .await
-        .unwrap_or_else(|e| panic!("compose.run {verb} as the admin: {e:?}"));
-        assert_eq!(
-            r.exit_code,
-            0,
-            "admin {verb} stderr: {}",
-            String::from_utf8_lossy(&sink.err)
-        );
     }
 }
 
@@ -1271,15 +1247,13 @@ fn capdeny_allowance() -> Value {
     json!({"services": {
         "granted": {"cap_add": ["NET_ADMIN"], "group_add": ["video"]},
         "wrongcap": {"cap_add": ["NET_ADMIN"]},
-        "pinned": {"image": "alpine:3.21", "host_network": true},
     }})
 }
 
 /// `capok` up, restarted after its file changes, and down, as `role`. A
-/// tenant's run pulls the allowance's pinned image and pins to its registry
-/// digest, and is refused a `restart` as `stale_container` while the file
-/// renders another config; an admin's run pins nothing and restarts what
-/// exists.
+/// tenant's run is refused a `restart` as `stale_container` while the file
+/// renders another config; an admin's run restarts what exists. Neither
+/// pulls or pins anything: the label names the project's own file.
 async fn capok_cycle(client: &PrivClient, role: Role) {
     let tenant = matches!(role, Role::Tenant(_));
     let file = "/testpool/hl/apps/capok/compose.yaml";
@@ -1326,13 +1300,11 @@ async fn capok_cycle(client: &PrivClient, role: Role) {
             String::from_utf8_lossy(&sink.err)
         );
         if verb == "up" {
-            // Compose records a tenant's pin override in the label; the
-            // helper's reads of it name the real file only, and locate
-            // agrees.
+            // The label names the real file only, and locate agrees.
             let label = guest_root_ok(
                 "docker ps -q --filter label=com.docker.compose.project=capok | xargs docker inspect --format '{{index .Config.Labels \"com.docker.compose.project.config_files\"}}'",
             );
-            assert_eq!(label.contains("hlctrl-image-pins.yml"), tenant, "{label}");
+            assert_eq!(label.trim(), file, "{label}");
             let rows = call::<DockerPs>(client, json!({"filter": {"project": "capok"}}))
                 .await
                 .expect("docker.ps");
@@ -1354,17 +1326,16 @@ async fn capok_cycle(client: &PrivClient, role: Role) {
 
 /// Compose capabilities (§10.10) on the real compose renderer, judged per
 /// role. A tenant is admitted exactly what its allowance lists for a service:
-/// another capability of that service, an allowance whose pinned image
-/// differs from the service's, a service with no allowance, one attached to
+/// another capability of that service, a service with no allowance, one attached to
 /// the external `host` network (host networking, as `network_mode: host`), one
 /// logging to syslog with a negative `oom_score_adj`, and one attached to a
 /// hand-made network (`unowned_network`) are refused. `compose.run up`
 /// refuses `capdeny` with exactly those refusals and creates no container.
 /// The admin is admitted every one of them with no allowance. `capok`,
-/// allowed all it sets under an image pin, comes up for a tenant, is
-/// refused a `restart` as `stale_container` while its file renders another
-/// config, restarts once the file is back, and goes down; the admin's run
-/// pins nothing, restarts whatever the file renders, and goes down.
+/// allowed all it sets, comes up for a tenant, is refused a `restart` as
+/// `stale_container` while its file renders another config, restarts once
+/// the file is back, and goes down; the admin's run restarts whatever the
+/// file renders, and goes down.
 #[tokio::test]
 #[ignore]
 #[serial]
@@ -1386,7 +1357,6 @@ async fn helper_judges_compose_capabilities() {
             "logsys logging.driver:syslog capability:logging",
             "logsys oom_score_adj:-500 capability:oom",
             "loosenet network:hlctrl-loose unowned_network",
-            "pinned network_mode:host capability:image_mismatch",
             "ungranted network_mode:host capability:host_network",
             "ungranted privileged capability:privileged",
             "wrongcap cap_add:NET_ADMIN ok",
@@ -1427,7 +1397,6 @@ async fn helper_judges_compose_capabilities() {
             "logsys capability capability:logging",
             "logsys capability capability:oom",
             "loosenet capability unowned_network",
-            "pinned capability capability:image_mismatch",
             "ungranted capability capability:host_network",
             "ungranted capability capability:privileged",
             "wrongcap capability capability:cap_add",
@@ -1448,7 +1417,6 @@ async fn helper_judges_compose_capabilities() {
             "logsys logging.driver:syslog ok",
             "logsys oom_score_adj:-500 ok",
             "loosenet network:hlctrl-loose ok",
-            "pinned network_mode:host ok",
             "ungranted network_mode:host ok",
             "ungranted privileged ok",
             "wrongcap cap_add:NET_ADMIN ok",
@@ -1460,7 +1428,7 @@ async fn helper_judges_compose_capabilities() {
         &client,
         helper::tenant_allowing(
             &["capok"],
-            json!({"services": {"app": {"image": "alpine:3.21", "cap_add": ["NET_ADMIN"]}}}),
+            json!({"services": {"app": {"cap_add": ["NET_ADMIN"]}}}),
         ),
     )
     .await;

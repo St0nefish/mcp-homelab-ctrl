@@ -1889,7 +1889,11 @@ crate::floor::id_enum! {
         ContainerRef => "container_ref",
         /// No rule admits the path.
         NotAllowed => "not_allowed",
-        /// A write-tier socket proxy the tenant's allowance does not admit.
+        /// The docker socket mounted by a read-tier socket proxy, which the
+        /// tenant's allowance (`socket_proxy`) does not admit.
+        SocketProxyNotAllowed => "socket_proxy_not_allowed",
+        /// The docker socket mounted by a write-tier socket proxy, which the
+        /// tenant's allowance (`socket_proxy: write`) does not admit.
         SocketProxyWriteNotAllowed => "socket_proxy_write_not_allowed",
         /// The path cannot be resolved (empty, `~user`).
         InvalidPath => "invalid_path",
@@ -1924,17 +1928,6 @@ crate::floor::id_enum! {
         CapLogging => "capability:logging",
         /// A negative `oom_score_adj` or `oom_kill_disable`, not granted.
         CapOom => "capability:oom",
-        /// The tenant's allowance pins an `image` the service does not run as written,
-        /// or the service builds its image.
-        CapImageMismatch => "capability:image_mismatch",
-        /// The tenant's allowance pins an `image` that is built in the project, or that
-        /// the helper did not pin the run to its registry digest (the render
-        /// does not show the pin, or the name is no image reference).
-        CapImageUnverified => "capability:image_unverified",
-        /// A recognized socket-proxy image built in the project, or that the
-        /// helper did not pin the run to its registry digest: it is no
-        /// vetted proxy.
-        SocketProxyUnverified => "socket_proxy_unverified",
         /// A rendered compose key (or a value of one) the check neither
         /// judges nor knows to be harmless: out of a tenant's scope.
         UnjudgedKey => "unjudged_key",
@@ -2904,6 +2897,10 @@ mod tests {
             ("container_ref", BindRule::Fixed(F::ContainerRef)),
             ("not_allowed", BindRule::Fixed(F::NotAllowed)),
             (
+                "socket_proxy_not_allowed",
+                BindRule::Fixed(F::SocketProxyNotAllowed),
+            ),
+            (
                 "socket_proxy_write_not_allowed",
                 BindRule::Fixed(F::SocketProxyWriteNotAllowed),
             ),
@@ -2930,18 +2927,6 @@ mod tests {
             ("capability:annotations", BindRule::Fixed(F::CapAnnotations)),
             ("capability:logging", BindRule::Fixed(F::CapLogging)),
             ("capability:oom", BindRule::Fixed(F::CapOom)),
-            (
-                "capability:image_mismatch",
-                BindRule::Fixed(F::CapImageMismatch),
-            ),
-            (
-                "capability:image_unverified",
-                BindRule::Fixed(F::CapImageUnverified),
-            ),
-            (
-                "socket_proxy_unverified",
-                BindRule::Fixed(F::SocketProxyUnverified),
-            ),
             ("unjudged_key", BindRule::Fixed(F::UnjudgedKey)),
             ("volume_driver", BindRule::Fixed(F::VolumeDriver)),
             (

@@ -356,10 +356,10 @@ project envinterpout 'services:
 '
 printf 'PROJECT_BASE_PATH=/testpool/hl/apps/db\n' >/testpool/hl/apps/envinterpout/.env
 
-# Bind rules (§10.3): the host-metrics class and vetted socket proxies, judged per
-# caller (a tenant needs an allowance for them, an admin none). Only rendered
-# (compose.config) and refused (compose.run), never started. The suite pulls
-# tecnativa/docker-socket-proxy:latest and tags a local alpine as
+# Bind rules (§10.3): the host-metrics class and socket proxies (any service whose only
+# host mount is the docker socket, whatever its image), judged per caller (a tenant needs
+# an allowance for them, an admin none). Only rendered (compose.config) and refused
+# (compose.run), never started. The suite tags a local alpine as
 # tecnativa/docker-socket-proxy:hlctrl-local before it judges them; hlctrl-absent never
 # exists.
 project bindclass 'services:
@@ -403,19 +403,9 @@ project bindclass 'services:
     volumes:
       - /var/run/docker.sock:/var/run/docker.sock:ro
 '
-# A read-tier proxy the helper pins for a tenant: up pulls the tag and runs the digest
-# (an admin run pins nothing and runs the tag).
-project proxypin 'services:
-  readproxy:
-    image: tecnativa/docker-socket-proxy:latest
-    environment:
-      CONTAINERS: "1"
-    volumes:
-      - /var/run/docker.sock:/var/run/docker.sock:ro
-'
-# A read-tier proxy whose tag exists only as a local tag (the suite tags
-# alpine with it): the registry has no such tag, so a tenant run's helper pull fails and
-# up is refused (an admin run pulls nothing and runs the local tag).
+# A read-tier proxy whose image is a local tag the registry has never served (the
+# suite tags alpine with it): it runs as written, for a tenant holding
+# `socket_proxy: read` and for an admin; the helper pulls and pins nothing.
 project proxylocal 'services:
   localproxy:
     image: tecnativa/docker-socket-proxy:hlctrl-local
@@ -426,9 +416,7 @@ project proxylocal 'services:
 # Compose capabilities (§10.10), judged per caller: a tenant needs an allowance for each,
 # an admin none. capdeny is only rendered and refused (the suite creates the hand-made
 # bridge network hlctrl-loose that loosenet attaches to); capok, whose only service sets
-# one capability, is brought up and down (alpine:3.21, the image a tenant allowance pins:
-# a tenant run pulls it and pins the run to the digest the registry serves; an admin run
-# pins nothing).
+# one capability, is brought up and down.
 project capdeny 'networks:
   hostnet:
     external: true
@@ -454,10 +442,6 @@ services:
     image: alpine:3.21
     command: ["sleep", "600"]
     cap_add: [NET_ADMIN, SYS_ADMIN]
-  pinned:
-    image: alpine:3.20
-    command: ["sleep", "600"]
-    network_mode: host
   ungranted:
     image: alpine:3.21
     command: ["sleep", "600"]

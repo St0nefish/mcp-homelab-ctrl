@@ -6,7 +6,6 @@
 //!   enabled: true
 //!   traefik_project: traefik
 //!   gw_priority_label: com.example.gw-priority
-//!   socket_proxy_images: [wollomatic/socket-proxy]
 //!   nodes:
 //!     charlie:
 //!       pinned_range: 198.51.128.0/17
@@ -167,9 +166,6 @@ pub struct StandardsConfig {
     /// deployment's own key. `None`: no network is read for one, and only
     /// the derived value applies ([`super::gw`]).
     pub gw_priority_label: Option<String>,
-    /// The images (repository, without a tag) that may mount the docker
-    /// socket, as the hardened socket proxy.
-    pub socket_proxy_images: Vec<String>,
     pub nodes: BTreeMap<String, NodeStandards>,
     pub exceptions: Vec<Exception>,
 }
@@ -225,8 +221,11 @@ struct RawSection {
     traefik_project: String,
     #[serde(default)]
     gw_priority_label: Option<String>,
+    /// Removed: no rule names the images that may mount the docker socket
+    /// (CLAUDE.md, "Image Tags: The Owner's Policy"). Read only to refuse it
+    /// by name.
     #[serde(default)]
-    socket_proxy_images: Vec<String>,
+    socket_proxy_images: Option<serde_json::Value>,
     #[serde(default)]
     nodes: BTreeMap<String, RawNode>,
     #[serde(default)]
@@ -349,15 +348,12 @@ impl TryFrom<RawSection> for StandardsConfig {
             .as_deref()
             .map(label_key)
             .transpose()?;
-        let mut socket_proxy_images = Vec::new();
-        for i in raw.socket_proxy_images {
-            if i.is_empty() || i.contains(['@', ' ']) || super::image_repo(&i) != i {
-                return Err(format!(
-                    "{SECTION_KEY}: socket_proxy_images: {i:?} must be an image repository \
-                     with no tag or digest (e.g. wollomatic/socket-proxy)"
-                ));
-            }
-            socket_proxy_images.push(i);
+        if raw.socket_proxy_images.is_some() {
+            return Err(format!(
+                "{SECTION_KEY}: socket_proxy_images was removed: every service that mounts \
+                 the docker socket is held to the socket-proxy hardening \
+                 (standards:socket_proxy), whatever its image; drop the key"
+            ));
         }
         let mut nodes = BTreeMap::new();
         for (node, n) in raw.nodes {
@@ -459,7 +455,6 @@ impl TryFrom<RawSection> for StandardsConfig {
             enabled: raw.enabled,
             traefik_project,
             gw_priority_label,
-            socket_proxy_images,
             nodes,
             exceptions,
         })
@@ -550,7 +545,6 @@ loki:
 standards:
   enabled: true
   traefik_project: traefik
-  socket_proxy_images: [wollomatic/socket-proxy]
   nodes:
     charlie:
       pinned_range: 198.51.128.0/17
@@ -625,8 +619,8 @@ standards:
                 "reason",
             ),
             (
-                "standards: {enabled: true, traefik_project: t, socket_proxy_images: [wollomatic/socket-proxy:1]}\n",
-                "no tag",
+                "standards: {enabled: true, traefik_project: t, socket_proxy_images: [wollomatic/socket-proxy]}\n",
+                "socket_proxy_images was removed",
             ),
         ] {
             let e = StandardsConfig::from_server_yaml(text)

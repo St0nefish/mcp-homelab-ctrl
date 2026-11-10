@@ -302,8 +302,9 @@ impl Render {
 /// The digest a service definition is pinned by (R2): the canonical JSON
 /// ([`crate::proto::digest::canonical_json`]) of the rendered definition with
 /// its `image` replaced by the image's repository
-/// ([`crate::compose::image::repository`]), so a new tag or a digest pin
-/// keeps it and any other change (`command`, `entrypoint`, `user`,
+/// ([`crate::compose::image::repository`]), so a new tag or a digest in the
+/// reference keeps it, and no image content is ever looked at (nothing is
+/// resolved or pulled); any other change (`command`, `entrypoint`, `user`,
 /// `environment`, a mount, ...) does not. `sha256:<hex>`.
 pub fn definition_digest(def: &Json) -> String {
     let mut d = def.clone();
@@ -481,10 +482,6 @@ pub struct Narrowed {
     /// the render holds, an elevated item only while its definition pin
     /// holds.
     pub baseline: Baseline,
-    /// The elevated items of [`Narrowed::baseline`], per service: what the
-    /// definition pin alone admits, and so what the run checks the
-    /// service's image for (it must have come from a registry).
-    pub pinned: BTreeMap<String, BTreeSet<Item>>,
     /// The record holds less than before (or spells an item differently);
     /// it is to be written back.
     pub changed: bool,
@@ -498,7 +495,7 @@ pub struct Narrowed {
 ///   digest is the one recorded and the service builds no image (its pin
 ///   holds), or while `names` says the tenant's allowance names it; in the
 ///   second case it is kept in the record but not in [`Narrowed::baseline`],
-///   so only the allowance (and its image pin) admits it.
+///   so only the allowance admits it.
 /// - A service the render does not hold: kept as recorded when `defined`
 ///   (the services the project defines under every profile) holds it,
 ///   dropped otherwise (a renamed service loses its items).
@@ -512,7 +509,6 @@ pub fn narrow(
     record.project_items = intersect(&old.project_items, &render.project);
     let mut services = BTreeMap::new();
     let mut effective = BTreeMap::new();
-    let mut pinned_items: BTreeMap<String, BTreeSet<Item>> = BTreeMap::new();
     for (s, rec) in &old.services {
         let Some(svc) = render.services.get(s) else {
             if defined.contains(s) {
@@ -530,9 +526,6 @@ pub fn narrow(
             }
             if !up || pinned {
                 usable.insert(i.clone());
-            }
-            if up && pinned {
-                pinned_items.entry(s.clone()).or_default().insert(i.clone());
             }
             kept.insert(i);
         }
@@ -554,7 +547,6 @@ pub fn narrow(
     Narrowed {
         record,
         baseline,
-        pinned: pinned_items,
         changed,
     }
 }

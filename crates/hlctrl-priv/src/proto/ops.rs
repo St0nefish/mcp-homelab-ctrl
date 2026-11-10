@@ -167,12 +167,6 @@ pub struct PolicyGetResult {
     pub peer_uid: u32,
     pub roots: std::collections::BTreeMap<super::types::RootName, crate::policy::schema::RootEntry>,
     pub fs: crate::policy::schema::FsSection,
-    /// The pull budget; omitted when the node sets none.
-    #[serde(
-        default,
-        skip_serializing_if = "crate::policy::schema::ComposeSection::is_empty"
-    )]
-    pub compose: crate::policy::schema::ComposeSection,
 }
 
 impl PolicyGetResult {
@@ -183,7 +177,6 @@ impl PolicyGetResult {
             peer_uid: self.peer_uid,
             roots: self.roots.clone(),
             fs: self.fs.clone(),
-            compose: self.compose.clone(),
             update: None,
             snapshots: None,
             sanoid: None,

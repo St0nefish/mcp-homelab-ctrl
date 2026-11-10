@@ -409,18 +409,16 @@ mod tests {
 
     /// Two rules on `all` never widen each other, through the helper's own
     /// decider: one rule's `secret_mounts` (with its own `binds`) lifts the
-    /// secret checks for its bind only, and its `image` pin binds its items
-    /// only; the other rule's bind and capability are judged on their own.
+    /// secret checks for its bind only; the other rule's bind and capability
+    /// are judged on their own.
     #[test]
     fn two_rules_on_all_never_widen_each_other() {
-        use std::collections::BTreeMap;
-
         use hlctrl_priv::baseline::Baseline;
         use hlctrl_priv::baseline::item::Item;
         use hlctrl_priv::compose::decide::decide;
         use hlctrl_priv::compose::extract::HostPath;
         use hlctrl_priv::compose::hostfs::RealHostFs;
-        use hlctrl_priv::compose::judge::{Class, Findings, ImageFacts, Judged, Origin};
+        use hlctrl_priv::compose::judge::{Class, Findings, Judged, Origin};
         use hlctrl_priv::ops::caller::Caller;
         use hlctrl_priv::path::NormPath;
         use hlctrl_priv::proto::docker_ops::{FixedBindRule as Fixed, HostPathKind};
@@ -430,7 +428,7 @@ mod tests {
         let s = spec(json!({"allow": [
             {"ops": ["compose.up"], "target": project("app"),
              "compose": {"binds": [{"source": "/srv/pool", "mode": "ro"}],
-                         "secret_mounts": true, "image": "backup:1"}},
+                         "secret_mounts": true}},
             {"ops": ["compose.up"], "target": project("app"),
              "compose": {"binds": [{"source": "/srv/other", "mode": "ro"}],
                          "cap_add": ["NET_ADMIN"]}},
@@ -485,16 +483,8 @@ mod tests {
             None,
             Origin::Content,
         );
-        let verdicts = |image: &str| -> Vec<String> {
-            let f = Findings::new(vec![mount("/srv/pool"), mount("/srv/other"), cap.clone()])
-                .with_images(BTreeMap::from([(
-                    "web".to_string(),
-                    ImageFacts {
-                        named: Some(image.into()),
-                        build: false,
-                        qualifies: true,
-                    },
-                )]));
+        let verdicts = || -> Vec<String> {
+            let f = Findings::new(vec![mount("/srv/pool"), mount("/srv/other"), cap.clone()]);
             decide(&f, &caller, &Baseline::empty(), &RealHostFs)
                 .reports
                 .into_iter()
@@ -510,41 +500,30 @@ mod tests {
         // The first rule's `secret_mounts` widens its own bind, not the
         // second rule's; the second rule's capability holds.
         assert_eq!(
-            verdicts("backup:1"),
+            verdicts(),
             [
                 "ok:allowance:binds",
                 "floor:secret_dir",
                 "ok:allowance:cap_add"
             ]
         );
-        // Another image: the first rule admits nothing; the second rule,
-        // unpinned, keeps its capability.
-        assert_eq!(
-            verdicts("other:9"),
-            [
-                "capability:image_mismatch",
-                "floor:secret_dir",
-                "ok:allowance:cap_add"
-            ]
-        );
     }
 
-    /// Two rules naming different images for the same services are two
-    /// entries, each holding its own pin: nothing conflicts and nothing is
-    /// dropped.
+    /// Two rules for the same services are two entries, each applying to
+    /// them whatever image they run.
     #[test]
-    fn two_images_are_two_entries() {
+    fn two_rules_are_two_entries() {
         let s = spec(json!({"allow": [
             {"ops": ["compose.up"], "target": project("app"),
-             "compose": {"image": "nginx", "cap_add": ["NET_ADMIN"]}},
+             "compose": {"cap_add": ["NET_ADMIN"]}},
             {"ops": ["compose.up"], "target": project("app"),
-             "compose": {"image": "httpd", "privileged": true}},
+             "compose": {"privileged": true}},
         ]}));
         assert_eq!(
             resolve(&s, &key("app", None)),
             json!({"entries": [
-                {"fields": {"image": "nginx", "cap_add": ["NET_ADMIN"]}},
-                {"fields": {"image": "httpd", "privileged": true}},
+                {"fields": {"cap_add": ["NET_ADMIN"]}},
+                {"fields": {"privileged": true}},
             ]})
         );
     }

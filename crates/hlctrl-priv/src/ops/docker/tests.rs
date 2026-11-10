@@ -66,11 +66,7 @@ impl crate::ops::project::ProjectResolver for FxResolver {
 const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
-pinned=
-for a in "$@"; do case "$a" in */hlctrl-image-pins.yml) pinned=1; { printf '%s ' "$1"; cat "$a"; } >> "$T/pins.seen" ;; esac; done
 case "$1" in
-pull) if [ -e "$T/fx/pull.sleep" ]; then sleep "$(cat "$T/fx/pull.sleep")"; fi
-  if [ -e "$T/fx/pull.fail" ]; then echo 'Error response from daemon: manifest unknown' >&2; exit 1; fi; cat "$T/fx/pull.out" ;;
 ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
@@ -115,10 +111,9 @@ compose)
   *" config --format json"*)
     if secret; then exit 15; fi
     if [ -e "$T/fx/config.fail" ]; then echo 'invalid compose file' >&2; if [ -e "$T/fx/config_err.out" ]; then cat "$T/fx/config_err.out" >&2; fi; exit 15; fi
-    if [ -n "$pinned" ] && [ -e "$T/fx/config_pinned.json" ]; then cat "$T/fx/config_pinned.json"; exit 0; fi
     case "$*" in *' --profile '*) if [ -e "$T/fx/config_profiles.json" ]; then cat "$T/fx/config_profiles.json"; exit 0; fi ;; esac
     cat "$T/fx/config.json" ;;
-  *" config --hash "*) if [ -n "$pinned" ] && [ -e "$T/fx/hashes_pinned.out" ]; then cat "$T/fx/hashes_pinned.out"; else cat "$T/fx/hashes.out"; fi ;;
+  *" config --hash "*) cat "$T/fx/hashes.out" ;;
   *" config --profiles"*)
     if [ -e "$T/fx/profiles.sleep" ]; then sleep "$(cat "$T/fx/profiles.sleep")"; fi
     if [ -e "$T/fx/profiles.out" ]; then cat "$T/fx/profiles.out"; fi ;;
@@ -260,10 +255,6 @@ impl Fx {
             r#"{"Active":"1","Reclaimable":"0B","Size":"1GB","TotalCount":"2","Type":"Images"}"#
                 .to_string()
                 + "\n",
-        );
-        fx(
-            "pull.out",
-            format!("1: Pulling from x\nDigest: {PULLED}\nStatus: Image is up to date\n"),
         );
         fx("volume_ls.out", String::new());
         fx("volume_inspect.out", String::new());
@@ -2285,63 +2276,6 @@ fn a_label_only_project_under_a_grouping_directory_resolves() {
     );
 }
 
-/// A pinned run's containers carry the helper's own pin override as the last
-/// `config_files` entry; a label-only project (a non-default file name the
-/// probe does not find) still resolves from it, to its real file.
-#[test]
-fn a_label_only_project_resolves_with_the_pin_override_entry() {
-    let Some(fx) = Fx::new() else { return };
-    let r = fx.root.display().to_string();
-    put(&fx, "g/odd/stack.yml", "services: {}\n");
-    std::fs::write(
-        fx.path("fx/ps.out"),
-        format!(
-            r#"{{"id":"{a}","names":"x","state":"running","status":"Up","image":"x","ports":"","project":"odd","service":"x","working_dir":"{r}/apps/g/odd","config_files":"{r}/apps/g/odd/stack.yml,/proc/self/fd/7/{pin}"}}"#,
-            a = id('a'),
-            pin = crate::compose::PIN_FILE
-        ) + "\n",
-    )
-    .unwrap();
-    let res = located(&fx, "odd");
-    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "g/odd"}));
-    assert_eq!(ok(&res)["files"], json!(["stack.yml"]));
-}
-
-/// A multi-file project whose containers were created by pinned runs under
-/// different fds: the labels agree on the real files, which keep their order
-/// (the probe alone would find only the default `compose.yaml`).
-#[test]
-fn a_multi_file_project_with_the_pin_override_entry_keeps_its_files() {
-    let Some(fx) = Fx::new() else { return };
-    let r = fx.root.display().to_string();
-    put(&fx, "multi/compose.yaml", "services: {}\n");
-    put(&fx, "multi/compose.prod.yaml", "services: {}\n");
-    let files = format!("{r}/apps/multi/compose.yaml,{r}/apps/multi/compose.prod.yaml");
-    std::fs::write(
-        fx.path("fx/ps.out"),
-        format!(
-            concat!(
-                r#"{{"id":"{a}","names":"a","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"a","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/12/{pin}"}}"#,
-                "\n",
-                r#"{{"id":"{b}","names":"b","state":"running","status":"Up","image":"x","ports":"","project":"multi","service":"b","working_dir":"{r}/apps/multi","config_files":"{f},/proc/self/fd/9/{pin}"}}"#,
-                "\n"
-            ),
-            a = id('a'),
-            b = id('b'),
-            r = r,
-            f = files,
-            pin = crate::compose::PIN_FILE
-        ),
-    )
-    .unwrap();
-    let res = located(&fx, "multi");
-    assert_eq!(ok(&res)["dir"], json!({"root": "apps", "rel": "multi"}));
-    assert_eq!(
-        ok(&res)["files"],
-        json!(["compose.yaml", "compose.prod.yaml"])
-    );
-}
-
 #[test]
 fn a_label_naming_a_file_outside_the_directory_is_ignored() {
     let Some(fx) = Fx::new() else { return };
@@ -4132,9 +4066,8 @@ fn network_reports(r: &Value) -> Vec<String> {
 /// A tenant's allowance `networks` (`all`, plus the service's own entry: a
 /// union) admits an existing network, waiving what naming it waives
 /// (`unowned_network`, `other_project_network`, `network_driver`); a network
-/// no entry lists is still refused. An `image` pin on a service's entry gates
-/// everything the allowance admits for that service
-/// (`capability:image_mismatch`). The admin is admitted all of them.
+/// no entry lists is still refused. A service's own entry admits its own
+/// list, whatever image the service runs. The admin is admitted all of them.
 #[test]
 fn an_allowance_networks_list_admits_a_network() {
     let Some(fx) = Fx::new() else {
@@ -4184,18 +4117,16 @@ fn an_allowance_networks_list_admits_a_network() {
         &["web"],
         json!({
             "all": {"networks": ["shared", "theirs", "plug", "nowhere"]},
-            "services": {"pinned": {"image": "other:1", "networks": ["extra"]}}
+            "services": {"pinned": {"networks": ["extra"]}}
         }),
     );
     let r = fx.call_as("compose.config", json!({"project": "web"}), &holder);
     let mut want = Vec::new();
-    // `free` is admitted what `all` lists, and so is `pinned`: `all` pins
-    // no image. `pinned`'s own entry pins another image than it runs, so
-    // its own `extra` is `image_mismatch`: each entry's items are bound to
-    // its own pin.
+    // `free` is admitted what `all` lists, and so is `pinned`, which its
+    // own entry also admits `extra`.
     for (svc_listed, svc_extra) in [
         ("allowance:networks", "unowned_network"),
-        ("allowance:networks", "capability:image_mismatch"),
+        ("allowance:networks", "allowance:networks"),
     ] {
         want.extend([
             format!("network:extra {svc_extra}"),
@@ -4624,9 +4555,6 @@ fn a_named_start_refuses_a_stale_dependency() {
     assert_eq!(ok(&r)["exit_code"], 0, "{r}");
 }
 
-/// The digest the fake `docker pull` prints.
-const PULLED: &str = "sha256:0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
-
 /// The verdicts on service `svc` of a `compose.config` report, as
 /// `<path> <rule>`.
 fn verdicts_of(r: &Value, svc: &str) -> Vec<String> {
@@ -4645,482 +4573,78 @@ fn verdicts_of(r: &Value, svc: &str) -> Vec<String> {
         .collect()
 }
 
-/// What the fake render prints for a run with the pin override: `services`
-/// with each service's `image` as given.
-fn set_pinned_config(fx: &Fx, services: Value) {
-    std::fs::write(
-        fx.path("fx/config_pinned.json"),
-        json!({"name": "web", "services": services}).to_string(),
-    )
-    .unwrap();
+/// Whether any child the fake saw pulled an image itself or named a
+/// compose file beyond the project's own.
+fn pulled_or_overrode(fx: &Fx) -> bool {
+    fx.runs()
+        .iter()
+        .any(|r| r.argv[0] == "pull" || r.argv.iter().any(|a| a.starts_with("/proc/self/fd/")))
 }
 
-/// The pin overrides the fake saw, as `<subcommand> <override>` per use.
-fn pins_seen(fx: &Fx) -> String {
-    std::fs::read_to_string(fx.path("pins.seen")).unwrap_or_default()
-}
-
-/// A tenant's socket proxy is vetted as the image the helper pins (an admin's
-/// run pins nothing, and its proxy is judged like any socket mount): a report
-/// judges it as the run will pin it and pulls nothing; `up` pulls the tag,
-/// pins the service to the digest the registry served through a helper-owned override
-/// passed after the project's files, judges the config rendered with it and
-/// runs with it. A render that does not show the pin, a failed pull and a
-/// pull with no digest all refuse, and nothing runs. A proxy whose
-/// repository the project builds is `socket_proxy_unverified`.
+/// A socket proxy is judged by its definition, whatever image it runs: for
+/// a tenant its docker socket is the `socket_proxy` item, refused without
+/// the allowance (`socket_proxy_not_allowed`) and admitted with it; for an
+/// admin it is admitted. No run pulls an image of its own accord, and every
+/// run names the project's own files only.
 #[test]
-fn a_socket_proxy_is_vetted_as_the_digest_the_helper_pins() {
+fn a_socket_proxy_of_any_image_is_a_contained_item() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
-    let web = web_tenant();
-    let tag = "tecnativa/docker-socket-proxy:0.3";
-    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
     let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
                       "target": "/var/run/docker.sock", "read_only": true});
-    fx.set_config(
-        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
-            .to_string(),
+    let granted = tenant_allowance(
+        &["web"],
+        json!({"services": {"proxy": {"socket_proxy": "read"}}}),
     );
-
-    // The report: judged as pinned, nothing pulled.
-    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
-    assert_eq!(
-        verdicts_of(&r, "proxy"),
-        ["/var/run/docker.sock socket_proxy:read"]
-    );
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
-
-    // `up` whose render shows the pin: pulled, judged, run with the override.
-    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
-    fx.clear_log();
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
-    let runs = fx.runs();
-    let pull = runs
-        .iter()
-        .position(|r| r.argv[0] == "pull")
-        .expect("pulled");
-    assert_eq!(runs[pull].argv, strs(&["pull", "--", tag]));
-    let up = runs
-        .iter()
-        .position(|r| r.argv.contains(&"up".to_string()))
-        .expect("up ran");
-    assert!(pull < up);
-    let argv = &runs[up].argv;
-    let base = argv.iter().position(|a| a == "compose.yml").unwrap();
-    let over = argv
-        .iter()
-        .position(|a| a.ends_with("/hlctrl-image-pins.yml"))
-        .expect("up ran with the override");
-    assert!(base < over && argv[over - 1] == "-f", "{argv:?}");
-    let seen = pins_seen(&fx);
-    let want: Value = json!({"services": {"proxy": {"image": pinned}}});
-    for line in seen.lines() {
-        let (_, body) = line.split_once(' ').unwrap();
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), want, "{seen}");
-    }
-    assert!(
-        seen.lines().count() >= 2,
-        "rendered and run with it: {seen}"
-    );
-    // The override's directory is gone after the run.
-    let leftover: Vec<_> = std::fs::read_dir(fx._locks.path())
-        .unwrap()
-        .filter_map(|e| e.ok())
-        .filter(|e| e.file_name().to_string_lossy().starts_with("compose-"))
-        .collect();
-    assert!(leftover.is_empty(), "{leftover:?}");
-
-    // A render that does not show the pin: the proxy is not vetted.
-    set_pinned_config(&fx, json!({"proxy": {"image": tag, "volumes": [sock]}}));
-    fx.clear_log();
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
-    let rules: Vec<&str> = r["error"]["data"]["violations"]
-        .as_array()
-        .unwrap()
-        .iter()
-        .map(|v| v["rule"].as_str().unwrap())
-        .collect();
-    assert!(rules.contains(&"socket_proxy_unverified"), "{rules:?}");
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-
-    // A failed pull, or one that prints no digest, refuses before compose runs.
-    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
-    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
-    fx.clear_log();
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(err_kind(&r), "command_failed", "{r}");
-    assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
-    assert_eq!(r["error"]["data"]["image"], tag, "{r}");
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-    std::fs::remove_file(fx.path("fx/pull.fail")).unwrap();
-    std::fs::write(fx.path("fx/pull.out"), "Status: Image is up to date\n").unwrap();
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(r["error"]["data"]["reason"], "image_pull_digest", "{r}");
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-
-    // A build of the proxy's repository in the project: never vetted.
-    fx.set_config(
-        json!({"name": "web", "services": {
-            "proxy": {"image": tag, "volumes": [sock]},
-            "b": {"image": "x:1", "build": {"context": ".",
-                  "tags": ["tecnativa/docker-socket-proxy:dev"]}}}})
-        .to_string(),
-    );
-    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
-    assert_eq!(
-        verdicts_of(&r, "proxy"),
-        [
-            "/var/run/docker.sock not_allowed".to_string(),
-            format!("image:{tag} socket_proxy_unverified"),
-        ]
-    );
-
-    // An admin pins nothing: the proxy's socket is admitted as the admin's
-    // own, `up` pulls nothing and runs with no override.
-    fx.set_config(
-        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
-            .to_string(),
-    );
-    let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
-    assert_eq!(verdicts_of(&r, "proxy"), ["/var/run/docker.sock admin"]);
-    fx.clear_log();
-    let _ = std::fs::remove_file(fx.path("pins.seen"));
-    let r = fx.call_as(
-        "compose.run",
-        json!({"project": "web", "verb": "up"}),
-        &admin(),
-    );
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
-    assert!(pins_seen(&fx).is_empty());
-}
-
-/// A tenant's `start` and `restart` judge, and compare container hashes, with
-/// the pin override; `compose.oneshot` pulls before its `run --pull never` and
-/// runs with the override.
-#[test]
-fn start_and_oneshot_run_with_the_pin_override() {
-    let Some(fx) = Fx::new() else { return };
-    if !fx.locks_ok {
-        return;
-    }
-    let web = web_tenant();
-    let tag = "tecnativa/docker-socket-proxy:0.3";
-    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
-    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
-                      "target": "/var/run/docker.sock", "read_only": true});
-    fx.set_config(
-        json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
-            .to_string(),
-    );
-    set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
-    let r = fx.call_as(
-        "compose.run",
-        json!({"project": "web", "verb": "start"}),
-        &web,
-    );
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
-    let seen = pins_seen(&fx);
-    let hashed = fx
-        .runs()
-        .into_iter()
-        .find(|r| r.argv.contains(&"--hash".to_string()))
-        .expect("hashes compared");
-    assert!(
-        hashed
-            .argv
-            .iter()
-            .any(|a| a.ends_with("/hlctrl-image-pins.yml")),
-        "{hashed:?}"
-    );
-    assert!(seen.lines().count() >= 3, "render, hash and start: {seen}");
-
-    fx.clear_log();
-    // The proxy mounts the docker socket: a privileged container, so the
-    // tenant needs `exec_privileged` to run in it.
-    let r = fx.call_as(
-        "compose.oneshot",
-        json!({"project": "web", "service": "proxy", "argv": ["true"]}),
-        &tenant(&["web"], true),
-    );
-    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
-    let runs = fx.runs();
-    let pull = runs
-        .iter()
-        .position(|r| r.argv[0] == "pull")
-        .expect("pulled");
-    let run = runs
-        .iter()
-        .position(|r| r.argv.contains(&"--rm".to_string()))
-        .expect("the one-shot ran");
-    assert!(pull < run);
-    let argv = &runs[run].argv;
-    assert!(
-        argv.iter().any(|a| a.ends_with("/hlctrl-image-pins.yml")),
-        "{argv:?}"
-    );
-    assert!(
-        argv.windows(2).any(|w| w == ["--pull", "never"]),
-        "{argv:?}"
-    );
-}
-
-/// A tenant's run pulls only the candidates of the services it starts: `restart` the
-/// named ones, a one-shot the named service (both run `--no-deps`), `up` and
-/// `start` also what those depend on, and a run naming none every one. A candidate of a service it does not start is
-/// judged with its predicted pin, so its mount is not refused.
-#[test]
-fn a_run_pulls_only_the_images_of_the_services_it_starts() {
-    let Some(fx) = Fx::new() else { return };
-    if !fx.locks_ok {
-        return;
-    }
-    let web = web_tenant();
-    let tag = "tecnativa/docker-socket-proxy:0.3";
-    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
-                      "target": "/var/run/docker.sock", "read_only": true});
-    fx.set_config(
-        json!({"name": "web", "services": {
-            "web": {"image": "nginx"},
-            "app": {"image": "nginx", "depends_on": {"proxy": {"condition": "service_started"}}},
-            "proxy": {"image": tag, "volumes": [sock]}
-        }})
-        .to_string(),
-    );
-    std::fs::write(fx.path("fx/services.out"), "web\napp\nproxy\n").unwrap();
-    // Every pull fails: a run that pulls is refused, one that does not runs.
-    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
-    let pulled = |fx: &Fx| fx.runs().iter().any(|r| r.argv[0] == "pull");
-    for (verb, services) in [("restart", json!(["web"])), ("up", json!(["web"]))] {
-        fx.clear_log();
-        let r = fx.call_as(
-            "compose.run",
-            json!({"project": "web", "verb": verb, "services": services}),
-            &web,
-        );
-        assert_eq!(ok(&r)["exit_code"], 0, "{verb}: {r}");
-        assert!(!pulled(&fx), "{verb}");
-        assert!(pins_seen(&fx).is_empty(), "{verb}: no override");
-    }
-    fx.clear_log();
-    let r = fx.call_as(
-        "compose.oneshot",
-        json!({"project": "web", "service": "web", "argv": ["true"]}),
-        &web,
-    );
-    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
-    assert!(!pulled(&fx));
-    for p in [
-        json!({"verb": "restart", "services": ["proxy"]}),
-        json!({"verb": "start", "services": ["app"]}),
-        json!({"verb": "up", "services": ["app"]}),
-        json!({"verb": "restart"}),
-        json!({"verb": "start"}),
-    ] {
-        fx.clear_log();
-        let mut params = p.clone();
-        params["project"] = json!("web");
-        let r = fx.call_as("compose.run", params.clone(), &web);
-        assert_eq!(
-            r["error"]["data"]["reason"], "image_pull_failed",
-            "{p}: {r}"
-        );
-        assert!(pulled(&fx), "{p}");
-        // An admin's run pins nothing, so it pulls nothing.
-        fx.clear_log();
-        let r = fx.call_as("compose.run", params, &admin());
-        assert_eq!(ok(&r)["exit_code"], 0, "{p}: {r}");
-        assert!(!pulled(&fx), "{p}: admin");
-    }
-    // A one-shot runs `--no-deps`: `app`'s own image is pinned by nothing, and
-    // `proxy`, which it depends on but does not start, is not pulled.
-    fx.clear_log();
-    let r = fx.call_as(
-        "compose.oneshot",
-        json!({"project": "web", "service": "app", "argv": ["true"]}),
-        &web,
-    );
-    assert_eq!(ok(&r)["exit_code"], 4, "{r}");
-    assert!(!pulled(&fx));
-    // The one-shot of the proxy itself pulls (and is refused with the pull).
-    fx.clear_log();
-    let r = fx.call_as(
-        "compose.oneshot",
-        json!({"project": "web", "service": "proxy", "argv": ["true"]}),
-        &web,
-    );
-    assert_eq!(r["error"]["data"]["reason"], "image_pull_failed", "{r}");
-    assert!(pulled(&fx));
-}
-
-/// All the pulls of one run share one budget: two pulls that each fit it
-/// alone but not together are refused at the budget (`limit_exceeded`,
-/// `image_pull_budget_ms`, naming the image whose pull was killed), and a budget already spent
-/// starts no pull.
-#[test]
-fn the_pulls_of_one_run_share_one_budget() {
-    let Some(fx) = Fx::new() else { return };
-    let refs =
-        |names: &[&str]| -> std::collections::BTreeMap<String, crate::proto::docker_ops::ImageRef> {
-            names
-                .iter()
-                .enumerate()
-                .map(|(i, n)| {
-                    (
-                        format!("s{i}"),
-                        crate::proto::docker_ops::ImageRef::parse(n).unwrap(),
-                    )
-                })
-                .collect()
-        };
-    let two = refs(&[
+    let digest = format!("localhost:5000/proxy@sha256:{}", "e".repeat(64));
+    for image in [
         "tecnativa/docker-socket-proxy:0.3",
-        "ghcr.io/example/relay:1",
-    ]);
-    let budget = Duration::from_millis(3000);
-    // Each pull fits the budget on its own, by a wide margin (0.2 s against
-    // 3 s) so a loaded runner cannot push one over it.
-    std::fs::write(fx.path("fx/pull.sleep"), "0.2").unwrap();
-    for (svc, r) in &two {
-        let one = std::collections::BTreeMap::from([(svc.clone(), r.clone())]);
-        crate::compose::pull_pins(&fx.rt, &one, budget).expect("one pull fits");
-    }
-    // Each pull takes 2 s: it still fits the budget alone (1 s of slack),
-    // two of them do not (the second is cut off at the budget, 1 s before it
-    // would have finished). Were the budget per pull, both would complete.
-    std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
-    fx.clear_log();
-    let e = crate::compose::pull_pins(&fx.rt, &two, budget).expect_err("two pulls do not");
-    assert_eq!(
-        e.kind,
-        crate::proto::error::ErrorKind::LimitExceeded,
-        "{e:?}"
-    );
-    let data = serde_json::to_value(&e).unwrap()["data"].clone();
-    assert_eq!(data["limit"], crate::compose::PULL_BUDGET_LIMIT, "{data}");
-    assert_eq!(data["max"], 3000, "{data}");
-    assert_eq!(data["image"], "ghcr.io/example/relay:1", "{data}");
-    assert_eq!(fx.runs().iter().filter(|r| r.argv[0] == "pull").count(), 2);
-
-    fx.clear_log();
-    let e = crate::compose::pull_pins(&fx.rt, &two, Duration::ZERO).expect_err("no budget");
-    assert_eq!(e.kind, crate::proto::error::ErrorKind::LimitExceeded);
-    assert!(fx.runs().is_empty(), "no pull started");
-}
-
-/// The budget of a tenant's run's pulls is the policy's `compose.pull_budget_secs`
-/// (15 minutes when absent): a run whose pull outlasts a 1 s budget is refused
-/// `limit_exceeded` at 1000 ms, before compose runs, and the same pull
-/// completes under the default.
-#[test]
-fn the_pull_budget_of_a_run_is_the_policys() {
-    let tag = "tecnativa/docker-socket-proxy:0.3";
-    let pinned = format!("tecnativa/docker-socket-proxy@{PULLED}");
-    let sock = json!({"type": "bind", "source": "/var/run/docker.sock",
-                      "target": "/var/run/docker.sock", "read_only": true});
-    let up = |policy: &str| -> Option<(Fx, Value)> {
-        let fx = Fx::with_policy(policy)?;
-        if !fx.locks_ok {
-            return None;
-        }
+        "someone/proxy",
+        digest.as_str(),
+    ] {
         fx.set_config(
-            json!({"name": "web", "services": {"proxy": {"image": tag, "volumes": [sock]}}})
+            json!({"name": "web", "services": {"proxy": {"image": image, "volumes": [sock]}}})
                 .to_string(),
         );
-        set_pinned_config(&fx, json!({"proxy": {"image": pinned, "volumes": [sock]}}));
-        std::fs::write(fx.path("fx/pull.sleep"), "2").unwrap();
+        fx.clear_log();
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &web_tenant());
+        assert_eq!(
+            verdicts_of(&r, "proxy"),
+            ["/var/run/docker.sock socket_proxy_not_allowed"],
+            "{image}"
+        );
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &granted);
+        assert_eq!(
+            verdicts_of(&r, "proxy"),
+            ["/var/run/docker.sock allowance:socket_proxy"],
+            "{image}"
+        );
+        let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
+        assert_eq!(
+            verdicts_of(&r, "proxy"),
+            ["/var/run/docker.sock admin"],
+            "{image}"
+        );
         let r = fx.call_as(
             "compose.run",
             json!({"project": "web", "verb": "up"}),
             &web_tenant(),
         );
-        Some((fx, r))
-    };
-    let Some((fx, r)) = up("compose:\n  pull_budget_secs: 1\n") else {
-        return;
-    };
-    assert_eq!(err_kind(&r), "limit_exceeded", "{r}");
-    assert_eq!(
-        r["error"]["data"]["limit"],
-        crate::compose::PULL_BUDGET_LIMIT,
-        "{r}"
-    );
-    assert_eq!(r["error"]["data"]["max"], 1000, "{r}");
-    assert_eq!(r["error"]["data"]["image"], tag, "{r}");
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-
-    let Some((_, r)) = up("") else { return };
-    assert_eq!(ok(&r)["exit_code"], 0, "default budget: {r}");
-}
-
-/// An allowance's pinned image is judged as the helper pins it: admitted
-/// when the render shows the pin of the named image (the report predicts it),
-/// `capability:image_unverified` when it does not. An admin has no pin: it is
-/// admitted `network_mode: host` as the admin, and pulls nothing.
-#[test]
-fn an_allowance_pin_is_judged_as_the_digest_the_helper_pins() {
-    let Some(fx) = Fx::new() else {
-        return;
-    };
-    if !fx.locks_ok {
-        return;
+        assert_eq!(err_kind(&r), "bind_denied", "{image}: {r}");
+        assert_eq!(
+            r["error"]["data"]["violations"][0]["rule"], "socket_proxy_not_allowed",
+            "{r}"
+        );
+        for role in [&granted, &admin()] {
+            for verb in ["up", "start", "restart"] {
+                let r = fx.call_as("compose.run", json!({"project": "web", "verb": verb}), role);
+                assert_eq!(ok(&r)["exit_code"], 0, "{image} {verb}: {r}");
+            }
+        }
+        assert!(!pulled_or_overrode(&fx), "{image}: {:?}", fx.runs());
     }
-    let web = tenant_allowance(
-        &["web"],
-        json!({"services": {"web": {"image": "ghcr.io/example/relay:1", "host_network": true}}}),
-    );
-    let pin = "ghcr.io/example/relay:1";
-    let pinned = format!("ghcr.io/example/relay@{PULLED}");
-    fx.set_config(
-        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
-            .to_string(),
-    );
-    let r = fx.call_as("compose.config", json!({"project": "web"}), &web);
-    let v = verdicts_of(&r, "web");
-    assert!(
-        v.contains(&"network_mode:host allowance:host_network".to_string()),
-        "{v:?}"
-    );
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
-
-    set_pinned_config(
-        &fx,
-        json!({"web": {"image": pinned, "network_mode": "host"}}),
-    );
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
-    assert!(pins_seen(&fx).contains(&pinned));
-
-    set_pinned_config(&fx, json!({"web": {"image": pin, "network_mode": "host"}}));
-    let r = fx.call_as("compose.run", json!({"project": "web", "verb": "up"}), &web);
-    assert_eq!(err_kind(&r), "bind_denied", "{r}");
-    assert_eq!(
-        r["error"]["data"]["violations"][0]["rule"], "capability:image_unverified",
-        "{r}"
-    );
-
-    // The admin is admitted the host network with no pin and pulls nothing.
-    fx.set_config(
-        json!({"name": "web", "services": {"web": {"image": pin, "network_mode": "host"}}})
-            .to_string(),
-    );
-    fx.clear_log();
-    let r = fx.call_as("compose.config", json!({"project": "web"}), &admin());
-    assert!(
-        verdicts_of(&r, "web").contains(&"network_mode:host admin".to_string()),
-        "{r}"
-    );
-    let r = fx.call_as(
-        "compose.run",
-        json!({"project": "web", "verb": "up"}),
-        &admin(),
-    );
-    assert_eq!(ok(&r)["exit_code"], 0, "{r}");
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"));
 }
 
 /// The pre-check follows `include` and `extends` through the server, and
@@ -5442,21 +4966,9 @@ fn web_config(root: &str, extra: Value) -> String {
     v.to_string()
 }
 
-/// [`web_config`] as the project's config, and as its render with the pin
-/// override: `web`'s image pinned to the digest the fake pull serves, as a
-/// tenant run that pulls the image of an elevated baseline service renders
-/// it (R2).
+/// [`web_config`] as the project's config.
 fn set_web_config(fx: &Fx, root: &str, extra: Value) {
-    let cfg = web_config(root, extra);
-    let mut pinned: Value = serde_json::from_str(&cfg).unwrap();
-    let image = pinned["services"]["web"]["image"]
-        .as_str()
-        .unwrap()
-        .to_string();
-    let repo = image.split(':').next().unwrap();
-    pinned["services"]["web"]["image"] = json!(format!("{repo}@{PULLED}"));
-    std::fs::write(fx.path("fx/config_pinned.json"), pinned.to_string()).unwrap();
-    fx.set_config(cfg);
+    fx.set_config(web_config(root, extra));
 }
 
 /// An admin `up` records the project's out-of-scope items before the verb
@@ -5616,23 +5128,29 @@ fn a_built_service_keeps_no_privileged_baseline_item() {
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
 }
 
-/// T2: a tenant keeps the admin's privileged service only while its image
-/// came from a registry: a pulled image docker reports no `RepoDigests` for
-/// (as one built or tagged on the node has) is refused
-/// `capability:image_unverified`. A report, which pulls nothing, judges the
-/// image as the run will pin it; a build, which starts nothing, is not
-/// refused for it.
+/// A tenant keeps the admin's privileged service whatever image content
+/// its tag names: the image is never inspected, pulled or compared to a
+/// digest. A new image under the same tag upstream (another image id, no
+/// `RepoDigests`, as a local build or a re-tag shows), another tag, or a
+/// digest reference all keep the item; the run names the project's files
+/// only.
 #[test]
-fn a_baseline_elevated_service_runs_only_a_registry_image() {
+fn a_baseline_elevated_service_keeps_its_items_whatever_the_image_content() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
     }
     let r = fx.root.display().to_string();
-    set_web_config(&fx, &r, json!({"privileged": true}));
+    set_web_config(
+        &fx,
+        &r,
+        json!({"privileged": true, "image": "nginx:latest"}),
+    );
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    fx.clear_log();
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
 
+    // The tag now names other content.
     std::fs::write(
         fx.path("fx/image.out"),
         r#"{"id":"sha256:ef","repo_digests":[],"os":"linux","arch":"amd64","variant":null}"#
@@ -5640,106 +5158,30 @@ fn a_baseline_elevated_service_runs_only_a_registry_image() {
             + "\n",
     )
     .unwrap();
-    let res = fx.up_as(&web_tenant());
-    assert_eq!(err_kind(&res), "bind_denied", "{res}");
-    let v = &res["error"]["data"]["violations"][0];
-    assert_eq!(v["rule"], "capability:image_unverified", "{res}");
-    assert_eq!(v["path"], format!("image:nginx@{PULLED}"));
-    assert_eq!(v["item"], json!({"kind": "privileged"}));
-    let rep = fx.report_as(&web_tenant(), json!({}));
-    assert_eq!(
-        report_item(&rep, Some("web"), "privileged")["status"],
-        "in_baseline",
-        "{rep}"
-    );
-    let res = fx.call_as("compose.build", json!({"project": "web"}), &web_tenant());
-    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
-    // The admin is not held to it.
-    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
-}
-
-/// T2: a tenant run that keeps an elevated item on the definition pin
-/// pulls the service's image and runs it pinned to the digest the registry
-/// served, through the helper's override, whatever local image has the
-/// name. A render that does not show the pin refuses
-/// `capability:image_unverified`; a failed pull refuses the run before
-/// compose runs, with its structured reason. An admin's run pulls nothing.
-#[test]
-fn a_baseline_elevated_service_runs_pinned_to_a_pulled_digest() {
-    let Some(fx) = Fx::new() else { return };
-    if !fx.locks_ok {
-        return;
+    for image in [
+        "nginx:latest".to_string(),
+        "nginx:1.27".to_string(),
+        format!("nginx@sha256:{}", "a".repeat(64)),
+    ] {
+        set_web_config(&fx, &r, json!({"privileged": true, "image": image}));
+        fx.clear_log();
+        let res = fx.up_as(&web_tenant());
+        assert_eq!(ok(&res)["exit_code"], 0, "{image}: {res}");
+        let runs = fx.runs();
+        assert!(
+            !runs
+                .iter()
+                .any(|r| r.argv[0] == "image" || r.argv[0] == "pull"),
+            "{image}: the run never inspects or pulls the image: {runs:?}"
+        );
+        assert!(!pulled_or_overrode(&fx), "{image}: {runs:?}");
+        let rep = fx.report_as(&web_tenant(), json!({}));
+        assert_eq!(
+            report_item(&rep, Some("web"), "privileged")["status"],
+            "in_baseline",
+            "{image}: {rep}"
+        );
     }
-    let r = fx.root.display().to_string();
-    set_web_config(
-        &fx,
-        &r,
-        json!({"privileged": true, "image": "nginx:latest"}),
-    );
-    fx.clear_log();
-    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
-    assert!(!fx.runs().iter().any(|r| r.argv[0] == "pull"), "admin");
-    assert!(pins_seen(&fx).is_empty(), "admin");
-
-    fx.clear_log();
-    let res = fx.up_as(&web_tenant());
-    assert_eq!(ok(&res)["exit_code"], 0, "{res}");
-    let runs = fx.runs();
-    let pull = runs
-        .iter()
-        .position(|r| r.argv[0] == "pull")
-        .expect("pulled");
-    assert_eq!(runs[pull].argv, strs(&["pull", "--", "nginx:latest"]));
-    let up = runs
-        .iter()
-        .position(|r| r.argv.contains(&"up".to_string()))
-        .expect("up ran");
-    assert!(pull < up);
-    assert!(
-        runs[up]
-            .argv
-            .iter()
-            .any(|a| a.ends_with("/hlctrl-image-pins.yml")),
-        "up ran with the override: {:?}",
-        runs[up].argv
-    );
-    let want = json!({"services": {"web": {"image": format!("nginx@{PULLED}")}}});
-    let seen = pins_seen(&fx);
-    assert!(
-        seen.lines().count() >= 2,
-        "rendered and run with it: {seen}"
-    );
-    for line in seen.lines() {
-        let (_, body) = line.split_once(' ').unwrap();
-        assert_eq!(serde_json::from_str::<Value>(body).unwrap(), want, "{seen}");
-    }
-
-    // A render that does not show the pin: the image is not vouched for.
-    std::fs::remove_file(fx.path("fx/config_pinned.json")).unwrap();
-    fx.clear_log();
-    let res = fx.up_as(&web_tenant());
-    assert_eq!(err_kind(&res), "bind_denied", "{res}");
-    assert_eq!(
-        res["error"]["data"]["violations"][0]["rule"], "capability:image_unverified",
-        "{res}"
-    );
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-
-    // A failed pull refuses before compose runs.
-    set_web_config(
-        &fx,
-        &r,
-        json!({"privileged": true, "image": "nginx:latest"}),
-    );
-    std::fs::write(fx.path("fx/pull.fail"), "").unwrap();
-    fx.clear_log();
-    let res = fx.up_as(&web_tenant());
-    assert_eq!(err_kind(&res), "command_failed", "{res}");
-    assert_eq!(res["error"]["data"]["reason"], "image_pull_failed", "{res}");
-    assert_eq!(res["error"]["data"]["image"], "nginx:latest", "{res}");
-    assert!(!fx.runs().iter().any(|r| r.argv.contains(&"up".to_string())));
-    // The admin is not held to it.
-    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
 }
 
 /// T4: a writable mount over the project's own compose files is never
@@ -7042,10 +6484,10 @@ fn network_remove_reports_endpoints_docker_found() {
 // compose.drift
 // ---------------------------------------------------------------------------
 
-/// Each container against the current render: current by the unpinned
-/// hash, current by the hash of the render pinned to its own digest,
-/// stale, or of a service the render no longer has; a rendered service
-/// without a container is listed. Nothing runs but reads.
+/// Each container against the current render: current by its hash
+/// (whatever image reference it was created from), stale, or of a service
+/// the render no longer has; a rendered service without a container is
+/// listed. Nothing runs but reads.
 #[test]
 fn compose_drift_classifies_each_container() {
     let Some(fx) = Fx::new() else { return };
@@ -7053,11 +6495,6 @@ fn compose_drift_classifies_each_container() {
         return;
     }
     std::fs::write(fx.path("fx/hashes.out"), "web 1111\napi 2222\ndb 3333\n").unwrap();
-    std::fs::write(
-        fx.path("fx/hashes_pinned.out"),
-        "web 1111\napi 9999\ndb 3333\n",
-    )
-    .unwrap();
     let digest = format!("nginx@sha256:{}", "e".repeat(64));
     let row = |names: &str, svc: &str, image: &str, hash: &str, oneoff: &str| {
         format!(
@@ -7067,7 +6504,8 @@ fn compose_drift_classifies_each_container() {
     std::fs::write(
         fx.path("fx/hash_ps.out"),
         row("web-web-1", "web", "nginx", "1111", "False")
-            + &row("web-api-1", "api", &digest, "9999", "False")
+            + &row("web-api-1", "api", &digest, "2222", "False")
+            + &row("web-api-2", "api", &digest, "9999", "False")
             + &row("web-old-1", "old", "nginx", "4444", "False")
             + &row("web-web-2", "web", "nginx", "0000", "False")
             + &row("web-web-run-1", "web", "nginx", "zzzz", "True"),
@@ -7080,6 +6518,7 @@ fn compose_drift_classifies_each_container() {
             "containers": [
                 {"service": "web", "container": "web-web-1", "status": "current"},
                 {"service": "api", "container": "web-api-1", "status": "current"},
+                {"service": "api", "container": "web-api-2", "status": "stale"},
                 {"service": "old", "container": "web-old-1", "status": "orphan_service"},
                 {"service": "web", "container": "web-web-2", "status": "stale"},
             ],
@@ -7087,9 +6526,7 @@ fn compose_drift_classifies_each_container() {
         }),
         "{r}"
     );
-    // The pinned render names the container's own digest reference.
-    let pins = std::fs::read_to_string(fx.path("pins.seen")).unwrap();
-    assert!(pins.contains(&digest), "{pins}");
+    assert!(!pulled_or_overrode(&fx));
     // Only reads ran: config, ps.
     for run in fx.runs() {
         let verb = run
