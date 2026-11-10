@@ -62,7 +62,7 @@ use tokio::sync::{Mutex, MutexGuard, RwLock, RwLockWriteGuard};
 use crate::compose_baseline;
 use crate::config::Config;
 use crate::discovery;
-use crate::error::{HlError, Result, envelope};
+use crate::error::{HlError, Result, envelope, error_chain};
 use crate::files::redact::{self, REDACTION_TOKEN, RedactSpec};
 use crate::git::{GitRepo, StagedChange, ToolArea};
 use crate::inventory::Inventory;
@@ -182,7 +182,7 @@ impl History {
 
     fn pending(e: &HistoryError) -> Self {
         History::Pending {
-            reason: truncate(&e.to_string(), PENDING_REASON_MAX_CHARS),
+            reason: truncate(&error_chain(e), PENDING_REASON_MAX_CHARS),
             kind: e.kind(),
         }
     }
@@ -738,7 +738,7 @@ pub async fn record(
             tracing::warn!(
                 node = node.node,
                 project = project.as_str(),
-                error = %e,
+                error = %error_chain(&e),
                 kind = %e.kind(),
                 "baseline history: the change is not in git yet (a reconcile commits it)"
             );
@@ -817,7 +817,7 @@ pub struct ReconcileEnv<'a> {
 
 fn skipped(e: &HistoryError) -> NodeOutcome {
     NodeOutcome::Skipped {
-        reason: truncate(&e.to_string(), PENDING_REASON_MAX_CHARS),
+        reason: truncate(&error_chain(e), PENDING_REASON_MAX_CHARS),
         kind: e.kind(),
     }
 }
@@ -846,14 +846,14 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
         Ok(roots) => roots,
         Err(e) => {
             let e = HistoryError::Read(e);
-            tracing::warn!(node = name, error = %e, "baseline history: node skipped");
+            tracing::warn!(node = name, error = %error_chain(&e), "baseline history: node skipped");
             return skipped(&e);
         }
     };
     let held = match env.store.held_projects(name).await {
         Ok(h) => h,
         Err(e) => {
-            tracing::warn!(node = name, error = %e, "baseline history: node skipped");
+            tracing::warn!(node = name, error = %error_chain(&e), "baseline history: node skipped");
             return skipped(&e);
         }
     };
@@ -886,7 +886,7 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
                     tracing::warn!(
                         node = name,
                         project = %project,
-                        error = %e,
+                        error = %error_chain(&e),
                         "baseline history: project not committed"
                     );
                     History::pending(&e)
