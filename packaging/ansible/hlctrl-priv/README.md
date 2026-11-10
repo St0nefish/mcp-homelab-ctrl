@@ -105,7 +105,7 @@ when the installed drop-in does not name one.
   roles:
     - role: hlctrl-priv
       vars:
-        hlctrl_priv_version: "0.3.0"
+        hlctrl_priv_version: "X.Y.Z"
         hlctrl_priv_sha256: "{{ vault_hlctrl_priv_sha256 }}"
         hlctrl_priv_public_key: "REPLACE-WITH-44-CHARACTERS-OF-BASE64="
         hlctrl_priv_uid: 990

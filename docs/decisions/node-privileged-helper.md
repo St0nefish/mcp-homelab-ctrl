@@ -614,7 +614,8 @@ context, source }`, §12.2). It never re-stringifies it.
  "op_digests":{"meta.hello":{"params":"<hex>","result":"<hex>"},"...":{}}}
 ```
 
-- The protocol is one integer, currently `5` (`PROTOCOL` in `hlctrl_priv::proto::version`).
+- The protocol is one integer (`PROTOCOL` in `hlctrl_priv::proto::version`; the code and the
+  generated `crates/hlctrl-priv/proto-schema.json` carry the current value).
   Adding an op or an optional param does not bump it. A breaking change to framing or to an
   existing op's shape does. A helper advertises only its own protocol (`min` = `max` =
   `PROTOCOL`), so a client and a helper built on either side of a bump warn about each other.
@@ -718,7 +719,7 @@ context, source }`, §12.2). It never re-stringifies it.
   ahead of the server's version, or whose version is not a strict `X.Y.Z`, is left alone. A
   node whose policy has no `update` section (`unavailable`, feature `update`, reason
   `not_configured`) has not opted in: its step is `skipped`, not failed, so the startup
-  report stays `ok`. A helper that does not serve `helper.update` (every helper before 0.3.24;
+  report stays `ok`. A helper that does not serve `helper.update` (a helper from before that op existed;
   `unsupported_operation` for that op) is likewise `skipped`, with a detail naming
   `packaging/ansible/update-binary.sh`, and no error. Any other refusal fails the step. The steps are logged, audited
   (`helper/update`) and appended to the startup report `/healthz` serves. There is no update

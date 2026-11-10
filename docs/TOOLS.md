@@ -7544,8 +7544,8 @@ mechanism, accepted alongside OAuth unless
 `HOMELAB_MCP_OAUTH_ACCEPT_STATIC_BEARER=false`. A request is admitted if **either** a valid OAuth access token
 **or** the static token validates. Token validation, JWKS handling, the RFC 9728
 metadata and the `WWW-Authenticate` challenges are provided by the
-[`oauth-resource-server`](https://crates.io/crates/oauth-resource-server) crate
-(0.4); this server supplies the configuration below and the static-token path.
+[`oauth-resource-server`](https://crates.io/crates/oauth-resource-server) crate;
+this server supplies the configuration below and the static-token path.
 
 `HOMELAB_MCP_OAUTH_*` environment variables, read once at startup. **Every one
 also accepts a `_FILE` form** (`HOMELAB_MCP_OAUTH_ISSUER_FILE`, and so on)

@@ -224,7 +224,7 @@ value, a 1Password reference, or none). From the repository root:
 ```bash
 packaging/ansible/update-binary.sh --check --diff   # preview
 packaging/ansible/update-binary.sh                  # roll the latest published release
-packaging/ansible/update-binary.sh --version 0.3.6 --limit host-1
+packaging/ansible/update-binary.sh --version X.Y.Z --limit host-1
 packaging/ansible/update-binary.sh --no-become-pass   # nodes with passwordless sudo
 ```
 
