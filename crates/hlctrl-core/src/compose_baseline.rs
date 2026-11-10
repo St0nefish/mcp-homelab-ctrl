@@ -1,20 +1,27 @@
-//! A compose project's baseline (the out-of-scope items an admin
-//! established, which a tenant may keep), as the node's helper keeps it.
+//! A compose project's baseline: the ceiling of out-of-scope items an admin
+//! established, which a tenant may work up to, as the node's helper keeps it.
 //!
 //! - [`baseline`]: `compose.baseline`, the record (or, with none, what
 //!   seeding it from the containers would record), for `homelab_compose_baseline`
 //!   and `hlctrl compose-baseline`. A read: it never writes the record.
-//! - [`add`]: `compose.baseline_add`, what the server sends once its human
-//!   approved new items, so the runs that follow do not ask again. No tool
-//!   exposes it: an admin grows the baseline by running or approving, and an
-//!   item meant for a tenant belongs in its grant's allowance.
+//! - [`set`], [`add_item`] and [`remove`]: `compose.baseline_set`, `_add` and
+//!   `_remove`, the admin's own changes (`homelab_compose_baseline_set`,
+//!   `_add`, `_remove` and the `hlctrl compose-baseline-*` commands). Each
+//!   returns a [`BaselineChanged`]: what the record gained and lost, per
+//!   service, with the node and the call's reason.
+//! - [`add`]: `compose.baseline_add` with the render items an admin approved,
+//!   what the server sends once its human approved new items, so the runs
+//!   that follow do not ask again.
 
+use hlctrl_priv::baseline::item::Item;
 use hlctrl_priv::proto::docker_ops::{
-    BASELINE_ADD_ITEMS_MAX, BaselineAddItem, BaselineAddResult, BaselineParams, BaselineView,
-    ComposeBaseline, RenderItem,
+    BASELINE_ADD_ITEMS_MAX, BaselineAddItem, BaselineAddResult, BaselineChange, BaselineParams,
+    BaselineView, ComposeBaseline, RenderItem,
 };
 use hlctrl_priv::proto::role::Role;
 use hlctrl_priv::proto::types::{ProjectName, ServiceName};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
 
 use crate::error::{HlError, Result};
 use crate::ssh::SshRunner;
@@ -80,15 +87,206 @@ pub async fn add(
     let mut out = BaselineAddResult {
         created: false,
         added: 0,
+        changes: Vec::new(),
     };
     for chunk in items.chunks(BASELINE_ADD_ITEMS_MAX) {
         let r = client
-            .compose_baseline_add(project, &Role::Admin, chunk.to_vec())
+            .compose_baseline_add(project, &Role::Admin, chunk.to_vec(), false)
             .await?;
         out.created |= r.created;
         out.added += r.added;
+        out.changes.extend(r.changes);
     }
     Ok(out)
+}
+
+/// One change to a project's baseline as a tool or the CLI reports it: what
+/// the helper recorded ([`BaselineChange`]) with the node it was made on and
+/// the call's reason. The unit a history of the baseline is kept in.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineChangeRecord {
+    pub node: String,
+    /// The call's `reason`, when it gave one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
+    #[serde(flatten)]
+    pub change: BaselineChange,
+}
+
+/// What a baseline-changing call did: whether it created the record, and its
+/// [`BaselineChangeRecord`]s (none when the record already was as asked).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BaselineChanged {
+    pub node: String,
+    pub project: String,
+    pub created: bool,
+    pub changes: Vec<BaselineChangeRecord>,
+}
+
+impl BaselineChanged {
+    /// `changes` as made on `node` for `project`, each with the call's
+    /// `reason`.
+    pub fn new(
+        node: &str,
+        project: &ProjectName,
+        reason: Option<&str>,
+        created: bool,
+        changes: Vec<BaselineChange>,
+    ) -> Self {
+        Self {
+            node: node.to_string(),
+            project: project.as_str().to_string(),
+            created,
+            changes: changes
+                .into_iter()
+                .map(|change| BaselineChangeRecord {
+                    node: node.to_string(),
+                    reason: reason.map(str::to_string),
+                    change,
+                })
+                .collect(),
+        }
+    }
+}
+
+/// An item as `compose.baseline` reports it, read from its JSON: the `kind`
+/// tag and the fields of that kind. Fails closed: a member the kind does not
+/// have is refused rather than dropped, so the item that is removed or added
+/// is exactly the one written.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for JSON that is no item, or that names a
+/// member its kind has no use for.
+pub fn parse_item(v: &Value) -> Result<Item> {
+    let bad = |why: String| HlError::InvalidInput {
+        message: format!("item: {why}"),
+    };
+    let item: Item = serde_json::from_value(v.clone()).map_err(|e| bad(e.to_string()))?;
+    // What the item serializes back to must be what was written (an absent
+    // optional member is the same as a null one).
+    let mut wanted = v.clone();
+    if let Value::Object(m) = &mut wanted {
+        m.retain(|_, x| !x.is_null());
+    }
+    if serde_json::to_value(&item).map_err(|e| bad(e.to_string()))? != wanted {
+        return Err(bad(
+            "it has a member its kind does not take; write the item as \
+             `homelab_compose_baseline` reports it"
+                .to_string(),
+        ));
+    }
+    Ok(item)
+}
+
+/// [`parse_item`] of JSON text.
+///
+/// # Errors
+///
+/// As [`parse_item`], and for text that is no JSON.
+pub fn parse_item_text(text: &str) -> Result<Item> {
+    let v: Value = serde_json::from_str(text).map_err(|e| HlError::InvalidInput {
+        message: format!("item: not JSON: {e}"),
+    })?;
+    parse_item(&v)
+}
+
+/// Where a baseline-changing call lands and for whom: the node (named, and
+/// reached at `host` as `user`), the project, the role (the admin's; the
+/// helper refuses a tenant) and the call's reason, which every
+/// [`BaselineChangeRecord`] carries.
+#[derive(Clone, Copy)]
+pub struct ChangeTarget<'a> {
+    pub runner: &'a dyn SshRunner,
+    pub node: &'a str,
+    pub host: &'a str,
+    pub user: &'a str,
+    pub project: &'a ProjectName,
+    pub role: &'a Role,
+    pub reason: Option<&'a str>,
+}
+
+impl ChangeTarget<'_> {
+    fn client(&self) -> crate::priv_client::PrivClient {
+        self.runner.priv_client(self.host, self.user)
+    }
+
+    fn changed(&self, created: bool, changes: Vec<BaselineChange>) -> BaselineChanged {
+        BaselineChanged::new(self.node, self.project, self.reason, created, changes)
+    }
+}
+
+/// Make `service`'s rendered definition its ceiling in the project's baseline
+/// (`compose.baseline_set`). With `dry_run`, report what it would change and
+/// write nothing.
+///
+/// # Errors
+///
+/// The helper's error as it came: `denied` (rule `admin_only`), `not_found`
+/// for a project or service it does not define, `validation_failed` for a
+/// project that does not render, `locked`.
+pub async fn set(
+    t: &ChangeTarget<'_>,
+    service: &ServiceName,
+    dry_run: bool,
+) -> Result<BaselineChanged> {
+    let r = t
+        .client()
+        .compose_baseline_set(t.project, t.role, service, dry_run)
+        .await?;
+    Ok(t.changed(r.created, r.changes))
+}
+
+/// Drop `item` from `service`'s entry (`None`: the project items) of the
+/// project's baseline (`compose.baseline_remove`). With `dry_run`, report
+/// what it would change and write nothing.
+///
+/// # Errors
+///
+/// The helper's error as it came: `denied` (rule `admin_only`), `schema` for
+/// an item that does not fit its scope, `not_found` when the record holds
+/// exactly no such item, `locked`.
+pub async fn remove(
+    t: &ChangeTarget<'_>,
+    service: Option<&ServiceName>,
+    item: Item,
+    dry_run: bool,
+) -> Result<BaselineChanged> {
+    let r = t
+        .client()
+        .compose_baseline_remove(t.project, t.role, service, item, dry_run)
+        .await?;
+    Ok(t.changed(r.created, r.changes))
+}
+
+/// Add one `item` to `service`'s entry (`None`: the project items) of the
+/// project's baseline as the admin's own change (`compose.baseline_add`).
+/// With `dry_run`, report what it would change and write nothing.
+///
+/// # Errors
+///
+/// The helper's error as it came: `denied` (rule `admin_only`), `schema` for
+/// an item that does not fit its scope, `not_found` for a project or
+/// service it does not define, `validation_failed`, `locked`.
+pub async fn add_item(
+    t: &ChangeTarget<'_>,
+    service: Option<&ServiceName>,
+    item: Item,
+    dry_run: bool,
+) -> Result<BaselineChanged> {
+    let r = t
+        .client()
+        .compose_baseline_add(
+            t.project,
+            t.role,
+            vec![BaselineAddItem {
+                service: service.cloned(),
+                item,
+            }],
+            dry_run,
+        )
+        .await?;
+    Ok(t.changed(r.created, r.changes))
 }
 
 #[cfg(test)]
@@ -171,5 +369,194 @@ mod tests {
         assert_eq!(calls[0].params["project"], "myapp");
         assert_eq!(calls[0].params["items"][0]["service"], "web");
         assert_eq!(calls[1].params["items"][1].get("service"), None);
+    }
+
+    fn change(service: Option<&str>, added: Vec<Item>, removed: Vec<Item>) -> BaselineChange {
+        use hlctrl_priv::proto::docker_ops::BaselineItemView;
+        let view = |item: Item| BaselineItemView {
+            elevated: matches!(item, Item::Privileged),
+            item,
+        };
+        BaselineChange {
+            project: ProjectName::parse("myapp").unwrap(),
+            service: service.map(str::to_string),
+            added: added.into_iter().map(view).collect(),
+            removed: removed.into_iter().map(view).collect(),
+            repinned: false,
+        }
+    }
+
+    /// An item is read as the view reports it, and nothing else: a member
+    /// its kind does not take, an unknown kind or text that is no item is
+    /// refused, never trimmed to something that parses.
+    #[test]
+    fn parse_item_reads_what_the_view_reports_and_fails_closed() {
+        use serde_json::json;
+        assert_eq!(
+            parse_item(&json!({"kind": "cap", "name": "SYS_ADMIN"})).unwrap(),
+            Item::Cap {
+                name: "SYS_ADMIN".into()
+            }
+        );
+        assert_eq!(
+            parse_item(&json!({"kind": "bind", "source": "/srv/a", "rw": true})).unwrap(),
+            Item::Bind {
+                source: "/srv/a".into(),
+                rw: true
+            }
+        );
+        assert_eq!(
+            parse_item(&json!({"kind": "gpu", "runtime": null})).unwrap(),
+            Item::Gpu { runtime: None }
+        );
+        assert_eq!(
+            parse_item_text(r#"{"kind":"privileged"}"#).unwrap(),
+            Item::Privileged
+        );
+        for bad in [
+            json!({"kind": "cap", "name": "SYS_ADMIN", "rw": true}),
+            json!({"kind": "privileged", "extra": 1}),
+            json!({"kind": "nope"}),
+            json!({"kind": "bind", "source": "/srv/a"}),
+            json!("privileged"),
+            json!(null),
+            json!([]),
+        ] {
+            assert!(
+                matches!(parse_item(&bad), Err(HlError::InvalidInput { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            parse_item_text("{not json"),
+            Err(HlError::InvalidInput { .. })
+        ));
+    }
+
+    /// `set` asks `compose.baseline_set` for the project, role and service,
+    /// and reports the helper's changes with the node and the reason; a
+    /// tenant role is `denied` (rule `admin_only`) and nothing is reported.
+    #[tokio::test]
+    async fn set_reports_the_changes_with_node_and_reason() {
+        let h = FakeHelper::new();
+        h.with_baseline_set(vec![change(
+            Some("web"),
+            vec![Item::Privileged],
+            vec![Item::Cap {
+                name: "NET_RAW".into(),
+            }],
+        )]);
+        let project = ProjectName::parse("myapp").unwrap();
+        let web = ServiceName::parse("web").unwrap();
+        let t = ChangeTarget {
+            runner: &h,
+            node: "box4",
+            host: "host",
+            user: "hlctrl",
+            project: &project,
+            role: &Role::Admin,
+            reason: Some("re-pin after the env change"),
+        };
+        let got = set(&t, &web, false).await.unwrap();
+        assert_eq!((got.node.as_str(), got.project.as_str()), ("box4", "myapp"));
+        assert!(!got.created);
+        assert_eq!(got.changes.len(), 1);
+        let c = &got.changes[0];
+        assert_eq!(c.node, "box4");
+        assert_eq!(c.reason.as_deref(), Some("re-pin after the env change"));
+        assert_eq!(c.change.service.as_deref(), Some("web"));
+        assert!(c.change.added[0].elevated);
+        let json = serde_json::to_value(c).unwrap();
+        assert_eq!(json["node"], "box4");
+        assert_eq!(json["project"], "myapp");
+        assert_eq!(json["service"], "web");
+        assert_eq!(json["added"][0]["item"]["kind"], "privileged");
+        assert_eq!(json["removed"][0]["item"]["name"], "NET_RAW");
+        let calls = h.calls_of(Method::ComposeBaselineSet);
+        assert_eq!(calls[0].params["project"], "myapp");
+        assert_eq!(calls[0].params["service"], "web");
+        assert_eq!(calls[0].params["role"], "admin");
+        assert_eq!(calls[0].params.get("dry_run"), None);
+
+        // A preview is asked with `dry_run`.
+        set(&t, &web, true).await.unwrap();
+        assert_eq!(
+            h.calls_of(Method::ComposeBaselineSet)[1].params["dry_run"],
+            true
+        );
+
+        let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
+        let as_tenant = ChangeTarget {
+            role: &tenant,
+            reason: None,
+            ..t
+        };
+        match set(&as_tenant, &web, false).await.unwrap_err() {
+            HlError::Denied { data, .. } => assert_eq!(data["rule"], "admin_only"),
+            other => panic!("expected Denied; got {other:?}"),
+        }
+    }
+
+    /// `remove` and `add_item` send the item exactly, for a service or for
+    /// the project, and a tenant role is `denied`.
+    #[tokio::test]
+    async fn remove_and_add_item_send_the_item_for_a_service_or_the_project() {
+        let h = FakeHelper::new();
+        h.with_baseline_remove();
+        h.with_baseline_add();
+        let project = ProjectName::parse("myapp").unwrap();
+        let web = ServiceName::parse("web").unwrap();
+        let inc = Item::Include {
+            path: "/srv/x.yml".into(),
+        };
+        let t = ChangeTarget {
+            runner: &h,
+            node: "box4",
+            host: "host",
+            user: "hlctrl",
+            project: &project,
+            role: &Role::Admin,
+            reason: None,
+        };
+        let got = remove(&t, Some(&web), Item::Privileged, false)
+            .await
+            .unwrap();
+        assert_eq!(got.changes[0].change.removed[0].item, Item::Privileged);
+        assert_eq!(got.changes[0].reason, None);
+        let got = remove(&t, None, inc.clone(), true).await.unwrap();
+        assert_eq!(got.changes[0].change.service, None);
+        let calls = h.calls_of(Method::ComposeBaselineRemove);
+        assert_eq!(calls[0].params["service"], "web");
+        assert_eq!(
+            calls[0].params["item"],
+            serde_json::json!({"kind": "privileged"})
+        );
+        assert_eq!(calls[1].params.get("service"), None);
+        assert_eq!(calls[1].params["item"]["path"], "/srv/x.yml");
+        assert_eq!(calls[1].params["dry_run"], true);
+
+        let with_reason = ChangeTarget {
+            reason: Some("owner asked"),
+            ..t
+        };
+        let got = add_item(&with_reason, Some(&web), Item::Privileged, false)
+            .await
+            .unwrap();
+        assert_eq!(got.changes[0].change.added[0].item, Item::Privileged);
+        assert_eq!(got.changes[0].reason.as_deref(), Some("owner asked"));
+        assert_eq!(h.calls_of(Method::ComposeBaselineAdd).len(), 1);
+
+        let tenant = Role::tenant(hlctrl_priv::proto::role::ProjectSet::one(project.clone()));
+        let as_tenant = ChangeTarget { role: &tenant, ..t };
+        for err in [
+            remove(&as_tenant, Some(&web), Item::Privileged, false)
+                .await
+                .unwrap_err(),
+            add_item(&as_tenant, Some(&web), Item::Privileged, false)
+                .await
+                .unwrap_err(),
+        ] {
+            assert!(matches!(err, HlError::Denied { .. }), "{err:?}");
+        }
     }
 }

@@ -1,8 +1,9 @@
-//! Helper VM suite, the baseline ratchet (`two-caller-roles.md`, "Tenant
-//! allowances and the ratchet"): an admin run records a project's
-//! out-of-scope items, a tenant keeps them and can only drop them, a
-//! changed definition loses an elevated item, and a project with no record
-//! is seeded from its containers' items that are not elevated.
+//! Helper VM suite, the baseline ceiling (`two-caller-roles.md`, "Tenant
+//! allowances and the ceiling"): an admin run records a project's
+//! out-of-scope items, a tenant may drop them and put them back, a changed
+//! definition loses an elevated item until it is restored, and a project
+//! with no record is seeded from its containers' items that are not
+//! elevated.
 //!
 //! Every test is `#[ignore]` + `#[serial]`. Run via:
 //!   cargo test -p hlctrl-core --test integration helper_baseline -- --ignored --test-threads=1
@@ -64,6 +65,12 @@ async fn up(client: &PrivClient, role: Role) -> Result<(), HlError> {
     .await?;
     assert_eq!(r.exit_code, 0, "up: {}", String::from_utf8_lossy(&sink.err));
     Ok(())
+}
+
+/// [`up`] of the project as `compose` defines it.
+async fn up_with(client: &PrivClient, role: Role, compose: &str) -> Result<(), HlError> {
+    write_compose(compose);
+    up(client, role).await
 }
 
 async fn view(client: &PrivClient, role: Role) -> BaselineView {
@@ -137,16 +144,17 @@ fn privileged_with(command: &str) -> String {
     )
 }
 
-/// The whole ratchet on the real compose renderer:
+/// The whole ceiling on the real compose renderer:
 ///
 /// - with no record and no container a tenant is refused a service binding
 ///   `/etc`; an admin `up` records the bind, and the tenant's `up` then
 ///   passes;
-/// - a tenant that drops the bind shrinks the baseline, and re-adding it is
-///   refused;
+/// - a tenant that drops the bind leaves the record as it was, and may put
+///   the bind back later;
 /// - a tenant keeps the admin's privileged service while its definition is
-///   unchanged, and is refused `capability:privileged` once it changes
-///   `command` (the definition pin, R2);
+///   unchanged, is refused `capability:privileged` once it changes
+///   `command` (the definition pin, R2), may drop `privileged` and restore
+///   it only with the approved `command`;
 /// - with no record, the baseline is seeded from a container started over
 ///   ssh: `compose.baseline` previews only its items that are not elevated,
 ///   `compose.config` judges with it and writes nothing, and the tenant's
@@ -155,7 +163,7 @@ fn privileged_with(command: &str) -> String {
 #[tokio::test]
 #[ignore]
 #[serial]
-async fn helper_baseline_ratchet() {
+async fn helper_baseline_ceiling() {
     let client = helper::client();
     guest_root_ok("docker image inspect alpine:3.21 >/dev/null || docker pull -q alpine:3.21");
     let _restore = RestoreCompose;
@@ -183,24 +191,19 @@ async fn helper_baseline_ratchet() {
         .await
         .expect("the tenant keeps the baseline");
 
-    // Dropping the bind shrinks the baseline; it does not come back.
+    // Dropping the bind leaves the ceiling as it was; the tenant may put it
+    // back.
     write_compose(PLAIN);
     up(&client, tenant())
         .await
         .expect("a tenant may drop an item");
     let v = view(&client, tenant()).await;
-    assert_eq!(v.origin, BaselineOrigin::TenantNarrow);
-    assert_eq!(app_items(&v), Vec::<Value>::new());
+    assert_eq!(v.origin, BaselineOrigin::AdminRun);
+    assert_eq!(app_items(&v), [etc_bind()]);
     write_compose(ETC_ONLY);
-    let e = up(&client, tenant())
+    up(&client, tenant())
         .await
-        .expect_err("a dropped bind, re-added by a tenant");
-    assert!(
-        bind_denied(&e)
-            .iter()
-            .any(|(s, _, p, _)| s == "app" && p == "/etc"),
-        "{e:?}"
-    );
+        .expect("the tenant restores the bind up to the ceiling");
 
     // The definition pin: the admin's privileged service, then another
     // command on it.
@@ -224,6 +227,27 @@ async fn helper_baseline_ratchet() {
             .any(|(s, _, _, r)| s == "app" && r == "capability:privileged"),
         "{e:?}"
     );
+    // Dropped (with the command changed in the same run), then restored: only
+    // the approved definition admits `privileged` again.
+    write_compose(&PLAIN.replace("\"600\"", "\"700\""));
+    up(&client, tenant())
+        .await
+        .expect("a tenant may drop the elevated item");
+    let e = up_with(&client, tenant(), &privileged_with("700"))
+        .await
+        .expect_err("privileged restored with another command");
+    assert!(
+        bind_denied(&e)
+            .iter()
+            .any(|(s, _, _, r)| s == "app" && r == "capability:privileged"),
+        "{e:?}"
+    );
+    up_with(&client, tenant(), &privileged_with("600"))
+        .await
+        .expect("privileged restored in the approved definition");
+    let v = view(&client, tenant()).await;
+    assert_eq!(v.origin, BaselineOrigin::AdminRun);
+    assert_eq!(app_items(&v), [privileged()]);
 
     // Seeding: no record, a container the owner started by hand. The seed
     // keeps only what is not elevated (`SYS_NICE`); the privileged flag and

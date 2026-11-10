@@ -11,9 +11,10 @@ use crate::compose::extract::ServiceFacts;
 use crate::compose::judge::{Class, Findings};
 use crate::policy::caps;
 use crate::proto::docker_ops::{
-    BaselineItemView, BaselineOrigin, BaselineServiceView, BaselineView,
+    BaselineChange, BaselineItemView, BaselineOrigin, BaselineServiceView, BaselineView,
 };
 use crate::proto::stream::Sha256Hex;
+use crate::proto::types::ProjectName;
 
 /// The record format this helper reads and writes.
 pub const RECORD_VERSION: u32 = 1;
@@ -63,7 +64,7 @@ impl Record {
 
     /// Whether the record has an entry for a service `render` does not hold:
     /// then the caller needs the services the project defines under every
-    /// profile ([`admin_record`], [`narrow`]).
+    /// profile ([`admin_record`]).
     pub fn has_service_outside(&self, render: &Render) -> bool {
         self.services
             .keys()
@@ -155,7 +156,7 @@ impl Baseline {
         Self::default()
     }
 
-    /// A baseline of exactly these items (tests, and [`narrow`]).
+    /// A baseline of exactly these items (tests, and [`ceiling`]).
     pub fn of(project: BTreeSet<Item>, services: BTreeMap<String, BTreeSet<Item>>) -> Self {
         Self { project, services }
     }
@@ -473,87 +474,182 @@ pub fn add_items(record: &mut Record, render: &Render, items: &[(Option<&str>, &
     added
 }
 
-/// A tenant run's intersection of a record with its render.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Narrowed {
-    /// The record to keep: the intersection, with the recorded digests.
-    pub record: Record,
-    /// What the run is decided with: the record's items for the services
-    /// the render holds, an elevated item only while its definition pin
-    /// holds.
-    pub baseline: Baseline,
-    /// The record holds less than before (or spells an item differently);
-    /// it is to be written back.
-    pub changed: bool,
+/// `compose.baseline_set`: `service`'s entry becomes what `render` holds for
+/// it (its out-of-scope items, with the definition digest when one is
+/// elevated, and whether it builds), replacing the entry whole; a render with
+/// no item for it leaves no entry. Every other entry and the project items
+/// stay. `false` when `render` does not hold the service (nothing is
+/// changed).
+pub fn set_service(record: &mut Record, render: &Render, service: &str) -> bool {
+    let Some(svc) = render.services.get(service) else {
+        return false;
+    };
+    if svc.items.is_empty() {
+        record.services.remove(service);
+        return true;
+    }
+    record.services.insert(
+        service.to_string(),
+        ServiceRecord {
+            definition_digest: svc
+                .items
+                .iter()
+                .any(|i| render.elevated(Some(service), i))
+                .then(|| svc.digest.clone()),
+            built: svc.builds,
+            items: svc.items.clone(),
+        },
+    );
+    true
 }
 
-/// `old` intersected with `render` for a tenant's run.
+/// `compose.baseline_remove`: `item` dropped from `service`'s entry (`None`:
+/// the project items), when the record holds exactly that item; `false`
+/// otherwise (nothing is changed). An entry left with no item is removed;
+/// one left with no elevated item (judged against `roots`) keeps no
+/// definition digest.
+pub fn remove_item(
+    record: &mut Record,
+    service: Option<&str>,
+    item: &Item,
+    roots: &HostRoots,
+) -> bool {
+    let Some(s) = service else {
+        return record.project_items.remove(item);
+    };
+    let Some(entry) = record.services.get_mut(s) else {
+        return false;
+    };
+    if !entry.items.remove(item) {
+        return false;
+    }
+    if entry.items.is_empty() {
+        record.services.remove(s);
+    } else if !entry.items.iter().any(|i| elevated(i, &entry.items, roots)) {
+        entry.definition_digest = None;
+    }
+    true
+}
+
+/// What changed in one scope of a record: the project items (`service`
+/// `None`) or one service's, by exact item. `None` when nothing did. Every
+/// item says whether it is elevated, judged with the scope's items as they
+/// stand where the item is (`after` for an added one, `before` for a
+/// removed one).
+fn scope_change(
+    project: &ProjectName,
+    service: Option<&str>,
+    before: Option<&ServiceRecord>,
+    after: Option<&ServiceRecord>,
+    roots: &HostRoots,
+) -> Option<BaselineChange> {
+    let empty = BTreeSet::new();
+    let (b, a) = (
+        before.map_or(&empty, |r| &r.items),
+        after.map_or(&empty, |r| &r.items),
+    );
+    let view = |items: &BTreeSet<Item>, within: &BTreeSet<Item>| -> Vec<BaselineItemView> {
+        items
+            .iter()
+            .map(|i| BaselineItemView {
+                item: i.clone(),
+                elevated: elevated(i, within, roots),
+            })
+            .collect()
+    };
+    let added = view(&a.difference(b).cloned().collect(), a);
+    let removed = view(&b.difference(a).cloned().collect(), b);
+    let repinned = before.and_then(|r| r.definition_digest.as_deref())
+        != after.and_then(|r| r.definition_digest.as_deref());
+    if added.is_empty() && removed.is_empty() && !repinned {
+        return None;
+    }
+    Some(BaselineChange {
+        project: project.clone(),
+        service: service.map(str::to_string),
+        added,
+        removed,
+        repinned,
+    })
+}
+
+/// What changed from `before` to `after`: the project items first, then each
+/// service in name order, an entry only for a scope that differs. `before`
+/// `None` is a project with no record.
+pub fn changes(
+    project: &ProjectName,
+    before: Option<&Record>,
+    after: &Record,
+    roots: &HostRoots,
+) -> Vec<BaselineChange> {
+    let project_scope = |r: Option<&Record>| {
+        r.map(|r| ServiceRecord {
+            definition_digest: None,
+            built: false,
+            items: r.project_items.clone(),
+        })
+    };
+    let mut out: Vec<BaselineChange> = scope_change(
+        project,
+        None,
+        project_scope(before).as_ref(),
+        project_scope(Some(after)).as_ref(),
+        roots,
+    )
+    .into_iter()
+    .collect();
+    let names: BTreeSet<&String> = before
+        .into_iter()
+        .flat_map(|r| r.services.keys())
+        .chain(after.services.keys())
+        .collect();
+    for s in names {
+        out.extend(scope_change(
+            project,
+            Some(s),
+            before.and_then(|r| r.services.get(s)),
+            after.services.get(s),
+            roots,
+        ));
+    }
+    out
+}
+
+/// What a tenant's run is decided with: the record's ceiling for `render`,
+/// and nothing of the record changes.
 ///
-/// - Project items: those of the render that `old` admits.
-/// - A service the render holds: the items of the render's that `old`'s
-///   entry admits. An elevated one stays only while the render's definition
-///   digest is the one recorded and the service builds no image (its pin
-///   holds), or while `names` says the tenant's allowance names it; in the
-///   second case it is kept in the record but not in [`Narrowed::baseline`],
-///   so only the allowance admits it.
-/// - A service the render does not hold: kept as recorded when `defined`
-///   (the services the project defines under every profile) holds it,
-///   dropped otherwise (a renamed service loses its items).
-pub fn narrow(
-    old: &Record,
-    render: &Render,
-    defined: &BTreeSet<String>,
-    names: &dyn Fn(Option<&str>, &Item) -> bool,
-) -> Narrowed {
-    let mut record = old.clone();
-    record.project_items = intersect(&old.project_items, &render.project);
-    let mut services = BTreeMap::new();
+/// - Project items: those of the render that the record admits.
+/// - A service the render holds: the items of the render's that the
+///   record's entry admits. An elevated one counts only while the render's
+///   definition digest is the one recorded and the service builds no image
+///   (its pin holds): with another definition it stays in the record but
+///   admits nothing, and admits again once the definition is the recorded
+///   one. An item the render holds no longer stays in the record as well, so
+///   a later run may put it back (up to the record, never beyond it).
+/// - A service the render does not hold admits nothing, and keeps its entry.
+///
+/// The record is the ceiling an admin set; a tenant's run reads it and never
+/// writes it (the admin's run, `compose.baseline_set`, `_add` and `_remove`
+/// do).
+pub fn ceiling(old: &Record, render: &Render) -> Baseline {
     let mut effective = BTreeMap::new();
     for (s, rec) in &old.services {
         let Some(svc) = render.services.get(s) else {
-            if defined.contains(s) {
-                services.insert(s.clone(), rec.clone());
-            }
             continue;
         };
         let pinned = !svc.builds && rec.definition_digest.as_deref() == Some(svc.digest.as_str());
-        let mut kept = BTreeSet::new();
-        let mut usable = BTreeSet::new();
-        for i in intersect(&rec.items, &svc.items) {
-            let up = render.elevated(Some(s.as_str()), &i);
-            if up && !pinned && !names(Some(s), &i) {
-                continue;
-            }
-            if !up || pinned {
-                usable.insert(i.clone());
-            }
-            kept.insert(i);
-        }
+        let usable = intersect(&rec.items, &svc.items)
+            .into_iter()
+            .filter(|i| pinned || !render.elevated(Some(s.as_str()), i))
+            .collect();
         effective.insert(s.clone(), usable);
-        if !kept.is_empty() {
-            services.insert(
-                s.clone(),
-                ServiceRecord {
-                    definition_digest: rec.definition_digest.clone(),
-                    built: rec.built,
-                    items: kept,
-                },
-            );
-        }
     }
-    record.services = services;
-    let changed = record.project_items != old.project_items || record.services != old.services;
-    let baseline = Baseline::of(record.project_items.clone(), effective);
-    Narrowed {
-        record,
-        baseline,
-        changed,
-    }
+    Baseline::of(intersect(&old.project_items, &render.project), effective)
 }
 
 /// What an admin's report judges baseline membership with: `old`
-/// intersected with `render` per service and per project, as [`narrow`]
-/// intersects it, but without the definition pin. The pin (R2) protects
+/// intersected with `render` per service and per project, as [`ceiling`]
+/// reads it, but without the definition pin. The pin (R2) protects
 /// against a tenant changing what an elevated item runs; an admin's own
 /// change to a service (an env var, a built image) leaves its established
 /// items established, and the admin's run records the new digest.

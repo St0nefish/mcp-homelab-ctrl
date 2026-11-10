@@ -19740,6 +19740,7 @@ nodes:
                 Ok(BaselineAddResult {
                     created: false,
                     added: n,
+                    changes: Vec::new(),
                 })
             });
             added

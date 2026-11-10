@@ -25,10 +25,6 @@ fn set(items: &[Item]) -> BTreeSet<Item> {
     items.iter().cloned().collect()
 }
 
-fn none() -> BTreeSet<String> {
-    BTreeSet::new()
-}
-
 /// The node's policy roots in these tests: `/srv`.
 fn roots() -> HostRoots {
     HostRoots::new([crate::path::NormPath::parse("/srv").unwrap()])
@@ -64,28 +60,12 @@ fn record(items: &[Item], digest: Option<&str>) -> Record {
     r
 }
 
-fn never(_: Option<&str>, _: &Item) -> bool {
-    false
-}
-
-/// Every item of `new` is admitted by an item of `old`: the record only
-/// narrows.
-fn narrows(old: &Record, new: &Record) -> bool {
-    let within =
-        |o: &BTreeSet<Item>, n: &BTreeSet<Item>| n.iter().all(|i| o.iter().any(|h| covers(h, i)));
-    within(&old.project_items, &new.project_items)
-        && new.services.iter().all(|(s, n)| {
-            old.services
-                .get(s)
-                .is_some_and(|o| within(&o.items, &n.items))
-        })
-}
-
-/// The intersection keeps only what both hold, a writable bind the render
-/// mounts read-only stays read-only, and a run of renders never grows the
-/// record back.
+/// The ceiling reads the record against a render and never changes it: what
+/// the render holds less than the record, the record still holds, and a
+/// later render may hold it again; what the record never held is never
+/// admitted.
 #[test]
-fn the_intersection_only_narrows() {
+fn the_ceiling_admits_up_to_the_record_and_changes_nothing() {
     let old = record(
         &[
             bind("/srv/a", true),
@@ -95,72 +75,44 @@ fn the_intersection_only_narrows() {
         ],
         None,
     );
-    let r = render(
-        &[
-            bind("/srv/a", false),
-            net("lan"),
-            net("other"),
-            cap("CAP_NET_RAW"),
-        ],
-        "d",
-        false,
+    let before = old.clone();
+    let b = ceiling(
+        &old,
+        &render(
+            &[
+                bind("/srv/a", false),
+                net("lan"),
+                net("other"),
+                cap("CAP_NET_RAW"),
+            ],
+            "d",
+            false,
+        ),
     );
-    let n = narrow(&old, &r, &none(), &never);
-    assert!(n.changed);
-    assert_eq!(
-        n.record.services["web"].items,
-        set(&[bind("/srv/a", false), net("lan"), cap("CAP_NET_RAW")])
-    );
-    assert!(narrows(&old, &n.record));
-    assert!(n.baseline.admits(Some("web"), &net("lan")));
-    assert!(!n.baseline.admits(Some("web"), &net("other")));
-    assert!(n.baseline.admits(Some("web"), &cap("net_raw")));
+    assert!(b.admits(Some("web"), &net("lan")));
+    assert!(!b.admits(Some("web"), &net("other")), "beyond the record");
+    assert!(b.admits(Some("web"), &cap("net_raw")));
+    assert!(b.admits(Some("web"), &bind("/srv/a", false)));
 
-    // Asking for the writable bind (and the dropped one) again gets nothing
-    // back: each later record is within the one before.
-    let mut cur = n.record;
+    // A render with less admits what it holds; the record keeps the rest, so
+    // the next render may hold it again, writable bind included.
     for items in [
-        vec![bind("/srv/a", true), bind("/srv/b", false), net("lan")],
         vec![net("lan")],
-        vec![bind("/srv/a", false), net("lan"), cap("NET_RAW")],
+        vec![],
+        vec![bind("/srv/a", true), bind("/srv/b", false), net("lan")],
     ] {
-        let n = narrow(&cur, &render(&items, "d", false), &none(), &never);
-        assert!(narrows(&cur, &n.record), "{items:?}");
-        assert!(!n.baseline.admits(Some("web"), &bind("/srv/a", true)));
-        assert!(!n.baseline.admits(Some("web"), &bind("/srv/b", false)));
-        cur = n.record;
+        let b = ceiling(&before, &render(&items, "d", false));
+        for i in &items {
+            assert!(b.admits(Some("web"), i), "{i:?}");
+        }
+        assert!(!b.admits(Some("web"), &net("x")), "beyond the record");
     }
-    assert_eq!(cur.services["web"].items, set(&[net("lan")]));
+    assert_eq!(old, before, "reading the ceiling changes nothing");
 }
 
-/// A render that holds everything the record does changes nothing; one
-/// that spells an item differently (a capability without `CAP_`) is written
-/// back as the render spells it.
+/// Project items are admitted as project items of their own.
 #[test]
-fn an_unchanged_render_writes_nothing() {
-    let old = record(&[net("lan"), cap("NET_RAW")], None);
-    let n = narrow(
-        &old,
-        &render(&[net("lan"), cap("NET_RAW")], "d", false),
-        &none(),
-        &never,
-    );
-    assert!(!n.changed);
-    assert_eq!(n.record, old);
-    let n = narrow(
-        &old,
-        &render(&[net("lan"), cap("cap_net_raw")], "d", false),
-        &none(),
-        &never,
-    );
-    assert!(n.changed);
-    assert!(narrows(&old, &n.record));
-}
-
-/// Project items intersect as a set of their own, and are admitted only as
-/// project items.
-#[test]
-fn project_items_intersect_per_project() {
+fn project_items_are_admitted_per_project() {
     let vlan = Item::NetworkDef {
         name: "app_lan".into(),
         driver: Some("macvlan".into()),
@@ -173,115 +125,73 @@ fn project_items_intersect_per_project() {
     old.project_items = set(&[vlan.clone(), inc.clone()]);
     let mut r = render(&[], "d", false);
     r.project = set(std::slice::from_ref(&vlan));
-    let n = narrow(&old, &r, &none(), &never);
-    assert_eq!(n.record.project_items, set(std::slice::from_ref(&vlan)));
-    assert!(n.baseline.admits(None, &vlan));
-    assert!(!n.baseline.admits(None, &inc));
-    assert!(!n.baseline.admits(Some("web"), &vlan));
+    let b = ceiling(&old, &r);
+    assert!(b.admits(None, &vlan));
+    assert!(!b.admits(None, &inc), "not in the render");
+    assert!(!b.admits(Some("web"), &vlan));
 }
 
-/// R2: an elevated item survives only while the service's definition digest
-/// is the recorded one; any other item survives a changed definition.
+/// R2: an elevated item is admitted only while the service's definition
+/// digest is the recorded one; any other item survives a changed
+/// definition. The record keeps the elevated item either way, so putting the
+/// definition back admits it again.
 #[test]
 fn the_definition_pin_holds_elevated_items_only() {
     let old = record(&[Item::Privileged, net("lan")], Some("d1"));
-    let same = narrow(
-        &old,
-        &render(&[Item::Privileged, net("lan")], "d1", false),
-        &none(),
-        &never,
-    );
-    assert!(!same.changed);
-    assert!(same.baseline.admits(Some("web"), &Item::Privileged));
+    let both = [Item::Privileged, net("lan")];
+    let same = ceiling(&old, &render(&both, "d1", false));
+    assert!(same.admits(Some("web"), &Item::Privileged));
 
-    let changed = narrow(
-        &old,
-        &render(&[Item::Privileged, net("lan")], "d2", false),
-        &none(),
-        &never,
+    let changed = ceiling(&old, &render(&both, "d2", false));
+    assert!(!changed.admits(Some("web"), &Item::Privileged));
+    assert!(changed.admits(Some("web"), &net("lan")));
+
+    // The definition put back admits it again: the record never lost it.
+    let back = ceiling(&old, &render(&both, "d1", false));
+    assert!(back.admits(Some("web"), &Item::Privileged));
+
+    // Dropped for a run (any definition) and restored to the approved
+    // definition: admitted. Dropped with another definition and restored in
+    // that definition: refused.
+    let dropped = ceiling(&old, &render(&[net("lan")], "d2", false));
+    assert!(!dropped.admits(Some("web"), &Item::Privileged));
+    assert!(
+        ceiling(&old, &render(&both, "d1", false)).admits(Some("web"), &Item::Privileged),
+        "restored to the approved definition"
     );
-    assert!(changed.changed);
-    assert!(!changed.baseline.admits(Some("web"), &Item::Privileged));
-    assert!(changed.baseline.admits(Some("web"), &net("lan")));
-    assert_eq!(changed.record.services["web"].items, set(&[net("lan")]));
-    // The recorded digest is the admin's, whatever the tenant renders.
-    assert_eq!(
-        changed.record.services["web"].definition_digest.as_deref(),
-        Some("d1")
+    assert!(
+        !ceiling(&old, &render(&both, "d3", false)).admits(Some("web"), &Item::Privileged),
+        "restored with another definition field changed"
     );
-    // Once dropped it does not come back with the old definition.
-    let back = narrow(
-        &changed.record,
-        &render(&[Item::Privileged, net("lan")], "d1", false),
-        &none(),
-        &never,
-    );
-    assert!(!back.baseline.admits(Some("web"), &Item::Privileged));
 
     // A record without a digest pins nothing it can hold.
     let unpinned = record(&[Item::Privileged], None);
-    let n = narrow(
-        &unpinned,
-        &render(&[Item::Privileged], "d1", false),
-        &none(),
-        &never,
-    );
-    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+    let b = ceiling(&unpinned, &render(&[Item::Privileged], "d1", false));
+    assert!(!b.admits(Some("web"), &Item::Privileged));
 }
 
-/// An allowance that names the elevated item keeps it in the record past a
-/// changed definition, but only the allowance admits it then: the baseline
-/// does not.
-#[test]
-fn an_allowance_naming_the_item_lifts_the_pin_in_the_record_only() {
-    let old = record(&[Item::Privileged], Some("d1"));
-    let names = |s: Option<&str>, i: &Item| s == Some("web") && *i == Item::Privileged;
-    let n = narrow(
-        &old,
-        &render(&[Item::Privileged], "d2", false),
-        &none(),
-        &names,
-    );
-    assert!(!n.changed);
-    assert_eq!(n.record.services["web"].items, set(&[Item::Privileged]));
-    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
-}
-
-/// A service that builds its image never keeps an elevated item from the
-/// baseline, even with the recorded digest.
+/// A service that builds its image is never admitted an elevated item, even
+/// with the recorded digest; its other items stay admitted.
 #[test]
 fn a_built_service_never_keeps_an_elevated_item() {
     let old = record(&[Item::Privileged, net("lan")], Some("d1"));
-    let n = narrow(
-        &old,
-        &render(&[Item::Privileged, net("lan")], "d1", true),
-        &none(),
-        &never,
-    );
-    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
-    assert!(n.baseline.admits(Some("web"), &net("lan")));
-    assert_eq!(n.record.services["web"].items, set(&[net("lan")]));
+    let b = ceiling(&old, &render(&[Item::Privileged, net("lan")], "d1", true));
+    assert!(!b.admits(Some("web"), &Item::Privileged));
+    assert!(b.admits(Some("web"), &net("lan")));
 }
 
-/// A renamed service loses its items: the new name has none, and the old
-/// entry is dropped unless the project still defines that service (behind
-/// a profile this run did not enable).
+/// A renamed service has no items: the new name has no entry, and the old
+/// entry admits nothing for a render that does not hold it (it stays in the
+/// record until an admin run drops it).
 #[test]
-fn renaming_a_service_drops_its_items() {
+fn a_renamed_service_is_admitted_nothing() {
     let old = record(&[net("lan")], None);
     let mut r = render(&[net("lan")], "d", false);
     let svc = r.services.remove("web").unwrap();
     r.services.insert("web2".into(), svc);
-    let n = narrow(&old, &r, &BTreeSet::from(["web2".to_string()]), &never);
-    assert!(n.changed);
-    assert!(n.record.services.is_empty());
-    assert!(!n.baseline.admits(Some("web2"), &net("lan")));
-
-    let profiled = BTreeSet::from(["web".to_string(), "web2".to_string()]);
-    let n = narrow(&old, &r, &profiled, &never);
-    assert!(!n.changed);
-    assert_eq!(n.record.services["web"].items, set(&[net("lan")]));
-    assert!(!n.baseline.admits(Some("web2"), &net("lan")));
+    let b = ceiling(&old, &r);
+    assert!(!b.admits(Some("web2"), &net("lan")));
+    assert!(!b.admits(Some("web"), &net("lan")));
 }
 
 /// The digest ignores the image's tag and digest, and nothing else.
@@ -437,9 +347,9 @@ fn a_seed_record_holds_no_elevated_item() {
     assert!(!s.services.contains_key("empty"));
     // The first tenant run after seeding is refused the privileged service,
     // whatever its definition.
-    let n = narrow(&s, &r, &none(), &never);
-    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
-    assert!(n.baseline.admits(Some("web"), &net("lan")));
+    let b = ceiling(&s, &r);
+    assert!(!b.admits(Some("web"), &Item::Privileged));
+    assert!(b.admits(Some("web"), &net("lan")));
 }
 
 /// The pre-check's baseline holds every recorded item but the elevated.
@@ -654,8 +564,7 @@ fn add_items_repins_only_what_was_approved() {
         Some("old"),
         "privileged was not approved under the new definition"
     );
-    let n = narrow(&r, &rd, &none(), &never);
-    assert!(!n.baseline.admits(Some("web"), &Item::Privileged));
+    assert!(!ceiling(&r, &rd).admits(Some("web"), &Item::Privileged));
 
     // Both approved: the new definition is pinned.
     let mut r = record(&[Item::Privileged], Some("old"));
@@ -673,9 +582,9 @@ fn add_items_repins_only_what_was_approved() {
     let mut r = record(&[Item::Privileged], Some("new"));
     assert_eq!(add_items(&mut r, &rd, &[(Some("web"), &sys_admin)]), 1);
     assert_eq!(r.services["web"].definition_digest.as_deref(), Some("new"));
-    let n = narrow(&r, &rd, &none(), &never);
-    assert!(n.baseline.admits(Some("web"), &Item::Privileged));
-    assert!(n.baseline.admits(Some("web"), &sys_admin));
+    let b = ceiling(&r, &rd);
+    assert!(b.admits(Some("web"), &Item::Privileged));
+    assert!(b.admits(Some("web"), &sys_admin));
 }
 
 /// U1: an admin's statuses read the baseline without the definition pin:
@@ -691,18 +600,14 @@ fn the_admin_baseline_ignores_the_definition_pin() {
         let b = admin_baseline(&old, &rd);
         assert!(b.admits(Some("web"), &Item::Privileged), "{rd:?}");
         assert!(b.admits(Some("web"), &net("lan")));
-        assert!(
-            !narrow(&old, &rd, &none(), &never)
-                .baseline
-                .admits(Some("web"), &Item::Privileged)
-        );
+        assert!(!ceiling(&old, &rd).admits(Some("web"), &Item::Privileged));
     }
     // It still intersects: an item the render no longer holds is not in it.
     let b = admin_baseline(&old, &render(&[net("lan")], "d1", false));
     assert!(!b.admits(Some("web"), &Item::Privileged));
 }
 
-/// T3 through the ratchet: an item `elevated` widened to (a read-only
+/// T3 through the ceiling: an item `elevated` widened to (a read-only
 /// docker socket, a bind outside the roots, a host namespace) is held to
 /// the definition pin; a bind inside the roots is not.
 #[test]
@@ -721,14 +626,14 @@ fn widened_elevated_items_are_pinned() {
         inside.clone(),
     ];
     let old = record(&items, Some("d1"));
-    let n = narrow(&old, &render(&items, "d2", false), &none(), &never);
+    let b = ceiling(&old, &render(&items, "d2", false));
     for i in [&sock, &outside, &userns] {
-        assert!(!n.baseline.admits(Some("web"), i), "{i:?}");
+        assert!(!b.admits(Some("web"), i), "{i:?}");
     }
-    assert!(n.baseline.admits(Some("web"), &inside));
-    let n = narrow(&old, &render(&items, "d1", false), &none(), &never);
+    assert!(b.admits(Some("web"), &inside));
+    let b = ceiling(&old, &render(&items, "d1", false));
     for i in [&sock, &outside, &userns, &inside] {
-        assert!(n.baseline.admits(Some("web"), i), "{i:?}");
+        assert!(b.admits(Some("web"), i), "{i:?}");
     }
 }
 
@@ -742,19 +647,147 @@ fn a_service_network_chain_to_the_host_is_pinned_by_the_definition() {
         mode: "service:vpn".into(),
     };
     let old = record(std::slice::from_ref(&share), Some("d1"));
-    let defined: BTreeSet<String> = ["web".to_string()].into();
-    let same = narrow(
-        &old,
-        &render(std::slice::from_ref(&share), "d1", false),
-        &defined,
-        &never,
+    let same = ceiling(&old, &render(std::slice::from_ref(&share), "d1", false));
+    assert!(same.admits(Some("web"), &share));
+    let swapped = ceiling(&old, &render(std::slice::from_ref(&share), "d2", false));
+    assert!(!swapped.admits(Some("web"), &share));
+}
+
+/// `set_service` replaces one service's entry with the render's: its items,
+/// the digest when one is elevated, whether it builds; a render with no item
+/// leaves no entry, another service and the project items are untouched,
+/// and a service the render lacks changes nothing.
+#[test]
+fn set_service_replaces_one_entry_with_the_render() {
+    let mut r = record(&[net("old")], None);
+    r.services.insert(
+        "db".into(),
+        ServiceRecord {
+            items: set(&[net("db-lan")]),
+            ..ServiceRecord::default()
+        },
     );
-    assert!(same.baseline.admits(Some("web"), &share));
-    let swapped = narrow(
-        &old,
-        &render(std::slice::from_ref(&share), "d2", false),
-        &defined,
-        &never,
+    r.project_items = set(&[Item::Include {
+        path: "/x.yml".into(),
+    }]);
+    let before = r.clone();
+    let rd = render(&[Item::Privileged, net("lan")], "d1", true);
+    assert!(set_service(&mut r, &rd, "web"));
+    assert_eq!(
+        r.services["web"].items,
+        set(&[Item::Privileged, net("lan")])
     );
-    assert!(!swapped.baseline.admits(Some("web"), &share));
+    assert_eq!(r.services["web"].definition_digest.as_deref(), Some("d1"));
+    assert!(r.services["web"].built);
+    assert_eq!(r.services["db"], before.services["db"]);
+    assert_eq!(r.project_items, before.project_items);
+
+    // Nothing out of scope any more: the entry goes.
+    assert!(set_service(&mut r, &render(&[], "d2", false), "web"));
+    assert!(!r.services.contains_key("web"));
+
+    // A service the render does not define changes nothing.
+    let held = r.clone();
+    assert!(!set_service(&mut r, &rd, "nope"));
+    assert_eq!(r, held);
+}
+
+/// `remove_item` drops exactly one item: an entry left empty goes, one left
+/// with no elevated item loses its digest, an item the record does not hold
+/// (a different `rw`, another service, a project item named as a service's)
+/// changes nothing.
+#[test]
+fn remove_item_drops_exactly_that_item() {
+    let mut r = record(
+        &[Item::Privileged, net("lan"), bind("/srv/a", true)],
+        Some("d1"),
+    );
+    r.project_items = set(&[Item::Include {
+        path: "/x.yml".into(),
+    }]);
+    let held = r.clone();
+    assert!(!remove_item(
+        &mut r,
+        Some("web"),
+        &bind("/srv/a", false),
+        &roots()
+    ));
+    assert!(!remove_item(&mut r, Some("db"), &net("lan"), &roots()));
+    assert!(!remove_item(&mut r, None, &net("lan"), &roots()));
+    assert_eq!(r, held);
+
+    assert!(remove_item(&mut r, Some("web"), &net("lan"), &roots()));
+    assert_eq!(
+        r.services["web"].items,
+        set(&[Item::Privileged, bind("/srv/a", true)])
+    );
+    assert_eq!(r.services["web"].definition_digest.as_deref(), Some("d1"));
+
+    // The last elevated item goes: nothing is pinned any more.
+    assert!(remove_item(
+        &mut r,
+        Some("web"),
+        &Item::Privileged,
+        &roots()
+    ));
+    assert_eq!(r.services["web"].definition_digest, None);
+    assert!(remove_item(
+        &mut r,
+        Some("web"),
+        &bind("/srv/a", true),
+        &roots()
+    ));
+    assert!(!r.services.contains_key("web"));
+
+    assert!(remove_item(
+        &mut r,
+        None,
+        &Item::Include {
+            path: "/x.yml".into()
+        },
+        &roots()
+    ));
+    assert!(r.project_items.is_empty());
+}
+
+/// `changes` reports each scope that differs, by exact item, with the
+/// elevated mark, and whether the service's definition pin moved.
+#[test]
+fn changes_report_what_was_added_removed_and_repinned() {
+    let project = ProjectName::parse("app").unwrap();
+    let before = record(&[net("lan"), bind("/srv/a", false)], None);
+    let mut after = record(
+        &[net("lan"), bind("/srv/a", true), Item::Privileged],
+        Some("d1"),
+    );
+    after.project_items = set(&[Item::Include {
+        path: "/x.yml".into(),
+    }]);
+    let c = changes(&project, Some(&before), &after, &roots());
+    assert_eq!(c.len(), 2, "{c:?}");
+    assert_eq!(c[0].service, None);
+    assert_eq!(c[0].added.len(), 1);
+    assert!(c[0].removed.is_empty());
+    let web = &c[1];
+    assert_eq!(web.project, project);
+    assert_eq!(web.service.as_deref(), Some("web"));
+    let added: Vec<(&Item, bool)> = web.added.iter().map(|i| (&i.item, i.elevated)).collect();
+    assert!(added.contains(&(&Item::Privileged, true)));
+    assert!(added.contains(&(&bind("/srv/a", true), false)));
+    assert_eq!(web.removed.len(), 1);
+    assert_eq!(web.removed[0].item, bind("/srv/a", false));
+    assert!(web.repinned);
+
+    // Nothing changed: no entry. A record from nothing: everything added.
+    assert!(changes(&project, Some(&after), &after, &roots()).is_empty());
+    let fresh = changes(&project, None, &before, &roots());
+    assert_eq!(fresh.len(), 1);
+    assert_eq!(fresh[0].added.len(), 2);
+
+    // Only the pin moved: one entry, nothing added or removed.
+    let mut moved = after.clone();
+    moved.services.get_mut("web").unwrap().definition_digest = Some("d2".into());
+    let c = changes(&project, Some(&after), &moved, &roots());
+    assert_eq!(c.len(), 1);
+    assert!(c[0].added.is_empty() && c[0].removed.is_empty() && c[0].repinned);
 }

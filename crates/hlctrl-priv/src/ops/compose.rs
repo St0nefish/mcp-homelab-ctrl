@@ -15,25 +15,29 @@
 //! its tag names on the node (CLAUDE.md, "Image Tags: The Owner's Policy").
 //!
 //! The runs that judge a render also keep the project's baseline
-//! ([`crate::baseline`], [`prepare`]): an admin's records it, a tenant's
-//! narrows it (seeding it first when there is none) and is decided with it.
+//! ([`crate::baseline`], [`prepare`]), the ceiling an admin set: an admin's
+//! run records it, a tenant's is decided with it and never changes it
+//! (seeding it first when there is none, from the running containers).
 //! `compose.config` judges with it, reports each render item's status
 //! against it and writes nothing; `compose.baseline` reads it;
-//! `compose.baseline_add` (the admin's) adds items to it.
+//! `compose.baseline_set`, `compose.baseline_add` and
+//! `compose.baseline_remove` (the admin's) change it and report what
+//! changed.
 
 use super::caller::{Caller, CallerKind};
 use crate::baseline::item::{HostRoots, Item};
 use crate::baseline::store::BaselineKey;
 use crate::baseline::{
-    Baseline, Narrowed, Record, Render, add_items, admin_baseline, admin_record, item, narrow,
-    seed, seed_record,
+    Baseline, Record, Render, add_items, admin_baseline, admin_record, ceiling, changes, item,
+    remove_item, seed, seed_record, set_service,
 };
 use crate::compose::hostfs::RealHostFs;
 use crate::lock::ExclusiveProjectLock;
 use crate::proto::docker_ops::{
-    BASELINE_ADD_ITEMS_MAX, BaselineAddParams, BaselineAddResult, BaselineOrigin, BaselineParams,
-    BaselineSource, BaselineView, ComposeBaseline, ComposeBaselineAdd, ComposeNetworks,
-    NetworksParams, NetworksReport,
+    BASELINE_ADD_ITEMS_MAX, BaselineAddParams, BaselineAddResult, BaselineChange,
+    BaselineChangeResult, BaselineOrigin, BaselineParams, BaselineRemoveParams, BaselineSetParams,
+    BaselineSource, BaselineView, ComposeBaseline, ComposeBaselineAdd, ComposeBaselineRemove,
+    ComposeBaselineSet, ComposeNetworks, NetworksParams, NetworksReport,
 };
 use crate::proto::role::{Allowance, ProjectSet, TenantRole};
 use std::collections::{BTreeMap, BTreeSet};
@@ -124,7 +128,42 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
             .map_err(|e| scrub_error(&set, e))
     });
     let r = rt.clone();
-    d.register::<ComposeBaselineAdd, _>(move |ctx, p| baseline_add(&r, ctx, &p));
+    // The ops that change a baseline are the admin's: a tenant is refused
+    // before anything is read.
+    d.register::<ComposeBaselineAdd, _>(move |ctx, p| {
+        let caller = admin_only(&p.role, &p.project, "compose.baseline_add")?;
+        check_add(&p)?;
+        let set = project_set(&r, &caller, &p.project)?;
+        baseline_add(&r, ctx, &p)
+            .map(|res| BaselineAddResult {
+                changes: scrub_changes(&set, res.changes),
+                ..res
+            })
+            .map_err(|e| scrub_error(&set, e))
+    });
+    let r = rt.clone();
+    d.register::<ComposeBaselineSet, _>(move |ctx, p| {
+        let caller = admin_only(&p.role, &p.project, "compose.baseline_set")?;
+        let set = project_set(&r, &caller, &p.project)?;
+        baseline_set(&r, ctx, &p)
+            .map(|res| BaselineChangeResult {
+                changes: scrub_changes(&set, res.changes),
+                ..res
+            })
+            .map_err(|e| scrub_error(&set, e))
+    });
+    let r = rt.clone();
+    d.register::<ComposeBaselineRemove, _>(move |ctx, p| {
+        let caller = admin_only(&p.role, &p.project, "compose.baseline_remove")?;
+        check_remove(&p)?;
+        let set = project_set(&r, &caller, &p.project)?;
+        baseline_remove(&r, ctx, &p)
+            .map(|res| BaselineChangeResult {
+                changes: scrub_changes(&set, res.changes),
+                ..res
+            })
+            .map_err(|e| scrub_error(&set, e))
+    });
     let r = rt.clone();
     d.register::<ComposeDrift, _>(move |ctx, p| {
         let caller = Caller::of(&p.role);
@@ -151,6 +190,60 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
 
 /// The rule id of an op a tenant may never call.
 pub const ADMIN_ONLY: &str = "admin_only";
+
+/// The caller of an admin-only op `op` on `project` for `role`; a tenant is
+/// `denied` (rule [`ADMIN_ONLY`]) before anything is read.
+fn admin_only(
+    role: &crate::proto::role::Role,
+    project: &ProjectName,
+    op: &str,
+) -> Result<Caller, HelperError> {
+    let caller = Caller::of(role);
+    if caller.kind() != CallerKind::Admin {
+        return Err(super::denied(
+            ADMIN_ONLY,
+            project.as_str(),
+            format!("{op} is the admin's: a tenant never changes a baseline"),
+        ));
+    }
+    Ok(caller)
+}
+
+/// `compose.baseline_add`'s request, checked before the project is opened:
+/// 1 to [`BASELINE_ADD_ITEMS_MAX`] items, each valid for its scope.
+fn check_add(p: &BaselineAddParams) -> Result<(), HelperError> {
+    if p.items.is_empty() || p.items.len() > BASELINE_ADD_ITEMS_MAX {
+        return Err(HelperError::schema(
+            "items",
+            format!("items must have 1 to {BASELINE_ADD_ITEMS_MAX} elements"),
+        ));
+    }
+    for (i, a) in p.items.iter().enumerate() {
+        item::validate(a.service.as_ref().map(|s| s.as_str()), &a.item)
+            .map_err(|e| HelperError::schema("items", format!("items[{i}]: {e}")))?;
+    }
+    Ok(())
+}
+
+/// `compose.baseline_remove`'s request, checked before the project is
+/// opened: the item is valid for its scope.
+fn check_remove(p: &BaselineRemoveParams) -> Result<(), HelperError> {
+    item::validate(p.service.as_ref().map(|s| s.as_str()), &p.item)
+        .map_err(|e| HelperError::schema("item", e))
+}
+
+/// `changes` with `set` scrubbed out of every text their items carry.
+fn scrub_changes(set: &Arc<SecretSet>, mut changes: Vec<BaselineChange>) -> Vec<BaselineChange> {
+    if set.is_empty() {
+        return changes;
+    }
+    for c in &mut changes {
+        for i in c.added.iter_mut().chain(&mut c.removed) {
+            i.item.for_each_text(|s| set.scrub_in_place(s));
+        }
+    }
+    changes
+}
 
 /// The project's whole secret set (§8.2) for `caller`, built before
 /// anything runs: an op whose output cannot be scrubbed does not run. For
@@ -334,9 +427,9 @@ fn copy_name(i: usize, f: &crate::proto::types::RelPath) -> String {
 /// every profile it declares enabled (R8, each `-f` file the candidate copy
 /// when a candidate is given), checked as a run's render is, and decided for
 /// the caller with the project's baseline: its record, or with none one
-/// seeded from the containers in memory, intersected with the render as a
-/// tenant run intersects it (an elevated item only while its definition pin
-/// holds). Nothing is written.
+/// seeded from the containers in memory, read as a tenant run reads it as
+/// the ceiling for this render (an elevated item only while its definition
+/// pin holds). Nothing is written.
 ///
 /// The report holds every entry's verdict (`host_paths`), what a run by
 /// this caller would refuse (`refusals`), and every out-of-scope item with
@@ -479,7 +572,7 @@ fn config(
         BaselineSource::Seeded
     };
     let baseline = match &caller {
-        Caller::Tenant(t) => tenant_baseline(&bctx, t, record, &render, None)?,
+        Caller::Tenant(_) => tenant_baseline(&bctx, record, &render, None)?,
         // The admin's report is judged with nothing: only its statuses read
         // the baseline, which holds what was established whatever the
         // definition is now.
@@ -1043,11 +1136,12 @@ fn remove_oneshot(rt: &Runtime, name: &OneshotName) -> bool {
 ///   ([`deployed_services`]; every service when it names none), once the
 ///   judge has admitted the run and before the verb runs (R11), so a verb
 ///   that then fails still leaves the admin's intent recorded;
-/// - a tenant's record (seeded from the containers when there is none) is
-///   intersected with the render and written back when it changed, then the
-///   run is decided with it ([`tenant_baseline`]). Nothing reads the image
-///   a service runs: an elevated item the definition pin keeps holds
-///   whatever content the tag names now.
+/// - a tenant's record (seeded from the containers when there is none, and
+///   then written whole when the verb records what it deploys) is read as
+///   the ceiling for the render, and the run is decided with it
+///   ([`tenant_baseline`]); a tenant's run never changes a record that
+///   exists. Nothing reads the image a service runs: an elevated item the
+///   definition pin keeps holds whatever content the tag names now.
 #[allow(clippy::too_many_arguments)]
 fn prepare(
     rt: &Runtime,
@@ -1154,18 +1248,15 @@ fn prepare(
     let render = render_items(&[&pre_findings, &findings], &rendered, o, &roots)?;
     let baseline = match caller {
         Caller::Admin => Baseline::empty(),
-        Caller::Tenant(t) => {
+        Caller::Tenant(_) => {
             let ctx = BaselineCtx {
                 rt,
                 o,
                 key: &key,
                 defined: defined.as_ref(),
             };
-            let write = Write {
-                lock,
-                seed: records == Records::Deployed,
-            };
-            tenant_baseline(&ctx, t, record, &render, Some(write))?
+            let seed_into = (records == Records::Deployed).then_some(lock);
+            tenant_baseline(&ctx, record, &render, seed_into)?
         }
     };
     let decision = compose::decide_for(caller, &baseline, &findings);
@@ -1250,63 +1341,28 @@ fn render_items(
 }
 
 /// A tenant's baseline for a judged render: its record (with none, one
-/// seeded from the project's containers, [`seed_record`]) intersected with
-/// the render ([`narrow`]); an elevated item survives only while its
-/// definition pin holds or `t`'s allowance names it. With `write`, a record
-/// that existed is written back when the intersection changed it (origin
-/// `tenant_narrow`), and a seeded one is written (origin `seed`) when the
-/// run records what it deploys ([`Write::seed`]); without (`compose.config`),
-/// nothing is written.
+/// seeded from the project's containers, [`seed_record`]) read as the ceiling
+/// for the render ([`ceiling`]); an elevated item admits only while its
+/// definition pin holds. The record is never changed by a tenant's run: what
+/// the render holds less than the record stays in it, for a later run to put
+/// back. With `seed_into` (a run that records what it deploys,
+/// [`Records::Deployed`]) a seeded record is written whole (origin `seed`);
+/// without (`compose.config`, a one-shot, `start`, `restart`), nothing is
+/// written, and a project with no record leaves none.
 fn tenant_baseline(
     ctx: &BaselineCtx<'_, '_>,
-    t: &crate::proto::role::TenantRole,
     record: Option<Record>,
     render: &Render,
-    write: Option<Write<'_, '_>>,
+    seed_into: Option<&ExclusiveProjectLock<'_>>,
 ) -> Result<Baseline, HelperError> {
-    let (n, seeded) = narrowed(ctx, record, render, &|svc, item| {
-        compose::decide::allowance_names(t, svc, item)
-    })?;
-    if let Some(Write { lock, seed }) = write
-        && (if seeded { seed } else { n.changed })
-    {
-        let mut r = n.record;
-        if !seeded {
-            r.origin = BaselineOrigin::TenantNarrow;
-        }
-        r.updated = crate::lock::now_rfc3339();
-        ctx.rt.baseline.write(lock, ctx.key, &r)?;
-    }
-    Ok(n.baseline)
-}
-
-/// How a tenant's run writes its baseline back ([`tenant_baseline`]).
-#[derive(Clone, Copy)]
-struct Write<'l, 'a> {
-    lock: &'l ExclusiveProjectLock<'a>,
-    /// Write a record seeded from the containers: only a run that records
-    /// what it deploys ([`Records::Deployed`]). A one-shot, `start` and
-    /// `restart` record nothing (`docs/decisions/two-caller-roles.md`), so
-    /// with no record they judge with the seed and leave none.
-    seed: bool,
-}
-
-/// `record` (with none, one seeded from the project's containers,
-/// [`seed_record`]) intersected with `render` ([`narrow`]); `names` says
-/// which elevated items outlive a failed definition pin. Whether it was
-/// seeded rides along.
-fn narrowed(
-    ctx: &BaselineCtx<'_, '_>,
-    record: Option<Record>,
-    render: &Render,
-    names: &dyn Fn(Option<&str>, &Item) -> bool,
-) -> Result<(Narrowed, bool), HelperError> {
     let (old, seeded) = match record {
         Some(r) => (r, false),
         None => (seeded_record(ctx, render)?, true),
     };
-    let defined = ctx.defined(Some(&old), render)?;
-    Ok((narrow(&old, render, &defined, names), seeded))
+    if seeded && let Some(lock) = seed_into {
+        ctx.rt.baseline.write(lock, ctx.key, &old)?;
+    }
+    Ok(ceiling(&old, render))
 }
 
 /// The record seeding the project from its running containers would write
@@ -1730,8 +1786,9 @@ fn scrub_networks(set: &Arc<SecretSet>, mut report: NetworksReport) -> NetworksR
 
 /// `compose.baseline_add`: the admin adds items to the project's record,
 /// under its EX lock, so the runs that follow treat them as established
-/// (what the server sends after the owner approved them). A tenant is
-/// `denied` (rule `admin_only`) before anything is read.
+/// (what the server sends after the owner approved them, or the admin's own
+/// `homelab_compose_baseline_add`). A tenant is `denied` (rule `admin_only`)
+/// before anything is read.
 ///
 /// - `items` holds 1 to [`BASELINE_ADD_ITEMS_MAX`] entries, each checked
 ///   ([`item::validate`]) before the project is opened: `schema` names the
@@ -1750,30 +1807,15 @@ fn scrub_networks(set: &Arc<SecretSet>, mut report: NetworksReport) -> NetworksR
 ///   elevated item it then holds was approved now or is already valid under
 ///   that digest.
 /// - The record is written (origin `admin_run`) unless nothing was added to
-///   an existing one. The items need not be in the render: a tenant run
-///   keeps only those its render names.
+///   an existing one, or the request is a `dry_run`. The items need not be
+///   in the render: a tenant run admits only those its render names.
+/// - The result's `changes` say what the record gained (and lost, where a
+///   writable item replaced a read-only one), per service.
 fn baseline_add(
     rt: &Runtime,
     ctx: &mut CallContext<'_>,
     p: &BaselineAddParams,
 ) -> Result<BaselineAddResult, HelperError> {
-    if Caller::of(&p.role).kind() != CallerKind::Admin {
-        return Err(super::denied(
-            ADMIN_ONLY,
-            p.project.as_str(),
-            "compose.baseline_add is the admin's: a tenant never adds to a baseline",
-        ));
-    }
-    if p.items.is_empty() || p.items.len() > BASELINE_ADD_ITEMS_MAX {
-        return Err(HelperError::schema(
-            "items",
-            format!("items must have 1 to {BASELINE_ADD_ITEMS_MAX} elements"),
-        ));
-    }
-    for (i, a) in p.items.iter().enumerate() {
-        item::validate(a.service.as_ref().map(|s| s.as_str()), &a.item)
-            .map_err(|e| HelperError::schema("items", format!("items[{i}]: {e}")))?;
-    }
     let o = compose::open(rt, &p.project)?;
     let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
     let scope = rt.locker.scope(ctx, &keys)?;
@@ -1802,28 +1844,189 @@ fn baseline_add(
     }
 
     let key = BaselineKey::of(&o.project);
-    let (mut record, created) = match rt.baseline.read(lock.shared(), &key)?.for_admin() {
-        Some(r) => (r, false),
-        None => {
-            let seeded = seed::from_docker(&rt.programs, &o.project.name, &RealHostFs)?;
-            (
-                seed_record(o.project.name.as_str(), seeded, Some(&render), &roots),
-                true,
-            )
-        }
-    };
+    let (mut record, created) = admin_record_or_seed(rt, &o, lock.shared(), &key, &render)?;
+    let before = record.clone();
     let wanted: Vec<(Option<&str>, &Item)> = p
         .items
         .iter()
         .map(|a| (a.service.as_ref().map(|s| s.as_str()), &a.item))
         .collect();
     let added = add_items(&mut record, &render, &wanted);
-    if created || added > 0 {
+    write_admin_change(rt, &lock, &key, &mut record, &before, created, p.dry_run)?;
+    Ok(BaselineAddResult {
+        created,
+        added,
+        changes: changes(&o.project.name, Some(&before), &record, &roots),
+    })
+}
+
+/// The project's record for an admin's change, and whether it was created:
+/// the stored one, or with none readable one seeded from the running
+/// containers ([`seed_record`], no elevated item) so what a tenant would
+/// have been admitted is kept.
+fn admin_record_or_seed(
+    rt: &Runtime,
+    o: &compose::Opened<'_>,
+    lock: &crate::lock::ProjectLock<'_>,
+    key: &BaselineKey,
+    render: &Render,
+) -> Result<(Record, bool), HelperError> {
+    match rt.baseline.read(lock, key)?.for_admin() {
+        Some(r) => Ok((r, false)),
+        None => {
+            let seeded = seed::from_docker(&rt.programs, &o.project.name, &RealHostFs)?;
+            Ok((
+                seed_record(o.project.name.as_str(), seeded, Some(render), &render.roots),
+                true,
+            ))
+        }
+    }
+}
+
+/// `compose.baseline_set`: the admin makes the service's current rendered
+/// definition its ceiling, replacing the service's entry in the project's
+/// record, under its EX lock. A tenant is `denied` (rule `admin_only`)
+/// before anything is read.
+///
+/// - The project is rendered with every profile enabled and judged for the
+///   admin as an `up` would be: the floor refuses what no caller may run
+///   (`denied`), a project that does not render is `validation_failed`, and a
+///   service the project does not define is `not_found`.
+/// - The service's entry becomes the render's items for it, with the
+///   definition digest when one is elevated ([`set_service`]); every other
+///   entry and the project items stay. With no readable record, one is
+///   seeded from the running containers first.
+/// - The record is written (origin `admin_run`) unless it already was as
+///   asked, or the request is a `dry_run`. The result's `changes` say what the service's entry gained and
+///   lost, and whether its definition pin moved.
+fn baseline_set(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &BaselineSetParams,
+) -> Result<BaselineChangeResult, HelperError> {
+    let o = compose::open(rt, &p.project)?;
+    let keys = KeySet::project(&o.project.dir_name, LockMode::Ex);
+    let scope = rt.locker.scope(ctx, &keys)?;
+    let lock = exclusive(&scope, &o)?;
+    let refused =
+        |stderr: &str| validation_failed("docker compose config refused the project", stderr);
+
+    let pre = compose::precheck(&o, None)?;
+    let pre_findings = pre.findings.clone();
+    let read_files = pre
+        .decide(&Caller::Admin, &Baseline::empty())
+        .into_result()?;
+    let profiles = compose::profiles(rt, &o, &Files::Real)?.map_err(|e| refused(&e))?;
+    let rendered = compose::render(rt, &o, &Files::Real, &profiles)?.map_err(|e| refused(&e))?;
+    let (_, findings) = compose::full_check(rt, &o, &rendered, &read_files)?;
+    let decision = compose::decide_for(&Caller::Admin, &Baseline::empty(), &findings);
+    if decision.refused() {
+        return Err(bind::denied(decision.refusals));
+    }
+    let roots = host_roots(rt);
+    let render = render_items(&[&pre_findings, &findings], &rendered, &o, &roots)?;
+
+    let key = BaselineKey::of(&o.project);
+    let (mut record, created) = admin_record_or_seed(rt, &o, lock.shared(), &key, &render)?;
+    let before = record.clone();
+    if !set_service(&mut record, &render, p.service.as_str()) {
+        return Err(HelperError::new(
+            ErrorKind::NotFound,
+            format!(
+                "project {} has no service {:?}",
+                o.project.name,
+                p.service.as_str()
+            ),
+        )
+        .with("target", p.service.as_str()));
+    }
+    write_admin_change(rt, &lock, &key, &mut record, &before, created, p.dry_run)?;
+    Ok(BaselineChangeResult {
+        created,
+        changes: changes(&o.project.name, Some(&before), &record, &roots),
+    })
+}
+
+/// `compose.baseline_remove`: the admin drops one item from a service's
+/// entry (or the project items) of the record, under its EX lock. A tenant
+/// is `denied` (rule `admin_only`) before anything is read.
+///
+/// - The item is checked ([`item::validate`]) before the project is
+///   located: `schema` names what is wrong, and nothing is written.
+/// - The record must hold exactly that item for that scope: with no
+///   readable record, no such service entry or no such item the answer is
+///   `not_found`. Nothing is rendered and nothing is seeded.
+/// - An entry left with no item is removed; one left with no elevated item
+///   loses its definition digest ([`remove_item`]).
+fn baseline_remove(
+    rt: &Runtime,
+    ctx: &mut CallContext<'_>,
+    p: &BaselineRemoveParams,
+) -> Result<BaselineChangeResult, HelperError> {
+    let project = compose::project::locate(&rt.roots, &rt.programs, &p.project)?;
+    let keys = KeySet::project(&project.dir_name, LockMode::Ex);
+    let scope = rt.locker.scope(ctx, &keys)?;
+    let lock = scope
+        .exclusive_project_lock(&project.dir_name)
+        .ok_or_else(|| HelperError::internal("the project's EX lock is not held"))?;
+    let key = BaselineKey::of(&project);
+    let not_held = |what: String| {
+        HelperError::new(ErrorKind::NotFound, what).with("target", project.name.as_str())
+    };
+    let Some(mut record) = rt.baseline.read(lock.shared(), &key)?.for_admin() else {
+        return Err(not_held(format!(
+            "project {} has no readable baseline record, so it holds no item to remove",
+            project.name
+        )));
+    };
+    let before = record.clone();
+    let roots = host_roots(rt);
+    if !remove_item(
+        &mut record,
+        p.service.as_ref().map(|s| s.as_str()),
+        &p.item,
+        &roots,
+    ) {
+        return Err(not_held(match &p.service {
+            Some(s) => format!(
+                "the baseline of project {} holds no such item for service {:?}",
+                project.name,
+                s.as_str()
+            ),
+            None => format!(
+                "the baseline of project {} holds no such project item",
+                project.name
+            ),
+        }));
+    }
+    write_admin_change(rt, &lock, &key, &mut record, &before, false, p.dry_run)?;
+    Ok(BaselineChangeResult {
+        created: false,
+        changes: changes(&project.name, Some(&before), &record, &roots),
+    })
+}
+
+/// Write `record` as the admin's (origin `admin_run`) when it differs from
+/// `before` or was just created; with `dry_run` nothing is written.
+fn write_admin_change(
+    rt: &Runtime,
+    lock: &ExclusiveProjectLock<'_>,
+    key: &BaselineKey,
+    record: &mut Record,
+    before: &Record,
+    created: bool,
+    dry_run: bool,
+) -> Result<(), HelperError> {
+    if dry_run {
+        return Ok(());
+    }
+    if created || record.project_items != before.project_items || record.services != before.services
+    {
         record.origin = BaselineOrigin::AdminRun;
         record.updated = crate::lock::now_rfc3339();
-        rt.baseline.write(&lock, &key, &record)?;
+        rt.baseline.write(lock, key, record)?;
     }
-    Ok(BaselineAddResult { created, added })
+    Ok(())
 }
 
 #[cfg(test)]

@@ -5014,10 +5014,19 @@ fn an_admin_run_records_the_baseline_a_tenant_then_keeps() {
     );
 }
 
-/// A tenant may drop an item: its run narrows the record, and the item never
-/// comes back for a tenant, read-only or writable, until an admin run.
+impl Fx {
+    /// The baseline record of project `web` as stored, byte for byte.
+    fn record_text(&self) -> Option<String> {
+        std::fs::read_to_string(self.path("baseline/web.json")).ok()
+    }
+}
+
+/// The baseline is the ceiling an admin set. A tenant may run with less (a
+/// bind mounted read-only, dropped altogether) and later put it back, up to
+/// the ceiling, without asking: its runs leave the record byte for byte as
+/// the admin wrote it. It is never admitted more than the ceiling holds.
 #[test]
-fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
+fn a_tenant_may_drop_a_bind_and_restore_it_up_to_the_ceiling() {
     let Some(fx) = Fx::new() else { return };
     if !fx.locks_ok {
         return;
@@ -5026,46 +5035,88 @@ fn a_tenant_that_drops_a_bind_cannot_bring_it_back() {
     let shared = fx.shared();
     fx.set_config(config_json(&r, &shared));
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let ceiling = fx.record_text().expect("the admin's record");
 
-    // Mounted read-only, the writable bind narrows to a read-only one.
+    // Mounted read-only: within the ceiling.
     let mut ro: Value = serde_json::from_str(&config_json(&r, &shared)).unwrap();
     ro["services"]["web"]["volumes"][0]["read_only"] = json!(true);
     fx.set_config(ro.to_string());
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
-    let rec = fx.record().unwrap();
-    assert_eq!(rec["origin"], "tenant_narrow");
-    assert_eq!(
-        rec["services"]["web"]["items"],
-        json!([{"kind": "bind", "source": shared, "rw": false}])
-    );
-    fx.set_config(config_json(&r, &shared));
-    let res = fx.up_as(&web_tenant());
-    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
 
-    // Dropped altogether, it is gone.
+    // Dropped altogether.
     fx.set_config(config_json(&r, "./data"));
     assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
-    assert_eq!(fx.record().unwrap()["services"], json!({}));
-    ro["services"]["web"]["volumes"][0]["read_only"] = json!(true);
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+
+    // Restored read-only, then writable: the ceiling holds both.
     fx.set_config(ro.to_string());
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    fx.set_config(config_json(&r, &shared));
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+
+    // Beyond the ceiling: another host path is refused, and the refusal
+    // leaves the record as it was.
+    fx.set_config(config_json(&r, "/mnt/elsewhere"));
     let res = fx.up_as(&web_tenant());
     assert_eq!(err_kind(&res), "bind_denied", "{res}");
-    assert_eq!(
-        res["error"]["data"]["violations"][0]["item"],
-        json!({"kind": "bind", "source": shared, "rw": false})
-    );
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+}
 
-    // An admin run restores it.
+/// A tenant's one-shot, `start`, `restart` and `up` run with less than the
+/// ceiling leave the record untouched; with no record, only an `up` seeds one
+/// (a one-shot, `start` and `restart` judge with the seed and leave none).
+#[test]
+fn a_tenant_run_with_less_leaves_the_record_alone() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, "./data"));
+    for verb in ["start", "restart"] {
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &web_tenant(),
+        );
+        assert!(res.get("result").is_some(), "{verb}: {res}");
+        assert!(fx.record().is_none(), "{verb} seeds nothing");
+    }
+    let oneshot = json!({"project": "web", "service": "web", "argv": ["id"]});
+    let res = fx.call_as("compose.oneshot", oneshot.clone(), &web_tenant());
+    assert!(res.get("result").is_some(), "{res}");
+    assert!(fx.record().is_none(), "a one-shot seeds nothing");
+
     fx.set_config(config_json(&r, &shared));
     assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
-    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    let ceiling = fx.record_text().expect("the admin's record");
+    fx.set_config(config_json(&r, "./data"));
+    for verb in ["start", "restart", "up"] {
+        let res = fx.call_as(
+            "compose.run",
+            json!({"project": "web", "verb": verb}),
+            &web_tenant(),
+        );
+        assert!(res.get("result").is_some(), "{verb}: {res}");
+        assert_eq!(
+            fx.record_text().as_deref(),
+            Some(ceiling.as_str()),
+            "{verb}"
+        );
+    }
+    let res = fx.call_as("compose.oneshot", oneshot, &web_tenant());
+    assert!(res.get("result").is_some(), "{res}");
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
 }
 
 /// R2: a tenant keeps the admin's privileged service while its definition is
 /// unchanged (a new image tag included), and is refused once it changes
-/// `command`, `entrypoint`, `user` or `environment`; the item does not come
-/// back when the definition is restored. An allowance that names the item
-/// admits it whatever the definition.
+/// `command`, `entrypoint`, `user` or `environment`; the record still holds
+/// the item, so the approved definition restored admits it again. An
+/// allowance that names the item admits it whatever the definition.
 #[test]
 fn a_changed_definition_loses_a_privileged_baseline_item() {
     for (key, value) in [
@@ -5104,9 +5155,53 @@ fn a_changed_definition_loses_a_privileged_baseline_item() {
         assert_eq!(ok(&fx.up_as(&holder))["exit_code"], 0, "{key}");
 
         fx.set_config(privileged);
-        let res = fx.up_as(&web_tenant());
-        assert_eq!(err_kind(&res), "bind_denied", "{key}: restored: {res}");
+        assert_eq!(
+            ok(&fx.up_as(&web_tenant()))["exit_code"],
+            0,
+            "{key}: restored to the approved definition"
+        );
     }
+}
+
+/// A tenant may drop an elevated item (`privileged`) and restore it, but
+/// only in the definition the admin approved: dropped together with a
+/// change of another definition field, restoring `privileged` while that
+/// field is still changed is refused, and restoring the field too admits it.
+/// No tenant run changes the record.
+#[test]
+fn a_tenant_restores_an_elevated_item_only_in_its_approved_definition() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let ceiling = fx.record_text().expect("the admin's record");
+
+    // Dropped, with another field changed in the same run: nothing elevated
+    // is asked for, so it runs.
+    fx.set_config(web_config(&r, json!({"command": ["sh", "-c", "id"]})));
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+
+    // Restored while the other field is still changed: another definition.
+    fx.set_config(web_config(
+        &r,
+        json!({"privileged": true, "command": ["sh", "-c", "id"]}),
+    ));
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    assert_eq!(
+        res["error"]["data"]["violations"][0]["rule"],
+        "capability:privileged"
+    );
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+
+    // Restored to the approved definition.
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
 }
 
 /// A service that builds its image never keeps a privileged item from the
@@ -5297,7 +5392,7 @@ fn a_tenant_run_seeds_the_baseline_from_the_containers() {
     assert_eq!(
         rec["services"]["web"]["items"],
         json!([{"kind": "bind", "source": shared, "rw": true}]),
-        "the seed is intersected with the render: {rec}"
+        "the seed is written whole: {rec}"
     );
     assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
 
@@ -5685,7 +5780,11 @@ fn baseline_add_unions_items_into_the_record() {
     let r = fx.root.display().to_string();
     let shared = fx.shared();
     set_web_config(&fx, &r, json!({"privileged": true}));
-    let add = |items: Value| ok(&fx.baseline_add_as(&admin(), items)).clone();
+    // The counts of an add; its `changes` are checked below.
+    let add = |items: Value| {
+        let res = ok(&fx.baseline_add_as(&admin(), items)).clone();
+        json!({"created": res["created"], "added": res["added"]})
+    };
     let bind =
         |rw: bool| json!({"service": "web", "item": {"kind": "bind", "source": shared, "rw": rw}});
 
@@ -5793,6 +5892,439 @@ fn baseline_add_holds_the_project_lock_in_ex() {
     assert_eq!(held["key"]["kind"], "project");
     assert_eq!(held["mode"], "ex");
     assert_eq!(ok(&h.join().unwrap())["added"], 1);
+}
+
+impl Fx {
+    fn baseline_set_as(&self, role: &Value, service: &str) -> Value {
+        self.call_as(
+            "compose.baseline_set",
+            json!({"project": "web", "service": service}),
+            role,
+        )
+    }
+
+    fn baseline_remove_as(&self, role: &Value, service: Option<&str>, item: Value) -> Value {
+        let mut params = json!({"project": "web", "item": item});
+        if let Some(s) = service {
+            params["service"] = json!(s);
+        }
+        self.call_as("compose.baseline_remove", params, role)
+    }
+}
+
+/// `compose.baseline_add` reports what it added, per scope.
+#[test]
+fn baseline_add_reports_its_changes() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    set_web_config(&fx, &r, json!({"privileged": true}));
+    let res = ok(&fx.baseline_add_as(
+        &admin(),
+        json!([{"service": "web", "item": {"kind": "privileged"}},
+               {"item": {"kind": "include", "path": "/srv/x.yml"}}]),
+    ))
+    .clone();
+    assert_eq!(
+        res["changes"],
+        json!([
+            {"project": "web", "added": [{"item": {"kind": "include", "path": "/srv/x.yml"},
+                                          "elevated": false}], "removed": []},
+            {"project": "web", "service": "web",
+             "added": [{"item": {"kind": "privileged"}, "elevated": true}],
+             "removed": [], "repinned": true}
+        ]),
+        "{res}"
+    );
+    // Nothing new: no change, and nothing is rewritten.
+    let text = fx.record_text().unwrap();
+    let again = ok(&fx.baseline_add_as(
+        &admin(),
+        json!([{"service": "web", "item": {"kind": "privileged"}}]),
+    ))
+    .clone();
+    assert_eq!(again["added"], 0);
+    assert_eq!(again["changes"], json!([]));
+    assert_eq!(fx.record_text().as_deref(), Some(text.as_str()));
+}
+
+/// `compose.baseline_set` and `compose.baseline_remove` are the admin's: a
+/// tenant is denied before anything is read, and no record is written or
+/// changed.
+#[test]
+fn baseline_set_and_remove_are_admin_only() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, &fx.shared()));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let ceiling = fx.record_text().unwrap();
+    fx.clear_log();
+    let holder = tenant_holding(&["web"], json!({"privileged": true}));
+    for role in [
+        web_tenant(),
+        holder,
+        tenant(&["other"], true),
+        tenant(&[], false),
+    ] {
+        for res in [
+            fx.baseline_set_as(&role, "web"),
+            fx.baseline_remove_as(&role, Some("web"), json!({"kind": "privileged"})),
+            fx.baseline_add_as(
+                &role,
+                json!([{"service": "web", "item": {"kind": "privileged"}}]),
+            ),
+        ] {
+            assert_eq!(err_kind(&res), "denied", "{role}: {res}");
+            assert_eq!(res["error"]["data"]["rule"], "admin_only", "{role}");
+        }
+    }
+    assert!(fx.runs().is_empty(), "nothing ran for a tenant");
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+}
+
+/// `compose.baseline_set` makes the rendered definition of one service its
+/// ceiling: with no record it creates one, a changed render replaces the
+/// service's entry (and re-pins an elevated item to today's definition, so a
+/// tenant then keeps it), another service and the project items stay, and an
+/// unchanged render writes nothing.
+#[test]
+fn baseline_set_replaces_the_services_entry_with_its_render() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, &shared));
+    let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    assert_eq!(res["created"], true);
+    assert_eq!(
+        res["changes"],
+        json!([{"project": "web", "service": "web",
+                "added": [{"item": {"kind": "bind", "source": shared, "rw": true},
+                           "elevated": false}],
+                "removed": []}]),
+        "{res}"
+    );
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "admin_run");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": shared, "rw": true}])
+    );
+    assert!(
+        fx.runs()
+            .iter()
+            .all(|r| r.argv.first().map(String::as_str) != Some("up"))
+    );
+
+    // Unchanged: no change, no write.
+    let text = fx.record_text().unwrap();
+    let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    assert_eq!(res, json!({"created": false, "changes": []}));
+    assert_eq!(fx.record_text().as_deref(), Some(text.as_str()));
+
+    // The service now needs `privileged` and no longer the bind: the entry
+    // is replaced, and the tenant keeps what was set.
+    fx.set_config(web_config(&r, json!({"privileged": true})));
+    assert_eq!(err_kind(&fx.up_as(&web_tenant())), "bind_denied");
+    let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    let change = &res["changes"][0];
+    assert_eq!(
+        change["added"],
+        json!([{"item": {"kind": "privileged"}, "elevated": true}]),
+        "{res}"
+    );
+    assert_eq!(change["removed"][0]["item"]["kind"], "bind", "{res}");
+    assert_eq!(change["repinned"], true);
+    let rec = fx.record().unwrap();
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "privileged"}])
+    );
+    assert!(
+        rec["services"]["web"]["definition_digest"]
+            .as_str()
+            .is_some_and(|d| d.starts_with("sha256:")),
+        "{rec}"
+    );
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+    // A definition changed since (an environment variable) is re-pinned by
+    // another set, with no item added or removed.
+    fx.set_config(web_config(
+        &r,
+        json!({"privileged": true, "environment": {"A": "1"}}),
+    ));
+    assert_eq!(err_kind(&fx.up_as(&web_tenant())), "bind_denied");
+    let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    assert_eq!(
+        res["changes"][0]["added"].as_array().map(Vec::len),
+        Some(0),
+        "{res}"
+    );
+    assert_eq!(res["changes"][0]["repinned"], true);
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+
+    // Nothing out of scope left: the entry goes.
+    fx.set_config(config_json(&r, "./data"));
+    let res = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    assert_eq!(
+        res["changes"][0]["removed"].as_array().map(Vec::len),
+        Some(1)
+    );
+    assert_eq!(fx.record().unwrap()["services"], json!({}));
+}
+
+/// `compose.baseline_set` of a service the project does not define is
+/// `not_found`, a malformed service name is refused and a project that does
+/// not render is an error: none writes a record.
+#[test]
+fn baseline_set_refuses_what_it_cannot_judge() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    fx.set_config(config_json(&r, &fx.shared()));
+    let res = fx.baseline_set_as(&admin(), "nope");
+    assert_eq!(err_kind(&res), "not_found", "{res}");
+    assert!(fx.record().is_none());
+    let res = fx.call_as(
+        "compose.baseline_set",
+        json!({"project": "web", "service": "../web"}),
+        &admin(),
+    );
+    assert!(res.get("error").is_some(), "{res}");
+    assert!(fx.record().is_none());
+    // A render that is no config: refused, nothing recorded.
+    fx.set_config("{\"services\": 5}".to_string());
+    let res = fx.baseline_set_as(&admin(), "web");
+    assert!(res.get("error").is_some(), "{res}");
+    assert!(fx.record().is_none());
+}
+
+/// `compose.baseline_remove` drops exactly the item named, as
+/// `compose.baseline` reports it: an entry left without an elevated item
+/// loses its pin, a tenant is then admitted only the rest, and the item is
+/// reported as removed.
+#[test]
+fn baseline_remove_drops_one_item_from_the_ceiling() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    let mut cfg: Value = serde_json::from_str(&config_json(&r, &shared)).unwrap();
+    cfg["services"]["web"]["privileged"] = json!(true);
+    fx.set_config(cfg.to_string());
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    assert_eq!(ok(&fx.up_as(&web_tenant()))["exit_code"], 0);
+
+    let res =
+        ok(&fx.baseline_remove_as(&admin(), Some("web"), json!({"kind": "privileged"}))).clone();
+    assert_eq!(
+        res,
+        json!({"created": false, "changes": [{
+            "project": "web", "service": "web", "added": [],
+            "removed": [{"item": {"kind": "privileged"}, "elevated": true}],
+            "repinned": true}]}),
+    );
+    let rec = fx.record().unwrap();
+    assert_eq!(rec["origin"], "admin_run");
+    assert_eq!(
+        rec["services"]["web"]["items"],
+        json!([{"kind": "bind", "source": shared, "rw": true}])
+    );
+    assert_eq!(rec["services"]["web"]["definition_digest"], Value::Null);
+    // The tenant is refused the privileged item it no longer has, and not
+    // the bind it still does.
+    let res = fx.up_as(&web_tenant());
+    assert_eq!(err_kind(&res), "bind_denied", "{res}");
+    let rules: Vec<&str> = res["error"]["data"]["violations"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|v| v["rule"].as_str().unwrap())
+        .collect();
+    assert_eq!(rules, ["capability:privileged"], "{res}");
+
+    // The last item goes with its entry.
+    ok(&fx.baseline_remove_as(
+        &admin(),
+        Some("web"),
+        json!({"kind": "bind", "source": shared, "rw": true}),
+    ));
+    assert_eq!(fx.record().unwrap()["services"], json!({}));
+}
+
+/// `compose.baseline_remove` is exact and adversary-proof: an item the record
+/// does not hold (another `rw`, another service, a project item named as a
+/// service's), a project with no record and a malformed item are refused,
+/// and the record is never written.
+#[test]
+fn baseline_remove_refuses_what_the_record_does_not_hold() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    let bind = |rw: bool| json!({"kind": "bind", "source": shared, "rw": rw});
+    // No record at all.
+    let res = fx.baseline_remove_as(&admin(), Some("web"), bind(true));
+    assert_eq!(err_kind(&res), "not_found", "{res}");
+    assert!(fx.record().is_none(), "remove seeds nothing");
+
+    fx.set_config(config_json(&r, &shared));
+    assert_eq!(ok(&fx.up_as(&admin()))["exit_code"], 0);
+    let ceiling = fx.record_text().unwrap();
+    for (service, item) in [
+        (Some("web"), bind(false)),
+        (Some("web"), json!({"kind": "privileged"})),
+        (Some("nope"), bind(true)),
+        (None, json!({"kind": "include", "path": "/srv/x.yml"})),
+    ] {
+        let res = fx.baseline_remove_as(&admin(), service, item.clone());
+        assert_eq!(err_kind(&res), "not_found", "{service:?} {item}: {res}");
+    }
+    for (service, item) in [
+        // A project item takes no service; a service item needs one.
+        (
+            Some("web"),
+            json!({"kind": "include", "path": "/srv/x.yml"}),
+        ),
+        (None, bind(true)),
+        (
+            Some("web"),
+            json!({"kind": "bind", "source": "etc", "rw": true}),
+        ),
+        (
+            Some("web"),
+            json!({"kind": "bind", "source": "/etc//x", "rw": true}),
+        ),
+        (Some("web"), json!({"kind": "cap", "name": "A\u{0}"})),
+    ] {
+        let res = fx.baseline_remove_as(&admin(), service, item.clone());
+        assert_eq!(err_kind(&res), "schema", "{service:?} {item}: {res}");
+    }
+    // A path-like or glob project or service name never reaches a file.
+    for project in ["../web", "web/../web", "web.json", "we*", "/etc/passwd", ""] {
+        let res = fx.call_as(
+            "compose.baseline_remove",
+            json!({"project": project, "service": "web", "item": bind(true)}),
+            &admin(),
+        );
+        assert!(res.get("error").is_some(), "{project:?}: {res}");
+        let res = fx.call_as(
+            "compose.baseline_set",
+            json!({"project": project, "service": "web"}),
+            &admin(),
+        );
+        assert!(res.get("error").is_some(), "{project:?}: {res}");
+    }
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+}
+
+/// A `dry_run` of `_set`, `_remove` and `_add` reports exactly the changes the
+/// real call then makes, and writes nothing: no record is created, no
+/// existing record rewritten.
+#[test]
+fn a_dry_run_reports_the_change_and_writes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    let r = fx.root.display().to_string();
+    let shared = fx.shared();
+    fx.set_config(config_json(&r, &shared));
+    let dry = |method: &str, params: Value| ok(&fx.call_as(method, params, &admin())).clone();
+
+    // No record: the set would create one, and creates none.
+    let preview = dry(
+        "compose.baseline_set",
+        json!({"project": "web", "service": "web", "dry_run": true}),
+    );
+    assert_eq!(preview["created"], true);
+    assert!(fx.record().is_none());
+    let done = ok(&fx.baseline_set_as(&admin(), "web")).clone();
+    assert_eq!(done, preview);
+    let ceiling = fx.record_text().unwrap();
+
+    // A remove and an add against the record: previewed, then made.
+    let item = json!({"kind": "bind", "source": shared, "rw": true});
+    let remove = json!({"project": "web", "service": "web", "item": item});
+    let mut preview_params = remove.clone();
+    preview_params["dry_run"] = json!(true);
+    let preview = dry("compose.baseline_remove", preview_params);
+    assert_eq!(preview["changes"][0]["removed"][0]["item"], item);
+    assert_eq!(fx.record_text().as_deref(), Some(ceiling.as_str()));
+    let done = dry("compose.baseline_remove", remove);
+    assert_eq!(done, preview);
+    assert_eq!(fx.record().unwrap()["services"], json!({}));
+
+    let add = json!({"project": "web", "items": [{"service": "web", "item": item}]});
+    let mut preview_params = add.clone();
+    preview_params["dry_run"] = json!(true);
+    let after_remove = fx.record_text().unwrap();
+    let preview = dry("compose.baseline_add", preview_params);
+    assert_eq!(preview["added"], 1);
+    assert_eq!(fx.record_text().as_deref(), Some(after_remove.as_str()));
+    assert_eq!(dry("compose.baseline_add", add), preview);
+    assert_eq!(
+        fx.record().unwrap()["services"]["web"]["items"],
+        json!([item])
+    );
+
+    // A preview is refused as the call is: not found, not held.
+    let res = fx.call_as(
+        "compose.baseline_set",
+        json!({"project": "web", "service": "nope", "dry_run": true}),
+        &admin(),
+    );
+    assert_eq!(err_kind(&res), "not_found", "{res}");
+    let res = fx.call_as(
+        "compose.baseline_remove",
+        json!({"project": "web", "service": "web", "dry_run": true,
+               "item": {"kind": "privileged"}}),
+        &admin(),
+    );
+    assert_eq!(err_kind(&res), "not_found", "{res}");
+}
+
+/// `compose.baseline_set` and `_remove` hold the project's lock in EX while
+/// they work, as `_add` does.
+#[test]
+fn baseline_set_holds_the_project_lock_in_ex() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("fx/profiles.sleep"), "1").unwrap();
+    let fx = Arc::new(fx);
+    let bg = fx.clone();
+    let h = thread::spawn(move || bg.baseline_set_as(&admin(), "web"));
+    let deadline = std::time::Instant::now() + Duration::from_secs(5);
+    let held = loop {
+        let r = fx.call("lock.status", json!({}));
+        let rows = ok(&r).as_array().cloned().unwrap_or_default();
+        if let Some(row) = rows.into_iter().find(|l| l["key"]["name"] == "web") {
+            break row;
+        }
+        assert!(
+            std::time::Instant::now() < deadline,
+            "the lock was never seen"
+        );
+        thread::sleep(Duration::from_millis(50));
+    };
+    assert_eq!(held["key"]["kind"], "project");
+    assert_eq!(held["mode"], "ex");
+    ok(&h.join().unwrap());
 }
 
 /// T3: the roots `elevated` judges a bind against are every root of the

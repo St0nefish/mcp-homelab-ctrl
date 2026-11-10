@@ -482,39 +482,3 @@ fn a_baseline_bind_admits_a_narrower_mount() {
         ["/srv/media:not_allowed"]
     );
 }
-
-/// The R2 lift: an allowance names an item by the field that admits it, and
-/// a bind by a `binds` entry covering its source in a mode that admits it.
-#[test]
-fn the_allowance_names_an_item_by_its_field() {
-    let role = |all: AllowanceFields| {
-        TenantRole::new(
-            ProjectSet::one(ProjectName::parse("app").unwrap()),
-            Allowance::from_parts(all, []),
-        )
-    };
-    let t = role(AllowanceFields {
-        privileged: true,
-        binds: vec![crate::proto::role::BindGrant {
-            source: crate::proto::role::AbsPath::parse("/run").unwrap(),
-            mode: Mode::Ro,
-        }],
-        ..AllowanceFields::default()
-    });
-    let sock = |rw| Item::Bind {
-        source: "/run/docker.sock".into(),
-        rw,
-    };
-    assert!(allowance_names(&t, Some("web"), &Item::Privileged));
-    assert!(allowance_names(&t, Some("web"), &sock(false)));
-    assert!(!allowance_names(&t, Some("web"), &sock(true)));
-    assert!(!allowance_names(
-        &t,
-        Some("web"),
-        &Item::Cap {
-            name: "SYS_ADMIN".into()
-        }
-    ));
-    let none = role(AllowanceFields::default());
-    assert!(!allowance_names(&none, Some("web"), &Item::Privileged));
-}

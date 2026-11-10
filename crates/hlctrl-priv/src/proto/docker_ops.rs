@@ -2653,10 +2653,10 @@ pub struct ComposePsRow {
     pub image: String,
 }
 
-/// `compose.baseline`: a project's baseline (the out-of-scope items an
-/// admin established, which a tenant may keep), or, when none is recorded,
-/// what seeding it from the project's containers would record now. Reads
-/// only; never writes the record.
+/// `compose.baseline`: a project's baseline (the ceiling of out-of-scope
+/// items an admin established, which a tenant may work up to), or, when none
+/// is recorded, what seeding it from the project's containers would record
+/// now. Reads only; never writes the record.
 pub struct ComposeBaseline;
 
 impl Op for ComposeBaseline {
@@ -2681,13 +2681,12 @@ pub struct BaselineParams {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 #[serde(rename_all = "snake_case")]
 pub enum BaselineOrigin {
-    /// An admin run that judged the project: the record is its render.
+    /// An admin wrote it: a run that judged the project (the record is its
+    /// render), or `compose.baseline_set`, `_add` or `_remove`.
     AdminRun,
     /// Seeded from the project's containers when a tenant first ran it
     /// (or, in a view with `exists: false`, what seeding would record).
     Seed,
-    /// A tenant run whose render held less than the record.
-    TenantNarrow,
 }
 
 /// A project's baseline as `compose.baseline` reports it.
@@ -2695,8 +2694,8 @@ pub enum BaselineOrigin {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BaselineView {
     /// A record exists. `false`: the view is a seed preview, what a tenant's
-    /// first run would seed from the containers before it intersects it
-    /// with its render (no definition digest is taken without a render).
+    /// first run would seed from the containers (no definition digest is
+    /// taken without a render).
     pub exists: bool,
     pub origin: BaselineOrigin,
     /// When the record was written (RFC 3339, UTC); absent for a preview.
@@ -2714,9 +2713,9 @@ pub struct BaselineView {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BaselineServiceView {
     /// The service definition's digest without its image tag and digest,
-    /// recorded when the service has an elevated item: a tenant keeps an
-    /// elevated item only while the definition still has this digest and
-    /// the service builds no image, unless its allowance names the item.
+    /// recorded when the service has an elevated item: a tenant is admitted
+    /// an elevated item only while the definition has this digest and the
+    /// service builds no image, unless its allowance names the item.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub definition_digest: Option<String>,
     /// The service built its image when the record was written.
@@ -2799,6 +2798,10 @@ pub struct BaselineAddParams {
     pub role: Role,
     /// 1 to [`BASELINE_ADD_ITEMS_MAX`] items.
     pub items: Vec<BaselineAddItem>,
+    /// Report the changes the call would make and write nothing (no record
+    /// is created either): what an approval shows before the call is made.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
 }
 
 /// One item to add: a service's (`service` set) or a project item.
@@ -2816,10 +2819,110 @@ pub struct BaselineAddItem {
 #[cfg_attr(test, derive(schemars::JsonSchema))]
 pub struct BaselineAddResult {
     /// No readable record existed: one was created (seeded from the
-    /// containers, then the items added).
+    /// containers, then the items added); with `dry_run`, one would be.
     pub created: bool,
     /// How many of the items the record did not already admit.
     pub added: usize,
+    /// What the call changed, per service and for the project's own items.
+    #[serde(default)]
+    pub changes: Vec<BaselineChange>,
+}
+
+/// One change to a project's baseline record, in one scope: the project's
+/// own items (`service` absent) or one service's. Every op that writes a
+/// record reports its changes as these, so a caller can keep a history.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineChange {
+    pub project: ProjectName,
+    /// The compose service whose entry changed; absent for the project's
+    /// own items.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<String>,
+    /// Items the record now holds that it did not.
+    pub added: Vec<BaselineItemView>,
+    /// Items the record held that it no longer does.
+    pub removed: Vec<BaselineItemView>,
+    /// The service's recorded definition digest changed: a tenant's
+    /// elevated items are now pinned to another definition (or to none).
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub repinned: bool,
+}
+
+/// `compose.baseline_set`: a service's ceiling becomes what the project's
+/// compose files render for it now, replacing its entry. The admin's only,
+/// under the project's EX lock; a tenant is `denied` (rule `admin_only`).
+///
+/// The project is rendered with every profile enabled and judged for the
+/// admin (the floor refuses what no caller may run). A service the project
+/// does not define is `not_found`. With no readable record, one is seeded
+/// from the running containers first (no elevated item), then the service's
+/// entry replaced. Nothing is written when the entry already is the render.
+pub struct ComposeBaselineSet;
+
+impl Op for ComposeBaselineSet {
+    const METHOD: Method = Method::ComposeBaselineSet;
+    type Params = BaselineSetParams;
+    type Result = BaselineChangeResult;
+}
+
+/// `compose.baseline_set`'s request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineSetParams {
+    pub project: ProjectName,
+    /// Who the request is made for: the admin, or it is `denied`.
+    pub role: Role,
+    /// The compose service whose ceiling is set.
+    pub service: ServiceName,
+    /// Report the changes the call would make and write nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// `compose.baseline_remove`: one item dropped from a service's ceiling (or
+/// from the project's own items), exactly as `compose.baseline` reports it.
+/// The admin's only, under the project's EX lock; a tenant is `denied` (rule
+/// `admin_only`). `not_found` when the project has no record, or the record
+/// does not hold exactly that item for that scope. Reads no compose file and
+/// seeds nothing.
+pub struct ComposeBaselineRemove;
+
+impl Op for ComposeBaselineRemove {
+    const METHOD: Method = Method::ComposeBaselineRemove;
+    type Params = BaselineRemoveParams;
+    type Result = BaselineChangeResult;
+}
+
+/// `compose.baseline_remove`'s request.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct BaselineRemoveParams {
+    pub project: ProjectName,
+    /// Who the request is made for: the admin, or it is `denied`.
+    pub role: Role,
+    /// The compose service whose entry holds the item; absent for a project
+    /// item.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub service: Option<ServiceName>,
+    pub item: crate::baseline::item::Item,
+    /// Report the changes the call would make and write nothing.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub dry_run: bool,
+}
+
+/// What `compose.baseline_set` and `compose.baseline_remove` did.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct BaselineChangeResult {
+    /// No readable record existed: one was created (seeded from the
+    /// containers, then changed); with `dry_run`, one would be.
+    pub created: bool,
+    /// What changed (with `dry_run`, what would); empty when the record
+    /// already is as asked.
+    pub changes: Vec<BaselineChange>,
 }
 
 /// One baseline item, and whether it is elevated (root equivalent on the
