@@ -3385,3 +3385,112 @@ fn the_absolute_form_follows_no_symlink_and_no_hardlink() {
     assert_eq!(data(&r, "reason"), "hardlinked");
     assert_eq!(std::fs::read(o.join("two")).unwrap(), b"1");
 }
+
+// ---------------------------------------------------------------------------
+// dir.rename
+// ---------------------------------------------------------------------------
+
+fn dir_rename(fx: &Fx, from: Value, to: Value) -> Value {
+    fx.call("dir.rename", json!({"from": from, "to": to}))
+}
+
+fn apps(rel: &str) -> Value {
+    json!({"root": "apps", "rel": rel})
+}
+
+/// A project directory is renamed in its projects root, keeping its
+/// contents, and back; nothing is ever replaced.
+#[test]
+fn dir_rename_moves_a_project_directory_and_never_replaces() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::fs::write(fx.path("apps/web/.env"), b"A=1\n").unwrap();
+    let r = dir_rename(&fx, apps("web"), apps("site"));
+    let r = result(&r);
+    assert_eq!(r["after"]["kind"], "dir");
+    assert!(!fx.path("apps/web").exists());
+    assert_eq!(std::fs::read(fx.path("apps/site/.env")).unwrap(), b"A=1\n");
+    mkdir(&fx.path("apps/web"), 0o755);
+    let r = dir_rename(&fx, apps("site"), apps("web"));
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "exists");
+    assert!(fx.path("apps/site/.env").exists(), "nothing replaced");
+}
+
+/// Only a first-level entry of a projects root, in one root, by the admin:
+/// the root itself, a deeper path, `..`, another root, a plain root and a
+/// tenant are all refused, nothing renamed.
+#[test]
+fn dir_rename_refuses_anything_but_a_project_directory() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/sub"), 0o755);
+    mkdir(&fx.path("data/a"), 0o755);
+    for (from, to, want) in [
+        (apps("."), apps("x"), "schema"),
+        (apps("web/sub"), apps("sub"), "schema"),
+        (apps("web"), apps("web/sub2"), "schema"),
+        (apps("../web"), apps("x"), "schema"),
+        (apps("web"), json!({"root": "data", "rel": "web"}), "schema"),
+        (
+            json!({"root": "data", "rel": "a"}),
+            json!({"root": "data", "rel": "b"}),
+            "denied",
+        ),
+        (apps("web"), apps("web"), "schema"),
+    ] {
+        let r = dir_rename(&fx, from.clone(), to.clone());
+        assert_eq!(kind(&r), want, "{from} -> {to}: {r}");
+    }
+    let r = fx.call(
+        "dir.rename",
+        as_tenant(json!({"from": apps("web"), "to": apps("x")})),
+    );
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "admin_only");
+    assert!(fx.path("apps/web/compose.yml").exists());
+}
+
+/// A symlink in a project directory's place is never followed: refused,
+/// and neither it nor its target moves.
+#[test]
+fn dir_rename_refuses_a_symlink() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    std::os::unix::fs::symlink(fx.path("apps/web"), fx.path("apps/link")).unwrap();
+    let r = dir_rename(&fx, apps("link"), apps("moved"));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "symlink");
+    assert!(fx.path("apps/link").symlink_metadata().is_ok());
+    assert!(!fx.path("apps/moved").exists());
+    assert!(fx.path("apps/web").is_dir());
+}
+
+/// A process working in the directory holds it: `conflict`, reason `held`,
+/// naming it; once it is gone the rename goes through.
+#[test]
+fn dir_rename_refuses_a_directory_in_use() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    mkdir(&fx.path("apps/web/data"), 0o755);
+    let mut child = std::process::Command::new("sleep")
+        .arg("30")
+        .current_dir(fx.path("apps/web/data"))
+        .spawn()
+        .unwrap();
+    let r = dir_rename(&fx, apps("web"), apps("site"));
+    let _ = child.kill();
+    let _ = child.wait();
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "held");
+    let holders = data(&r, "holders").to_string();
+    assert!(holders.contains("cwd"), "{holders}");
+    assert!(fx.path("apps/web").is_dir(), "nothing renamed");
+    let r = dir_rename(&fx, apps("web"), apps("site"));
+    result(&r);
+}

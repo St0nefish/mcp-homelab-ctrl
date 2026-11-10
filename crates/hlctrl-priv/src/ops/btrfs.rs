@@ -773,9 +773,22 @@ fn destroy_check(
 /// The id of the top level of every btrfs filesystem.
 const TOP_LEVEL_ID: u64 = 5;
 
-/// The project a path is the directory of: a projects root's first level.
+/// The project a path is the directory of: a projects root's first level
+/// that holds a compose file, the rule `dir.remove` keeps for a plain
+/// directory (§11.4). A teardown removes the project's compose files first,
+/// so its subvolume can then be deleted; one that still holds one is a live
+/// project. A directory that cannot be read counts as a project: that fails
+/// closed.
 fn project_dir_of(c: &Checked<'_>, rel: &RelPath) -> Option<String> {
-    (c.root.projects && rel.depth() == 1).then(|| rel.first().to_string())
+    if !(c.root.projects && rel.depth() == 1) {
+        return None;
+    }
+    let holds_compose = open_beneath(c.root.fd.as_fd(), rel.as_str(), DIR_RDONLY, "the subvolume")
+        .and_then(|d| {
+            crate::fsops::dir::has_entry_named(d.as_fd(), super::project::COMPOSE_FILENAMES)
+        })
+        .unwrap_or(true);
+    holds_compose.then(|| rel.first().to_string())
 }
 
 /// A delete refused for its blockers: `conflict`, reason `blocked`, the

@@ -12,7 +12,7 @@ use super::ops::Op;
 use super::role::Role;
 use super::stream::{Sha256Hex, StreamIn};
 use super::types::{
-    Account, Expect, FsPathRef, Kind, ModeBits, Mutated, NameError, ProjectName, RelPath,
+    Account, Expect, FsPathRef, Kind, ModeBits, Mutated, NameError, PathRef, ProjectName, RelPath,
     RemoveExpect, SecretName, Stat,
 };
 use crate::env::EnvKey;
@@ -425,6 +425,31 @@ pub struct FileRenameParams {
 impl Op for FileRename {
     const METHOD: Method = Method::FileRename;
     type Params = FileRenameParams;
+    /// `before` is the source's stat, `after` the destination's.
+    type Result = Mutated;
+}
+
+/// `dir.rename`: rename a project directory (a plain directory or a btrfs
+/// subvolume) to another name in the same projects root, never replacing.
+/// Both names are first-level entries of one `projects: true` root; the
+/// admin's only. Refused while anything holds the directory: a mount at or
+/// beneath it, a mount of it in another namespace, a process with its cwd,
+/// root or executable in it (`conflict`, reason `held`).
+pub struct DirRename;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DirRenameParams {
+    pub from: PathRef,
+    pub to: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+impl Op for DirRename {
+    const METHOD: Method = Method::DirRename;
+    type Params = DirRenameParams;
     /// `before` is the source's stat, `after` the destination's.
     type Result = Mutated;
 }

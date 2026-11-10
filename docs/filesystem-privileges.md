@@ -480,6 +480,12 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
   as `proc.mount_holders` does) to refuse a tree in real use: an open cwd, root or
   executable on it, a namespace mount the host's unmount does not remove, or an overlay.
+- `dir.rename` is a native `renameat2(RENAME_NOREPLACE)` as root of a first-level
+  directory of a projects root to another name in the same root, for the admin only: no
+  program, no capability beyond root's write on the root directory. It reads
+  `/proc/self/mountinfo`, each process's `ns/mnt` and `mountinfo`, and its `cwd`, `root` and
+  `exe` links (`readlink`), to refuse a directory in use; as root none of those reads is
+  refused, and one that is fails the call.
 - `host.ref_scan` reads, as root and for the admin only, files in a fixed set of places
   outside every policy root: `/etc/systemd/system`, `/usr/local/lib/systemd/system`, the
   files their units name in `Exec*=` and `EnvironmentFile=`, `/etc/systemd/network`,

@@ -1318,6 +1318,7 @@ fn a_namespace_mount_and_an_open_process_block() {
 #[test]
 fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
     let Some(bx) = Bx::new() else { return };
+    std::fs::write(bx.path("apps/web/compose.yaml"), "services: {}\n").unwrap();
     bx.out(
         "subvolume_show@web",
         &show_block("@apps/web", SUB_UUID, "-", 300, "-"),
@@ -1330,6 +1331,12 @@ fn a_project_directory_blocks_and_a_policy_refusal_is_reported() {
             project: "web".into()
         }]
     );
+
+    // Without a compose file (a teardown removed it first) it is no
+    // longer a project directory.
+    std::fs::remove_file(bx.path("apps/web/compose.yaml")).unwrap();
+    let c = destroy_preflight(&bx.env, &sub("apps", "web")).unwrap();
+    assert_eq!(c.blockers, []);
 
     // `data/other` is outside `btrfs.subvolumes`: reported, not an error.
     bx.mkdir("data/other");
