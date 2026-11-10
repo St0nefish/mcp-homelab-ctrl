@@ -2047,10 +2047,26 @@ fn plan_rename<'a>(
     })
 }
 
-/// `conflict` (`held`) when a process outside the host's mount namespace,
-/// or an overlay, holds a dataset of the tree (as the destroy checks before
-/// it unmounts): a rename remounts the tree, and a namespace's copy would
-/// keep the old path alive. A walk cut at its bound refuses too.
+/// `conflict` (`held`) when the tree is in real use, by the destroy
+/// preflight's rule ([`MountHolder::blocks_unmount`]): a process with its
+/// cwd, root or executable on a dataset of the tree (the host's unmount
+/// would fail busy), a namespace mount of it the host's unmount does not
+/// remove (a container's `rprivate` bind: it would keep the old path alive
+/// and the container writing there), or an overlay with a directory on it.
+/// A walk cut at its bound refuses too.
+///
+/// A namespace that only has a propagated copy of the mount (a systemd
+/// unit's private namespace, any slave of the host's tree, a peer copy at
+/// the same place) does not block: `zfs rename` unmounts the tree in the
+/// host's namespace, the kernel propagates that unmount to those copies,
+/// and the mount at the new path propagates to them as the new parent's
+/// propagation allows. A copy the rule assumes follows but that survives
+/// (a locked mount in a less-privileged user namespace, a copy with
+/// submounts of its own) stays mounted at the old path in that namespace,
+/// on the same filesystem: no data is lost or forked, and
+/// `proc.mount_holders` still names it.
+///
+/// [`MountHolder::blocks_unmount`]: crate::proto::zfs_ops::MountHolder::blocks_unmount
 fn refuse_namespace_holders(
     env: &ZfsEnv,
     zfs: &Zfs<'_>,
@@ -2078,14 +2094,21 @@ fn refuse_namespace_holders(
             ),
         ));
     }
-    if !held.holders.is_empty() || !held.overlays.is_empty() {
-        let pids: Vec<u32> = held.holders.iter().map(|h| h.pid).collect();
+    let peers = held.host_peers.as_deref();
+    let pids: Vec<u32> = held
+        .holders
+        .iter()
+        .filter(|h| h.blocks_unmount(peers))
+        .map(|h| h.pid)
+        .collect();
+    if !pids.is_empty() || !held.overlays.is_empty() {
         return Err(conflict(
             "held",
             format!(
-                "{from} is held by {} process(es) outside the host's mount namespace and {} \
-                 overlay(s); stop them (proc.mount_holders names them) before the rename",
-                held.holders.len(),
+                "{from} is in use by {} process(es) (an open cwd, root or executable on it, or \
+                 a mount of it the host's unmount does not remove) and {} overlay(s); stop \
+                 them (proc.mount_holders names them) before the rename",
+                pids.len(),
                 held.overlays.len()
             ),
         )

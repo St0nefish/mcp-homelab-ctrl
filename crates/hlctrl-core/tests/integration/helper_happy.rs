@@ -629,7 +629,7 @@ impl Drop for DatasetCleanup {
 /// the same path, receives the dataset's mount as a shared peer of the
 /// host's: same mount point, same root, parent in the host parent's peer
 /// group. The destroy preflight classifies that copy as following the host
-/// (`follows_host`), so it must not block, and the kernel must then drop the
+/// (`MountPropagation::follows_host`), so it must not block, and the kernel must then drop the
 /// copy when the host unmounts the dataset, or `zfs destroy` would hit a busy
 /// dataset (the destroy's post-unmount re-read stops it if the copy survives).
 #[tokio::test]

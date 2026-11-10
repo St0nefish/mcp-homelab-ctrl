@@ -3792,7 +3792,36 @@ fn rename_refuses_a_tree_another_namespace_holds() {
     );
     assert_eq!(kind(&r), "conflict", "{r}");
     assert_eq!(data(&r, "reason"), "held");
+    assert_eq!(data(&r, "pids"), &json!([200]));
     assert!(!fx.ran("rename"));
+}
+
+/// A namespace that only has a copy of the mount the host's unmount removes
+/// (a slave, as every systemd unit with a private namespace has) is not a
+/// holder: an idle dataset renames.
+#[test]
+fn rename_ignores_a_namespace_copy_that_follows_the_host() {
+    let Some(fx) = Fx::new(vec![]) else {
+        return;
+    };
+    renaming(&fx);
+    for pid in [200, 201] {
+        fake_pid(&fx, pid, None, Path::new("/proc"), "systemd-resolve");
+        std::fs::write(
+            fx.path(&format!("proc/{pid}/mountinfo")),
+            "1 0 0:77 / / rw master:1 - ext4 /dev/sda1 rw\n\
+             2 1 0:99 / /tank/data/x rw master:5 - zfs tank/data/x rw\n",
+        )
+        .unwrap();
+    }
+    let mut c = fx.conn();
+    assert!(c.session(RENAME_KEYS).get("result").is_some());
+    let r = c.call(
+        "zfs.rename",
+        json!({"from": "tank/data/x", "to": "tank/data/y"}),
+    );
+    assert_eq!(result(&r)["to"], "tank/data/y", "{r}");
+    assert!(fx.ran("rename"));
 }
 
 #[test]

@@ -478,7 +478,8 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   container's other labels or env.
 - `zfs.rename` is `zfs rename -- <from> <to>` as root, the `zfs` privilege the other
   dataset ops use; no flag is passed. It also reads `/proc` (each process's mount namespace,
-  as `proc.mount_holders` does) to refuse a tree another namespace holds.
+  as `proc.mount_holders` does) to refuse a tree in real use: an open cwd, root or
+  executable on it, a namespace mount the host's unmount does not remove, or an overlay.
 - `host.ref_scan` reads, as root and for the admin only, files in a fixed set of places
   outside every policy root: `/etc/systemd/system`, `/usr/local/lib/systemd/system`, the
   files their units name in `Exec*=` and `EnvironmentFile=`, `/etc/systemd/network`,

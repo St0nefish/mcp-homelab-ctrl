@@ -1766,7 +1766,10 @@ impl Op for ZfsDestroyKeys {
 }
 
 /// `zfs.rename`: rename a dataset and its tree within its pool, inside a
-/// `lock.session` holding [`ZfsRenameKeys`]' set. The admin's.
+/// `lock.session` holding [`ZfsRenameKeys`]' set. The admin's. Refused
+/// (`conflict`, `held`) while the tree is in real use
+/// ([`MountHolder::blocks_unmount`], or an overlay on it); a namespace that
+/// only has a copy of the mount the host's unmount removes does not block.
 pub struct ZfsRename;
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -1925,6 +1928,33 @@ pub struct MountHolder {
     pub mounts: Vec<MountPropagation>,
 }
 
+impl MountHolder {
+    /// The process's cwd, root or executable is on the dataset: the host's
+    /// unmount of it fails busy.
+    pub fn open_reference(&self) -> bool {
+        self.refs
+            .iter()
+            .any(|r| matches!(r, HolderRef::Cwd | HolderRef::Root | HolderRef::Exe))
+    }
+
+    /// The process's namespace has a mount of the dataset the host's unmount
+    /// does not remove ([`MountPropagation::follows_host`]), or one whose
+    /// propagation was not reported.
+    pub fn independent_mount(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        self.refs.contains(&HolderRef::Mount)
+            && (self.mounts.is_empty() || self.mounts.iter().any(|m| !m.follows_host(host_peers)))
+    }
+
+    /// The row keeps the dataset in use past the host's unmount, or makes
+    /// that unmount fail: [`Self::open_reference`] or
+    /// [`Self::independent_mount`]. A namespace that merely has a copy of the
+    /// mount the host's unmount removes (a systemd unit's private namespace,
+    /// a slave of the host's tree) does not block.
+    pub fn blocks_unmount(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        self.open_reference() || self.independent_mount(host_peers)
+    }
+}
+
 /// A mount's propagation, from mountinfo's optional fields (field 7):
 /// `shared:N`, `master:N`, `propagate_from:N`, `unbindable`. No tag at all is
 /// a private mount. A field that is absent is not set.
@@ -2007,6 +2037,43 @@ pub struct HostPeer {
 }
 
 impl MountPropagation {
+    /// Does the host's unmount remove this namespace mount? It is assumed to
+    /// when the mount is a slave (`master:N`), or a peer of one of the host's
+    /// own mounts of the dataset: at that mount's mount point and root, with
+    /// its parent mount in the same `shared:N` group as the host mount's
+    /// parent and at the same mount point and root. The kernel propagates an
+    /// unmount through the parent's peer group at the mountpoint dentry, so
+    /// a mount in the host mount's own group whose parent is elsewhere (a
+    /// bind made inside the namespace from the peer copy, or
+    /// `-v /tank/app:/tank/app:rshared`), or whose parent copy is a bind of
+    /// another subtree, stays. A private mount, a shared mount of another
+    /// place or parent, one with any piece not reported, a host peer missing
+    /// any piece, and any shared mount when the host's peers are not known
+    /// (`None`) are independent.
+    pub fn follows_host(&self, host_peers: Option<&[HostPeer]>) -> bool {
+        if self.master.is_some() {
+            return true;
+        }
+        let (Some(_), Some(mp), Some(root), Some(pg), Some(pmp), Some(proot), Some(peers)) = (
+            self.shared,
+            &self.mount_point,
+            &self.root,
+            self.parent_shared,
+            &self.parent_mount_point,
+            &self.parent_root,
+            host_peers,
+        ) else {
+            return false;
+        };
+        peers.iter().any(|h| {
+            &h.mount_point == mp
+                && &h.root == root
+                && h.parent_shared == Some(pg)
+                && h.parent_mount_point.as_ref() == Some(pmp)
+                && h.parent_root.as_ref() == Some(proot)
+        })
+    }
+
     /// From mountinfo's optional fields. A tag this does not know, or a
     /// number that does not parse, is ignored (it cannot make a mount look
     /// like a slave).
