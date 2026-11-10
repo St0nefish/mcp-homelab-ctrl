@@ -592,6 +592,48 @@ impl GitRepo {
             .collect())
     }
 
+    /// `git ls-tree -z <rev> -- <path>` — the object id of the regular file
+    /// `path` **as it exists in `rev`**, or `None` when `rev` has nothing
+    /// there. The working tree is not consulted.
+    ///
+    /// A read only: it lets a caller tell "the remote already holds exactly
+    /// these bytes" (compare with [`hash_object`](Self::hash_object)) before it
+    /// stages a commit that would change nothing. A tree or a submodule at
+    /// `path` is an error, not an id.
+    pub async fn blob_id_at(&self, rev: &str, path: &str) -> Result<Option<String>> {
+        validate_git_ref(rev)?;
+        validate_git_ref(path)?;
+        let out = self.run_git(&["ls-tree", "-z", rev, "--", path]).await?;
+        let Some(record) = out.split('\0').find(|r| !r.is_empty()) else {
+            return Ok(None);
+        };
+        // `<mode> SP <type> SP <oid> TAB <path>`
+        let (meta, _) = record
+            .split_once('\t')
+            .ok_or_else(|| HlError::Git(format!("unrecognised ls-tree record for {path}")))?;
+        let fields: Vec<&str> = meta.split(' ').collect();
+        let [_mode, kind, oid] = fields.as_slice() else {
+            return Err(HlError::Git(format!(
+                "unrecognised ls-tree record for {path}"
+            )));
+        };
+        if *kind != "blob" {
+            return Err(HlError::Git(format!(
+                "{path} is a {kind} in {rev}, not a file"
+            )));
+        }
+        validate_object_id(oid)?;
+        Ok(Some((*oid).to_string()))
+    }
+
+    /// `git cat-file blob <oid>` — the text of a blob. A read only. The one
+    /// trailing line ending the git wrapper removes from any output is gone
+    /// from the returned text.
+    pub async fn read_blob(&self, oid: &str) -> Result<String> {
+        validate_object_id(oid)?;
+        self.run_git(&["cat-file", "blob", oid]).await
+    }
+
     /// `git hash-object -w --no-filters -- <path>` — write the bytes of `path`
     /// into the object database as a blob and return its object id.
     ///
@@ -1957,6 +1999,31 @@ mod tests {
     fn object_at(bare: &std::path::Path, path: &str) -> String {
         let oid = git_stdout(bare, &["rev-parse", &format!("master:{path}")]);
         oid.trim_end_matches('\n').to_string()
+    }
+
+    /// `blob_id_at` names the file in a revision (not the working tree),
+    /// `None` for a path the revision lacks, an error for a directory; the
+    /// blob reads back as written.
+    #[tokio::test]
+    async fn blob_id_at_reads_the_revision_and_read_blob_the_text() {
+        let tmp = tempfile::tempdir().unwrap();
+        let (_bare, repo) = state_fixture(tmp.path());
+        let b = blob(&repo, "held\n").await;
+        land(&repo, &ToolArea::ALL, vec![put("baseline/a/x.json", &b)])
+            .await
+            .unwrap();
+        repo.fetch("master").await.unwrap();
+        let tip = repo.rev_parse("origin/master").await.unwrap();
+        assert_eq!(
+            repo.blob_id_at(&tip, "baseline/a/x.json").await.unwrap(),
+            Some(b.clone())
+        );
+        assert_eq!(
+            repo.blob_id_at(&tip, "baseline/a/none.json").await.unwrap(),
+            None
+        );
+        assert!(repo.blob_id_at(&tip, "baseline/a").await.is_err());
+        assert_eq!(repo.read_blob(&b).await.unwrap(), "held");
     }
 
     #[tokio::test]
