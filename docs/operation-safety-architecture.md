@@ -1903,7 +1903,10 @@ through the server. The contract (`docs/decisions/node-privileged-helper.md`
   stays read-only; a renamed service starts with nothing.
 - **Seeded once.** With no record, a tenant's first run seeds one from the
   project's running containers (whatever the owner built by hand is the
-  status quo for every item that is not elevated), then intersects it.
+  status quo for every item that is not elevated), then intersects it. Only
+  a run that records what it deploys (`up`, `rebuild`, `compose.build`)
+  writes the seed; a one-shot, `start` and `restart` record nothing, so with
+  no record they are judged with the seed and leave none.
   Seeding sees only what containers show: no project item (network and volume
   definitions, top-level keys, includes) and no unknown key. It records no
   elevated item: a container does not show the definition it was started

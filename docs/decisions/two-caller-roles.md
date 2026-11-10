@@ -151,7 +151,9 @@ the project's **baseline**:
 - **What the baseline is:** the set of out-of-scope items an admin established.
 - **Admin runs record it.** The helper keeps it as root-owned state on the node, per project.
   It lives on the node because the CLI never goes through the server.
-- **It is seeded once** from the running containers when no record exists. Anything the
+- **It is seeded once** from the running containers when no record exists, by the first
+  tenant run that records what it deploys (a one-shot, `start` or `restart` judges with
+  the seed and writes none). Anything the
   owner built by ssh counts as the status quo, but for its elevated items: the seed
   admits only non-elevated ones (owner decision D12), because a container does not show
   the definition it was started from. For an elevated item the status quo is what an

@@ -2952,6 +2952,11 @@ fn oneshot_of_a_privileged_service_follows_the_role() {
         for role in [holds(true), admin()] {
             let r = fx.call_as("compose.oneshot", params.clone(), &role);
             assert_eq!(ok(&r)["exit_code"], 4, "{key} {role}: {r}");
+            // A one-shot records nothing: not even a tenant's seed.
+            assert!(
+                fx.record().is_none(),
+                "{key} {role}: a one-shot left a record"
+            );
         }
     }
 }

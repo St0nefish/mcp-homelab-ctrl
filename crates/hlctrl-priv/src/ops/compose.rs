@@ -1238,7 +1238,11 @@ fn prepare(
                 key: &key,
                 defined: defined.as_ref(),
             };
-            let (mut baseline, pinned) = tenant_baseline(&ctx, t, record, &render, Some(lock))?;
+            let write = Write {
+                lock,
+                seed: records == Records::Deployed,
+            };
+            let (mut baseline, pinned) = tenant_baseline(&ctx, t, record, &render, Some(write))?;
             // A build starts nothing: the run that starts the service checks
             // its image.
             let unverified = if matches!(judge, Judge::Pin(_)) {
@@ -1495,23 +1499,24 @@ fn mark_unverified(
 /// A tenant's baseline for a judged render: its record (with none, one
 /// seeded from the project's containers, [`seed_record`]) intersected with
 /// the render ([`narrow`]); an elevated item survives only while its
-/// definition pin holds or `t`'s allowance names it. With `write`, the
-/// intersection is written back when it changed or was seeded (origin
-/// `seed`, else `tenant_narrow`); without (`compose.config`), nothing is
-/// written. The elevated items the pin alone keeps ride along
+/// definition pin holds or `t`'s allowance names it. With `write`, a record
+/// that existed is written back when the intersection changed it (origin
+/// `tenant_narrow`), and a seeded one is written (origin `seed`) when the
+/// run records what it deploys ([`Write::seed`]); without (`compose.config`),
+/// nothing is written. The elevated items the pin alone keeps ride along
 /// ([`Narrowed::pinned`]).
 fn tenant_baseline(
     ctx: &BaselineCtx<'_, '_>,
     t: &crate::proto::role::TenantRole,
     record: Option<Record>,
     render: &Render,
-    write: Option<&ExclusiveProjectLock<'_>>,
+    write: Option<Write<'_, '_>>,
 ) -> Result<(Baseline, BTreeMap<String, BTreeSet<Item>>), HelperError> {
     let (n, seeded) = narrowed(ctx, record, render, &|svc, item| {
         compose::decide::allowance_names(t, svc, item)
     })?;
-    if let Some(lock) = write
-        && (n.changed || seeded)
+    if let Some(Write { lock, seed }) = write
+        && (if seeded { seed } else { n.changed })
     {
         let mut r = n.record;
         if !seeded {
@@ -1521,6 +1526,17 @@ fn tenant_baseline(
         ctx.rt.baseline.write(lock, ctx.key, &r)?;
     }
     Ok((n.baseline, n.pinned))
+}
+
+/// How a tenant's run writes its baseline back ([`tenant_baseline`]).
+#[derive(Clone, Copy)]
+struct Write<'l, 'a> {
+    lock: &'l ExclusiveProjectLock<'a>,
+    /// Write a record seeded from the containers: only a run that records
+    /// what it deploys ([`Records::Deployed`]). A one-shot, `start` and
+    /// `restart` record nothing (`docs/decisions/two-caller-roles.md`), so
+    /// with no record they judge with the seed and leave none.
+    seed: bool,
 }
 
 /// `record` (with none, one seeded from the project's containers,
