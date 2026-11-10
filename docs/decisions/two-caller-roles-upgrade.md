@@ -642,6 +642,18 @@ run or an approved change.
       <service> --item '<json>'`) change one item. A record an earlier build wrote with
       origin `tenant_narrow` is unreadable to this helper (`baseline_unreadable`): an admin
       `up` or `baseline_set` rewrites it.
+- [ ] **Create the baseline history.** After the redeploy, once the baselines above are
+      recorded, run `hlctrl state sync-baselines --all-nodes` once from the workstation that
+      owns the CLI clone. It copies every node's records to `baseline/<node>/<project>.json`
+      in `homelab-state` (the first commit of each file says `reconcile`); a rerun commits
+      nothing. Before it, confirm that the state repo's pre-receive hook accepts pushes that
+      touch `baseline/` (the changelog's Markdown validation must not judge these JSON
+      files): until it does, every commit stays `pending` (`kind` `schema`) and the command
+      exits 1. The server also reconciles at its start, in the background, so a restart does
+      the same; `HL_STATE_TOKEN` needs the write access it already has. Check
+      `git log --stat -- baseline/` in the state repo. After this, each baseline change
+      (the three `homelab_compose_baseline_*` tools, an operator's `up` or `rebuild`) adds
+      one commit with its reason, and a result's `history` says `committed`.
 
 ### 3.7 Verify per role
 

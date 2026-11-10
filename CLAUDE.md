@@ -134,6 +134,10 @@ An image-based safety check is never the answer to a security finding. Contain t
   `docs/service-usage.md` in the crate, compiled in) and the refusal hints (`hints`).
   Every role-carrying function takes a `CallerRole` (`caller`): the CLI is always
   admin, and `hlctrl-mcp` maps an operator to admin and a grant to tenant.
+  `baseline_history` copies a project's baseline record (read through `compose.baseline`,
+  scrubbed again by `secret.scrub`) to the state repo after every change, best effort
+  (`history`: `committed`, `unchanged`, `pending`), and `reconcile`s it (the server at start, `hlctrl
+  state sync-baselines`); node records stay authoritative and nodes never push.
   `approval_gate` is the content gate of a compose-file write; `compose_baseline`
   reads a project's baseline (the ceiling a tenant works up to) and makes the admin's
   changes to it (`set`, `add_item`, `remove`); `standards` is the homelab compose standards check
@@ -171,9 +175,12 @@ An image-based safety check is never the answer to a security finding. Contain t
   `HL_CHANGELOG_BRANCH`): the configuration (`inventory/nodes.yaml`,
   `server.yaml`, `nodes/<host>/policy.yaml`; read-only to every tool, written
   only by the human admin) and the tool-owned `changes/` (the changelog) and
-  `baseline/`. `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
+  `baseline/` (the history of every project's baseline record,
+  `baseline/<node>/<project>.json`, `hlctrl_core::baseline_history`). `HL_STATE_SYNC=auto|off`, unset = sync only when `HL_STATE_REPO`
   is unset. It clones/pulls before each command (`hlctrl_core::state`);
-  `hlctrl state sync|path` for scripts. `HL_STATE_URL` has no default: a clone
+  `hlctrl state sync|path` for scripts. `hlctrl state sync-baselines [--node X |
+  --all-nodes]` reconciles the baseline history (CLI only: a maintenance command for the
+  workstation that owns the clone). `HL_STATE_URL` has no default: a clone
   that must be made without it is a config error naming the variable; an
   existing clone pulls from its `origin`. A retired variable of the former
   config repo (`hlctrl_core::config::RETIRED_VARS`: `HL_CONFIG_*`,

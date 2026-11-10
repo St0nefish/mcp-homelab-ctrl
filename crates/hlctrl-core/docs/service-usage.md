@@ -720,7 +720,13 @@ beyond it.
     leaves it ("we don't need `allow-sudo` any more"); name it exactly as
     `homelab_compose_baseline` reports it.
   Each answers with `changes`: per service, what was `added` and `removed`, with the node,
-  the project and your `reason`. They are operator-only; a grant never has them.
+  the project and your `reason`. They are operator-only; a grant never has them. After
+  such a change, or an operator's `up` or `rebuild`, the server copies the project's record to
+  the state repo (`baseline/<node>/<project>.json`, one commit with your `reason`), so the
+  owner can read how the ceiling came to be; the result's `history` says `committed`,
+  `unchanged`, or `pending` (git could not be reached: the change stands and the next
+  reconcile, `hlctrl state sync-baselines`, commits it). The node's record stays the
+  authority.
 - **Tenant:**
   - **What the owner set up stays usable.** An item the baseline holds for a service is
     admitted with no allowance field (reported `baseline`), so editing an unrelated part

@@ -1778,7 +1778,8 @@ its owner, group and mode.
   (`["pool/ds@pre-…"]`), or `null` when none was taken. `warnings` is present
   when non-empty (above).
   `baseline` is present after an approved compose-file edit (§Conventions,
-  *Content approval*). `standards` is present on an operator's edit of a
+  *Content approval*), with `history` (§`homelab_compose_baseline_set`,
+  *History*). `standards` is present on an operator's edit of a
   compose file while the standards are on (§Conventions, *Compose
   standards*); a grant's edit with an error finding is refused `denied`
   (rule `standards`).
@@ -1860,7 +1861,8 @@ Write a file in full, creating it if needed; or create a directory.
   out-of-scope items a trigger fires for, and a tenant's is refused
   `bind_denied` when the render refuses (§Conventions, *Content approval*;
   the same holds for `homelab_file_edit`). After an approved write the
-  response carries `baseline` (`{"added", "created"}` or `{"error"}`).
+  response carries `baseline` (`{"added", "created"}` or `{"error"}`) and
+  `history` (§`homelab_compose_baseline_set`, *History*).
 - The compose standards (§Conventions, *Compose standards*) judge the
   candidate: an operator's response carries `standards`, a grant with an
   error finding is refused `denied` (rule `standards`).
@@ -2396,7 +2398,7 @@ workflow: check (`homelab_secret_check`), set (`homelab_secret_set`,
   (`self_target`) and an operator asked (*Self identity*).
 - **Returns:** the `homelab_file_write` body of the compose file (`node`,
   `path`, `diff`, `sha256`, `size`, `created`, `attrs`, `attr_warnings`,
-  `snapshot`, `warnings?`, `changelog`, `baseline?`, `standards?`: the
+  `snapshot`, `warnings?`, `changelog`, `baseline?`, `history?`, `standards?`: the
   edited file faces the compose standards as `homelab_file_edit`'s does)
   plus `service` (the
   compose service wired), `wiring` (`{"env_file": NAME}` or `{"file_var":
@@ -3958,7 +3960,10 @@ digest.
   profiled service the run did not enable), and the success body carries
   `baseline` (`{"added", "created", "changes"}` or `{"error"}`; `changes` are
   the structured changes `homelab_compose_baseline_set` returns) when
-  something was asked. `stop`, `kill` and `pull` render nothing. A tenant's
+  something was asked. An operator's `up` or `rebuild` then copies the
+  project's baseline record to the history in git and carries `history`
+  (§`homelab_compose_baseline_set`, *History*), whether or not anything was
+  asked. `stop`, `kill` and `pull` render nothing. A tenant's
   run is judged by the helper alone and never changes the baseline: it reads
   it as the ceiling it may work up to (`homelab_compose_baseline`).
 - **Compose standards.** While the standards are on, `up` and `rebuild`
@@ -4156,13 +4161,53 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   `<project>/<service>`) is written when `reason` is given.
 - **Returns:** `{ "node", "project", "created", "changed", "changes": [{ "node",
   "project", "service"?, "added": [{ "item", "elevated" }], "removed": [{
-  "item", "elevated" }], "repinned"?, "reason"? }], "changelog"? }`. One
-  change per scope that differs: each service, and the project's own items
+  "item", "elevated" }], "repinned"?, "reason"? }], "changelog"?, "history"? }`.
+  One change per scope that differs: each service, and the project's own items
   (`service` absent). `repinned` is true when the service's recorded
   definition digest changed. `created` is true when the project had no
   readable record: it was seeded from the running containers (no elevated
-  item) first. The changes are the data a history of the baseline is kept
-  from.
+  item) first. `history` is absent when nothing changed; see **History**
+  below.
+- **History** (operators and the CLI; a grant never reaches these tools). The
+  node's record stays authoritative for enforcement; the server also keeps a
+  copy in the state repo, `baseline/<node>/<project>.json`, one commit per
+  change, so how a ceiling came to be reads from `git log -p`. After a change
+  these tools made, and after an operator's approved `homelab_compose` `up` or
+  `rebuild`, `homelab_file_edit`, `homelab_file_write`, `homelab_secret_wire`
+  or `homelab_compose_run` that recorded items (their `baseline` is set), and
+  after any operator `up` or `rebuild` (which records the render it ran, with
+  or without a `baseline` field), the server reads the project's whole record
+  (`compose.baseline`), renders it as stable JSON (keys sorted, no
+  timestamps, one trailing newline) and commits it only when it differs from
+  what git holds. The commit message is `baseline(<node>/<project>):
+  <summary>` (`record created (N items)`, `+A -R items`, `record rewritten (no
+  item changed)`, `record removed`), the items that joined (`+`) and left
+  (`-`), then `reason: <the call's reason, or (none given)>` and `tool:
+  <the tool or hlctrl command>`. It is **best effort**: the change already
+  happened on the node, so a record that cannot be read, scrubbed, committed
+  or pushed (git unreachable, the remote's hook, a lost push race) never fails
+  the call. The result carries `history`: `{"status": "committed", "path",
+  "redacted"?}` (`redacted` counts values the controller masked, below),
+  `{"status": "unchanged"}` (git already holds the record), or `{"status":
+  "pending", "reason", "kind"}` (not in git yet; `kind` is the failure's error
+  code, as `unreachable`, `write_refused` or `schema` for the remote's
+  pre-receive hook). A pending history is committed by the next
+  **reconcile**: the server runs one in the background at start, after the
+  first pull and the node reconciles (it never delays or fails startup), and
+  `hlctrl state sync-baselines` runs one on demand. A tenant's own run
+  changes the node's record only by seeding it the first time; that copy
+  also waits for a reconcile. The file's path and the commit go through
+  `GitRepo::land_tool_commit` under the `baseline/` area alone (any other
+  path is `write_refused`), serialised behind one lock in the process; a
+  push of `baseline/` only is pulled by the webhook and never applied.
+  **No secret value reaches git.** The record is read through
+  `compose.baseline`, which the helper scrubs with the project's exact-match
+  secret set; the rendered text then passes `secret.scrub` once more (a scrub
+  that fails or is incomplete commits nothing: `pending`); and the free-form
+  values an item carries (an unjudged key's value, a network definition's
+  options) are masked as `<redacted>` when their key name or shape says
+  secret. The scrub is exact-match and best effort, as for every tool's
+  output.
 - **Errors:** `not_found` (a project or service the node does not define; an
   item the record does not hold), `validation_failed` (a project that does
   not render, `set` and `add`), `schema` (an item that does not fit its
@@ -4178,7 +4223,23 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   <text>]` and `hlctrl compose-baseline-remove` (same arguments), over the same
   `hlctrl_core::compose_baseline::{set, add_item, remove}`, always as the
   admin. The CLI asks nothing (the owner is at the terminal), makes the change
-  without the preview, and prints the tool's body (`-o json`) or a table.
+  without the preview, and prints the tool's body (`-o json`) or a table. The
+  history is written through the CLI's own state clone with the same
+  `hlctrl_core::baseline_history::record`; an admin `hlctrl compose up` or
+  `rebuild` writes it the same way (a pending one is a warning on stderr).
+  `hlctrl state sync-baselines [--node <name> | --all-nodes]`
+  (`hlctrl_core::baseline_history::reconcile`) brings the whole history up to
+  date: for each enabled node with a helper it commits every project's record
+  that git lacks or holds differently, **removes** the file of a project whose
+  node reports no record (`compose.baseline` answers `exists: false`; a
+  project the node does not define at all is kept), skips a node it cannot
+  reach with a warning and goes on, and prints a line per node and per project
+  that was not already in git (`-o json`: the report, `{"nodes": [{"node",
+  "status": "done", "projects": [{"project", "history"}]} | {"node", "status":
+  "skipped", "reason", "kind"}]}`). Exit status 1 when a node was skipped or a
+  project is still pending. It is CLI only, with no MCP tool: a maintenance
+  command for the workstation that owns the clone, like `hlctrl state sync`;
+  the server reconciles itself at start and after each change.
 
 ### `homelab_compose_standards`
 
@@ -5746,7 +5807,8 @@ node whose helper predates it is `unsupported_operation` until it is updated
   the project's) new items a trigger fires for, and `exec_privileged` when
   the service's rendered items make it privileged (the judgement
   `homelab_docker_exec` meets, §Conventions *Approval*), in one request. After an
-  approved run with new items the body carries `baseline`. A grant is
+  approved run with new items the body carries `baseline` and `history`
+  (§`homelab_compose_baseline_set`, *History*). A grant is
   never asked. Tier: write. Policy key
   `compose.oneshot` (`require_reason` false by default for an operator; a
   grant always needs a `reason`), resolved for the resolved project after resolution.
@@ -6807,9 +6869,10 @@ The server holds one clone (DESIGN.md §11), of the **state repo**
 `homelab-state`. Its root holds the configuration the human admin writes by
 hand and the server never changes — `inventory/nodes.yaml`, `server.yaml` and
 `nodes/<host>/policy.yaml` — and the two directories the tools write:
-`changes/` (the changelog) and `baseline/` (reserved for compose baselines,
-`baseline/<node>/<project>.json`). The clone is read-write: the server pushes
-the changelog to it, and every commit it makes goes through the write guard
+`changes/` (the changelog) and `baseline/` (the history of every compose
+project's baseline record, `baseline/<node>/<project>.json`, §`homelab_compose_baseline_set`
+*History*). The clone is read-write: the server pushes the changelog and the
+baseline history to it, and every commit it makes goes through the write guard
 (`GitRepo::land_tool_commit`), which refuses, as `write_refused`, a change to
 any path outside `changes/` and `baseline/`. Environment variables read once at
 startup (`crates/hlctrl-mcp/src/main.rs`, `main()`):
