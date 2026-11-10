@@ -29,9 +29,9 @@ use crate::common::helper::{
 };
 use crate::common::vm::vm_node;
 use crate::helper_util::{
-    GuestContainer, ProjectCleanup, baseline_file, bind_denied, call, call_with_input, compose_run,
-    content_decl, exec, oneshot, project_containers, read_file, request_line, sha256_hex,
-    stream_data_line, stream_end_line, unique, write_file,
+    GuestContainer, GuestProject, ProjectCleanup, baseline_file, bind_denied, call,
+    call_with_input, compose_run, content_decl, exec, oneshot, project_containers, read_file,
+    request_line, sha256_hex, stream_data_line, stream_end_line, unique, write_file,
 };
 
 /// `secret.copy` and `secret.generate` cannot be turned into a read or a
@@ -524,13 +524,21 @@ fn refusals(report: &ConfigReport) -> Vec<String> {
 #[serial]
 async fn helper_exec_into_a_privileged_container_needs_the_allowance() {
     let client = helper::client();
-    // Labelled as a compose project's container, so the tenant's project
-    // confinement (`tenant_scope`) admits it and only the privileged check
-    // decides.
+    // A container of a project the helper manages (its directory in the
+    // `apps` root, and the compose labels), so the tenant's project
+    // confinement (`tenant_scope`) and its secret set admit it and only the
+    // privileged check decides. A project with no directory under a projects
+    // root is scrubbed with the node-wide set, which a tenant never gets.
     let project = unique("execpriv");
+    let _dir = GuestProject::create(&project);
     let c = GuestContainer::start(
         "execpriv",
-        &format!("--privileged --label com.docker.compose.project={project}"),
+        &format!(
+            "--privileged --label com.docker.compose.project={project} \
+             --label com.docker.compose.service=app \
+             --label com.docker.compose.project.working_dir=/testpool/hl/apps/{project} \
+             --label com.docker.compose.project.config_files=/testpool/hl/apps/{project}/compose.yaml"
+        ),
     );
     let ran = |marker: &str| {
         crate::common::helper::guest_root(&format!("docker exec {} test -e {marker}", c.0)).status

@@ -180,6 +180,31 @@ impl Drop for GuestContainer {
     }
 }
 
+/// A project directory `/testpool/hl/apps/<name>` (the `apps` projects
+/// root) with a one-service `compose.yaml`, created on the guest as root for
+/// one case and removed when dropped, so a container labelled with the
+/// project resolves to a project the helper manages. Setup only, never the
+/// path under test.
+pub struct GuestProject(pub String);
+
+impl GuestProject {
+    pub fn create(name: &str) -> Self {
+        let dir = format!("/testpool/hl/apps/{name}");
+        crate::common::helper::guest_root_ok(&format!(
+            "install -d -o root -g root -m 0755 {dir} && \
+             printf 'services:\n  app:\n    image: alpine:3.21\n' >{dir}/compose.yaml && \
+             chmod 0644 {dir}/compose.yaml"
+        ));
+        Self(dir)
+    }
+}
+
+impl Drop for GuestProject {
+    fn drop(&mut self) {
+        let _ = crate::common::helper::guest_root(&format!("rm -rf {}", self.0));
+    }
+}
+
 /// `compose.oneshot` with params `v`; its result and the output streams it
 /// wrote, exactly.
 pub async fn oneshot(
