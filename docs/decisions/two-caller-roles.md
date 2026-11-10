@@ -309,7 +309,7 @@ role's auth configuration can force or forbid a gate.
    `link` is a gate name the configuration accepts and a session on it has no usable gate
    (see *No usable gate* below). Whether to build it is open.
 
-Measured on Claude Code 2.1.319 (devbox test with a stub MCP server):
+Measured on a current Claude Code at the time of writing (devbox test with a stub MCP server; re-check on upgrades):
 
 | Situation | Elicitation | Approval flag |
 |---|---|---|
@@ -334,13 +334,13 @@ Spec churn:
 - **The current MCP revision (2026-07-28)** replaces server-initiated `elicitation/create`
   with a multi-round-trip retry.
 - **Claude Code negotiated 2025-11-25** in the test.
-- **rmcp 1.8.0 (the server's SDK)** supports server-initiated elicitation from a tool
+- **rmcp (the server's SDK), at the version in use when this was written,** supports server-initiated elicitation from a tool
   handler, which is what this design uses:
   - `Peer<RoleServer>::create_elicitation` and the typed `elicit` / `elicit_url`, behind
     cargo feature `elicitation`;
   - `Peer::supported_elicitation_modes()`, which reports the modes the client declared.
-- **1.8.0 negotiates up to 2025-11-25.** The 2026-07-28 multi-round-trip form needs rmcp
-  3.x, a major upgrade done separately.
+- **That rmcp negotiates up to 2025-11-25.** The 2026-07-28 multi-round-trip form needs a newer rmcp
+  major version, an upgrade done separately.
 - **Waiting is safe.** Nothing times out a tool call that waits on an elicitation, and the
   in-flight keep-alive (15 s pings) keeps the session alive. A proxy in front may still cut
   a long request; this is unverified.
@@ -368,7 +368,7 @@ The server decides once per session, in this order:
   elicitation when the whole summary fits the client's dialog, at most
   `approval.gate.elicitation_max_lines` lines (default 3), none wider than 76 columns (an
   80-column terminal less the dialog's border, a non-ASCII character counted as two);
-  otherwise `approve_tool`. Measured on Claude Code 2.1.319, the elicitation dialog shows
+  otherwise `approve_tool`. Measured on a current Claude Code at the time of writing (re-check on upgrades), the elicitation dialog shows
   only the first three lines of a message, cuts each at the terminal width and cannot be
   expanded, while the `homelab_approve` prompt shows its whole `summary` input, wrapped.
   A summary whose detail the dialog would hide is never sent to elicitation. A gate forced
@@ -452,12 +452,12 @@ This approval design needs an MCP session:
 - elicitation and the keep-alive are server-initiated requests;
 - `tools/list_changed` goes to the recorded sessions.
 
-MCP 2026-07-28 removes `initialize`, sessions and server-to-client requests. rmcp 3.9
-serves it statelessly, even in its legacy session mode. When a server offers it, Claude
-Code 2.1.319 negotiates it. The server therefore serves only the revisions with a
+MCP 2026-07-28 removes `initialize`, sessions and server-to-client requests. A newer rmcp
+serves it statelessly, even in its legacy session mode. When a server offers it, the Claude
+Code version tested negotiates it. The server therefore serves only the revisions with a
 handshake, up to 2025-11-25 (`HomelabServer::supported_protocol_versions`). A
 2026-07-28 `server/discover` gets `-32022`, and the client falls back to `initialize`.
-This was checked live against Claude Code 2.1.319, including the elicitation dialog.
+This was checked live against a current Claude Code at the time of writing, including the elicitation dialog; re-check on upgrades.
 
 That pin is the gate on adopting 2026-07-28, which is future work and is not decided.
 Adopting it would need:
