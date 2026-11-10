@@ -322,10 +322,71 @@ fn user_version(conn: &Connection) -> rusqlite::Result<u32> {
     conn.query_row("PRAGMA user_version", [], |r| r.get(0))
 }
 
+/// The migrations that drop a field from every stored grant's compose
+/// allowances, by the version they migrate to: a grant they touch loses
+/// authority silently unless the owner is told which one.
+const STRIPPED_COMPOSE_FIELDS: &[(u32, &str)] = &[(4, "image"), (5, "socket_proxy")];
+
+/// A grant a migration rewrote: it held `field` in a compose allowance.
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct Stripped {
+    version: u32,
+    id: String,
+    label: String,
+    field: &'static str,
+}
+
+/// The grants migration `version` is about to rewrite, if it is one of
+/// [`STRIPPED_COMPOSE_FIELDS`].
+fn grants_to_strip(conn: &Connection, version: u32) -> rusqlite::Result<Vec<Stripped>> {
+    let Some(&(_, field)) = STRIPPED_COMPOSE_FIELDS.iter().find(|(v, _)| *v == version) else {
+        return Ok(Vec::new());
+    };
+    let mut q = conn.prepare(
+        "SELECT id, label FROM grants WHERE EXISTS (
+             SELECT 1 FROM json_each(grants.spec, '$.allow') AS r
+             WHERE json_type(r.value, '$.compose.' || ?1) IS NOT NULL)
+         ORDER BY id",
+    )?;
+    q.query_map([field], |r| {
+        Ok(Stripped {
+            version,
+            id: r.get(0)?,
+            label: r.get(1)?,
+            field,
+        })
+    })?
+    .collect()
+}
+
 /// Apply every migration past the database's `user_version`, each in its own
 /// transaction together with the version bump. Returns the resulting version.
 /// A database newer than [`SCHEMA_VERSION`] is refused untouched.
+///
+/// A migration that drops a field from stored grants logs, at `warn`, the id
+/// and label of each grant it rewrote ([`STRIPPED_COMPOSE_FIELDS`]), so the
+/// owner can see which grants lost it. The audit log is not written: it is a
+/// layer over this store, and the schema it needs is the one being migrated.
 fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
+    let (version, stripped) = migrate_reporting(conn)?;
+    for s in &stripped {
+        warn!(
+            grant_id = %s.id,
+            grant_label = %s.label,
+            migration = s.version,
+            field = s.field,
+            "state migration removed compose.{} from the allowances of grant {} ({:?}); \
+             the grant no longer carries it",
+            s.field,
+            s.id,
+            s.label,
+        );
+    }
+    Ok(version)
+}
+
+/// [`migrate`], answering with the grants the migrations it ran rewrote.
+fn migrate_reporting(conn: &mut Connection) -> Result<(u32, Vec<Stripped>), StoreError> {
     let found = user_version(conn)?;
     if found > SCHEMA_VERSION {
         return Err(StoreError::SchemaTooNew {
@@ -333,16 +394,19 @@ fn migrate(conn: &mut Connection) -> Result<u32, StoreError> {
             supported: SCHEMA_VERSION,
         });
     }
+    let mut stripped = Vec::new();
     for (i, sql) in MIGRATIONS.iter().enumerate().skip(found as usize) {
         let version = i as u32 + 1;
         let migration = |source| StoreError::Migration { version, source };
         let tx = conn.transaction().map_err(migration)?;
+        let touched = grants_to_strip(&tx, version).map_err(migration)?;
         tx.execute_batch(sql).map_err(migration)?;
         tx.pragma_update(None, "user_version", version)
             .map_err(migration)?;
         tx.commit().map_err(migration)?;
+        stripped.extend(touched);
     }
-    Ok(SCHEMA_VERSION)
+    Ok((SCHEMA_VERSION, stripped))
 }
 
 #[cfg(test)]
@@ -533,7 +597,18 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap();
-        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        let (version, stripped) = migrate_reporting(&mut conn).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        // Only the grant that held an `image` is reported, by id and label.
+        assert_eq!(
+            stripped,
+            vec![Stripped {
+                version: 4,
+                id: "pinned".into(),
+                label: "l".into(),
+                field: "image",
+            }]
+        );
         let spec = |id: &str| -> String {
             conn.query_row("SELECT spec FROM grants WHERE id = ?1", [id], |r| r.get(0))
                 .unwrap()
@@ -585,7 +660,17 @@ mod tests {
             .unwrap();
         }
         tx.commit().unwrap();
-        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        let (version, stripped) = migrate_reporting(&mut conn).unwrap();
+        assert_eq!(version, SCHEMA_VERSION);
+        assert_eq!(
+            stripped,
+            vec![Stripped {
+                version: 5,
+                id: "proxied".into(),
+                label: "l".into(),
+                field: "socket_proxy",
+            }]
+        );
         let spec = |id: &str| -> String {
             conn.query_row("SELECT spec FROM grants WHERE id = ?1", [id], |r| r.get(0))
                 .unwrap()
@@ -606,6 +691,101 @@ mod tests {
             serde_json::from_str::<crate::grants::GrantSpec>(&spec(id))
                 .unwrap_or_else(|e| panic!("{id}: {e}"));
         }
+    }
+
+    /// A `tracing` writer that appends everything to one shared buffer.
+    #[derive(Clone, Default)]
+    struct LogBuf(Arc<Mutex<Vec<u8>>>);
+
+    impl std::io::Write for LogBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    impl<'a> tracing_subscriber::fmt::MakeWriter<'a> for LogBuf {
+        type Writer = LogBuf;
+        fn make_writer(&'a self) -> LogBuf {
+            self.clone()
+        }
+    }
+
+    /// Migrating a stored grant that carries `compose.socket_proxy` (or
+    /// `compose.image`) logs one `warn` naming its id and label, so the owner
+    /// can see which grants lost it; a grant that carried neither is not named.
+    #[test]
+    fn a_migration_that_strips_a_field_warns_with_the_grants_id_and_label() {
+        let logs = LogBuf::default();
+        let subscriber = tracing_subscriber::fmt()
+            .with_writer(logs.clone())
+            .with_ansi(false)
+            .with_max_level(tracing::Level::WARN)
+            .finish();
+        let _guard = tracing::subscriber::set_default(subscriber);
+
+        let mut conn = Connection::open_in_memory().unwrap();
+        let tx = conn.transaction().unwrap();
+        for m in &MIGRATIONS[..3] {
+            tx.execute_batch(m).unwrap();
+        }
+        tx.pragma_update(None, "user_version", 3).unwrap();
+        let target = r#"{"type":"project","node":"box4","project":"app"}"#;
+        for (id, label, compose) in [
+            (
+                "grt_proxied",
+                "proxy-agent",
+                r#"{"socket_proxy":"read","networks":["n"]}"#,
+            ),
+            (
+                "grt_pinned",
+                "pinned-agent",
+                r#"{"image":"nginx","networks":["n"]}"#,
+            ),
+            ("grt_plain", "plain-agent", r#"{"networks":["n"]}"#),
+        ] {
+            let spec = format!(
+                r#"{{"allow":[{{"ops":["compose.up"],"target":{target},"compose":{compose}}}]}}"#
+            );
+            tx.execute(
+                "INSERT INTO grants (id, label, token_sha256, spec, created_at, created_by) \
+                 VALUES (?1, ?2, ?1, ?3, 0, 'op')",
+                rusqlite::params![id, label, spec],
+            )
+            .unwrap();
+        }
+        tx.commit().unwrap();
+        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+
+        let out = String::from_utf8(logs.0.lock().unwrap().clone()).unwrap();
+        let lines: Vec<&str> = out.lines().collect();
+        assert_eq!(lines.len(), 2, "{out}");
+        let line = |id: &str| {
+            *lines
+                .iter()
+                .find(|l| l.contains(id))
+                .unwrap_or_else(|| panic!("{id}: {out}"))
+        };
+        let proxied = line("grt_proxied");
+        assert!(proxied.contains("WARN"), "{proxied}");
+        assert!(proxied.contains("proxy-agent"), "{proxied}");
+        assert!(proxied.contains("socket_proxy"), "{proxied}");
+        let pinned = line("grt_pinned");
+        assert!(
+            pinned.contains("pinned-agent") && pinned.contains("image"),
+            "{pinned}"
+        );
+        assert!(!out.contains("grt_plain"), "{out}");
+
+        // Reopening migrates nothing and logs nothing more.
+        assert_eq!(migrate(&mut conn).unwrap(), SCHEMA_VERSION);
+        assert_eq!(
+            String::from_utf8(logs.0.lock().unwrap().clone()).unwrap(),
+            out
+        );
     }
 
     async fn count_grants(store: &Store) -> i64 {
