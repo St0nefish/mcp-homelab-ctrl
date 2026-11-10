@@ -28,7 +28,10 @@
 //! runs behind one process-wide mutex, so a reconcile and a tool's commit
 //! never race inside the process; [`GitRepo::land_tool_commit`] rebases onto
 //! the remote tip, so another process (the CLI beside the server) is handled
-//! by the push's non-fast-forward retry.
+//! by the push's non-fast-forward retry. A commit also holds the write side
+//! of the clone's guard, which stalls every tool that reads the clone, so a
+//! [`reconcile`] takes it only for a project that differs from git: it
+//! fetches once, compares every project with that tip, and commits the rest.
 //!
 //! **No secret in git.** The record is read through `compose.baseline`, which
 //! the helper scrubs with the project's exact-match secret set. The rendered
@@ -564,20 +567,47 @@ impl<'a> HistoryStore<'a> {
         self.git.rev_parse(&format!("origin/{}", self.branch)).await
     }
 
-    /// The project files git holds for `node` at the remote tip.
-    async fn held_projects(&self, node: &str) -> std::result::Result<Vec<String>, HistoryError> {
+    /// The remote tip, freshly fetched, for a [`reconcile`] to read every
+    /// node's files from: **one fetch for the whole run**. The fetch writes
+    /// no working-tree file, so it holds only the history mutex and the
+    /// clone's *read* side (a pull and a commit, which hold the write side,
+    /// still exclude it) and stalls no tool that reads the clone.
+    async fn snapshot(&self) -> std::result::Result<String, HistoryError> {
+        let _history = HISTORY_LOCK.lock().await;
+        let _clone = self.guard.read().await;
+        self.tip().await.map_err(HistoryError::Git)
+    }
+
+    /// The project files git holds for `node` at `tip` (a commit
+    /// [`snapshot`](Self::snapshot) returned), each with its blob id. A read
+    /// of immutable objects: no lock.
+    async fn held_files(
+        &self,
+        tip: &str,
+        node: &str,
+    ) -> std::result::Result<BTreeMap<String, String>, HistoryError> {
         let dir = node_dir(node)?;
-        let _held = self.lock().await;
-        let tip = self.tip().await.map_err(HistoryError::Git)?;
-        let names = self
+        let files = self
             .git
-            .ls_tree_names(&tip, &dir)
+            .ls_tree_blobs(tip, &dir)
             .await
             .map_err(HistoryError::Git)?;
-        Ok(names
+        Ok(files
             .into_iter()
-            .filter_map(|n| n.strip_suffix(".json").map(str::to_string))
+            .filter_map(|(n, oid)| n.strip_suffix(".json").map(|p| (p.to_string(), oid)))
             .collect())
+    }
+
+    /// The blob id git gives `text` (written to the clone's object store,
+    /// which commits it anyway). No lock: it reads and writes no ref.
+    async fn blob_of(&self, text: &str) -> std::result::Result<String, HistoryError> {
+        let scratch = tempfile::Builder::new()
+            .prefix("hlctrl-baseline-")
+            .tempdir()
+            .map_err(|e| HistoryError::Git(e.into()))?;
+        let file = scratch.path().join("record.json");
+        std::fs::write(&file, text).map_err(|e| HistoryError::Git(e.into()))?;
+        self.git.hash_object(&file).await.map_err(HistoryError::Git)
     }
 
     /// Commit `text` at `path` when git does not already hold exactly it
@@ -667,12 +697,20 @@ enum Landed {
 
 /// Bring git's copy of `project`'s record on `node` up to date. With
 /// `allow_remove`, a node that reports no record removes the file.
+///
+/// `held` is the files git held for the node at a snapshot a [`reconcile`]
+/// fetched (project to blob id): a record equal to it, or a missing one git
+/// does not hold, is `unchanged` without a lock or a fetch, and only a
+/// project that differs goes on to [`HistoryStore::land`], which fetches and
+/// compares again under the locks. `None` (a tool's single project) always
+/// lands.
 async fn sync_project(
     store: &HistoryStore<'_>,
     node: &HistoryNode<'_>,
     project: &ProjectName,
     cause: &Cause<'_>,
     allow_remove: bool,
+    held: Option<&BTreeMap<String, String>>,
 ) -> std::result::Result<History, HistoryError> {
     let path = file_path(node.node, project.as_str())?;
     let view = compose_baseline::baseline(node.runner, node.host, node.user, project, Role::Admin)
@@ -681,6 +719,9 @@ async fn sync_project(
     if !view.exists {
         if !allow_remove {
             return Err(HistoryError::NoRecord);
+        }
+        if held.is_some_and(|h| !h.contains_key(project.as_str())) {
+            return Ok(History::Unchanged);
         }
         return Ok(
             match store
@@ -707,6 +748,11 @@ async fn sync_project(
             "baseline history: values that look secret were masked before the commit"
         );
     }
+    if let Some(held) = held
+        && held.get(project.as_str()) == Some(&store.blob_of(&rendered.text).await?)
+    {
+        return Ok(History::Unchanged);
+    }
     Ok(
         match store
             .land(node.node, project.as_str(), &path, Some(&rendered), cause)
@@ -732,7 +778,7 @@ pub async fn record(
     project: &ProjectName,
     cause: &Cause<'_>,
 ) -> History {
-    match sync_project(store, node, project, cause, false).await {
+    match sync_project(store, node, project, cause, false, None).await {
         Ok(h) => h,
         Err(e) => {
             tracing::warn!(
@@ -824,7 +870,12 @@ fn skipped(e: &HistoryError) -> NodeOutcome {
 
 /// One node: its projects (the ones its helper discovers, and the ones git
 /// already holds), each synced with removal allowed.
-async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> NodeOutcome {
+async fn reconcile_node(
+    env: &ReconcileEnv<'_>,
+    name: &str,
+    origin: &str,
+    tip: &str,
+) -> NodeOutcome {
     let Some(entry) = env.inv.get(name) else {
         return skipped(&HistoryError::Read(HlError::UnknownNode {
             node: name.to_string(),
@@ -850,7 +901,7 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
             return skipped(&e);
         }
     };
-    let held = match env.store.held_projects(name).await {
+    let held = match env.store.held_files(tip, name).await {
         Ok(h) => h,
         Err(e) => {
             tracing::warn!(node = name, error = %error_chain(&e), "baseline history: node skipped");
@@ -862,8 +913,8 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
     for p in &discovered_names {
         projects.insert(p.clone(), true);
     }
-    for p in held {
-        projects.entry(p).or_insert(false);
+    for p in held.keys() {
+        projects.entry(p.clone()).or_insert(false);
     }
     let cause = Cause::Reconcile { origin };
     let mut reports = Vec::new();
@@ -873,7 +924,7 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
                 reason: format!("project {project:?}: {e}"),
                 kind: "invalid_input".to_string(),
             },
-            Ok(p) => match sync_project(&env.store, &node, &p, &cause, true).await {
+            Ok(p) => match sync_project(&env.store, &node, &p, &cause, true, Some(&held)).await {
                 Ok(h) => h,
                 // A project git holds that the node does not define: nothing
                 // to read, so nothing to say about its record.
@@ -901,7 +952,9 @@ async fn reconcile_node(env: &ReconcileEnv<'_>, name: &str, origin: &str) -> Nod
 /// Bring the history up to date for every project of `nodes` (every enabled
 /// node with a helper when empty): the projects each helper discovers and the
 /// ones git already holds, each read from the node and committed when it
-/// differs. The one writer that **removes** a file: a project whose node
+/// differs. The remote is fetched **once** and every project is compared with
+/// that tip; only the projects that differ take the write lock of the clone
+/// (a fleet at rest takes it not at all). The one writer that **removes** a file: a project whose node
 /// reports no record. A node that cannot be reached or listed is skipped (a
 /// `warn` log, [`NodeOutcome::Skipped`]) and the others go on. Commits are
 /// serialised behind the module's lock; the commit message says
@@ -926,10 +979,25 @@ pub async fn reconcile(
         }
         nodes.to_vec()
     };
-    let reports = join_all(names.iter().map(|name| async move {
-        NodeReport {
-            node: name.clone(),
-            outcome: reconcile_node(env, name, origin).await,
+    // One fetch for the run; every node reads its files from that tip, and
+    // only a project that differs from it takes the locks to commit.
+    let tip = match names.is_empty() {
+        true => Ok(String::new()),
+        false => env.store.snapshot().await,
+    };
+    let reports = join_all(names.iter().map(|name| {
+        let tip = &tip;
+        async move {
+            NodeReport {
+                node: name.clone(),
+                outcome: match tip {
+                    Ok(tip) => reconcile_node(env, name, origin, tip).await,
+                    Err(e) => {
+                        tracing::warn!(node = %name, error = %error_chain(e), "baseline history: node skipped");
+                        skipped(e)
+                    }
+                },
+            }
         }
     }))
     .await;

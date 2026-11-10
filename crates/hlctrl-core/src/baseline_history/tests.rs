@@ -698,6 +698,95 @@ async fn a_reconcile_skips_an_unreachable_node_and_handles_the_rest() {
     assert_eq!(s.commits(), before);
 }
 
+/// A reconcile of a fleet at rest takes no write lock of the clone and does
+/// not stall a reader of it: one fetch, every project compared with that tip,
+/// and the write side is taken only for a project that differs (here, the
+/// readers hold the clone throughout and a reconcile of unchanged projects
+/// still completes).
+#[tokio::test]
+async fn a_reconcile_of_unchanged_projects_takes_no_write_lock() {
+    let s = State::new();
+    let ns = NodeState::default();
+    for p in ["a", "b", "c", "d", "e"] {
+        ns.set(p, view_of(vec![cap("NET_RAW")]));
+    }
+    let nodes = Nodes::new().up("box4.host", ns.helper());
+    let inv = Inventory::from_str(INVENTORY).unwrap();
+    let cfg = s.config();
+    let git = s.git();
+    let env = ReconcileEnv {
+        runner: &nodes,
+        inv: &inv,
+        cfg: &cfg,
+        store: s.store(&git),
+    };
+    let report = reconcile(&env, &["box4".to_string()], "startup")
+        .await
+        .unwrap();
+    assert_eq!(report.counts(), (5, 0, 0, 0, 0), "{report:?}");
+    let at_rest = s.commits();
+
+    // A tool reading the clone holds its read side for the whole run.
+    let _reader = s.guard.read().await;
+    let report = tokio::time::timeout(
+        std::time::Duration::from_secs(20),
+        reconcile(&env, &["box4".to_string()], "startup"),
+    )
+    .await
+    .expect("a reconcile of unchanged projects waited for the write lock")
+    .unwrap();
+    assert_eq!(report.counts(), (0, 0, 5, 0, 0), "{report:?}");
+    assert_eq!(s.commits(), at_rest, "nothing was committed");
+}
+
+/// The projects a reconcile commits are the ones that differ from the one
+/// tip it fetched, new and changed and removed alike, and the rest stay as
+/// they are.
+#[tokio::test]
+async fn a_reconcile_commits_only_the_projects_that_differ_from_git() {
+    let s = State::new();
+    let ns = NodeState::default();
+    for p in ["a", "b", "c"] {
+        ns.set(p, view_of(vec![cap("NET_RAW")]));
+    }
+    let nodes = Nodes::new().up("box4.host", ns.helper());
+    let inv = Inventory::from_str(INVENTORY).unwrap();
+    let cfg = s.config();
+    let git = s.git();
+    let env = ReconcileEnv {
+        runner: &nodes,
+        inv: &inv,
+        cfg: &cfg,
+        store: s.store(&git),
+    };
+    let box4 = ["box4".to_string()];
+    assert_eq!(
+        reconcile(&env, &box4, "x").await.unwrap().counts(),
+        (3, 0, 0, 0, 0)
+    );
+    let at_rest = s.commits();
+
+    ns.set("b", view_of(vec![cap("NET_RAW"), cap("SYS_NICE")]));
+    ns.set("d", view_of(vec![cap("NET_RAW")]));
+    ns.records.lock().unwrap().remove("c");
+    ns.set("c", none());
+    let report = reconcile(&env, &box4, "x").await.unwrap();
+    // b changed, d is new, c lost its record (removed), a is unchanged.
+    assert_eq!(report.counts(), (2, 1, 1, 0, 0), "{report:?}");
+    assert_eq!(s.commits(), at_rest + 3);
+    assert!(s.remote_file("baseline/box4/c.json").is_none());
+    assert!(
+        s.remote_file("baseline/box4/b.json")
+            .unwrap()
+            .contains("SYS_NICE")
+    );
+    assert!(s.remote_file("baseline/box4/d.json").is_some());
+    assert_eq!(
+        reconcile(&env, &box4, "x").await.unwrap().counts(),
+        (0, 0, 4, 0, 0)
+    );
+}
+
 /// Reconciles and records racing in one process commit one after another:
 /// every record lands and the history is one straight line.
 #[tokio::test]

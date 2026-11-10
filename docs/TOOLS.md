@@ -4245,8 +4245,11 @@ helper refuses a tenant role (`denied`, rule `admin_only`).
   `rebuild` writes it the same way (a pending one is a warning on stderr).
   `hlctrl state sync-baselines [--node <name> | --all-nodes]`
   (`hlctrl_core::baseline_history::reconcile`) brings the whole history up to
-  date: for each enabled node with a helper it commits every project's record
-  that git lacks or holds differently, **removes** the file of a project whose
+  date: it fetches the remote once, compares every project's record with that
+  tip, and takes the clone's write lock (which stalls the tools that read the
+  clone) only to commit a project that differs; for each enabled node with a
+  helper it commits every project's record that git lacks or holds
+  differently, **removes** the file of a project whose
   node reports no record (`compose.baseline` answers `exists: false`; a
   project the node does not define at all is kept), skips a node it cannot
   reach with a warning and goes on, and prints a line per node and per project

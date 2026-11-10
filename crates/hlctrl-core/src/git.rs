@@ -592,6 +592,42 @@ impl GitRepo {
             .collect())
     }
 
+    /// `git ls-tree -z <rev> -- <dir>/` — the regular files directly in `dir`
+    /// **as they exist in `rev`**, each as `(name, object id)` (the name
+    /// without `dir/`). Answers from the tree, one call for the whole
+    /// directory: it lets a caller compare many files with
+    /// [`hash_object`](Self::hash_object) without a `blob_id_at` for each.
+    /// A subdirectory or a submodule is not listed. `-z` for the reason
+    /// [`ls_tree_names`](Self::ls_tree_names) gives.
+    pub async fn ls_tree_blobs(&self, rev: &str, dir: &str) -> Result<Vec<(String, String)>> {
+        validate_git_ref(rev)?;
+        validate_git_ref(dir)?;
+        let pathspec = format!("{dir}/");
+        let out = self
+            .run_git(&["ls-tree", "-z", rev, "--", &pathspec])
+            .await?;
+        let mut files = Vec::new();
+        for record in out.split('\0').filter(|r| !r.is_empty()) {
+            // `<mode> SP <type> SP <oid> TAB <path>`
+            let (meta, path) = record
+                .split_once('\t')
+                .ok_or_else(|| HlError::Git(format!("unrecognised ls-tree record in {dir}")))?;
+            let fields: Vec<&str> = meta.split(' ').collect();
+            let [_mode, kind, oid] = fields.as_slice() else {
+                return Err(HlError::Git(format!(
+                    "unrecognised ls-tree record in {dir}"
+                )));
+            };
+            if *kind != "blob" {
+                continue;
+            }
+            validate_object_id(oid)?;
+            let name = path.strip_prefix(&pathspec).unwrap_or(path);
+            files.push((name.to_string(), (*oid).to_string()));
+        }
+        Ok(files)
+    }
+
     /// `git ls-tree -z <rev> -- <path>` — the object id of the regular file
     /// `path` **as it exists in `rev`**, or `None` when `rev` has nothing
     /// there. The working tree is not consulted.
