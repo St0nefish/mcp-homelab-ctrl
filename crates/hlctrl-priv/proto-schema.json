@@ -290,12 +290,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -859,12 +853,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -1300,12 +1288,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -1664,12 +1646,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -1981,12 +1957,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -2370,12 +2340,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -2982,12 +2946,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -3462,9 +3420,6 @@
                       "const": "socket_proxy",
                       "type": "string"
                     },
-                    "repo": {
-                      "type": "string"
-                    },
                     "tier": {
                       "enum": [
                         "none",
@@ -3476,7 +3431,6 @@
                   },
                   "required": [
                     "kind",
-                    "repo",
                     "tier"
                   ],
                   "type": "object"
@@ -3942,9 +3896,6 @@
                                 "const": "socket_proxy",
                                 "type": "string"
                               },
-                              "repo": {
-                                "type": "string"
-                              },
                               "tier": {
                                 "enum": [
                                   "none",
@@ -3956,7 +3907,6 @@
                             },
                             "required": [
                               "kind",
-                              "repo",
                               "tier"
                             ],
                             "type": "object"
@@ -4444,9 +4394,6 @@
                           "const": "socket_proxy",
                           "type": "string"
                         },
-                        "repo": {
-                          "type": "string"
-                        },
                         "tier": {
                           "enum": [
                             "none",
@@ -4458,7 +4405,6 @@
                       },
                       "required": [
                         "kind",
-                        "repo",
                         "tier"
                       ],
                       "type": "object"
@@ -4696,12 +4642,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -4962,12 +4902,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -5253,12 +5187,6 @@
               "host_network": {
                 "type": "boolean"
               },
-              "image": {
-                "type": [
-                  "string",
-                  "null"
-                ]
-              },
               "log_drivers": {
                 "items": {
                   "type": "string"
@@ -5445,12 +5373,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -6070,9 +5992,6 @@
                           "const": "socket_proxy",
                           "type": "string"
                         },
-                        "repo": {
-                          "type": "string"
-                        },
                         "tier": {
                           "enum": [
                             "none",
@@ -6084,7 +6003,6 @@
                       },
                       "required": [
                         "kind",
-                        "repo",
                         "tier"
                       ],
                       "type": "object"
@@ -6590,9 +6508,6 @@
                               "const": "socket_proxy",
                               "type": "string"
                             },
-                            "repo": {
-                              "type": "string"
-                            },
                             "tier": {
                               "enum": [
                                 "none",
@@ -6604,7 +6519,6 @@
                           },
                           "required": [
                             "kind",
-                            "repo",
                             "tier"
                           ],
                           "type": "object"
@@ -7301,12 +7215,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -7650,12 +7558,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -8116,12 +8018,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -8409,12 +8305,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -8676,12 +8566,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -9047,12 +8931,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -9488,12 +9366,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -9844,12 +9716,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -10249,12 +10115,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -10709,12 +10569,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -11021,12 +10875,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -11423,12 +11271,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -11902,12 +11744,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -12181,12 +12017,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -12440,12 +12270,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -12878,12 +12702,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -13207,12 +13025,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -13630,12 +13442,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -14012,12 +13818,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -14430,12 +14230,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -14960,12 +14754,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -15499,12 +15287,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -16216,20 +15998,6 @@
       },
       "result": {
         "properties": {
-          "compose": {
-            "additionalProperties": false,
-            "properties": {
-              "pull_budget_secs": {
-                "format": "uint64",
-                "minimum": 0,
-                "type": [
-                  "integer",
-                  "null"
-                ]
-              }
-            },
-            "type": "object"
-          },
           "digest": {
             "type": "string"
           },
@@ -16519,12 +16287,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -16786,12 +16548,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -17068,12 +16824,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -17403,12 +17153,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -18362,12 +18106,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -18809,12 +18547,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -19215,12 +18947,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -19474,12 +19200,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -19775,12 +19495,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -20251,12 +19965,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -20667,12 +20375,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -21047,12 +20749,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -21410,12 +21106,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -21895,12 +21585,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -22248,12 +21932,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -22517,12 +22195,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -22795,12 +22467,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -23222,12 +22888,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -23516,12 +23176,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -24028,12 +23682,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -24277,12 +23925,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -24530,12 +24172,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -24803,12 +24439,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -25143,12 +24773,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -25408,12 +25032,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -25699,12 +25317,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -25957,12 +25569,6 @@
                                     },
                                     "host_network": {
                                       "type": "boolean"
-                                    },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
                                     },
                                     "log_drivers": {
                                       "items": {
@@ -26316,12 +25922,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -26562,12 +26162,6 @@
                                     "host_network": {
                                       "type": "boolean"
                                     },
-                                    "image": {
-                                      "type": [
-                                        "string",
-                                        "null"
-                                      ]
-                                    },
                                     "log_drivers": {
                                       "items": {
                                         "type": "string"
@@ -26706,5 +26300,5 @@
       }
     }
   },
-  "protocol": 6
+  "protocol": 7
 }

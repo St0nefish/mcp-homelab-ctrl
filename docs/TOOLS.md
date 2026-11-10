@@ -930,8 +930,8 @@ and disagree resolve to `required`.
     admitted, `secrets_source`, its values scrubbed from every output)
     and a `network_mode: service:` chain that names no service or loops;
     everything else it is admitted. A grant token (tenant) is refused
-    `symlink`, `remote_include`, `interpolated`, `not_regular_file` and
-    `socket_proxy_unverified` whatever its allowance holds, and every other
+    `symlink`, `remote_include`, `interpolated` and `not_regular_file`
+    whatever its allowance holds, and every other
     rule unless its allowance admits the item or the project's baseline (what
     an admin run recorded, or the running containers seeded, elevated items
     excepted) holds it; a writable mount over a file compose reads
@@ -993,16 +993,15 @@ and disagree resolve to `required`.
     `symlink`, `not_regular_file`, `interpolated`, `secrets_interpolation`,
     `outside_project`, `remote_include`, `writable_contains_mount`,
     `writable_contains_compose_file`, `container_ref`, `not_allowed`,
-    `socket_proxy_write_not_allowed`, `socket_proxy_unverified`,
+    `socket_proxy_not_allowed`, `socket_proxy_write_not_allowed`,
     `invalid_path`, `volume_driver`,
     `other_project_volume`, `unowned_volume`, `network_driver`,
     `other_project_network`, `unowned_network`, `stale_container`,
     `unjudged_key`, and the compose
     capability refusals
-    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom|image_mismatch|image_unverified>`,
+    `capability:<privileged|cap_add|host_network|host_namespace|unconfined|device_cgroup_rules|gpu|devices|group_add|annotations|logging|oom>`,
     whose violations have `kind` `capability`, as do `unjudged_key`, the three
-    network rules, `stale_container` and
-    `socket_proxy_unverified`)
+    network rules and `stale_container`)
     and the `denied` rules `secret_dir`, `secret_name`, `secret_content`,
     `snapshot_dir`, `symlink`, `redacted`,
     `docker_system`, `run_secrets`, `pseudo_fs`, `helper_integrity`, `abs_path`, `block_paths`,
@@ -1134,10 +1133,8 @@ Locate a service across nodes.
   started by compose, which carries no project label, `project` falls back to
   the same value as `service`.
 - `compose_path` is the container's own `com.docker.compose.project.config_files`
-  label, so every container of a project reports the same path. It names the
-  project's real files only: compose records the helper's image-pin override
-  (`homelab_compose`) in the label as its last entry, and the helper drops that
-  entry when it reads the label. Containers
+  label, so every container of a project reports the same path: the project's
+  real files, the only ones any run names. Containers
   carrying no such label fall back to the node's `docker_root` + project. It's
   informational — the same path `homelab_file_read` and `homelab_compose`
   resolve internally from `service` (+`node`). `homelab_compose` takes no
@@ -2425,7 +2422,8 @@ is on the write surface, and a read has no business being gated as a write
 just to *look* at whether an update is pending.
 
 - **Args:** `service` (required), `node` (optional), `registry` (bool, default
-  `false` — when true, also queries each non-pinned image's registry, costing
+  `false` — when true, also queries the registry of each image not referenced
+  by digest, costing
   one manifest lookup per unique image, two for a multi-platform index).
 - **Returns:** `{ "checks": [ ... ], "errors": [ ... ] }`, one check per running
   container with `key`, `node`, `project`, `service`, `container_name`,
@@ -2446,7 +2444,8 @@ just to *look* at whether an update is pending.
 - **`registry`** — `{"state": ...}`, how the registry was asked about this
   container's image:
   - `not_checked` — `registry` was false.
-  - `pinned` — the image reference is pinned to a digest; nothing is asked.
+  - `pinned` — the container's image reference is a digest (a compose
+    file `standards:image_digest` refuses); nothing is asked.
   - `checked` — the registry answered; `registry_digest` is its config digest.
   - `check_failed` — the registry could not tell. Carries `kind` and
     `message` (the error with its causes). `kind` is one of `auth`
@@ -3285,11 +3284,13 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `devices`, `gpu`, `cap_add`, `group_add`, `privileged`, `host_network`,
   `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
   `socket_proxy`, `volume_drivers`, `network_drivers`, `annotations`, `oom`,
-  `secret_mounts`, `image`), each optional, plus `services`, the compose
+  `secret_mounts`), each optional, plus `services`, the compose
   services the fields apply to (omitted: every service). Every value is
   validated by the helper's own types: no wildcard, at most 256 entries per
   list, `cap_add` in bare spelling and never `ALL`, a `binds` source an
-  absolute path in normal form; anything else is `malformed_spec`. A
+  absolute path in normal form; anything else is `malformed_spec`, and so
+  is an `image` key, refused by name as a removed field: an allowance
+  applies to its services whatever image they run. A
   `compose` on a `path`, `dataset` or `global` rule is
   `allowance_target_mismatch`; `services` on a `container` rule (its service
   is its container's) is `allowance_services_on_container`; one that allows
@@ -3303,14 +3304,8 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   (§Configuration, *Per-operation policy*); a rule on another project adds
   nothing. Rules never merge and never widen each other: the helper judges
   each entry on its own, an item is admitted by one entry that applies to
-  its service and admits it, and an entry's `image` pin and
-  `secret_mounts` bind only that entry's own items. A pinned entry admits
-  its items only while the service runs that entry's image as written,
-  builds nothing and the image qualifies (else `capability:image_mismatch`
-  or `capability:image_unverified`); an unpinned entry's items hold for any
-  image. So two rules may name different `image`s for one service: the
-  service running one of them gets that rule's items, and the other rule's
-  pinned items are refused. `secret_mounts` widens only a bind its own
+  its service and admits it, whatever image the service runs.
+  `secret_mounts` widens only a bind its own
   rule's `binds` grants; on another rule, even one for the same services,
   it lifts no secret check. Identical entries are sent once; a call whose
   resolved entries exceed 256 is refused by the helper (`schema`).
@@ -3443,8 +3438,7 @@ it is written with `type`. A spec given to `homelab_grant_create` or
   `remove_rules` and add the rule again in the same patch) and adding a key
   only the patch sets as written, has its `compose` allowance unioned
   field by field into that rule's (lists keep each entry once, flags are
-  OR-ed, `socket_proxy` keeps the wider tier; a second, different `image` is
-  `patch_allowance_image_conflict`, `index` into `add_rules`) and its
+  OR-ed, `socket_proxy` keeps the wider tier) and its
   `exec_privileged` OR-ed in, so a patch cannot remove an allowance item (to
   remove one, name the target in `remove_rules` and add the rule again); a
   rule whose `compose` names other `services` than the existing rule's is
@@ -3723,36 +3717,11 @@ the containers of the named services and of every service they depend on
 (compose starts those too); `restart` runs `--no-deps` and compares only the
 named services'.
 An operator session's (admin's) `start` and `restart` start the containers
-that exist, and an admin's run pins and pulls no image.
-For a tenant, for a service whose image qualifies it for something (a vetted
-socket proxy, or the image the grant's allowance pins) that the verb starts, those verbs
-first run `docker pull` of the tag the compose file names and pin the run to
-the digest that pull printed: the helper renders, judges and runs the project
-with an extra helper-owned `-f` override setting
-`image: <repository>@sha256:<digest>` for those services, so the container
-runs what the registry served for the tag. The services a verb starts are,
-with `services`, the named ones for `restart` and `compose.oneshot` (`--no-deps`) and the named ones
-plus every service they depend on for `up`, `rebuild` and `start`; without,
-every service. Such a service the verb does not start is pulled by nothing and
-judged as `compose.config` judges it. After an upstream tag moves, the
-pin names the new digest, so `start`/`restart` of that service (a
-whole-project one included) is `stale_container` until `up` recreates it.
-Compose records that override in the containers'
-`com.docker.compose.project.config_files` label; the helper drops it there as
-it reads the label (`compose_path`, project location), so the label names the
-project's real files only.
-A pull that fails is `helper` kind `command_failed` with `reason:
-image_pull_failed` (+`image`, `stderr`); one that prints no single digest is
-`helper` kind `internal` with `reason: image_pull_digest` (+`image`). The
-pulls of one operation share one budget, the node policy's
-`compose.pull_budget_secs` (15 minutes when absent; 1 to 7200 seconds, else the
-policy fails to load), held under the project lock and not counted against
-a one-shot's `timeout`: a pull still running when it is spent is killed, and
-the operation is `helper` kind `limit_exceeded` with `limit:
-image_pull_budget_ms` (+`image`, and `max`, the budget in milliseconds). An
-image too large to pull within it is
-pulled first with `pull` (no budget); the helper's own pull then only checks
-the tag. Any of these refuses the operation before compose runs.
+that exist.
+No verb pulls an image of its own accord or pins one: every run renders and
+runs the project's own files, and a service runs the image its tag names on
+the node (`pull` first to take the newest). Nothing compares an image to a
+digest.
 
 - **Args:**
   - `operation` (enum, required) — `up | start | stop | restart | pull |
@@ -5634,8 +5603,7 @@ node whose helper predates it is `unsupported_operation` until it is updated
   have is `not_found`.
 - **What runs.** Under the project's EX lock (held for the whole run), the
   helper runs the pre-check of what compose reads, renders the project as this
-  run renders it (for a tenant, with the image pins `up` makes, pulled first: see
-  `homelab_compose`), and judges it with the bind check and the compose capability
+  run renders it, and judges it with the bind check and the compose capability
   check exactly as for `up`: any violation is `helper` kind `bind_denied` with
   the `violations`, and nothing runs. For a tenant whose allowance lacks
   `exec_privileged` (an admin is never judged; the node policy's
@@ -6210,19 +6178,19 @@ grant's changes are always recorded*).
   its own rules', without the spec naming them: the items most tenants need,
   such as the reverse proxy's network. Networks are what it is for; the
   other non-elevated kinds (volumes, binds, log drivers, a `cap_add` that is
-  not root-equivalent such as `NET_ADMIN`, `socket_proxy: read`) are accepted
+  not root-equivalent such as `NET_ADMIN`) are accepted
   the same way. Because it widens every grant at once, an elevated key
   refuses the whole file, judged by the helper's one definition (the items
   each key admits, `elevated`): `privileged`, `host_network`, any
   `host_namespaces`, `security_opt`, `devices` or `device_cgroup_rules`,
-  `socket_proxy: write`, a root-equivalent capability in `cap_add` (`ALL`,
+  `socket_proxy` (either tier: the docker socket), a root-equivalent capability in `cap_add` (`ALL`,
   `SYS_ADMIN`, `SYS_MODULE`, `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`,
   `DAC_READ_SEARCH`, `DAC_OVERRIDE`, `BPF`, `PERFMON`, `MAC_ADMIN`,
   `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE`, `SYS_RESOURCE`), a
   bind or bind class of the docker socket, of a host directory (`/`, `/etc`,
   `/proc`, `/sys`, ...: `bind_classes` `gpu`, `host-metrics` and
   `docker-state` among them) or a writable one of a benign host path
-  (`/etc/localtime`, ...), and `secret_mounts` and `image`. The server does
+  (`/etc/localtime`, ...), and `secret_mounts`. The server does
   not know a node's roots, so a bind grant is judged only by what is elevated
   wherever they lie. An unknown key or a wildcard refuses it too. A node name the
   inventory does not have is logged at `warn` at each load and reload, not

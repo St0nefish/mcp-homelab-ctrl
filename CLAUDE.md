@@ -93,6 +93,23 @@ project without supervision.
 When a change adds a refusal, say in the PR which caller it applies to and why
 the owner needs neither a config edit nor ssh to get past it.
 
+## Image Tags: The Owner's Policy (project-wide, non-negotiable)
+
+**Images run `:latest`.** That is the default for every service.
+
+The one exception is a **major-version tag** (`postgres:16`, `redis:7`), and only on a key service where a major upgrade breaks things, such as a database. That line carries a comment saying why.
+
+**Nothing in this project pins an image to a digest or holds a service to a particular image.** That rules out:
+
+- no code that resolves a tag to a registry digest and runs, records or compares that digest in place of the tag;
+- no "pull and pin" step before a run;
+- no rule that admits an item only for one image (no image field on a grant or allowance, no image pin on a baseline item, no vetted-image list that a service must match by digest);
+- no standards rule, hint, scaffold or doc that recommends pinning.
+
+The only image checks allowed are the ones that enforce this policy: a digest in a compose file is refused (`standards:image_digest`), and a tag other than `latest` needs its comment (`standards:image_pin`).
+
+An image-based safety check is never the answer to a security finding. Contain the item itself instead: its bind, capability or device, the role, or the service definition.
+
 ## Structure
 
 - `crates/hlctrl-priv` (lib + bin `hlctrl-priv`) — the node-side privileged

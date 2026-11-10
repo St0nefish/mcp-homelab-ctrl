@@ -25,6 +25,15 @@ use serde_json::Value;
 
 use super::ServiceName;
 
+/// The allowance key that named one image an entry's items were held to.
+/// Removed (CLAUDE.md, "Image Tags: The Owner's Policy"): a spec or a
+/// stored grant that names it is refused by name, not as an unknown key.
+pub const REMOVED_IMAGE_KEY: &str = "image";
+
+/// Why an allowance naming [`REMOVED_IMAGE_KEY`] is refused.
+pub const REMOVED_IMAGE: &str = "compose.image: the field `image` was removed: an allowance \
+     applies to its services whatever image they run, and no image is pinned; drop the field";
+
 /// A rule's `compose` allowance: the fields, for every service of a
 /// covered project (`services` empty) or only for the services named.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -63,6 +72,9 @@ impl ComposeAllowance {
                 names
             }
         };
+        if map.contains_key(REMOVED_IMAGE_KEY) {
+            return Err(REMOVED_IMAGE.to_string());
+        }
         let fields: AllowanceFields =
             serde_json::from_value(Value::Object(map)).map_err(|e| format!("compose: {e}"))?;
         Ok(Self { services, fields })
@@ -98,19 +110,9 @@ fn extend_unique<T: Clone + PartialEq>(into: &mut Vec<T>, from: &[T]) {
     }
 }
 
-/// Two images named for one service set: an allowance holds at most one,
-/// so neither is kept ([`union_fields`]).
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct ImageConflict;
-
 /// `into` ∪ `other`, field by field: lists keep each entry once, flags are
-/// OR-ed, `socket_proxy` keeps the wider tier. `image` is one value: when
-/// both name a different one the result names none (nothing is allowed
-/// that only one of them admitted) and [`ImageConflict`] is returned.
-pub fn union_fields(
-    into: &mut AllowanceFields,
-    other: &AllowanceFields,
-) -> Result<(), ImageConflict> {
+/// OR-ed, `socket_proxy` keeps the wider tier.
+pub fn union_fields(into: &mut AllowanceFields, other: &AllowanceFields) {
     extend_unique(&mut into.networks, &other.networks);
     extend_unique(&mut into.volumes, &other.volumes);
     extend_unique(&mut into.binds, &other.binds);
@@ -131,18 +133,6 @@ pub fn union_fields(
     into.annotations |= other.annotations;
     into.oom |= other.oom;
     into.secret_mounts |= other.secret_mounts;
-    match (&into.image, &other.image) {
-        (_, None) => Ok(()),
-        (None, Some(b)) => {
-            into.image = Some(b.clone());
-            Ok(())
-        }
-        (Some(a), Some(b)) if a == b => Ok(()),
-        (Some(_), Some(_)) => {
-            into.image = None;
-            Err(ImageConflict)
-        }
-    }
 }
 
 /// Every key of [`AllowanceFields`] and what it admits: the grant schema's
@@ -197,7 +187,6 @@ pub const FIELD_DOCS: &[(&str, &str)] = &[
         "bool: a bind this allowance admits may hold secrets (the helper's secret checks are \
          lifted for it)",
     ),
-    ("image", "one image reference repo[:tag][@digest]"),
 ];
 
 /// One line of what `fields` admits, in the fields' order, `; ` between
@@ -238,7 +227,7 @@ pub fn describe_fields(fields: &AllowanceFields) -> String {
 pub(crate) mod tests {
     use super::*;
     use hlctrl_priv::proto::role::{
-        AbsPath, BindClassName, BindGrant, CapName, CgroupRule, DeviceName, GroupName, ImageRef,
+        AbsPath, BindClassName, BindGrant, CapName, CgroupRule, DeviceName, GroupName,
         LogDriverName, Mode, NamespaceKind, NetworkDriverKind, NetworkName, ProxyTier, SecurityOpt,
         VolumeDriverKind, VolumeGrant, VolumeName,
     };
@@ -273,7 +262,6 @@ pub(crate) mod tests {
             annotations: true,
             oom: true,
             secret_mounts: true,
-            image: Some(ImageRef::parse("ghcr.io/org/app").unwrap()),
         }
     }
 
@@ -331,20 +319,26 @@ pub(crate) mod tests {
             ],
             socket_proxy: ProxyTier::None,
             oom: true,
-            image: Some(ImageRef::parse("x").unwrap()),
             ..Default::default()
         };
-        union_fields(&mut a, &b).unwrap();
+        union_fields(&mut a, &b);
         assert_eq!(a.networks.len(), 2);
         assert_eq!(a.socket_proxy, ProxyTier::Read);
         assert!(a.oom);
-        assert_eq!(a.image, Some(ImageRef::parse("x").unwrap()));
-        let c = AllowanceFields {
-            image: Some(ImageRef::parse("y").unwrap()),
-            ..Default::default()
-        };
-        assert_eq!(union_fields(&mut a, &c), Err(ImageConflict));
-        assert_eq!(a.image, None);
+    }
+
+    /// `image` is refused as a removed field, by name: an allowance applies
+    /// to its services whatever image they run.
+    #[test]
+    fn an_image_is_refused_as_removed() {
+        for v in [
+            json!({"image": "nginx"}),
+            json!({"services": ["web"], "networks": ["net-a"], "image": "nginx:1"}),
+            json!({"image": null}),
+        ] {
+            let e = ComposeAllowance::from_value(v.clone()).unwrap_err();
+            assert!(e.contains("`image`") && e.contains("removed"), "{v}: {e}");
+        }
     }
 
     #[test]

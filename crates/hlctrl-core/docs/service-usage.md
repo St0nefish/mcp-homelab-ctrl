@@ -125,15 +125,6 @@ In scope for every caller (the report's `rule` names it):
   it cannot change the next render.
 - An `env_file`, `secrets:` or `configs:` file in the project's own `secrets/`:
   `secrets_delivery` (see **secrets**).
-- The docker socket mounted by a **vetted socket proxy** of the read tier:
-  `socket_proxy:read`. A vetted proxy is `tecnativa/docker-socket-proxy` or
-  `wollomatic/socket-proxy` from its registry, not built here, with no widened privileges
-  or lifecycle hooks, and the socket as its only host mount; its tier is read from its
-  environment and command (tecnativa: `POST` unset or false and the default `command`;
-  wollomatic: no write method enabled; no custom `entrypoint`), and undetermined counts as
-  the write tier. The helper pins a proxy's image only for a tenant's run, so for an admin
-  no proxy is vetted: its socket is out of scope and admitted as `admin`.
-
 Everything else is **out of the project's scope**:
 
 - **Admin:** admitted, reported as rule `admin`. Nothing needs to be declared anywhere.
@@ -145,12 +136,19 @@ Everything else is **out of the project's scope**:
   fields are `binds` (a source and everything beneath it, mode `ro` or `rw`; `rw` also
   admits `ro`), `bind_classes` (`gpu` admits GPU device nodes; `host_metrics`, `host_logs`
   and `docker_state` admit read-only, non-device mounts), `devices` (a device node by
-  path), `socket_proxy` (`write` admits a write-tier vetted proxy) and `secret_mounts`.
-  A tenant's vetted socket proxy has its image pinned: `up`, `rebuild`, `start`, `restart`
-  and `homelab_compose_run` pull its tag themselves and run the digest the registry
-  served for it, so no `pull` beforehand is needed (a tag the registry does not serve
-  fails the operation: `command_failed`, reason `image_pull_failed`). An admin's run pins
-  and pulls nothing.
+  path), `socket_proxy` (a socket proxy's docker socket: `read` admits a read-tier one,
+  `write` either) and `secret_mounts`.
+- **Socket proxy.** A service whose only host mount is the docker socket
+  (`/var/run/docker.sock` or `/run/docker.sock`; an `env_file` or `label_file` aside) and
+  that nothing widens (no `privileged`, `cap_add`, `devices`, host namespace, unconfining
+  `security_opt`, `group_add`, device request, `annotations`, `volumes_from` or lifecycle
+  hook) is a socket proxy, whatever image it runs: no image is recognized or vetted. Its
+  tier is read from its definition: `read` when nothing opens a write (`POST` unset or
+  false; no non-empty `SP_ALLOW_POST`/`PUT`/`DELETE`/`PATCH`; no `-allow<METHOD>` flag of
+  those with a value; no replaced `entrypoint`; a `command` of flags only), else `write`.
+  The tier is what the definition asks for, not a property of the image: the socket is
+  root on the node either way, so for a tenant both tiers need the allowance (or the
+  baseline). An admin is admitted the socket as `admin`.
 
 | You wrote | Rule | Admin | Tenant |
 |---|---|---|---|
@@ -162,9 +160,9 @@ Everything else is **out of the project's scope**:
 | An `env_file`, `secrets:` or `configs:` file in another project's `secrets/` (or any `secrets/` directory other than this project's own top-level one) | `floor:foreign_secret` | admitted | Refused, and neither an allowance field nor the baseline admits it: copy the value into this project's `secrets/` (`homelab_secret_copy`). |
 | `build: .` (or `additional_contexts`) pointing at the project directory when the project has `secrets/` | `floor:secret_dir` | admitted | Refused, and neither an allowance field nor the baseline admits it: the build context would include the secrets. Use a subdirectory as the context. |
 | `/etc`, `/home/...`, `/mnt/...` or any other host path outside the project | `not_allowed` | admitted | Refused unless `binds` covers it (a device node: `devices`, or the `gpu` class; a read-only metrics or log path: `bind_classes`). |
-| `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a vetted socket proxy | `not_allowed` | admitted | Refused unless `binds` names the socket. Use a vetted read-tier proxy instead. |
-| The docker socket mounted by a vetted socket proxy of the write tier (root-equivalent) | `socket_proxy_write_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy: write`. Run the proxy read-only. |
-| A socket proxy whose repository a service of this project builds (`image` or a `build.tags` entry of that repository), or whose render does not show the helper's digest pin | `socket_proxy_unverified`, beside the socket's refusal | admitted | Refused whatever the grant holds: a tag is a name any local build can take. Drop the build of that name. |
+| `/var/run/docker.sock` (or `/run/docker.sock`) from a service that is not a socket proxy (it has another host mount, or something widens it) | `not_allowed` | admitted | Refused unless `binds` names the socket. Mount the socket in a separate socket-proxy service instead. |
+| The docker socket mounted by a read-tier socket proxy, any image | `socket_proxy_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy` (`read` or `write`) or the baseline holds it. |
+| The docker socket mounted by a write-tier socket proxy, any image (root-equivalent) | `socket_proxy_write_not_allowed` | admitted | Refused unless the allowance sets `socket_proxy: write` or the baseline holds it. Run the proxy read-only. |
 | A named volume with a `driver:` other than `local`, or `driver_opts` that are not a plain bind (`type: none`, `o: bind`, `device:`) or a `tmpfs` | `volume_driver` | admitted | Refused: use a plain named volume or a bind mount. A `local` volume of type `nfs`/`nfs4` or `cifs`/`smb3` is admitted by `volume_drivers` (`nfs`, `cifs`); nothing admits another driver. |
 | A named volume (`external: true`, or `name:`) that is another project's | `other_project_volume` | admitted | Refused unless `volumes` lists it (by name, `ro` or `rw`). |
 | An `external: true` volume, or an existing volume not created by compose (no project label) | `unowned_volume` | admitted | Refused unless `volumes` lists it; or let compose create the volume (drop `external` and `name`). |
@@ -235,23 +233,9 @@ For a tenant:
 - The allowance admits exactly what it lists. `NET_ADMIN` does not admit `SYS_ADMIN`, and
   a rule naming `services: [whisper]` does not cover `api` in the same project (a rule
   without `services` covers every service).
-- An allowance may pin `image`. Then the service's `image` must be exactly that string
-  and the service may not have `build:`, or every item the allowance would admit is
-  refused as `capability:image_mismatch`. The pin binds only the items of the grant rule that
-  sets it: an item of a pinned rule needs that rule's image, and an unpinned rule's items
-  hold for any image. No service of the project may build an image of
-  that repository, or every such item is `capability:image_unverified`. Each operation
-  that starts the service pulls the pinned tag itself and runs the digest the registry
-  served for it (a pull that fails refuses the operation, reason `image_pull_failed`), so
-  no compose `pull` beforehand is needed. Those pulls share the node's pull budget per
-  operation (15 minutes unless the node policy sets `compose.pull_budget_secs`;
-  `limit_exceeded`, limit `image_pull_budget_ms`, `max` in milliseconds); for an image too
-  large for it, run `pull` first, or ask the owner to raise the budget. The pin is a
-  helper-owned `-f` override; a container's `config_files` label (`compose_path`) still
-  shows the project's real files only. Do not change the image of a pinned service; ask
-  the owner. Each grant rule's allowance stands alone: its `image` pin and `secret_mounts`
-  apply to that rule's own fields only, so two rules may pin different images for one
-  service, and a service running one of them gets only that rule's pinned items.
+- An allowance applies to its services whatever image they run: no allowance field names
+  an image, and none is pulled, pinned or compared for it. Each grant rule's allowance
+  stands alone: its `secret_mounts` widens that rule's own `binds` only.
 - An `unjudged_key` path names the key (`provider`, `build.entitlements`,
   `networks.lan.driver:macvlan`, `volumes[0].type:image`). Remove it; no allowance field
   admits it.
@@ -631,9 +615,8 @@ name, judged here.
     writes nothing.
 - `homelab_compose` runs `up`, `pull`, `start`, `stop`, `restart`, `rebuild` and `kill`.
   `up` neither pulls nor builds; use `pull` first, and `rebuild` for `build:` services.
-  The exception, for a tenant only, is a vetted socket proxy's image and an image the
-  grant's allowance pins: every operation that starts such a service pulls its tag itself
-  and runs that digest. An admin's operations pin and pull nothing.
+  No operation pulls an image of its own accord or pins one to a digest: a service runs
+  the image its tag names on the node.
   `rebuild` uses the layer cache; pass `no_cache` (no cache) and/or `pull` (refresh base
   images) to build from scratch first. Both are for `rebuild` only and refused elsewhere.
   With either, naming `services` builds them with their dependencies
@@ -656,12 +639,8 @@ name, judged here.
   that is all they do. For a tenant, a container created from another config than the
   current file renders (compose's config hash differs) is refused as `stale_container`,
   and nothing starts: run `up`, which recreates it. A container an admin's `up` created
-  from the same file is not stale, although the tenant's run renders it with image pins. A tenant's `start` naming services
-  also judges every service they depend on, since compose starts those too. For a tenant,
-  a socket proxy's or allowance-pinned image is pulled only for a service the operation
-  starts (for `restart` with `services` and for a one-shot, the named service only); after its upstream tag
-  moves, `start` or `restart` of that service (or of the whole project) is
-  `stale_container` until `up`.
+  from the same file is not stale. A tenant's `start` naming services also judges every
+  service they depend on, since compose starts those too.
 - To update images: `homelab_check`, `pull`, then `up`.
 - Compose operations take the project lock but no snapshot.
 - Pass `services` to target part of a project; each name must exist in the rendered
@@ -677,8 +656,7 @@ name, judged here.
   which must pass the same bind and capability checks as `up`. `docker compose run`
   takes no `--tmpfs`, so a fixed-size tmpfs belongs in the service definition
   (`tmpfs:` with a `size=`). The image is never pulled by the run: `pull` it first, naming the
-  service in `services` when it is behind a profile (for a tenant, a socket proxy's or
-  allowance-pinned image is pulled and pinned by the helper, as for `up`).
+  service in `services` when it is behind a profile.
   Dependencies are not started. The run holds the project lock until the command ends,
   so other compose operations and file writes on the project wait for it or are
   refused as `locked`. A node needs a helper that serves
@@ -740,7 +718,7 @@ a tenant's runs with it.
     read-only. Putting it back is refused like any new item, until the owner runs the
     project again or grants the allowance field. A renamed service starts with nothing.
     Never remove an item to "test" a change.
-  - **The owner's elevated services are pinned.** For an item that is root on the host or
+  - **The owner's elevated services are held to their definition.** For an item that is root on the host or
     reaches it (`privileged`; a `cap_add` of `ALL`, `SYS_ADMIN`, `SYS_MODULE`,
     `SYS_RAWIO`, `SYS_PTRACE`, `SYS_BOOT`, `SYS_TIME`, `DAC_READ_SEARCH`, `DAC_OVERRIDE`,
     `BPF`, `PERFMON`, `MAC_ADMIN`, `MAC_OVERRIDE`, `SYSLOG`, `MKNOD`, `LINUX_IMMUTABLE` or
@@ -753,26 +731,19 @@ a tenant's runs with it.
     `/sys`, `/dev` or of any path outside the node's policy roots; a writable bind of
     `/etc/localtime`, `/etc/timezone`, `/usr/share/zoneinfo`, `/etc/ssl/certs`,
     `/etc/ca-certificates`, `/etc/pki/ca-trust`, `/etc/hostname` or `/etc/machine-id`;
-    a writable bind under `docker/system`; a write-tier socket proxy; a volume of a block
+    a writable bind under `docker/system`; a socket proxy's docker socket; a volume of a block
     or overlay type; `use_api_socket`, `build.privileged`, shared bind propagation and a
     writable recursive bind), the baseline holds only while the service's definition is unchanged
-    apart from its image tag: changing its `command`, `entrypoint`, `user`,
-    `environment`, mounts or anything else, or building its image, loses the item
-    (refused as `capability:privileged`, ...), and restoring the definition does not
-    bring it back. A new image tag of the same repository is fine. Only an allowance
-    field that names the item admits it then. Everything else is not pinned: a read-only
+    apart from its image's tag or digest: changing its `command`, `entrypoint`, `user`,
+    `environment`, mounts, image repository or anything else, or building its image (or
+    running an image another service of the project builds), loses the item (refused as
+    `capability:privileged`, ...), and restoring the definition does not bring it back.
+    A new tag of the same repository is fine, and so is whatever content the tag names
+    after the next `pull`: the image itself is never inspected, pulled or compared. Only an allowance
+    field that names the item admits it then. Everything else is not held to it: a read-only
     bind of those benign paths, a bind inside the roots (`fs.allow_paths` included),
     `NET_ADMIN` in the service's own network (a VPN client) and any other capability
     survive a definition change like any baseline item.
-  - **They run only a registry image.** An operation that starts such a service pulls
-    its image and runs it pinned to the digest the registry served, whatever local image
-    has that name; a pull that fails refuses the run (`image_pull_failed`) and one that
-    outruns the node's pull budget is `limit_exceeded`. The pulled image must carry a
-    registry digest: one without (built or tagged on the node, by any project) loses the
-    elevated items, refused as `capability:image_unverified`. Only the services the
-    operation starts are checked: `up web` is not refused over another elevated service's
-    image. A report pulls nothing.
-    Never build an image under the name of an elevated service.
   - **A writable mount over a file compose reads is never yours**, even when the
     baseline holds it (`floor:project_file`, `writable_contains_compose_file`): mount it
     `:ro`.
@@ -808,7 +779,7 @@ server on every compose-file write or edit (`homelab_file_write`, `homelab_file_
   non-compliant state. When the call asks for approval anyway, the prompt shows them; they
   never make a call ask.
 - A finding the owner accepted is reported with `excepted` (the reason) and refuses no one.
-- **A line comment** is what several rules ask for (a pinned tag, a port on every interface,
+- **A line comment** is what several rules ask for (a major tag, a port on every interface,
   `no-new-privileges:false`, a `cap_add` entry, a disabled healthcheck, a pinned address): a
   `#` comment at the end of the item's own line, or a comment-only line directly above it.
   For a list written in flow form (`cap_add: [NET_RAW]`) the item's line is the key's line.
@@ -914,10 +885,9 @@ Each rule, with the right form:
           - subnet: 198.51.130.0/24  # host policy routing for the VPN
   ```
 
-- `standards:socket_mount`, `standards:socket_proxy` (errors): only the configured
-  socket-proxy image mounts `/var/run/docker.sock`, and it runs hardened: the socket
-  `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom`
-  argument.
+- `standards:socket_proxy` (error): every service that mounts `/var/run/docker.sock`,
+  whatever its image, is a socket proxy and runs hardened: the socket `:ro`,
+  `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom` argument.
 
   ```yaml
     socket-proxy:
@@ -930,12 +900,14 @@ Each rule, with the right form:
         - /var/run/docker.sock:/var/run/docker.sock:ro
   ```
 
-- `standards:image_digest` (error), `standards:image_pin` (error): use `:latest`. Any other
-  tag (a major, a version, a build) says on the `image:` line why it is pinned; a digest is
-  refused, commented or not.
+- `standards:image_digest` (error), `standards:image_pin` (error): images run `:latest`,
+  so every service takes the newest image (and its CVE fixes). The one exception is a
+  major-version tag on a key service where a major upgrade breaks things, such as a
+  database, with a comment on the `image:` line saying why. A digest is refused, commented
+  or not: nothing holds a service to a particular image.
 
   ```yaml
-      image: postgres:16  # major pin: a major update changes the data format
+      image: postgres:16  # a major update changes the data format
   ```
 
 - `standards:port_bind` (error), `standards:port_bind_address` (warning): every published
@@ -1032,8 +1004,9 @@ than by hand: each is one call that plans every step first and then runs them in
   meets **standards**. Each service needs its `healthcheck` (a command for the
   container's shell, or an argv array for an image without one; `probe: true` adds the
   `busybox:musl` probe mount above for it) or `no_healthcheck` with
-  the reason it has none (the comment on its `disable` line); give a `pin_reason` for any
-  tag other than `latest`, and `publish` ports (they go on the node's `lan_ip`). The first
+  the reason it has none (the comment on its `disable` line); images run `latest`, and a
+  key service such as a database on a major tag needs its `pin_reason` (the comment on its
+  `image:` line); and `publish` ports (they go on the node's `lan_ip`). The first
   `up` is yours (**compose-operations**). A create needs a ZFS node; elsewhere, make the
   project directory with `homelab_file_write` (`kind: dir`).
 - **`homelab_project_route`** gives a project its `net-rp-<slug>` network on the node's

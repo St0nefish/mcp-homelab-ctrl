@@ -509,8 +509,8 @@ enum Cmd {
         /// `check` only: also ask each image's registry, from this machine,
         /// for its current manifest, populating `registry_digest` /
         /// `update_available` (`registry.state` says whether that worked).
-        /// Costs one or two registry requests per unique non-pinned image,
-        /// so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
+        /// Costs one or two registry requests per unique image not referenced
+        /// by digest, so it is opt-in. Credentials: `HL_REGISTRY_AUTH_FILE`; plain-HTTP
         /// registries: `HL_REGISTRY_INSECURE`.
         #[arg(long)]
         registry: bool,

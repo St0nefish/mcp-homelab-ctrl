@@ -169,11 +169,6 @@ pub enum InvalidGrant {
     #[error("patch both sets and removes the approval of {tool:?}")]
     PatchApprovalConflict { tool: String },
     #[error(
-        "patch add_rules[{index}] names an image its target's rule already allows a different \
-         one of; remove the rule and add it again to replace it"
-    )]
-    PatchAllowanceImageConflict { index: usize },
-    #[error(
         "allow rule {index} carries a compose allowance on a {rule_kind} target; only a \
          project, root, container or node rule may"
     )]
@@ -222,7 +217,6 @@ impl InvalidGrant {
             InvalidGrant::PatchRuleNotFound { .. } => "patch_rule_not_found",
             InvalidGrant::PatchApprovalNotFound { .. } => "patch_approval_not_found",
             InvalidGrant::PatchApprovalConflict { .. } => "patch_approval_conflict",
-            InvalidGrant::PatchAllowanceImageConflict { .. } => "patch_allowance_image_conflict",
             InvalidGrant::AllowanceTargetMismatch { .. } => "allowance_target_mismatch",
             InvalidGrant::AllowanceServicesOnContainer { .. } => "allowance_services_on_container",
             InvalidGrant::AllowanceEmpty { .. } => "allowance_empty",
@@ -241,7 +235,6 @@ impl InvalidGrant {
                 | InvalidGrant::PatchRuleNotFound { .. }
                 | InvalidGrant::PatchApprovalNotFound { .. }
                 | InvalidGrant::PatchApprovalConflict { .. }
-                | InvalidGrant::PatchAllowanceImageConflict { .. }
         )
     }
 
@@ -257,7 +250,6 @@ impl InvalidGrant {
             | InvalidGrant::RuleApprovalNotInRule { index, .. }
             | InvalidGrant::PatchRuleNoOps { index }
             | InvalidGrant::PatchRuleNotFound { index }
-            | InvalidGrant::PatchAllowanceImageConflict { index }
             | InvalidGrant::AllowanceTargetMismatch { index, .. }
             | InvalidGrant::AllowanceServicesOnContainer { index }
             | InvalidGrant::AllowanceEmpty { index }
@@ -293,7 +285,6 @@ pub const REFUSAL_CODES: &[&str] = &[
     "patch_rule_not_found",
     "patch_approval_not_found",
     "patch_approval_conflict",
-    "patch_allowance_image_conflict",
     "allowance_target_mismatch",
     "allowance_services_on_container",
     "allowance_empty",
@@ -441,7 +432,7 @@ name_newtype!(
 );
 
 mod allowance;
-pub use allowance::{ComposeAllowance, ImageConflict, describe_fields, union_fields};
+pub use allowance::{ComposeAllowance, describe_fields, union_fields};
 
 /// A node policy root's name, in the helper's grammar
 /// (`hlctrl_priv::proto::types::RootName`: `[a-z][a-z0-9_-]{0,31}`), with
@@ -1235,9 +1226,7 @@ impl GrantSpec {
                     existing.compose = match (existing.compose.take(), rule.compose) {
                         (None, c) | (c, None) => c,
                         (Some(mut a), Some(b)) => {
-                            union_fields(&mut a.fields, &b.fields).map_err(|ImageConflict| {
-                                InvalidGrant::PatchAllowanceImageConflict { index }
-                            })?;
+                            union_fields(&mut a.fields, &b.fields);
                             Some(a)
                         }
                     };

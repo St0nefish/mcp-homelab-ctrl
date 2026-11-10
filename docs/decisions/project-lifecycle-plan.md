@@ -1,5 +1,7 @@
 # Plan: project lifecycle tools (create, teardown, rename, route, drift)
 
+> Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
+
 > **Point-in-time record.** The plan the project lifecycle tools were built from
 > (November 2026, branch `feat/tcm-lifecycle`), kept as written apart from the notes
 > below. The living specs (`docs/TOOLS.md` *Project lifecycle tools*,

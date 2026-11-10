@@ -973,6 +973,11 @@ fn a_retired_key_fails_the_load_and_says_where_it_moved() {
             "compose.networks",
             "`shared` section",
         ),
+        (
+            "compose:\n  pull_budget_secs: 60\n",
+            "compose.pull_budget_secs",
+            "pulls no image",
+        ),
     ] {
         let yaml = format!("version: 1\npeer_uid: 1000\n{body}");
         let e = parse_policy(&yaml).expect_err(body);

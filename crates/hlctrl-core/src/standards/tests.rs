@@ -21,7 +21,6 @@ fn cfg() -> StandardsConfig {
   enabled: true
   traefik_project: traefik
   gw_priority_label: com.example.gw-priority
-  socket_proxy_images: [wollomatic/socket-proxy]
   nodes:
     charlie:
       pinned_range: 198.51.128.0/17
@@ -902,17 +901,20 @@ networks:
   net-web: {name: net-web, internal: true}
 ";
 
+/// Every service that mounts the socket is held to the proxy hardening,
+/// whatever its image: no image list decides who may mount it.
 #[test]
-fn only_a_hardened_vetted_proxy_mounts_the_socket() {
-    assert_eq!(
-        run(PROXY, proxy_render("wollomatic/socket-proxy:1", true)),
-        []
-    );
-    let f = run(PROXY, proxy_render("portainer/agent:latest", true));
-    assert_eq!(
-        placed(&f),
-        [("standards:socket_mount", Some(4), Some("volumes:"))]
-    );
+fn every_socket_mount_is_a_hardened_proxy() {
+    for image in [
+        "wollomatic/socket-proxy:1",
+        "portainer/agent:latest",
+        "someone/socket-proxy",
+    ] {
+        assert_eq!(run(PROXY, proxy_render(image, true)), [], "{image}");
+    }
+    let f = run(PROXY, proxy_render("portainer/agent:latest", false));
+    assert!(f.iter().all(|f| f.rule == Rule::SocketProxy), "{f:?}");
+    assert_eq!(f.len(), 5);
     let f = run(PROXY, proxy_render("wollomatic/socket-proxy:1", false));
     let what: Vec<&str> = f.iter().map(|f| f.message.as_str()).collect();
     assert_eq!(

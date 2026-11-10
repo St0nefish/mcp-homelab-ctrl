@@ -109,10 +109,10 @@
 //! (`hlctrl_priv::baseline::item::elevated`, applied to the items each key
 //! admits by `elevated_allowance`): `privileged`, `host_network`,
 //! `host_namespaces`, `security_opt`, `device_cgroup_rules`, `devices`,
-//! `socket_proxy: write`, a root-equivalent `cap_add`, a bind (or bind
+//! `socket_proxy` (either tier: the docker socket), a root-equivalent `cap_add`, a bind (or bind
 //! class) of the docker socket or a host directory, and a writable bind of a
-//! benign host path; and `secret_mounts` and `image`, which admit no item
-//! of their own. The server does not know a node's roots, so a bind grant
+//! benign host path; and `secret_mounts`, which admits no item of its
+//! own. The server does not know a node's roots, so a bind grant
 //! is judged only by what is elevated wherever they lie.
 //! A node name the inventory does not have is warned about at each load
 //! ([`PolicyConfig::unknown_shared_nodes`]), not refused. It is reloaded with
@@ -839,8 +839,7 @@ impl PolicyConfig {
     pub fn shared_for(&self, node: &str) -> AllowanceFields {
         let mut out = self.shared.all.clone();
         if let Some(f) = self.shared.nodes.get(node) {
-            // `image` is refused in `shared`, so the union cannot conflict.
-            let _ = crate::grants::union_fields(&mut out, f);
+            crate::grants::union_fields(&mut out, f);
         }
         out
     }
@@ -1157,7 +1156,7 @@ mod tests {
         assert!(PolicyConfig::defaults().shared_for("nas").is_empty());
         assert_eq!(p.unknown_shared_nodes(|n| n == "nas"), ["box4"]);
         // Non-elevated items other than networks are accepted too.
-        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, SYS_NICE], binds: [{source: /etc/localtime, mode: ro}], socket_proxy: read}\n").unwrap();
+        PolicyConfig::from_yaml("shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, SYS_NICE], binds: [{source: /etc/localtime, mode: ro}]}\n").unwrap();
     }
 
     /// An elevated item, an unknown key or a wildcard in `shared` refuses
@@ -1170,8 +1169,8 @@ mod tests {
             "shared:\n  nodes:\n    nas: {host_namespaces: [pid]}",
             "shared:\n  nodes:\n    nas: {security_opt: [apparmor=unconfined]}",
             "shared:\n  nodes:\n    nas: {socket_proxy: write}",
+            "shared:\n  nodes:\n    nas: {socket_proxy: read}",
             "shared:\n  nodes:\n    nas: {secret_mounts: true}",
-            "shared:\n  nodes:\n    nas: {image: nginx}",
             "shared:\n  nodes:\n    nas: {cap_add: [SYS_ADMIN]}",
             "shared:\n  nodes:\n    nas: {cap_add: [NET_ADMIN, DAC_OVERRIDE]}",
             "shared:\n  nodes:\n    nas: {cap_add: [SYS_TIME]}",
@@ -1193,6 +1192,7 @@ mod tests {
             "shared:\n  everywhere: {networks: [a]}",
             "shared:\n  nodes:\n    nas: {networks: [\"net-*\"]}",
             "shared:\n  nodes:\n    nas: {cap_add: [ALL]}",
+            "shared:\n  nodes:\n    nas: {image: nginx}",
         ] {
             assert!(
                 matches!(PolicyConfig::from_yaml(bad), Err(PolicyError::Parse(_))),

@@ -174,6 +174,11 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "Mount a path inside the project, or ask the owner to add this source to the \
              grant's `binds` (`devices` for a device).",
         ),
+        B::Fixed(F::SocketProxyNotAllowed) => h(
+            "bind-mounts",
+            "The docker socket, whatever image mounts it, needs `socket_proxy: read` (or \
+             `write`) in the grant, which only the owner sets.",
+        ),
         B::Fixed(F::SocketProxyWriteNotAllowed) => h(
             "bind-mounts",
             "Use the socket proxy's read tier; the write tier needs `socket_proxy: write` in \
@@ -236,21 +241,6 @@ fn bind_hint(rule: &str) -> Option<Hint> {
             "capabilities",
             "Remove the negative `oom_score_adj` or `oom_kill_disable`, or ask the owner for \
              `oom` in the grant.",
-        ),
-        B::Fixed(F::CapImageMismatch) => h(
-            "capabilities",
-            "Set `image` to exactly the one this service's grant allowance pins, with no \
-             `build`.",
-        ),
-        B::Fixed(F::CapImageUnverified) => h(
-            "capabilities",
-            "Build no image of that repository on the node: a pinned or baseline-elevated \
-             service runs only a registry image (`pull` it first).",
-        ),
-        B::Fixed(F::SocketProxyUnverified) => h(
-            "bind-mounts",
-            "Build no image of the proxy's repository in this project: the helper pulls the \
-             proxy's tag and runs its registry digest.",
         ),
         B::Fixed(F::UnjudgedKey) => h(
             "capabilities",
@@ -596,17 +586,14 @@ pub fn standards_hint(rule: crate::standards::Rule) -> Hint {
         R::AddressComment => {
             "Put a comment on each pinned subnet or address naming what depends on it."
         }
-        R::SocketMount => {
-            "Reach the docker API through the vetted socket proxy; no other image mounts `/var/run/docker.sock`."
-        }
         R::SocketProxy => {
             "Run the socket proxy with the socket `:ro`, `read_only: true`, `cap_drop: [ALL]`, a non-root `user` and an `-allowfrom` argument."
         }
         R::ImageDigest => {
-            "Use `:latest`, or a major tag where a major update can break it; never a digest."
+            "Never pin a digest: use `:latest`, or, for a key service such as a database, a major tag with a comment saying why (`image: postgres:16  # <why>`)."
         }
         R::ImagePin => {
-            "Use `:latest`, or keep the pin and say why on the `image:` line (`image: x:16 # <why>`)."
+            "Use `:latest`. Only a key service such as a database stays on a major tag, with a comment on the `image:` line saying why (`image: postgres:16  # <why>`); never a digest."
         }
         R::PortBind => {
             "Publish each port on the node's LAN address (`- \"<lan_ip>:8080:80\"`), or say on the line why it listens on every interface."
@@ -719,6 +706,7 @@ mod tests {
             ("unowned_network", "`networks`"),
             ("other_project_volume", "`volumes`"),
             ("floor:docker_system", "`bind_classes`"),
+            ("socket_proxy_not_allowed", "`socket_proxy: read`"),
             ("socket_proxy_write_not_allowed", "`socket_proxy: write`"),
             ("volume_driver", "`volume_drivers`"),
         ] {

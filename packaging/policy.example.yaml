@@ -17,22 +17,13 @@ fs:
 #     capabilities, attach to shared networks and run elevated services with no
 #     entry here; the server decides per call whether to ask the owner first;
 #   - a tenant (a grant token) is confined to its projects, and what it may use
-#     outside them (binds, bind classes, devices, a write-tier socket proxy,
-#     networks, volumes, capabilities, an image pin) is its grant's allowance,
+#     outside them (binds, bind classes, devices, a socket proxy,
+#     networks, volumes, capabilities) is its grant's allowance,
 #     set in the server's grants and server.yaml `shared`.
 # An unknown key fails the load. The keys that held per-project allowlists
-# (exec_into_privileged, bind, compose.grants, compose.networks) are unknown
-# keys too; the load error names each and where its content goes now.
-
-# pull_budget_secs: the longest, in whole seconds, all the image pulls of one
-# compose operation may take together (they run under the project's lock). Only
-# a tenant's run pulls: the vetted socket proxies and its allowance's pinned
-# images. Absent, 900 (15 minutes). From 1 to 7200; zero, a negative or
-# fractional number, a string or anything above 7200 fails the policy load. An
-# overrun is limit_exceeded (image_pull_budget_ms). Raise it for slowly pulled
-# images (ML frameworks).
-compose:
-  pull_budget_secs: 1800
+# (exec_into_privileged, bind, compose.grants, compose.networks) and the
+# removed compose.pull_budget_secs are unknown keys too; the load error names
+# each and where its content goes now.
 
 # helper.update: where this node's helper fetches its own signed releases from.
 # Absent, helper.update is refused as unavailable. On Debian the helper downloads

@@ -57,7 +57,6 @@ fn allowance_values_are_validated() {
         json!({"security_opt": ["label=*"]}),
         json!({"device_cgroup_rules": ["c *:* rwm"]}),
         json!({"log_drivers": ["j*"]}),
-        json!({"image": "ghcr.io/*"}),
         json!({"services": ["we*"], "oom": true}),
     ] {
         let e = refusal(rule(project("app"), json!({"compose": compose.clone()})));
@@ -119,7 +118,6 @@ fn allowances_only_where_they_mean_something() {
         "allowance_empty",
         "exec_privileged_unused",
         "secret_mounts_required",
-        "patch_allowance_image_conflict",
     ] {
         assert!(REFUSAL_CODES.contains(&code), "{code}");
     }
@@ -197,7 +195,7 @@ fn a_project_rule_with_a_root_covers_its_root_only() {
 fn patching_unions_allowances() {
     let base = spec(
         json!({"allow": [{"ops": ["compose.up"], "target": project("app"),
-        "compose": {"networks": ["net-a"], "image": "nginx"}}]}),
+        "compose": {"networks": ["net-a"]}}]}),
     );
     let p = |v: serde_json::Value| base.patched(GrantPatch::parse(v).unwrap());
     let out = p(
@@ -210,7 +208,7 @@ fn patching_unions_allowances() {
         serde_json::to_value(&out).unwrap(),
         json!({"allow": [{"ops": ["compose.up", "compose.restart", "docker.exec"],
             "target": project("app"),
-            "compose": {"networks": ["net-a", "net-b"], "oom": true, "image": "nginx"},
+            "compose": {"networks": ["net-a", "net-b"], "oom": true},
             "exec_privileged": true}]})
     );
     // Other services: a rule of its own.
@@ -220,15 +218,6 @@ fn patching_unions_allowances() {
     )
     .unwrap();
     assert_eq!(out.rules().len(), 2);
-    // A second image cannot be merged in.
-    let e = p(
-        json!({"add_rules": [{"ops": ["compose.up"], "target": project("app"),
-        "compose": {"image": "httpd"}}]}),
-    )
-    .unwrap_err();
-    assert_eq!(e.code(), "patch_allowance_image_conflict");
-    assert!(e.is_patch_refusal());
-    assert_eq!(e.index(), Some(0));
 }
 
 #[test]
@@ -353,69 +342,27 @@ async fn a_stored_grant_from_before_loads_unchanged() {
     assert_eq!(grants.warn_exec_privileged().await.unwrap(), 1);
 }
 
-/// Rules naming different images, whether or not they can apply to one
-/// service, are accepted: each rule is its own allowance entry, bound to its
-/// own pin (`role::resolve_allowance`), so nothing conflicts. A patch that
-/// appends one is accepted too.
+/// A compose allowance that names `image` is refused by name as a removed
+/// field (an allowance applies to its services whatever image they run), in
+/// a spec and in a patch alike, whatever else it holds.
 #[test]
-fn different_image_pins_on_different_rules_are_accepted() {
-    let r = |target: serde_json::Value, compose: serde_json::Value| json!({"ops": ["compose.up"], "target": target, "compose": compose});
-    let node = json!({"type": "node", "node": "box4"});
-    let other_node = json!({"type": "project", "node": "box5", "project": "app"});
-    let root = |r: &str| json!({"type": "root", "node": "box4", "root": r});
-    let in_root =
-        |p: &str, r: &str| json!({"type": "project", "node": "box4", "project": p, "root": r});
-    let ctr = |c: &str| json!({"type": "container", "node": "box4", "container": c});
-    let nginx = json!({"image": "nginx"});
-    let httpd = json!({"image": "httpd"});
-    let web = |img: &str| json!({"services": ["web"], "image": img});
-    let db = |img: &str| json!({"services": ["db"], "image": img});
-
-    for (a, b) in [
-        (
-            r(project("app"), nginx.clone()),
-            r(project("app"), httpd.clone()),
-        ),
-        (
-            r(node.clone(), nginx.clone()),
-            r(project("app"), httpd.clone()),
-        ),
-        (
-            r(root("docker"), nginx.clone()),
-            r(project("app"), httpd.clone()),
-        ),
-        (
-            r(root("docker"), nginx.clone()),
-            r(in_root("app", "docker"), httpd.clone()),
-        ),
-        (
-            r(project("app"), web("nginx")),
-            r(project("app"), web("httpd")),
-        ),
-        (
-            r(ctr("app-web-1"), nginx.clone()),
-            r(project("app"), web("httpd")),
-        ),
-        (
-            r(ctr("app-web-1"), nginx.clone()),
-            r(ctr("app-web-1"), httpd.clone()),
-        ),
-        (
-            r(ctr("app-web-1"), nginx.clone()),
-            r(ctr("app-web-2"), httpd.clone()),
-        ),
-        (
-            r(project("app"), nginx.clone()),
-            r(other_node.clone(), httpd.clone()),
-        ),
-        (
-            r(project("app"), web("nginx")),
-            r(project("app"), db("httpd")),
-        ),
+fn an_allowance_image_is_refused_as_removed() {
+    for compose in [
+        json!({"image": "nginx"}),
+        json!({"services": ["web"], "networks": ["net-a"], "image": "nginx:1"}),
+        json!({"networks": ["net-a"], "image": "ghcr.io/*"}),
     ] {
-        spec(json!({"allow": [a, b]}));
+        let e = refusal(rule(project("app"), json!({"compose": compose.clone()})));
+        assert_eq!(e.code(), MALFORMED_SPEC, "{compose}");
+        let text = e.to_string();
+        assert!(
+            text.contains("`image`") && text.contains("removed"),
+            "{compose}: {text}"
+        );
     }
-    let base = spec(json!({"allow": [r(project("app"), web("nginx"))]}));
-    base.patched(GrantPatch::parse(json!({"add_rules": [r(node.clone(), web("httpd"))]})).unwrap())
-        .unwrap();
+    let e = GrantPatch::parse(json!({"add_rules": [{"ops": ["compose.up"],
+        "target": project("app"), "compose": {"image": "httpd", "oom": true}}]}))
+    .unwrap_err();
+    assert!(e.to_string().contains("`image`"), "{e}");
+    assert!(!REFUSAL_CODES.contains(&"patch_allowance_image_conflict"));
 }
