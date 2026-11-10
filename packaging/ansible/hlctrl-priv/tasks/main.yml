@@ -1,6 +1,6 @@
 ---
 # The helper reads the policy from the homelab-state repo at nodes/<host>/policy.yaml; a
-# variable of a retired layout would otherwise be ignored without a word.
+# repo variable that does not apply would otherwise be ignored without a word.
 - name: Refuse the retired repo variables
   ansible.builtin.assert:
     that:
@@ -528,8 +528,8 @@
   no_log: true
   when: hlctrl_priv_registry_auth_json is defined
 
-# The helper fetches policy itself (policy.sync); no timer runs on a node. Units left by
-# an earlier layout are removed so existing nodes converge.
+# The helper fetches policy itself (policy.sync); no timer runs on a node. A policy
+# sync timer or its units found on a node are removed so existing nodes converge.
 - name: Look up the retired policy sync timer
   ansible.builtin.stat:
     path: /etc/systemd/system/hlctrl-policy-sync.timer

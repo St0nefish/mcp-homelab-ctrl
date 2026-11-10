@@ -2395,8 +2395,8 @@ mod tests {
         assert!(matches!(err, HlError::Denied { .. }), "got: {err:?}");
     }
 
-    /// The bypass a review caught: the secret floor originally applied only
-    /// to `Operation::Read`, so a *write* could land plaintext straight in a
+    /// The secret floor applies to writes, not only `Operation::Read`:
+    /// otherwise a *write* could land plaintext straight in a
     /// service's `secrets/` directory — around the `op://` reference that
     /// `homelab_secret_set` exists to require — even though reading that same
     /// path was denied.

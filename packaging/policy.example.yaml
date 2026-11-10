@@ -20,10 +20,10 @@ fs:
 #     outside them (binds, bind classes, devices, a socket proxy,
 #     networks, volumes, capabilities) is its grant's allowance,
 #     set in the server's grants and server.yaml `shared`.
-# An unknown key fails the load. The keys that held per-project allowlists
-# (exec_into_privileged, bind, compose.grants, compose.networks) and the
-# removed compose.pull_budget_secs are unknown keys too; the load error names
-# each and where its content goes now.
+# An unknown key fails the load. The per-project allowlist keys
+# (exec_into_privileged, bind, compose.grants, compose.networks) and
+# compose.pull_budget_secs are unknown keys too; the load error names
+# each and where its content goes.
 
 # helper.update: where this node's helper fetches its own signed releases from.
 # Absent, helper.update is refused as unavailable. On Debian the helper downloads

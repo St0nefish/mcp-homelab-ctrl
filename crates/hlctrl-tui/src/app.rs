@@ -1,6 +1,6 @@
 //! App state machine — the core of the run-TUI.
 //!
-//! All engine types come from `hlctrl_compose::event`; no dcc-internal imports.
+//! All engine types come from `hlctrl_compose::event`; no binary-internal imports.
 
 use hlctrl_compose::event::RunEvent;
 use ratatui::layout::Rect;
@@ -311,11 +311,6 @@ impl App {
     }
 
     /// Process a single [`RunEvent`] from the engine.
-    ///
-    /// Field-name mapping from dcc originals:
-    /// - `project_key` → `key`
-    /// - `worker_slot` → `slot`
-    /// - `result.duration` (Duration) → `result.duration_ms` (u64 ms)
     pub fn handle_run_event(&mut self, event: RunEvent) {
         match event {
             RunEvent::Started { key, slot, .. } => {
@@ -666,16 +661,7 @@ impl App {
 }
 
 // ──────────────────────────────────────────────────────────────────────────────
-// Tests — ported from dcc tui/mod.rs
-//
-// Adaptations:
-//   • `RunEvent::Started { project_key, worker_slot }` → `{ key, node, project, slot }`
-//   • `RunEvent::Waiting { project_key }` → `{ key }`
-//   • `RunEvent::Skipped { project_key }` → `{ key, reason }`
-//   • `RunEvent::Output { project_key, .. }` → `{ key, .. }`
-//   • `ComposeResult { project_key, duration }` → `{ key, node, project, duration_ms }`
-//   • make_app signature now matches `App::with_receiver`
-//   • Removed notify-call assertion — replaced by checking AppMode::Complete
+// Tests
 // ──────────────────────────────────────────────────────────────────────────────
 #[cfg(test)]
 mod tests {

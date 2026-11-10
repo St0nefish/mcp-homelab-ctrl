@@ -1311,8 +1311,7 @@ async fn update_one(t: NodeTarget, target: &HelperVersion, opts: &UpdateOpts) ->
     }
 }
 
-/// A helper that does not serve `helper.update` at all (every helper before
-/// 0.3.24) answers it `unsupported_operation`. It cannot update itself, so it
+/// A helper that does not serve `helper.update` at all (an older helper) answers it `unsupported_operation`. It cannot update itself, so it
 /// is bootstrapped by hand rather than failed.
 fn predates_update(e: &HlError) -> bool {
     matches!(e, HlError::UnsupportedOperation { op, .. } if op == Method::HelperUpdate.as_str())

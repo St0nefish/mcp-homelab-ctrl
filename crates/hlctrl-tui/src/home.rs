@@ -1,7 +1,7 @@
 //! Home-screen project/action picker.
 //!
 //! `HomeAction::to_compose_cmd()` returns `hlctrl_compose::model::ComposeCmd`
-//! (coupling #3 — pointing at the shared enum, not dcc's local docker::ComposeCmd).
+//! (the shared enum, not a type local to this crate).
 
 use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
 use hlctrl_compose::model::ComposeCmd;

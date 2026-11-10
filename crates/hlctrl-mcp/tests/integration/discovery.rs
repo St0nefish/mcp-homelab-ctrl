@@ -63,10 +63,10 @@ const PROJECT_NAME: &str = "stack";
 /// directory containing the compose file when no `-p` / `COMPOSE_PROJECT_NAME`
 /// / `name:` override is given — so writing `COMPOSE_MULTI` (services "app"
 /// and "sidecar") under a directory named "stack" makes the compose PROJECT
-/// "stack", distinct from either SERVICE. Before the fix, `homelab_compose`
-/// indexed `matches[0]` — whichever container `docker ps` happened to list
-/// first — and labelled the `SchedulerTarget` by that container's *service*
-/// name ("app" or "sidecar"), not by the project. Querying by "stack" here
+/// "stack", distinct from either SERVICE. Indexing `matches[0]` —
+/// whichever container `docker ps` happened to list first — would label the
+/// `SchedulerTarget` by that container's *service* name ("app" or
+/// "sidecar"), not by the project. Querying by "stack" here
 /// only works at all because `discovery::which`'s
 /// `label=com.docker.compose.project=stack` strategy matches BOTH
 /// containers, and `discovery::resolve_target` then collapses them to one

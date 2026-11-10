@@ -37,7 +37,7 @@ pub use hlctrl_priv::policy::schema::{InlineSecrets, RedactRule};
 /// Unknown keys are **tolerated**, deliberately: the real `nodes.yaml` lives
 /// in another repository and carries fields this tool has no opinion about,
 /// so `deny_unknown_fields` here would make an inventory this code can read
-/// perfectly well fail to load. Three keys are refused: `fs_rules`, which
+/// perfectly well fail to load. These keys are refused: `fs_rules`, which
 /// moved to the node policy ([`NODE_POLICY_PATH`]), a key spelled close to it,
 /// and the boolean `zfs`, which `filesystem` replaced — see the hand-written
 /// [`Deserialize`] below. A `filesystem` value outside `zfs | btrfs |

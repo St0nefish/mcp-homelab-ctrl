@@ -220,8 +220,8 @@ const SV_LIST: &str = "subvolume list";
 ///
 /// Without `-a`, btrfs-progs prints the listed subvolume and its ancestors
 /// with paths from the filesystem's top level, and every subvolume below it
-/// with a path already relative to it, always (checked against btrfs-progs
-/// v7.3, including a descendant at `hl/web/hl/web/foo` under `hl/web`, which
+/// with a path already relative to it, always (checked against a real
+/// btrfs-progs, including a descendant at `hl/web/hl/web/foo` under `hl/web`, which
 /// prints as `hl/web/foo`). With `-a`, ancestors carry `<FS_TREE>/` (removed by
 /// [`list_row`]) and descendants are top-level paths. Which rows lie below a
 /// subvolume is decided by id, with [`descendants`], never by the path.

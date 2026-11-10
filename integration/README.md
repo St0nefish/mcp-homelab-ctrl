@@ -17,7 +17,7 @@ The suites then reach the guest two ways:
 - **as the login user** (`deployer`, passwordless sudo): seeding fixtures and
   checking the guest after an operation, never the path under test.
 
-The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
+The VM is an Ubuntu guest (the release is set in `packer/variables.pkr.hcl`) with Docker, ZFS, and btrfs, and one test disk each for ZFS and btrfs:
 
 | Device | Role |
 |--------|------|
@@ -25,7 +25,7 @@ The VM is a 2-disk Ubuntu 24.04 guest with Docker, ZFS, and btrfs:
 | `/dev/vdb` | ZFS test disk (5 GiB sparse, `testpool` created by cloud-init) |
 | `/dev/vdc` | btrfs test disk (5 GiB sparse, formatted + mounted at `/testbtrfs` by cloud-init) |
 
-All test suites use the same four env vars to reach the VM:
+All test suites use the same env vars to reach the VM:
 
 | Variable | Description |
 |----------|-------------|
@@ -85,11 +85,11 @@ integration/
 | Helper binary | `/usr/local/libexec/hlctrl-priv` (static musl build; `HLCTRL_PRIV_BIN`, or built by the script) |
 | Units, tmpfiles, sshd `Match User hlctrl` block | installed unchanged from `packaging/systemd/` and `packaging/sshd/` (socket `/run/hlctrl-priv.sock`; `ForceCommand /usr/local/libexec/hlctrl-priv relay`) |
 | `hlctrl` account | uid/gid 970 (`peer_uid` in the policy), shell `/bin/sh`, the test key with `restrict,from="<this host's address as the guest sees it>/32"` |
-| Policy roots | `apps` (`testpool/hl/apps`, projects `web`, `db`, `envdetail`, `oneshot`, `privshot`, `ratchet`, `etcbind`, `secbind`, `secforeign`, `bindnest`, `bindread`, `remoteinc`, `remotescp`, `keepinterp`, `envinterp`, `envinterpout`, `bindclass`, `proxylocal`, `capdeny`, `capok`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites; a plain-directory projects root for the lifecycle suite too), `lcapps` (`/testbtrfs/lcapps`, a btrfs projects root whose subvolumes the lifecycle suite creates, renames and deletes) |
+| Policy roots | `apps` (`testpool/hl/apps`, the fixture projects the tests name, created by `helper/guest-setup.sh`), `files` (`testpool/hl/files`), `bt` (btrfs `/testbtrfs/hl`), `local` (`/srv/hlctrl-itest`, on the root filesystem, holding a hardlink to `/etc/shadow`), `itest` (`/srv/hlctrl-compose-itest`, the projects root of the compose, cli and mcp suites; a plain-directory projects root for the lifecycle suite too), `lcapps` (`/testbtrfs/lcapps`, a btrfs projects root whose subvolumes the lifecycle suite creates, renames and deletes) |
 | `hlpeer` | a second local user in group `hlctrl`, for the wrong-peer-uid case |
 | `fs.protected_hardlinks` | `1` |
 | NFS server | from the base image; `guest-setup.sh` installs it when an older image lacks it |
-| sanoid | from the base image; `guest-setup.sh` installs the Ubuntu package (three attempts) when an older image lacks it, and fails the provisioning when that does not succeed. It writes `/etc/sanoid/sanoid.conf` (a template and a recursive section for `testpool/hl/files`) only when the package ships none; the policy has `sanoid: {config: /etc/sanoid/sanoid.conf}`. The Ubuntu package installs its defaults at `/usr/share/sanoid/sanoid.defaults.conf`, not in `/etc/sanoid`, so the setup copies it to `/etc/sanoid/sanoid.defaults.conf` (root, `0644`) when `/etc/sanoid` has none, as managed nodes have it. It never changes the ownership or mode of an existing file, or of `/etc/sanoid`: the helper refuses a defaults file that is group- or other-writable (or not root's), and `helper_sanoid_get_set_remove_and_refusal` then fails on the `sanoid.get` note instead of the setup hiding it |
+| sanoid | from the base image; `guest-setup.sh` installs the Ubuntu package (with retries) when an older image lacks it, and fails the provisioning when that does not succeed. It writes `/etc/sanoid/sanoid.conf` (a template and a recursive section for `testpool/hl/files`) only when the package ships none; the policy has `sanoid: {config: /etc/sanoid/sanoid.conf}`. The Ubuntu package installs its defaults at `/usr/share/sanoid/sanoid.defaults.conf`, not in `/etc/sanoid`, so the setup copies it to `/etc/sanoid/sanoid.defaults.conf` (root, `0644`) when `/etc/sanoid` has none, as managed nodes have it. It never changes the ownership or mode of an existing file, or of `/etc/sanoid`: the helper refuses a defaults file that is group- or other-writable (or not root's), and `helper_sanoid_get_set_remove_and_refusal` then fails on the `sanoid.get` note instead of the setup hiding it |
 
 ---
 
@@ -180,7 +180,7 @@ export VM_SSH_PUBKEY="$(cat /tmp/vm-test-key.pub)"
 export VM_SSH_PRIVATE_KEY="/tmp/vm-test-key"
 ```
 
-### Step 2 — Boot the 2-disk VM
+### Step 2 — Boot the VM
 
 ```bash
 ./integration/vm-test.sh --boot
@@ -189,10 +189,10 @@ export VM_SSH_PRIVATE_KEY="/tmp/vm-test-key"
 The script:
 
 - SSHes to `VM_HOST_ADDR` as `VM_HOST_USER`
-- Creates three ephemeral qcow2 disks (overlay + zfs-disk + btrfs-disk)
+- Creates the ephemeral qcow2 disks (overlay + zfs-disk + btrfs-disk)
 - Renders `cloud-init/user-data.yaml.j2` with the generated SSH public key
 - Generates a cloud-init ISO with `cloud-localds`
-- Launches QEMU (KVM, q35, `VM_QEMU_MEMORY` / `VM_QEMU_CPUS`, 3 virtio drives,
+- Launches QEMU (KVM, q35, `VM_QEMU_MEMORY` / `VM_QEMU_CPUS`, the virtio drives,
   user-mode NIC, with a port-forward on `VM_QEMU_FWD_PORT` if set, plus a
   tap NIC on `VM_BRIDGE` if set)
 - Writes a `.run_id_<namespace>` file so `--stop` can clean up the exact disks
@@ -256,7 +256,7 @@ the cli suite (`crates/hlctrl-cli/tests/integration/privileges.rs`).
 ./integration/vm-test.sh --stop
 ```
 
-Kills the QEMU process on the host, removes the three ephemeral qcow2 disks and
+Kills the QEMU process on the host, removes the ephemeral qcow2 disks and
 cloud-init ISO by their exact RUN_ID, and removes the tap device if one was
 created.
 
@@ -323,7 +323,7 @@ never runs QEMU itself.
 | Workflow | What it does with the VM suite |
 |----------|--------------------------------|
 | `ci.yml` `ci-fast` (every PR push) | Compile-checks the integration targets only (`cargo test --workspace --all-targets --no-run`). Never boots a VM. |
-| `ci.yml` `vm` (one of the jobs `ci-slow` gates on; an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the four suites on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
+| `ci.yml` `vm` (one of the jobs `ci-slow` gates on; an armed PR whose diff touches a code path) | Boots the VM, provisions the helper and runs the suites (core, mcp, compose, cli) on the PR **merged onto master**. A PR merges only when it passes; the helper it installed is kept for the release (`stash-tested-priv.sh`) and the tree's image is tagged `:tree-<tree>` only after it. |
 | `master.yml` | `test` (the fallback, for a merge commit whose tree `ci-slow` did not test) runs the same suite on that commit. `build-ci-test-image` / `build-vm-base-image` rebuild the `ci-test` image when `integration/ci-test-image/` changed and the VM base image when `integration/packer/` changed. |
 | `release.yml` | Runs no suite: it promotes the tested tree's image and publishes the helper binary that suite tested. |
 
@@ -367,7 +367,7 @@ Steps, in order:
 
 1. Before the step, the job built the static `hlctrl-priv`
    (`x86_64-unknown-linux-musl`, `.gitea/scripts/build-priv-binary.sh`).
-   `vm-suite.sh` builds the app binaries and the four stripped integration test
+   `vm-suite.sh` builds the app binaries and the stripped integration test
    binaries (`integration-core`, `-mcp`, `-compose`, `-cli`).
 2. The `ci-test` image: built from the tree into the local daemon when
    `integration/ci-test-image/` changed against the PR's base (or the commit's
@@ -380,7 +380,7 @@ Steps, in order:
 6. `vm-test.sh --compose-up` (copies the workspace into the namespaced
    `ci-workspace-<namespace>` volume), then `--compose-test` (70 min timeout):
    core, mcp, compose, cli run in that order inside the `ci-test` container;
-   all four run even if an earlier one fails, and the step fails if any did.
+   all of them run even if an earlier one fails, and the step fails if any did.
 7. Always: `--compose-down`, then `--stop`.
 
 ### Requirements

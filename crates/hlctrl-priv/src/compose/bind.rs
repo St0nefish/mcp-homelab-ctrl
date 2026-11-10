@@ -147,7 +147,7 @@
 //!
 //! **Secret mounts (tenant).** A mount (not a device) a tenant's allowance
 //! admits by `binds`, with `secret_mounts` set in the same allowance, is
-//! judged by its wide trail, which skips four checks: the ancestor half of
+//! judged by its wide trail, which skips these checks: the ancestor half of
 //! rule 3 (it may contain the project directory, though not be it or one of
 //! its files), the scan of rule 4, the check against other projects'
 //! `secrets/` directories beneath a directory of this project (it may

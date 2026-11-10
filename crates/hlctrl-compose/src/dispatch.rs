@@ -35,7 +35,6 @@ use crate::scheduler::call_failure;
 
 // ---------------------------------------------------------------------------
 // Docker progress / warning wire types
-// (ported from the legacy docker-compose-controller docker.rs)
 // ---------------------------------------------------------------------------
 
 /// One JSON record emitted by `docker compose --progress json`. Compose
@@ -1289,9 +1288,9 @@ mod tests {
         assert_eq!(got, None, "null percent should yield None; got: {got:?}");
     }
 
-    // A float that would previously cause serde to fail the whole record
-    // (because u8 can't represent 45.6) must NOT fall through to a plain
-    // Output event — it must remain a Progress event.
+    // A float percent (`u8` cannot represent 45.6) must not make serde fail
+    // the whole record and fall through to a plain Output event — it must
+    // remain a Progress event.
     #[test]
     fn progress_float_percent_does_not_produce_output_event() {
         let json = r#"{"id":"x","status":"Pulling","text":"t","percent":45.6}"#;
@@ -1328,8 +1327,8 @@ mod tests {
 
     // -----------------------------------------------------------------------
     // Per-container outcomes. The progress fixtures are `docker compose
-    // --progress json` output captured from compose 5.5.1, which writes them
-    // to stderr; stdout stays empty.
+    // --progress json` output captured from a real compose run, which writes
+    // them to stderr; stdout stays empty.
     // -----------------------------------------------------------------------
 
     const RESTART_ERR: &str = concat!(

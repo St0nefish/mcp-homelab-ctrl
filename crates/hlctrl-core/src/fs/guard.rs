@@ -539,9 +539,9 @@ mod tests {
         assert!(p.matches(Target::Path(&path("/a/b/c")), CaseFold::Sensitive));
     }
 
-    /// A rule derived by walking up a path can no longer become a universal
+    /// A rule derived by walking up a path cannot become a universal
     /// allow: neither step permits it. `NormPath::parent` stops before the
-    /// root, and the root pattern the old behaviour produced is refused.
+    /// root, and the root pattern a naive derivation would produce is refused.
     #[test]
     fn a_root_derived_pattern_cannot_become_a_universal_allow() {
         // The derivation a caller performs: "the scope this object's siblings

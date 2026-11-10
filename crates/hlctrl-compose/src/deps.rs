@@ -1,7 +1,6 @@
 //! Dependency graph for compose projects and topological ordering.
 //!
-//! Ported from the legacy docker-compose-controller `deps.rs` with one
-//! adaptation: keys here are `"<node>/<project>"`.  External networks and
+//! Keys are `"<node>/<project>"`.  External networks and
 //! volumes are node-local resources, so an ownership edge between two projects
 //! is only valid when they share the **same node prefix** (everything before
 //! the first `/`).  Cross-node projects may coincidentally use the same
@@ -9,8 +8,7 @@
 //! be ordered relative to each other.
 //!
 //! `depends_on` inside a single compose file is intra-project (handled by
-//! `docker compose` itself) and does not create cross-project edges here;
-//! dcc's behaviour is preserved faithfully.
+//! `docker compose` itself) and does not create cross-project edges here.
 //!
 //! This module performs **no I/O**.  Callers fetch remote compose YAML text
 //! over SSH and pass it in as a `BTreeMap<String, String>`.
@@ -133,7 +131,7 @@ impl ProjectGraph {
     ///
     /// Keys must be in `"<node>/<project>"` form.
     ///
-    /// **Ownership model** (identical to dcc):
+    /// **Ownership model**:
     /// - A project **owns** a resource when it declares it non-externally (no
     ///   `external: true`); the effective name is the explicit `name:` value if
     ///   present, otherwise the resource's map key.
@@ -192,9 +190,9 @@ impl ProjectGraph {
                         .insert(key.clone());
                 } else {
                     // Non-external → this project owns/creates the resource.
-                    // Previously the code required `name.is_some()` here, which
-                    // silently dropped owners that omitted the `name:` field.
-                    // We now include them under their effective (key-derived) name.
+                    // Owners that omit the `name:` field are included under their
+                    // effective (key-derived) name; requiring `name.is_some()`
+                    // here would silently drop them.
                     resource_owners.entry(rkey).or_default().insert(key.clone());
                 }
             }

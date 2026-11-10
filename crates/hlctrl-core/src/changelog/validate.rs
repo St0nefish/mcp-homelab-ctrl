@@ -1,6 +1,6 @@
 //! Validation logic for changelog entries.
 //!
-//! Ports `cmd_changelog validate` from `hl-changelog.sh` (~lines 470-531).
+//! Ports `cmd_changelog validate` from `hl-changelog.sh`.
 
 use std::sync::LazyLock;
 

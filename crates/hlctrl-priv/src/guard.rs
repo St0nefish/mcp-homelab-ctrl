@@ -417,8 +417,8 @@ pub enum PatternError {
     /// Every entry covers its whole subtree, so a root entry is not "the root
     /// directory" — it is *every path on the node*. As an allow that is a
     /// blanket lift of default-deny, which is the fail-open direction and is
-    /// almost never what an operator meant to write; it is also what a caller
-    /// deriving a scope by walking up a path used to land on.
+    /// almost never what an operator meant to write; it is also where a caller
+    /// deriving a scope by walking up a path can land.
     ///
     /// The remedy this names is *narrowing*, never widening. It deliberately
     /// does not suggest `/**`: the caller most likely to hit this is one

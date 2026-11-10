@@ -12,7 +12,7 @@
 //! - Terminal lifecycle (raw mode + alternate screen) is owned here via a
 //!   [`TerminalGuard`] RAII type; callers don't import `crossterm`.
 //! - All engine types come from `hlctrl_compose::{event, model}`; nothing from
-//!   a dcc binary module leaks in.
+//!   a binary crate's module leaks in.
 
 pub mod app;
 pub mod event;
@@ -53,9 +53,8 @@ pub struct TuiConfig {
     ///
     /// Used to display "Slot X of N" correctly in the info popup — N is the
     /// max-concurrent value the scheduler uses, not the number of projects.
-    /// Set to `0` to fall back to the project count (the old incorrect
-    /// behavior), which callers that don't know the cap can use as a safe
-    /// default.
+    /// Set to `0` to fall back to the project count, which callers that don't
+    /// know the cap can use as a safe default.
     pub concurrency_cap: usize,
 }
 

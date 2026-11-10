@@ -163,7 +163,7 @@ impl std::fmt::Display for Program {
 pub const DOCKER_CONFIG_DIR: &str = "/root/.docker";
 
 /// The docker CLI's compiled-in system plugin directories. Read from the
-/// strings of the Docker 29.7.2 CLI binary; the CLI also searches
+/// strings of a Docker CLI binary; the CLI also searches
 /// `$DOCKER_CONFIG/cli-plugins` and `cliPluginsExtraDirs` from
 /// `$DOCKER_CONFIG/config.json` (see §6.5 for what is verified).
 pub const DOCKER_PLUGIN_DIRS: [&str; 4] = [

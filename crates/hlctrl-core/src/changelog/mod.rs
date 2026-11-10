@@ -1513,8 +1513,8 @@ nodes:
     /// checkout that `state_root` points at must survive `changelog_add`
     /// untouched.
     ///
-    /// The landing path used to run `git reset --hard origin/<base>` against
-    /// this directory, which destroyed exactly these three things — and a
+    /// The landing path must not run `git reset --hard origin/<base>` against
+    /// this directory, which would destroy exactly these three things — and a
     /// modification that was never committed is not recoverable from the
     /// reflog.
     #[tokio::test]
@@ -1684,8 +1684,7 @@ nodes:
 
     /// The local schema gate must reject before any git work happens.
     ///
-    /// Previously untested: every `changelog_add` test used a valid entry, so
-    /// nothing proved the write path blocks a bad entry locally rather than
+    /// This proves the write path blocks a bad entry locally rather than
     /// relying on the server-side pre-receive hook.
     #[tokio::test]
     async fn changelog_add_rejects_unknown_node_before_touching_git() {
@@ -2213,8 +2212,8 @@ nodes:
         let tmp = tempfile::tempdir().unwrap();
         let (bare, work) = setup_git_repo(&tmp);
 
-        // A commit that exists only locally — the shape a crashed run used to
-        // leave behind, and which the old code discarded with `reset --hard`.
+        // A commit that exists only locally — the shape a crashed run leaves
+        // behind, and which a `reset --hard` would discard.
         std::fs::write(work.join("changes").join("local-only.md"), "local content").unwrap();
         git_sync(&work, &["add", "changes/local-only.md"]);
         git_sync(&work, &["commit", "-m", "local: never pushed"]);

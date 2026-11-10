@@ -126,7 +126,7 @@ pub struct Config {
     /// contact.  See [`Config::host_key_trust_warning`] and DESIGN §6.6.
     pub known_hosts_file: Option<PathBuf>,
     /// Global SSH port override (`SSH_PORT`).  `None` uses the ssh default (22).
-    /// Applies to ALL nodes — there is no per-node port today.
+    /// Applies to ALL nodes — there is no per-node port.
     pub ssh_port: Option<u16>,
     /// Branch of the state repo (default `"master"`): the one the server
     /// clones and applies, the webhook acts on, and the tools commit to. Set

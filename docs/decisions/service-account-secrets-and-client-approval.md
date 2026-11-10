@@ -69,7 +69,7 @@ by a backend that runs the `op` CLI:
   would silently change which credential authenticates the read.
 - **`--no-newline`, and nothing is stripped.** `op read` appends a newline by
   default; `-n` / `--no-newline` ("Do not print a new line after the secret")
-  suppresses it, verified present in `op` 2.39.0. With that flag the child's
+  suppresses it, verified present in a current `op` at the time of writing (re-check on upgrades). With that flag the child's
   stdout *is* the value, byte for byte, and there is no framing to remove.
 
   These two are mutually exclusive and **must not be combined**. Stripping one
@@ -136,7 +136,7 @@ Two properties are verified by test rather than asserted:
 
 - `docker/mcp/Dockerfile` adds the documented 1Password Alpine repository and
   `apk add 1password-cli`. Verified against `alpine:3.21`: the repository
-  resolves, `1password-cli 2.39.0-r1` installs cleanly, and the result is a
+  resolves, the current `1password-cli` package installs cleanly, and the result is a
   working `op`. **The repository is x86_64 only**, which constrains the image to
   that arch; box1 is x86_64 (Ubuntu 24.04), so this binds nothing today but
   would block an arm64 node from running the image.

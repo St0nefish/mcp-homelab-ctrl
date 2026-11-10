@@ -152,7 +152,7 @@ pub fn open_dir(root: &RootFd, name: &str) -> Option<OwnedFd> {
 }
 
 /// Directory names under a projects root that are never projects, whatever
-/// the policy says: the old discovery's ignore list (`archive`,
+/// the policy says: the discovery ignore list (`archive`,
 /// `repositories`; `.git` and `.deployer` are hidden anyway).
 pub const IGNORED_DIRS: &[&str] = &["archive", "repositories"];
 

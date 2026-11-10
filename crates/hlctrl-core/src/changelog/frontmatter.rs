@@ -34,7 +34,7 @@ pub struct ChangelogEntry {
 // ---------------------------------------------------------------------------
 
 /// Render a [`ChangelogEntry`] to the exact file format produced by
-/// `hl-changelog.sh` (lines ~410-427).
+/// `hl-changelog.sh`.
 ///
 /// Format:
 /// ```text
@@ -135,11 +135,10 @@ fn yaml_str_list(items: &[String]) -> String {
 ///    folds it away. A raw `" \u{2028}"` (space + U+2028) round-trips back
 ///    as `"\u{2028}"` — the leading space is silently dropped — and a raw
 ///    `"\u{85}"` alone folds all the way down to a plain space. This is the
-///    literal mechanism behind the `tags = [" \u{2028}"]` regression: the
-///    old code wrote these characters raw because it only ever escaped `\`
-///    and `"`.
+///    literal mechanism behind the `tags = [" \u{2028}"]` regression: writing
+///    these characters raw, escaping only `\` and `"`, triggers it.
 ///
-/// The fix is to never write either hazard class raw: every C0 control
+/// The rule is to never write either hazard class raw: every C0 control
 /// character, DEL, and the three Unicode line-break-equivalent characters
 /// above are escaped with a YAML escape sequence. Everything else (tab,
 /// non-breaking space, and printable Unicode generally) passes through raw
@@ -532,8 +531,8 @@ mod tests {
 
     #[test]
     fn tag_with_raw_control_char_does_not_break_parsing() {
-        // Before the fix, a raw (unescaped) C0 control character other than
-        // tab made serde_yaml_ng reject the whole frontmatter block with
+        // A raw (unescaped) C0 control character other than tab makes
+        // serde_yaml_ng reject the whole frontmatter block with
         // "control characters are not allowed" — not just a lossy round
         // trip, an outright parse failure.
         let entry = ChangelogEntry {

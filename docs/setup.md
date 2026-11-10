@@ -231,14 +231,13 @@ caller: an operator session or the CLI (admin) is refused only the floor, and a 
 (tenant) is held to its project plus its grant's allowance, which the server resolves from
 the grant's own fields and `server.yaml` `shared` (below).
 
-Every unknown key fails the load. The keys that held per-project allowlists,
-`exec_into_privileged`, `bind`, `compose.grants` and `compose.networks`, are unknown keys
+Every unknown key fails the load. The per-project allowlist keys
+`exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are unknown keys
 too: a policy that sets one is refused (`hlctrl-priv check-policy`, the helper's start and
 `policy.sync` alike), with an error naming the key and where its content goes: a grant's
 compose allowance (`binds`, `networks`, `privileged`, ...), a grant rule's
 `exec_privileged`, or the `server.yaml` `shared` section. An admin needs none of them.
-Remove them from every `nodes/<host>/policy.yaml` before
-installing a helper that refuses them.
+Keep them out of every `nodes/<host>/policy.yaml`.
 
 Optional `server.yaml`: absent, built-in defaults apply. Its top-level keys are `default`,
 `ops` and `projects` (`require_reason` per op or project), `loki` (`url`), `shared`,
@@ -342,7 +341,8 @@ selects `none`.
 
 Under `auto`, interactive Claude Code (the admin's usual client) gets form elicitation (a
 dialog in the session) and keeps the approval flag on the `always` tools. Its dialog shows
-only the first three lines of a message, each cut at the terminal width, so each ask chooses
+only the first three lines of a message, each cut at the terminal width (observed against a
+current Claude Code; re-check on upgrades), so each ask chooses
 its gate: a summary that fits `elicitation_max_lines` lines (default 3) of at most 76 columns
 is elicited, a longer one answers `approval_required` and the agent calls `homelab_approve`,
 whose prompt shows the whole summary. Every summary the server builds is longer than three
@@ -368,7 +368,7 @@ approval:
 ```
 
 A client that declares no elicitation and is not in `honours_flag` gets the `link` gate,
-which this version does not serve, so no gate can ask in its sessions; nor can one in a
+which the server does not serve, so no gate can ask in its sessions; nor can one in a
 `link` session of the static token or the unauthenticated mode. `gate.unavailable` decides
 those calls, `dynamic` for a call only a trigger made ask and `always` for a call of an
 `always` tool: `allow` runs it unasked, writes an audit row `no_gate_available` listing
@@ -380,7 +380,7 @@ are refused until the client is mapped to a gate that asks. `unavailable` is alw
 map `{dynamic, always}`; a scalar `unavailable: allow` or `unavailable: refuse` refuses the
 whole file. Set `dynamic: refuse` where no unasked admin call is acceptable, or map such
 clients to a gate that asks. Each of these refuses the whole file: a `tools` key that names
-no tool, a former tool name (the error names the current one) or `homelab_approve`;
+no tool, a retired tool name (the error names the tool that replaced it) or `homelab_approve`;
 `link_ttl` under `pending_ttl`; a TTL outside 30s..1h; a scalar `unavailable`;
 `default: none`. Held approvals live in memory; a restart drops them.
 
@@ -439,7 +439,7 @@ standards:
     - project: traefik
       service: traefik
       rules: [standards:port_bind]
-      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed yet
+      reason: 80/443 on every interface; delta is the public edge, charlie and alpha are not narrowed
     - node: delta
       project: teamspeak
       rules: [standards:port_bind]
@@ -447,25 +447,22 @@ standards:
     - project: devbox-manager
       rules: [standards:paths_relative, standards:network_name, standards:network_unnamed,
               standards:network_internal, standards:port_bind]
-      reason: the boxes' compose is generated (relative paths, a non-net-* network, agent ports on every interface; agent-sandbox 157)
+      reason: the boxes' compose is generated (relative paths, a non-net-* network, agent ports on every interface)
     - node: charlie
       project: tdarr-test
       rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a /scratch/tdarr/test stack, not converted
+      reason: a test stack outside the standards' networks
     - node: charlie
       project: media-curator-test
       rules: [standards:net_traefik, standards:network_name, standards:network_internal]
-      reason: a /scratch/tdarr/test stack, not converted
+      reason: a test stack outside the standards' networks
     - node: charlie
       project: mcp-devbox
       rules: [standards:socket_proxy]
-      reason: docker socket mount (homelab-admin 284 and 286)
+      reason: docker socket mount
 ```
 
-The exceptions above are part of this deployment's list, as an example; the full list,
-with the projects still to be named, is in the upgrade record
-(`docs/decisions/two-caller-roles-upgrade.md`, appendix A.8). Each project of the
-`/scratch/tdarr/test` root needs its own entry. An exception names its `project`, optionally its `node`
+The exceptions above are examples. Each project needs its own entry. An exception names its `project`, optionally its `node`
 (absent: every node) and `service` (absent: the project's every service and its project-wide
 findings), the rule ids it covers, and why. A covered finding is reported `excepted` with the
 reason: it never refuses a tenant and is never hidden. Per node, `pinned_range` absent leaves
@@ -516,8 +513,8 @@ capabilities, devices, ...) and no secret value: they are scrubbed and masked be
 written. Nodes never push. A commit that could not be pushed (the remote unreachable, a hook
 refusing) does not fail the change; the tool reports `history.status: pending` and the next
 reconcile commits it. The server reconciles every node at start, in the background; `hlctrl
-state sync-baselines [--node <name> | --all-nodes]` does it on demand and is how the first
-history is created after an upgrade.
+state sync-baselines [--node <name> | --all-nodes]` does it on demand and is how the history
+is created for baselines that have none yet.
 
 Credential rules (three roles, one repo):
 
@@ -529,12 +526,12 @@ Credential rules (three roles, one repo):
 - The human admin pushes the configuration (`inventory/`, `server.yaml`, `nodes/`) with their
   own credential.
 
-Retired variables: setting any of `HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`,
+Rejected variables: setting any of `HL_CONFIG_REPO`, `HL_CONFIG_URL`, `HL_CONFIG_SYNC`,
 `HL_CONFIG_BRANCH`, `HL_CONFIG_TOKEN`, `HL_CONFIG_WEBHOOK_SECRET`, `HL_CONFIG_WEBHOOK_REPO` (or
 their `_FILE` / `_OP_REF` forms) or `HL_STATE_WEBHOOK_BRANCH` stops the server and the CLI at
 startup, the message naming the replacement: `HL_STATE_REPO`, `HL_STATE_URL`, `HL_STATE_SYNC`,
 `HL_CHANGELOG_BRANCH`, `HL_STATE_TOKEN`, `HL_STATE_WEBHOOK_SECRET`, `HL_STATE_WEBHOOK_REPO` and
-`HL_CHANGELOG_BRANCH`. Remove them from the environment.
+`HL_CHANGELOG_BRANCH`. Keep them out of the environment.
 
 Gate: `git clone` of the repo works from the controller; `inventory/nodes.yaml` parses as
 YAML and `nodes/node1/policy.yaml` exists.
@@ -617,12 +614,12 @@ Re-install the file by hand after a change, or use the policy-repo mode of the A
 (`services.hlctrl-priv.policyRepoUrl`): the node then keeps a shallow, sparse clone of
 `homelab-state` (only `nodes/<host>/`), fetched with a **read-only** token the operator places
 on the node, and the helper updates it on `policy.sync`
-([`../packaging/README.md`](../packaging/README.md)). The Ansible role refuses the old
+([`../packaging/README.md`](../packaging/README.md)). The Ansible role refuses
 `hlctrl_priv_config_repo_url` / `hlctrl_priv_config_git_credentials`, and the NixOS option
-`configRepoUrl` fails evaluation, naming the new name.
+`configRepoUrl` fails evaluation, each naming the replacement.
 
-Your `sshd_config` must include `sshd_config.d/*.conf`. Ubuntu 22.04 and newer do by default;
-check other distributions (`grep -i '^Include' /etc/ssh/sshd_config`).
+Your `sshd_config` must include `sshd_config.d/*.conf`. Ubuntu does by default; check other
+distributions (`grep -i '^Include' /etc/ssh/sshd_config`).
 
 Gate (on the node):
 
@@ -907,12 +904,12 @@ Notes:
     (driver, `internal`, `attachable`, `enable_ipv6`, `driver_opts`, IPAM, labels: what
     compose would recreate it for). The server reaches its node through that network, so
     the operation would cut it off mid-run. Do such work over ssh on the node, or with
-    `hlctrl compose` from a workstation. If the server's address on that network moves (for example alpha's
-    `net-internet`, where the server is pinned at an address the `hlctrl` key's `from=`
+    `hlctrl compose` from a workstation. If the server's address on that network moves (for example a
+    network where the server is pinned at an address the `hlctrl` key's `from=`
     allows), add the new address to the key's `from=` pins first, move the server, then
     drop the old one. The guard reads the server's networks with
     `docker.container_detail` and the project's with the helper op `compose.networks`, so
-    the node's helper must be this release's: an older one makes the guard refuse
+    the node's helper must serve both ops: a helper that does not makes the guard refuse
     (`reason: unknown`) every `down`, `rmi`, `rm`, `up` and `rebuild` on the server's node
     until it is updated (`hlctrl privileges --update`). Without the self variables the
     server does not know its own container, and the guard does not apply.
@@ -990,7 +987,7 @@ below is the compose service name, and `$PUID` / `$PGID` the ids you picked (not
    into a named one first (the compose example's `ssh`, which Docker names `<project>_ssh`):
 
    ```bash
-   docker run --rm -v <anonymous id>:/old -v <project>_ssh:/v alpine:3.21 cp -a /old/. /v/
+   docker run --rm -v <anonymous id>:/old -v <project>_ssh:/v alpine cp -a /old/. /v/
    ```
 
    If `SSH_KNOWN_HOSTS_FILE` names a file outside `~/.ssh`, chown that file and its
@@ -1180,8 +1177,8 @@ ops list. Outside them it gets only:
   `binds`, `bind_classes`, `devices`, `gpu`, `cap_add`, `group_add`, `privileged`,
   `host_network`, `host_namespaces`, `security_opt`, `device_cgroup_rules`, `log_drivers`,
   `volume_drivers`, `network_drivers`, `annotations`, `oom`, `secret_mounts`.
-  An empty allowance is refused, and so is one naming `image` (a removed field: an allowance
-  applies to its services whatever image they run) or `socket_proxy` (a removed field: no
+  An empty allowance is refused, and so is one naming `image` (an allowance
+  applies to its services whatever image they run) or `socket_proxy` (no
   allowance admits the docker socket; a tenant has it only from the baseline an admin run or
   `homelab_compose_baseline_set` recorded, pinned to the service's definition).
 - **`secret_mounts: true`** (in `compose`): a bind this same allowance admits by `binds` skips

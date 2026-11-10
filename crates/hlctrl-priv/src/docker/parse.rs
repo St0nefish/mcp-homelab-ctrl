@@ -2019,7 +2019,7 @@ mod tests {
         assert!(i.repo_digests.is_empty());
         assert_eq!(i.variant, None);
         // What IMAGE_FORMAT renders for an image without a variant, verbatim
-        // (docker 29.5.1, lscr.io/linuxserver/sonarr, linux/amd64).
+        // (a real docker, lscr.io/linuxserver/sonarr, linux/amd64).
         let i = image_inspect(
             br#"{"id":"sha256:eadaf56275e3aaff19428815f22ab68a9cae4e11e7eb368c96087aae7501529a","repo_digests":["lscr.io/linuxserver/sonarr@sha256:82172b363f9eddc02aca544f880a044f2ceb9aaf190bc87e4454e2f705eb91d0"],"os":"linux","arch":"amd64","variant":null}
 "#,

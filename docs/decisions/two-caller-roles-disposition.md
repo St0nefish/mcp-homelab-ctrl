@@ -2,10 +2,10 @@
 
 > Image pinning described below was removed per the owner's image policy (CLAUDE.md, Image Tags).
 
-Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), master 0.4.0
+Source rows: `audit-helper.md` (H-rows) and `audit-server.md` (S-rows), the master of the previous release
 (`.claude/worktrees/lockdown-audit`). Citations are file plus symbol. This is the table the
-two-caller model was built from; it classifies each rule of the 0.4.0 code (the "Today"
-wording in the rows describes 0.4.0, not the result). The owner's answers to the open
+two-caller model was built from; it classifies each rule of that code (the "Today"
+wording in the rows describes the previous release, not the result). The owner's answers to the open
 questions are at the end (section 4), and the contract as built is in
 [`two-caller-roles.md`](two-caller-roles.md) and the living specs; where a row and the code
 differ, the code is the truth. Callers: **admin** (OAuth operator sessions and the `hlctrl`
@@ -17,10 +17,10 @@ to the first and the last, its "tenant" column to grant tokens only.
 
 - Every helper request carries a `role` field asserted by the controller: `admin` (OAuth
   operator session, `hlctrl` CLI) or `tenant { projects, allowance }` (grant token). In
-  0.4.0 no role crossed the wire (`hlctrl-priv/src/proto/wire.rs` `Request { id, method,
+  the previous release no role crossed the wire (`hlctrl-priv/src/proto/wire.rs` `Request { id, method,
   params }`, every params type `deny_unknown_fields`); the field is now on the compose,
   exec, logs, fs, secret, zfs and btrfs params (`proto/role.rs`), a protocol change
-  (`PROTOCOL` 5, schema digests).
+  (`PROTOCOL` bump, schema digests).
 - For `tenant`, the controller sends the resolved allowance (grant fields merged with
   `server.yaml` `shared`) and the project set. The helper judges the render against
   allowance plus baseline. For `admin`, the helper applies only the FLOOR rows.

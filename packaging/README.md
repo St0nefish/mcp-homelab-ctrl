@@ -215,7 +215,7 @@ Spec: §11.2 of `docs/decisions/node-privileged-helper.md`.
 
 ### Updating the helper binary with Ansible
 
-`ansible/update-binary.sh` bootstraps a helper that predates `helper.update` and is the
+`ansible/update-binary.sh` bootstraps a helper that has no `helper.update` and is the
 break-glass path when `helper.update` cannot run. It replaces the binary on the inventory's
 Ubuntu nodes and touches nothing else (no policy, sshd, unit or key changes). It runs
 `ansible/update-binary.yml`, which takes the registry token as `deploy.yml` does (a plain
@@ -224,7 +224,7 @@ value, a 1Password reference, or none). From the repository root:
 ```bash
 packaging/ansible/update-binary.sh --check --diff   # preview
 packaging/ansible/update-binary.sh                  # roll the latest published release
-packaging/ansible/update-binary.sh --version 0.3.6 --limit host-1
+packaging/ansible/update-binary.sh --version X.Y.Z --limit host-1
 packaging/ansible/update-binary.sh --no-become-pass   # nodes with passwordless sudo
 ```
 
@@ -259,7 +259,7 @@ NixOS nodes are not covered: they update with `nix flake update homelab-ctrl` in
 configuration repo and a rebuild.
 
 **Ship order.** A new server release rolls the helpers itself at startup (or run
-`hlctrl privileges --update --all-nodes`); only a helper that predates `helper.update` needs
+`hlctrl privileges --update --all-nodes`); only a helper without `helper.update` needs
 `update-binary.sh`. Then check `hlctrl privileges --check --all-nodes`; it lists the ops whose
 schemas differ from the controller's, marking the ones the controller refuses (§4.6 of
 `docs/decisions/node-privileged-helper.md`), and the helper version beside the controller's.

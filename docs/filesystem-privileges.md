@@ -94,7 +94,7 @@ module and the Ansible role install exactly these.
   and `AF_INET6` are allowed because the `git fetch` of `policy.sync` needs them, but the
   filter is unit-wide: every child of every op (`zfs`, `docker`, `exportfs`, …) may open
   inet sockets too. Nothing narrows them to `git`. `zfs create`, `share` and `unshare` (which run
-  `exportfs`) were exercised under the filter in the Ubuntu 24.04 VM suite.
+  `exportfs`) are exercised under the filter in the VM suite.
 
 ### 2.3 Run-time directories
 
@@ -158,7 +158,7 @@ packagings install it root-owned, mode 0444. Its schema (`version`, `peer_uid`, 
 are in `node-privileged-helper.md`. It holds the node's facts and the floor every caller
 shares, nothing per caller: the compose content rules are compiled into the helper and
 judged by the caller's role (an admin is refused only the floor; a tenant is held to its
-project plus the allowance the server resolved for its grant). The former per-project
+project plus the allowance the server resolved for its grant). The per-project
 allowlists `exec_into_privileged`, `bind`, `compose.grants` and `compose.networks` are unknown
 keys: they fail the load, with an error naming where their content goes. Each helper process loads
 and validates the file when it starts; an edit applies to the next connection.
@@ -172,7 +172,7 @@ other peer with `unauthorized`, when:
    symlink, or (for `locks`) not on tmpfs;
 4. a root is `/`, or equals, contains or lies inside `/etc`, `/usr`, `/boot`, `/root`, `/run`,
    `/proc`, `/sys` or `/dev`; or two roots overlap;
-5. any other policy validation fails: an unknown key (a former allowlist key included), a `peer_uid`
+5. any other policy validation fails: an unknown key (a per-project allowlist key included), a `peer_uid`
    not in `/etc/passwd`, a root that is not a directory reachable without a symlink.
 
 `hlctrl-priv check-policy <file>` runs the file checks and the policy validation without a
@@ -309,8 +309,8 @@ system directories, `$DOCKER_CONFIG/cli-plugins` and `cliPluginsExtraDirs` from 
 only the operations that need it fail with `unavailable` (`feature`: `zfs`, `btrfs` or
 `docker`); the rest of the helper works. `meta.hello` reports which features resolved.
 
-**Unverified:** the candidate lists on live nodes (they are exercised on the Ubuntu 24.04
-VM guest only), and the docker compose plugin location for root on live nodes and on
+**Unverified:** the candidate lists on live nodes (they are exercised on the
+VM test guest only), and the docker compose plugin location for root on live nodes and on
 NixOS.
 
 ### 2.8 ZFS, btrfs, NFS
@@ -570,7 +570,7 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   them does not lift it.
 
 A host administrator still uses sudo and root for their own work. The `deployer` account
-and its grants, where a node still has them, are not part of the ctrl surface and this
+and its grants, where a node has them, are not part of the ctrl surface and this
 document does not specify them.
 
 ## 5. `hlctrl privileges`
@@ -578,7 +578,7 @@ document does not specify them.
 `hlctrl privileges` has three forms, exactly one of which is required: `--check`,
 `--update` and `--status` (they conflict). In all, `--node` excludes `--all-nodes` and with
 neither every enabled node is addressed. `--status` reads each helper's version (fetched
-now), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
+live), its plan against this build (`behind`, `current`, `ahead`, `unparseable`), platform and
 update state (`helper.update_status`), the same as `homelab_helper_status`; it needs no
 `update` section and exits 1 when any node failed. `--update [--version X.Y.Z] [--reason R]` (no confirmation; `--yes` is accepted and ignored) runs `helper.update` on each node
 whose helper is behind the version (`docs/decisions/node-privileged-helper.md` §11.2, §12.5): it needs the node's policy to have

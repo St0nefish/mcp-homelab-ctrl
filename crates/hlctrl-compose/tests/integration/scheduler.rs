@@ -71,7 +71,7 @@ async fn drain_events(mut rx: tokio::sync::mpsc::Receiver<RunEvent>) -> Vec<RunE
 // ---------------------------------------------------------------------------
 // YAML shapes for dependency edges — derived from deps.rs
 //
-// deps.rs ownership model (lines 109-119, build() body lines 144-175):
+// deps.rs ownership model (the doc of `build()` and its body):
 //
 //   OWNER:    networks: { <alias>: { name: <resource-name> } }
 //             (non-external with an explicit `name:` field)
@@ -258,7 +258,7 @@ async fn test_runs_all_independent_projects() {
 // Test 2: Dependency ordering — A's Completed precedes B's Started
 // ---------------------------------------------------------------------------
 //
-// deps.rs rule used (build(), lines 185-200):
+// deps.rs rule used (`build()`):
 //
 //   For a resource with exactly ONE owner project, each consumer on the SAME
 //   node is made to depend on that owner:
@@ -524,7 +524,7 @@ async fn test_dependency_failure_skips_dependent() {
     );
 
     // B must be skipped (success=false, stderr contains "skipped").
-    // Per scheduler.rs lines 271-281: skipped targets get a ComposeResult with
+    // Per the scheduler's skip path: skipped targets get a ComposeResult with
     // success=false, exit_code=-1, and stderr="skipped: dependency \"…\" failed".
     let consumer_result = results
         .iter()

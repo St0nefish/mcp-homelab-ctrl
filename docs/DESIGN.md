@@ -1,6 +1,5 @@
 # homelab-ctrl — Design
 
-**Status:** Active implementation
 **Scope:** the `hlctrl` CLI, the MCP server, and the node helper `hlctrl-priv` —
 the homelab control plane.
 **Data:** one `homelab-state` repo holds the inventory, the server and node
@@ -73,7 +72,7 @@ controller (hlctrl-mcp / hlctrl)                         node
   `HlError`. The single source of truth for shared behaviour.
   `lifecycle` plans each project lifecycle (create, route, rename,
   teardown) whole, then runs its steps through a `Run` that keeps the
-  journal; what core cannot do itself comes in through two traits:
+  journal; what core cannot do itself comes in through traits:
   `ComposeStep` (compose verbs, implemented by `hlctrl-compose`'s
   `DispatchCompose`) and `LifecycleJudge` (approval and the self-target
   checks: the MCP server's `McpJudge`, the CLI's `AdminCli`). `drift`
@@ -140,10 +139,10 @@ On every managed node:
   redaction rules, the compose pull budget and the update, snapshot, sanoid
   and btrfs settings: the node's facts and the floor every caller shares,
   nothing per caller. The compose content rules are compiled into the helper
-  and judged by the caller's role (§6.3). Any unknown key fails the load,
-  the former per-project allowlists (`exec_into_privileged`, `bind`,
-  `compose.grants`, `compose.networks`) included, with an error naming where
-  that content goes now. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
+  and judged by the caller's role (§6.3). Any unknown key fails the load; a
+  key that would hold per-project allowlists (`exec_into_privileged`, `bind`,
+  `compose.grants`, `compose.networks`) fails with an error naming where
+  that content goes. There is no `fs_rules` in `nodes.yaml`: an inventory that carries the
   key fails to load.
 - **Locks** are `flock(2)` files under `/run/hlctrl-priv/locks` (tmpfs), held by
   the helper process and released by the kernel when it exits. Keys are
@@ -287,7 +286,7 @@ On every managed node:
   verifies the signature before executing anything, runs the release's `--version` and
   `check-policy`, keeps `<binary>.prev` and renames the new binary over its own; the next
   connection runs it. On a NixOS node it starts `nixos-upgrade.service` and the controller
-  polls until the helper reports the version and the unit has finished. All three callers
+  polls until the helper reports the version and the unit has finished. All callers
   share `hlctrl_core::helper_update::update_node`: only a helper behind the target is sent
   the op (one at or past it, or with a version that is not `X.Y.Z`, is left alone), and an
   update that changed the node without ending clean (the new binary not answering as the
@@ -305,7 +304,7 @@ On every managed node:
   sent) runs on the new one in the same startup. There is no update retry: a node not
   updated at startup (unreachable, or the update failed) is updated at the next server start
   or by hand with `hlctrl privileges --update`. `packaging/ansible/update-binary.sh`
-  remains the way to update a helper that predates the op.
+  is the way to update a helper that predates the op.
 - **Which nodes have a helper.** Every inventory node does unless it sets
   `helper: false` (default `true`). Multi-node docker and helper scans
   (`which`, `status`, `privileges --check`) skip such a node
@@ -442,7 +441,7 @@ timeout so a stalled fetch can't wedge the read side.
 The changed paths of an applied push are routed to nodes only: `nodes/<host>/**` is
 `policy.sync` on that host's helper (the host is resolved against the
 inventory); every other path asks for nothing. After every successful pull
-of an applied push, whatever changed, the server checks two things of its own: the sha256 of
+of an applied push, whatever changed, the server runs its own checks: the sha256 of
 `server.yaml` against that of the last successful load (when it
 differs the file is parsed and validated, then the live policy swapped,
 with the Loki client its `loki` section names (built first; a reloaded file whose
@@ -487,7 +486,7 @@ the last apply and, separately, the last tool-only pull
 (`crates/hlctrl-mcp/src/propagate.rs`). The server also reconciles at startup
 (in the background), so a push whose webhook was
 missed while it was down converges then: it first runs the apply's pull of the
-clone and its two checks (`server.yaml`, the inventory), then, for every enabled helper
+clone and its checks (`server.yaml`, the inventory), then, for every enabled helper
 node, compares the policy digest the helper reports (`meta.hello`'s
 `policy_digest`, the same `sha256:<hex>` as `meta.policy_get`, and answered by
 a helper whose policy does not load) with the sha256 of
@@ -565,11 +564,11 @@ expands agent operational reach over the homelab).
 
 ---
 
-## 4. Knowledge distribution — three layers
+## 4. Knowledge distribution — layers
 
 | Layer | What | Mechanism |
 | --- | --- | --- |
-| Durable knowledge | architecture, conventions, deploy patterns | **kb-search** MCP (already global) |
+| Durable knowledge | architecture, conventions, deploy patterns | **kb-search** MCP (global) |
 | Live operational reads | inventory, discovery, status | `homelab-ctrl` MCP read tools |
 | Changelog writes | record homelab changes | `homelab-ctrl` MCP changelog tool (git-backed) |
 
@@ -798,11 +797,9 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   or question), stored in the state database against the calling grant.
   Served to grant principals only (§6.1); no approval flag.
 
-`homelab_compose_remove`, `homelab_secret_set`, `homelab_dataset_destroy`,
-`homelab_dataset_rollback`, `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
-`homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-`homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove` are the
-only write tools in mode `always`; the four grant administration tools are too.
+The write tools in mode `always` are the ones listed in §6.2, which also names
+the authoritative table (`approval::DEFAULT_MODES`); the mutating grant
+administration tools are among them.
 Mode `always` is advertised to a grant as
 `_meta["anthropic/requiresUserInteraction"]` (its `approval` maps can clear it),
 and to an operator it asks on every call, by the flag or by the server's gate
@@ -844,7 +841,7 @@ is the checklist, not a server guarantee.
 - [ ] `homelab_secret_delete`: deletes a secret or one env key of a project
   (never on a `node` rule); the `pre-` snapshot is the way back. Grantable.
 - [ ] `homelab_dataset_create`, `_set` (also `inherit: true`), `_share`, `_rollback`,
-  `_destroy`: dataset mutations, two of them irreversible. Grantable.
+  `_destroy`: dataset mutations, `_rollback` and `_destroy` irreversible. Grantable.
 - [ ] `homelab_grant_create`, `_list`, `_show`, `_revoke`, `_extend`,
   `_update`, `_schema`, `_validate`, `homelab_audit_list`: minting and managing grants, reading the
   audit log. *Enforced*: ungrantable (as is `homelab_approve`), and served
@@ -903,7 +900,7 @@ CLI shows a human the raw text and adds no marker.
 Every route is behind the operator auth layer **except these deliberate
 exceptions**: `GET /healthz` (an unauthenticated liveness probe — TOOLS.md's
 Configuration section), `POST /webhook/gitea` (authenticates by HMAC signature
-instead — §3.1), `/mcp/grant` and the two sandbox-sidecar endpoints beneath it,
+instead — §3.1), `/mcp/grant` and the sandbox-sidecar endpoints beneath it,
 `GET /mcp/grant/sandbox-agent/liveness` and `POST
 /mcp/grant/sandbox-agent/log` (authenticate grant tokens themselves — below),
 and,
@@ -913,12 +910,12 @@ derived from `HOMELAB_MCP_OAUTH_RESOURCE`'s path, e.g. `.../mcp` (a client fetch
 these to discover how to authenticate, so they cannot themselves require a
 credential). Everything else is gated: connect, all reads (§5.2), and every
 write (§5.3). The credential is an OAuth access token issued by the identity provider (Authelia) and
-sent as `Authorization: Bearer` (or, transitionally, the static token); the
+sent as `Authorization: Bearer` (or, as the fallback, the static token); the
 write surface additionally asks an admin's approval (§6.2) for its `always`
 tools and when a trigger fires. Never
 per-call, never in the transcript.
 
-**OAuth 2.1 is the primary mechanism; the static token is transitional.**
+**OAuth 2.1 is the primary mechanism; the static token is the fallback.**
 When the `HOMELAB_MCP_OAUTH_*` variables are configured (see TOOLS.md's
 Configuration section for the full list and semantics), the server validates
 provider-issued access tokens as bearer credentials, using the
@@ -941,20 +938,20 @@ issues a token with the right audience to is admitted.
 (`crates/hlctrl-mcp/src/principal.rs`). On `/mcp` it is the **operator**: an
 OAuth caller with the token's `sub`, `client_id` and scopes, or a static-token (or, with no
 auth configured, unauthenticated) caller with no subject and no scope. All
-three are admins (§6.3); the approval gate of an OAuth operator is chosen by
+of these are admins (§6.3); the approval gate of an OAuth operator is chosen by
 its `client_id` and the static token's by `approval.gate.static_token` (§6.2). A grant
 token (`hlg_…`, minted and stored by `grants.rs` in the state database) is
 refused on `/mcp` and admitted only on `/mcp/grant`, which is mounted when
 `HOMELAB_MCP_STATE_DIR` is set, verifies the token against that database on
 every request (expiry and revocation included), and admits nothing else. Its
-principal is the **grant**. The two routes run separate MCP services with
+principal is the **grant**. The `/mcp` and `/mcp/grant` routes run separate MCP services with
 separate session managers. Every tool maps to operation keys and a target kind
 (`ops.rs`, `TOOL_OPS`), the vocabulary grant specs are written in. A grant has
 an expiry (at most 7 days out, extendable) or none; one without lasts until it
 is revoked, which is the explicit way to end any grant.
 
 **The sandbox-sidecar contract.** An agent-sandbox sidecar holds one grant
-token and reaches this server at `/mcp/grant` (its controller URL) and at two
+token and reaches this server at `/mcp/grant` (its controller URL) and at
 endpoints beneath it. `GET /mcp/grant/sandbox-agent/liveness`
 (`liveness.rs`) tells it whether the grant is live; it is mounted beside the
 grant route's 401-on-inactive middleware rather than behind it, so a revoked
@@ -1017,7 +1014,7 @@ calling ones it no longer sees; a revocation then forgets them. The
 notification is a courtesy to the client: enforcement never depends on it,
 since every request is checked against the grant as stored.
 
-**Prompts.** Three MCP prompts (`prompts.rs`), `sandbox_plan`,
+**Prompts.** The MCP prompts (`prompts.rs`), `sandbox_plan`,
 `sandbox_launch` and `sandbox_manage`, guide an operator through planning,
 minting and managing a sandbox grant. They are served only to an operator
 principal and only with a state directory; `prompts/list` and `prompts/get`
@@ -1187,16 +1184,19 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   `homelab_dataset_destroy`, `homelab_dataset_rollback`,
   `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
   `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
-  `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`, and
-  the administration tools `homelab_grant_create`, `homelab_grant_revoke`,
-  `homelab_grant_extend` and `homelab_grant_update`;
+  `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
+  `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`
+  and `homelab_project_rename`, and the administration tools
+  `homelab_grant_create`, `homelab_grant_revoke`, `homelab_grant_extend` and
+  `homelab_grant_update` (`approval::DEFAULT_MODES` is the authoritative table);
 - `dynamic` asks when a trigger (`approval.triggers`) fires:
   `exec_privileged` (`homelab_docker_exec` into a container the helper judges
   privileged, `docker.container_inspect`; `homelab_compose_run` of a service
   whose rendered items hold `privileged`), `self_target`,
   `write_unlisted_path` (a file tool's change of a path no `fs.allow_paths`
   entry covers: a host path outside every policy root, or a path in a root
-  the entries leave out), `root_itself` (a policy root's own owner, group or mode),
+  the entries leave out), `write_unlisted_dataset` (a `homelab_dataset_create`
+  of a dataset no `fs.allow_datasets` entry covers), `root_itself` (a policy root's own owner, group or mode),
   `secret_delete`, `dataset_props` (a `homelab_dataset_create` that gives a
   property a tenant could not set), and the compose-content triggers
   (`new_network`, `new_bind`, `elevated`, `other`).
@@ -1208,7 +1208,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
   are added to the baseline (`compose.baseline_add`) so they do not ask again
   (operation-safety-architecture.md §6, *Content approval*). A tenant is
   never asked: it is refused those items, the host-path, root and property
-  cases (`write_unlisted_path`, `root_itself`, `dataset_props`) are refusals
+  cases (`write_unlisted_path`, `write_unlisted_dataset`, `root_itself`, `dataset_props`) are refusals
   for it, and its secret delete simply runs;
 - `never` never asks.
 
@@ -1220,7 +1220,7 @@ unless `auto`, then `auto`: form elicitation if the client declared it at
 `honours_flag`, else `link`. The self-declared name only chooses among gates;
 the OAuth `client_id` is the only client identity Authelia vouches for. Where
 `auto` chose elicitation for a client in `honours_flag`, each ask chooses
-between elicitation and `approve_tool` (D20, `approval::gate::Selected::for_summary`):
+between elicitation and `approve_tool` (`approval::gate::Selected::for_summary`):
 elicitation only when the whole summary fits the client's dialog
 (`approval.gate.elicitation_max_lines` lines, 76 columns), and such a session
 lists `homelab_approve`. A forced gate is never changed per call.
@@ -1256,14 +1256,14 @@ so the server serves only the revisions with an `initialize` handshake, up to
   (`approval_stale`). A caller or session mismatch returns no summary and does
   not count.
 - **`link`:** the server's own approval page, which needs an OIDC login the
-  server does not have yet: until it is built, a `link` session has no
+  server does not implement: a `link` session has no
   usable gate, and `approval.gate.unavailable` decides its calls by why
   they ask (`dynamic` for a trigger's call, default `allow`; `always` for a
   call of an `always` tool, default `refuse`): `allow` runs them unasked,
   audited `no_gate_available` and warned in the result (`approval_warning`);
   `refuse` answers `approval_unavailable`, naming the setting to change.
 - **`none`:** no gate, for trusted automation approved upstream
-  (agent-sandbox's `dbm`, D19: an operator that mints, updates, revokes, shows
+  (agent-sandbox's `dbm`: an operator that mints, updates, revokes, shows
   and validates devbox grants, the human having approved the devbox at its
   creation). Nothing is asked for any reason; each call that would have asked
   writes an audit row `approved_upstream` naming the client (`client_id <id>`
@@ -1271,7 +1271,8 @@ so the server serves only the revisions with an `initialize` handshake, up to
   approved. Only `clients.<client_id>` or `static_token` can name it
   (`default: none` is refused at load), never a grant or the self-declared
   name. A headless client has no human to ask: Claude Code headless cancels an
-  elicitation and denies a flagged call (measured, `docs/decisions/two-caller-roles.md`),
+  elicitation and denies a flagged call (verified against a current Claude Code at the
+  time of writing, `docs/decisions/two-caller-roles.md`; re-check on upgrades),
   so under `approve_tool` or elicitation its asking calls fail; an operator
   client that must run unattended is trusted automation, named `none` by its
   `client_id`. Its sessions list no `homelab_approve` and no flagged tool. The administration tools need an
@@ -1349,8 +1350,8 @@ anything runs, approval or not.
 - In `dontAsk` mode the call is denied rather than prompted.
 - Under `--permission-prompt-tool`, an `allow` result is converted to a deny.
 
-It requires Claude Code **v2.1.199 or later**; an older client ignores the
-flag and applies its standard permission flow.
+The flag needs Claude Code **v2.1.199 or newer**; an older client ignores it
+and applies its standard permission flow.
 
 **What it does not guarantee.** Where the flag stands for the gate (above), it
 is honoured by Claude Code's client logic, not enforced by the server, so it
@@ -1358,7 +1359,7 @@ protects against nothing outside that one client:
 
 - A different MCP client that doesn't read `_meta["anthropic/…"]` at all.
 - A direct HTTP request carrying the bearer token, bypassing any MCP client.
-- A Claude Code older than v2.1.199.
+- A Claude Code older than the minimum above.
 
 The server cannot detect or enforce a caller's client version, so none of
 these are distinguishable from a legitimate, approved call. MCP's own
@@ -1417,7 +1418,7 @@ controller decides:
     services and what they depend on; every service when it names none) with
     the render's out-of-scope items, per service and per project, after the
     check admits the run and before the verb. `start`, `restart` and
-    `compose.oneshot` record nothing: the first two run the containers that
+    `compose.oneshot` record nothing: `start` and `restart` run the containers that
     exist and deploy no new content, and a one-shot's items are the owner's
     approval alone (the server adds only the items the owner approved, with
     `compose.baseline_add`). A **tenant**'s run never changes it: it reads the
@@ -1536,14 +1537,15 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   - A deployment that fetches its other secrets from 1Password at startup
     (`*_OP_REF`, §3.2) **consolidates** the container's standing credentials
     rather than removing them: the service-account token is still on the
-    container and now unlocks the SSH key, both git tokens and both webhook
-    secrets as well. What changes is where those secrets live (not in the
+    container and unlocks the SSH key, the git token and the webhook
+    secret as well. What changes is where those secrets live (not in the
     host's filesystem or its snapshots, and one place to rotate and revoke) and
     what the server depends on: with any `*_OP_REF` set it does not start while
     1Password is unreachable, since there is no cache and no fallback. A
     service-account token can be revoked only in the 1Password web UI (the
     `op service-account` CLI has no list or revoke command), and the activity
-    log that would attribute reads to it is a Business-tier feature.
+    log that would attribute reads to it is a Business-tier feature (1Password's
+    behaviour as verified at the time of writing; re-check it).
   - Approval is server-decided but, in a session whose gate is the client's
     own flag (§6.2), client-enforced: an admin caller holding the bearer token and
     declaring itself a flag-honouring client (`clientInfo.name` is
@@ -1677,11 +1679,10 @@ node it meant to reach.
 - Auto-fix is applied **before** the filename's content hash is computed, so the
   stored name always derives from the bytes actually written, and the fixed
   content is re-parsed and compared field-by-field before landing: auto-fix may
-  reformat a body, never alter frontmatter. That guard is currently unreachable
-  (MD072, the only rule that would reorder keys, is off by rumdl default) and is
+  reformat a body, never alter frontmatter. That guard cannot fire while MD072,
+  the only rule that would reorder keys, stays off (rumdl's default), and is
   kept as insurance — enabling it would reorder frontmatter keys away from the
-  fixed order `date, summary, nodes, tags, issues`, which the whole existing
-  corpus uses. The `rumdl` dependency is pinned to an exact version for the
+  fixed order `date, summary, nodes, tags, issues`, which every stored entry uses. The `rumdl` dependency is pinned to an exact version for the
   same reason: its fix behaviour defines the bytes we store.
 - `ChangelogAddResult.rules_applied` reports which markdown rules changed the
   submitted body (omitted when none did), so a caller can tell that the stored
@@ -1757,11 +1758,11 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 | Compose dispatch | One `compose.run` helper call per target; no docker contexts or bind mounts. |
 | Compose concurrency | Two-level semaphores (global + per-node), always acquired global-then-node. |
 | Compose dep ordering | Forward graph for `up`/`restart`, reverse for `down`, no gating for `pull`/`rm`/`rmi`. |
-| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not built, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
+| Approval mechanism | Server-decided for admin calls (§6.2): per-tool modes (`always`, `dynamic`, `never`) from `server.yaml` `approval`, asked through the session's gate, chosen by `approval.gate.clients[<client_id>]`, then `static_token`, then `default`, then `auto` (form elicitation, or `approval_required` + `homelab_approve`, per call when `auto` offers both and the summary does not fit the elicitation dialog; `none` for trusted automation approved upstream, which asks nothing and audits `approved_upstream`; the `link` page is not implemented, and a session with no usable gate runs a trigger's call unasked with a warning and refuses an `always` tool's, by default, per `approval.gate.unavailable`). One prompt per call, listing every reason. In a session whose client asks on `_meta["anthropic/requiresUserInteraction"]`, an `always` tool's flag stands for the gate, except on the tools that can find a reason of their own. `homelab_docker_exec` into a privileged container asks (`exec_privileged`). Tenants are never asked: for a grant the flags, overridable per tool by its `approval` map or a rule's, are advertised metadata only; `homelab_docker_exec`'s output is scrubbed of known secret values by the helper (best-effort) and its argv is not allowlisted. |
 | Grant administration | Operator OAuth token only (any scope); the static token can never mint a grant; the mutating tools ask for approval (unless the client's gate is `none`). Audit row per tool call, written at the one `call_tool` choke point. |
 | Read hardening | Fixed verbs, no passthrough; no docker-socket proxy. |
 | MCP write surface | `homelab_compose` with a bounded `operation` enum, `down` and `rm`/`rmi` split into their own tools (Claude Code's permission rules match tool names only). |
-| `require_reason` policy | Per-op, config-file-overridable, 4-level precedence (`policy.rs`). |
+| `require_reason` policy | Per-op, config-file-overridable, with a precedence chain of project per-op, project default, global per-op, then global default (`policy.rs`). |
 | Changelog coupling | An optional `reason` on a write auto-logs it. |
 | Secret resolution | Server-resident 1Password service-account token, `op` CLI run as a subprocess. |
 | Manifest inspect | Runs on the controller (registry client), not the node. |
@@ -1771,8 +1772,8 @@ Scoped to `homelab-ctrl`. (Dev-host/transport decisions live in the `devbox` doc
 
 ## 10. Open questions
 
-- Tool inventory drafted in [`TOOLS.md`](TOOLS.md); remaining per-tool choices
-  tracked in its "Open choices" section.
+- The tool inventory is [`TOOLS.md`](TOOLS.md); candidate tools that do not
+  exist are listed in its "Deferred / candidate tools" section.
 
 ---
 
@@ -1809,7 +1810,7 @@ keys, no timestamps, a trailing newline) and, only when it differs from what the
 remote tip holds at `baseline/<node>/<project>.json`, commits it through
 `land_tool_commit` under `ToolArea::Baseline`: `baseline(<node>/<project>):
 <summary>`, the items that joined and left, the call's reason and the tool. The
-changes that call it are the three explicit tools (`homelab_compose_baseline_set`,
+changes that call it are the explicit tools (`homelab_compose_baseline_set`,
 `_add`, `_remove`), an approved write that recorded items and an operator's
 `up` or `rebuild` (admin), on the server, and the same commands on the CLI. It is
 best effort and its result is the tool's `history` field (`committed`,

@@ -675,7 +675,7 @@ fn insert(tx: &rusqlite::Connection, r: &AuditRecord) -> rusqlite::Result<()> {
 
 /// Whose a row is, for the row cap: a grant's rows are its grant id's, any
 /// other row its principal kind's and name's. The `audit_owner` index
-/// (`store.rs`, migration 3) is on exactly this expression.
+/// (`store.rs`, `MIGRATIONS`) is on exactly this expression.
 const OWNER: &str = "coalesce(grant_id, principal_kind || ':' || principal)";
 
 /// Delete the rows written before `cutoff` (Unix seconds), then, for each

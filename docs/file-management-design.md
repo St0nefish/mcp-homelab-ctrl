@@ -302,7 +302,7 @@ when either test hits, subject to the exemptions below.
   path, and at least 3.5 bits of Shannon entropy per character). The entropy
   test alone is waived for structural shapes: a DNS hostname or wildcard
   (`^(\*\.)?([A-Za-z0-9]([A-Za-z0-9-]{0,61}[A-Za-z0-9])?\.)+[A-Za-z]{2,63}$`,
-  so `fa-mcp.box4.example.test` and `*.example.test`) and an anchored regex
+  so `app.host.example.test` and `*.example.test`) and an anchored regex
   (starts with `^`, ends with `$`). Every other shape test and every key test
   still applies: a hostname under `password:` is masked.
 - **Key-hit exemption.** A key-test or `mask_paths` hit does *not* mask a plain
@@ -784,7 +784,7 @@ runs the `op` CLI as a subprocess to read each reference.
   form (a Docker secret), read through the existing `secret_from_env` helper.
   It is passed to the `op` child process with `Command::env` and never enters
   hlctrl-mcp's own process environment, so it cannot appear in
-  `/proc/self/environ`, a crash dump, or a future environment-dump surface.
+  `/proc/self/environ`, a crash dump, or any environment-dump surface.
   `OP_CONNECT_HOST` and `OP_CONNECT_TOKEN` are cleared on the child, because
   when set the CLI prefers a Connect server over the service-account token.
 - **argv, never a shell string.** The resolver execs `op read --no-newline --
@@ -810,7 +810,7 @@ never forwarded verbatim, because it can echo the reference back.
 | `op` binary absent, token unset or rejected | `secret_backend_unavailable` |
 | Subprocess exceeded the timeout | `secret_backend_timeout` |
 | `op` exited nonzero for any other reason | `secret_backend_failed` |
-| Malformed `op://` reference | existing `OpRef::parse` error, unchanged |
+| Malformed `op://` reference | the `OpRef::parse` error |
 
 `op` exits `1` for every failure, so a vault the service account was not
 granted and an item or field that does not exist are not distinguished from
@@ -835,10 +835,11 @@ zeroizing buffer; the operator keeps one 1Password item. A hashing failure is
 Approval of an admin (operator) call is decided by the server and asked
 through the session's gate; a grant is never asked (`DESIGN.md` §6.2,
 `docs/TOOLS.md` Conventions, *Approval*). Each tool has a mode from
-`server.yaml` `approval.tools`: `always` (by default `homelab_compose_remove`,
+`server.yaml` `approval.tools`, over the compiled-in table
+(`approval::DEFAULT_MODES`, which is authoritative): `always` (by default `homelab_compose_remove`,
 `homelab_secret_set`, `homelab_file_remove`, the dataset set, share, destroy and
 rollback, snapshot destroy and sanoid changes, `homelab_docker_image_prune`,
-`homelab_helper_update` and the four grant administration tools), `dynamic` (the
+`homelab_helper_update` and the mutating grant administration tools), `dynamic` (the
 file writes, edits, attribute changes and renames, compose and its one-shots, exec,
 dataset create and the secret generate, copy, delete and wire, which ask when a trigger
 fires) or `never` (the reads, `homelab_secret_list` and `homelab_secret_check`

@@ -2130,8 +2130,8 @@ impl GrantStore {
 
     /// Warn, once, about every rule of a not-revoked stored grant that
     /// lists `docker.exec` or `compose.oneshot` without `exec_privileged`:
-    /// those ops no longer reach a privileged container for a tenant, where
-    /// the node default used to let them. Called when the server opens the
+    /// those ops do not reach a privileged container for a tenant, though
+    /// the node default would let them. Called when the server opens the
     /// store; returns how many rules were logged. A spec that does not parse
     /// is left to the calls that read it.
     pub async fn warn_exec_privileged(&self) -> Result<usize, GrantError> {

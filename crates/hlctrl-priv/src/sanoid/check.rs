@@ -1,6 +1,6 @@
 //! Validating a candidate `sanoid.conf` with `sanoid` itself (§11.12).
 //!
-//! sanoid has no configuration-check flag (none through 2.3.0; there is no
+//! sanoid has no configuration-check flag (there is no
 //! `--configcheck`): it reads and checks its whole configuration (`init`) on
 //! every run, and dies on a file it cannot parse, a key it does not know or
 //! a `sanoid.defaults.conf` older than it needs. The check therefore runs

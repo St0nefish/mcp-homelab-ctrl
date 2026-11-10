@@ -18,7 +18,7 @@
 //! This module handles the other axis: markdown body formatting, which is the
 //! only thing rumdl can actually repair.
 //!
-//! Of rumdl's 84 rules, exactly two touch frontmatter at all, and both are
+//! Of rumdl's rules, exactly two touch frontmatter at all, and both are
 //! structural rather than semantic: MD071 (blank line after frontmatter) and
 //! MD072 (alphabetical key order). MD071 is satisfied by
 //! [`super::frontmatter::render`] by construction; MD072 is **off by default**

@@ -1787,7 +1787,7 @@ mod tests {
             HlError::Unreachable { node, message, .. } => {
                 assert_eq!(node, "box4");
                 // Context *and* cause: an operator told only "failed to create
-                // dataset tank/app" is worse off than before this change.
+                // dataset tank/app" is worse off than one who also sees the cause.
                 assert!(
                     message.contains("Failed to create dataset tank/app"),
                     "the added context must survive: {message}"
