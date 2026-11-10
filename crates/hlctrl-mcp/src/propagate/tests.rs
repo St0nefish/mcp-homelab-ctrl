@@ -1692,7 +1692,7 @@ mod helper_update {
     }
 
     /// The digests of a helper released before this build: `policy.sync`'s
-    /// result and a role-carrying op's params differ, as 0.3.32's do, while
+    /// result and a role-carrying op's params differ, as an older release's do, while
     /// `meta.hello`, `helper.update` and `helper.update_status` match.
     fn old_digests() -> std::collections::BTreeMap<String, hlctrl_priv::proto::digest::OpDigest> {
         let mut d = hlctrl_priv::proto::digest::op_digests().clone();
@@ -1813,7 +1813,7 @@ mod helper_update {
         assert!(p.retry_set().is_empty(), "{:?}", p.retry_set());
     }
 
-    /// A helper that does not serve `helper.update` (before 0.3.24) cannot
+    /// A helper that does not serve `helper.update` (an older helper) cannot
     /// update itself: skipped without an error, not retried.
     #[tokio::test]
     async fn a_helper_that_predates_helper_update_is_skipped_and_not_retried() {

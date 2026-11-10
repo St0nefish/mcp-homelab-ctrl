@@ -507,7 +507,7 @@ pub struct BaselineItemArgs {
     item: String,
 }
 
-/// The node-helper commands. Six groups, flattened into one command set:
+/// The node-helper commands. Several groups, flattened into one command set:
 /// clap builds each enum's subcommands in one function whose debug-build
 /// frame grows with the variant count, so one enum of all of them would
 /// need more stack than a 2 MiB test thread has.

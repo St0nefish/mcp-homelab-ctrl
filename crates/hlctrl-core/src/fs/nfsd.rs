@@ -7,8 +7,8 @@
 //! itself before it unmounts anything: it withdraws the hierarchy's exports
 //! and writes nfsd's `unlock_filesystem`, which releases the state nfsd holds
 //! on one filesystem, every client's, and nothing else. Not every node's nfsd
-//! offers it (the helper answers `unavailable`). On box4 (Ubuntu 24.04,
-//! kernel 7.0.0-34-generic, NFSv4.2 client) the unlock released a read
+//! offers it (the helper answers `unavailable`). On the box4 test node (an
+//! NFSv4.2 client) the unlock released a read
 //! delegation only after the dataset had been unshared; while it was still
 //! exported it alone did not. Whether another kernel's unlock releases NFSv4
 //! state or only NLM locks is not checked here; the destroy re-reads the

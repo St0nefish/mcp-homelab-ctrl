@@ -279,7 +279,7 @@ mod tests {
 
     #[test]
     fn action_is_read_from_the_whole_set_of_records_not_the_last_one() {
-        // Compose's real wording (5.5.1). A recreate and a plain start both
+        // Compose's real wording. A recreate and a plain start both
         // end in `Started`.
         let cases: [(&[&str], &[&str], ContainerAction); 10] = [
             (

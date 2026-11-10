@@ -37,9 +37,9 @@ use crate::types::{
 /// Container names are unique per host, so this only suppresses a genuinely
 /// duplicated row.  It deliberately does NOT key on
 /// `com.docker.compose.project.working_dir`: that label is identical for
-/// every container in a compose project, so keying on it discarded every
+/// every container in a compose project, so keying on it would discard every
 /// service but the first one `docker ps` happened to list — which, since
-/// `docker ps` orders most-recently-started first, changed the answer
+/// `docker ps` orders most-recently-started first, would change the answer
 /// whenever a container restarted.
 fn dedup_key(row: &ContainerRow, node: &str) -> String {
     format!("{}|{}", node, row.name)
@@ -757,7 +757,7 @@ pub fn resolve_target(matches: Vec<ServiceMatch>, node: Option<&str>) -> Result<
 /// Choose one match to stand for a whole location.
 ///
 /// Deterministic by construction — never positional.  `docker ps` returns
-/// most-recently-started first, so picking by position made the answer change
+/// most-recently-started first, so picking by position would change the answer
 /// when a container restarted.  Prefers the container whose service name equals
 /// its project (the "main" service of a project, e.g. `traefik` in project
 /// `traefik`), and otherwise takes the lexicographically smallest service name.

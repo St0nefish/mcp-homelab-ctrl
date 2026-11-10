@@ -268,8 +268,8 @@ fn clients_are_counted_by_device() {
     assert!(!held(&[dev(0, 0x10)], &clients).any());
 }
 
-/// `info` and `states` captured from box4 (Ubuntu 24.04, kernel
-/// 7.0.0-34-generic, client bravo over NFSv4.2), client 15.
+/// `info` and `states` captured from box4 (client bravo over NFSv4.2),
+/// client 15.
 const BOX4_INFO: &str = "clientid: 0xe013b96a71f21bdd\naddress: \"192.168.1.10:833\"\nname: \"Linux NFSv4.2 bravo\"\nminor version: 2\n";
 
 const BOX4_STATES: &str = concat!(

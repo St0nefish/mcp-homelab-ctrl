@@ -1489,7 +1489,7 @@ mod tests {
     /// and in an included file the including file's values win over the
     /// included one's `.env`, which supplies only what the including file
     /// does not set; an empty value takes the `:-` default. The same project
-    /// rendered by `docker compose config` (v2.39) read exactly these files.
+    /// rendered by `docker compose config` read exactly these files.
     #[test]
     fn an_included_file_takes_the_including_file_s_variables_first() {
         let (paths, err) = run(

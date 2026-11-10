@@ -561,7 +561,7 @@ mod tests {
 
     /// Multi-byte emoji at the boundary must NOT panic and must land on a char
     /// boundary.  "🎉" is 4 bytes; if we requested byte 27 of a string whose
-    /// char boundary is at byte 28 the old `&s[..27]` would panic.
+    /// char boundary is at byte 28 a plain `&s[..27]` would panic.
     #[test]
     fn truncate_chars_emoji_boundary_no_panic() {
         // 25 ASCII chars followed by an emoji — total 26 chars, 29 bytes.
@@ -612,7 +612,7 @@ mod tests {
         assert_eq!(scroll_to_u16(usize::MAX), u16::MAX);
     }
 
-    /// Specifically test 65536 (one past u16::MAX) which previously would wrap
+    /// Specifically test 65536 (one past u16::MAX) which must not wrap
     /// to 0, sending the view back to the top of a long log.
     #[test]
     fn scroll_to_u16_65536_does_not_wrap_to_zero() {

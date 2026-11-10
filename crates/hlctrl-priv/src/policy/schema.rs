@@ -140,7 +140,7 @@ pub struct RootEntry {
     pub projects: bool,
 }
 
-/// `fs`: today's `FsRules` shape. Absent or empty, nothing is readable or
+/// `fs`: the `FsRules` shape. Absent or empty, nothing is readable or
 /// writable (§5.3).
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]
@@ -175,7 +175,7 @@ pub enum InlineSecrets {
     Deny,
 }
 
-/// One `fs.redact` entry: the same fields and semantics as today's
+/// One `fs.redact` entry: the same fields and semantics as
 /// `RedactRule`.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[cfg_attr(test, derive(schemars::JsonSchema))]

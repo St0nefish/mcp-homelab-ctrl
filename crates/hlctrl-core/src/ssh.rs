@@ -620,8 +620,7 @@ impl SshRunner for OpenSshRunner {
     ///
     /// `get_or_connect` returns an `Arc<Session>` with the per-slot lock
     /// already dropped, so concurrent same-host commands run over the
-    /// native-mux channel without serialisation (CE-1/CE-2 fix preserved,
-    /// throughput regression from previous design eliminated).  A per-command
+    /// native-mux channel without serialisation (CE-1/CE-2).  A per-command
     /// timeout (CE-5) returns `SshError::Timeout` if the command hangs.
     async fn run_remote(
         &self,
@@ -1524,10 +1523,10 @@ mod tests {
     }
 
     /// Backpressure: a slow consumer with a capacity-1 channel must receive
-    /// ALL lines in order.  With the old `try_send` code the first `Full` error
-    /// would have permanently latched `sending=false` and dropped all subsequent
-    /// lines.  The fixed `send().await` version blocks until the consumer makes
-    /// room, so no lines are lost.
+    /// ALL lines in order.  A `try_send` would permanently latch
+    /// `sending=false` on the first `Full` error and drop all subsequent
+    /// lines.  `send().await` blocks until the consumer makes room, so no
+    /// lines are lost.
     ///
     /// A 5 ms sleep between each `recv()` keeps the channel full most of the
     /// time, exercising the wait path on every iteration.
@@ -1734,11 +1733,11 @@ mod tests {
     // -----------------------------------------------------------------------
     //
     // `classify_output` runs at the transport layer, underneath every parser in
-    // the workspace.  It used to call `.trim_end()`, which removed *all*
-    // trailing whitespace from every remote command's output.  That destroyed
+    // the workspace.  It must not call `.trim_end()`, which would remove *all*
+    // trailing whitespace from every remote command's output and destroy
     // data no downstream parser could recover: a ZFS `mountpoint` of
-    // `/testpool/spaced mount ` (trailing space preserved by ZFS itself) came
-    // back as `/testpool/spaced mount`.  It must now strip exactly one trailing
+    // `/testpool/spaced mount ` (trailing space preserved by ZFS itself) would
+    // come back as `/testpool/spaced mount`.  It strips exactly one trailing
     // line ending and nothing more.
 
     /// The line ending goes; a trailing space does not.
@@ -1920,8 +1919,8 @@ mod tests {
         }
     }
 
-    /// A clean EOF (`Ok(0)`) must still return `Ok` — the fix must not break
-    /// the normal success path.
+    /// A clean EOF (`Ok(0)`) must still return `Ok`, the normal
+    /// success path.
     #[tokio::test]
     async fn pump_stream_clean_eof_returns_ok() {
         // Use tokio::io::duplex to create an in-process pipe.  Writing all

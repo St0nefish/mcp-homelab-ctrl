@@ -273,7 +273,7 @@ fn allowance(all: AllowanceFields, services: Vec<(&str, AllowanceFields)>) -> Al
     )
 }
 
-/// The allowance the main table's `granted` column holds: the old node
+/// The allowance the main table's `granted` column holds: a node
 /// policy's `bind.allow: [/pool1, /pool3]` (`all.binds`, read-write), the
 /// `host-metrics` grant of the project (`all.binds`, read-only), the global
 /// `hw-transcode` profile (`all.bind_classes: [gpu]`) and the
@@ -289,7 +289,7 @@ fn granted() -> Allowance {
     )
 }
 
-/// The old `backup` profile (`contains_secrets`, read-only) granted to the
+/// A `backup` profile (`contains_secrets`, read-only) granted to the
 /// service `kopia`: read-only binds and `secret_mounts`.
 fn kopia_allowance() -> Allowance {
     allowance(
@@ -1250,7 +1250,7 @@ fn the_table() {
 }
 
 /// The whole-pool exception: `secret_mounts` with read-only `binds`, granted
-/// to the one service `kopia` (the old `contains_secrets` profile). Its
+/// to the one service `kopia` (a `contains_secrets` profile). Its
 /// mounts are judged by the wide trail; every other service, every
 /// read-write mount and every other kind of path is judged as before.
 fn kopia_cases() -> Vec<Case> {

@@ -715,11 +715,11 @@ mod tests {
     // -----------------------------------------------------------------------
     // CE-1 / CE-2 regression: concurrent get_or_connect for the same host
     //
-    // Under the ORIGINAL code (std::Mutex, TOCTOU): two concurrent callers both
-    // passed the `is_none()` fast-path, both connected, one session was leaked,
-    // and the second `take().expect()` panicked.
+    // A std::Mutex with a check-then-connect (TOCTOU) lets two concurrent
+    // callers both pass the `is_none()` fast-path, both connect, leak one
+    // session, and panic on the second `take().expect()`.
     //
-    // Under the CURRENT design (tokio::Mutex, guard held ONLY for connect /
+    // The design (tokio::Mutex, guard held ONLY for connect /
     // health-check, then dropped):
     //  - The first task to acquire the slot lock runs connect_mux, stores
     //    Some(Arc::new(session)), clones the Arc, drops the lock, and returns.

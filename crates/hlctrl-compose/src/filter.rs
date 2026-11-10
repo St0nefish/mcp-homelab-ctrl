@@ -1,9 +1,7 @@
 //! Glob-based include/exclude filtering over project keys.
 //!
-//! Ported from the legacy docker-compose-controller `filter.rs`.
-//! Adapted to operate on `ComposeTarget` instead of the dcc `Project` config
-//! type.  Glob patterns match against the `key` field (`"<node>/<project>"`),
-//! enabling both node-scoped patterns (e.g. `box4/*`) and project-scoped
+//! Operates on `ComposeTarget`.  Glob patterns match against the `key` field
+//! (`"<node>/<project>"`), enabling both node-scoped patterns (e.g. `box4/*`) and project-scoped
 //! patterns (e.g. `*/myapp`).
 
 use glob::{MatchOptions, Pattern, PatternError};
@@ -357,7 +355,7 @@ mod tests {
     #[test]
     fn test_bare_star_does_not_match_across_slash() {
         // With require_literal_separator, bare `*` must NOT match a key that
-        // contains a `/`.  Previously (default options) `*` would match everything.
+        // contains a `/`.  With default options `*` would match everything.
         let targets = vec![make_target("box4", "myapp")];
         let include = vec!["*".to_string()];
         let result = filter_targets(targets, &include, &[]).unwrap();

@@ -1222,9 +1222,8 @@ mod tests {
     // CE-4 regression: git flag injection guard (validate_git_ref)
     //
     // These tests confirm that branch/pathspec arguments starting with '-'
-    // are rejected BEFORE they reach the git binary.  Under the old code,
-    // a name like "--force" would be passed verbatim to git and alter command
-    // behaviour silently.
+    // are rejected BEFORE they reach the git binary.  Passed verbatim,
+    // a name like "--force" would alter git's behaviour silently.
     // -----------------------------------------------------------------------
 
     /// `validate_git_ref` must reject names starting with `-`.

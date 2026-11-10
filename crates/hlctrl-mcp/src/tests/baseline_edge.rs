@@ -694,7 +694,7 @@ fn record_with(items: &[Item]) -> BaselineView {
 
 const RECORD_PATH: &str = "baseline/nodeA/myapp.json";
 
-/// Each of the three tools copies the record to git once its change is made
+/// Each baseline tool copies the record to git once its change is made
 /// and says so in `history`: committed, with the reason and the tool in the
 /// commit; a change that changes nothing writes no history.
 #[tokio::test]

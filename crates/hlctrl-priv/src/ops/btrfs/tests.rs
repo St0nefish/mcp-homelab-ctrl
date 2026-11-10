@@ -1599,7 +1599,7 @@ fn a_mounted_snapshot_is_not_deleted() {
 }
 
 // ---------------------------------------------------------------------------
-// Real `btrfs subvolume list` output (btrfs-progs v7.3, a real filesystem)
+// Real `btrfs subvolume list` output (btrfs-progs on a real filesystem)
 // ---------------------------------------------------------------------------
 //
 // Layout: subvolumes `hl` (256), `hl/web` (257), `hl/web/.snapshots/pre-1`

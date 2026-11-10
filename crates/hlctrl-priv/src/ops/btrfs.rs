@@ -600,7 +600,7 @@ fn get_default_cmd<'a>(
 /// `$BTRFS subvolume delete --commit-after -- <fd:parent>/<leaf>`. The parent is
 /// pinned by the fd and the leaf is one validated component; btrfs refuses a
 /// leaf that is not a subvolume root. `--subvolid` is not used: btrfs-progs
-/// v7.3 wants its path operand to be a subvolume root (a plain parent such as
+/// wants its path operand to be a subvolume root (a plain parent such as
 /// `.snapshots` fails with "Not a Btrfs subvolume"), and the subvolume being
 /// deleted cannot be that anchor (the delete succeeds, then the commit fails
 /// on the vanished path). The id the checks read is compared before the

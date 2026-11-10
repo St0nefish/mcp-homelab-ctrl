@@ -1007,7 +1007,7 @@ mod tests {
     /// cap (not just `>= 1`), then releases the barrier so the run completes.
     ///
     /// Uses multi_thread so tasks actually run in parallel; on a single-thread
-    /// runtime `observed_max` could equal 1 and the old `>= 1` assertion would
+    /// runtime `observed_max` could equal 1 and a `>= 1` assertion would
     /// pass vacuously.
     #[tokio::test(flavor = "multi_thread", worker_threads = 4)]
     async fn test_global_cap_respected() {
@@ -1163,13 +1163,13 @@ mod tests {
     // -----------------------------------------------------------------------
     // Test 3: Panic-deadlock regression
     // -----------------------------------------------------------------------
-    /// Regression: the old sequential-await loop would hang permanently when
+    /// Regression: a sequential-await loop would hang permanently when
     /// a dependent's handle was polled before its dependency's handle, and the
     /// dependency panicked.
     ///
-    /// ## Why the old code hangs
+    /// ## Why a sequential loop hangs
     ///
-    /// Old code:  `for (key, handle) in handles { match handle.await { … } }`
+    /// The loop:  `for (key, handle) in handles { match handle.await { … } }`
     ///
     /// With targets = [B, A] (B first in the `handles` Vec):
     ///  1. The loop calls `B_handle.await`.  B is waiting on A's watch channel
@@ -1181,7 +1181,7 @@ mod tests {
     ///     handler in `run` is never reached), so B's dep-watch loop spins
     ///     forever.  Permanent deadlock.
     ///
-    /// ## Why the fix (`join_all`) prevents the hang
+    /// ## Why `join_all` prevents the hang
     ///
     /// `join_all` polls EVERY handle concurrently.  A's JoinError arm fires as
     /// soon as A's task panics, immediately signalling A's watch `Some(false)`.
@@ -1422,8 +1422,8 @@ mod tests {
     // -----------------------------------------------------------------------
     /// When the node cannot be reached, the call's error must reach the caller
     /// intact, with its own code (`unreachable`) — neither `lock_busy` nor
-    /// `lock_failed`: no lock was ever asked for.  Before #41
-    /// this reported "is <dir> a writable path on the remote host?", sending
+    /// `lock_failed`: no lock was ever asked for.  It must not report
+    /// "is <dir> a writable path on the remote host?", which would send
     /// operators to inspect filesystem permissions that were never the problem.
     #[tokio::test]
     async fn test_lock_acquire_unreachable_reports_real_cause() {
@@ -1618,7 +1618,7 @@ mod tests {
         assert_eq!(error["holders"][0]["pid"], 4242, "{error}");
         assert_eq!(error["holders"][0]["holder"]["op"], "compose.up", "{error}");
         assert!(error["holders"][0]["age"].is_string(), "{error}");
-        // The stderr must NOT carry the old "lock:" prefix — it is the raw held message.
+        // The stderr must NOT carry a "lock:" prefix — it is the raw held message.
         assert!(
             !locked_result.stderr.starts_with("lock:"),
             "stderr must not start with 'lock:' (old fragile prefix); got: {}",
@@ -2201,7 +2201,7 @@ mod tests {
     /// Target C depends on both A and B.  A succeeds; B fails.  C must be
     /// skipped regardless of which dep is observed first.
     ///
-    /// Previously untested: all dep tests used single-dep chains.  This test
+    /// The other dep tests use single-dep chains.  This test
     /// verifies the skip cascade fires correctly for a two-dep target when the
     /// second dep fails after the first has succeeded.
     #[tokio::test]

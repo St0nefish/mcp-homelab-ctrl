@@ -5741,7 +5741,7 @@ impl HomelabServer {
                        the baseline entry of that service is replaced by the out-of-scope \
                        items (binds, networks, capabilities, devices, ...) the project's \
                        compose files render for it now, and a service with an elevated \
-                       item is pinned to today's definition. Use it after changing a \
+                       item is pinned to that definition. Use it after changing a \
                        service the owner already set up, so tenants keep working with it. \
                        The baseline is the ceiling a tenant works up to: a tenant may run \
                        with less and put items back, never more. `service` locates the \
@@ -5789,7 +5789,7 @@ impl HomelabServer {
         name = "homelab_compose_baseline_add",
         description = "Add one item to a compose project's baseline, the ceiling a tenant \
                        works up to: a tenant is then admitted that item for the service \
-                       (an elevated one only while the service keeps today's definition). \
+                       (an elevated one only while the service keeps the definition it was pinned to). \
                        `item` is written as homelab_compose_baseline reports it, e.g. \
                        `{\"kind\": \"cap\", \"name\": \"NET_RAW\"}`; a project item (network \
                        or volume definition, include, top-level key) takes no \
@@ -10519,13 +10519,13 @@ mod tests {
     // The production guard is in `main()` which cannot be unit-tested directly,
     // so we test the exact parsing logic extracted from it.
     //
-    // Non-vacuous: the old code used `starts_with("127.")` and
-    // `starts_with("[::1]")`, which:
-    // - correctly identified `127.x.x.x:port` as loopback,
-    // - correctly identified `[::1]:port` as loopback,
-    // - INCORRECTLY denied `::1:port` (unbracketed IPv6 loopback) — classifying
+    // Non-vacuous: a check on `starts_with("127.")` and
+    // `starts_with("[::1]")` would:
+    // - correctly identify `127.x.x.x:port` as loopback,
+    // - correctly identify `[::1]:port` as loopback,
+    // - INCORRECTLY deny `::1:port` (unbracketed IPv6 loopback) — classifying
     //   it as non-loopback and refusing to start even with a valid config.
-    // The new code uses `SocketAddr::parse + IpAddr::is_loopback()`.
+    // The check uses `SocketAddr::parse + IpAddr::is_loopback()`.
     // -----------------------------------------------------------------------
     #[test]
     fn bind_addr_loopback_detection_via_socketaddr_parse() {
@@ -10583,9 +10583,9 @@ mod tests {
     // failure JSON must NOT contain a "stderr" key, and MUST contain an "error"
     // key with a generic (non-sensitive) message.
     //
-    // Non-vacuous: before the fix the failure JSON contained `"stderr": <raw>`
-    // and no `"error"` key.  If the fix were reverted the first assert would
-    // fail (stderr key present) and the second assert would also fail (no error key).
+    // Non-vacuous: a failure JSON carrying `"stderr": <raw>` and no `"error"`
+    // key fails the first assert (stderr key present) and the second assert
+    // (no error key).
     // -----------------------------------------------------------------------
     #[test]
     fn compose_failure_response_does_not_contain_stderr_key() {
@@ -10613,7 +10613,7 @@ mod tests {
             !error_msg.is_empty(),
             "the 'error' message must not be empty"
         );
-        // Verify the old raw-stderr key is gone.
+        // Verify no raw stdout key is exposed.
         assert!(
             failure_response.get("stdout").is_none(),
             "compose failure response must NOT expose 'stdout' either"
@@ -17581,7 +17581,7 @@ nodes:
                     .await;
                 assert_eq!(out.0["error"], "invalid_input", "{bad:?}: {:?}", out.0);
             }
-            // The helper is now this build's version, newer than 0.2.0: not sent.
+            // The helper is at this build's version, newer than 0.2.0: not sent.
             let Json(out) = server
                 .homelab_helper_update(Parameters(params(Some("0.2.0"))))
                 .await;

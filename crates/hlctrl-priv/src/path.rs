@@ -341,16 +341,16 @@ impl fmt::Display for DatasetName {
 /// colon, period and space), narrowed only by dropping the component separator
 /// and by refusing a leading `-` so a name can never be read as a flag.
 ///
-/// `:` and space were previously absent, which made this validator stricter
-/// than ZFS and put it out of step with the snapshot-name validator in
-/// `hlctrl_core::fs::model`, which already admitted `:`. The cost was not a clean
-/// rejection at the boundary — it was silent: enumeration sites in
-/// `hlctrl_core::fs::zfs_extras` parsed each listing row into a `DatasetName` and
-/// dropped the rows that failed, so a real dataset whose name contained `:`
-/// vanished from a listing and `resolve_volume_for_path` answered with a
-/// shorter matching *ancestor* instead of the right dataset. Those sites now
-/// surface a parse failure instead of skipping it, and this set no longer
-/// manufactures one for a name ZFS considers legal.
+/// `:` and space are admitted so that this validator is no stricter than ZFS
+/// and stays in step with the snapshot-name validator in
+/// `hlctrl_core::fs::model`, which admits `:`. A narrower set would fail not
+/// with a clean rejection at the boundary but silently: enumeration sites in
+/// `hlctrl_core::fs::zfs_extras` parse each listing row into a `DatasetName`,
+/// so a real dataset whose name contained `:` would vanish from a listing and
+/// `resolve_volume_for_path` would answer with a shorter matching *ancestor*
+/// instead of the right dataset. Those sites surface a parse failure instead
+/// of skipping it, and this set does not manufacture one for a name ZFS
+/// considers legal.
 ///
 /// Space is safe to admit because nothing in this crate interpolates a dataset
 /// name into a command string: every value reaches a command through
@@ -651,10 +651,10 @@ mod tests {
     }
 
     /// The charset is ZFS's, not a narrower guess at it: `:` and space are
-    /// both legal in a real dataset name. They used to be refused here, which
-    /// made a legitimate dataset unnameable and — worse — invisible, because
-    /// the enumeration sites that build a `DatasetName` per listing row used
-    /// to drop every row that failed to parse.
+    /// both legal in a real dataset name. Refusing them would make a
+    /// legitimate dataset unnameable and — worse — invisible, because the
+    /// enumeration sites that build a `DatasetName` per listing row would
+    /// drop every row that failed to parse.
     #[test]
     fn dataset_name_accepts_colon_and_space_like_zfs_does() {
         let d = DatasetName::parse("tank/db:primary").unwrap();
