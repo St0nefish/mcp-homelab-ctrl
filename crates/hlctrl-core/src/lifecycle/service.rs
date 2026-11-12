@@ -57,7 +57,7 @@ use super::scaffold::{Layout, MountSource, NET_INTERNET, ScaffoldService, Volume
 use super::storage::Storage;
 use super::{Journal, LeftItem, Lifecycle, PlannedStep, RemovalItem, Run, StepEnd};
 use crate::error::{HlError, Result};
-use crate::files::attrs::AttrRequest;
+use crate::files::attrs::{AttrRequest, ProtoAttrs};
 use crate::files::target::{FileSelector, ResolvedFile, resolve_file};
 use crate::files::validate::RenderCheck;
 use crate::files::yaml_edit::{self, Change, Doc, Form, Mismatch, check_layout, render, spaces};
@@ -582,7 +582,20 @@ fn absolute(p: &RenderedProject, base: Option<&str>, path: &str) -> String {
             format!("{}/{rel}", p.dir)
         };
     }
-    crate::fs::path::NormPath::parse(&s).map_or(s, |n| n.to_string())
+    // Lexical only: `.`/`..` segments and repeated slashes are resolved on
+    // the text, no link is followed.
+    let mut parts: Vec<&str> = Vec::new();
+    for seg in s.split('/') {
+        match seg {
+            "" | "." => {}
+            ".." => {
+                parts.pop();
+            }
+            other => parts.push(other),
+        }
+    }
+    let lexical = format!("/{}", parts.join("/"));
+    crate::fs::path::NormPath::parse(&lexical).map_or(lexical, |n| n.to_string())
 }
 
 fn named_of(p: &RenderedProject, service: &str, def: &Value, raw: &[Yaml]) -> Named {
@@ -1026,6 +1039,9 @@ pub struct DataPlan {
     /// The owner, group and mode of a directory or subvolume made (a
     /// dataset carries them in `create`).
     pub attrs: AttrRequest,
+    /// `attrs` in the helper's terms, converted at plan time so a value the
+    /// helper would refuse is refused before any step runs.
+    pub proto_attrs: ProtoAttrs,
     /// It exists as asked, holding nothing this call would not write.
     pub exists: bool,
     pub mount: String,
@@ -1215,6 +1231,7 @@ async fn plan_data(
         )));
     }
     let attrs = AttrRequest::parse(d.owner.as_deref(), d.group.as_deref(), d.mode.as_deref())?;
+    let proto_attrs = attrs.to_proto()?;
     let (dataset, create) = match (kind, project_ds) {
         (DataKind::Dataset, Some(parent)) => {
             let name = format!("{parent}/{}", d.name);
@@ -1348,6 +1365,7 @@ async fn plan_data(
         dataset,
         create,
         attrs,
+        proto_attrs,
         exists,
         mount,
         read_only: d.read_only,
@@ -1874,7 +1892,7 @@ async fn create_data(
             super::storage::create(ctx, node, Storage::Btrfs, &d.at, &d.abs, &d.attrs).await
         }
         _ => {
-            let attrs = d.attrs.to_proto()?;
+            let attrs = d.proto_attrs.clone();
             ctx.client(node)?
                 .call::<DirCreate>(&DirCreateParams {
                     path: d.at.clone().into(),

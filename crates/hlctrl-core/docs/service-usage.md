@@ -1098,7 +1098,9 @@ than by hand: each is one call that plans every step first and then runs them in
   meets **standards**. Each service needs its `healthcheck` (a command for the
   container's shell, or an argv array for an image without one; `probe: true` adds the
   `busybox:musl` probe mount above for it) or `no_healthcheck` with
-  the reason it has none (the comment on its `disable` line); images run `latest`, and a
+  the reason it has none (the comment on its `disable` line); its `environment`, `labels`,
+  `command` and healthcheck values are literal to compose (each `$` is written `$$`);
+  images run `latest`, and a
   key service such as a database on a major tag needs its `pin_reason` (the comment on its
   `image:` line); and `publish` ports (they go on the node's `lan_ip`). The first
   `up` is yours (**compose-operations**).

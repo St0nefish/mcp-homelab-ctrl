@@ -6470,7 +6470,10 @@ as the comment on its line; `publish` ports as
 `"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
 image tag other than `latest` with `pin_reason` as the comment on its
 line (required for such a tag; a digest is refused); no relative path; it
-passes `homelab_compose_standards` with no error finding). The scaffold is rendered for the caller once
+passes `homelab_compose_standards` with no error finding). A scaffold
+service's `environment`, `labels`, `command` and healthcheck values are literal to
+compose: each `$` is written as `$$`, so nothing in them is interpolated
+(`pa$$word` and `${X}` reach the container as given). The scaffold is rendered for the caller once
 written; a grant's render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
@@ -6512,7 +6515,8 @@ an argv array), `environment?: {NAME: value}`, `networks?: [name]` (each
 declared in the file or in `networks` below), `restart?` (`no`, `always`, `on-failure`,
 `unless-stopped`, default `unless-stopped`), `depends_on?: [service]`,
 `mounts?: [{source, target, read_only?}]` (a named volume, or an absolute
-or `${PROJECT_BASE_PATH}/...` bind source), `labels?: {k: v}` and
+bind source; a relative path or one written with `${PROJECT_BASE_PATH}` is
+`invalid_input`: a directory of the project is a `data` entry), `labels?: {k: v}` and
 `temporary?` (labels the service `hlctrl.temporary: "true"`));
 `networks?: [{name, internal?, external?}]` and `volumes?: [{name,
 external?}]` (top-level declarations to add); `data?: [{name, storage?,

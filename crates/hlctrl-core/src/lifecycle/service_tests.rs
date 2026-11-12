@@ -1245,3 +1245,54 @@ async fn keep_data_keeps_a_bound_file_and_anonymous_volumes_are_left() {
         pre.render()
     );
 }
+
+/// Every spelling of a service reading the project's `.env` whole is found.
+#[tokio::test]
+async fn every_env_file_spelling_of_the_project_env_is_a_reader() {
+    for spelling in [
+        "env_file: ./.env\n",
+        "env_file: [.env]\n",
+        "env_file:\n      - path: ./.env\n",
+        "env_file: ../media/.env\n",
+        "env_file: ./sub/../.env\n",
+    ] {
+        let Some(t) = T::new() else { return };
+        two_services(&t);
+        let apps = t.lab.apps();
+        let text = t.compose_text("media").replacen(
+            "    image: nginx:latest\n",
+            &format!("    image: nginx:latest\n    {spelling}"),
+            1,
+        );
+        std::fs::write(apps.join("media/compose.yaml"), &text).unwrap();
+        let pre = service::remove_preflight(&t.ctx(), rm("media", "api"))
+            .await
+            .unwrap();
+        let token = pre
+            .kept
+            .iter()
+            .find(|k| k.kind == "env_key" && k.name == "API_TOKEN")
+            .unwrap_or_else(|| panic!("{spelling:?}: {}", pre.render()));
+        assert_eq!(
+            token.why.as_deref(),
+            Some("service web reads .env via env_file"),
+            "{spelling:?}"
+        );
+    }
+}
+
+/// A data owner the account rules refuse is refused at plan, before any
+/// step runs.
+#[tokio::test]
+async fn a_bad_data_owner_is_refused_at_plan_with_nothing_created() {
+    let Some(t) = T::new() else { return };
+    let before = t.compose_text("media");
+    let mut r = req("media", svc("api"));
+    let mut d = data("cache", DataStorage::Dir, "/cache");
+    d.owner = Some("bad:owner".into());
+    r.data = vec![d];
+    let e = service::create(&t.ctx(), r).await.unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    assert!(!t.lab.apps().join("media/cache").exists());
+    assert_eq!(t.compose_text("media"), before);
+}

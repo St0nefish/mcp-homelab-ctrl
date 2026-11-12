@@ -849,6 +849,23 @@ mod tests {
         );
     }
 
+    /// The whole-file scaffold (`homelab_project_create`) writes caller
+    /// values literal too.
+    #[test]
+    fn a_project_scaffold_writes_caller_dollars_doubled() {
+        let mut s = svc("web", false, false);
+        s.environment.insert("PW".into(), "pa$word".into());
+        s.healthcheck = Some(HealthcheckTest::Shell("test \"$X\" = 1".into()));
+        let text = compose("app", None, None, &[s]).unwrap();
+        let y: serde_yaml_ng::Value = serde_yaml_ng::from_str(&text).unwrap();
+        let web = &y["services"]["web"];
+        assert_eq!(web["environment"]["PW"].as_str(), Some("pa$$word"));
+        assert_eq!(
+            web["healthcheck"]["test"][1].as_str(),
+            Some("test \"$$X\" = 1")
+        );
+    }
+
     #[test]
     fn the_scaffold_passes_the_compose_standards() {
         let cfg = crate::lifecycle::testing::standards();

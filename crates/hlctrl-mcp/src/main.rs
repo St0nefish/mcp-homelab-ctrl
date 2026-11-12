@@ -1290,7 +1290,9 @@ struct CreateRouteArg {
 /// A create's compose file.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CreateScaffoldArg {
-    /// At least one service.
+    /// At least one service. Environment, label, command and healthcheck
+    /// values are literal: each `$` is written as `$$`, so compose
+    /// interpolates nothing in them.
     services: Vec<hlctrl_core::lifecycle::scaffold::ScaffoldService>,
 }
 
