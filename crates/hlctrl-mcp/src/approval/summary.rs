@@ -617,6 +617,7 @@ fn headline(req: &ApprovalRequest) -> String {
             gs("project")
         )),
         "homelab_project_create" => at(format!("Create project {}", gs("project"))),
+        "homelab_service_create" => at(format!("Add a service to project {}", gs("project"))),
         "homelab_project_teardown" => at(format!("Tear down project {}", gs("project"))),
         "homelab_project_rename" => at(format!("Rename project {}", gs("project"))),
         "homelab_compose_baseline_set" => at(format!(

@@ -956,6 +956,36 @@ impl HomelabServer {
         self.self_identity.as_ref().filter(|id| id.matches(m))
     }
 
+    /// Whether `m` is this server's own compose project.
+    pub(crate) fn is_own_project(&self, m: &ServiceMatch) -> bool {
+        self.own_project(m).is_some()
+    }
+
+    /// A grant's storage created inside one of its projects (a service's
+    /// `data` entry kept as a dataset or subvolume): `dataset.create` on
+    /// `name` (a dataset, or a subvolume's absolute path) of `node` must be
+    /// covered by one of its rules, as for `homelab_dataset_create`. An
+    /// operator is never refused here.
+    pub(crate) fn grant_covers_storage_create(
+        &self,
+        principal: &Principal,
+        node: &str,
+        name: &str,
+    ) -> Result<(), HlError> {
+        const OP: &str = "dataset.create";
+        let Principal::Grant(g) = principal else {
+            return Ok(());
+        };
+        if g.spec.dataset_nodes(OP, Some(node), name).contains(node) {
+            return Ok(());
+        }
+        Err(self.refuse(
+            OP,
+            json!({"type": "dataset", "dataset": name, "node": node}),
+            "no rule covers the dataset name",
+        ))
+    }
+
     /// The `self_target` refusal of `service`, whose matches include this
     /// server's own project; `why` says what acting on it would do.
     fn self_target_error(&self, service: &str, why: &str) -> HlError {
@@ -3993,6 +4023,25 @@ impl HomelabServer {
             .skipped
             .retain(|s| scope.as_ref().is_none_or(|nodes| nodes.contains(&s.node)));
         Ok(found)
+    }
+
+    /// `homelab_service_list`: the services of the project `auth` names,
+    /// read as its caller. A grant is shown only the `next` calls of tools
+    /// it may call.
+    pub(crate) async fn service_list(
+        &self,
+        principal: &Principal,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+    ) -> Result<Value, HlError> {
+        let m = auth.project();
+        let list = self
+            .explore(inv, auth.caller())
+            .service_list(&m.node, &m.project)
+            .await?;
+        let mut v = serde_json::to_value(list).unwrap_or_default();
+        keep_next(principal, &mut v);
+        Ok(v)
     }
 
     /// The explore reads for `caller`.

@@ -559,6 +559,8 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         unlisted_datasets: Vec::new(),
         props: Vec::new(),
         self_target: None,
+        new_items: Vec::new(),
+        project_dir: None,
     };
     for d in &dependents {
         left.push(LeftItem::new(

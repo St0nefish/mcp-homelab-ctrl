@@ -157,6 +157,11 @@ pub struct LabState {
     /// btrfs: `btrfs.subvolume_delete` fails (an I/O error after the
     /// preflight passed).
     pub fail_subvolume_delete: bool,
+    /// Items every render of a candidate compose file reports (with its
+    /// service, `new`), as the helper reports what no baseline holds.
+    pub candidate_items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+    /// Refusals every render of a candidate reports for a tenant role.
+    pub candidate_refusals: Vec<hlctrl_priv::proto::docker_ops::BindViolation>,
     next_guid: u64,
 }
 
@@ -1160,7 +1165,15 @@ impl Lab {
                     None => std::fs::read_to_string(dir.join("compose.yaml"))
                         .map_err(|_| not_found(format!("{}/compose.yaml", dir.display())))?,
                 };
-                Ok(report(&dir, &text))
+                let mut r = report(&dir, &text);
+                if p.candidate.is_some() {
+                    let st = state.lock().unwrap();
+                    r.items = st.candidate_items.clone();
+                    if matches!(p.role, Role::Tenant(_)) {
+                        r.refusals = st.candidate_refusals.clone();
+                    }
+                }
+                Ok(r)
             });
         }
         {

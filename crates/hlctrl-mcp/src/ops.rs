@@ -442,6 +442,23 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     )),
+    // A service added to a project: a grant adds one to a project it is
+    // granted (its compose write is judged as the grant's file writes are),
+    // never on a whole node. A dataset `data` entry is further authorized
+    // as `dataset.create` on the child dataset.
+    no_node_rule(entry(
+        hlctrl_core::explore::SERVICE_CREATE_TOOL,
+        &["service.create", "service.create_preflight"],
+        Project,
+        true,
+    )),
+    // A read: the project's services, their state, drift and data.
+    entry(
+        hlctrl_core::explore::SERVICE_LIST_TOOL,
+        &["service.list"],
+        Project,
+        true,
+    ),
     // A read: the project's compose standards findings.
     entry(
         "homelab_compose_standards",
@@ -1115,8 +1132,9 @@ mod tests {
     }
 
     /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`,
-    /// `homelab_secret_wire`, `homelab_secret_delete` and
-    /// `homelab_project_create` are the tools a node rule may not carry.
+    /// `homelab_secret_wire`, `homelab_secret_delete`,
+    /// `homelab_project_create` and `homelab_service_create` are the tools a
+    /// node rule may not carry.
     #[test]
     fn only_command_tools_and_secret_copy_and_delete_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
@@ -1128,6 +1146,7 @@ mod tests {
             refused,
             [
                 "homelab_project_create",
+                "homelab_service_create",
                 "homelab_secret_copy",
                 "homelab_secret_wire",
                 "homelab_secret_delete",

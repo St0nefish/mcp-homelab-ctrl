@@ -329,6 +329,31 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/warnings/*",
         ],
     ),
+    // A service create's journal, as a project lifecycle's, and what it read
+    // back: the containers and data the node reports.
+    (
+        "homelab_service_create",
+        &[
+            "/steps/*/detail",
+            "/steps/*/error/message",
+            "/dependents/*/text",
+            "/left_for_you/*/what",
+            "/warnings/*",
+            "/post_state",
+        ],
+    ),
+    // What the node reports of each service: its names, image, state,
+    // ports, networks, mounts and data directories.
+    (
+        "homelab_service_list",
+        &[
+            "/project",
+            "/project_dir",
+            "/render_error",
+            "/services",
+            "/next/*/args",
+        ],
+    ),
     (
         "homelab_project_teardown",
         &[

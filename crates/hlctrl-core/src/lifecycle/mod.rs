@@ -1,5 +1,6 @@
-//! Project lifecycles: create, teardown, rename and route a compose project,
-//! and read a node's drift. Shared by the MCP tools (`homelab_project_*`,
+//! Project and service lifecycles: create, teardown, rename and route a
+//! compose project, add a service to one ([`service`]), and read a node's
+//! drift. Shared by the MCP tools (`homelab_project_*`, `homelab_service_*`,
 //! `homelab_drift`) and their `hlctrl` twins.
 //!
 //! Every lifecycle is plan-then-execute:
@@ -37,6 +38,9 @@ pub mod route;
 pub mod rp;
 pub mod scaffold;
 pub mod scan;
+pub mod service;
+#[cfg(test)]
+mod service_tests;
 pub mod storage;
 pub mod teardown;
 #[cfg(test)]
@@ -57,6 +61,8 @@ pub enum Lifecycle {
     Teardown,
     Rename,
     Route,
+    /// A service added to a project ([`service`]).
+    ServiceCreate,
 }
 
 impl Lifecycle {
@@ -66,6 +72,7 @@ impl Lifecycle {
             Lifecycle::Teardown => "teardown",
             Lifecycle::Rename => "rename",
             Lifecycle::Route => "route",
+            Lifecycle::ServiceCreate => "service_create",
         }
     }
 
@@ -76,6 +83,7 @@ impl Lifecycle {
             Lifecycle::Teardown => "project.teardown",
             Lifecycle::Rename => "project.rename",
             Lifecycle::Route => "project.route",
+            Lifecycle::ServiceCreate => service::CREATE_OP,
         }
     }
 }
@@ -190,6 +198,14 @@ pub struct Journal {
     pub dependents: Vec<Dependent>,
     pub left_for_you: Vec<LeftItem>,
     pub warnings: Vec<String>,
+    /// A preflight's digest of what the call would do (its steps and the
+    /// text it would write), for the service lifecycles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_digest: Option<String>,
+    /// What the node holds once the run ended (a service lifecycle's
+    /// `verify` step): read back, not assumed.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub post_state: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub changelog: Value,
 }
@@ -216,6 +232,8 @@ impl Journal {
             dependents: Vec::new(),
             left_for_you: Vec::new(),
             warnings: Vec::new(),
+            plan_digest: None,
+            post_state: Value::Null,
             changelog: Value::Null,
         }
     }

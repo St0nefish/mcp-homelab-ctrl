@@ -383,6 +383,33 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "service-create-new-bind",
+            target(
+                "homelab_service_create",
+                "service.create",
+                json!({"node": "box1", "project": "media",
+                       "service": {"name": "sonarr", "image": "lscr.io/linuxserver/sonarr"}}),
+                vec![
+                    Reason::LifecycleSteps {
+                        op: "service.create".into(),
+                        steps: vec![
+                            "create dataset tank/apps/media/sonarr-config".into(),
+                            "add service sonarr to /tank/apps/media/compose.yaml".into(),
+                            "compose up media sonarr on box1".into(),
+                        ],
+                    },
+                    Reason::NewItems {
+                        items: vec![item(
+                            Some("sonarr"),
+                            Item::Bind { source: "/srv/media".into(), rw: true },
+                            false,
+                        )],
+                        omitted: 0,
+                    },
+                ],
+            ),
+        ),
+        (
             "secret-wire-self-target",
             target(
                 "homelab_secret_wire",

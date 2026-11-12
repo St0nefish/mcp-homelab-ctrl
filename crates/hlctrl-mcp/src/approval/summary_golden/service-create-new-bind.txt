@@ -1,0 +1,18 @@
+Add a service to project media on box1
+Why it asks: 3 steps, listed; new compose content (1 items)
+
+Steps:
+  1. create dataset tank/apps/media/sonarr-config
+  2. add service sonarr to /tank/apps/media/compose.yaml
+  3. compose up media sonarr on box1
+Reasons:
+  - service.create runs the steps listed above, in order; a failed step stops it, and re-running the same call finishes it
+  - it adds compose content nothing established yet (listed below); once approved it joins the project's baseline and is not asked about again
+Target (as the server resolved it):
+  node: box1
+  project: media
+  service: {"name":"sonarr","image":"lscr.io/linuxserver/sonarr"}
+New compose items (nothing established them yet):
+  service sonarr:
+    - bind source=/srv/media rw=true
+Tool: homelab_service_create (service.create)

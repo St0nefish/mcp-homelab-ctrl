@@ -206,6 +206,79 @@ pub enum LifecycleCmd {
         #[arg(long)]
         no_changelog: bool,
     },
+    /// Add one service to an existing compose project, with its data
+    /// directories, in one journaled call: each `--data` entry made (a plain
+    /// directory, or `dataset`: a child dataset on ZFS, a subvolume on
+    /// btrfs), the service appended to the project's compose file (its
+    /// comments and other services kept), and with `--start` brought up and
+    /// read back. Give the service with `--service` and the flags below, or
+    /// whole with `--file` (YAML or JSON: `service`, `networks`, `volumes`,
+    /// `data`, `start`, as `homelab_service_create` takes them).
+    #[command(name = "service-create")]
+    ServiceCreate {
+        /// The compose project.
+        project: String,
+        /// Needed only when the project exists on more than one node.
+        #[arg(long)]
+        node: Option<String>,
+        /// `name=image[,routed][,egress][,probe][,port=N][,publish=HOST:CONTAINER]...`.
+        #[arg(long = "service", value_name = "SPEC", conflicts_with = "file")]
+        service: Option<String>,
+        /// The whole definition, YAML or JSON.
+        #[arg(long)]
+        file: Option<std::path::PathBuf>,
+        /// Why the image tag is not `latest`.
+        #[arg(long)]
+        pin: Option<String>,
+        /// The healthcheck command, run by the container's shell
+        /// (`CMD-SHELL`). The service needs this, `--health-exec` or
+        /// `--no-health`.
+        #[arg(long)]
+        health: Option<String>,
+        /// The healthcheck exec'd without a shell (`CMD`), a JSON array.
+        #[arg(long = "health-exec", value_name = "ARGV")]
+        health_exec: Option<String>,
+        /// Why the service has no healthcheck.
+        #[arg(long = "no-health", value_name = "REASON")]
+        no_health: Option<String>,
+        /// An environment variable, `NAME=VALUE` (repeatable).
+        #[arg(long = "env", value_name = "NAME=VALUE")]
+        env: Vec<String>,
+        /// A network of the project to join (repeatable).
+        #[arg(long = "network", value_name = "NAME")]
+        networks: Vec<String>,
+        /// A bind or named volume, `SOURCE:TARGET[:ro]` (repeatable).
+        #[arg(long = "mount", value_name = "SOURCE:TARGET[:ro]")]
+        mounts: Vec<String>,
+        /// A data directory `<project dir>/<name>` bound at `mount`,
+        /// `NAME=MOUNT[,dataset][,ro]` (repeatable).
+        #[arg(long = "data", value_name = "NAME=MOUNT[,dataset][,ro]")]
+        data: Vec<String>,
+        /// Label the service `hlctrl.temporary: "true"`.
+        #[arg(long)]
+        temporary: bool,
+        /// `compose up` the service once written.
+        #[arg(long)]
+        start: bool,
+        /// Print the plan and its digest; change nothing.
+        #[arg(long)]
+        preflight: bool,
+        #[arg(long)]
+        reason: Option<String>,
+        #[arg(long)]
+        no_changelog: bool,
+    },
+    /// The services of one compose project: state, containers, image,
+    /// drift, whether temporary, and the data beneath the project directory
+    /// with its storage. Read-only.
+    #[command(name = "service-list")]
+    ServiceList {
+        /// The compose project.
+        project: String,
+        /// Needed only when the project exists on more than one node.
+        #[arg(long)]
+        node: Option<String>,
+    },
     /// Give a project its own reverse-proxy network (`net-rp-<slug>`) on a
     /// node's traefik, or take one away: the traefik compose file is
     /// edited (declaration and attachment), traefik's service brought up
@@ -555,6 +628,101 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
             };
             finish(env, r, reason.as_deref(), !no_changelog).await
         }
+        LifecycleCmd::ServiceCreate {
+            project,
+            node,
+            service,
+            file,
+            pin,
+            health,
+            health_exec,
+            no_health,
+            env: vars,
+            networks,
+            mounts,
+            data,
+            temporary,
+            start,
+            preflight,
+            reason,
+            no_changelog,
+        } => {
+            use hlctrl_core::lifecycle::service as lc;
+            let c = ctx(&reason);
+            let node = lc::locate_node(&c, &project, node.as_deref()).await?;
+            let simple = ServiceFlags {
+                pin,
+                health,
+                health_exec,
+                no_health,
+                env: vars,
+                networks,
+                mounts,
+                data,
+                temporary,
+            };
+            let mut req = match (file, service) {
+                (Some(path), _) => {
+                    if !simple.is_empty() {
+                        return Err(invalid(
+                            "--file holds the whole definition: give the service's flags \
+                             in it, not beside it",
+                        )
+                        .into());
+                    }
+                    let text = std::fs::read_to_string(&path)
+                        .map_err(|e| invalid(format!("--file {}: {e}", path.display())))?;
+                    lc::ServiceDef::parse(&text)?.into_req(node, project)
+                }
+                (None, Some(spec)) => {
+                    let (svc, data) = simple.apply(parse_service(&spec)?)?;
+                    lc::ServiceCreateReq {
+                        node,
+                        project,
+                        service: svc,
+                        data,
+                        ..Default::default()
+                    }
+                }
+                (None, None) => {
+                    return Err(invalid("give the service: --service or --file").into());
+                }
+            };
+            req.start |= start;
+            let r = if preflight {
+                lc::preflight(&c, req).await
+            } else {
+                lc::create(&c, req).await
+            };
+            finish(env, r, reason.as_deref(), !no_changelog && !preflight).await
+        }
+        LifecycleCmd::ServiceList { project, node } => {
+            let c = ctx(&None);
+            let node =
+                hlctrl_core::lifecycle::service::locate_node(&c, &project, node.as_deref()).await?;
+            let ex = hlctrl_core::explore::Explore {
+                runner: Arc::clone(&env.runner),
+                inv: env.inv,
+                cfg: env.cfg,
+                caller: CallerRole::Admin,
+            };
+            let list = ex.service_list(&node, &project).await?;
+            let v = serde_json::to_value(&list)?;
+            if let Some(cap) = env.capture {
+                cap.lock()
+                    .unwrap_or_else(|e| e.into_inner())
+                    .push(v.clone());
+            }
+            if env.json {
+                println!("{}", serde_json::to_string_pretty(&v)?);
+            } else {
+                print!(
+                    "{}",
+                    hlctrl_core::display_escape::escape_text(&render_service_list(&v))
+                );
+            }
+            Ok(true)
+        }
         LifecycleCmd::Route {
             action,
             node,
@@ -587,6 +755,149 @@ pub async fn run(env: &Env<'_>, cmd: LifecycleCmd) -> Result<bool> {
     }
 }
 
+/// `hlctrl service-list` on lines: a row per service, its data beneath.
+fn render_service_list(v: &serde_json::Value) -> String {
+    let s = |x: &serde_json::Value| x.as_str().unwrap_or("-").to_string();
+    let mut out = format!(
+        "{}/{} ({}, {})\n",
+        s(&v["node"]),
+        s(&v["project"]),
+        s(&v["project_dir"]),
+        s(&v["storage"])
+    );
+    if let Some(e) = v["render_error"].as_str() {
+        out.push_str(&format!("render error: {e}\n"));
+    }
+    for svc in v["services"].as_array().into_iter().flatten() {
+        let temporary = if svc["temporary"] == true {
+            "  temporary"
+        } else {
+            ""
+        };
+        out.push_str(&format!(
+            "  {}  {}  {}  drift={}{temporary}\n",
+            s(&svc["name"]),
+            s(&svc["state"]),
+            s(&svc["image"]),
+            s(&svc["drift"]),
+        ));
+        for d in svc["data"].as_array().into_iter().flatten() {
+            let ds = d["dataset"]
+                .as_str()
+                .map(|ds| format!(" {ds}"))
+                .unwrap_or_default();
+            out.push_str(&format!(
+                "    {} -> {}  {}{ds}\n",
+                s(&d["relative_path"]),
+                s(&d["target"]),
+                s(&d["storage"]),
+            ));
+        }
+    }
+    out
+}
+
+/// `service-create`'s flags for the one service `--service` names.
+struct ServiceFlags {
+    pin: Option<String>,
+    health: Option<String>,
+    health_exec: Option<String>,
+    no_health: Option<String>,
+    env: Vec<String>,
+    networks: Vec<String>,
+    mounts: Vec<String>,
+    data: Vec<String>,
+    temporary: bool,
+}
+
+type ServiceAndData = (
+    hlctrl_core::lifecycle::scaffold::ScaffoldService,
+    Vec<hlctrl_core::lifecycle::service::DataSpec>,
+);
+
+impl ServiceFlags {
+    fn is_empty(&self) -> bool {
+        self.pin.is_none()
+            && self.health.is_none()
+            && self.health_exec.is_none()
+            && self.no_health.is_none()
+            && self.env.is_empty()
+            && self.networks.is_empty()
+            && self.mounts.is_empty()
+            && self.data.is_empty()
+            && !self.temporary
+    }
+
+    /// `svc` with the flags applied, and the data entries.
+    fn apply(
+        self,
+        mut svc: hlctrl_core::lifecycle::scaffold::ScaffoldService,
+    ) -> std::result::Result<ServiceAndData, HlError> {
+        use hlctrl_core::lifecycle::scaffold::{HealthcheckTest, MountSpec};
+        use hlctrl_core::lifecycle::service::{DataSpec, DataStorage};
+        svc.pin_reason = self.pin;
+        if let Some(h) = self.health {
+            svc.healthcheck = Some(HealthcheckTest::Shell(h));
+        }
+        if let Some(text) = self.health_exec {
+            let argv: Vec<String> = serde_json::from_str(&text).map_err(|e| {
+                invalid(format!(
+                    "--health-exec {text:?}: not a JSON array of strings ({e})"
+                ))
+            })?;
+            svc.healthcheck = Some(HealthcheckTest::Exec(argv));
+        }
+        svc.no_healthcheck = self.no_health;
+        for e in &self.env {
+            let (k, v) = e
+                .split_once('=')
+                .ok_or_else(|| invalid(format!("--env {e:?} is not NAME=VALUE")))?;
+            svc.environment.insert(k.to_string(), v.to_string());
+        }
+        svc.networks = self.networks;
+        for m in &self.mounts {
+            let (rest, read_only) = match m.strip_suffix(":ro") {
+                Some(r) => (r, true),
+                None => (m.as_str(), false),
+            };
+            let (source, target) = rest
+                .split_once(':')
+                .ok_or_else(|| invalid(format!("--mount {m:?} is not SOURCE:TARGET[:ro]")))?;
+            svc.mounts.push(MountSpec {
+                source: source.to_string(),
+                target: target.to_string(),
+                read_only,
+            });
+        }
+        svc.temporary = self.temporary;
+        let mut data = Vec::new();
+        for d in &self.data {
+            let mut parts = d.split(',');
+            let head = parts.next().unwrap_or_default();
+            let (name, mount) = head
+                .split_once('=')
+                .ok_or_else(|| invalid(format!("--data {d:?} is not NAME=MOUNT[,dataset][,ro]")))?;
+            let mut spec = DataSpec {
+                name: name.to_string(),
+                storage: DataStorage::Dir,
+                mount: mount.to_string(),
+                read_only: false,
+                props: Default::default(),
+                files: Vec::new(),
+            };
+            for p in parts {
+                match p {
+                    "dataset" => spec.storage = DataStorage::Dataset,
+                    "ro" => spec.read_only = true,
+                    _ => return Err(invalid(format!("--data {d:?}: unknown part {p:?}"))),
+                }
+            }
+            data.push(spec);
+        }
+        Ok((svc, data))
+    }
+}
+
 /// `name=image[,routed][,egress][,port=N]`.
 fn parse_service(
     spec: &str,
@@ -599,14 +910,7 @@ fn parse_service(
     let mut s = hlctrl_core::lifecycle::scaffold::ScaffoldService {
         name: name.to_string(),
         image: image.to_string(),
-        pin_reason: None,
-        healthcheck: None,
-        no_healthcheck: None,
-        probe: false,
-        publish: Vec::new(),
-        routed: false,
-        egress: false,
-        port: None,
+        ..Default::default()
     };
     for p in parts {
         match p.split_once('=') {
@@ -1161,6 +1465,124 @@ mod tests {
             assert_eq!(orphans[0]["container"], "media-old-1", "{v}");
             assert_eq!(orphans[0]["state"], "exited", "{v}");
             assert_eq!(orphans.as_array().unwrap().len(), 1, "{v}");
+        }
+
+        /// The flags of one service: data made, the service written and
+        /// started, the node found from the project, the run logged; then
+        /// listed with its data.
+        #[tokio::test]
+        async fn service_create_from_flags_writes_starts_and_lists() {
+            let Some(t) = Run::new() else { return };
+            let (r, out) = t
+                .run(&[
+                    "service-create",
+                    "media",
+                    "--service",
+                    "api=nginx:latest",
+                    "--health",
+                    "true",
+                    "--env",
+                    "TZ=UTC",
+                    "--data",
+                    "config=/config",
+                    "--data",
+                    "db=/var/lib/db,dataset",
+                    "--temporary",
+                    "--start",
+                    "--reason",
+                    "add the api",
+                ])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert!(statuses(j).iter().all(|(_, s)| s == "done"), "{j}");
+            let text = std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            assert!(text.contains("  api:\n"), "{text}");
+            assert!(text.contains("TZ: \"UTC\""), "{text}");
+            assert!(t.lab.apps().join("media/config").is_dir());
+            assert!(t.datasets().contains(&"tank/apps/media/db".to_string()));
+            assert!(
+                t.lab
+                    .st()
+                    .compose
+                    .iter()
+                    .any(|(p, v, _)| p == "media" && *v == ComposeVerb::Up)
+            );
+            assert_eq!(Lab::landed(t.tmp.path()).len(), 1);
+            let (r, out) = t.run(&["service-list", "media"]).await;
+            assert!(r.unwrap());
+            let v = out.last().unwrap();
+            let api = v["services"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .find(|s| s["name"] == "api")
+                .unwrap_or_else(|| panic!("{v}"));
+            assert_eq!(api["temporary"], true, "{v}");
+            assert_eq!(api["data"].as_array().unwrap().len(), 2, "{v}");
+        }
+
+        /// `--file` takes the whole definition; `--preflight` changes
+        /// nothing and logs nothing; a flag beside `--file` is refused.
+        #[tokio::test]
+        async fn service_create_from_a_file_and_its_preflight() {
+            let Some(t) = Run::new() else { return };
+            let def = t.tmp.path().join("api.yaml");
+            std::fs::write(
+                &def,
+                "service:\n  name: api\n  image: nginx:latest\n  healthcheck: \"true\"\n\
+                 data:\n  - name: config\n    mount: /config\n    files:\n      \
+                 - path: app.yaml\n        content: \"a: 1\\n\"\n",
+            )
+            .unwrap();
+            let before = std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap();
+            let file = def.to_str().unwrap();
+            let (r, out) = t
+                .run(&["service-create", "media", "--file", file, "--preflight"])
+                .await;
+            assert!(r.unwrap(), "{out:?}");
+            let j = out.last().unwrap();
+            assert_eq!(j["outcome"], "planned", "{j}");
+            assert!(
+                j["plan_digest"]
+                    .as_str()
+                    .is_some_and(|d| d.starts_with("sha256:"))
+            );
+            assert_eq!(
+                std::fs::read_to_string(t.lab.apps().join("media/compose.yaml")).unwrap(),
+                before
+            );
+            assert!(Lab::landed(t.tmp.path()).is_empty());
+            let (r, _) = t
+                .run(&["service-create", "media", "--file", file, "--temporary"])
+                .await;
+            assert!(r.is_err());
+            let (r, out) = t.run(&["service-create", "media", "--file", file]).await;
+            assert!(r.unwrap(), "{out:?}");
+            assert_eq!(
+                std::fs::read_to_string(t.lab.apps().join("media/config/app.yaml")).unwrap(),
+                "a: 1\n"
+            );
+            // The same call again finishes with nothing left to do; the
+            // same name with another definition is refused.
+            let (r, out) = t.run(&["service-create", "media", "--file", file]).await;
+            assert!(r.unwrap(), "{out:?}");
+            let (r, _) = t
+                .run(&[
+                    "service-create",
+                    "media",
+                    "--service",
+                    "api=httpd:latest",
+                    "--health",
+                    "true",
+                ])
+                .await;
+            let e = r.unwrap_err();
+            let e = e.downcast_ref::<HlError>().expect("an HlError");
+            assert_eq!(
+                hlctrl_core::error::envelope(e)["rule"],
+                "lifecycle:service_exists"
+            );
         }
     }
 }

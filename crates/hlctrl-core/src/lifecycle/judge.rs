@@ -31,6 +31,12 @@ pub struct ApprovalAsk {
     pub props: Vec<String>,
     /// The call acts on the server's own project (trigger `self_target`).
     pub self_target: Option<String>,
+    /// The compose items a compose write of the call adds that no baseline
+    /// holds yet (status `new`), judged by the server's content triggers
+    /// (`new_bind`, `new_network`, `elevated`, `other`).
+    pub new_items: Vec<hlctrl_priv::proto::docker_ops::RenderItem>,
+    /// The project's directory, which decides `new_bind: outside_project`.
+    pub project_dir: Option<String>,
 }
 
 /// Approves a lifecycle call and gates its compose writes.
@@ -45,6 +51,13 @@ pub trait LifecycleJudge: Send + Sync {
 
     /// The gate every compose-file write of the call runs under.
     fn write_gate(&self) -> WriteGate<'_>;
+
+    /// The server's `shared` set on `node`, which a render of the call
+    /// reports items against (`in_shared` admits nothing; it only keeps an
+    /// item the set covers from being asked about). The CLI has none.
+    fn report_shared(&self, _node: &str) -> Option<hlctrl_priv::proto::role::AllowanceFields> {
+        None
+    }
 
     /// Refuse a step that would cut the MCP server off its own networks:
     /// `op` (`compose.up`, `compose.down`, `network.remove`) on `target`

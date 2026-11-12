@@ -48,8 +48,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create` |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -6313,9 +6313,9 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ## Project lifecycle tools — tier: write (operators)
 
-Create, tear down, rename and route compose projects, as one call each.
-The logic is `hlctrl_core::lifecycle`, shared with the `hlctrl project-*`
-commands.
+Create, tear down, rename and route compose projects, and add a service to
+one, as one call each. The logic is `hlctrl_core::lifecycle`, shared with
+the `hlctrl project-*` and `hlctrl service-*` commands.
 
 **Plan, then execute.** A call first plans: every read and dry run, and
 every check that could stop it. A refusal at plan time changes nothing. The
@@ -6339,7 +6339,8 @@ step's own error in `cause`.
 
 **Approval.** One prompt per call, listing every step (reason kind
 `lifecycle_steps`), together with whatever the plan fires: `rp_change`,
-`write_unlisted_dataset`, `dataset_props`, `self_target`. A `dynamic`
+`write_unlisted_dataset`, `dataset_props`, `self_target`, and for a
+service create `new_items`. A `dynamic`
 lifecycle tool whose plan fires none runs unasked.
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
@@ -6490,6 +6491,120 @@ contents and the first `up`, DNS and authentication rules.
 [,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
 [--health service=command]... [--health-exec 'service=["argv",...]']...
 [--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
+
+### `homelab_service_create`
+
+Add one service to an existing compose project, with its data
+directories, in one call. Ops `service.create` and (with `preflight: true`)
+`service.create_preflight`; mode `dynamic`. Grantable on a rule whose target
+covers the project; never on a node rule. Applies to both
+callers: the admin is asked only for new risky compose content; a grant is
+never asked and is contained to its projects.
+
+**Arguments:** `project` (see `homelab_which`); `node?` (needed only when
+the project exists on more than one node); `service` (the scaffold service
+of `homelab_project_create`, plus `command?` (a string, run by the shell, or
+an argv array), `environment?: {NAME: value}`, `networks?: [name]` (each
+declared in the file or in `networks` below), `restart?` (`no`, `always`, `on-failure`,
+`unless-stopped`, default `unless-stopped`), `depends_on?: [service]`,
+`mounts?: [{source, target, read_only?}]` (a named volume, or an absolute
+or `${PROJECT_BASE_PATH}/...` bind source), `labels?: {k: v}` and
+`temporary?` (labels the service `hlctrl.temporary: "true"`));
+`networks?: [{name, internal?, external?}]` and `volumes?: [{name,
+external?}]` (top-level declarations to add); `data?: [{name, storage?,
+mount, read_only?, props?, files?: [{path, content}]}]`; `start?` (default
+false); `preflight?`; `reason?`; `changelog?`. A `data` entry is
+`<project dir>/<name>`, bound at `mount` as
+`${PROJECT_BASE_PATH}/<name>` in long syntax (the standards refuse a
+relative path); `storage` `dir` (default) is a plain directory, `dataset` a
+child dataset of the project's on ZFS (it inherits the project's
+properties; `props` adds ZFS properties) or a subvolume on btrfs. On a
+directory node, or a ZFS project that is not a dataset's mountpoint, a
+`dataset` entry is a plain directory and `warnings` says so. `files` seeds
+the directory (relative paths, through the validated file write path).
+The limits are `service::DATA_MAX`, `SEED_FILES_MAX` and
+`SEED_BYTES_MAX`.
+
+**Plan.** The project is located and its compose file read as the caller
+resolves it for a write. The service is rendered by the scaffold's
+renderer (image tag policy: `:latest`, or another tag with `pin_reason`; a
+digest is refused; a healthcheck or `no_healthcheck` required; published
+ports on the node's `lan_ip`) and appended to the file textually: comments,
+key order and the other services stay; only block style is edited; the
+result must parse to the original plus exactly the service and the
+declarations asked for. The candidate file is then rendered by the node's
+compose as the caller. `preflight: true` returns the journal with every
+step `not_run` and a `plan_digest` (`sha256:...` over the steps and the
+writes; the same plan gives the same digest), and changes nothing.
+
+**Steps:** `data:<name>` per entry (`zfs.create`, `btrfs.subvolume_create`
+or `dir.create`), `sanoid:<name>` for a dataset entry (a section from the
+node's `sanoid_template`; skipped as `homelab_project_create`'s is),
+`seed:<name>` for its files, `compose` (the gated compose write: project
+lock, `pre-` snapshot, compare-and-swap on what the plan read, the
+standards), `up` (with `start`: `compose up` of the service), `verify` (the
+project renders the service; a started one has a running container). The
+result's `post_state` holds the service, its containers with their state,
+and its data entries with their paths and storage. Each step checks its
+own end state first, so the same call again finishes a run that stopped
+part-way: a service the file already defines exactly as asked is skipped,
+and a data directory that exists as asked, empty or holding only the files
+this call seeds, is skipped.
+
+**Refused before anything runs:** a bad name, path, mount, limit or
+declaration (`invalid_input`); a service with neither `healthcheck` nor
+`no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); another
+definition under the service's name (`lifecycle:service_exists`); a data
+directory holding anything else, or of another kind
+(`lifecycle:data_exists`); a seeded file that exists with other content
+(`lifecycle:file_differs`); a joined network declared nowhere
+(`lifecycle:unknown_network`); a compose file the textual editor does not
+handle (flow style or anchors at the edit point, tabs, several documents:
+`lifecycle:edit_by_hand`). For a **tenant**: what its role may not run
+(`bind_denied`, as for `homelab_compose` `up`), an error finding of the
+compose standards in the file as it would be written (`denied`, rule
+`standards`), and a `dataset` entry kept as a dataset or subvolume that no
+`dataset.create` rule of the grant covers (`forbidden_by_grant`). This
+server's own project: a grant is refused (`self_target`); the admin is asked
+(reason `self_target`).
+
+**Approval:** the admin is asked once, every step listed, only when the
+candidate render holds items no baseline holds that the server's content
+triggers ask about (reason `new_items`, as for `homelab_compose`), or a
+dataset is outside `fs.allow_datasets` (`write_unlisted_dataset`); once
+approved, the items join the project's baseline. Otherwise it runs unasked.
+The admin gets the standards findings the service adds as `warnings`. A
+grant is never asked.
+
+**CLI:** `hlctrl service-create <project> [--node N] (--service
+name=image[,routed][,egress][,probe][,port=N][,publish=H:C]... | --file
+<yaml|json>) [--pin REASON] [--health CMD | --health-exec '["argv",...]' |
+--no-health REASON] [--env NAME=VALUE]... [--network NAME]...
+[--mount SOURCE:TARGET[:ro]]... [--data NAME=MOUNT[,dataset][,ro]]...
+[--temporary] [--start] [--preflight] [--reason R] [--no-changelog]`.
+`--file` holds the tool's `service`, `networks`, `volumes`, `data` and
+`start` (`lifecycle::service::ServiceDef`); the service's flags are refused
+beside it. `-o json` prints the journal.
+
+### `homelab_service_list`
+
+The services of one compose project. Op `service.list`; mode `never`;
+read-only. Grantable on a project rule; a grant reads its own projects.
+
+**Arguments:** `project`; `node?`.
+
+**Result:** `node`, `project`, `project_dir`, `storage` (the project's:
+`dataset`, `subvolume`, `directory`), `render_error` (when the project does
+not render), `services: [{name, state (running, exited, ... or absent
+without a container), containers, image, ports, networks, mounts,
+healthcheck, drift (current, stale, not_created), temporary, data: [{source,
+relative_path, target, read_only, storage, dataset}]}]` (a service's
+`data` are its binds beneath the project directory, each with its storage
+and the dataset mounted there) and `next` (suggested calls, those of tools
+the caller may call).
+
+**CLI:** `hlctrl service-list <project> [--node N]`; `-o json` prints the
+result.
 
 ### `homelab_project_teardown`
 

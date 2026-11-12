@@ -413,6 +413,26 @@ fn denied_hint(rule: &str) -> Option<Hint> {
             "lifecycle",
             "Pick another `to`: a rename never replaces a directory that exists.",
         ),
+        "lifecycle:service_exists" => h(
+            "lifecycle",
+            "Pick another service name; change an existing service with the file tools \
+             (`homelab_file_edit`), never by adding it again.",
+        ),
+        "lifecycle:data_exists" => h(
+            "lifecycle",
+            "Pick another data name: a create never adopts a directory holding files it did \
+             not write; bind an existing one with `mounts`.",
+        ),
+        "lifecycle:unknown_network" => h(
+            "lifecycle",
+            "Declare the network in the call's `networks` (`external: true` for one made \
+             outside the project), or join one the project declares.",
+        ),
+        "lifecycle:edit_by_hand" => h(
+            "lifecycle",
+            "Make the change with `homelab_file_edit`: the tool edits block-style compose \
+             files only (no flow style, anchors, aliases, tabs or several documents).",
+        ),
         "lifecycle:tree_blocked" => h(
             "lifecycle",
             "Remove each entry in `data.blockers` by hand (a symlink, a hard-linked file, a \
@@ -675,6 +695,10 @@ mod tests {
         "lifecycle:healthcheck_required",
         "lifecycle:exists",
         "lifecycle:tree_blocked",
+        "lifecycle:service_exists",
+        "lifecycle:data_exists",
+        "lifecycle:unknown_network",
+        "lifecycle:edit_by_hand",
     ];
 
     /// Every bind rule id the helper emits that has a hint: each

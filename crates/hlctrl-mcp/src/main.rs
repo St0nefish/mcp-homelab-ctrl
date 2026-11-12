@@ -1329,6 +1329,53 @@ struct ProjectCreateParams {
     changelog: bool,
 }
 
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceCreateParams {
+    /// The compose project the service is added to (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service: name, image (`:latest`, or another tag with
+    /// `pin_reason`), `healthcheck` or `no_healthcheck`, and optionally
+    /// command, environment, publish, networks, restart, depends_on,
+    /// mounts, labels, routed/port, egress, probe, temporary.
+    service: hlctrl_core::lifecycle::scaffold::ScaffoldService,
+    /// Networks to declare under the top-level `networks`.
+    #[serde(default)]
+    networks: Vec<hlctrl_core::lifecycle::service::NetworkDef>,
+    /// Named volumes to declare under the top-level `volumes`.
+    #[serde(default)]
+    volumes: Vec<hlctrl_core::lifecycle::service::VolumeDef>,
+    /// The service's data directories, each `<project dir>/<name>` bound at
+    /// `mount`: `storage` `dir` (default) or `dataset` (a child dataset of
+    /// the project's on ZFS, a subvolume on btrfs, a directory elsewhere),
+    /// with optional seeded `files`.
+    #[serde(default)]
+    data: Vec<hlctrl_core::lifecycle::service::DataSpec>,
+    /// `compose up` the service once written (default false).
+    #[serde(default)]
+    start: bool,
+    /// Plan only: return the steps and their `plan_digest`, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceListParams {
+    /// The compose project (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+}
+
 /// A hold the teardown releases, as the preflight listed it.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct ReleaseHoldArg {
@@ -5646,13 +5693,7 @@ impl HomelabServer {
                 })?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5723,13 +5764,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5782,6 +5817,162 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_service_create",
+        description = "Add one service to an existing compose project in one call: its data \
+                       directories (`data`: each `<project dir>/<name>`, `storage` `dir` or \
+                       `dataset`, which is a child dataset of the project's on ZFS inheriting \
+                       its properties, with a sanoid section from the node's template, a \
+                       subvolume on btrfs, and a plain directory on a directory node or a \
+                       project that is no dataset, said in `warnings`; optional seeded `files`, \
+                       validated like file writes), then the service written into the \
+                       project's compose file with a bind for each data entry \
+                       (`${PROJECT_BASE_PATH}/<name>`), the networks and volumes the call \
+                       declares, comments and layout kept, through the compose write path \
+                       (project lock, `pre-` snapshot, compare-and-swap), optionally `start` \
+                       (`compose up` of the service), and a `verify` step that reads the \
+                       project back (`post_state`: rendered, its containers, its data). The \
+                       service is typed as homelab_project_create's scaffold service \
+                       (healthcheck or no_healthcheck required, `:latest` or a commented \
+                       pin, published ports on the node's lan_ip); `temporary: true` labels \
+                       it `hlctrl.temporary`. `preflight: true` returns the plan and its \
+                       `plan_digest`, changing nothing. Refused before anything runs: a name \
+                       the project has (`denied`, rule `lifecycle:service_exists`), a data \
+                       directory holding other files (`lifecycle:data_exists`), a network \
+                       nobody declares (`lifecycle:unknown_network`), a compose file in flow \
+                       style, with anchors or tabs (`lifecycle:edit_by_hand`), and for a \
+                       grant an error finding of the compose standards (an operator is \
+                       warned) or anything its role may not run (`bind_denied`). Asks the \
+                       owner once, listing every step, only when the service adds compose \
+                       items no baseline holds (the content triggers), a dataset outside \
+                       `allow_datasets` or properties beyond a grant's; a plain service runs \
+                       unasked. A grant adds services to its own projects; a dataset data \
+                       entry also needs a rule granting `dataset.create` on it. Returns the \
+                       journal; a failed step is `lifecycle_incomplete`, and re-running the \
+                       call finishes it."
+    )]
+    async fn homelab_service_create(
+        &self,
+        Parameters(p): Parameters<ServiceCreateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service::{self as svc, ServiceCreateReq};
+        const TOOL: &str = "homelab_service_create";
+        let op: &'static str = if p.preflight {
+            "service.create_preflight"
+        } else {
+            "service.create"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, op, &p.project, p.node.as_deref())
+                .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc::plan(
+                &ctx,
+                ServiceCreateReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    networks: p.networks.clone(),
+                    volumes: p.volumes.clone(),
+                    data: p.data.clone(),
+                    start: p.start,
+                },
+            )
+            .await?;
+            for name in plan.new_storage() {
+                self.grant_covers_storage_create(&principal, &m.node, &name)?;
+            }
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            let resolved = plan.project.resolved.clone();
+            let mut journal = svc::run(&ctx, plan).await?;
+            let items = judge.take_asked();
+            if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
+                let approved = approval::content::Approved {
+                    node: resolved.node.clone(),
+                    tool: TOOL,
+                    host: resolved.host.clone(),
+                    user: resolved.user.clone(),
+                    project,
+                    items,
+                };
+                if let Some(rec) = self
+                    .record_approved(Some(approved), p.reason.as_deref())
+                    .await
+                    && let Value::Object(post) = &mut journal.post_state
+                {
+                    post.insert("baseline".into(), rec.baseline);
+                    post.insert("history".into(), rec.history);
+                }
+            }
+            Ok(journal)
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_service_list",
+        description = "The services of one compose project: each with its state (`running`, \
+                       `exited`, ... or `absent` without a container), containers, image, \
+                       ports, networks, mounts, whether it has a healthcheck, `drift` \
+                       (`current`, `stale`, `not_created`), `temporary` (labelled \
+                       `hlctrl.temporary` by homelab_service_create) and `data`: its binds \
+                       beneath the project directory, each with `storage` (`dataset`, \
+                       `subvolume`, `directory`) and the dataset mounted there. A grant reads \
+                       its own projects. Read-only."
+    )]
+    async fn homelab_service_list(
+        &self,
+        Parameters(p): Parameters<ServiceListParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "service.list";
+        let result = async {
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, OP, &p.project, p.node.as_deref())
+                .await?;
+            self.service_list(&principal, &inv, &auth).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_project_teardown",
         description = "Take a compose project off a node whole: compose down, its own \
                        networks removed, its reverse-proxy network taken off traefik (when no \
@@ -5827,13 +6018,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5914,13 +6099,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5974,13 +6153,7 @@ impl HomelabServer {
             let scope = self.drift_scope(&gate, &inv, p.node.as_deref()).await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: "homelab_drift",
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, "homelab_drift", &inv);
             let ctx =
                 self.lifecycle_ctx(&principal, &inv, &compose, &judge, policy.standards(), None);
             drift(
@@ -25678,6 +25851,7 @@ nodes:
                 "homelab_compose_baseline",
                 "homelab_compose_standards",
                 "homelab_dataset_list",
+                "homelab_service_list",
                 "homelab_dataset_for_path",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
@@ -26757,6 +26931,11 @@ nodes:
                 "homelab_project_create" => {
                     json!({"node": "nodeA", "project": "newapp", "reason": "r"})
                 }
+                "homelab_service_create" => json!({
+                    "node": "nodeA", "project": "jellyfin", "reason": "r",
+                    "service": {"name": "x", "image": "nginx", "no_healthcheck": "r"}
+                }),
+                "homelab_service_list" => json!({"node": "nodeA", "project": "jellyfin"}),
                 "homelab_drift" => json!({"node": "nodeA"}),
                 "homelab_describe" => json!({"kind": "project", "project": "jellyfin"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
@@ -26818,6 +26997,8 @@ nodes:
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
+                "homelab_service_create" => server.homelab_service_create(p(args)).await,
+                "homelab_service_list" => server.homelab_service_list(p(args)).await,
                 "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
@@ -31852,6 +32033,7 @@ nodes:
     mod baseline_edge;
     mod explore_edge;
     mod lifecycle_edge;
+    mod service_edge;
 
     mod protocol_pin {
         use super::*;

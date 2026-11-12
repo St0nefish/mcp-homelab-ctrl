@@ -66,6 +66,11 @@ use crate::types::{ServiceMatch, SkippedNode, WhichResult};
 /// `next` calls name too.
 pub const DESCRIBE_TOOL: &str = "homelab_describe";
 
+/// The MCP tools that list a project's services and add one: their one
+/// name, which the `next` calls name too.
+pub const SERVICE_LIST_TOOL: &str = "homelab_service_list";
+pub const SERVICE_CREATE_TOOL: &str = "homelab_service_create";
+
 /// What replaces a value that is, or may be, a secret.
 pub const REDACTED: &str = "<redacted>";
 
@@ -199,6 +204,50 @@ pub struct ProjectDetail {
     pub services: Vec<ServiceSummary>,
     pub networks: Vec<Declared>,
     pub volumes: Vec<Declared>,
+    pub next: Vec<NextCall>,
+}
+
+/// One directory of a project a service binds: a `data` entry as
+/// `homelab_service_create` makes it, or any bind beneath the project
+/// directory.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct DataDir {
+    /// The bind source, absolute.
+    pub source: String,
+    /// The source relative to the project directory (`config`, `data/db`).
+    pub relative_path: String,
+    pub target: String,
+    pub read_only: bool,
+    /// How it is kept: its own dataset, a subvolume, or a directory; `None`
+    /// when it does not exist (yet) or could not be read.
+    pub storage: Option<StorageKind>,
+    /// The dataset mounted at it (`storage: dataset`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dataset: Option<String>,
+}
+
+/// One service of `homelab_service_list`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceRow {
+    #[serde(flatten)]
+    pub summary: ServiceSummary,
+    /// Labelled `hlctrl.temporary: "true"` (`temporary` at create).
+    pub temporary: bool,
+    /// Its binds beneath the project directory.
+    pub data: Vec<DataDir>,
+}
+
+/// The services of one project (`homelab_service_list`,
+/// `hlctrl service-list`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct ServiceList {
+    pub node: String,
+    pub project: String,
+    pub project_dir: Option<String>,
+    pub storage: Option<StorageKind>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub render_error: Option<String>,
+    pub services: Vec<ServiceRow>,
     pub next: Vec<NextCall>,
 }
 
@@ -675,6 +724,123 @@ impl Explore<'_> {
             return Err(not_found(format!("project {project} on {node}")));
         }
         Ok(detail_of(&f))
+    }
+
+    /// The services of project `project` on `node`: each with its state,
+    /// containers, image, drift and healthcheck as [`Self::project_detail`]
+    /// reports them, whether it is marked temporary, and its data
+    /// directories (its binds beneath the project directory, each with how
+    /// it is kept).
+    ///
+    /// # Errors
+    ///
+    /// As [`Self::project_detail`].
+    pub async fn service_list(&self, node: &str, project: &str) -> Result<ServiceList> {
+        let f = self.facts(node, project).await?;
+        if f.dir.is_none() && f.containers.is_empty() {
+            return Err(not_found(format!("project {project} on {node}")));
+        }
+        let detail = detail_of(&f);
+        let services = render_services(&f);
+        let client = self.client(node)?;
+        let policy = client.policy().await?;
+        let role = self.role(&f.project);
+        let filesystem = self.entry(node)?.filesystem;
+        let mut rows = Vec::new();
+        for summary in detail.services {
+            let temporary = services
+                .get(&summary.name)
+                .and_then(|d| d.get("labels"))
+                .is_some_and(|l| match l {
+                    Value::Object(m) => {
+                        m.get(crate::lifecycle::scaffold::TEMPORARY_LABEL)
+                            .and_then(Value::as_str)
+                            == Some("true")
+                    }
+                    Value::Array(a) => a.iter().any(|x| {
+                        x.as_str()
+                            == Some(&format!(
+                                "{}=true",
+                                crate::lifecycle::scaffold::TEMPORARY_LABEL
+                            ))
+                    }),
+                    _ => false,
+                });
+            let mut data = Vec::new();
+            for m in summary.mounts.iter().filter(|m| m.kind == "bind") {
+                let (Some(dir), Some(src)) = (&f.dir, &m.source) else {
+                    continue;
+                };
+                let Some(rel) = relative_to(dir, src).filter(|r| !r.is_empty()) else {
+                    continue;
+                };
+                let (storage, dataset) = match policy.path_ref_str(src) {
+                    Ok(r) => match self.stat(&client, r.clone().into(), role.clone()).await {
+                        Ok(Some(Kind::Dir)) => {
+                            let ds = self
+                                .dataset_of(node, &client, &r, src, role.clone())
+                                .await?;
+                            match (filesystem, ds) {
+                                (Filesystem::Zfs, Some(d)) if d.is_root => {
+                                    (Some(StorageKind::Dataset), Some(d.name))
+                                }
+                                (Filesystem::Btrfs, _) => match client
+                                    .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+                                        path: r.clone(),
+                                        role: role.clone(),
+                                    })
+                                    .await
+                                {
+                                    Ok(Some(_)) => (Some(StorageKind::Subvolume), None),
+                                    Err(e) if is_transport(&e) => return Err(e),
+                                    _ => (Some(StorageKind::Directory), None),
+                                },
+                                _ => (Some(StorageKind::Directory), None),
+                            }
+                        }
+                        Ok(_) => (None, None),
+                        Err(e) if is_transport(&e) => return Err(e),
+                        Err(_) => (None, None),
+                    },
+                    Err(_) => (None, None),
+                };
+                data.push(DataDir {
+                    source: src.clone(),
+                    relative_path: rel,
+                    target: m.target.clone(),
+                    read_only: m.read_only,
+                    storage,
+                    dataset,
+                });
+            }
+            rows.push(ServiceRow {
+                summary,
+                temporary,
+                data,
+            });
+        }
+        let mut next_calls = vec![next(
+            SERVICE_CREATE_TOOL,
+            json!({"project": project, "node": node, "service": {"name": "<name>", "image": "<image>"},
+                   "preflight": true}),
+            "add a service with its data directories in one call (preflight first)",
+        )];
+        if let Some(s) = rows.first() {
+            next_calls.push(next(
+                DESCRIBE_TOOL,
+                json!({"kind": "service", "project": project, "name": s.summary.name, "node": node}),
+                "one service's full definition (each service by its name)",
+            ));
+        }
+        Ok(ServiceList {
+            node: node.to_string(),
+            project: f.project.to_string(),
+            project_dir: f.dir.clone(),
+            storage: f.storage,
+            render_error: f.render_error.clone(),
+            services: rows,
+            next: next_calls,
+        })
     }
 
     /// The detailed part of a `which` whose matches are `matches`: each
@@ -1667,6 +1833,17 @@ fn service_networks(f: &Facts, service: &str) -> Vec<String> {
 /// A bind source as an absolute path: relative ones against the project
 /// directory.
 fn absolute_source(f: &Facts, src: &str) -> String {
+    // A render compose did not interpolate: the standards hold
+    // `${PROJECT_BASE_PATH}` to the project directory.
+    let src = match (&f.dir, src.split_once('/')) {
+        (Some(d), Some((var, rest)))
+            if var == format!("${{{}}}", crate::standards::BASE_PATH_VAR)
+                || var == format!("${}", crate::standards::BASE_PATH_VAR) =>
+        {
+            &format!("{d}/{rest}")
+        }
+        _ => src,
+    };
     if src.starts_with('/') {
         return NormPath::parse(src).map_or_else(|_| src.to_string(), |p| p.to_string());
     }
@@ -2012,6 +2189,17 @@ fn detail_of(f: &Facts) -> ProjectDetail {
             "the snapshots of the project's dataset",
         ));
     }
+    next_calls.push(next(
+        SERVICE_LIST_TOOL,
+        json!({"project": project, "node": node}),
+        "its services with state, drift, the temporary marker and their data directories",
+    ));
+    next_calls.push(next(
+        SERVICE_CREATE_TOOL,
+        json!({"project": project, "node": node, "service": {"name": "<name>", "image": "<image>"},
+               "preflight": true}),
+        "add a service with its data directories in one call (preflight first)",
+    ));
     next_calls.push(next(
         "homelab_compose_remove",
         json!({"service": project, "node": node, "operation": "down"}),
