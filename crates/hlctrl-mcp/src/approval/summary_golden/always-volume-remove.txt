@@ -1,0 +1,11 @@
+Remove docker volume web_old_data on box1
+Why it asks: this tool always asks
+
+Reasons:
+  - every call of this tool asks for approval
+Arguments (as given):
+  node: box1
+  name: web_old_data
+  expect_project: web
+Agent's reason: orphaned by the web rename
+Tool: homelab_docker_volume_remove (docker.volume_remove)

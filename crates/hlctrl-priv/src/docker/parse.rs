@@ -1135,6 +1135,17 @@ impl VolumeInfo {
     }
 }
 
+/// The label compose marks a volume it created with, naming the volume's
+/// key in the compose file.
+pub const COMPOSE_VOLUME_LABEL: &str = "com.docker.compose.volume";
+
+impl VolumeInfo {
+    /// The value of label `key`.
+    pub fn label(&self, key: &str) -> Option<&str> {
+        self.labels.as_ref()?.get(key).map(String::as_str)
+    }
+}
+
 /// Parse `docker volume inspect --format VOLUME_INSPECT_FORMAT`.
 ///
 /// # Errors
@@ -1142,6 +1153,69 @@ impl VolumeInfo {
 /// [`ParseError`].
 pub fn volume_inspect(bytes: &[u8]) -> Result<Vec<VolumeInfo>, ParseError> {
     json_lines("docker volume inspect", bytes)
+}
+
+/// `docker ps -a --no-trunc --format`: each container's names, state and
+/// mounted volume names (docker prints a bind mount's source path in the
+/// same field).
+pub const VOLUME_USERS_FORMAT: &str =
+    r#"{"names":{{json .Names}},"state":{{json .State}},"mounts":{{json .Mounts}}}"#;
+
+/// One container and the mounts docker lists for it.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize)]
+pub struct VolumeUserLine {
+    /// `.Names`, comma-separated as docker prints them.
+    pub names: String,
+    pub state: String,
+    /// `.Mounts`, comma-separated: volume names and bind-mount paths.
+    pub mounts: String,
+}
+
+impl VolumeUserLine {
+    /// The container's first name.
+    pub fn name(&self) -> &str {
+        self.names.split(',').next().unwrap_or_default()
+    }
+
+    pub fn running(&self) -> bool {
+        self.state == "running"
+    }
+
+    /// Whether `volume` is one of the mounts. A bind mount's source is an
+    /// absolute path and a volume name never starts with `/`, so a name
+    /// matches only a volume mount; a path that merely contains a comma
+    /// can at worst make a volume look referenced, never the reverse.
+    pub fn mounts_volume(&self, volume: &str) -> bool {
+        self.mounts.split(',').any(|m| m == volume)
+    }
+}
+
+/// Parse `docker ps --format VOLUME_USERS_FORMAT` output.
+///
+/// # Errors
+///
+/// [`ParseError`].
+pub fn volume_users(bytes: &[u8]) -> Result<Vec<VolumeUserLine>, ParseError> {
+    json_lines("docker ps", bytes)
+}
+
+/// Volume sizes from `docker system df -v --format json`, by volume name,
+/// as docker prints them. Best effort: output of any other shape yields no
+/// sizes, never an error (the size is a convenience, not a decision input).
+pub fn volume_sizes(bytes: &[u8]) -> BTreeMap<String, String> {
+    let Ok(v) = serde_json::from_slice::<serde_json::Value>(bytes) else {
+        return BTreeMap::new();
+    };
+    v.get("Volumes")
+        .and_then(|a| a.as_array())
+        .into_iter()
+        .flatten()
+        .filter_map(|row| {
+            let name = row.get("Name")?.as_str()?;
+            let size = row.get("Size")?.as_str()?;
+            Some((name.to_string(), size.to_string()))
+        })
+        .collect()
 }
 
 /// One container of a compose project, as [`CONFIG_HASH_FORMAT`] renders

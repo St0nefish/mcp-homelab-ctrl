@@ -47,8 +47,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
+| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -147,6 +147,7 @@ and disagree resolve to `required`.
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+    `homelab_docker_volume_remove`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
     `homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove`
     are `always` tools by default (the `*` rows of the write table), and so are the admin tools
@@ -1045,6 +1046,9 @@ and disagree resolve to `required`.
   `/skipped/*/error`; `homelab_status` `/nodes/*/containers/*/name`,
   `/nodes/*/containers/*/image`, `/nodes/*/error`;
   `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
+  `homelab_docker_volumes` `/volumes/*/name`, `/volumes/*/driver`, `/volumes/*/size`,
+  `/volumes/*/project`, `/volumes/*/compose_volume`, `/volumes/*/containers/*/container`;
+  `homelab_docker_volume_remove` `/name`, `/project` and the same fields under `/residual/*`;
   `homelab_dataset_list` `/pools/*/name`, `/pools/*/datasets/*/name`,
   `/pools/*/datasets/*/mountpoint`, `/filesystems/*/label`, `/mount/mount`,
   `/mount/subvolumes/*/path`; `homelab_dataset_destroy_preflight`
@@ -5465,6 +5469,71 @@ volumes or networks.
   [--reason R] [--yes]`; nothing is asked (the images can be pulled again);
   `--yes` is accepted and ignored.
 
+### `homelab_docker_volumes`
+
+Every docker volume on a node (op `docker.volume_ls`), for finding what a
+removed project or service left behind. Read-only, tier: base. **Operator
+only** (admin): the op is ungrantable, so a grant is `forbidden_by_grant`; a
+tenant role is `denied` (`tenant_scope`) by the helper, which reads every
+project's volumes. The containers come from the containers' own mounts
+(`docker ps -a`), so a stopped container counts as a reference.
+
+- **Args:** `node` (required), `orphans_only?` (default false: only volumes
+  no container references), `project?` (only volumes whose
+  `com.docker.compose.project` label is exactly this; a wildcard or a
+  non-project name is `invalid_input`), `include_size?` (default false: also
+  docker's size per volume, which walks every volume and can be slow).
+- **Returns:** `{ "node", "volumes": [{ "name", "driver", "size"?, "project"?,
+  "compose_volume"?, "containers": [{ "container", "running" }],
+  "containers_truncated", "orphan" }], "truncated" }`. `size` is docker's
+  text and is absent when not asked for or not reported; the mountpoint is
+  never shown. `project` and `compose_volume` are the `com.docker.compose.*`
+  labels. `orphan` is true when no container, running or stopped, mounts the
+  volume. The filters apply to the listing; `truncated` says the node has more
+  volumes than the helper's cap.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
+  `unreachable`, `forbidden_by_grant`, `helper`.
+- **CLI.** `hlctrl docker-volumes NODE [--orphans-only] [--project P]
+  [--include-size]`; the table marks stopped containers and orphans.
+
+### `homelab_docker_volume_remove`
+
+Remove one docker volume on a node (`docker volume rm`, op
+`docker.volume_remove`). **IRREVERSIBLE**: the volume's data is gone and no
+snapshot covers it. **Operator only** (admin): the op is ungrantable. `name`
+is a lookup key into the node's own `docker volume ls`, never a pattern: an
+unlisted name is `not_found`, and the helper removes by the name docker
+listed.
+
+- **Args:** `node` (required), `name` (required; a wildcard or a name docker
+  would not accept is `invalid_input`), `expect_project?` (the volume's
+  compose project label must be this, else `conflict`, reason
+  `project_mismatch`), `reason?` (required where the policy table says so).
+- **In use.** A volume that any container mounts, running or stopped, is
+  refused: `conflict`, reason `in_use`, `data.containers` naming them and
+  `data.running` the ones running. There is no force: docker itself keeps a
+  volume while any container references it, and this op never removes a
+  container. Remove the containers first (`homelab_compose_remove` `rm`),
+  then the volume.
+- An `always` tool (§Conventions, *Approval*). Tier: write. Policy key
+  `docker.volume_remove`.
+- **Returns:** `{ "node", "name", "project"?, "exists", "residual": [volume
+  rows as in `homelab_docker_volumes`], "changelog" }`. The post-state is read
+  back after the removal: `exists` is false once the node no longer lists the
+  volume (null when the listing could not be read), `residual` the volumes
+  still labelled with the same project, so a leftover is seen at once.
+- **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `not_found`
+  (the volume, or `no_helper`), `conflict` (`in_use`, `project_mismatch`,
+  `changed`), `unreachable`, `forbidden_by_grant`, `locked`, `helper`.
+- **Helper (all callers).** Under the labelled project's exclusive lock the
+  volume is inspected again before the removal. The helper's own tenant
+  containment (a tenant may remove only a volume labelled with one of its own
+  projects, `denied` `tenant_scope`; an unlabelled volume is the admin's) is
+  not reachable through this tool, which is not grantable.
+- **CLI.** `hlctrl docker-volume-remove NODE NAME [--expect-project P]
+  [--reason R] [--yes]`; nothing is asked (the CLI has no approval gate);
+  `--yes` is accepted and ignored.
+
 ### `homelab_helper_update`
 
 Update a node's `hlctrl-priv` helper to a release (`helper.update`, `docs/decisions/node-privileged-helper.md`
@@ -5966,7 +6035,7 @@ lock.
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
-`docker-df`, `docker-image-prune`, `docker-exec`, `compose-run`,
+`docker-df`, `docker-image-prune`, `docker-volumes`, `docker-volume-remove`, `docker-exec`, `compose-run`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`dataset-destroy`,
 `dataset-rollback`, `snapshot-destroy`) need the target retyped, or `--yes`;
@@ -6441,7 +6510,7 @@ grant's changes are always recorded*).
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
+  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -7594,6 +7663,8 @@ registered tool has no entry or an entry names no tool.
 | `homelab_snapshot_destroy` | `snapshot.destroy`, `snapshot.release` | dataset | yes |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
+| `homelab_docker_volumes` | `docker.volume_ls` | node | no (operator only) |
+| `homelab_docker_volume_remove` | `docker.volume_remove` | node | no (operator only) |
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |

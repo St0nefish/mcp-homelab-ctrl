@@ -98,6 +98,10 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "project.teardown_preflight",
     "project.rename",
     "project.rename_preflight",
+    // Docker volumes are the operator's: the helper lists them to the admin
+    // alone, and a removal destroys data no snapshot covers.
+    "docker.volume_ls",
+    "docker.volume_remove",
     // The baseline is the ceiling a grant works up to; only the admin moves it.
     "compose.baseline_set",
     "compose.baseline_add",
@@ -5222,6 +5226,7 @@ mod patch_tests {
             .collect();
         assert_eq!(listed, grantable);
         assert!(!listed.contains(&"dir.remove_tree"));
+        assert!(!listed.contains(&"docker.volume_ls") && !listed.contains(&"docker.volume_remove"));
         assert!(!listed.contains(&"secret.set") && !listed.contains(&"grant.create"));
         for o in ops {
             let op = o["op"].as_str().unwrap();

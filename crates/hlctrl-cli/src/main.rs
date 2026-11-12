@@ -2215,6 +2215,93 @@ fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[se
     }
 }
 
+/// The `docker-volumes` table: one row per volume, its project, the
+/// containers that mount it (a stopped one marked `(stopped)`) and whether it
+/// is an orphan.
+fn format_docker_volumes(out: &mut String, v: &serde_json::Value, rows: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    if rows.is_empty() {
+        let _ = writeln!(out, "{node}: (no volumes)");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{node}\n  {:<32} {:<16} {:<8} {:<9} CONTAINERS",
+        "NAME", "PROJECT", "SIZE", "STATE"
+    );
+    for r in rows {
+        let users: Vec<String> = r
+            .get("containers")
+            .and_then(|c| c.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| {
+                let name = str_field(c, "container");
+                if c.get("running").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    name.to_string()
+                } else {
+                    format!("{name} (stopped)")
+                }
+            })
+            .collect();
+        let state = if r.get("orphan").and_then(|o| o.as_bool()).unwrap_or(false) {
+            "orphan"
+        } else {
+            "in use"
+        };
+        let opt = |key: &str| {
+            r.get(key)
+                .and_then(|p| p.as_str())
+                .filter(|p| !p.is_empty())
+                .unwrap_or("-")
+        };
+        let _ = writeln!(
+            out,
+            "  {:<32} {:<16} {:<8} {state:<9} {}",
+            str_field(r, "name"),
+            opt("project"),
+            opt("size"),
+            if users.is_empty() {
+                "-".to_string()
+            } else {
+                users.join(", ")
+            }
+        );
+    }
+    if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+        out.push_str("  (more volumes exist than were listed)\n");
+    }
+}
+
+/// The `docker-volume-remove` report: what was removed, whether it is gone,
+/// and the volumes its project still has.
+fn format_docker_volume_removal(
+    out: &mut String,
+    v: &serde_json::Value,
+    name: &str,
+    residual: &[serde_json::Value],
+) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    let project = v
+        .get("project")
+        .and_then(|p| p.as_str())
+        .map(|p| format!(" (project {p})"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "removed volume {name}{project} on {node}");
+    match v.get("exists").and_then(|e| e.as_bool()) {
+        Some(false) => out.push_str("  gone: the node no longer lists it\n"),
+        Some(true) => out.push_str("  WARNING: the node still lists it\n"),
+        None => out.push_str("  (the node's volume list could not be read back)\n"),
+    }
+    if !residual.is_empty() {
+        let names: Vec<&str> = residual.iter().map(|r| str_field(r, "name")).collect();
+        let _ = writeln!(out, "  still in the project: {}", names.join(", "));
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2240,6 +2327,26 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("changed").and_then(|c| c.as_bool()),
     ) {
         format_baseline_change(&mut out, v, changes);
+        return out;
+    }
+
+    // A docker volume listing (`hlctrl docker-volumes`): `volumes` rows that
+    // carry `orphan`, checked ahead of the storage report below, which is
+    // keyed `volumes` too.
+    if let Some(rows) = v.get("volumes").and_then(|n| n.as_array())
+        && rows.iter().any(|r| r.get("orphan").is_some())
+    {
+        format_docker_volumes(&mut out, v, rows);
+        return out;
+    }
+
+    // A docker volume removal (`hlctrl docker-volume-remove`): `residual`
+    // beside the removed `name`.
+    if let (Some(name), Some(residual)) = (
+        v.get("name").and_then(|n| n.as_str()),
+        v.get("residual").and_then(|r| r.as_array()),
+    ) {
+        format_docker_volume_removal(&mut out, v, name, residual);
         return out;
     }
 
@@ -4834,6 +4941,30 @@ mod tests {
         let r = render_failure(&f);
         assert!(!r.chars().any(|c| c.is_control() && c != '\n'), "{r:?}");
         assert!(r.contains("\\u{1b}]0;pwned"), "{r:?}");
+    }
+
+    /// A docker volume listing is not a storage report although both are
+    /// keyed `volumes`; node-sourced names are escaped.
+    #[test]
+    fn docker_volume_tables_render_and_escape() {
+        let v = serde_json::json!({"node": "box4", "truncated": false, "volumes": [
+            {"name": "web_data", "project": "web", "orphan": false,
+             "containers": [{"container": "web-1", "running": true},
+                            {"container": "old\u{1b}[31m", "running": false}]},
+            {"name": "web_old", "orphan": true, "containers": []},
+        ]});
+        let t = format_table_value(&v);
+        assert!(t.contains("web_data") && t.contains("in use"), "{t}");
+        assert!(t.contains("web_old") && t.contains("orphan"), "{t}");
+        assert!(t.contains("(stopped)"), "{t}");
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'), "{t:?}");
+        let gone = serde_json::json!({"node": "box4", "name": "web_old", "project": "web",
+            "exists": false, "residual": [{"name": "web_data"}]});
+        let t = format_table_value(&gone);
+        assert!(t.contains("removed volume web_old (project web)"), "{t}");
+        assert!(t.contains("gone") && t.contains("web_data"), "{t}");
+        let empty = serde_json::json!({"node": "box4", "volumes": []});
+        assert!(format_table_value(&empty).contains("(no volumes found)"));
     }
 
     #[test]

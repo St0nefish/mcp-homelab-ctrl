@@ -52,6 +52,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
@@ -1292,6 +1293,53 @@ pub enum RuntimeCmd {
         /// Remove every unused image older than this many hours (1 to 8760).
         #[arg(long)]
         unused_older_than_hours: Option<u32>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// List the docker volumes on a node (read-only): driver, compose
+    /// project and volume labels, the containers that mount each (stopped
+    /// ones too) and whether it is an orphan.
+    ///
+    /// The MCP tool `homelab_docker_volumes`, with the same JSON answer.
+    /// Admin only (the operator's tool; a grant cannot call it).
+    #[command(name = "docker-volumes")]
+    DockerVolumes {
+        /// The inventory node to ask.
+        node: String,
+        /// Only volumes no container references.
+        #[arg(long)]
+        orphans_only: bool,
+        /// Only volumes labelled with this compose project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Also show each volume's size (slow with large volumes).
+        #[arg(long)]
+        include_size: bool,
+    },
+
+    /// Remove one docker volume on a node. IRREVERSIBLE: its data is gone.
+    ///
+    /// The MCP tool `homelab_docker_volume_remove`, with the same refusals.
+    /// `name` is a lookup key into the node's own volume list. A volume any
+    /// container mounts, running or stopped, is refused (`in_use`); remove
+    /// those containers first. `--expect-project` refuses the removal when
+    /// the volume's compose project label differs. `--reason` is recorded in
+    /// the changelog.
+    #[command(name = "docker-volume-remove")]
+    DockerVolumeRemove {
+        /// The inventory node the volume is on.
+        node: String,
+        /// The volume's name, as `docker-volumes` lists it.
+        name: String,
+        /// Refuse unless the volume is labelled with this compose project.
+        #[arg(long)]
+        expect_project: Option<String>,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -3033,6 +3081,63 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             Ok(body)
         }
 
+        RuntimeCmd::DockerVolumes {
+            node,
+            orphans_only,
+            project,
+            include_size,
+        } => {
+            let filter = node_ops::VolumeFilter::new(orphans_only, project.as_deref())?;
+            let out = node_ops::docker_volume_ls(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &node,
+                CallerRole::Admin,
+                include_size,
+                &filter,
+            )
+            .await?;
+            Ok(with_node(&node, &out))
+        }
+
+        RuntimeCmd::DockerVolumeRemove {
+            node,
+            name,
+            expect_project,
+            reason,
+            yes: _,
+        } => {
+            let out = node_ops::docker_volume_remove(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &node,
+                CallerRole::Admin,
+                &name,
+                expect_project.as_deref(),
+            )
+            .await?;
+            let subject = match &out.project {
+                Some(project) => format!("volume {} (project {project})", out.name),
+                None => format!("volume {}", out.name),
+            };
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "docker",
+                        op: "volume.remove",
+                        node: &node,
+                        subject: &subject,
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+
         RuntimeCmd::DockerExec {
             service,
             node,
@@ -3746,6 +3851,25 @@ mod tests {
     #[test]
     fn every_command_parses() {
         for args in [
+            &["docker-volumes", "box4"][..],
+            &[
+                "docker-volumes",
+                "box4",
+                "--orphans-only",
+                "--project",
+                "web",
+                "--include-size",
+            ],
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--expect-project",
+                "web",
+                "--reason",
+                "orphaned",
+                "-y",
+            ],
             &[
                 "file-edit",
                 "myapp",
@@ -5239,6 +5363,109 @@ mod tests {
             .await
             .unwrap_err();
         assert!(matches!(hl(&e), HlError::UnknownNode { .. }), "{e:?}");
+    }
+
+    fn volume(
+        name: &str,
+        project: Option<&str>,
+        containers: &[(&str, bool)],
+    ) -> hlctrl_priv::proto::docker_ops::VolumeDetail {
+        use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+        VolumeDetail {
+            name: name.into(),
+            driver: "local".into(),
+            project: project.map(str::to_string),
+            containers: containers
+                .iter()
+                .map(|(c, r)| VolumeUser {
+                    container: (*c).into(),
+                    running: *r,
+                })
+                .collect(),
+            orphan: containers.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// `docker-volumes` and `docker-volume-remove` answer as the MCP tools
+    /// do: the same filters, the same refusals, the post-state, and no
+    /// confirmation.
+    #[tokio::test]
+    async fn docker_volume_commands_share_the_tools_rules() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+            volume("api_old", Some("api"), &[]),
+        ]);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volumes",
+                "box4",
+                "--orphans-only",
+                "--project",
+                "web",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["volumes"].as_array().unwrap().len(), 1);
+        assert_eq!(out["volumes"][0]["name"], "web_old");
+        let e = run_cmd(
+            &h,
+            &["docker-volumes", "box4", "--project", "we*"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_data"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Helper { .. }), "{e:?}");
+        for bad in ["web_*", "-x", "a/b"] {
+            let e = run_cmd(
+                &h,
+                &["docker-volume-remove", "box4", "--", bad],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{bad}: {e:?}"
+            );
+        }
+        assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), 1);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--expect-project",
+                "web",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["name"], "web_old");
+        assert_eq!(out["exists"], false);
+        assert_eq!(out["residual"][0]["name"], "web_data");
+        assert_eq!(
+            h.calls_of(Method::DockerVolumeRemove)[1].params["role"],
+            "admin"
+        );
     }
 
     // ---- files, against a canned helper ---------------------------------------------

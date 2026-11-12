@@ -143,9 +143,10 @@
 //!   `snapshot.destroy` and `snapshot.release` — `homelab_snapshot_destroy`
 //!   without and with `release_hold`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
+//!   `docker.volume_remove` — `homelab_docker_volume_remove`;
 //!   `helper.update` — `homelab_helper_update`; `sanoid.set` and `sanoid.remove` —
 //!   `homelab_sanoid_set` and `homelab_sanoid_remove`. None has a project.
-//!   (The read tools `docker.image_ls`, `docker.df`, `helper.status`, `lock.status` and `sanoid.get`, and
+//!   (The read tools `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status`, `lock.status` and `sanoid.get`, and
 //!   the container reads `logs.read` and `container.inspect`, and the host
 //!   journal read `logs.host_read`, are untracked and fall back to the global
 //!   default.)

@@ -671,6 +671,7 @@ Gated only by base server auth (§6.1). No approval prompt.
   owner, group, mode and value length; for an env file the key names and each
   value's length. Never content, a hash or a fingerprint.
 - `homelab_docker_usage` — a node's docker images or docker disk usage.
+- `homelab_docker_volumes` — a node's docker volumes with their compose labels, referencing containers and `orphan` (operator only).
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
 - `homelab_changelog_list` — list the changelog, or show one entry.
@@ -764,6 +765,7 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   quotas, rollback, diff, share and sanoid are ZFS-only
   (`docs/decisions/filesystem-capabilities.md`).
 - `homelab_docker_image_prune` — images only.
+- `homelab_docker_volume_remove` — one volume no container mounts; irreversible (operator only).
 - `homelab_helper_update` — update a node's helper to a release (§2.3, *Helper updates*); the
   signed binary is verified on the node, the previous one kept as `.prev`.
 - `homelab_docker_exec` — an argv array (never a shell string) run inside one
@@ -1182,7 +1184,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
 
 - `always` asks on every call: `homelab_compose_remove`, `homelab_secret_set`,
   `homelab_dataset_destroy`, `homelab_dataset_rollback`,
-  `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+  `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_volume_remove`,
   `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
   `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
   `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`

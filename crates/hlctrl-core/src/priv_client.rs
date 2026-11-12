@@ -1608,6 +1608,49 @@ impl PrivClient {
         )
         .await
     }
+
+    /// `docker.volume_ls`: every volume of the node with its compose labels,
+    /// the containers that mount it and whether none does. With
+    /// `include_size`, also each size docker reports.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call); `denied` (`tenant_scope`) for a tenant.
+    pub async fn docker_volume_ls(
+        &self,
+        include_size: bool,
+        role: &Role,
+    ) -> Result<proto::docker_ops::VolumeLsResult, HlError> {
+        self.call::<proto::docker_ops::DockerVolumeLs>(&proto::docker_ops::VolumeLsParams {
+            include_size,
+            role: role.clone(),
+        })
+        .await
+    }
+
+    /// `docker.volume_remove`: remove volume `name` once no container,
+    /// running or stopped, mounts it; with `expect_project`, only when its
+    /// compose project label names that project. A tenant only a volume one
+    /// of its projects labels. Irreversible.
+    ///
+    /// # Errors
+    ///
+    /// As [`call`](Self::call): `not_found`; `denied` (`tenant_scope`);
+    /// `conflict` (reason `in_use` with `containers` and `running`,
+    /// `project_mismatch`, `changed`); `locked`.
+    pub async fn docker_volume_remove(
+        &self,
+        name: &proto::role::VolumeName,
+        expect_project: Option<&ProjectName>,
+        role: &Role,
+    ) -> Result<proto::docker_ops::VolumeRemoveResult, HlError> {
+        self.call::<proto::docker_ops::DockerVolumeRemove>(&proto::docker_ops::VolumeRemoveParams {
+            name: name.clone(),
+            expect_project: expect_project.cloned(),
+            role: role.clone(),
+        })
+        .await
+    }
 }
 
 // ---------------------------------------------------------------------------

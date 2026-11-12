@@ -1406,6 +1406,112 @@ pub struct VolumeRow {
     pub driver: String,
 }
 
+/// `docker.volume_ls`: every volume of the node (`docker volume ls`, the
+/// helper's own list, inspected) with the compose labels it carries, the
+/// containers that reference it (running or stopped, from the containers'
+/// own mounts) and whether none does. A read; the admin's: a tenant is
+/// `denied` (`tenant_scope`), as for `docker.networks`.
+pub struct DockerVolumeLs;
+
+impl Op for DockerVolumeLs {
+    const METHOD: Method = Method::DockerVolumeLs;
+    type Params = VolumeLsParams;
+    type Result = VolumeLsResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumeLsParams {
+    /// Also report each volume's size, as `docker system df -v` prints it.
+    /// That walks every volume's data and can be slow on a large node.
+    #[serde(default)]
+    pub include_size: bool,
+    /// Who the request is made for.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeLsResult {
+    /// At most [`VOLUMES_MAX`], in `docker volume ls` order.
+    pub volumes: Vec<VolumeDetail>,
+    /// More volumes exist than were reported.
+    pub truncated: bool,
+}
+
+/// One volume of `docker.volume_ls`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeDetail {
+    pub name: String,
+    pub driver: String,
+    /// The size as docker prints it (`1.2GB`); absent when not asked for or
+    /// docker did not report one. Never the mountpoint.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub size: Option<String>,
+    /// The `com.docker.compose.project` label.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// The `com.docker.compose.volume` label: the volume's key in the
+    /// compose file.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compose_volume: Option<String>,
+    /// Every container that mounts the volume, running or not, at most
+    /// [`VOLUME_USERS_MAX`].
+    pub containers: Vec<VolumeUser>,
+    /// More containers reference the volume than were reported.
+    pub containers_truncated: bool,
+    /// No container references the volume.
+    pub orphan: bool,
+}
+
+/// The most referencing containers `docker.volume_ls` reports per volume.
+pub const VOLUME_USERS_MAX: usize = 100;
+
+/// A container that mounts a volume.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeUser {
+    /// The container's name.
+    pub container: String,
+    pub running: bool,
+}
+
+/// `docker.volume_remove`: remove one volume docker lists, by the name the
+/// helper resolved, once no container references it. Irreversible.
+pub struct DockerVolumeRemove;
+
+impl Op for DockerVolumeRemove {
+    const METHOD: Method = Method::DockerVolumeRemove;
+    type Params = VolumeRemoveParams;
+    type Result = VolumeRemoveResult;
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct VolumeRemoveParams {
+    /// A lookup key into `docker volume ls`.
+    pub name: super::role::VolumeName,
+    /// When given, the volume's `com.docker.compose.project` label must
+    /// name this project (`conflict`, reason `project_mismatch`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub expect_project: Option<ProjectName>,
+    /// Who the request is made for. A tenant removes only a volume labelled
+    /// with one of its own projects.
+    pub role: Role,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct VolumeRemoveResult {
+    pub name: String,
+    /// The volume's compose project label, when it had one.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+}
+
 /// A container label `docker.container_labels` may read: a closed set, so
 /// no other label (and no value a label might carry for an app) is
 /// representable.

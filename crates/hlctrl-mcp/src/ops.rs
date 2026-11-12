@@ -604,6 +604,16 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Node,
         true,
     ),
+    // Docker volumes: the node-wide listing and a removal. Operator only
+    // (ungrantable ops): the helper serves the listing to the admin alone, and
+    // a volume is removed on the operator's say-so.
+    entry("homelab_docker_volumes", &["docker.volume_ls"], Node, false),
+    entry(
+        "homelab_docker_volume_remove",
+        &["docker.volume_remove"],
+        Node,
+        false,
+    ),
     // The node helper's own binary: its version and update state (read), and
     // the update itself.
     entry("homelab_helper_status", &["helper.status"], Node, true),

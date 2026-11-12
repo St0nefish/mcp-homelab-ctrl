@@ -3405,6 +3405,50 @@ impl HomelabServer {
         .await
     }
 
+    /// `docker.volume_ls` on the authorized node. The operator's: the op is
+    /// ungrantable, so the helper is asked as the admin.
+    pub(crate) async fn docker_volume_ls_on(
+        &self,
+        auth: &Authorized<Node>,
+        include_size: bool,
+        filter: &node_ops::VolumeFilter,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::VolumeLsResult, HlError> {
+        auth.require("docker.volume_ls")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_ls(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            include_size,
+            filter,
+        )
+        .await
+    }
+
+    /// `docker.volume_remove` on the authorized node. The operator's: the
+    /// op is ungrantable, so the helper is asked as the admin.
+    pub(crate) async fn docker_volume_remove_on(
+        &self,
+        auth: &Authorized<Node>,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<node_ops::VolumeRemoval, HlError> {
+        auth.require("docker.volume_remove")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_remove(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            name,
+            expect_project,
+        )
+        .await
+    }
+
     /// `helper.update` on the authorized node, waiting (up to `opts`) for a
     /// started update to finish. Holds no lock while it waits.
     pub(crate) async fn helper_update_on(

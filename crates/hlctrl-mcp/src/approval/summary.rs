@@ -654,6 +654,10 @@ fn headline(req: &ApprovalRequest) -> String {
             g("version").map(|v| format!(" to {v}")).unwrap_or_default()
         )),
         "homelab_docker_image_prune" => at("Prune unused images".to_string()),
+        "homelab_docker_volume_remove" => at(format!(
+            "Remove docker volume {}",
+            g("name").unwrap_or_else(|| "?".to_string())
+        )),
         "homelab_compose_remove" | "homelab_compose" => at(format!(
             "Compose {} {}",
             verb(),

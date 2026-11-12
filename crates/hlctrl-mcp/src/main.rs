@@ -2047,6 +2047,38 @@ struct DockerImagePruneParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerVolumesParams {
+    /// The inventory node to ask.
+    node: String,
+    /// Only volumes no container references (running or stopped).
+    #[serde(default)]
+    orphans_only: bool,
+    /// Only volumes labelled with this compose project
+    /// (`com.docker.compose.project`).
+    #[serde(default)]
+    project: Option<String>,
+    /// Also report each volume's size as docker prints it. Slow on a node
+    /// with large volumes.
+    #[serde(default)]
+    include_size: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerVolumeRemoveParams {
+    /// The inventory node the volume is on.
+    node: String,
+    /// The volume's name, exactly as `homelab_docker_volumes` lists it.
+    name: String,
+    /// When given, the volume's compose project label must name this
+    /// project, else the removal is refused (`project_mismatch`).
+    #[serde(default)]
+    expect_project: Option<String>,
+    /// Why — recorded in the changelog; the server may require it.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HelperUpdateParams {
     /// The inventory node whose helper to update.
     node: String,
@@ -4913,6 +4945,72 @@ impl HomelabServer {
             };
             let changelog = self
                 .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
+                .await;
+            Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_volumes",
+        description = "Every docker volume on a node (op docker.volume_ls, operator only): name, \
+                       driver, the compose project and volume labels, the containers that mount \
+                       it (name and running, stopped ones included) and `orphan` (no container \
+                       references it). Use it to find volumes left behind by a removed project \
+                       or service. Filter with orphans_only and project; include_size adds \
+                       docker's size per volume (slow on large volumes). Read-only; `truncated` \
+                       says the node has more volumes than were listed."
+    )]
+    async fn homelab_docker_volumes(
+        &self,
+        Parameters(p): Parameters<DockerVolumesParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_ls";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let filter = node_ops::VolumeFilter::new(p.orphans_only, p.project.as_deref())?;
+            let out = self
+                .docker_volume_ls_on(&auth, p.include_size, &filter)
+                .await?;
+            Ok(node_body(&p.node, &out, None))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_volume_remove",
+        description = "Remove one docker volume on a node (`docker volume rm`; op \
+                       docker.volume_remove, operator only). IRREVERSIBLE: the volume's data is \
+                       gone, so snapshot or copy anything that matters first. `name` is a \
+                       lookup key into the node's own volume list (homelab_docker_volumes), \
+                       never a pattern. A volume that any container mounts, running or \
+                       stopped, is refused (`conflict`, reason `in_use`, naming the containers \
+                       and which run): remove those containers first (homelab_compose_remove). \
+                       expect_project guards against a name that moved to another project. \
+                       Returns the post-state: `exists` (false after a removal) and `residual`, \
+                       the volumes still labelled with the same project. Needs approval and a \
+                       reason."
+    )]
+    async fn homelab_docker_volume_remove(
+        &self,
+        Parameters(p): Parameters<DockerVolumeRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_remove";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let out = self
+                .docker_volume_remove_on(&auth, &p.name, p.expect_project.as_deref())
+                .await?;
+            let subject = match &out.project {
+                Some(project) => format!("volume {} (project {project})", out.name),
+                None => format!("volume {}", out.name),
+            };
+            let changelog = self
+                .log_change("docker", "volume.remove", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
         }
@@ -8832,6 +8930,8 @@ mod tests {
             "docker_df",
             "docker_image_ls",
             "docker_image_prune",
+            "docker_volume_ls",
+            "docker_volume_remove",
             "helper_update",
             "helper_status",
             "docker_exec",
@@ -15087,6 +15187,7 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
+            "homelab_docker_volume_remove",
             "homelab_helper_update",
             "homelab_dataset_set",
             "homelab_dataset_share",
@@ -17858,6 +17959,204 @@ nodes:
                 .homelab_docker_image_prune(Parameters(params(None)))
                 .await;
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+        }
+
+        fn volume(
+            name: &str,
+            project: Option<&str>,
+            containers: &[(&str, bool)],
+        ) -> hlctrl_priv::proto::docker_ops::VolumeDetail {
+            use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+            VolumeDetail {
+                name: name.into(),
+                driver: "local".into(),
+                project: project.map(str::to_string),
+                containers: containers
+                    .iter()
+                    .map(|(c, r)| VolumeUser {
+                        container: (*c).into(),
+                        running: *r,
+                    })
+                    .collect(),
+                orphan: containers.is_empty(),
+                ..Default::default()
+            }
+        }
+
+        fn volume_helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.with_volume_store(vec![
+                volume("web_data", Some("web"), &[("web-1", true)]),
+                volume("web_old", Some("web"), &[]),
+                volume("web_stopped", Some("web"), &[("web-old-1", false)]),
+                volume("api_old", Some("api"), &[]),
+            ]);
+            h
+        }
+
+        fn volumes_params(orphans_only: bool, project: Option<&str>) -> DockerVolumesParams {
+            DockerVolumesParams {
+                node: "box4".into(),
+                orphans_only,
+                project: project.map(str::to_string),
+                include_size: false,
+            }
+        }
+
+        fn volume_remove_params(name: &str, expect: Option<&str>) -> DockerVolumeRemoveParams {
+            DockerVolumeRemoveParams {
+                node: "box4".into(),
+                name: name.into(),
+                expect_project: expect.map(str::to_string),
+                reason: Some("orphaned".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn docker_volumes_lists_filters_and_validates() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(false, None)))
+                .await;
+            assert_eq!(out.0["node"], "box4", "{:?}", out.0);
+            assert_eq!(out.0["volumes"].as_array().unwrap().len(), 4);
+            assert_eq!(out.0["volumes"][0]["orphan"], false);
+            assert_eq!(out.0["volumes"][0]["containers"][0]["container"], "web-1");
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(true, Some("web"))))
+                .await;
+            let names: Vec<&str> = out.0["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["web_old"]);
+            // The filters are applied here; the helper is asked for the
+            // admin's whole listing.
+            let calls = h.calls_of(Method::DockerVolumeLs);
+            assert_eq!(calls[1].params["role"], "admin");
+
+            for project in ["we*", "-x"] {
+                let Json(out) = server
+                    .homelab_docker_volumes(Parameters(volumes_params(false, Some(project))))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{project}: {:?}", out.0);
+            }
+            let mut p = volumes_params(false, None);
+            p.node = "nope".into();
+            let Json(out) = server.homelab_docker_volumes(Parameters(p)).await;
+            assert_eq!(out.0["error"], "unknown_node", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 2);
+        }
+
+        #[tokio::test]
+        async fn docker_volume_remove_reports_the_post_state() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                )))
+                .await;
+            assert_eq!(out.0["name"], "web_old", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert_eq!(out.0["project"], "web");
+            assert_eq!(out.0["node"], "box4");
+            let residual: Vec<&str> = out.0["residual"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(residual, ["web_data", "web_stopped"]);
+            assert!(out.0.get("changelog").is_some(), "{:?}", out.0);
+            let calls = h.calls_of(Method::DockerVolumeRemove);
+            assert_eq!(calls[0].params["name"], "web_old");
+            assert_eq!(calls[0].params["expect_project"], "web");
+            assert_eq!(calls[0].params["role"], "admin");
+            assert!(calls[0].params.get("force").is_none());
+        }
+
+        #[tokio::test]
+        async fn docker_volume_remove_refuses_in_use_and_bad_input_without_removing() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            for name in ["web_data", "web_stopped"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None)))
+                    .await;
+                assert_eq!(out.0["error"], "helper", "{name}: {:?}", out.0);
+                assert_eq!(out.0["kind"], "conflict");
+                assert_eq!(out.0["data"]["reason"], "in_use");
+            }
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "api_old",
+                    Some("web"),
+                )))
+                .await;
+            assert_eq!(out.0["data"]["reason"], "project_mismatch", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None)))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            let sent = h.calls_of(Method::DockerVolumeRemove).len();
+            for bad in ["web_*", "-x", "", "a/b"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), sent);
+            // The volumes are all still listed.
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(false, None)))
+                .await;
+            assert_eq!(out.0["volumes"].as_array().unwrap().len(), 4);
+        }
+
+        /// The volume tools are the operator's: a grant, whatever else it
+        /// holds on the node, is `forbidden_by_grant` and the helper is never
+        /// asked.
+        #[tokio::test]
+        async fn a_grant_cannot_list_or_remove_volumes() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let now = chrono::Utc::now();
+            let g = Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(json!({"allow": [{"ops": ["docker.image_prune"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }));
+            let Json(out) = principal::scope(
+                g.clone(),
+                server.homelab_docker_volumes(Parameters(volumes_params(false, None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_ls");
+            let Json(out) = principal::scope(
+                g,
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_remove");
+            assert!(h.calls_of(Method::DockerVolumeLs).is_empty());
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
         }
 
         fn update_result(

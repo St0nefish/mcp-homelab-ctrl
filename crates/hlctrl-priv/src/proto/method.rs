@@ -124,6 +124,8 @@ methods! {
     DockerVolumes => "docker.volumes",
     DockerContainerLabels => "docker.container_labels",
     DockerNetworkRemove => "docker.network_remove",
+    DockerVolumeLs => "docker.volume_ls",
+    DockerVolumeRemove => "docker.volume_remove",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -195,6 +197,7 @@ impl Method {
             | Method::DockerImageLs
             | Method::DockerDf
             | Method::DockerNetworks
+            | Method::DockerVolumeLs
             | Method::DockerVolumes
             | Method::DockerContainerLabels
             | Method::ComposeDiscover
@@ -244,6 +247,7 @@ impl Method {
             | Method::DockerExec
             | Method::DockerImagePrune
             | Method::DockerNetworkRemove
+            | Method::DockerVolumeRemove
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
@@ -319,9 +323,11 @@ impl Method {
             | Method::DockerLogs
             | Method::DockerExec
             | Method::DockerNetworks
+            | Method::DockerVolumeLs
             | Method::DockerVolumes
             | Method::DockerContainerLabels
             | Method::DockerNetworkRemove
+            | Method::DockerVolumeRemove
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild

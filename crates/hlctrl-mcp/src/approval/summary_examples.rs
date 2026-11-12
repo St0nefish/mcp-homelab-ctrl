@@ -136,6 +136,14 @@ pub fn examples(after: bool) -> Vec<(&'static str, ApprovalRequest)> {
             ),
         ),
         (
+            "always-volume-remove",
+            always(
+                "homelab_docker_volume_remove",
+                json!({"node": "box1", "name": "web_old_data", "expect_project": "web",
+                       "reason": "orphaned by the web rename"}),
+            ),
+        ),
+        (
             "always-sanoid-set",
             always(
                 "homelab_sanoid_set",

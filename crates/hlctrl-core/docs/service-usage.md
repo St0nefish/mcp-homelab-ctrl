@@ -50,7 +50,7 @@ server's `shared` set (`server.yaml`); the owner changes both.
 - In an operator (admin) session the server may ask the user to approve a call before it
   runs. By default it asks on every call of an `always` tool (compose `down`, `rm` and
   `rmi`, file remove, secret set, dataset set, share, destroy and rollback, snapshot
-  destroy, sanoid changes, image prune, helper update, compose baseline changes, project
+  destroy, sanoid changes, image prune, volume remove, helper update, compose baseline changes, project
   rename and teardown, grant create, update, extend and
   revoke), and on the other tools only when a trigger fires: a compose change that adds
   something new outside the project (**compose-operations**), an exec or one-shot into a
@@ -717,6 +717,18 @@ name, judged here.
   approvable: tell the user, who does it over ssh or with `hlctrl compose` from a
   workstation. Without the server's self variables this guard does not apply.
 - For why something is down, look before changing anything.
+- Orphaned volumes (**admin only**; a grant token has neither tool). `homelab_docker_volumes`
+  (`hlctrl docker-volumes`) lists a node's docker volumes with their compose project and
+  volume labels, the containers that mount each (stopped ones count) and `orphan`: filter
+  with `orphans_only` and `project`. `homelab_docker_volume_remove` (`hlctrl
+  docker-volume-remove`) removes one by the name the listing shows, with `expect_project`
+  guarding against a name that now belongs elsewhere. It is irreversible (the data is gone;
+  no snapshot covers a docker volume) and always asks the user. A volume that any container
+  mounts, running or stopped, is refused (`conflict`, reason `in_use`, naming the
+  containers): there is no force. Remove those containers first (`homelab_compose_remove`
+  `rm`), then the volume. The answer reads the node back: `exists` and the project's
+  remaining `residual` volumes. Check that data you still need is not in the volume before
+  asking.
 
 ### The baseline
 

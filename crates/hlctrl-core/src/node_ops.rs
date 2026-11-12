@@ -16,11 +16,13 @@ use hlctrl_priv::proto::docker_ops::{
     ComposeOneshot, ContainerRef, DfResult, DockerDf, DockerExec, DockerImageLs, DockerImagePrune,
     EXEC_ARGV_MAX, ExecArg, ExecOutputMax, ExecParams, ExecTimeoutSecs, ExecUser, ExecWorkdir,
     ImagePruneParams, ImagePruneResult, ImageRow, OneshotParams, PruneHours, PruneMode,
+    VolumeDetail, VolumeLsResult,
 };
 use hlctrl_priv::proto::ops::{
     HelperVersion, LockHolder, LockKind, LockRef, LockStatus, LockStatusParams, NoParams, Platform,
     UpdateState,
 };
+use hlctrl_priv::proto::role::VolumeName;
 use hlctrl_priv::proto::types::{LockName, ProjectName, ServiceName};
 use hlctrl_priv::proto::zfs_ops::Dataset;
 use serde::Serialize;
@@ -229,6 +231,154 @@ pub async fn docker_image_prune(
     node_client(runner, inv, user, node)?
         .call::<DockerImagePrune>(&ImagePruneParams { mode })
         .await
+}
+
+/// Which volumes [`docker_volume_ls`] keeps.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct VolumeFilter {
+    /// Only volumes no container references.
+    pub orphans_only: bool,
+    /// Only volumes whose `com.docker.compose.project` label is exactly
+    /// this.
+    pub project: Option<String>,
+}
+
+impl VolumeFilter {
+    /// The filter for the caller's raw values.
+    ///
+    /// # Errors
+    ///
+    /// [`HlError::InvalidInput`] for a project that is not a project name
+    /// (a wildcard is refused, never expanded).
+    pub fn new(orphans_only: bool, project: Option<&str>) -> Result<Self> {
+        let project = match project {
+            Some(p) => {
+                reject_wildcard("project", p)?;
+                Some(
+                    ProjectName::parse(p)
+                        .map_err(|e| HlError::InvalidInput {
+                            message: e.to_string(),
+                        })?
+                        .as_str()
+                        .to_string(),
+                )
+            }
+            None => None,
+        };
+        Ok(Self {
+            orphans_only,
+            project,
+        })
+    }
+
+    fn keeps(&self, v: &VolumeDetail) -> bool {
+        (!self.orphans_only || v.orphan)
+            && self
+                .project
+                .as_deref()
+                .is_none_or(|p| v.project.as_deref() == Some(p))
+    }
+}
+
+/// The volumes of a node (`docker.volume_ls`), narrowed by `filter`. The
+/// helper's `truncated` is kept as it is.
+///
+/// # Errors
+///
+/// As [`docker_image_ls`]; `denied` (`tenant_scope`) for a tenant.
+pub async fn docker_volume_ls(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    include_size: bool,
+    filter: &VolumeFilter,
+) -> Result<VolumeLsResult> {
+    let mut out = node_client(runner, inv, user, node)?
+        .docker_volume_ls(include_size, &caller.role_outside_projects())
+        .await?;
+    out.volumes.retain(|v| filter.keeps(v));
+    Ok(out)
+}
+
+/// A volume removed ([`docker_volume_remove`]) and what the node holds
+/// afterwards.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct VolumeRemoval {
+    pub name: String,
+    /// The volume's compose project label, when it had one.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub project: Option<String>,
+    /// Whether a volume of that name is listed after the removal; `None`
+    /// when the listing could not be read.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub exists: Option<bool>,
+    /// The volumes still labelled with the removed volume's project, for
+    /// finding what else it left; empty for a volume with no project.
+    pub residual: Vec<VolumeDetail>,
+}
+
+/// Remove volume `name` on a node (`docker.volume_remove`), then read the
+/// node's volumes back for the post-state. IRREVERSIBLE: the volume's data
+/// is gone. A volume any container mounts, running or stopped, is
+/// `conflict` (reason `in_use`); `name` is only a lookup key into the
+/// helper's own `docker volume ls`.
+///
+/// # Errors
+///
+/// [`HlError::InvalidInput`] for a name or project that is not valid or
+/// holds a wildcard; as [`docker_image_ls`] otherwise. A failed read-back
+/// is not an error: `exists` is `None`.
+pub async fn docker_volume_remove(
+    runner: &dyn SshRunner,
+    inv: &Inventory,
+    user: &str,
+    node: &str,
+    caller: CallerRole,
+    name: &str,
+    expect_project: Option<&str>,
+) -> Result<VolumeRemoval> {
+    reject_wildcard("volume", name)?;
+    let wanted = VolumeName::parse(name).map_err(|e| HlError::InvalidInput {
+        message: e.to_string(),
+    })?;
+    let expect = match expect_project {
+        Some(p) => {
+            reject_wildcard("project", p)?;
+            Some(ProjectName::parse(p).map_err(|e| HlError::InvalidInput {
+                message: e.to_string(),
+            })?)
+        }
+        None => None,
+    };
+    let client = node_client(runner, inv, user, node)?;
+    // The project a tenant's role is confined to is the one it expects.
+    let role = caller.role_for(expect.as_ref());
+    let removed = client
+        .docker_volume_remove(&wanted, expect.as_ref(), &role)
+        .await?;
+    // The read-back is the admin's listing; a tenant gets none.
+    let (exists, residual) = match caller {
+        CallerRole::Admin => match client.docker_volume_ls(false, &Role::Admin).await {
+            Ok(after) => (
+                Some(after.volumes.iter().any(|v| v.name == removed.name)),
+                after
+                    .volumes
+                    .into_iter()
+                    .filter(|v| removed.project.is_some() && v.project == removed.project)
+                    .collect(),
+            ),
+            Err(_) => (None, Vec::new()),
+        },
+        CallerRole::Tenant(_) => (None, Vec::new()),
+    };
+    Ok(VolumeRemoval {
+        name: removed.name,
+        project: removed.project,
+        exists,
+        residual,
+    })
 }
 
 /// What [`docker_exec`] runs in the container: every value already the
@@ -816,6 +966,151 @@ mod tests {
             created_at: "2026-01-01 00:00:00 +0000 UTC".into(),
             size: "190MB".into(),
         }
+    }
+
+    fn volume(
+        name: &str,
+        project: Option<&str>,
+        containers: &[(&str, bool)],
+    ) -> hlctrl_priv::proto::docker_ops::VolumeDetail {
+        use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+        VolumeDetail {
+            name: name.into(),
+            driver: "local".into(),
+            project: project.map(str::to_string),
+            containers: containers
+                .iter()
+                .map(|(c, r)| VolumeUser {
+                    container: (*c).into(),
+                    running: *r,
+                })
+                .collect(),
+            orphan: containers.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    #[tokio::test]
+    async fn volume_ls_filters_orphans_and_project_and_is_the_admins() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+            volume("api_old", Some("api"), &[]),
+        ]);
+        let ls = |orphans, project: Option<&'static str>, caller| {
+            let h = &h;
+            async move {
+                let f = VolumeFilter::new(orphans, project)?;
+                docker_volume_ls(h, &inv(), "hlctrl", "box4", caller, true, &f).await
+            }
+        };
+        let all = ls(false, None, CallerRole::Admin).await.unwrap();
+        assert_eq!(all.volumes.len(), 3);
+        assert_eq!(
+            h.calls_of(Method::DockerVolumeLs)[0].params["include_size"],
+            true
+        );
+        let orphans = ls(true, None, CallerRole::Admin).await.unwrap();
+        let names: Vec<&str> = orphans.volumes.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(names, ["web_old", "api_old"]);
+        let web = ls(true, Some("web"), CallerRole::Admin).await.unwrap();
+        assert_eq!(web.volumes.len(), 1);
+        for bad in ["we*", "", "-x"] {
+            assert!(
+                matches!(
+                    VolumeFilter::new(false, Some(bad)),
+                    Err(HlError::InvalidInput { .. })
+                ),
+                "{bad}"
+            );
+        }
+        let e = ls(false, None, CallerRole::Tenant(Default::default()))
+            .await
+            .unwrap_err();
+        assert!(matches!(e, HlError::Denied { .. }), "{e:?}");
+    }
+
+    #[tokio::test]
+    async fn volume_remove_reads_back_the_post_state_and_keeps_refusals_typed() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+            volume("web_other", Some("web"), &[]),
+            volume("loose", None, &[]),
+        ]);
+        let rm = |name: &'static str, expect: Option<&'static str>| {
+            let h = &h;
+            async move {
+                docker_volume_remove(h, &inv(), "hlctrl", "box4", CallerRole::Admin, name, expect)
+                    .await
+            }
+        };
+        let done = rm("web_old", Some("web")).await.unwrap();
+        assert_eq!(done.exists, Some(false));
+        assert_eq!(done.project.as_deref(), Some("web"));
+        let left: Vec<&str> = done.residual.iter().map(|v| v.name.as_str()).collect();
+        assert_eq!(left, ["web_data", "web_other"]);
+        assert_eq!(rm("loose", None).await.unwrap().residual.len(), 0);
+
+        let e = rm("web_data", None).await.unwrap_err();
+        match e {
+            HlError::Helper { error, .. } => {
+                assert_eq!(error.kind, ErrorKind::Conflict);
+                assert_eq!(error.data["reason"], "in_use");
+            }
+            e => panic!("{e:?}"),
+        }
+        assert!(matches!(
+            rm("gone", None).await.unwrap_err(),
+            HlError::NotFound { .. }
+        ));
+        let calls = h.calls_of(Method::DockerVolumeRemove);
+        assert_eq!(calls[0].params["name"], "web_old");
+        assert_eq!(calls[0].params["expect_project"], "web");
+        assert_eq!(calls[0].params["role"], "admin");
+        // Bad input is refused before anything is sent.
+        let before = h.calls().len();
+        for bad in ["web_*", "-x", "", "a/b"] {
+            assert!(
+                matches!(rm(bad, None).await, Err(HlError::InvalidInput { .. })),
+                "{bad}"
+            );
+        }
+        assert!(matches!(
+            rm("loose", Some("w*")).await,
+            Err(HlError::InvalidInput { .. })
+        ));
+        assert_eq!(h.calls().len(), before);
+    }
+
+    #[tokio::test]
+    async fn a_tenant_removes_only_its_projects_volume_and_gets_no_listing() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_old", Some("web"), &[]),
+            volume("api_old", Some("api"), &[]),
+        ]);
+        let tenant = || CallerRole::Tenant(Default::default());
+        let rm = |name, expect| {
+            let h = &h;
+            async move {
+                docker_volume_remove(h, &inv(), "hlctrl", "box4", tenant(), name, expect).await
+            }
+        };
+        assert!(matches!(
+            rm("api_old", Some("web")).await.unwrap_err(),
+            HlError::Helper { .. }
+        ));
+        assert!(matches!(
+            rm("api_old", None).await.unwrap_err(),
+            HlError::Denied { .. }
+        ));
+        let done = rm("web_old", Some("web")).await.unwrap();
+        assert_eq!(done.exists, None);
+        assert!(done.residual.is_empty());
+        assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 0);
     }
 
     #[tokio::test]

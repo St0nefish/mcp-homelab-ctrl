@@ -67,7 +67,7 @@ const SCRIPT: &str = r#"#!/bin/sh
 T='@T@'
 { printf 'DIR=%s\n' "$(pwd -P)"; for a in "$@"; do printf 'A %s\n' "$a"; done; printf 'END\n'; } >> "$T/argv.log"
 case "$1" in
-ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
+ps) case "$*" in *traefik_enable*) cat "$T/fx/labels_ps.out" ;; *\"mounts\"*) cat "$T/fx/volume_ps.out" ;; *config-hash*) cat "$T/fx/hash_ps.out" ;; *) cat "$T/fx/ps.out" ;; esac ;;
 inspect)
   case "$*" in
   *'{"pid":'*) cat "$T/fx/pids.out" ;;
@@ -94,9 +94,9 @@ image)
   prune) printf 'Deleted Images:\ndeleted: sha256:ab\n\nTotal reclaimed space: 1GB\n' ;;
   ls) cat "$T/fx/image_ls.out" ;;
   esac ;;
-system) cat "$T/fx/df.out" ;;
+system) case "$*" in *" -v "*) cat "$T/fx/df_v.out" ;; *) cat "$T/fx/df.out" ;; esac ;;
 rm) if [ -e "$T/fx/rm.fail" ]; then echo boom >&2; exit 1; fi ;;
-volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; esac ;;
+volume) case "$2" in ls) cat "$T/fx/volume_ls.out" ;; inspect) cat "$T/fx/volume_inspect.out" ;; rm) if [ -e "$T/fx/volume_rm.fail" ]; then echo "Error response from daemon: remove x: volume is in use - [abc]" >&2; exit 1; fi ;; esac ;;
 network) case "$2" in
   ls) cat "$T/fx/network_ls.out" ;;
   inspect) case "$*" in *'"containers":'*) cat "$T/fx/networks.out" ;; *) cat "$T/fx/network_inspect.out" ;; esac ;;
@@ -7242,6 +7242,221 @@ fn network_remove_reports_endpoints_docker_found() {
     removable_fixture(&fx, "");
     std::fs::write(fx.path("fx/network_rm.fail"), "").unwrap();
     let r = fx.call("docker.network_remove", json!({"name": "net-free"}));
+    assert_eq!(err_kind(&r), "conflict");
+    assert_eq!(r["error"]["data"]["reason"], "in_use");
+}
+
+// ---------------------------------------------------------------------------
+// docker.volume_ls / docker.volume_remove
+// ---------------------------------------------------------------------------
+
+/// Volumes: `web_data` (project web, mounted by a running container, with a
+/// bind mount beside it), `web_old` (project web, mounted by a stopped
+/// container only), `web_free` (project web, unreferenced) and `loose` (no
+/// labels, unreferenced). A bind mount of a path named like a volume does
+/// not count as a reference.
+fn volume_fixture(fx: &Fx) {
+    std::fs::write(
+        fx.path("fx/volume_ls.out"),
+        "\"web_data\"\n\"web_old\"\n\"web_free\"\n\"loose\"\n",
+    )
+    .unwrap();
+    let vol = |n: &str, labels: &str| {
+        format!(r#"{{"name":"{n}","driver":"local","options":null,"labels":{labels}}}"#) + "\n"
+    };
+    std::fs::write(
+        fx.path("fx/volume_inspect.out"),
+        vol(
+            "web_data",
+            r#"{"com.docker.compose.project":"web","com.docker.compose.volume":"data"}"#,
+        ) + &vol("web_old", r#"{"com.docker.compose.project":"web"}"#)
+            + &vol("web_free", r#"{"com.docker.compose.project":"web"}"#)
+            + &vol("loose", "null"),
+    )
+    .unwrap();
+    std::fs::write(
+        fx.path("fx/volume_ps.out"),
+        concat!(
+            r#"{"names":"web-1","state":"running","mounts":"web_data,/srv/loose"}"#,
+            "\n",
+            r#"{"names":"web-old-1","state":"exited","mounts":"web_old"}"#,
+            "\n"
+        ),
+    )
+    .unwrap();
+}
+
+#[test]
+fn volume_ls_reports_labels_users_and_orphans() {
+    let Some(fx) = Fx::new() else { return };
+    volume_fixture(&fx);
+    let r = fx.call("docker.volume_ls", json!({}));
+    let v = &ok(&r)["volumes"];
+    assert_eq!(v.as_array().unwrap().len(), 4, "{r}");
+    assert_eq!(v[0]["name"], "web_data");
+    assert_eq!(v[0]["project"], "web");
+    assert_eq!(v[0]["compose_volume"], "data");
+    assert_eq!(
+        v[0]["containers"],
+        json!([{"container": "web-1", "running": true}])
+    );
+    assert_eq!(v[0]["orphan"], false);
+    assert_eq!(
+        v[1]["containers"],
+        json!([{"container": "web-old-1", "running": false}])
+    );
+    assert_eq!(v[1]["orphan"], false, "a stopped container still holds it");
+    assert_eq!(v[2]["orphan"], true);
+    assert_eq!(v[3]["orphan"], true, "a bind path is not a volume mount");
+    assert!(v[3].get("project").is_none());
+    assert!(v[0].get("size").is_none());
+    // Read-only, argv from static fragments after the closed set of flags.
+    let argvs: Vec<Vec<String>> = fx.runs().into_iter().map(|r| r.argv).collect();
+    assert_eq!(argvs[0][..2], ["volume", "ls"]);
+    assert_eq!(argvs[1][..2], ["volume", "inspect"]);
+    assert_eq!(argvs[2][..3], ["ps", "-a", "--no-trunc"]);
+    assert_eq!(argvs.len(), 3, "no size without include_size");
+    assert!(
+        argvs
+            .iter()
+            .all(|a| a.get(1).map(String::as_str) != Some("rm"))
+    );
+}
+
+#[test]
+fn volume_ls_sizes_are_best_effort_and_the_admins() {
+    let Some(fx) = Fx::new() else { return };
+    volume_fixture(&fx);
+    std::fs::write(
+        fx.path("fx/df_v.out"),
+        r#"{"Volumes":[{"Name":"web_data","Size":"1.5GB"}]}"#,
+    )
+    .unwrap();
+    let r = fx.call("docker.volume_ls", json!({"include_size": true}));
+    assert_eq!(ok(&r)["volumes"][0]["size"], "1.5GB", "{r}");
+    assert!(ok(&r)["volumes"][1].get("size").is_none());
+    assert!(
+        fx.runs()
+            .iter()
+            .any(|r| r.argv == ["system", "df", "-v", "--format", "json"])
+    );
+    // A size docker does not report in this shape is no error.
+    std::fs::write(fx.path("fx/df_v.out"), "not json\n").unwrap();
+    let r = fx.call("docker.volume_ls", json!({"include_size": true}));
+    assert!(ok(&r)["volumes"][0].get("size").is_none(), "{r}");
+
+    let r = fx.call_as("docker.volume_ls", json!({}), &tenant(&["web"], false));
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+}
+
+#[test]
+fn volume_remove_removes_an_orphan_by_the_listed_name() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    volume_fixture(&fx);
+    let r = fx.call(
+        "docker.volume_remove",
+        json!({"name": "web_free", "expect_project": "web"}),
+    );
+    assert_eq!(ok(&r), &json!({"name": "web_free", "project": "web"}));
+    let rm = rm_runs(&fx);
+    assert_eq!(rm.len(), 1);
+    assert_eq!(rm[0].argv, ["volume", "rm", "--", "web_free"]);
+    // An unlabelled volume is the admin's to remove.
+    let r = fx.call("docker.volume_remove", json!({"name": "loose"}));
+    assert_eq!(ok(&r), &json!({"name": "loose"}));
+}
+
+#[test]
+fn volume_remove_refuses_a_referenced_volume_running_or_stopped() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    volume_fixture(&fx);
+    let r = fx.call("docker.volume_remove", json!({"name": "web_data"}));
+    assert_eq!(err_kind(&r), "conflict");
+    assert_eq!(r["error"]["data"]["reason"], "in_use");
+    assert_eq!(r["error"]["data"]["containers"], json!(["web-1"]));
+    assert_eq!(r["error"]["data"]["running"], json!(["web-1"]));
+    let r = fx.call("docker.volume_remove", json!({"name": "web_old"}));
+    assert_eq!(r["error"]["data"]["reason"], "in_use");
+    assert_eq!(r["error"]["data"]["running"], json!([]));
+    // No force flag exists.
+    let r = fx.call(
+        "docker.volume_remove",
+        json!({"name": "web_data", "force": true}),
+    );
+    assert_eq!(err_kind(&r), "schema");
+    assert!(rm_runs(&fx).is_empty(), "nothing was removed");
+}
+
+#[test]
+fn volume_remove_checks_names_and_projects() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    volume_fixture(&fx);
+    let r = fx.call("docker.volume_remove", json!({"name": "gone"}));
+    assert_eq!(err_kind(&r), "not_found");
+    for bad in ["web_*", "-x", "", "a/b"] {
+        let r = fx.call("docker.volume_remove", json!({"name": bad}));
+        assert_eq!(err_kind(&r), "schema", "{bad}");
+    }
+    for (name, expect) in [("web_free", "other"), ("loose", "web")] {
+        let r = fx.call(
+            "docker.volume_remove",
+            json!({"name": name, "expect_project": expect}),
+        );
+        assert_eq!(err_kind(&r), "conflict", "{name}");
+        assert_eq!(r["error"]["data"]["reason"], "project_mismatch", "{name}");
+    }
+    assert!(rm_runs(&fx).is_empty());
+}
+
+#[test]
+fn volume_remove_scopes_a_tenant_to_its_projects_volumes() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    volume_fixture(&fx);
+    for name in ["web_free", "loose"] {
+        let r = fx.call_as(
+            "docker.volume_remove",
+            json!({"name": name}),
+            &tenant(&["other"], false),
+        );
+        assert_eq!(r["error"]["data"]["rule"], "tenant_scope", "{name}");
+    }
+    // An unlabelled volume belongs to no project a tenant holds.
+    let r = fx.call_as(
+        "docker.volume_remove",
+        json!({"name": "loose"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(r["error"]["data"]["rule"], "tenant_scope");
+    assert!(rm_runs(&fx).is_empty());
+    let r = fx.call_as(
+        "docker.volume_remove",
+        json!({"name": "web_free"}),
+        &tenant(&["web"], false),
+    );
+    assert_eq!(ok(&r)["name"], "web_free");
+}
+
+#[test]
+fn volume_remove_reports_a_reference_docker_found() {
+    let Some(fx) = Fx::new() else { return };
+    if !fx.locks_ok {
+        return;
+    }
+    volume_fixture(&fx);
+    std::fs::write(fx.path("fx/volume_rm.fail"), "").unwrap();
+    let r = fx.call("docker.volume_remove", json!({"name": "web_free"}));
     assert_eq!(err_kind(&r), "conflict");
     assert_eq!(r["error"]["data"]["reason"], "in_use");
 }

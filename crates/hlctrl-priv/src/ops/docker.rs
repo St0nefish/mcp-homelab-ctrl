@@ -32,6 +32,10 @@ use crate::proto::docker_ops::{
     DockerNetworks, DockerVolumes, LABEL_ROWS_MAX, NETWORK_MEMBERS_MAX, NETWORKS_MAX,
     NetworksResult, VOLUMES_MAX, VolumeRow, VolumesParams, VolumesResult, WellKnownLabel,
 };
+use crate::proto::docker_ops::{
+    DockerVolumeLs, DockerVolumeRemove, VOLUME_USERS_MAX, VolumeDetail, VolumeLsParams,
+    VolumeLsResult, VolumeRemoveParams, VolumeRemoveResult, VolumeUser,
+};
 use crate::proto::error::{ErrorKind, HelperError};
 use crate::proto::frame::limits;
 use crate::proto::ops::LockMode;
@@ -77,6 +81,12 @@ pub fn register(d: &mut Dispatcher, rt: &Arc<Runtime>) {
     let r = rt.clone();
     d.register::<DockerNetworkRemove, _>(move |ctx, p| {
         network_remove(&r, ctx, &Caller::of(&p.role), &p)
+    });
+    let r = rt.clone();
+    d.register::<DockerVolumeLs, _>(move |_ctx, p| volume_ls(&r, &Caller::of(&p.role), &p));
+    let r = rt.clone();
+    d.register::<DockerVolumeRemove, _>(move |ctx, p| {
+        volume_remove(&r, ctx, &Caller::of(&p.role), &p)
     });
 }
 
@@ -823,4 +833,161 @@ fn in_use(name: &str, row: &NetworkRow) -> HelperError {
     .with("reason", "in_use")
     .with("target", name)
     .with("containers", containers)
+}
+
+// ---------------------------------------------------------------------------
+// docker.volume_ls / docker.volume_remove
+// ---------------------------------------------------------------------------
+
+/// `docker.volume_ls`: the first [`VOLUMES_MAX`] volumes of `docker volume
+/// ls`, inspected, each with the containers whose mounts name it.
+fn volume_ls(
+    rt: &Runtime,
+    caller: &Caller,
+    p: &VolumeLsParams,
+) -> Result<VolumeLsResult, HelperError> {
+    require_admin(caller, "docker.volume_ls")?;
+    let names = docker::volume_names(&rt.programs)?;
+    let truncated = names.len() > VOLUMES_MAX;
+    let names: Vec<&docker::args::VolumeName> = names.iter().take(VOLUMES_MAX).collect();
+    let infos = docker::volume_inspect(&rt.programs, &names)?;
+    let users = docker::volume_users(&rt.programs)?;
+    let sizes = if p.include_size {
+        docker::volume_sizes(&rt.programs)
+    } else {
+        Default::default()
+    };
+    let volumes = infos
+        .into_iter()
+        .map(|v| {
+            let all = volume_user_rows(&users, &v.name);
+            let orphan = all.is_empty();
+            let containers_truncated = all.len() > VOLUME_USERS_MAX;
+            VolumeDetail {
+                size: sizes.get(&v.name).cloned(),
+                project: v.compose_project().map(str::to_string),
+                compose_volume: v.label(parse::COMPOSE_VOLUME_LABEL).map(str::to_string),
+                containers: all.into_iter().take(VOLUME_USERS_MAX).collect(),
+                containers_truncated,
+                orphan,
+                name: v.name,
+                driver: v.driver,
+            }
+        })
+        .collect();
+    Ok(VolumeLsResult { volumes, truncated })
+}
+
+/// The containers of `users` that mount volume `name`.
+fn volume_user_rows(users: &[parse::VolumeUserLine], name: &str) -> Vec<VolumeUser> {
+    users
+        .iter()
+        .filter(|u| u.mounts_volume(name))
+        .map(|u| VolumeUser {
+            container: u.name().to_string(),
+            running: u.running(),
+        })
+        .collect()
+}
+
+/// `conflict` (reason `in_use`) naming the containers that mount `name`
+/// and, apart, the ones running.
+fn volume_in_use(name: &str, users: &[VolumeUser]) -> HelperError {
+    let containers: Vec<&str> = users.iter().map(|u| u.container.as_str()).collect();
+    let running: Vec<&str> = users
+        .iter()
+        .filter(|u| u.running)
+        .map(|u| u.container.as_str())
+        .collect();
+    HelperError::new(
+        ErrorKind::Conflict,
+        format!(
+            "volume {name} is referenced by containers ({}); remove those containers first \
+             (docker keeps a volume as long as any container, stopped or running, mounts it)",
+            containers.join(", ")
+        ),
+    )
+    .with("reason", "in_use")
+    .with("target", name)
+    .with("containers", containers)
+    .with("running", running)
+}
+
+/// `docker.volume_remove`: `p.name` is resolved against `docker volume
+/// ls`; a tenant reaches only a volume its own project labels. Under the
+/// labelled project's EX lock the volume is inspected again and removed,
+/// by the name docker listed, only when no container (running or stopped)
+/// mounts it. There is no force: docker itself keeps a volume that any
+/// container references, and this op never removes a container.
+fn volume_remove(
+    rt: &Runtime,
+    ctx: &CallContext<'_>,
+    caller: &Caller,
+    p: &VolumeRemoveParams,
+) -> Result<VolumeRemoveResult, HelperError> {
+    let wanted = p.name.as_str();
+    let not_found = || {
+        HelperError::new(
+            ErrorKind::NotFound,
+            format!("volume {wanted:?} does not exist"),
+        )
+        .with("target", wanted)
+    };
+    let name = docker::volume_names(&rt.programs)?
+        .into_iter()
+        .find(|n| n.as_str() == wanted)
+        .ok_or_else(not_found)?;
+    let inspect = || -> Result<docker::VolumeInfo, HelperError> {
+        docker::volume_inspect(&rt.programs, &[&name])?
+            .into_iter()
+            .find(|v| v.name == wanted)
+            .ok_or_else(not_found)
+    };
+    let info = inspect()?;
+    let project = info.compose_project().map(str::to_string);
+    if let Some(expect) = &p.expect_project
+        && project.as_deref() != Some(expect.as_str())
+    {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!(
+                "volume {wanted} belongs to compose project {}, not {expect}",
+                project.as_deref().unwrap_or("(none)")
+            ),
+        )
+        .with("reason", "project_mismatch")
+        .with("target", wanted));
+    }
+    caller.require_container_project(project.as_deref(), wanted)?;
+    let keys = match project.as_deref().map(LockName::parse) {
+        Some(Ok(lock)) => KeySet::project(&lock, LockMode::Ex),
+        // A label that names no lockable project: only the admin reaches
+        // here (a tenant was refused above).
+        _ => KeySet::new(),
+    };
+    let _scope = rt.locker.scope(ctx, &keys)?;
+    if inspect()?.compose_project() != project.as_deref() {
+        return Err(HelperError::new(
+            ErrorKind::Conflict,
+            format!("volume {wanted} changed while it was being removed"),
+        )
+        .with("reason", "changed")
+        .with("target", wanted));
+    }
+    let users = volume_user_rows(&docker::volume_users(&rt.programs)?, wanted);
+    if !users.is_empty() {
+        return Err(volume_in_use(wanted, &users));
+    }
+    let out = docker::volume_rm(&rt.programs, &name)?;
+    if !out.status().success() {
+        if out.stderr().text.contains("in use") {
+            let users = volume_user_rows(&docker::volume_users(&rt.programs)?, wanted);
+            return Err(volume_in_use(wanted, &users));
+        }
+        out.success().map_err(HelperError::from)?;
+    }
+    Ok(VolumeRemoveResult {
+        name: info.name,
+        project,
+    })
 }

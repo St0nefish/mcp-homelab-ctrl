@@ -510,6 +510,11 @@ to stderr and exits 69. The helper's peer check (`SO_PEERCRED`) then admits only
   from `docker network ls`, run as root like the other docker calls, under the labelled
   project's lock; nothing beyond that privilege. Docker's own networks and any network with
   a container attached are refused.
+- `docker.volume_ls` runs `docker volume ls`, `docker volume inspect`, `docker ps -a` (the
+  containers' mounts) and, when asked for sizes, `docker system df -v`; `docker.volume_remove`
+  is `docker volume rm -- <name>` of a volume the helper resolved from `docker volume ls`,
+  under the labelled project's lock. Both are root's docker, nothing beyond that privilege.
+  A volume any container mounts is refused, and the listing is the admin's.
 - `secret.copy` reads, as root, one secret in a project's `secrets/` directory (a whole
   file, or one env file whose one key it reads) and writes its value to a secret of
   another project (or the same one) on the node; `secret.generate` draws its value from
