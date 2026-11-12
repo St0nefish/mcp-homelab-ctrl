@@ -80,5 +80,7 @@ run_as_root() {
   grep -Eq 'test result: ok\. [1-9][0-9]* passed' "$out" || die "no root-only test ran for: $*"
 }
 run_as_root --lib -- an_ancestor_owned_by_another_uid_is_refused
-run_as_root --test fs_ops -- --ignored
+# `remove_tree_refuses_a_nested_mount` mounts filesystems, which the CI container may not
+# do (no CAP_SYS_ADMIN); run it by hand with sudo where mounting is allowed.
+run_as_root --test fs_ops -- --ignored --skip remove_tree_refuses_a_nested_mount
 run_as_root --test server -- --ignored

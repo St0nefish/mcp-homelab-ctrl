@@ -1167,7 +1167,7 @@ fn remove_tree_past_the_entry_bound_removes_nothing() {
 /// A mount inside the tree (another filesystem, a dataset, a subvolume, a
 /// bind) is refused: the removal never crosses into it.
 #[test]
-#[ignore = "needs root"]
+#[ignore = "needs root and the right to mount (CAP_SYS_ADMIN); .gitea/scripts/cargo-test.sh skips it, run it with sudo"]
 fn remove_tree_refuses_a_nested_mount() {
     let Some(fx) = Fx::new_as_root() else { return };
     mkdir(&fx.path("data/t"), 0o755);
