@@ -427,6 +427,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: RenameReq) -> Result<RenamePlan> 
         unlisted_datasets: Vec::new(),
         props: Vec::new(),
         self_target: None,
+        new_items: Vec::new(),
+        project_dir: None,
+        service: None,
     };
     Ok(RenamePlan {
         req,

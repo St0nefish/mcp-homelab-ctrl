@@ -7,7 +7,7 @@
 //! role is then allowed is decided per op.
 
 use crate::proto::error::HelperError;
-use crate::proto::role::{AllowanceFields, ProjectSet, Role, TenantRole};
+use crate::proto::role::{AllowanceFields, Role, TenantRole};
 use crate::proto::types::{ProjectName, ServiceName};
 
 use super::denied;
@@ -33,14 +33,6 @@ impl Caller {
             Role::Admin => Caller::Admin,
             Role::Tenant(t) => Caller::Tenant(t.clone()),
         }
-    }
-
-    /// The caller of an op whose params carry no role (`btrfs.usage`,
-    /// `zfs.diff`, ...): served as the strictest caller there is, a tenant
-    /// confined to no project with nothing allowed, so a path check made for
-    /// it relaxes nothing.
-    pub fn unasserted() -> Self {
-        Caller::of(&Role::tenant(ProjectSet::none()))
     }
 
     pub fn kind(&self) -> CallerKind {
@@ -120,6 +112,7 @@ impl Caller {
 mod tests {
     use super::*;
     use crate::proto::ErrorKind;
+    use crate::proto::role::ProjectSet;
 
     fn p(s: &str) -> ProjectName {
         ProjectName::parse(s).unwrap()

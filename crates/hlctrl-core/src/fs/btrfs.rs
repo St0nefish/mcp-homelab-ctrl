@@ -126,9 +126,16 @@ impl BtrfsExtras for BtrfsManager {
         let Some(mount) = self.path_ref(&client, &mount_norm, &context).await? else {
             return Ok(None);
         };
-        skip_denied(client.call::<BtrfsUsage>(&BtrfsUsageParams { mount }).await)
-            .map(|usage| usage.map(Into::into))
-            .map_err(|e| FsError::btrfs_call(context, e))
+        skip_denied(
+            client
+                .call::<BtrfsUsage>(&BtrfsUsageParams {
+                    mount,
+                    role: self.role(),
+                })
+                .await,
+        )
+        .map(|usage| usage.map(Into::into))
+        .map_err(|e| FsError::btrfs_call(context, e))
     }
 
     /// `btrfs.subvolumes` — every subvolume below `mount`, at any depth,
@@ -163,7 +170,10 @@ impl BtrfsExtras for BtrfsManager {
         };
         let Some(listed) = skip_denied(
             client
-                .call::<BtrfsSubvolumes>(&BtrfsSubvolumesParams { mount: mount_ref })
+                .call::<BtrfsSubvolumes>(&BtrfsSubvolumesParams {
+                    mount: mount_ref,
+                    role: self.role(),
+                })
                 .await,
         )
         .map_err(|e| FsError::btrfs_call(&context, e))?
@@ -204,7 +214,10 @@ impl BtrfsExtras for BtrfsManager {
         };
         skip_denied(
             client
-                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams { path })
+                .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+                    path,
+                    role: self.role(),
+                })
                 .await,
         )
         .map(|info| info.flatten().map(Into::into))
@@ -434,7 +447,7 @@ mod tests {
             // A value is a typed field, never part of a command line.
             assert_eq!(
                 calls[0].params,
-                serde_json::json!({"mount": {"root": "data", "rel": "my app"}})
+                serde_json::json!({"mount": {"root": "data", "rel": "my app"}, "role": "admin"})
             );
         }
 
@@ -451,11 +464,11 @@ mod tests {
             let root = serde_json::json!({"root": "data", "rel": "."});
             assert_eq!(
                 h.calls_of(Method::BtrfsUsage)[0].params,
-                serde_json::json!({ "mount": root })
+                serde_json::json!({ "mount": root, "role": "admin" })
             );
             assert_eq!(
                 h.calls_of(Method::BtrfsSubvolumeShow)[0].params,
-                serde_json::json!({ "path": root })
+                serde_json::json!({ "path": root, "role": "admin" })
             );
         }
 
@@ -527,7 +540,7 @@ mod tests {
             assert_eq!(result.hidden, 0);
             assert_eq!(
                 h.calls_of(Method::BtrfsSubvolumes)[0].params,
-                serde_json::json!({"mount": {"root": "data", "rel": "vol"}})
+                serde_json::json!({"mount": {"root": "data", "rel": "vol"}, "role": "admin"})
             );
         }
 
@@ -619,7 +632,7 @@ mod tests {
             assert_eq!(info.parent_uuid.as_deref(), Some("source-subvol-uuid"));
             assert_eq!(
                 h.calls_of(Method::BtrfsSubvolumeShow)[0].params,
-                serde_json::json!({"path": {"root": "data", "rel": "myapp/.snapshots/deploy-abc-1"}})
+                serde_json::json!({"path": {"root": "data", "rel": "myapp/.snapshots/deploy-abc-1"}, "role": "admin"})
             );
         }
 

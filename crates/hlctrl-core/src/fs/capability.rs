@@ -12,7 +12,7 @@
 //! - **btrfs** — the pre-write `pre-` snapshot, the read-only storage
 //!   report, datasets (subvolume create, destroy and its preflight) and
 //!   snapshots (list, take, destroy `pre-*`). Not properties, quotas,
-//!   rollback, diff, NFS share or retention, which are `unsupported` there
+//!   rollback, diff, NFS share, retention or owning-dataset lookup, which are `unsupported` there
 //!   (`docs/decisions/filesystem-capabilities.md` says why for each).
 //! - **directory** — a plain directory tree on any filesystem (ext4, xfs, or
 //!   a CoW filesystem whose features are not used). Nothing in this table:
@@ -83,13 +83,18 @@ impl Filesystem {
                 | C::Diff
                 | C::Quotas
                 | C::Share
-                | C::Retention => true,
+                | C::Retention
+                | C::OwningDataset => true,
             },
             Filesystem::Btrfs => match capability {
                 C::PreWriteSnapshot | C::StorageReport | C::Datasets | C::Snapshots => true,
-                C::Properties | C::Rollback | C::Diff | C::Quotas | C::Share | C::Retention => {
-                    false
-                }
+                C::Properties
+                | C::Rollback
+                | C::Diff
+                | C::Quotas
+                | C::Share
+                | C::Retention
+                | C::OwningDataset => false,
             },
             Filesystem::Directory => match capability {
                 C::PreWriteSnapshot
@@ -101,7 +106,8 @@ impl Filesystem {
                 | C::Diff
                 | C::Quotas
                 | C::Share
-                | C::Retention => false,
+                | C::Retention
+                | C::OwningDataset => false,
             },
         }
     }
@@ -157,11 +163,13 @@ pub enum Capability {
     Share,
     /// Snapshot retention policy (sanoid).
     Retention,
+    /// Which dataset owns a path (`homelab_dataset_for_path`).
+    OwningDataset,
 }
 
 impl Capability {
     /// Every capability, in declaration order.
-    pub const ALL: [Capability; 10] = [
+    pub const ALL: [Capability; 11] = [
         Capability::PreWriteSnapshot,
         Capability::StorageReport,
         Capability::Datasets,
@@ -172,6 +180,7 @@ impl Capability {
         Capability::Quotas,
         Capability::Share,
         Capability::Retention,
+        Capability::OwningDataset,
     ];
 
     /// The wire spelling (`snake_case`).
@@ -187,6 +196,7 @@ impl Capability {
             Capability::Quotas => "quotas",
             Capability::Share => "share",
             Capability::Retention => "retention",
+            Capability::OwningDataset => "owning_dataset",
         }
     }
 }

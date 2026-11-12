@@ -129,9 +129,10 @@
 //! - `compose.{up,start,stop,restart,pull,rebuild,kill}` — `homelab_compose` with
 //!   that `operation`; `compose.{down,rm,rmi}` — `homelab_compose_remove`
 //!   with that `operation`.
-//! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove}` — the
-//!   `homelab_file_*` tools (`dir.create` is `homelab_file_write` and
-//!   `dir.remove` `homelab_file_remove` with kind `dir`).
+//! - `file.{edit,write,attrs,remove,rename}` and `dir.{create,remove,remove_tree}` —
+//!   the `homelab_file_*` tools (`dir.create` is `homelab_file_write`,
+//!   `dir.remove` `homelab_file_remove` with kind `dir`, and `dir.remove_tree`
+//!   that with `recursive`).
 //! - `secret.{list,set}` — the `homelab_secret_*` tools.
 //! - `dataset.destroy` — `homelab_dataset_destroy`. It has no project, so
 //!   only the global `ops` overrides apply.
@@ -142,9 +143,10 @@
 //!   `snapshot.destroy` and `snapshot.release` — `homelab_snapshot_destroy`
 //!   without and with `release_hold`;
 //!   `docker.image_prune` — `homelab_docker_image_prune`;
+//!   `docker.volume_remove` — `homelab_docker_volume_remove`;
 //!   `helper.update` — `homelab_helper_update`; `sanoid.set` and `sanoid.remove` —
 //!   `homelab_sanoid_set` and `homelab_sanoid_remove`. None has a project.
-//!   (The read tools `docker.image_ls`, `docker.df`, `helper.status`, `lock.status` and `sanoid.get`, and
+//!   (The read tools `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status`, `lock.status`, `node.dataset_for_path`, `describe.read`, `describe.dataset` and `sanoid.get`, and
 //!   the container reads `logs.read` and `container.inspect`, and the host
 //!   journal read `logs.host_read`, are untracked and fall back to the global
 //!   default.)

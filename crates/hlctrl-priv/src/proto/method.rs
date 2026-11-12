@@ -53,6 +53,7 @@ methods! {
     DirList => "dir.list",
     DirCreate => "dir.create",
     DirRemove => "dir.remove",
+    DirRemoveTree => "dir.remove_tree",
     DirRename => "dir.rename",
     FileRead => "file.read",
     FileWrite => "file.write",
@@ -123,6 +124,8 @@ methods! {
     DockerVolumes => "docker.volumes",
     DockerContainerLabels => "docker.container_labels",
     DockerNetworkRemove => "docker.network_remove",
+    DockerVolumeLs => "docker.volume_ls",
+    DockerVolumeRemove => "docker.volume_remove",
     // §11.10
     ComposeDiscover => "compose.discover",
     ComposeLocate => "compose.locate",
@@ -194,6 +197,7 @@ impl Method {
             | Method::DockerImageLs
             | Method::DockerDf
             | Method::DockerNetworks
+            | Method::DockerVolumeLs
             | Method::DockerVolumes
             | Method::DockerContainerLabels
             | Method::ComposeDiscover
@@ -209,6 +213,7 @@ impl Method {
             | Method::HelperUpdate
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRemoveTree
             | Method::DirRename
             | Method::FileWrite
             | Method::FileAttrs
@@ -242,6 +247,7 @@ impl Method {
             | Method::DockerExec
             | Method::DockerImagePrune
             | Method::DockerNetworkRemove
+            | Method::DockerVolumeRemove
             | Method::SanoidSet
             | Method::SanoidRemove
             | Method::ComposeRun
@@ -268,6 +274,7 @@ impl Method {
             | Method::DirList
             | Method::DirCreate
             | Method::DirRemove
+            | Method::DirRemoveTree
             | Method::DirRename
             | Method::FileRead
             | Method::FileWrite
@@ -282,6 +289,8 @@ impl Method {
             | Method::SecretList
             | Method::SecretDelete
             | Method::SecretScrub
+            | Method::ZfsDiff
+            | Method::ZfsResolvePath
             | Method::ZfsSnapshot
             | Method::ZfsHold
             | Method::ZfsCreate
@@ -298,6 +307,9 @@ impl Method {
             | Method::ZfsDestroyKeys
             | Method::ZfsRename
             | Method::ZfsRenameKeys
+            | Method::BtrfsUsage
+            | Method::BtrfsSubvolumes
+            | Method::BtrfsSubvolumeShow
             | Method::BtrfsSnapshot
             | Method::BtrfsSnapshots
             | Method::BtrfsSubvolumeCreate
@@ -311,9 +323,11 @@ impl Method {
             | Method::DockerLogs
             | Method::DockerExec
             | Method::DockerNetworks
+            | Method::DockerVolumeLs
             | Method::DockerVolumes
             | Method::DockerContainerLabels
             | Method::DockerNetworkRemove
+            | Method::DockerVolumeRemove
             | Method::ComposeConfig
             | Method::ComposeRun
             | Method::ComposeBuild
@@ -338,13 +352,8 @@ impl Method {
             | Method::ZfsList
             | Method::ZfsSnapshots
             | Method::ZfsHolds
-            | Method::ZfsDiff
             | Method::ZfsGet
-            | Method::ZfsResolvePath
             | Method::BtrfsFilesystems
-            | Method::BtrfsUsage
-            | Method::BtrfsSubvolumes
-            | Method::BtrfsSubvolumeShow
             | Method::ProcMounts
             | Method::NfsdClients
             | Method::DockerPs
@@ -426,6 +435,7 @@ mod tests {
             Method::HelperUpdate,
             Method::FileWrite,
             Method::FileAttrs,
+            Method::DirRemoveTree,
             Method::SecretSet,
             Method::SecretGenerate,
             Method::SecretCopy,

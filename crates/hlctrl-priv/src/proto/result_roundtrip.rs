@@ -13,10 +13,10 @@ use serde_json::json;
 
 use super::btrfs_ops::{BtrfsSnapshot, BtrfsSnapshotResult};
 use super::fs_ops::{
-    DirCreate, DirCreateResult, DirEntry, DirList, DirListResult, FileAttrs, FileRead,
-    FileReadResult, FileRemove, FileRename, FileWrite, FileWriteResult, PathStat, SecretCopy,
-    SecretDelete, SecretGenerate, SecretInfo, SecretKeyLen, SecretKind, SecretList,
-    SecretListResult, SecretPutResult, SecretSet, SecretSetResult,
+    DirCreate, DirCreateResult, DirEntry, DirList, DirListResult, DirRemoveTree,
+    DirRemoveTreeResult, FileAttrs, FileRead, FileReadResult, FileRemove, FileRename, FileWrite,
+    FileWriteResult, PathStat, SecretCopy, SecretDelete, SecretGenerate, SecretInfo, SecretKeyLen,
+    SecretKind, SecretList, SecretListResult, SecretPutResult, SecretSet, SecretSetResult,
 };
 use super::ops::{Op, result_value};
 use super::stream::Sha256Hex;
@@ -138,6 +138,15 @@ fn fs_results_with_stats_round_trip() {
             created: vec![RelPath::parse("a/b").unwrap()],
             before: None,
             after: Some(Stat {
+                kind: Kind::Dir,
+                ..stat(m)
+            }),
+        });
+        round_trip::<DirRemoveTree>(&DirRemoveTreeResult {
+            entries: 3,
+            bytes: 12,
+            removed: true,
+            before: Some(Stat {
                 kind: Kind::Dir,
                 ..stat(m)
             }),

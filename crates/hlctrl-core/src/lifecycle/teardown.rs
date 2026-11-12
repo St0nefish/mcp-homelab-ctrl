@@ -258,6 +258,7 @@ pub async fn locate(ctx: &LifecycleCtx<'_>, node: &str, project: &str) -> Result
         let at = client
             .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                 path: loc.dir.clone(),
+                role: ctx.caller.role_outside_projects(),
             })
             .await;
         match at {
@@ -558,6 +559,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: TeardownReq) -> Result<TeardownPl
         unlisted_datasets: Vec::new(),
         props: Vec::new(),
         self_target: None,
+        new_items: Vec::new(),
+        project_dir: None,
+        service: None,
     };
     for d in &dependents {
         left.push(LeftItem::new(

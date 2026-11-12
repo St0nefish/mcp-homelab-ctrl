@@ -107,6 +107,73 @@ pub fn remove_empty_dir(dir: &impl AsFd, name: &str) -> Result<(), FsOpError> {
     }
 }
 
+/// What a recursive walk needs of one entry, from one `statx`: its kind,
+/// size, link count, inode, device and mount.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EntryStat {
+    pub mode: u32,
+    pub size: u64,
+    pub nlink: u64,
+    pub ino: u64,
+    /// `(major, minor)` of the filesystem holding the entry.
+    pub dev: (u32, u32),
+    /// The mount the entry is reached through, when the kernel reports one
+    /// (`STATX_MNT_ID`).
+    pub mnt_id: Option<u64>,
+}
+
+impl EntryStat {
+    fn of(st: &rustix::fs::Statx) -> Self {
+        Self {
+            mode: u32::from(st.stx_mode),
+            size: st.stx_size,
+            nlink: u64::from(st.stx_nlink),
+            ino: st.stx_ino,
+            dev: (st.stx_dev_major, st.stx_dev_minor),
+            mnt_id: rustix::fs::StatxFlags::from_bits_retain(st.stx_mask)
+                .contains(rustix::fs::StatxFlags::MNT_ID)
+                .then_some(st.stx_mnt_id),
+        }
+    }
+
+    /// Whether `other` lies on the same filesystem and the same mount.
+    pub fn same_mount(&self, other: &EntryStat) -> bool {
+        self.dev == other.dev
+            && match (self.mnt_id, other.mnt_id) {
+                (Some(a), Some(b)) => a == b,
+                _ => true,
+            }
+    }
+}
+
+const ENTRY_STATX: rustix::fs::StatxFlags =
+    rustix::fs::StatxFlags::BASIC_STATS.union(rustix::fs::StatxFlags::MNT_ID);
+
+/// `statx(dir, name, AT_SYMLINK_NOFOLLOW)` of one component; `Ok(None)`
+/// when it does not exist.
+///
+/// # Errors
+///
+/// [`FsOpError::Syscall`].
+pub fn entry_stat(dir: BorrowedFd<'_>, name: &str) -> Result<Option<EntryStat>, FsOpError> {
+    match rustix::fs::statx(dir, name, AtFlags::SYMLINK_NOFOLLOW, ENTRY_STATX) {
+        Ok(st) => Ok(Some(EntryStat::of(&st))),
+        Err(Errno::NOENT) => Ok(None),
+        Err(e) => Err(FsOpError::syscall("statx", e)),
+    }
+}
+
+/// `statx(fd, "", AT_EMPTY_PATH)`: the open file itself (an `O_PATH` fd too).
+///
+/// # Errors
+///
+/// [`FsOpError::Syscall`].
+pub fn fd_entry_stat(fd: BorrowedFd<'_>) -> Result<EntryStat, FsOpError> {
+    rustix::fs::statx(fd, "", AtFlags::EMPTY_PATH, ENTRY_STATX)
+        .map(|st| EntryStat::of(&st))
+        .map_err(|e| FsOpError::syscall("statx", e))
+}
+
 /// `unlinkat(dir, name, 0)`: remove a non-directory.
 pub fn unlink(dir: &impl AsFd, name: &str) -> Result<(), FsOpError> {
     match rustix::fs::unlinkat(dir, name, AtFlags::empty()) {

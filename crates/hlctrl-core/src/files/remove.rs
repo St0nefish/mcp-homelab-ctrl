@@ -1,5 +1,6 @@
 //! Removing, renaming and creating directories under a service's directory:
-//! the helper's `file.remove`, `dir.remove`, `file.rename` and `dir.create`.
+//! the helper's `file.remove`, `dir.remove`, `dir.remove_tree`, `file.rename`
+//! and `dir.create`.
 //!
 //! Each runs the edit sequence of §11.11 item 3 of
 //! `docs/decisions/node-privileged-helper.md`, the one [`write_file`] runs
@@ -15,8 +16,8 @@
 //! [`write_file`]: crate::files::apply::write_file
 
 use hlctrl_priv::proto::fs_ops::{
-    DirCreate, DirCreateParams, DirRemove, DirRemoveParams, FileRemove, FileRemoveParams,
-    FileRename, FileRenameParams,
+    DirCreate, DirCreateParams, DirRemove, DirRemoveParams, DirRemoveTree, DirRemoveTreeParams,
+    DirRemoveTreeResult, FileRemove, FileRemoveParams, FileRename, FileRenameParams,
 };
 use hlctrl_priv::proto::ops::Holder;
 use hlctrl_priv::proto::stream::Sha256Hex;
@@ -188,6 +189,84 @@ pub async fn remove_dir(
         })
         .await?;
     Ok(Change::new(entry, snapshot, &removed))
+}
+
+/// What a recursive removal takes: the entries beneath the directory (the
+/// directory itself not counted) and the size of the non-directories among
+/// them, in bytes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+pub struct TreeSize {
+    pub entries: u64,
+    pub bytes: u64,
+}
+
+impl From<&DirRemoveTreeResult> for TreeSize {
+    fn from(r: &DirRemoveTreeResult) -> Self {
+        Self {
+            entries: r.entries,
+            bytes: r.bytes,
+        }
+    }
+}
+
+/// What removing the directory `resolved` names and everything beneath it
+/// would take: the helper's `dir.remove_tree` as a dry run, which judges
+/// every entry as the removal would and removes nothing. No lock, no
+/// snapshot. What an approval of the removal shows.
+///
+/// # Errors
+///
+/// [`HlError::NotFound`] for a path that does not exist; as the helper's
+/// `dir.remove_tree` (an entry it refuses, a bound, a tenant's call).
+pub async fn preview_dir_tree(runner: &dyn SshRunner, resolved: &ResolvedFile) -> Result<TreeSize> {
+    require_exists(resolved)?;
+    let r = runner
+        .priv_client(&resolved.host, &resolved.user)
+        .call::<DirRemoveTree>(&DirRemoveTreeParams {
+            role: resolved.role(),
+            path: resolved.path_ref.clone(),
+            dry_run: true,
+        })
+        .await?;
+    Ok(TreeSize::from(&r))
+}
+
+/// Remove the directory `resolved` names and everything beneath it (the
+/// admin's `rm -r`), in the one lock session that takes the pre-write
+/// snapshot first, as [`remove_dir`] does. The helper judges every entry
+/// before it removes any: one it refuses refuses the whole removal and
+/// nothing is removed.
+///
+/// # Errors
+///
+/// As [`remove_dir`], with the helper's `dir.remove_tree` refusals (every
+/// one of them listed in the error's `data.refusals`).
+pub async fn remove_dir_tree(
+    runner: &dyn SshRunner,
+    entry: &NodeEntry,
+    resolved: &ResolvedFile,
+    holder: Holder,
+) -> Result<(Change, TreeSize)> {
+    require_exists(resolved)?;
+    let mut session = resolved
+        .write_conn(runner, WRITE_LOCK_WAIT_MS, holder)
+        .await?;
+    let snapshot = capture_pre_write(&mut session, entry, resolved).await?;
+    let removed = session
+        .call::<DirRemoveTree>(&DirRemoveTreeParams {
+            role: resolved.role(),
+            path: resolved.path_ref.clone(),
+            dry_run: false,
+        })
+        .await?;
+    let mutated = Mutated {
+        before: removed.before.clone(),
+        after: None,
+    };
+    Ok((
+        Change::new(entry, snapshot, &mutated),
+        TreeSize::from(&removed),
+    ))
 }
 
 /// Create the directory `resolved` names, whose parent exists (that is what
@@ -374,7 +453,7 @@ mod tests {
     use crate::fs::guard::Operation;
     use crate::priv_client::testing::FakeHelper;
     use hlctrl_priv::proto::fs_ops::{
-        DirCreate, DirCreateResult, DirRemove, FileRemove, FileRename,
+        DirCreate, DirCreateResult, DirRemove, DirRemoveTree, FileRemove, FileRename,
     };
     use hlctrl_priv::proto::types::Kind;
     use hlctrl_priv::proto::{ErrorKind, HelperError, Method};
@@ -551,6 +630,107 @@ mod tests {
         assert_eq!(sessions.len(), 1);
         assert_eq!(sessions[0].params.keys[0].name, "myapp");
         assert!(h.methods().contains(&Method::DirCreate));
+    }
+
+    fn tree_result(dry_run: bool) -> DirRemoveTreeResult {
+        DirRemoveTreeResult {
+            entries: 12,
+            bytes: 3456,
+            removed: !dry_run,
+            before: Some(stat(Kind::Dir, 4096)),
+        }
+    }
+
+    /// The preview is a dry run outside any lock session.
+    #[tokio::test]
+    async fn preview_dir_tree_is_a_dry_run_without_a_session() {
+        let h = canned_helper();
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(p.dry_run);
+            assert_eq!(p.path.rel().as_str(), "myapp/conf");
+            Ok(tree_result(true))
+        });
+        let r = at(&h, "conf").await;
+        let size = preview_dir_tree(&h, &r).await.unwrap();
+        assert_eq!(
+            size,
+            TreeSize {
+                entries: 12,
+                bytes: 3456
+            }
+        );
+        assert!(h.sessions().is_empty());
+        assert!(!h.calls_of(Method::DirRemoveTree)[0].in_session);
+    }
+
+    /// On a node with a snapshot backend, the `pre-` snapshot is taken in the
+    /// lock session before the tree is removed.
+    #[tokio::test]
+    async fn remove_dir_tree_snapshots_first_in_one_lock_session() {
+        use hlctrl_priv::proto::zfs_ops::{
+            Dataset, SnapshotName, ZfsResolvePath, ZfsResolvePathResult, ZfsSnapshot,
+            ZfsSnapshotResult,
+        };
+        let h = canned_helper();
+        h.on::<ZfsResolvePath, _>(|_| {
+            Ok(ZfsResolvePathResult {
+                dataset: Some(Dataset::parse("pool/app").unwrap()),
+                snapshot: None,
+                mountpoint: None,
+            })
+        });
+        h.on::<ZfsSnapshot, _>(|_| {
+            Ok(ZfsSnapshotResult {
+                snapshot: SnapshotName::parse("pool/app@pre-myapp-20260101T000000").unwrap(),
+            })
+        });
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(!p.dry_run);
+            Ok(tree_result(false))
+        });
+        let r = at(&h, "conf").await;
+        let zfs = inventory(CANNED_ROOT, Some("zfs"))
+            .get("box4")
+            .unwrap()
+            .clone();
+        let (c, size) = remove_dir_tree(&h, &zfs, &r, holder()).await.unwrap();
+        assert_eq!(
+            c.snapshot.as_deref(),
+            Some(&["pool/app@pre-myapp-20260101T000000".to_string()][..])
+        );
+        assert!(c.warnings.is_empty());
+        assert_eq!(size.entries, 12);
+        assert_eq!(c.before.unwrap().kind, EntryKind::Dir);
+        let methods = h.methods();
+        let snap = methods
+            .iter()
+            .position(|m| *m == Method::ZfsSnapshot)
+            .unwrap();
+        let rm = methods
+            .iter()
+            .position(|m| *m == Method::DirRemoveTree)
+            .unwrap();
+        assert!(snap < rm, "{methods:?}");
+        assert!(h.calls_of(Method::DirRemoveTree)[0].in_session);
+        assert_eq!(h.sessions().len(), 1);
+    }
+
+    /// A directory node takes no snapshot and says so.
+    #[tokio::test]
+    async fn remove_dir_tree_on_a_directory_node_warns_of_no_undo() {
+        let h = canned_helper();
+        h.on::<DirRemoveTree, _>(|_| Ok(tree_result(false)));
+        let r = at(&h, "conf").await;
+        let dir = inventory(CANNED_ROOT, Some("directory"))
+            .get("box4")
+            .unwrap()
+            .clone();
+        let (c, _) = remove_dir_tree(&h, &dir, &r, holder()).await.unwrap();
+        assert_eq!(c.snapshot, None);
+        assert!(matches!(
+            c.warnings[..],
+            [ChangeWarning::NoSnapshotBackend { .. }]
+        ));
     }
 
     #[tokio::test]

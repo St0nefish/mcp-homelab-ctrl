@@ -1,5 +1,6 @@
 ---
-source: crates/hl-core/tests/wire_format.rs
+source: crates/hlctrl-core/tests/wire_format.rs
+assertion_line: 154
 expression: resp
 ---
 {
@@ -24,7 +25,8 @@ expression: resp
         "diff",
         "quotas",
         "share",
-        "retention"
+        "retention",
+        "owning_dataset"
       ],
       "roles": [
         "media",

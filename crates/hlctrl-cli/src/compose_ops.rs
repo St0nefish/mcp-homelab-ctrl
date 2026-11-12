@@ -1661,6 +1661,51 @@ nodes:
         assert!(line.contains("FAILED in the build step (exit 2)"), "{line}");
     }
 
+    /// `compose rm --services ghost` where no container of `ghost` exists is
+    /// a failed result carrying the `no_matching_containers` reason, and the
+    /// failure line shows it; `rm` of the whole project stays a success.
+    #[tokio::test]
+    async fn rm_of_a_service_with_no_container_fails_with_its_reason() {
+        use hlctrl_priv::proto::docker_ops::{ComposeRun, DockerPs, ExitResult};
+        let target = ComposeTarget::new(
+            "box4",
+            "myapp",
+            "box4.lan",
+            "deploy",
+            "/opt/myapp/docker-compose.yml",
+            hlctrl_core::caller::CallerRole::Admin,
+        );
+        let helper = || {
+            let h = FakeHelper::new();
+            h.on::<ComposeRun, _>(|_| {
+                Ok(ExitResult {
+                    exit_code: 0,
+                    redactions: 0,
+                })
+            });
+            h.on::<DockerPs, _>(|_| Ok(vec![]));
+            h
+        };
+        let cmd = op_to_cmd(ComposeOp::Rm, None, BuildOpts::default()).unwrap();
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let named = target.clone().with_services(vec!["ghost".into()]);
+        let r = hlctrl_compose::dispatch::run_compose_streaming(&helper(), &named, cmd, tx)
+            .await
+            .unwrap();
+        assert!(!r.success);
+        let e = r.error.as_deref().expect("error");
+        assert_eq!(e["error"], "no_matching_containers", "{e}");
+        let line = render_event(&RunEvent::Completed { result: r }).unwrap();
+        assert!(line.contains("no_matching_containers"), "{line}");
+
+        let (tx, _rx) = tokio::sync::mpsc::channel(64);
+        let r = hlctrl_compose::dispatch::run_compose_streaming(&helper(), &target, cmd, tx)
+            .await
+            .unwrap();
+        assert!(r.success && r.error.is_none());
+    }
+
     #[test]
     fn render_completed_failure_event() {
         use hlctrl_compose::event::ComposeResult;

@@ -51,6 +51,7 @@ use crate::error::{HlError, Result};
 use crate::fs::btrfs::BtrfsManager;
 use crate::fs::capability::Capability;
 use crate::fs::model::Backend;
+use crate::fs::path::DatasetName;
 use crate::fs::resolve::{backend_for_node, reject_wildcard};
 use crate::fs::traits::{BtrfsExtras, ZfsExtras};
 use crate::fs::zfs::ZfsManager;
@@ -116,15 +117,24 @@ pub struct ZfsPoolReport {
     pub capacity: Option<u64>,
     pub health: String,
     pub datasets: Vec<ZfsDatasetReport>,
-    /// How many datasets under this pool the path guard hid. See
-    /// [`NodeVolumesResult::Zfs::hidden_pools`].
-    pub hidden_datasets: usize,
+    /// How many datasets in the listed subtree the node's policy masked: a
+    /// count, never names. It is not a measure of nesting: 0 does not mean
+    /// nothing lies below the listed depth (read each row's `child_count`).
+    /// See [`NodeVolumesResult::Zfs::hidden_pools`].
+    pub masked_by_policy: usize,
+    /// More datasets matched than the listing's row cap: `datasets` is the
+    /// first rows only. Narrow with `parent` or `depth`.
+    pub truncated: bool,
 }
 
 /// One `zfs list -t filesystem` row under a pool.
 #[derive(Debug, Clone, Serialize)]
 pub struct ZfsDatasetReport {
     pub name: String,
+    /// Datasets below this one that the listing can see (policy-masked ones
+    /// are not counted). When above 0, children exist below this row
+    /// whether or not the listed depth reached them.
+    pub child_count: usize,
     pub used: u64,
     /// `None` renders as `-`, never `0`.
     pub avail: Option<u64>,
@@ -292,23 +302,228 @@ async fn sharenfs_of(mgr: &ZfsManager, dataset: &str) -> std::result::Result<Sha
     }
 }
 
+// ---------------------------------------------------------------------------
+// Listing scope
+// ---------------------------------------------------------------------------
+
+/// Rows one pool's listing returns at most. Past it the pool reports
+/// `truncated: true`; narrow with `parent` or `depth` to see the rest.
+pub const MAX_LIST_ROWS: usize = 1000;
+
+/// Rows a listing reads before a grant's prefix filter and cap apply.
+pub const FILTER_SCAN_ROWS: usize = 20_000;
+
+/// What a ZFS dataset listing covers: how deep, below which dataset, and how
+/// many rows. One parser for `homelab_dataset_list` and `hlctrl storage`, so
+/// both refuse the same input for the same reason. ZFS only: a btrfs node
+/// lists every subvolume, and refuses a `parent`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ListScope {
+    depth: u32,
+    recursive: bool,
+    parent: Option<DatasetName>,
+    max_rows: usize,
+}
+
+impl ListScope {
+    /// The depth a listing has when neither `depth` nor `recursive` is given:
+    /// the immediate children of the root.
+    pub const DEFAULT_DEPTH: u32 = 1;
+
+    /// A listing `depth` levels below the pool, no parent.
+    pub fn from_depth(depth: u32) -> Self {
+        Self {
+            depth,
+            recursive: false,
+            parent: None,
+            max_rows: MAX_LIST_ROWS,
+        }
+    }
+
+    /// Parse the listing arguments.
+    ///
+    /// - `recursive` lists the whole subtree and cannot be combined with an
+    ///   explicit `depth` (it would be ambiguous which one wins).
+    /// - `parent` is a dataset name (wildcards refused); the listing is that
+    ///   dataset and its descendants, and `depth` counts from it. With `pool`
+    ///   the parent must be inside that pool.
+    ///
+    /// # Errors
+    /// [`HlError::InvalidInput`].
+    pub fn new(
+        depth: Option<u32>,
+        recursive: bool,
+        parent: Option<&str>,
+        pool: Option<&str>,
+    ) -> Result<Self> {
+        if recursive && depth.is_some() {
+            return Err(HlError::InvalidInput {
+                message: "recursive and depth cannot be combined: recursive lists the whole \
+                          subtree, depth limits it; give one"
+                    .to_string(),
+            });
+        }
+        let parent = match parent {
+            None => None,
+            Some(p) => {
+                reject_wildcard("parent", p)?;
+                let name = DatasetName::parse(p).map_err(|e| HlError::InvalidInput {
+                    message: format!("parent: {e}"),
+                })?;
+                if let Some(pool) = pool
+                    && name.pool() != pool
+                {
+                    return Err(HlError::InvalidInput {
+                        message: format!(
+                            "parent {p:?} is not inside pool {pool:?}; give a parent in that \
+                             pool or drop `pool`"
+                        ),
+                    });
+                }
+                Some(name)
+            }
+        };
+        Ok(Self {
+            depth: depth.unwrap_or(Self::DEFAULT_DEPTH),
+            recursive,
+            parent,
+            max_rows: MAX_LIST_ROWS,
+        })
+    }
+
+    /// Levels below the root a non-recursive listing reaches.
+    pub fn depth(&self) -> u32 {
+        self.depth
+    }
+
+    /// Whether the whole subtree is listed.
+    pub fn recursive(&self) -> bool {
+        self.recursive
+    }
+
+    /// The dataset the listing is rooted at, when one was given.
+    pub fn parent(&self) -> Option<&DatasetName> {
+        self.parent.as_ref()
+    }
+
+    /// The row cap per pool.
+    pub fn max_rows(&self) -> usize {
+        self.max_rows
+    }
+
+    /// The same scope with another depth (a grant's prefix-relative depth,
+    /// converted to one counted from the pool).
+    #[must_use]
+    pub fn with_depth(mut self, depth: u32) -> Self {
+        self.depth = depth;
+        self
+    }
+
+    /// The same scope with another row cap.
+    #[must_use]
+    pub fn with_max_rows(mut self, max_rows: usize) -> Self {
+        self.max_rows = max_rows;
+        self
+    }
+}
+
+/// Number of `/`-separated components of a dataset name.
+fn components(name: &str) -> usize {
+    name.split('/').count()
+}
+
+/// For each dataset name in `names` that has a listed descendant, how many.
+fn descendant_counts<'a>(
+    names: impl Iterator<Item = &'a str>,
+) -> std::collections::HashMap<&'a str, usize> {
+    let mut counts: std::collections::HashMap<&str, usize> = std::collections::HashMap::new();
+    for name in names {
+        let mut end = 0;
+        while let Some(i) = name[end..].find('/') {
+            end += i;
+            *counts.entry(&name[..end]).or_insert(0) += 1;
+            end += 1;
+        }
+    }
+    counts
+}
+
+/// Which rows of a ZFS listing a caller keeps, applied before any per-row
+/// read: a grant's prefix filter. `keep` is asked once per row the scan
+/// reached (at most [`ListScope::max_rows`]), in listing order; at most `cap`
+/// kept rows per pool are returned, and the pool is `truncated` when the scan
+/// or the cap cut it short.
+#[derive(Clone, Copy)]
+pub struct RowFilter<'a> {
+    pub keep: &'a (dyn Fn(&str) -> bool + Send + Sync),
+    pub cap: usize,
+}
+
 async fn zfs_report(
     mgr: &ZfsManager,
-    depth: u32,
+    scope: &ListScope,
+    filter: Option<RowFilter<'_>>,
 ) -> std::result::Result<NodeVolumesResult, HlError> {
     let pools = mgr.list_pools().await?;
     let mut pool_reports = Vec::with_capacity(pools.entries.len());
     for pool in pools.entries {
-        let datasets = mgr.list_datasets(&pool.name, depth).await?;
-        let hidden_datasets = datasets.hidden;
+        // With a `parent`, only its pool is listed.
+        if scope.parent().is_some_and(|p| p.pool() != pool.name) {
+            continue;
+        }
+        let root = scope
+            .parent()
+            .map_or_else(|| pool.name.clone(), ToString::to_string);
+        // Always the whole subtree under the root, so `child_count` counts
+        // what is below a row whatever `depth` shows. Policy-masked datasets
+        // are already out of the list, so they are neither counted nor named.
+        let mut datasets = mgr.list_datasets(&root, u32::MAX).await?;
+        let masked_by_policy = datasets.hidden;
+        // The listing is of `root`; a row outside it is never counted or shown.
+        let below = format!("{root}/");
+        datasets
+            .entries
+            .retain(|d| d.name == root || d.name.starts_with(&below));
+        if scope.parent().is_some() && datasets.entries.is_empty() && masked_by_policy == 0 {
+            return Err(HlError::NotFound {
+                data: Default::default(),
+                message: format!("no dataset named {root:?}"),
+            });
+        }
+        let root_components = components(&root);
+        let counts = descendant_counts(datasets.entries.iter().map(|d| d.name.as_str()));
+        let child_counts: std::collections::HashMap<String, usize> = datasets
+            .entries
+            .iter()
+            .map(|d| {
+                (
+                    d.name.clone(),
+                    counts.get(d.name.as_str()).copied().unwrap_or(0),
+                )
+            })
+            .collect();
         // The pool's own root dataset duplicates the pool row above it
         // (same name, no additional information a `hlctrl storage`
-        // reader needs); only genuine children are worth a nested row.
-        let children: Vec<_> = datasets
+        // reader needs); a `parent` is listed with its descendants.
+        let mut children: Vec<_> = datasets
             .entries
             .into_iter()
-            .filter(|d| d.name != pool.name)
+            .filter(|d| scope.parent().is_some() || d.name != pool.name)
+            .filter(|d| {
+                scope.recursive()
+                    || u32::try_from(components(&d.name) - root_components)
+                        .is_ok_and(|level| level <= scope.depth())
+            })
             .collect();
+        let mut truncated = children.len() > scope.max_rows();
+        children.truncate(scope.max_rows());
+        // The caller's filter and cap come before the per-row reads, so a
+        // row it does not keep costs no `zfs get`.
+        if let Some(f) = filter {
+            children.retain(|d| (f.keep)(&d.name));
+            truncated |= children.len() > f.cap;
+            children.truncate(f.cap);
+        }
         // `zfs list` prints no property source, so `sharenfs` is one
         // `zfs.get` per dataset, a few at a time, in listing order.
         let reads: Vec<_> = children.iter().map(|d| sharenfs_of(mgr, &d.name)).collect();
@@ -316,6 +531,7 @@ async fn zfs_report(
         let mut dataset_reports = Vec::with_capacity(children.len());
         for (d, share) in children.into_iter().zip(shares) {
             dataset_reports.push(ZfsDatasetReport {
+                child_count: child_counts.get(&d.name).copied().unwrap_or(0),
                 name: d.name,
                 used: d.used,
                 avail: d.avail,
@@ -331,7 +547,8 @@ async fn zfs_report(
             capacity: pool.capacity,
             health: pool.health,
             datasets: dataset_reports,
-            hidden_datasets,
+            masked_by_policy,
+            truncated,
         });
     }
     Ok(NodeVolumesResult::Zfs {
@@ -396,10 +613,12 @@ async fn btrfs_report(
 ///
 /// - `node`: limit to a single node by name; an unknown or disabled name is
 ///   [`HlError::UnknownNode`], matching `discovery::status`/`which`.
-/// - `depth`: the `zfs.list` depth (`-d <depth>`; past the helper's 16 the
-///   whole tree is listed); btrfs has no depth-limited enumeration
-///   (`list_subvolumes` lists every subvolume below the mount), so it is
-///   unused on that path.
+/// - `depth`: how many levels below each pool are listed (`zfs list -d`
+///   semantics; past the helper's 16 the whole tree is listed); btrfs has
+///   no depth-limited enumeration (`list_subvolumes` lists every subvolume
+///   below the mount), so it is unused on that path. Every listed row
+///   carries `child_count`, the datasets below it the depth did not
+///   necessarily reach.
 ///
 /// Per-node failures — a node that cannot be reached, a policy that cannot be
 /// read, a helper op that fails — are captured as [`NodeVolumesResult::Error`]
@@ -413,6 +632,42 @@ pub async fn build_storage_report(
     caller: CallerRole,
     node: Option<&str>,
     depth: u32,
+) -> Result<StorageReport> {
+    build_storage_report_scoped(
+        runner,
+        inv,
+        cfg,
+        caller,
+        node,
+        &ListScope::from_depth(depth),
+    )
+    .await
+}
+
+/// [`build_storage_report`] with a full [`ListScope`] (`recursive`, `parent`,
+/// row cap). A btrfs node lists every subvolume whatever the scope, and
+/// refuses a `parent`.
+pub async fn build_storage_report_scoped(
+    runner: Arc<dyn SshRunner>,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    node: Option<&str>,
+    scope: &ListScope,
+) -> Result<StorageReport> {
+    build_storage_report_filtered(runner, inv, cfg, caller, node, scope, None).await
+}
+
+/// [`build_storage_report_scoped`] with a [`RowFilter`] applied to each ZFS
+/// pool's rows before their `sharenfs` reads (a btrfs listing ignores it).
+pub async fn build_storage_report_filtered(
+    runner: Arc<dyn SshRunner>,
+    inv: &Inventory,
+    cfg: &Config,
+    caller: CallerRole,
+    node: Option<&str>,
+    scope: &ListScope,
+    filter: Option<RowFilter<'_>>,
 ) -> Result<StorageReport> {
     let candidates: Vec<(&str, &NodeEntry)> = match node {
         Some(name) => match inv.get(name) {
@@ -449,6 +704,7 @@ pub async fn build_storage_report(
             let docker_root = entry.docker_root.clone();
             let name = name.to_string();
             let caller = caller.clone();
+            let scope = scope.clone();
             // The guard of the node's own policy, as its helper reports it.
             // Reads are broad by default, so what this carries into the
             // report is the node's block list — a blocked subtree is hidden
@@ -466,7 +722,14 @@ pub async fn build_storage_report(
                     (Err(e), _) => Err(e),
                     (Ok(guard), Backend::Zfs) => {
                         let mgr = ZfsManager::new(runner, host, user, caller).with_guard(guard);
-                        zfs_report(&mgr, depth).await
+                        zfs_report(&mgr, &scope, filter).await
+                    }
+                    (Ok(_), Backend::Btrfs) if scope.parent().is_some() => {
+                        Err(HlError::InvalidInput {
+                            message: "parent names a ZFS dataset; a btrfs node lists every \
+                                      subvolume and takes no parent"
+                                .to_string(),
+                        })
                     }
                     (Ok(guard), Backend::Btrfs) => {
                         let mgr = BtrfsManager::new(runner, host, user, caller).with_guard(guard);
@@ -914,7 +1177,7 @@ mod tests {
             "a blocked dataset must not appear: {rendered}"
         );
         match &report.volumes[0].result {
-            NodeVolumesResult::Zfs { pools, .. } => assert_eq!(pools[0].hidden_datasets, 1),
+            NodeVolumesResult::Zfs { pools, .. } => assert_eq!(pools[0].masked_by_policy, 1),
             other => panic!("expected Zfs result, got {other:?}"),
         }
     }
@@ -1197,7 +1460,7 @@ mod tests {
                 // Nothing is guard-blocked in this fixture, so both counts
                 // must be zero rather than merely absent.
                 assert_eq!(*hidden_pools, 0);
-                assert_eq!(pools[0].hidden_datasets, 0);
+                assert_eq!(pools[0].masked_by_policy, 0);
             }
             other => panic!("expected Zfs result, got {other:?}"),
         }
@@ -1415,7 +1678,8 @@ mod tests {
             capacity: Some(25),
             health: "ONLINE".into(),
             datasets: Vec::new(),
-            hidden_datasets: 0,
+            masked_by_policy: 0,
+            truncated: false,
         }
     }
 
@@ -1515,5 +1779,173 @@ mod tests {
             &v.result,
             NodeVolumesResult::Error { message } if message == "unreachable"
         ));
+    }
+
+    // ── recursive listing, parent, child_count, truncation ─────────────────
+
+    /// Rows of the fake pool: two top-level datasets, one holding a tree.
+    fn tree() -> FakeHelper {
+        helper(
+            &[],
+            &["tank"],
+            &[
+                ("tank", "/tank"),
+                ("tank/docker", "/tank/docker"),
+                ("tank/docker/web", "/tank/docker/web"),
+                ("tank/docker/web/data", "/tank/docker/web/data"),
+                ("tank/docker/db", "/tank/docker/db"),
+                ("tank/vms", "/tank/vms"),
+            ],
+        )
+    }
+
+    async fn list(h: FakeHelper, scope: &ListScope) -> Vec<ZfsPoolReport> {
+        let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
+        let report = build_storage_report_scoped(
+            Arc::new(h),
+            &inv,
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            None,
+            scope,
+        )
+        .await
+        .expect("must succeed");
+        match report.volumes.into_iter().next().unwrap().result {
+            NodeVolumesResult::Zfs { pools, .. } => pools,
+            other => panic!("expected Zfs result, got {other:?}"),
+        }
+    }
+
+    fn names(pool: &ZfsPoolReport) -> Vec<&str> {
+        pool.datasets.iter().map(|d| d.name.as_str()).collect()
+    }
+
+    /// A depth-1 listing shows two datasets and says, per row, that more lie
+    /// below: the count cannot be mistaken for the pool's size.
+    #[tokio::test]
+    async fn a_depth_one_listing_carries_child_counts_for_what_it_did_not_show() {
+        let pools = list(tree(), &ListScope::from_depth(1)).await;
+        assert_eq!(names(&pools[0]), ["tank/docker", "tank/vms"]);
+        let counts: Vec<usize> = pools[0].datasets.iter().map(|d| d.child_count).collect();
+        assert_eq!(counts, [3, 0]);
+        assert!(!pools[0].truncated);
+    }
+
+    #[tokio::test]
+    async fn recursive_lists_the_whole_subtree() {
+        let scope = ListScope::new(None, true, None, None).unwrap();
+        let pools = list(tree(), &scope).await;
+        assert_eq!(pools[0].datasets.len(), 5);
+        let web = pools[0]
+            .datasets
+            .iter()
+            .find(|d| d.name == "tank/docker/web")
+            .unwrap();
+        assert_eq!(web.child_count, 1);
+    }
+
+    /// A `parent` lists itself and its descendants, depth counting from it,
+    /// and asks the helper for that dataset only.
+    #[tokio::test]
+    async fn a_parent_lists_itself_and_its_descendants_from_there() {
+        let h = tree();
+        let scope = ListScope::new(Some(1), false, Some("tank/docker"), Some("tank")).unwrap();
+        let pools = list(h.clone(), &scope).await;
+        assert_eq!(
+            names(&pools[0]),
+            ["tank/docker", "tank/docker/web", "tank/docker/db"]
+        );
+        assert_eq!(pools[0].datasets[0].child_count, 3);
+        assert_eq!(h.calls_of(Method::ZfsList)[0].params["root"], "tank/docker");
+    }
+
+    #[tokio::test]
+    async fn an_unknown_parent_is_a_node_error_not_an_empty_listing() {
+        let h = tree();
+        h.on::<ZfsList, _>(|_| {
+            Ok(ZfsListResult {
+                rows: Vec::new(),
+                hidden: 0,
+            })
+        });
+        let inv = inv_with(vec![("nodeA", zfs_node("hosta"))]);
+        let scope = ListScope::new(None, true, Some("tank/gone"), None).unwrap();
+        let report = build_storage_report_scoped(
+            Arc::new(h),
+            &inv,
+            &test_cfg(),
+            crate::caller::CallerRole::Admin,
+            None,
+            &scope,
+        )
+        .await
+        .unwrap();
+        assert!(matches!(
+            &report.volumes[0].result,
+            NodeVolumesResult::Error { message } if message.contains("tank/gone")
+        ));
+    }
+
+    /// A descendant the node policy masks is neither counted nor named; the
+    /// pool says how many it masked.
+    #[tokio::test]
+    async fn child_count_leaves_out_policy_masked_descendants() {
+        let h = helper(
+            &["tank/docker/secret"],
+            &["tank"],
+            &[
+                ("tank/docker", "/tank/docker"),
+                ("tank/docker/web", "/tank/docker/web"),
+                ("tank/docker/secret", "/tank/docker/secret"),
+            ],
+        );
+        let pools = list(h, &ListScope::from_depth(1)).await;
+        assert_eq!(names(&pools[0]), ["tank/docker"]);
+        assert_eq!(pools[0].datasets[0].child_count, 1);
+        assert_eq!(pools[0].masked_by_policy, 1);
+        let rendered = serde_json::to_string(&pools[0]).unwrap();
+        assert!(!rendered.contains("secret"), "{rendered}");
+        assert!(rendered.contains("masked_by_policy"), "{rendered}");
+        assert!(!rendered.contains("hidden_datasets"), "{rendered}");
+    }
+
+    #[tokio::test]
+    async fn a_listing_past_the_row_cap_is_truncated_and_says_so() {
+        let scope = ListScope::new(None, true, None, None)
+            .unwrap()
+            .with_max_rows(2);
+        let pools = list(tree(), &scope).await;
+        assert_eq!(pools[0].datasets.len(), 2);
+        assert!(pools[0].truncated);
+        let at_cap = ListScope::new(None, true, None, None)
+            .unwrap()
+            .with_max_rows(5);
+        assert!(!list(tree(), &at_cap).await[0].truncated);
+    }
+
+    #[test]
+    fn list_scope_refuses_conflicts_and_bad_parents() {
+        let invalid = |r: Result<ListScope>| matches!(r, Err(HlError::InvalidInput { .. }));
+        assert!(invalid(ListScope::new(Some(1), true, None, None)));
+        assert!(invalid(ListScope::new(None, false, Some("tank/a*"), None)));
+        assert!(invalid(ListScope::new(None, false, Some("/tank"), None)));
+        assert!(invalid(ListScope::new(
+            None,
+            false,
+            Some("tank/a"),
+            Some("other")
+        )));
+        let ok = ListScope::new(Some(3), false, Some("tank/a"), Some("tank")).unwrap();
+        assert_eq!((ok.depth(), ok.recursive()), (3, false));
+        assert_eq!(ListScope::new(None, false, None, None).unwrap().depth(), 1);
+    }
+
+    #[test]
+    fn descendant_counts_count_every_ancestor() {
+        let c = descendant_counts(["a", "a/b", "a/b/c", "a/d"].into_iter());
+        assert_eq!(c.get("a"), Some(&3));
+        assert_eq!(c.get("a/b"), Some(&1));
+        assert_eq!(c.get("a/b/c"), None);
     }
 }

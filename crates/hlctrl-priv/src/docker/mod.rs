@@ -389,6 +389,52 @@ pub fn volume_inspect(
     parse::volume_inspect(out.stdout_bytes()).map_err(|e| bad_output(&e))
 }
 
+/// Every container (running or not) with the mounts docker lists for it:
+/// the helper's own scan of who references a volume.
+///
+/// # Errors
+///
+/// `unavailable`, `command_failed`, `internal`.
+pub fn volume_users(programs: &Programs) -> Result<Vec<parse::VolumeUserLine>, HelperError> {
+    let c = cmd(docker(programs)?).lits(&[
+        "ps",
+        "-a",
+        "--no-trunc",
+        "--format",
+        parse::VOLUME_USERS_FORMAT,
+    ]);
+    let out = capture_ok(&c)?;
+    parse::volume_users(out.stdout_bytes()).map_err(|e| bad_output(&e))
+}
+
+/// Volume sizes as `docker system df -v` reports them; empty when docker
+/// does not answer in a shape this parses.
+pub fn volume_sizes(programs: &Programs) -> std::collections::BTreeMap<String, String> {
+    let Ok(program) = docker(programs) else {
+        return Default::default();
+    };
+    let c = cmd(program).lits(&["system", "df", "-v", "--format", "json"]);
+    match capture(&c) {
+        Ok(out) if out.status().success() => parse::volume_sizes(out.stdout_bytes()),
+        _ => Default::default(),
+    }
+}
+
+/// `docker volume rm -- <name>`, of a name `docker volume ls` printed. The
+/// captured run is returned whatever its exit, for the op to classify.
+///
+/// # Errors
+///
+/// `unavailable`, or a spawn or limit failure.
+pub fn volume_rm(programs: &Programs, name: &VolumeName) -> Result<Captured, HelperError> {
+    let c = cmd(docker(programs)?)
+        .lits(&["volume", "rm"])
+        .end_of_options()
+        .arg(name)
+        .map_err(argv_err)?;
+    capture(&c)
+}
+
 /// Every docker network's name (`docker network ls`).
 ///
 /// # Errors

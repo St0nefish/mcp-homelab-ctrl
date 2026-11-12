@@ -60,6 +60,8 @@ impl Op for BtrfsUsage {
 #[serde(deny_unknown_fields)]
 pub struct BtrfsUsageParams {
     pub mount: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// The `Overall:` section of `btrfs filesystem usage --raw`, in bytes.
@@ -88,6 +90,9 @@ impl Op for BtrfsSubvolumes {
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSubvolumesParams {
     pub mount: PathRef,
+    /// Who the request is made for: a row is listed when this caller may
+    /// see its path.
+    pub role: Role,
 }
 
 /// The subvolumes below the mount, and what the listing left out.
@@ -132,6 +137,8 @@ impl Op for BtrfsSubvolumeShow {
 #[serde(deny_unknown_fields)]
 pub struct BtrfsSubvolumeShowParams {
     pub path: PathRef,
+    /// Who the request is made for.
+    pub role: Role,
 }
 
 /// The key/value block of `btrfs subvolume show`. A `-` value is absent.

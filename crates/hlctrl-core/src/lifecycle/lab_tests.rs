@@ -944,6 +944,123 @@ async fn a_tenants_drift_reads_only_its_projects_and_skips_the_node_wide_checks(
     let _: Value = all;
 }
 
+fn ctr(name: &str, project: &str, service: &str, running: bool) -> super::lab::Ctr {
+    super::lab::Ctr {
+        name: name.into(),
+        project: project.into(),
+        service: service.into(),
+        running,
+        labels: Default::default(),
+    }
+}
+
+async fn orphan_check(t: &T) -> Value {
+    let v = super::drift::drift(
+        &t.ctx(),
+        super::drift::DriftReq {
+            nodes: vec!["box4".into()],
+            checks: vec![super::drift::DriftCheck::OrphanContainers],
+            projects: None,
+        },
+    )
+    .await
+    .unwrap();
+    assert!(
+        v["nodes"][0]["skipped"].as_array().unwrap().is_empty(),
+        "{v}"
+    );
+    v["nodes"][0]["checks"]["orphan_containers"].clone()
+}
+
+#[tokio::test]
+async fn a_container_of_a_removed_service_is_an_orphan_running_or_stopped() {
+    let Some(t) = T::new() else { return };
+    {
+        let mut st = t.lab.st();
+        st.containers.push(ctr("media-old-1", "media", "old", true));
+        st.containers
+            .push(ctr("media-gone-1", "media", "gone", false));
+    }
+    let got = orphan_check(&t).await;
+    let mut orphans: Vec<(String, String, String)> = got["orphans"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|o| {
+            assert_eq!(o["node"], "box4");
+            assert_eq!(o["project"], "media");
+            assert_eq!(o["image"], "img:latest");
+            (
+                o["service"].as_str().unwrap().into(),
+                o["container"].as_str().unwrap().into(),
+                o["state"].as_str().unwrap().into(),
+            )
+        })
+        .collect();
+    orphans.sort();
+    assert_eq!(
+        orphans,
+        [
+            ("gone".into(), "media-gone-1".into(), "exited".into()),
+            ("old".into(), "media-old-1".into(), "running".into()),
+        ],
+        "{got}"
+    );
+    assert!(got["unverifiable"].as_array().unwrap().is_empty(), "{got}");
+}
+
+#[tokio::test]
+async fn a_container_of_a_current_service_is_no_orphan() {
+    let Some(t) = T::new() else { return };
+    let got = orphan_check(&t).await;
+    assert!(got["orphans"].as_array().unwrap().is_empty(), "{got}");
+    assert!(got["unverifiable"].as_array().unwrap().is_empty(), "{got}");
+}
+
+#[tokio::test]
+async fn an_unrenderable_project_is_unverifiable_not_orphan() {
+    let Some(t) = T::new() else { return };
+    t.lab.unrenderable("media");
+    t.lab
+        .st()
+        .containers
+        .push(ctr("media-old-1", "media", "old", true));
+    let got = orphan_check(&t).await;
+    assert!(got["orphans"].as_array().unwrap().is_empty(), "{got}");
+    let un = got["unverifiable"].as_array().unwrap();
+    assert_eq!(un.len(), 1, "{got}");
+    assert_eq!(un[0]["project"], "media");
+    assert!(
+        un[0]["error"].as_str().unwrap().contains("MEDIA_TAG"),
+        "{got}"
+    );
+}
+
+#[tokio::test]
+async fn a_container_without_compose_labels_is_ignored() {
+    let Some(t) = T::new() else { return };
+    t.lab.st().containers.push(ctr("plain", "", "", true));
+    let got = orphan_check(&t).await;
+    assert!(got["orphans"].as_array().unwrap().is_empty(), "{got}");
+    assert!(got["unverifiable"].as_array().unwrap().is_empty(), "{got}");
+}
+
+#[tokio::test]
+async fn a_tenant_does_not_get_the_orphan_containers_check() {
+    let Some(t) = T::new() else { return };
+    let v = super::drift::drift(
+        &t.ctx_as(tenant()),
+        super::drift::DriftReq {
+            nodes: vec!["box4".into()],
+            checks: vec![super::drift::DriftCheck::OrphanContainers],
+            projects: Some(["media".to_string()].into()),
+        },
+    )
+    .await
+    .unwrap();
+    assert_eq!(v["nodes"][0]["skipped"][0]["why"], "tenant_scope", "{v}");
+}
+
 impl Journal {
     fn journal_detail(&self, id: &str) -> Value {
         self.step(id).map(|s| s.detail.clone()).unwrap_or_default()

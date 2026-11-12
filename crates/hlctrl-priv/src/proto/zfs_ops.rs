@@ -1288,6 +1288,9 @@ pub struct ZfsDiffParams {
     /// [`DIFF_LIMIT_DEFAULT`].
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub limit: Option<u32>,
+    /// Who the request is made for: a changed path is listed when this
+    /// caller may read it.
+    pub role: Role,
 }
 
 /// How a path changed (`zfs diff`'s first column).
@@ -1402,6 +1405,9 @@ pub struct ZfsResolvePath;
 #[serde(deny_unknown_fields)]
 pub struct ZfsResolvePathParams {
     pub path: PathRef,
+    /// Who the request is made for: the path is judged as this caller
+    /// would be judged reading it.
+    pub role: Role,
 }
 
 /// All absent when the path is not on a ZFS filesystem.

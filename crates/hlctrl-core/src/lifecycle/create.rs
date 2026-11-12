@@ -138,9 +138,7 @@ async fn existing_dir(
         _ => "directory",
     };
     let is_it = match storage {
-        Storage::Btrfs => super::storage::subvolume_uuid(ctx, node, at)
-            .await
-            .is_ok_and(|u| u.is_some()),
+        Storage::Btrfs => super::storage::is_subvolume(ctx, node, at).await?,
         _ => here.kind == Some(hlctrl_priv::proto::types::Kind::Dir),
     };
     if !is_it {
@@ -317,6 +315,9 @@ pub async fn plan(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<CreatePlan> 
         unlisted_datasets: unlisted.into_iter().collect(),
         props: caller_props,
         self_target: None,
+        new_items: Vec::new(),
+        project_dir: None,
+        service: None,
     };
     let (dataset, create) = match zfs_plan {
         Some((d, c)) => (Some(d), Some(c)),
@@ -368,7 +369,10 @@ async fn plan_zfs(
     };
     let client = ctx.client(&req.node)?;
     let parent = client
-        .call::<ZfsResolvePath>(&ZfsResolvePathParams { path: at(".")? })
+        .call::<ZfsResolvePath>(&ZfsResolvePathParams {
+            path: at(".")?,
+            role: ctx.caller.role_outside_projects(),
+        })
         .await?;
     let Some(parent_ds) = parent
         .dataset
@@ -384,6 +388,7 @@ async fn plan_zfs(
     let here = client
         .call::<ZfsResolvePath>(&ZfsResolvePathParams {
             path: at(project.as_str())?,
+            role: ctx.caller.role_outside_projects(),
         })
         .await;
     let exists = match here {
@@ -521,6 +526,79 @@ async fn write_once(
     Ok(StepEnd::Done(json!({"path": resolved.path})))
 }
 
+/// The sanoid section of `dataset` with `use_template` `template` (the
+/// node's `datasets.sanoid_template`), as `op`: skipped with why when no
+/// template is configured, the policy has no sanoid section, the section
+/// exists or a recursive ancestor section covers it. The `bool` is `true`
+/// when the node generates `sanoid.conf` itself (NixOS): the step is
+/// skipped and the caller leaves the section for the owner.
+///
+/// # Errors
+///
+/// The helper's.
+pub(crate) async fn ensure_sanoid(
+    ctx: &LifecycleCtx<'_>,
+    node: &str,
+    op: &str,
+    dataset: &DatasetName,
+    template: Option<&str>,
+) -> Result<(StepEnd, bool)> {
+    let Some(t) = template else {
+        return Ok((
+            StepEnd::Skipped("no sanoid_template for this node".into()),
+            false,
+        ));
+    };
+    let ds = Dataset::parse(&dataset.to_string()).map_err(|e| invalid(e.to_string()))?;
+    let zfs = ctx.zfs(node, op).await?;
+    let got = match zfs.sanoid_get(&ds).await {
+        Ok(g) => g,
+        Err(HlError::Denied { .. }) => {
+            return Ok((
+                StepEnd::Skipped("the node's policy has no sanoid section".into()),
+                false,
+            ));
+        }
+        Err(HlError::Helper { error, .. })
+            if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable =>
+        {
+            return Ok((
+                StepEnd::Skipped("sanoid.conf is the node's configuration".into()),
+                true,
+            ));
+        }
+        Err(e) => return Err(e),
+    };
+    if got.sections.iter().any(|s| s.name == ds.to_string()) {
+        return Ok((StepEnd::Skipped("the section exists".into()), false));
+    }
+    if got
+        .effective
+        .as_ref()
+        .and_then(|e| e.source.as_ref())
+        .is_some_and(|s| s.inherited)
+    {
+        return Ok((
+            StepEnd::Skipped("a recursive ancestor section covers it".into()),
+            false,
+        ));
+    }
+    let set = crate::fs::sanoid::SetRequest::parse(
+        &ds,
+        &got.sha256.to_string(),
+        Some(&[t.to_string()]),
+        None,
+        None,
+        None,
+        None,
+    )?;
+    let r = zfs.sanoid_set(&set).await?;
+    Ok((
+        StepEnd::Done(serde_json::to_value(r).unwrap_or_default()),
+        false,
+    ))
+}
+
 /// Plan, ask, run.
 ///
 /// # Errors
@@ -555,52 +633,16 @@ pub async fn create(ctx: &LifecycleCtx<'_>, req: CreateReq) -> Result<Journal> {
     let mut nix = false;
     if let Some(dataset) = &p.dataset {
         run.step("sanoid", async {
-            let Some(t) = &p.template else {
-                return Ok(StepEnd::Skipped("no sanoid_template for this node".into()));
-            };
-            let ds = Dataset::parse(&dataset.to_string()).map_err(|e| invalid(e.to_string()))?;
-            let zfs = ctx.zfs(node, Lifecycle::Create.op()).await?;
-            let got = match zfs.sanoid_get(&ds).await {
-                Ok(g) => g,
-                Err(HlError::Denied { .. }) => {
-                    return Ok(StepEnd::Skipped(
-                        "the node's policy has no sanoid section".into(),
-                    ));
-                }
-                Err(HlError::Helper { error, .. })
-                    if error.kind == hlctrl_priv::proto::ErrorKind::Unavailable =>
-                {
-                    nix = true;
-                    return Ok(StepEnd::Skipped(
-                        "sanoid.conf is the node's configuration".into(),
-                    ));
-                }
-                Err(e) => return Err(e),
-            };
-            if got.sections.iter().any(|s| s.name == ds.to_string()) {
-                return Ok(StepEnd::Skipped("the section exists".into()));
-            }
-            if got
-                .effective
-                .as_ref()
-                .and_then(|e| e.source.as_ref())
-                .is_some_and(|s| s.inherited)
-            {
-                return Ok(StepEnd::Skipped(
-                    "a recursive ancestor section covers it".into(),
-                ));
-            }
-            let set = crate::fs::sanoid::SetRequest::parse(
-                &ds,
-                &got.sha256.to_string(),
-                Some(std::slice::from_ref(t)),
-                None,
-                None,
-                None,
-                None,
-            )?;
-            let r = zfs.sanoid_set(&set).await?;
-            Ok(StepEnd::Done(serde_json::to_value(r).unwrap_or_default()))
+            let (end, generated) = ensure_sanoid(
+                ctx,
+                node,
+                Lifecycle::Create.op(),
+                dataset,
+                p.template.as_deref(),
+            )
+            .await?;
+            nix = generated;
+            Ok(end)
         })
         .await;
         if nix {

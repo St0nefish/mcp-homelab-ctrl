@@ -88,6 +88,9 @@ const MAX_LABEL_LEN: usize = 128;
 const UNGRANTABLE_OPS: &[&str] = &[
     "secret.set",
     "secret.check",
+    // A recursive removal is the admin's `rm -r`; a grant removes files and
+    // empty directories one at a time.
+    "dir.remove_tree",
     // The project lifecycles that reach beyond a project: traefik, the
     // replica, other projects' references, node policy.
     "project.route",
@@ -95,6 +98,12 @@ const UNGRANTABLE_OPS: &[&str] = &[
     "project.teardown_preflight",
     "project.rename",
     "project.rename_preflight",
+    // Docker volumes are the operator's: the helper lists them to the admin
+    // alone, and a removal destroys data no snapshot covers.
+    "docker.volume_ls",
+    "docker.volume_remove",
+    // A dataset's properties are read as the admin, across the node.
+    "describe.dataset",
     // The baseline is the ceiling a grant works up to; only the admin moves it.
     "compose.baseline_set",
     "compose.baseline_add",
@@ -3152,7 +3161,7 @@ pub fn schema(requires_approval: impl Fn(&str) -> bool, max_ttl_minutes: u32) ->
     let ops: Vec<serde_json::Value> = crate::ops::TOOL_OPS
         .iter()
         .filter(|e| e.grantable)
-        .flat_map(|e| e.ops.iter().map(move |op| (e, *op)))
+        .flat_map(|e| e.grantable_ops().map(move |op| (e, op)))
         .map(|(e, op)| {
             let kinds = e.kinds_of(op);
             let accepted: Vec<&str> = types
@@ -5215,10 +5224,11 @@ mod patch_tests {
         let listed: Vec<&str> = ops.iter().map(|o| o["op"].as_str().unwrap()).collect();
         let grantable: Vec<&str> = crate::ops::TOOL_OPS
             .iter()
-            .filter(|e| e.grantable)
-            .flat_map(|e| e.ops.iter().copied())
+            .flat_map(|e| e.grantable_ops())
             .collect();
         assert_eq!(listed, grantable);
+        assert!(!listed.contains(&"dir.remove_tree"));
+        assert!(!listed.contains(&"docker.volume_ls") && !listed.contains(&"docker.volume_remove"));
         assert!(!listed.contains(&"secret.set") && !listed.contains(&"grant.create"));
         for o in ops {
             let op = o["op"].as_str().unwrap();

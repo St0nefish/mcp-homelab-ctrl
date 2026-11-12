@@ -18,7 +18,9 @@ use hlctrl_core::inventory::Inventory;
 use hlctrl_core::lifecycle::ctx::LifecycleCtx;
 use hlctrl_core::lifecycle::judge::{ApprovalAsk, LifecycleJudge};
 use hlctrl_core::types::ServiceMatch;
+use hlctrl_priv::proto::docker_ops::RenderItem;
 use hlctrl_priv::proto::ops::HolderTool;
+use hlctrl_priv::proto::role::AllowanceFields;
 use serde_json::{Map, json};
 
 use crate::HomelabServer;
@@ -33,18 +35,57 @@ pub(crate) struct McpJudge<'a> {
     pub tool: &'static str,
     pub inv: &'a Inventory,
     pub gate: ContentGate,
+    /// The compose items the approval asked about (`new_items`), for the
+    /// handler to record in the project's baseline once the call ran.
+    pub asked: std::sync::Mutex<Vec<RenderItem>>,
+}
+
+impl<'a> McpJudge<'a> {
+    pub(crate) fn new(
+        server: &'a HomelabServer,
+        principal: &'a Principal,
+        tool: &'static str,
+        inv: &'a Inventory,
+    ) -> Self {
+        Self {
+            server,
+            principal,
+            tool,
+            inv,
+            gate: HomelabServer::lifecycle_gate(principal),
+            asked: std::sync::Mutex::new(Vec::new()),
+        }
+    }
+
+    /// The items the approval asked about, taken.
+    pub(crate) fn take_asked(&self) -> Vec<RenderItem> {
+        std::mem::take(&mut *self.asked.lock().unwrap_or_else(|e| e.into_inner()))
+    }
 }
 
 #[async_trait]
 impl LifecycleJudge for McpJudge<'_> {
     async fn approve(&self, ask: &ApprovalAsk) -> Result<(), HlError> {
-        self.server
+        let items = self
+            .server
             .approve_lifecycle(self.principal, self.tool, ask)
-            .await
+            .await?;
+        self.asked
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .extend(items);
+        Ok(())
     }
 
     fn write_gate(&self) -> WriteGate<'_> {
         WriteGate::fixed(&self.gate)
+    }
+
+    fn report_shared(&self, node: &str) -> Option<AllowanceFields> {
+        match self.principal {
+            Principal::Grant(_) => None,
+            _ => Some(self.server.report_shared(node)),
+        }
     }
 
     async fn self_network(&self, node: &str, target: &str, op: &str) -> Result<(), HlError> {
@@ -68,16 +109,18 @@ impl LifecycleJudge for McpJudge<'_> {
 
 impl HomelabServer {
     /// The one approval of a lifecycle call of `tool`: every step, with
-    /// what in it fires a trigger. Nothing is asked of a `dynamic` tool
-    /// whose plan fires no trigger, nor of a grant.
+    /// what in it fires a trigger (the compose items its write adds among
+    /// them, through the content triggers). Nothing is asked of a `dynamic`
+    /// tool whose plan fires no trigger, nor of a grant. The compose items
+    /// it asked about, for the baseline record.
     pub(crate) async fn approve_lifecycle(
         &self,
         principal: &Principal,
         tool: &str,
         ask: &ApprovalAsk,
-    ) -> Result<(), HlError> {
+    ) -> Result<Vec<RenderItem>, HlError> {
         if matches!(principal, Principal::Grant(_)) {
-            return Ok(());
+            return Ok(Vec::new());
         }
         let policy = self.policy.current();
         let cfg = policy.approval();
@@ -108,8 +151,19 @@ impl HomelabServer {
         {
             reasons.push(Reason::SelfTarget { what: what.clone() });
         }
+        let items = if cfg.tool_mode(tool) == ToolMode::Never {
+            Vec::new()
+        } else {
+            crate::approval::triggers::evaluate(&ask.new_items, &t, ask.project_dir.as_deref())
+        };
+        if !items.is_empty() {
+            reasons.push(Reason::NewItems {
+                items: items.clone(),
+                omitted: 0,
+            });
+        }
         if reasons.is_empty() && cfg.tool_mode(tool) != ToolMode::Always {
-            return Ok(());
+            return Ok(Vec::new());
         }
         reasons.insert(
             0,
@@ -121,6 +175,9 @@ impl HomelabServer {
         let mut target = Map::new();
         target.insert("node".into(), json!(ask.node));
         target.insert("project".into(), json!(ask.project));
+        if let Some(s) = &ask.service {
+            target.insert("service".into(), json!(s));
+        }
         self.require_approval(
             principal,
             ApprovalRequest {
@@ -131,7 +188,8 @@ impl HomelabServer {
                 reasons,
             },
         )
-        .await
+        .await?;
+        Ok(items)
     }
 
     /// The self-network guard of a lifecycle step: `op` (`compose.up`,

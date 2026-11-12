@@ -1,0 +1,553 @@
+#![allow(clippy::unwrap_used, clippy::expect_used)]
+
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
+use hlctrl_priv::proto::Method;
+use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+use serde_json::Value;
+
+use super::*;
+use crate::caller::{CallerRole, TenantAllowance};
+use crate::config::Config;
+use crate::inventory::Inventory;
+use crate::lifecycle::lab::{Filesystem, Lab, NODE};
+
+/// A value only a secret file holds, low in entropy so only the helper's
+/// `secret.scrub` can catch it.
+const FILE_SECRET: &str = "aaaabbbbccccdddd";
+/// A literal password in the compose file's `environment`.
+const ENV_SECRET: &str = "hunter2-literal-pw";
+
+/// `media` with a bind inside its directory, one outside it, a named
+/// volume, a healthcheck, an environment with a secret, a label and a
+/// command that carry secrets.
+fn media_compose(apps: &str) -> String {
+    format!(
+        "name: media\n\nservices:\n  web:\n    image: nginx:latest\n    \
+         environment:\n      DB_PASSWORD: {ENV_SECRET}\n      PLAIN: x\n    \
+         labels:\n      app.note: \"{FILE_SECRET}\"\n      app.token: tok\n    \
+         command: [\"--api-key=Zx9fQ2LpW8vR4tYbN3kM\", \"--verbose\"]\n    \
+         healthcheck:\n      test: [\"CMD\", \"true\"]\n    \
+         secrets:\n      - db\n    \
+         volumes:\n      - ./data:/data\n      - {apps}/shared:/shared:ro\n      - cache:/cache\n    \
+         networks:\n      net-media: {{}}\n      net-rp-media: {{}}\n  \
+         worker:\n    image: busybox:latest\n    volumes:\n      - cache:/cache\n    \
+         networks:\n      - net-media\n\n\
+         volumes:\n  cache:\n    name: media-cache\n\n\
+         secrets:\n  db:\n    file: ./secrets/db.env\n\n\
+         networks:\n  net-media:\n    name: net-media\n    internal: true\n  net-rp-media:\n    \
+         name: net-rp-media\n    external: true\n"
+    )
+}
+
+struct T {
+    lab: Lab,
+    inv: Inventory,
+    cfg: Config,
+}
+
+impl T {
+    fn new() -> Option<Self> {
+        Self::on(Filesystem::Zfs)
+    }
+
+    fn on(fs: Filesystem) -> Option<Self> {
+        let lab = Lab::with(fs)?;
+        let apps = lab.apps();
+        std::fs::write(
+            apps.join("media/compose.yaml"),
+            media_compose(&apps.display().to_string()),
+        )
+        .unwrap();
+        std::fs::create_dir_all(apps.join("media/data")).unwrap();
+        std::fs::create_dir_all(apps.join("media/misc")).unwrap();
+        std::fs::create_dir_all(apps.join("shared")).unwrap();
+        std::fs::write(
+            apps.join("media/secrets/db.env"),
+            format!("DB_PASSWORD={FILE_SECRET}\n"),
+        )
+        .unwrap();
+        Some(Self {
+            inv: lab.inventory(),
+            cfg: Config::with_state_root("/nonexistent"),
+            lab,
+        })
+    }
+
+    fn ex(&self, caller: CallerRole) -> Explore<'_> {
+        Explore {
+            runner: Arc::new(self.lab.h.clone()),
+            inv: &self.inv,
+            cfg: &self.cfg,
+            caller,
+        }
+    }
+
+    fn apps(&self) -> String {
+        self.lab.apps().display().to_string()
+    }
+}
+
+fn tenant() -> CallerRole {
+    CallerRole::Tenant(TenantAllowance::none())
+}
+
+fn media_only() -> BTreeSet<String> {
+    ["media".to_string()].into()
+}
+
+#[tokio::test]
+async fn project_detail_names_storage_services_and_next_calls() {
+    let Some(t) = T::new() else { return };
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    let apps = t.apps();
+    assert_eq!(d.kind, "project");
+    assert_eq!(
+        d.project_dir.as_deref(),
+        Some(format!("{apps}/media").as_str())
+    );
+    assert_eq!(d.compose_files, [format!("{apps}/media/compose.yaml")]);
+    assert_eq!(d.env_file, Some(format!("{apps}/media/.env")));
+    assert_eq!(d.storage, Some(StorageKind::Dataset));
+    assert_eq!(d.dataset.as_ref().unwrap().name, "tank/apps/media");
+    assert!(d.render_error.is_none(), "{d:?}");
+    let web = d.services.iter().find(|s| s.name == "web").unwrap();
+    assert_eq!(web.state, "running");
+    assert_eq!(web.containers, ["media-web"]);
+    assert_eq!(web.image.as_deref(), Some("nginx:latest"));
+    assert_eq!(web.networks, ["net-media", "net-rp-media"]);
+    assert_eq!(web.healthcheck, Some(true));
+    assert_eq!(web.drift.as_deref(), Some("current"));
+    let binds: Vec<(&str, &str, bool)> = web
+        .mounts
+        .iter()
+        .map(|m| (m.kind.as_str(), m.source.as_deref().unwrap(), m.read_only))
+        .collect();
+    assert_eq!(
+        binds,
+        [
+            ("bind", format!("{apps}/media/data").as_str(), false),
+            ("bind", format!("{apps}/shared").as_str(), true),
+            ("volume", "media-cache", false),
+        ]
+    );
+    let worker = d.services.iter().find(|s| s.name == "worker").unwrap();
+    assert_eq!(worker.state, "absent");
+    assert_eq!(worker.healthcheck, Some(false));
+    assert_eq!(d.volumes[0].name, "media-cache");
+    assert!(
+        d.networks
+            .iter()
+            .any(|n| n.name == "net-rp-media" && n.external)
+    );
+    let tools: Vec<&str> = d.next.iter().map(|n| n.tool.as_str()).collect();
+    for tool in [
+        "homelab_compose",
+        "homelab_describe",
+        "homelab_logs",
+        "homelab_file_read",
+    ] {
+        assert!(tools.contains(&tool), "{tools:?}");
+    }
+    // No value of the environment, of a label or of a secret.
+    let text = serde_json::to_string(&d).unwrap();
+    assert!(
+        !text.contains(ENV_SECRET) && !text.contains(FILE_SECRET),
+        "{text}"
+    );
+}
+
+#[tokio::test]
+async fn a_plain_directory_project_lives_in_its_parent_dataset() {
+    let Some(t) = T::new() else { return };
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "traefik")
+        .await
+        .unwrap();
+    assert_eq!(d.storage, Some(StorageKind::Directory));
+    let ds = d.dataset.unwrap();
+    assert_eq!((ds.name.as_str(), ds.is_root), ("tank/apps", false));
+    assert_eq!(ds.relative_path.as_deref(), Some("traefik"));
+}
+
+#[tokio::test]
+async fn off_zfs_a_project_has_no_dataset() {
+    let Some(t) = T::on(Filesystem::Btrfs) else {
+        return;
+    };
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(d.storage, Some(StorageKind::Subvolume));
+    assert!(d.dataset.is_none());
+    let Some(t) = T::on(Filesystem::Directory) else {
+        return;
+    };
+    let d = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "media")
+        .await
+        .unwrap();
+    assert_eq!(d.storage, Some(StorageKind::Directory));
+}
+
+#[tokio::test]
+async fn an_unknown_project_is_not_found() {
+    let Some(t) = T::new() else { return };
+    let e = t
+        .ex(CallerRole::Admin)
+        .project_detail(NODE, "nope")
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+}
+
+#[tokio::test]
+async fn which_detail_groups_matches_by_project() {
+    let Some(t) = T::new() else { return };
+    let ex = t.ex(CallerRole::Admin);
+    let found = crate::discovery::which(&t.lab.h, &t.inv, &t.cfg, "media", None)
+        .await
+        .unwrap();
+    assert!(detail_default(&found.matches));
+    let d = ex.which_detail(&found.matches).await;
+    assert!(d.detail);
+    assert_eq!(d.projects.len(), 1);
+    assert_eq!(d.projects[0].project, "media");
+    // A broad search over two projects is not detailed by default.
+    let all = crate::discovery::which(&t.lab.h, &t.inv, &t.cfg, "-", None).await;
+    assert!(all.is_err(), "a name starting with - is refused");
+    let mut two = found.matches.clone();
+    two.extend(
+        crate::discovery::which(&t.lab.h, &t.inv, &t.cfg, "traefik", None)
+            .await
+            .unwrap()
+            .matches,
+    );
+    assert!(!detail_default(&two));
+}
+
+#[tokio::test]
+async fn paths_are_classified_with_their_owners() {
+    let Some(t) = T::new() else { return };
+    let ex = t.ex(CallerRole::Admin);
+    let apps = t.apps();
+    let ask = |p: String| {
+        let ex = &ex;
+        async move { ex.classify_path(NODE, &p, None).await.unwrap() }
+    };
+
+    let p = ask(format!("{apps}/media")).await;
+    assert_eq!(p.kind, PathKind::Project);
+    assert_eq!(p.project.as_deref(), Some("media"));
+    assert_eq!(p.relative_path.as_deref(), Some(""));
+    let ds = p.dataset.as_ref().unwrap();
+    assert_eq!((ds.name.as_str(), ds.is_root), ("tank/apps/media", true));
+    assert!(
+        p.bindings
+            .iter()
+            .any(|b| b.relation == Relation::Contains && b.service == "web"),
+        "{p:?}"
+    );
+
+    let p = ask(format!("{apps}/media/data/")).await;
+    assert_eq!(p.kind, PathKind::ServiceDir);
+    assert_eq!(p.relative_path.as_deref(), Some("data"));
+    assert_eq!(p.bindings.len(), 1, "{p:?}");
+    assert_eq!(p.bindings[0].relation, Relation::Same);
+    assert_eq!(p.bindings[0].target, "/data");
+    assert!(p.next.iter().any(|n| n.tool == "homelab_file_read"
+        && n.args["path"] == "data/"
+        && n.args["service"] == "media"));
+
+    let p = ask(format!("{apps}/media/compose.yaml")).await;
+    assert_eq!(p.kind, PathKind::File);
+    assert_eq!(p.project.as_deref(), Some("media"));
+
+    let p = ask(format!("{apps}/media/misc")).await;
+    assert_eq!(p.kind, PathKind::Directory);
+    assert!(p.bindings.is_empty());
+
+    // A bind source outside every project directory.
+    let p = ask(format!("{apps}/shared")).await;
+    assert_eq!(p.kind, PathKind::ServiceDir);
+    assert!(p.project.is_none());
+    assert!(p.bindings[0].read_only);
+
+    // The projects root is the mountpoint of tank/apps.
+    let p = ask(apps.clone()).await;
+    assert_eq!(p.kind, PathKind::Dataset);
+    assert!(p.dataset.as_ref().unwrap().is_root);
+
+    let p = ask(format!("{apps}/media/nothing-here")).await;
+    assert_eq!(p.kind, PathKind::None);
+    assert_eq!(p.exists, Some(false));
+    assert_eq!(p.project.as_deref(), Some("media"));
+}
+
+#[tokio::test]
+async fn a_bad_path_is_invalid_input() {
+    let Some(t) = T::new() else { return };
+    let ex = t.ex(CallerRole::Admin);
+    for bad in ["relative/x", "/a/../b", "/a/*"] {
+        let e = ex.classify_path(NODE, bad, None).await.unwrap_err();
+        assert!(matches!(e, HlError::InvalidInput { .. }), "{bad}: {e:?}");
+    }
+}
+
+#[tokio::test]
+async fn a_tenant_sees_nothing_outside_its_projects() {
+    let Some(t) = T::new() else { return };
+    let ex = t.ex(tenant());
+    let apps = t.apps();
+    let scope = media_only();
+    let before = t.lab.h.calls_of(Method::ComposeConfig).len();
+    let p = ex
+        .classify_path(NODE, &format!("{apps}/traefik"), Some(&scope))
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::None);
+    assert!(p.project.is_none() && p.bindings.is_empty() && p.dataset.is_none());
+    assert_eq!(p.exists, None);
+    // traefik was never rendered for it.
+    let rendered: Vec<String> = t.lab.h.calls_of(Method::ComposeConfig)[before..]
+        .iter()
+        .map(|c| c.params["project"].as_str().unwrap_or_default().to_string())
+        .collect();
+    assert!(!rendered.contains(&"traefik".to_string()), "{rendered:?}");
+    // Its own project's directory is classified.
+    let p = ex
+        .classify_path(NODE, &format!("{apps}/media/data"), Some(&scope))
+        .await
+        .unwrap();
+    assert_eq!(p.kind, PathKind::ServiceDir, "{p:?}");
+}
+
+#[tokio::test]
+async fn a_service_definition_never_carries_a_secret() {
+    let Some(t) = T::new() else { return };
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    let text = v.to_string();
+    assert!(!text.contains(ENV_SECRET), "{text}");
+    assert!(!text.contains(FILE_SECRET), "{text}");
+    assert!(!text.contains("Zx9fQ2LpW8vR4tYbN3kM"), "{text}");
+    assert_eq!(v["env_keys"], serde_json::json!(["DB_PASSWORD", "PLAIN"]));
+    let def = &v["definition"];
+    assert!(def.is_object(), "{v}");
+    assert!(def.get("environment").is_none());
+    assert_eq!(def["labels"]["app.token"], REDACTED);
+    assert_eq!(def["command"][1], "--verbose");
+    assert_eq!(v["secrets"][0]["name"], "db");
+    assert_eq!(
+        v["secrets"][0]["file"],
+        format!("{}/media/secrets/db.env", t.apps())
+    );
+    // The cache volume is shared with worker; net-media too.
+    let cache = v["mounts"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|m| m["source"] == "media-cache")
+        .unwrap();
+    assert_eq!(cache["shared_with"], serde_json::json!(["worker"]));
+    let net = v["networks"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|n| n["name"] == "net-media")
+        .unwrap();
+    assert_eq!(net["shared_with"], serde_json::json!(["worker"]));
+    assert_eq!(v["dataset"]["name"], "tank/apps/media");
+}
+
+#[tokio::test]
+async fn a_failed_scrub_withholds_the_definition() {
+    let Some(t) = T::new() else { return };
+    t.lab
+        .h
+        .on::<hlctrl_priv::proto::fs_ops::SecretScrub, _>(|_| {
+            Err(hlctrl_priv::proto::HelperError::new(
+                hlctrl_priv::proto::ErrorKind::Internal,
+                "scrub failed (test)",
+            ))
+        });
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Service,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: Some("web".into()),
+        })
+        .await
+        .unwrap();
+    assert!(v["definition"].is_null(), "{v}");
+    assert!(v["definition_withheld"].as_str().unwrap().contains("scrub"));
+    assert!(!v.to_string().contains(FILE_SECRET));
+}
+
+#[tokio::test]
+async fn a_project_description_lists_env_keys_without_values() {
+    let Some(t) = T::new() else { return };
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Project,
+            node: NODE.into(),
+            project: Some("media".into()),
+            name: None,
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["kind"], "project");
+    assert_eq!(v["env_keys"], serde_json::json!(["PROJECT_BASE_PATH"]));
+    assert!(!v.to_string().contains(&format!("={}", t.apps())), "{v}");
+    // The lab serves no baseline: said so, not an error.
+    assert!(v.get("baseline").is_some());
+}
+
+#[tokio::test]
+async fn networks_are_described_live_for_the_admin_and_from_compose_for_a_tenant() {
+    let Some(t) = T::new() else { return };
+    let req = |project: Option<&str>| DescribeReq {
+        kind: DescribeKind::Network,
+        node: NODE.into(),
+        project: project.map(str::to_string),
+        name: Some("net-media".into()),
+    };
+    let v = t.ex(CallerRole::Admin).describe(&req(None)).await.unwrap();
+    assert_eq!(v["live"], true);
+    assert_eq!(v["project"], "media");
+    assert_eq!(v["containers"][0]["container"], "media-web");
+    let v = t.ex(tenant()).describe(&req(Some("media"))).await.unwrap();
+    assert_eq!(v["live"], false);
+    assert_eq!(v["services"], serde_json::json!(["web", "worker"]));
+    // A tenant must name its project, and a network outside it is not found.
+    let e = t.ex(tenant()).describe(&req(None)).await.unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+    let mut other = req(Some("media"));
+    other.name = Some("net-traefik".into());
+    let e = t.ex(tenant()).describe(&other).await.unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+    let e = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            name: Some("net-*".into()),
+            ..req(None)
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::InvalidInput { .. }), "{e:?}");
+}
+
+#[tokio::test]
+async fn volumes_are_described_with_their_containers() {
+    let Some(t) = T::new() else { return };
+    t.lab.h.with_volume_store(vec![VolumeDetail {
+        name: "media-cache".into(),
+        driver: "local".into(),
+        project: Some("media".into()),
+        compose_volume: Some("cache".into()),
+        containers: vec![VolumeUser {
+            container: "media-web".into(),
+            running: true,
+        }],
+        ..VolumeDetail::default()
+    }]);
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Volume,
+            node: NODE.into(),
+            project: None,
+            name: Some("media-cache".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["project"], "media");
+    assert_eq!(v["orphan"], false);
+    assert_eq!(v["containers"][0]["container"], "media-web");
+    let e = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Volume,
+            node: NODE.into(),
+            project: None,
+            name: Some("nope".into()),
+        })
+        .await
+        .unwrap_err();
+    assert!(matches!(e, HlError::NotFound { .. }), "{e:?}");
+}
+
+#[tokio::test]
+async fn a_dataset_is_described_with_its_projects() {
+    let Some(t) = T::new() else { return };
+    let v = t
+        .ex(CallerRole::Admin)
+        .describe(&DescribeReq {
+            kind: DescribeKind::Dataset,
+            node: NODE.into(),
+            project: None,
+            name: Some("tank/apps/media".into()),
+        })
+        .await
+        .unwrap();
+    assert_eq!(v["mountpoint"], format!("{}/media", t.apps()));
+    assert_eq!(v["properties"]["type"]["value"], "filesystem");
+    assert_eq!(v["snapshots"], 1);
+    assert_eq!(v["projects"][0]["project"], "media");
+}
+
+#[test]
+fn redaction_keeps_structure_and_drops_secrets() {
+    let mut v: Value = serde_json::json!({
+        "image": "ghcr.io/linuxserver/jellyfin-long-name:latest",
+        "labels": {"a": "plain", "b.password": "x", "c": "k9Qz7LpW2vR8tYbN3mXc"},
+        "command": ["--token=abc", "--mode=fast"],
+        "volumes": [{"source": "/data", "target": "/data"}],
+        "x-api_key": 42,
+    });
+    redact(&mut v, false, false);
+    assert_eq!(v["image"], "ghcr.io/linuxserver/jellyfin-long-name:latest");
+    assert_eq!(v["labels"]["a"], "plain");
+    assert_eq!(v["labels"]["b.password"], REDACTED);
+    assert_eq!(v["labels"]["c"], REDACTED);
+    assert_eq!(v["command"][0], REDACTED);
+    assert_eq!(v["command"][1], "--mode=fast");
+    assert_eq!(v["volumes"][0]["source"], "/data");
+    assert_eq!(v["x-api_key"], REDACTED);
+}
+
+#[test]
+fn env_keys_never_keep_values() {
+    assert_eq!(
+        env_keys("# c\nA=1\nexport B=two\n\nA=again\nnot a pair\n"),
+        ["A", "B"]
+    );
+}
+
+#[test]
+fn relative_to_is_component_wise() {
+    assert_eq!(relative_to("/a/b", "/a/b").as_deref(), Some(""));
+    assert_eq!(relative_to("/a/b", "/a/b/c/d").as_deref(), Some("c/d"));
+    assert_eq!(relative_to("/a/b", "/a/bc"), None);
+    assert_eq!(relative_to("/", "/x").as_deref(), Some("x"));
+}

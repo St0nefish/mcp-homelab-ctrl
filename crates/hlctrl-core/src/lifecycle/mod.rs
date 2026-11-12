@@ -1,5 +1,6 @@
-//! Project lifecycles: create, teardown, rename and route a compose project,
-//! and read a node's drift. Shared by the MCP tools (`homelab_project_*`,
+//! Project and service lifecycles: create, teardown, rename and route a
+//! compose project, add a service to one or take one out ([`service`]), and read a node's
+//! drift. Shared by the MCP tools (`homelab_project_*`, `homelab_service_*`,
 //! `homelab_drift`) and their `hlctrl` twins.
 //!
 //! Every lifecycle is plan-then-execute:
@@ -37,6 +38,9 @@ pub mod route;
 pub mod rp;
 pub mod scaffold;
 pub mod scan;
+pub mod service;
+#[cfg(test)]
+mod service_tests;
 pub mod storage;
 pub mod teardown;
 #[cfg(test)]
@@ -57,6 +61,10 @@ pub enum Lifecycle {
     Teardown,
     Rename,
     Route,
+    /// A service added to a project ([`service`]).
+    ServiceCreate,
+    /// A service taken out of a project ([`service`]).
+    ServiceRemove,
 }
 
 impl Lifecycle {
@@ -66,6 +74,8 @@ impl Lifecycle {
             Lifecycle::Teardown => "teardown",
             Lifecycle::Rename => "rename",
             Lifecycle::Route => "route",
+            Lifecycle::ServiceCreate => "service_create",
+            Lifecycle::ServiceRemove => "service_remove",
         }
     }
 
@@ -76,6 +86,8 @@ impl Lifecycle {
             Lifecycle::Teardown => "project.teardown",
             Lifecycle::Rename => "project.rename",
             Lifecycle::Route => "project.route",
+            Lifecycle::ServiceCreate => service::CREATE_OP,
+            Lifecycle::ServiceRemove => service::REMOVE_OP,
         }
     }
 }
@@ -177,6 +189,62 @@ pub struct Dependent {
     pub fixable: bool,
 }
 
+/// One thing a service removal takes, keeps or would take
+/// ([`service::remove`]): its kind (`container`, `bind_dir`, `bind_file`,
+/// `env_file`, `config_file`, `dataset`, `subvolume`, `volume`, `network`,
+/// `env_key`, `secret`, `config`, `fragment`), its name as the project names
+/// it, and why it is kept.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RemovalItem {
+    pub kind: String,
+    pub name: String,
+    /// The path, docker name or dataset it is on the node.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub detail: Option<String>,
+    /// Its removal cannot be undone (no snapshot holds it).
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub irreversible: bool,
+    /// Why it is kept.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub why: Option<String>,
+    /// The other services that use it (a kept item).
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub shared_with: Vec<String>,
+}
+
+impl RemovalItem {
+    pub fn new(kind: &str, name: impl Into<String>) -> Self {
+        Self {
+            kind: kind.to_string(),
+            name: name.into(),
+            detail: None,
+            irreversible: false,
+            why: None,
+            shared_with: Vec::new(),
+        }
+    }
+
+    pub fn detail(mut self, d: impl Into<String>) -> Self {
+        self.detail = Some(d.into());
+        self
+    }
+
+    pub fn irreversible(mut self, yes: bool) -> Self {
+        self.irreversible = yes;
+        self
+    }
+
+    pub fn why(mut self, w: impl Into<String>) -> Self {
+        self.why = Some(w.into());
+        self
+    }
+
+    pub fn shared(mut self, with: Vec<String>) -> Self {
+        self.shared_with = with;
+        self
+    }
+}
+
 /// What a lifecycle call did, step by step: the result of every lifecycle
 /// tool and command.
 #[derive(Debug, Clone, PartialEq, Serialize)]
@@ -190,6 +258,20 @@ pub struct Journal {
     pub dependents: Vec<Dependent>,
     pub left_for_you: Vec<LeftItem>,
     pub warnings: Vec<String>,
+    /// A service removal's items: what it removes (a preflight: would
+    /// remove), and what it keeps and why.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub removed: Vec<RemovalItem>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub kept: Vec<RemovalItem>,
+    /// A preflight's digest of what the call would do (its steps and the
+    /// text it would write), for the service lifecycles.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub plan_digest: Option<String>,
+    /// What the node holds once the run ended (a service lifecycle's
+    /// `verify` step): read back, not assumed.
+    #[serde(skip_serializing_if = "Value::is_null")]
+    pub post_state: Value,
     #[serde(skip_serializing_if = "Value::is_null")]
     pub changelog: Value,
 }
@@ -216,6 +298,10 @@ impl Journal {
             dependents: Vec::new(),
             left_for_you: Vec::new(),
             warnings: Vec::new(),
+            removed: Vec::new(),
+            kept: Vec::new(),
+            plan_digest: None,
+            post_state: Value::Null,
             changelog: Value::Null,
         }
     }
@@ -271,6 +357,30 @@ impl Journal {
                     "  [{}] {} {}{line}: {}\n",
                     d.id, d.kind, d.where_, d.text
                 ));
+            }
+        }
+        for (title, items) in [("removes", &self.removed), ("kept", &self.kept)] {
+            if items.is_empty() {
+                continue;
+            }
+            out.push_str(&format!("{title}:\n"));
+            for i in items {
+                let detail = i
+                    .detail
+                    .as_ref()
+                    .map(|d| format!(" ({d})"))
+                    .unwrap_or_default();
+                let mut tail = String::new();
+                if i.irreversible {
+                    tail.push_str(" [irreversible]");
+                }
+                if !i.shared_with.is_empty() {
+                    tail.push_str(&format!(" shared with {}", i.shared_with.join(", ")));
+                }
+                if let Some(w) = &i.why {
+                    tail.push_str(&format!(" — {w}"));
+                }
+                out.push_str(&format!("  - {} {}{detail}{tail}\n", i.kind, i.name));
             }
         }
         if !self.left_for_you.is_empty() {

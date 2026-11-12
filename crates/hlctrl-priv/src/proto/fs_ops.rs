@@ -280,6 +280,52 @@ impl Op for DirRemove {
     type Result = Mutated;
 }
 
+/// `dir.remove_tree`: a directory and everything beneath it, the admin's
+/// only. Every entry is judged first; any refusal removes nothing.
+pub struct DirRemoveTree;
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+#[serde(deny_unknown_fields)]
+pub struct DirRemoveTreeParams {
+    pub path: FsPathRef,
+    /// Who the request is made for. A tenant is refused.
+    pub role: Role,
+    /// Judge and count the tree, remove nothing.
+    #[serde(default)]
+    pub dry_run: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[cfg_attr(test, derive(schemars::JsonSchema))]
+pub struct DirRemoveTreeResult {
+    /// The entries beneath the directory (the directory itself not counted).
+    pub entries: u64,
+    /// The size of every non-directory among them, in bytes.
+    pub bytes: u64,
+    /// Whether the tree was removed (`false` for a dry run).
+    pub removed: bool,
+    /// The directory as it was.
+    pub before: Option<Stat>,
+}
+
+/// The most entries beneath one `dir.remove_tree` target.
+pub const DIR_REMOVE_TREE_MAX_ENTRIES: u64 = 100_000;
+
+/// The deepest level beneath a `dir.remove_tree` target (its own entries are
+/// level 1).
+pub const DIR_REMOVE_TREE_MAX_DEPTH: u32 = 32;
+
+/// The most refusals a refused `dir.remove_tree` lists in
+/// `data.refusals`; `data.refused` counts them all.
+pub const DIR_REMOVE_TREE_REFUSALS_SHOWN: usize = 20;
+
+impl Op for DirRemoveTree {
+    const METHOD: Method = Method::DirRemoveTree;
+    type Params = DirRemoveTreeParams;
+    type Result = DirRemoveTreeResult;
+}
+
 // ---------------------------------------------------------------------------
 // file.*
 // ---------------------------------------------------------------------------

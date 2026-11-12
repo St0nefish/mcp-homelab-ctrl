@@ -1,0 +1,15 @@
+Remove directory /tank/apps/web/cache and everything in it of web on box1
+Why it asks: this tool always asks
+removes 1342 entries beneath it, 46.5 MiB (48731022 bytes)
+
+Reasons:
+  - every call of this tool asks for approval
+Target (as the server resolved it):
+  node: box1
+  project: web
+  path: /tank/apps/web/cache
+  kind: dir
+  recursive: true
+  entries: 1342
+  bytes: 48731022
+Tool: homelab_file_remove (dir.remove_tree)

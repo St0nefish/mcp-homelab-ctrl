@@ -45,6 +45,7 @@ pub mod btrfs_mutate;
 pub mod btrfs_target;
 pub mod capability;
 pub mod dataset_diff;
+pub mod dataset_owner;
 pub mod destroy;
 pub mod error;
 pub mod guard;

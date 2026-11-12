@@ -52,6 +52,7 @@ use clap::Subcommand;
 use serde_json::{Value, json};
 
 use hlctrl_core::HlError;
+use hlctrl_core::caller::CallerRole;
 use hlctrl_core::changelog::{ChangeRecord, EntryMode};
 use hlctrl_core::config::Config;
 use hlctrl_core::discovery::{NameMatch, exec_container, resolve_target, which, which_with};
@@ -750,8 +751,9 @@ pub enum FileTreeCmd {
         no_changelog: bool,
     },
 
-    /// Remove an EMPTY directory under a service's directory. IRREVERSIBLE
-    /// except through the pre-removal snapshot it prints.
+    /// Remove an empty directory under a service's directory, or with
+    /// `--recursive` a directory and everything in it. IRREVERSIBLE except
+    /// through the pre-removal snapshot it prints.
     ///
     /// `--reason` is recorded in the changelog.
     #[command(name = "dir-remove")]
@@ -764,6 +766,13 @@ pub enum FileTreeCmd {
         /// Directory to remove, relative to the service directory or root, or absolute with `--node` alone.
         #[arg(long)]
         path: String,
+        /// Remove the directory and everything beneath it (`rm -r`, op
+        /// `dir.remove_tree`). Every entry is judged first; one refused entry
+        /// (a secret, a blocked path, a hard-linked file, a nested mount or
+        /// dataset, a policy root, past the entry or depth bound) removes
+        /// nothing. Symlinks are removed as links, never followed.
+        #[arg(long, short = 'r')]
+        recursive: bool,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -1284,6 +1293,68 @@ pub enum RuntimeCmd {
         /// Remove every unused image older than this many hours (1 to 8760).
         #[arg(long)]
         unused_older_than_hours: Option<u32>,
+        /// Why; recorded in the changelog.
+        #[arg(long)]
+        reason: Option<String>,
+        /// Accepted for scripts and ignored: the command asks for no
+        /// confirmation.
+        #[arg(long, short = 'y')]
+        yes: bool,
+    },
+
+    /// Show which ZFS dataset owns an absolute path on a node (read-only):
+    /// the inverse of a dataset's mountpoint.
+    ///
+    /// The MCP tool `homelab_dataset_for_path`, with the same JSON answer:
+    /// `dataset` (null when the path is not on a ZFS dataset), `mountpoint`,
+    /// `relative_path` and, under `.zfs/snapshot/<s>`, `snapshot`. The path
+    /// must be at or under one of the node's policy roots. ZFS nodes only.
+    #[command(name = "dataset-for-path")]
+    DatasetForPath {
+        /// The inventory node the path is on.
+        node: String,
+        /// An absolute path on that node.
+        path: String,
+    },
+
+    /// List the docker volumes on a node (read-only): driver, compose
+    /// project and volume labels, the containers that mount each (stopped
+    /// ones too) and whether it is an orphan.
+    ///
+    /// The MCP tool `homelab_docker_volumes`, with the same JSON answer.
+    /// Admin only (the operator's tool; a grant cannot call it).
+    #[command(name = "docker-volumes")]
+    DockerVolumes {
+        /// The inventory node to ask.
+        node: String,
+        /// Only volumes no container references.
+        #[arg(long)]
+        orphans_only: bool,
+        /// Only volumes labelled with this compose project.
+        #[arg(long)]
+        project: Option<String>,
+        /// Also show each volume's size (slow with large volumes).
+        #[arg(long)]
+        include_size: bool,
+    },
+
+    /// Remove one docker volume on a node. IRREVERSIBLE: its data is gone.
+    ///
+    /// The MCP tool `homelab_docker_volume_remove`, with the same refusals.
+    /// `name` is a lookup key into the node's own volume list. A volume any
+    /// container mounts, running or stopped, is refused (`in_use`); remove
+    /// those containers first. `--expect-project` refuses the removal when
+    /// the volume's compose project label differs. `--reason` is recorded in
+    /// the changelog.
+    #[command(name = "docker-volume-remove")]
+    DockerVolumeRemove {
+        /// The inventory node the volume is on.
+        node: String,
+        /// The volume's name, as `docker-volumes` lists it.
+        name: String,
+        /// Refuse unless the volume is labelled with this compose project.
+        #[arg(long)]
+        expect_project: Option<String>,
         /// Why; recorded in the changelog.
         #[arg(long)]
         reason: Option<String>,
@@ -1866,6 +1937,7 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
             addr,
             node,
             path,
+            recursive,
             reason,
             no_changelog,
             yes: _,
@@ -1875,18 +1947,34 @@ async fn execute_file_tree(cmd: FileTreeCmd, env: &Env<'_>) -> Result<Value> {
                 .inv
                 .get(&resolved.node)
                 .ok_or_else(|| anyhow!("node {} left the inventory", resolved.node))?;
-            let holder = write_holder(HolderTool::Cli, "dir.remove", reason.as_deref());
-            let change =
-                file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
+            let op = if recursive {
+                "dir.remove_tree"
+            } else {
+                "dir.remove"
+            };
+            let holder = write_holder(HolderTool::Cli, op, reason.as_deref());
+            let (change, extra) = if recursive {
+                let (change, size) =
+                    file_remove::remove_dir_tree(env.runner.as_ref(), entry, &resolved, holder)
+                        .await?;
+                (
+                    change,
+                    json!({"path": resolved.path, "entries": size.entries, "bytes": size.bytes}),
+                )
+            } else {
+                let change =
+                    file_remove::remove_dir(env.runner.as_ref(), entry, &resolved, holder).await?;
+                (change, json!({"path": resolved.path}))
+            };
             let changelog = log_file_change(
                 env,
-                "dir.remove",
+                op,
                 &resolved,
                 reason.as_deref(),
                 EntryMode::from_flag(!no_changelog),
             )
             .await;
-            let mut body = change_value(&resolved.node, json!({"path": resolved.path}), &change);
+            let mut body = change_value(&resolved.node, extra, &change);
             body["changelog"] = changelog;
             Ok(body)
         }
@@ -3008,6 +3096,76 @@ async fn execute_runtime(cmd: RuntimeCmd, env: &Env<'_>) -> Result<Value> {
             Ok(body)
         }
 
+        RuntimeCmd::DatasetForPath { node, path } => {
+            let out = hlctrl_core::fs::dataset_owner::dataset_for_path(
+                Arc::clone(&env.runner),
+                env.inv,
+                env.cfg,
+                CallerRole::Admin,
+                &node,
+                &path,
+            )
+            .await?;
+            Ok(with_node(&node, &out))
+        }
+
+        RuntimeCmd::DockerVolumes {
+            node,
+            orphans_only,
+            project,
+            include_size,
+        } => {
+            let filter = node_ops::VolumeFilter::new(orphans_only, project.as_deref())?;
+            let out = node_ops::docker_volume_ls(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &node,
+                CallerRole::Admin,
+                include_size,
+                &filter,
+            )
+            .await?;
+            Ok(with_node(&node, &out))
+        }
+
+        RuntimeCmd::DockerVolumeRemove {
+            node,
+            name,
+            expect_project,
+            reason,
+            yes: _,
+        } => {
+            let out = node_ops::docker_volume_remove(
+                env.runner.as_ref(),
+                env.inv,
+                &env.cfg.deploy_user,
+                &node,
+                CallerRole::Admin,
+                &name,
+                expect_project.as_deref(),
+            )
+            .await?;
+            let subject = match &out.project {
+                Some(project) => format!("volume {} (project {project})", out.name),
+                None => format!("volume {}", out.name),
+            };
+            let changelog = env
+                .log(
+                    ChangeRecord {
+                        area: "docker",
+                        op: "volume.remove",
+                        node: &node,
+                        subject: &subject,
+                    },
+                    reason.as_deref(),
+                )
+                .await;
+            let mut body = with_node(&node, &out);
+            body["changelog"] = changelog;
+            Ok(body)
+        }
+
         RuntimeCmd::DockerExec {
             service,
             node,
@@ -3721,6 +3879,25 @@ mod tests {
     #[test]
     fn every_command_parses() {
         for args in [
+            &["docker-volumes", "box4"][..],
+            &[
+                "docker-volumes",
+                "box4",
+                "--orphans-only",
+                "--project",
+                "web",
+                "--include-size",
+            ],
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--expect-project",
+                "web",
+                "--reason",
+                "orphaned",
+                "-y",
+            ],
             &[
                 "file-edit",
                 "myapp",
@@ -4192,6 +4369,38 @@ mod tests {
             assert_eq!(body["capability"], capability);
         }
         assert!(h.logged().is_empty(), "the helper was never asked");
+    }
+
+    /// `dataset-for-path` prints the tool's answer: the owning dataset, its
+    /// mountpoint and the path relative to it; a path off ZFS gives a null
+    /// dataset, and the helper is asked as the admin.
+    #[tokio::test]
+    async fn dataset_for_path_prints_the_owner_and_the_relative_path() {
+        let h = zfs_helper();
+        h.on::<hlctrl_core::priv_client::proto::zfs_ops::ZfsResolvePath, _>(|p| {
+            assert_eq!(p.path.rel.to_string(), "web/conf");
+            Ok(
+                hlctrl_core::priv_client::proto::zfs_ops::ZfsResolvePathResult {
+                    dataset: Some(
+                        hlctrl_core::priv_client::proto::zfs_ops::Dataset::parse("pool/docker/web")
+                            .unwrap(),
+                    ),
+                    snapshot: None,
+                    mountpoint: Some("/pool/docker/web".into()),
+                },
+            )
+        });
+        let out = run_cmd(
+            &h,
+            &["dataset-for-path", "box4", "/pool/docker/web/conf"],
+            &never_asked,
+        )
+        .await
+        .expect("resolves");
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["dataset"], "pool/docker/web");
+        assert_eq!(out["mountpoint"], "/pool/docker/web");
+        assert_eq!(out["relative_path"], "conf");
     }
 
     #[tokio::test]
@@ -5216,6 +5425,109 @@ mod tests {
         assert!(matches!(hl(&e), HlError::UnknownNode { .. }), "{e:?}");
     }
 
+    fn volume(
+        name: &str,
+        project: Option<&str>,
+        containers: &[(&str, bool)],
+    ) -> hlctrl_priv::proto::docker_ops::VolumeDetail {
+        use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+        VolumeDetail {
+            name: name.into(),
+            driver: "local".into(),
+            project: project.map(str::to_string),
+            containers: containers
+                .iter()
+                .map(|(c, r)| VolumeUser {
+                    container: (*c).into(),
+                    running: *r,
+                })
+                .collect(),
+            orphan: containers.is_empty(),
+            ..Default::default()
+        }
+    }
+
+    /// `docker-volumes` and `docker-volume-remove` answer as the MCP tools
+    /// do: the same filters, the same refusals, the post-state, and no
+    /// confirmation.
+    #[tokio::test]
+    async fn docker_volume_commands_share_the_tools_rules() {
+        let h = FakeHelper::new();
+        h.with_volume_store(vec![
+            volume("web_data", Some("web"), &[("web-1", true)]),
+            volume("web_old", Some("web"), &[]),
+            volume("api_old", Some("api"), &[]),
+        ]);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volumes",
+                "box4",
+                "--orphans-only",
+                "--project",
+                "web",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["node"], "box4");
+        assert_eq!(out["volumes"].as_array().unwrap().len(), 1);
+        assert_eq!(out["volumes"][0]["name"], "web_old");
+        let e = run_cmd(
+            &h,
+            &["docker-volumes", "box4", "--project", "we*"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::InvalidInput { .. }), "{e:?}");
+
+        let e = run_cmd(
+            &h,
+            &["docker-volume-remove", "box4", "web_data"],
+            &never_asked,
+        )
+        .await
+        .unwrap_err();
+        assert!(matches!(hl(&e), HlError::Helper { .. }), "{e:?}");
+        for bad in ["web_*", "-x", "a/b"] {
+            let e = run_cmd(
+                &h,
+                &["docker-volume-remove", "box4", "--", bad],
+                &never_asked,
+            )
+            .await
+            .unwrap_err();
+            assert!(
+                matches!(hl(&e), HlError::InvalidInput { .. }),
+                "{bad}: {e:?}"
+            );
+        }
+        assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), 1);
+        let out = run_cmd(
+            &h,
+            &[
+                "docker-volume-remove",
+                "box4",
+                "web_old",
+                "--expect-project",
+                "web",
+                "-y",
+            ],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["name"], "web_old");
+        assert_eq!(out["exists"], false);
+        assert_eq!(out["residual"][0]["name"], "web_data");
+        assert_eq!(
+            h.calls_of(Method::DockerVolumeRemove)[1].params["role"],
+            "admin"
+        );
+    }
+
     // ---- files, against a canned helper ---------------------------------------------
 
     /// A helper with one `projects = true` root at `/srv/apps`, every path
@@ -6114,6 +6426,40 @@ mod tests {
         assert!(out["after"].is_object());
         assert_eq!(h.sessions().len(), 2);
         assert!(h.calls_of(Method::FileRename).len() == 1);
+    }
+
+    /// `dir-remove --recursive` is `dir.remove_tree` in one lock session,
+    /// never a dry run, with no confirmation; the body counts what went.
+    #[tokio::test]
+    async fn dir_remove_recursive_removes_the_tree_in_one_lock_session() {
+        use hlctrl_core::priv_client::proto::fs_ops::{DirRemoveTree, DirRemoveTreeResult};
+        let (h, inv) = file_helper();
+        h.on::<DirRemove, _>(|_| panic!("dir.remove ran for --recursive"));
+        h.on::<DirRemoveTree, _>(|p| {
+            assert!(!p.dry_run);
+            assert_eq!(p.path.rel().as_str(), "myapp/d");
+            Ok(DirRemoveTreeResult {
+                entries: 7,
+                bytes: 99,
+                removed: true,
+                before: Some(stat()),
+            })
+        });
+        let out = run_file_cmd(
+            &h,
+            &inv,
+            &["dir-remove", "myapp", "--path", "d", "--recursive"],
+            &never_asked,
+        )
+        .await
+        .unwrap();
+        assert_eq!(out["entries"], 7, "{out}");
+        assert_eq!(out["bytes"], 99, "{out}");
+        assert_eq!(out["path"], "/srv/apps/myapp/d");
+        let sessions = h.sessions();
+        assert_eq!(sessions.len(), 1);
+        assert_eq!(sessions[0].params.holder.op, "dir.remove_tree");
+        assert!(h.calls_of(Method::DirRemoveTree)[0].in_session);
     }
 
     // ---- --reason and the changelog ---------------------------------------------

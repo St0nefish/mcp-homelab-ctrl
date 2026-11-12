@@ -127,6 +127,7 @@ pub(crate) async fn capture(
             let owner = session
                 .call::<ZfsResolvePath>(&ZfsResolvePathParams {
                     path: anchor.clone(),
+                    role: role.clone(),
                 })
                 .await?;
             let Some(dataset) = owner.dataset else {
@@ -148,6 +149,7 @@ pub(crate) async fn capture(
             let shown = session
                 .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
                     path: subvolume.clone(),
+                    role: role.clone(),
                 })
                 .await?;
             if shown.is_none() {
@@ -329,12 +331,54 @@ mod tests {
         let resolve = &h.calls_of(Method::ZfsResolvePath)[0];
         assert!(resolve.in_session);
         assert_eq!(resolve.params["path"]["rel"], "myapp/config.yml");
+        // Judged as the caller, so an admin's write where no allow entry
+        // reaches is resolved as an admin's read.
+        assert_eq!(resolve.params["role"], "admin");
         let snap = &h.calls_of(Method::ZfsSnapshot)[0];
         assert!(snap.in_session);
         // The request carries no retention: the TTL is the helper's policy.
         assert_eq!(
             snap.params,
             serde_json::json!({"role": "admin", "dataset": "pool/app", "slug": "myapp"})
+        );
+    }
+
+    /// A tenant's lookup carries the tenant's role, confined to no project,
+    /// so the helper keeps its closed fallthrough for it.
+    #[tokio::test]
+    async fn zfs_a_tenants_lookup_is_judged_as_the_tenant() {
+        let h = testing::canned_helper();
+        zfs_on(&h, None);
+        let mut r = testing::resolve_canned(
+            &h,
+            &FileSelector::Relative("config.yml".into()),
+            Operation::Mutate,
+        )
+        .await
+        .unwrap();
+        r.caller = CallerRole::Tenant(crate::caller::TenantAllowance::none());
+        let mut session = h
+            .client("box4")
+            .session(
+                vec![r.project_lock().unwrap()],
+                0,
+                Holder {
+                    tool: HolderTool::Mcp,
+                    op: "file.edit".into(),
+                    reason: None,
+                },
+            )
+            .await
+            .unwrap();
+        assert_eq!(
+            capture_pre_write(&mut session, &entry(Some("zfs")), &r)
+                .await
+                .unwrap(),
+            None
+        );
+        assert_eq!(
+            h.calls_of(Method::ZfsResolvePath)[0].params["role"],
+            serde_json::json!({"tenant": {"projects": []}})
         );
     }
 
@@ -392,6 +436,10 @@ mod tests {
         assert_eq!(
             h.calls_of(Method::BtrfsSubvolumeShow)[0].params["path"]["rel"],
             "myapp"
+        );
+        assert_eq!(
+            h.calls_of(Method::BtrfsSubvolumeShow)[0].params["role"],
+            "admin"
         );
     }
 

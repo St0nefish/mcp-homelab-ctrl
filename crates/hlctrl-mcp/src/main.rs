@@ -748,7 +748,7 @@ A `reason` you pass to a tool is recorded in the changelog; call homelab_changel
 for a change no tool made.
 
 A call needing approval asks the user, or answers approval_required: call homelab_approve \
-to run it once approved. Destructive operations are irreversible: run the matching preflight (for example homelab_dataset_destroy_preflight) before destroying anything.";
+to run it once approved. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -756,9 +756,35 @@ to run it once approved. Destructive operations are irreversible: run the matchi
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WhichParams {
-    /// Service name to locate.
+    /// Service name to locate, or an absolute path (starting `/`) to
+    /// classify: what it is and what owns it.
     service: String,
     /// Needed only when the service exists on more than one node (optional).
+    /// With a path, the node to look on (default: every node).
+    #[serde(default)]
+    node: Option<String>,
+    /// Return each matched project in detail (`projects`). Default: true
+    /// when the matches are one project on one node, false for a broader
+    /// search. A path query is always detailed.
+    #[serde(default)]
+    detail: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DescribeParams {
+    /// What to describe.
+    kind: hlctrl_core::explore::DescribeKind,
+    /// The compose project: for `project` (or give it as `name`), for
+    /// `service` when its name is not unique, and for a `network` or
+    /// `volume` of a project (a grant must give it).
+    #[serde(default)]
+    project: Option<String>,
+    /// The service, network, volume or dataset name; for `project`, the
+    /// project when `project` is not given.
+    #[serde(default)]
+    name: Option<String>,
+    /// The node. Needed for `network`, `volume` and `dataset` when there is
+    /// more than one node, and for a project on more than one node.
     #[serde(default)]
     node: Option<String>,
 }
@@ -866,7 +892,7 @@ struct CheckParams {
     registry: bool,
 }
 
-#[derive(Debug, Deserialize, schemars::JsonSchema)]
+#[derive(Debug, Default, Deserialize, schemars::JsonSchema)]
 struct DatasetListParams {
     /// Restrict to a single node by name (optional if `pool` is given —
     /// then the node is resolved from the pool instead).
@@ -880,11 +906,24 @@ struct DatasetListParams {
     /// than silently ignored.
     #[serde(default)]
     pool: Option<String>,
-    /// `zfs list -d <depth>` recursion depth (default 1 — immediate
-    /// children of each pool). Ignored on a btrfs-backed node, which has no
-    /// depth-limited subvolume listing.
+    /// `zfs list -d <depth>` depth below each pool, or below `parent`
+    /// (default 1: immediate children). Rows deeper than `depth` are not
+    /// listed, but every row's `child_count` says whether datasets lie
+    /// below it. Cannot be combined with `recursive`. ZFS only: ignored on a
+    /// btrfs-backed node, which lists every subvolume.
     #[serde(default)]
     depth: Option<u32>,
+    /// List the whole subtree (`zfs list -r`) instead of `depth` levels.
+    /// Cannot be combined with `depth` (`invalid_input`). Capped; a pool
+    /// with more rows than the cap reports `truncated: true`. ZFS only.
+    #[serde(default)]
+    recursive: bool,
+    /// A dataset name: list this dataset and its descendants instead of
+    /// the pool's, `depth` counting from it. With `pool` it must be inside
+    /// that pool. Wildcards are refused; an unknown dataset is `not_found`.
+    /// ZFS only (a btrfs node refuses it).
+    #[serde(default)]
+    parent: Option<String>,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -1251,7 +1290,9 @@ struct CreateRouteArg {
 /// A create's compose file.
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct CreateScaffoldArg {
-    /// At least one service.
+    /// At least one service. Environment, label, command and healthcheck
+    /// values are literal: each `$` is written as `$$`, so compose
+    /// interpolates nothing in them.
     services: Vec<hlctrl_core::lifecycle::scaffold::ScaffoldService>,
 }
 
@@ -1288,6 +1329,86 @@ struct ProjectCreateParams {
     /// `false` writes no changelog entry; default `true`.
     #[serde(default = "default_true")]
     changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceCreateParams {
+    /// The compose project the service is added to (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service: name, image (`:latest`, or another tag with
+    /// `pin_reason`), `healthcheck` or `no_healthcheck`, and optionally
+    /// command, environment, publish, networks, restart, depends_on,
+    /// mounts, labels, routed/port, egress, probe, temporary. Environment,
+    /// label, command and healthcheck values are literal: each `$` is
+    /// written as `$$`, so compose interpolates nothing in them.
+    service: hlctrl_core::lifecycle::scaffold::ScaffoldService,
+    /// Networks to declare under the top-level `networks`.
+    #[serde(default)]
+    networks: Vec<hlctrl_core::lifecycle::service::NetworkDef>,
+    /// Named volumes to declare under the top-level `volumes`.
+    #[serde(default)]
+    volumes: Vec<hlctrl_core::lifecycle::service::VolumeDef>,
+    /// The service's data directories, each `<project dir>/<name>` bound at
+    /// `mount`: `storage` `dir` (default) or `dataset` (a child dataset of
+    /// the project's on ZFS, a subvolume on btrfs, a directory elsewhere),
+    /// with optional `owner`, `group` and `mode` of what is made, and
+    /// optional seeded `files`.
+    #[serde(default)]
+    data: Vec<hlctrl_core::lifecycle::service::DataSpec>,
+    /// `compose up` the service once written (default false).
+    #[serde(default)]
+    start: bool,
+    /// Plan only: return the steps and their `plan_digest`, change nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceRemoveParams {
+    /// The compose project the service is in (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
+    /// The service to remove, as the compose file names it.
+    service: String,
+    /// Also remove the service's own data: its bind directories beneath the
+    /// project directory, its child datasets or subvolumes and its named
+    /// volumes (default true). `false` keeps them, listed in `kept`.
+    #[serde(default = "default_true")]
+    remove_data: bool,
+    /// Plan only: return the removal plan and its `plan_digest`, change
+    /// nothing.
+    #[serde(default)]
+    preflight: bool,
+    /// The `plan_digest` of the preflight this call applies: refused
+    /// (`lifecycle:plan_changed`) when the plan made now differs.
+    #[serde(default)]
+    plan_digest: Option<String>,
+    /// Why — recorded in the changelog entry the call always writes.
+    #[serde(default)]
+    reason: Option<String>,
+    /// `false` writes no changelog entry; default `true`.
+    #[serde(default = "default_true")]
+    changelog: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct ServiceListParams {
+    /// The compose project (see homelab_which).
+    project: String,
+    /// Needed only when the project exists on more than one node.
+    #[serde(default)]
+    node: Option<String>,
 }
 
 /// A hold the teardown releases, as the preflight listed it.
@@ -1730,12 +1851,19 @@ struct FileRemoveParams {
     /// with an absolute path.
     #[serde(default)]
     node: Option<String>,
-    /// Regular file (or, with kind `dir`, empty directory) relative to the
+    /// Regular file (or, with kind `dir`, directory) relative to the
     /// service directory.
     path: String,
-    /// `file` (default) removes a regular file; `dir` an empty directory.
+    /// `file` (default) removes a regular file; `dir` an empty directory, or
+    /// with `recursive` a directory and everything in it.
     #[serde(default)]
     kind: EntryKind,
+    /// With kind `dir`: remove the directory and everything beneath it
+    /// (`rm -r`, op `dir.remove_tree`). Operators only (a grant is refused,
+    /// `forbidden_by_grant`). Every entry is judged first and one refused
+    /// entry removes nothing. Refused with kind `file` and with `read_sha256`.
+    #[serde(default)]
+    recursive: bool,
     /// The sha256 from your last read of the file (optional): the removal is
     /// refused (`stale_read`) if the file no longer has that content. Omit to
     /// remove whatever the file holds, which is the only form for a redacted
@@ -2040,6 +2168,38 @@ struct DockerImagePruneParams {
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerVolumesParams {
+    /// The inventory node to ask.
+    node: String,
+    /// Only volumes no container references (running or stopped).
+    #[serde(default)]
+    orphans_only: bool,
+    /// Only volumes labelled with this compose project
+    /// (`com.docker.compose.project`).
+    #[serde(default)]
+    project: Option<String>,
+    /// Also report each volume's size as docker prints it. Slow on a node
+    /// with large volumes.
+    #[serde(default)]
+    include_size: bool,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DockerVolumeRemoveParams {
+    /// The inventory node the volume is on.
+    node: String,
+    /// The volume's name, exactly as `homelab_docker_volumes` lists it.
+    name: String,
+    /// When given, the volume's compose project label must name this
+    /// project, else the removal is refused (`project_mismatch`).
+    #[serde(default)]
+    expect_project: Option<String>,
+    /// Why — recorded in the changelog; the server may require it.
+    #[serde(default)]
+    reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct HelperUpdateParams {
     /// The inventory node whose helper to update.
     node: String,
@@ -2050,6 +2210,14 @@ struct HelperUpdateParams {
     /// Why — recorded in the changelog when supplied.
     #[serde(default)]
     reason: Option<String>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DatasetForPathParams {
+    /// The inventory node the path is on.
+    node: String,
+    /// An absolute path on that node, at or under one of its policy roots.
+    path: String,
 }
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
@@ -2302,6 +2470,8 @@ struct ComposeParams {
     /// them); false for every other operation.
     no_cache: bool,
     pull: bool,
+    /// `up`/`rebuild` only: `--force-recreate` (`force_recreate_for` validated it).
+    force_recreate: bool,
     reason: Option<String>,
     /// Write the changelog entry (`changelog: false` suppresses it).
     changelog: bool,
@@ -2342,6 +2512,12 @@ struct ComposeLifecycleParams {
     /// (default false). Refused for any other operation.
     #[serde(default)]
     pull: bool,
+    /// `up` and `rebuild` only: recreate the containers of the targeted services
+    /// even when their configuration and image are unchanged
+    /// (`docker compose up -d --force-recreate`; default false). Refused for
+    /// any other operation.
+    #[serde(default)]
+    force_recreate: bool,
     /// Human-readable reason for the operation, written as a changelog entry
     /// on success. Required where server.yaml's require_reason asks for one
     /// (for a grant, always).
@@ -2508,17 +2684,67 @@ impl HomelabServer {
                        container name (matched exactly, in that order). An operator also gets a \
                        substring match on image and container names when none matches \
                        exactly; a grant matches exactly only. A project with several \
-                       containers returns all of them. Unreachable nodes do not fail a search \
-                       over several nodes: they are listed in `skipped`. Start here before any \
-                       other tool that takes a service."
+                       containers returns all of them (`matches`). With `detail` (default \
+                       when the matches are one project on one node) `projects` gives each \
+                       project's directory, compose files, .env, storage (dataset, subvolume \
+                       or directory) and dataset, its services (state, image, ports, \
+                       networks, mounts, healthcheck, drift), networks and volumes, and \
+                       `next`: the calls that apply, with their arguments. `service` may \
+                       instead be an absolute path (starting `/`): `paths` then says what it \
+                       is (`kind`: project, service_dir, dataset, directory, file or none), \
+                       the project and service binds that own or use it, and its dataset; \
+                       call this before any destructive operation on a path. Unreachable \
+                       nodes do not fail a search over several nodes: they are listed in \
+                       `skipped`. Start here before any other tool that takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
         let result = async {
             let principal = Self::caller()?;
             let gate = self.list_gate(&principal, OP, json!({"service": p.service}))?;
-            self.which_listed(&gate, &p.service, p.node.as_deref())
-                .await
+            if hlctrl_core::explore::is_path_query(&p.service) {
+                return self
+                    .which_path_listed(&gate, &p.service, p.node.as_deref())
+                    .await;
+            }
+            let found = self
+                .which_listed(&gate, &p.service, p.node.as_deref())
+                .await?;
+            self.which_detailed(&gate, found, p.detail).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_describe",
+        description = "The full definition of one thing (read-only). `kind` project \
+                       (`project` or `name`): its services, mounts, networks, volumes, \
+                       storage and dataset, the KEYS of its .env (never values) and a \
+                       baseline summary. `kind` service (`name`, and `project` when the name \
+                       is not unique): its rendered definition with every secret redacted, \
+                       its environment KEYS, env files, secrets, networks, mounts and \
+                       dependencies, which other services share each, and its dataset. \
+                       `kind` network or volume (`name`, `node`; a project's with \
+                       `project`): driver, project, attached or mounting containers, \
+                       subnets, orphan. `kind` dataset (`name`, `node`; operator only): its \
+                       properties, snapshot count and the projects in it. Every result has \
+                       `next`: the calls that apply. Find names with homelab_which first."
+    )]
+    async fn homelab_describe(
+        &self,
+        Parameters(p): Parameters<DescribeParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            self.describe_for(
+                &principal,
+                p.kind,
+                p.project.as_deref(),
+                p.name.as_deref(),
+                p.node.as_deref(),
+            )
+            .await
         }
         .await;
         reply(result)
@@ -2637,9 +2863,19 @@ impl HomelabServer {
     #[tool(
         name = "homelab_dataset_list",
         description = "List ZFS datasets or btrfs subvolumes on a node. Each ZFS dataset \
-                       carries used, avail, mountpoint and `sharenfs` ({value, source}, as \
-                       `zfs get` reports them; null when it could not be read, such as for a \
-                       dataset gone since it was listed). Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
+                       carries used, avail, mountpoint, `child_count` and `sharenfs` ({value, \
+                       source}, as `zfs get` reports them; null when it could not be read, such \
+                       as for a dataset gone since it was listed). The default lists only the \
+                       immediate children of each pool: datasets exist below the listed depth \
+                       whenever a row's `child_count` is above 0, so never count rows to \
+                       decide how many datasets a pool has. `recursive: true` lists the whole \
+                       subtree (not with `depth`); `parent` lists one dataset and its \
+                       descendants; `truncated: true` on a pool means the row cap cut the \
+                       listing (narrow with `parent`). `masked_by_policy` counts datasets the \
+                       node's policy hid (never named, never counted in `child_count`); it is \
+                       not a nesting indicator. A btrfs node lists every subvolume (no \
+                       `child_count`, `depth`, `recursive`). To find which dataset owns a path \
+                       use homelab_dataset_for_path. Read-only: issues only `zpool list` / `zfs list` / `zfs get` \
                        (ZFS) or `btrfs filesystem show` / `btrfs filesystem usage` / `btrfs \
                        subvolume list` (btrfs) — nothing is created, destroyed, snapshotted, \
                        or mounted."
@@ -2661,15 +2897,16 @@ impl HomelabServer {
                     message: "at least one of node, pool must be supplied".to_string(),
                 });
             }
+            let scope = hlctrl_core::fs::report::ListScope::new(
+                p.depth,
+                p.recursive,
+                p.parent.as_deref(),
+                p.pool.as_deref(),
+            )?;
             let principal = Self::caller()?;
             let gate = self.list_gate(&principal, OP, json!({"node": p.node, "pool": p.pool}))?;
-            self.dataset_listing(
-                &gate,
-                p.node.as_deref(),
-                p.pool.as_deref(),
-                p.depth.unwrap_or(1),
-            )
-            .await
+            self.dataset_listing(&gate, p.node.as_deref(), p.pool.as_deref(), scope)
+                .await
         }
         .await;
         match result {
@@ -3923,17 +4160,25 @@ impl HomelabServer {
 
     #[tool(
         name = "homelab_file_remove",
-        description = "Remove a regular file or an EMPTY directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
+        description = "Remove a regular file or a directory under a service's directory (or, by `root` + `node`, a policy root; by `node` alone, an absolute host path, whose writes ask approval). \
                        IRREVERSIBLE except through the pre-removal snapshot the response names \
-                       (rolling back is manual). Takes the project lock and a `pre-` snapshot \
-                       first, as a write does. Refuses a secret path (homelab_secret_delete \
-                       deletes a secret). kind `file` (default, op \
+                       (rolling back is manual; `snapshot` null with a `no_snapshot_backend` \
+                       warning means there is none). Takes the project lock and a `pre-` \
+                       snapshot first, as a write does. Refuses a secret path \
+                       (homelab_secret_delete deletes a secret). kind `file` (default, op \
                        file.remove): refuses a file with more than one hard link, a symlink and \
                        a directory; with read_sha256 the file must still have that content \
                        (`stale_read` otherwise). kind `dir` (op dir.remove): a directory with \
                        any entry is refused (`conflict`, reason `not_empty`), as are a project \
                        directory holding a compose file and a mountpoint; read_sha256 is \
-                       refused."
+                       refused. kind `dir` with recursive (op dir.remove_tree, operators only): \
+                       the directory and everything in it, the approval showing how many \
+                       entries and bytes go. Every entry is judged first, and one refused (a \
+                       secret, a blocked path, a hard-linked file, a nested mount or dataset, a \
+                       policy root, past the entry or depth bound) removes nothing, the \
+                       refusals listed in the error's `refusals`; a symlink is removed as the \
+                       link, never followed. The response's `entries` and `bytes` say what \
+                       went."
     )]
     async fn homelab_file_remove(
         &self,
@@ -3941,6 +4186,9 @@ impl HomelabServer {
     ) -> Json<ToolOutput> {
         // The op follows from `kind`, checked before anything is resolved.
         match p.kind {
+            EntryKind::File if p.recursive => Json(ToolOutput::err(&HlError::InvalidInput {
+                message: "`recursive` is valid for kind dir only".to_string(),
+            })),
             EntryKind::File => self.remove_file_kind(p).await,
             EntryKind::Dir if p.read_sha256.is_some() => {
                 Json(ToolOutput::err(&HlError::InvalidInput {
@@ -3949,7 +4197,69 @@ impl HomelabServer {
                         .to_string(),
                 }))
             }
+            EntryKind::Dir if p.recursive => self.remove_tree_kind(p).await,
             EntryKind::Dir => self.remove_dir_kind(p).await,
+        }
+    }
+
+    /// `homelab_file_remove` of a directory and everything in it
+    /// (`dir.remove_tree`). The target is resolved and authorized gathering
+    /// its approvals; the helper's dry run then counts what would go, and the
+    /// one approval asked shows that count beside the rest. The removal
+    /// itself judges every entry again, under the lock.
+    async fn remove_tree_kind(&self, p: FileRemoveParams) -> Json<ToolOutput> {
+        const OP: &str = "dir.remove_tree";
+        let result: Result<Value, HlError> = async {
+            let principal = Self::caller()?;
+            let address = file_address(&p.service, &p.root, &p.node)?;
+            let (inv, resolved) = approval::deferring(self.file_target(
+                &principal,
+                OP,
+                &address,
+                &FileSelector::Relative(p.path.clone()),
+                Operation::Mutate,
+                p.reason.as_deref(),
+            ))
+            .await?;
+            let size = self.preview_dir_tree_of(&resolved).await?;
+            let mut target = serde_json::Map::new();
+            target.insert("node".into(), json!(resolved.node));
+            if let Some(project) = &resolved.project {
+                target.insert("project".into(), json!(project.as_str()));
+            }
+            target.insert("path".into(), json!(resolved.path));
+            target.insert("kind".into(), json!("dir"));
+            target.insert("recursive".into(), json!(true));
+            target.insert(approval::summary::TREE_ENTRIES.into(), json!(size.entries));
+            target.insert(approval::summary::TREE_BYTES.into(), json!(size.bytes));
+            self.require_approval(
+                &principal,
+                approval::ApprovalRequest {
+                    tool: "homelab_file_remove".to_string(),
+                    op: OP.to_string(),
+                    target_label: "Target",
+                    target,
+                    reasons: Vec::new(),
+                },
+            )
+            .await?;
+            self.settle_approval(&principal).await?;
+            let holder = write_holder(HolderTool::Mcp, OP, p.reason.as_deref());
+            let (change, size) = self.remove_dir_tree_of(&inv, &resolved, holder).await?;
+            let changelog = self
+                .log_file_change(OP, &resolved.node, &resolved.path, &p.reason, p.changelog)
+                .await;
+            Ok(change_json(
+                &resolved.node,
+                json!({ "path": resolved.path, "entries": size.entries, "bytes": size.bytes }),
+                &change,
+                changelog,
+            ))
+        }
+        .await;
+        match result {
+            Ok(v) => Json(ToolOutput::ok(v)),
+            Err(e) => Json(ToolOutput::err(&e)),
         }
     }
 
@@ -4767,6 +5077,36 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_dataset_for_path",
+        description = "Which ZFS dataset owns an absolute path on a node (op \
+                       node.dataset_for_path): the inverse of a dataset's mountpoint. Returns \
+                       `dataset`, its `mountpoint`, the `relative_path` of `path` inside it \
+                       (empty at the mountpoint) and, for a path under `.zfs/snapshot/<s>`, \
+                       the `snapshot`. `dataset` is null when the path is not on a ZFS \
+                       dataset. The path must be at or under one of the node's policy roots \
+                       (`denied` otherwise) and is judged as the caller would be reading \
+                       it; a dataset the node's policy masks is `denied`, never named. ZFS \
+                       nodes only (`unsupported` on btrfs or directory nodes). Read-only; \
+                       use it before a destructive path or dataset operation to learn what \
+                       the path belongs to."
+    )]
+    async fn homelab_dataset_for_path(
+        &self,
+        Parameters(p): Parameters<DatasetForPathParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "node.dataset_for_path";
+        let result = async {
+            resolve::reject_wildcard("node", &p.node)?;
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let owner = self.dataset_for_path_on(&auth, &p.path).await?;
+            Ok(node_body(&p.node, &owner, None))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
         name = "homelab_docker_usage",
         description = "Docker's images or disk usage on a node, before a prune or when a disk \
                        fills. view `images` (op docker.image_ls, `docker image ls`): every \
@@ -4825,6 +5165,72 @@ impl HomelabServer {
             };
             let changelog = self
                 .log_change("docker", "image.prune", &p.node, &subject, &p.reason)
+                .await;
+            Ok(node_body(&p.node, &out, Some(changelog)))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_volumes",
+        description = "Every docker volume on a node (op docker.volume_ls, operator only): name, \
+                       driver, the compose project and volume labels, the containers that mount \
+                       it (name and running, stopped ones included) and `orphan` (no container \
+                       references it). Use it to find volumes left behind by a removed project \
+                       or service. Filter with orphans_only and project; include_size adds \
+                       docker's size per volume (slow on large volumes). Read-only; `truncated` \
+                       says the node has more volumes than were listed."
+    )]
+    async fn homelab_docker_volumes(
+        &self,
+        Parameters(p): Parameters<DockerVolumesParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_ls";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, None)?;
+            let filter = node_ops::VolumeFilter::new(p.orphans_only, p.project.as_deref())?;
+            let out = self
+                .docker_volume_ls_on(&auth, p.include_size, &filter)
+                .await?;
+            Ok(node_body(&p.node, &out, None))
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_docker_volume_remove",
+        description = "Remove one docker volume on a node (`docker volume rm`; op \
+                       docker.volume_remove, operator only). IRREVERSIBLE: the volume's data is \
+                       gone, so snapshot or copy anything that matters first. `name` is a \
+                       lookup key into the node's own volume list (homelab_docker_volumes), \
+                       never a pattern. A volume that any container mounts, running or \
+                       stopped, is refused (`conflict`, reason `in_use`, naming the containers \
+                       and which run): remove those containers first (homelab_compose_remove). \
+                       expect_project guards against a name that moved to another project. \
+                       Returns the post-state: `exists` (false after a removal) and `residual`, \
+                       the volumes still labelled with the same project. Needs approval and a \
+                       reason."
+    )]
+    async fn homelab_docker_volume_remove(
+        &self,
+        Parameters(p): Parameters<DockerVolumeRemoveParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "docker.volume_remove";
+        let result = async {
+            let auth = self.node_target(&Self::caller()?, OP, &p.node)?;
+            self.enforce_policy(OP, None, p.reason.as_deref())?;
+            let out = self
+                .docker_volume_remove_on(&auth, &p.name, p.expect_project.as_deref())
+                .await?;
+            let subject = match &out.project {
+                Some(project) => format!("volume {} (project {project})", out.name),
+                None => format!("volume {}", out.name),
+            };
+            let changelog = self
+                .log_change("docker", "volume.remove", &p.node, &subject, &p.reason)
                 .await;
             Ok(node_body(&p.node, &out, Some(changelog)))
         }
@@ -5183,7 +5589,11 @@ impl HomelabServer {
                        `no_cache` and/or `pull` (rebuild only, default false; refused for any \
                        other operation) it first runs `docker compose build --no-cache \
                        --pull` for the project or the named services and their dependencies. \
-                       `kill` sends \
+                       `force_recreate` (up and rebuild only, default false; refused for any \
+                       other operation) adds `--force-recreate`, recreating the targeted \
+                       containers even when nothing changed. Naming `services` of which none \
+                       has a container (start/stop/restart/kill) is `ok: false`, \
+                       `no_matching_containers`, not a success. `kill` sends \
                        `signal` (KILL, TERM, HUP, INT, USR1, USR2, STOP or CONT; default \
                        KILL) to the named `services`, which it requires; nothing is removed, \
                        and each container's state afterwards is reported; `signal` is \
@@ -5212,6 +5622,11 @@ impl HomelabServer {
         {
             return Json(ToolOutput::err(&e));
         }
+        let force_recreate =
+            match hlctrl_compose::model::force_recreate_for(op_str(&operation), p.force_recreate) {
+                Ok(f) => f,
+                Err(e) => return Json(ToolOutput::err(&e)),
+            };
         self.run_compose(ComposeParams {
             service: p.service,
             node: p.node,
@@ -5220,6 +5635,7 @@ impl HomelabServer {
             signal,
             no_cache: p.no_cache,
             pull: p.pull,
+            force_recreate,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -5238,7 +5654,9 @@ impl HomelabServer {
                        the project's containers and networks; images and volumes are kept; it \
                        refuses `services`. operation `rm` (op compose.rm) \
                        runs `docker compose rm -f`: it removes STOPPED containers (all of the \
-                       project's, or only the named `services`) and keeps volumes. operation \
+                       project's, or only the named `services`; named services with no \
+                       container at all are `ok: false`, `no_matching_containers`) and keeps \
+                       volumes. operation \
                        `rmi` (op compose.rmi) runs `docker compose down --rmi all`: it removes \
                        the project's containers, networks AND all images of its services (a \
                        superset of `down`); named volumes are kept; `services` is not accepted. \
@@ -5260,6 +5678,7 @@ impl HomelabServer {
             signal: None,
             no_cache: false,
             pull: false,
+            force_recreate: false,
             reason: p.reason,
             changelog: p.changelog,
         })
@@ -5309,13 +5728,7 @@ impl HomelabServer {
                 })?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5386,13 +5799,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5445,6 +5852,275 @@ impl HomelabServer {
     }
 
     #[tool(
+        name = "homelab_service_create",
+        description = "Add one service to an existing compose project in one call: its data \
+                       directories (`data`: each `<project dir>/<name>`, `storage` `dir` or \
+                       `dataset`, which is a child dataset of the project's on ZFS inheriting \
+                       its properties, with a sanoid section from the node's template, a \
+                       subvolume on btrfs, and a plain directory on a directory node or a \
+                       project that is no dataset, said in `warnings`; optional seeded `files`, \
+                       validated like file writes), then the service written into the \
+                       project's compose file with a bind for each data entry \
+                       (`${PROJECT_BASE_PATH}/<name>`), the networks and volumes the call \
+                       declares, comments and layout kept, through the compose write path \
+                       (project lock, `pre-` snapshot, compare-and-swap), optionally `start` \
+                       (`compose up` of the service), and a `verify` step that reads the \
+                       project back (`post_state`: rendered, its containers, its data). The \
+                       service is typed as homelab_project_create's scaffold service \
+                       (healthcheck or no_healthcheck required, `:latest` or a commented \
+                       pin, published ports on the node's lan_ip); `temporary: true` labels \
+                       it `hlctrl.temporary`. `preflight: true` returns the plan and its \
+                       `plan_digest`, changing nothing. Refused before anything runs: a name \
+                       the project has (`denied`, rule `lifecycle:service_exists`), a data \
+                       directory holding other files (`lifecycle:data_exists`), a network \
+                       nobody declares (`lifecycle:unknown_network`), a compose file in flow \
+                       style, with anchors or tabs (`lifecycle:edit_by_hand`), and for a \
+                       grant an error finding of the compose standards (an operator is \
+                       warned) or anything its role may not run (`bind_denied`). Asks the \
+                       owner once, listing every step, only when the service adds compose \
+                       items no baseline holds (the content triggers), a dataset outside \
+                       `allow_datasets` or properties beyond a grant's; a plain service runs \
+                       unasked. A grant adds services to its own projects; a dataset data \
+                       entry also needs a rule granting `dataset.create` on it. Returns the \
+                       journal; a failed step is `lifecycle_incomplete`, and re-running the \
+                       call finishes it."
+    )]
+    async fn homelab_service_create(
+        &self,
+        Parameters(p): Parameters<ServiceCreateParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service::{self as svc, ServiceCreateReq};
+        const TOOL: &str = "homelab_service_create";
+        let op: &'static str = if p.preflight {
+            "service.create_preflight"
+        } else {
+            "service.create"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, op, &p.project, p.node.as_deref())
+                .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc::plan(
+                &ctx,
+                ServiceCreateReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    networks: p.networks.clone(),
+                    volumes: p.volumes.clone(),
+                    data: p.data.clone(),
+                    start: p.start,
+                },
+            )
+            .await?;
+            for name in plan.new_storage() {
+                self.grant_covers_storage_create(&principal, &m.node, &name)?;
+            }
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            let resolved = plan.project.resolved.clone();
+            let mut journal = svc::run(&ctx, plan).await?;
+            let items = judge.take_asked();
+            if let Some(project) = resolved.project.clone().filter(|_| !items.is_empty()) {
+                let approved = approval::content::Approved {
+                    node: resolved.node.clone(),
+                    tool: TOOL,
+                    host: resolved.host.clone(),
+                    user: resolved.user.clone(),
+                    project,
+                    items,
+                };
+                if let Some(rec) = self
+                    .record_approved(Some(approved), p.reason.as_deref())
+                    .await
+                    && let Value::Object(post) = &mut journal.post_state
+                {
+                    post.insert("baseline".into(), rec.baseline);
+                    post.insert("history".into(), rec.history);
+                }
+            }
+            Ok(journal)
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
+        name = "homelab_service_list",
+        description = "The services of one compose project: each with its state (`running`, \
+                       `exited`, ... or `absent` without a container), containers, image, \
+                       ports, networks, mounts, whether it has a healthcheck, `drift` \
+                       (`current`, `stale`, `not_created`), `temporary` (labelled \
+                       `hlctrl.temporary` by homelab_service_create) and `data`: its binds \
+                       beneath the project directory, each with `storage` (`dataset`, \
+                       `subvolume`, `directory`) and the dataset mounted there. A grant reads \
+                       its own projects. Read-only."
+    )]
+    async fn homelab_service_list(
+        &self,
+        Parameters(p): Parameters<ServiceListParams>,
+    ) -> Json<ToolOutput> {
+        const OP: &str = "service.list";
+        let result = async {
+            let principal = Self::caller()?;
+            let (inv, auth) = self
+                .project_target(&principal, OP, &p.project, p.node.as_deref())
+                .await?;
+            self.service_list(&principal, &inv, &auth).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_service_remove",
+        description = "Take one service out of a compose project, with everything only it \
+                       used, in one journaled call. `preflight: true` returns the removal plan \
+                       and its `plan_digest`, changing nothing: `removed` (what goes: its \
+                       containers, the project networks and named volumes only it uses, its \
+                       bind directories and files, env_file and config files beneath the \
+                       project directory, child datasets or subvolumes its data is kept in, \
+                       the `.env` keys only it interpolates, the top-level declarations only it \
+                       used, an included fragment it leaves empty with its `include` entry), \
+                       `kept` (what another service shares, with `shared_with`, and why), and \
+                       `left_for_you` (what is never touched: anything outside the project \
+                       directory, external networks and volumes, secret files under \
+                       `secrets/`). Then apply with that `plan_digest`; a plan that changed \
+                       since is refused (`denied`, rule `lifecycle:plan_changed`). Steps: \
+                       compose stop and rm of the service (skipped when it has no container), \
+                       each path removed (directories with everything in them; each removal \
+                       takes the project lock and a `pre-` snapshot, none on a directory \
+                       node: no undo), each volume (IRREVERSIBLE), network, child dataset \
+                       (`zfs destroy` with its snapshots and sanoid section; IRREVERSIBLE, the \
+                       project's snapshot does not hold it) or subvolume, then the compose \
+                       files (the gated write: lock, `pre-` snapshot, compare-and-swap; \
+                       comments kept), the `.env` keys, and `verify` (`post_state`: the \
+                       render has no such service, no container of it is left, `residual` \
+                       lists what the plan named and the node still has). `remove_data` \
+                       defaults to true (a clean removal); `false` keeps the data \
+                       directories, datasets and volumes. Refused before anything runs: the \
+                       project's only service (`lifecycle:last_service`: use \
+                       homelab_project_teardown), a service others depend on \
+                       (`lifecycle:service_has_dependents`, listed), a compose file this tool \
+                       cannot edit (`lifecycle:edit_by_hand`), storage with a blocker \
+                       (`lifecycle:destroy_blocked`). Always asks the owner, listing every \
+                       step with the irreversible ones flagged. A grant removes services of \
+                       its own projects, never asked; it removes files and empty directories \
+                       only, and leaves volumes, non-empty directories and datasets in \
+                       `left_for_you`. Returns the journal; a failed step is \
+                       `lifecycle_incomplete`, and re-running the same call finishes it."
+    )]
+    async fn homelab_service_remove(
+        &self,
+        Parameters(p): Parameters<ServiceRemoveParams>,
+    ) -> Json<ToolOutput> {
+        use hlctrl_core::lifecycle::service::{self as svc, ServiceRemoveReq};
+        const TOOL: &str = hlctrl_core::explore::SERVICE_REMOVE_TOOL;
+        let op: &'static str = if p.preflight {
+            "service.remove_preflight"
+        } else {
+            "service.remove"
+        };
+        let result = async {
+            self.enforce_policy(op, Some(&p.project), p.reason.as_deref())?;
+            let principal = Self::caller()?;
+            // Resolved gathering: the one prompt is the plan's, asked once
+            // it is made (an `always` tool asks nothing earlier).
+            let (inv, auth) = approval::deferring(self.project_target(
+                &principal,
+                op,
+                &p.project,
+                p.node.as_deref(),
+            ))
+            .await?;
+            let m = auth.project().clone();
+            let own = self.is_own_project(&m);
+            if own && matches!(principal, Principal::Grant(_)) {
+                return Err(HlError::SelfTarget {
+                    message: format!(
+                        "{} on {} is this server's own compose project: a grant cannot change \
+                         what this server runs with",
+                        m.project, m.node
+                    ),
+                });
+            }
+            let policy = self.policy.current();
+            let mut compose = self.lifecycle_compose(&principal, &inv);
+            compose.caller = auth.caller();
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
+            let mut ctx = self.lifecycle_ctx(
+                &principal,
+                &inv,
+                &compose,
+                &judge,
+                policy.standards(),
+                p.reason.clone(),
+            );
+            ctx.caller = auth.caller();
+            let mut plan = svc::plan_remove(
+                &ctx,
+                ServiceRemoveReq {
+                    node: m.node.clone(),
+                    project: m.project.clone(),
+                    service: p.service.clone(),
+                    remove_data: p.remove_data,
+                    plan_digest: p.plan_digest.clone(),
+                },
+            )
+            .await?;
+            if own {
+                plan.ask.self_target = Some(format!(
+                    "{op} changes the compose file of '{}' on {}, which decides what this server \
+                     runs with",
+                    m.project, m.node
+                ));
+            }
+            if p.preflight {
+                return Ok(plan.journal());
+            }
+            svc::run_remove(&ctx, plan).await
+        }
+        .await;
+        self.lifecycle_reply(result, p.reason.as_deref(), p.changelog)
+            .await
+    }
+
+    #[tool(
         name = "homelab_project_teardown",
         description = "Take a compose project off a node whole: compose down, its own \
                        networks removed, its reverse-proxy network taken off traefik (when no \
@@ -5490,13 +6166,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5577,13 +6247,7 @@ impl HomelabServer {
             let inv = self.load_inventory().await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: TOOL,
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, TOOL, &inv);
             let ctx = self.lifecycle_ctx(
                 &principal,
                 &inv,
@@ -5614,7 +6278,10 @@ impl HomelabServer {
         description = "What on a node no longer matches what it should be, per node: \
                        `policy_paths` (policy roots and path entries that do not exist), \
                        `orphan_networks` (networks a compose project created that nothing \
-                       has any more), `rp_networks` (a net-rp-* only traefik is on), \
+                       has any more), `orphan_containers` (containers, stopped ones too, \
+                       whose compose service is no longer in the project's render: \
+                       `{orphans, unverifiable}`; compose cannot name them, no tool removes \
+                       one), `rp_networks` (a net-rp-* only traefik is on), \
                        `routed_labels` (traefik.enable=true without a valid \
                        traefik.docker.network), `container_config` (containers created from \
                        another config than the files render: `stale`, `orphan_service`, and \
@@ -5634,13 +6301,7 @@ impl HomelabServer {
             let scope = self.drift_scope(&gate, &inv, p.node.as_deref()).await?;
             let policy = self.policy.current();
             let compose = self.lifecycle_compose(&principal, &inv);
-            let judge = lifecycle::McpJudge {
-                server: self,
-                principal: &principal,
-                tool: "homelab_drift",
-                inv: &inv,
-                gate: Self::lifecycle_gate(&principal),
-            };
+            let judge = lifecycle::McpJudge::new(self, &principal, "homelab_drift", &inv);
             let ctx =
                 self.lifecycle_ctx(&principal, &inv, &compose, &judge, policy.standards(), None);
             drift(
@@ -6002,6 +6663,7 @@ impl HomelabServer {
                     no_cache: p.no_cache,
                     pull: p.pull,
                 },
+                p.force_recreate,
             )
             .await
         {
@@ -7389,6 +8051,9 @@ fn echo_request(
     if p.pull {
         obj.insert("pull".into(), json!(true));
     }
+    if p.force_recreate {
+        obj.insert("force_recreate".into(), json!(true));
+    }
     if let Some(stage) = stage {
         obj.insert("stage".into(), json!(stage));
     }
@@ -8727,6 +9392,8 @@ mod tests {
             "docker_df",
             "docker_image_ls",
             "docker_image_prune",
+            "docker_volume_ls",
+            "docker_volume_remove",
             "helper_update",
             "helper_status",
             "docker_exec",
@@ -10830,6 +11497,11 @@ mod tests {
                     .filter(|r| r.service.as_deref() == Some(s.as_str()))
                     .cloned()
                     .collect(),
+                PsFilter::Project(project) => rows
+                    .iter()
+                    .filter(|r| r.project.as_deref() == Some(project.as_str()))
+                    .cloned()
+                    .collect(),
                 _ => vec![],
             })
         });
@@ -10889,6 +11561,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -10933,6 +11606,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -10968,6 +11642,7 @@ mod tests {
             Parameters(ComposeLifecycleParams {
                 signal,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -11086,6 +11761,7 @@ mod tests {
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
                     no_cache: false,
+                    force_recreate: false,
                     pull: false,
                     changelog: true,
                     service: "web".to_string(),
@@ -11127,6 +11803,7 @@ mod tests {
         Parameters(ComposeLifecycleParams {
             signal: None,
             no_cache: false,
+            force_recreate: false,
             pull: false,
             changelog: true,
             service: "web".to_string(),
@@ -11292,6 +11969,88 @@ mod tests {
             );
         }
         assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// `force_recreate` reaches the helper as the typed field for `up` and
+    /// `rebuild`, is echoed, and every other operation refuses it before any
+    /// helper call.
+    #[tokio::test]
+    async fn force_recreate_reaches_the_helper_for_up_and_rebuild_and_others_refuse_it() {
+        use hlctrl_priv::proto::method::Method;
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Up,
+            ComposeLifecycleOperation::Rebuild,
+        ] {
+            let mut p = compose_params(op, &["web"], None);
+            p.0.force_recreate = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["ok"], true, "{op:?}: {}", out.0);
+            assert_eq!(out.0["force_recreate"], true, "{op:?}: {}", out.0);
+        }
+        let runs: Vec<serde_json::Value> = h
+            .calls_of(Method::ComposeRun)
+            .iter()
+            .map(|c| c.params.clone())
+            .collect();
+        assert_eq!(
+            runs,
+            [
+                json!({"role": "admin", "project": "myapp", "verb": "up",
+                       "services": ["web"], "force_recreate": true}),
+                json!({"role": "admin", "project": "myapp", "verb": "rebuild",
+                       "services": ["web"], "force_recreate": true}),
+            ]
+        );
+
+        let (_d, server, h) = compose_server_fixture();
+        for op in [
+            ComposeLifecycleOperation::Pull,
+            ComposeLifecycleOperation::Start,
+            ComposeLifecycleOperation::Stop,
+            ComposeLifecycleOperation::Restart,
+        ] {
+            let mut p = compose_params(op, &["web"], Some("r"));
+            p.0.force_recreate = true;
+            let Json(out) = server.homelab_compose(p).await;
+            assert_eq!(out.0["error"], "invalid_input", "{op:?}: {}", out.0);
+            let msg = out.0["message"].as_str().unwrap_or_default();
+            assert!(msg.contains("`force_recreate`"), "{msg}");
+        }
+        assert!(h.methods().is_empty(), "{:?}", h.methods());
+    }
+
+    /// Naming a service that has no container is `ok: false` with the
+    /// machine-readable reason `no_matching_containers` and no changelog
+    /// entry; a service with a container, and a whole-project `rm`, stay ok.
+    #[tokio::test]
+    async fn rm_of_a_service_with_no_container_is_not_a_success() {
+        let (_d, server, _h) = compose_server_fixture();
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(
+                ComposeRemoveOperation::Rm,
+                &["ghost"],
+                Some("r"),
+            ))
+            .await;
+        assert_eq!(out.0["error"], "no_matching_containers", "{}", out.0);
+        assert_eq!(out.0["reason"], "no_matching_containers", "{}", out.0);
+        assert_eq!(out.0["services"], json!(["ghost"]), "{}", out.0);
+        assert_ne!(out.0["ok"], true, "{}", out.0);
+        assert!(out.0.get("changelog").is_none(), "{}", out.0);
+
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &["web"], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Rm, &[], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
+        let Json(out) = server
+            .homelab_compose_remove(remove_params(ComposeRemoveOperation::Down, &[], None))
+            .await;
+        assert_eq!(out.0["ok"], true, "{}", out.0);
     }
 
     /// A failed build ends the operation before the `up`: the body names the
@@ -11793,6 +12552,7 @@ mod tests {
         ComposeLifecycleParams {
             signal: None,
             no_cache: false,
+            force_recreate: false,
             pull: false,
             changelog: true,
             service: "mcp".to_string(),
@@ -12061,6 +12821,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "mcp".to_string(),
@@ -12088,6 +12849,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".to_string(),
@@ -12119,6 +12881,7 @@ mod tests {
             .homelab_compose(Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "app".to_string(),
@@ -12701,6 +13464,7 @@ mod tests {
                 node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12744,6 +13508,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12799,6 +13564,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12819,7 +13585,7 @@ mod tests {
 
     /// The enumeration contract end-to-end on the ZFS path: a dataset the
     /// node policy blocks is dropped from the rows, the drop is reported as
-    /// `hidden_datasets`, and the blocked name appears nowhere in the
+    /// `masked_by_policy`, and the blocked name appears nowhere in the
     /// payload.
     #[tokio::test]
     async fn dataset_list_zfs_reports_hidden_counts_without_naming_them() {
@@ -12841,6 +13607,7 @@ mod tests {
                 node: Some("box4".to_string()),
                 pool: None,
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12851,7 +13618,7 @@ mod tests {
         assert_eq!(datasets.len(), 1, "the blocked dataset must be hidden");
         assert_eq!(datasets[0]["name"], "tank/docker");
         assert_eq!(
-            pools[0]["hidden_datasets"], 1,
+            pools[0]["masked_by_policy"], 1,
             "the hidden dataset must be counted, not silently dropped: {:?}",
             pools[0]
         );
@@ -12894,6 +13661,7 @@ mod tests {
                 node: Some("desk".to_string()),
                 pool: Some("tank".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12918,6 +13686,7 @@ mod tests {
                 node: None,
                 pool: Some("tan*".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -12946,6 +13715,7 @@ mod tests {
                 node: None,
                 pool: Some("tank".to_string()),
                 depth: None,
+                ..Default::default()
             }))
             .await;
 
@@ -14886,6 +15656,7 @@ mod tests {
             "homelab_dataset_rollback",
             "homelab_snapshot_destroy",
             "homelab_docker_image_prune",
+            "homelab_docker_volume_remove",
             "homelab_helper_update",
             "homelab_dataset_set",
             "homelab_dataset_share",
@@ -15258,6 +16029,7 @@ nodes:
                 node: Some("box4".into()),
                 path: path.into(),
                 kind: EntryKind::File,
+                recursive: false,
                 read_sha256: sha.map(str::to_string),
                 reason: None,
             }
@@ -15810,6 +16582,135 @@ nodes:
                 .homelab_file_remove(Parameters(rmdir("gone")))
                 .await;
             assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+        }
+
+        fn rmtree(path: &str) -> FileRemoveParams {
+            FileRemoveParams {
+                recursive: true,
+                ..rmdir(path)
+            }
+        }
+
+        /// A recursive removal asks once, and what it asks shows how many
+        /// entries and bytes go (the helper's dry run). Declined, nothing is
+        /// removed; approved, the tree is gone and the response counts it.
+        #[tokio::test]
+        async fn file_remove_recursive_asks_with_the_count_and_size() {
+            use approval::elicit::Answer;
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("conf/sub")).unwrap();
+            std::fs::write(n.app("conf/sub/b.txt"), "0123456789").unwrap();
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Declined],
+                n.server.homelab_file_remove(Parameters(rmtree("conf"))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "approval_declined", "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert!(
+                asked[0].starts_with("Remove directory ")
+                    && asked[0].contains("and everything in it"),
+                "{}",
+                asked[0]
+            );
+            // a.yml (5 bytes), sub, sub/b.txt (10 bytes).
+            assert!(
+                asked[0].contains("removes 3 entries beneath it, 15 bytes"),
+                "{}",
+                asked[0]
+            );
+            assert!(n.app("conf/sub/b.txt").exists());
+
+            let (Json(out), asked) = in_asking_session(
+                "homelab_file_remove",
+                &[Answer::Approved],
+                n.server.homelab_file_remove(Parameters(rmtree("conf"))),
+            )
+            .await;
+            assert!(out.0.get("error").is_none(), "{}", out.0);
+            assert_eq!(asked.len(), 1, "{asked:?}");
+            assert_eq!(out.0["entries"], 3, "{}", out.0);
+            assert_eq!(out.0["bytes"], 15, "{}", out.0);
+            assert_eq!(out.0["before"]["kind"], "dir");
+            assert!(!n.app("conf").exists());
+            let ops: Vec<String> = n
+                .helper
+                .sessions()
+                .iter()
+                .map(|s| s.params.holder.op.clone())
+                .collect();
+            assert_eq!(ops, ["dir.remove_tree"]);
+        }
+
+        /// `recursive` goes with kind `dir` alone and never with a read hash:
+        /// refused before anything is resolved or locked.
+        #[tokio::test]
+        async fn file_remove_recursive_checks_its_arguments_first() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            for p in [
+                FileRemoveParams {
+                    recursive: true,
+                    ..rm("conf/a.yml", None)
+                },
+                FileRemoveParams {
+                    read_sha256: Some("0".repeat(64)),
+                    ..rmtree("conf")
+                },
+            ] {
+                let Json(out) = n.server.homelab_file_remove(Parameters(p)).await;
+                assert_eq!(out.0["error"], "invalid_input", "{:?}", out.0);
+            }
+            assert!(!n.ran("path.resolve"));
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+        }
+
+        /// A refused entry anywhere in the tree removes nothing, and the
+        /// error lists it.
+        #[tokio::test]
+        async fn file_remove_recursive_of_a_tree_with_a_secret_removes_nothing() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            std::fs::create_dir_all(n.app("data")).unwrap();
+            std::fs::write(n.app("data/x"), "x").unwrap();
+            std::fs::write(n.app("data/id_ed25519"), "k").unwrap();
+            let Json(out) = n
+                .server
+                .homelab_file_remove(Parameters(rmtree("data")))
+                .await;
+            assert_eq!(out.0["error"], "denied", "{:?}", out.0);
+            assert!(out.0.to_string().contains("secret_name"), "{:?}", out.0);
+            assert!(n.app("data/x").exists() && n.app("data/id_ed25519").exists());
+        }
+
+        /// No grant can hold `dir.remove_tree`, so a grant that may remove
+        /// files and empty directories of the project is still refused a
+        /// recursive removal, before anything is resolved.
+        #[tokio::test]
+        async fn file_remove_recursive_is_forbidden_to_a_grant() {
+            let Some(n) = FileNode::writable(layout, "") else {
+                return;
+            };
+            let g = grant_with(json!({"allow": [{"ops": ["file.remove", "dir.remove"],
+                "target": {"type": "project", "node": "box4", "project": "myapp"}}]}));
+            let Json(out) =
+                principal::scope(g, n.server.homelab_file_remove(Parameters(rmtree("conf")))).await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert!(n.helper.sessions().is_empty());
+            assert!(n.app("conf/a.yml").exists());
+            assert!(
+                serde_json::from_value::<grants::GrantSpec>(json!({"allow": [{
+                    "ops": ["dir.remove_tree"],
+                    "target": {"type": "project", "node": "box4", "project": "myapp"}}]}))
+                .is_err(),
+                "dir.remove_tree is ungrantable"
+            );
         }
 
         /// A rename's audit row names both paths, not only the destination.
@@ -17529,6 +18430,204 @@ nodes:
             assert_eq!(out.0["error"], "denied", "{:?}", out.0);
         }
 
+        fn volume(
+            name: &str,
+            project: Option<&str>,
+            containers: &[(&str, bool)],
+        ) -> hlctrl_priv::proto::docker_ops::VolumeDetail {
+            use hlctrl_priv::proto::docker_ops::{VolumeDetail, VolumeUser};
+            VolumeDetail {
+                name: name.into(),
+                driver: "local".into(),
+                project: project.map(str::to_string),
+                containers: containers
+                    .iter()
+                    .map(|(c, r)| VolumeUser {
+                        container: (*c).into(),
+                        running: *r,
+                    })
+                    .collect(),
+                orphan: containers.is_empty(),
+                ..Default::default()
+            }
+        }
+
+        fn volume_helper() -> FakeHelper {
+            let h = FakeHelper::new();
+            h.with_volume_store(vec![
+                volume("web_data", Some("web"), &[("web-1", true)]),
+                volume("web_old", Some("web"), &[]),
+                volume("web_stopped", Some("web"), &[("web-old-1", false)]),
+                volume("api_old", Some("api"), &[]),
+            ]);
+            h
+        }
+
+        fn volumes_params(orphans_only: bool, project: Option<&str>) -> DockerVolumesParams {
+            DockerVolumesParams {
+                node: "box4".into(),
+                orphans_only,
+                project: project.map(str::to_string),
+                include_size: false,
+            }
+        }
+
+        fn volume_remove_params(name: &str, expect: Option<&str>) -> DockerVolumeRemoveParams {
+            DockerVolumeRemoveParams {
+                node: "box4".into(),
+                name: name.into(),
+                expect_project: expect.map(str::to_string),
+                reason: Some("orphaned".into()),
+            }
+        }
+
+        #[tokio::test]
+        async fn docker_volumes_lists_filters_and_validates() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(false, None)))
+                .await;
+            assert_eq!(out.0["node"], "box4", "{:?}", out.0);
+            assert_eq!(out.0["volumes"].as_array().unwrap().len(), 4);
+            assert_eq!(out.0["volumes"][0]["orphan"], false);
+            assert_eq!(out.0["volumes"][0]["containers"][0]["container"], "web-1");
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(true, Some("web"))))
+                .await;
+            let names: Vec<&str> = out.0["volumes"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(names, ["web_old"]);
+            // The filters are applied here; the helper is asked for the
+            // admin's whole listing.
+            let calls = h.calls_of(Method::DockerVolumeLs);
+            assert_eq!(calls[1].params["role"], "admin");
+
+            for project in ["we*", "-x"] {
+                let Json(out) = server
+                    .homelab_docker_volumes(Parameters(volumes_params(false, Some(project))))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{project}: {:?}", out.0);
+            }
+            let mut p = volumes_params(false, None);
+            p.node = "nope".into();
+            let Json(out) = server.homelab_docker_volumes(Parameters(p)).await;
+            assert_eq!(out.0["error"], "unknown_node", "{:?}", out.0);
+            assert_eq!(h.calls_of(Method::DockerVolumeLs).len(), 2);
+        }
+
+        #[tokio::test]
+        async fn docker_volume_remove_reports_the_post_state() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                )))
+                .await;
+            assert_eq!(out.0["name"], "web_old", "{:?}", out.0);
+            assert_eq!(out.0["exists"], false);
+            assert_eq!(out.0["project"], "web");
+            assert_eq!(out.0["node"], "box4");
+            let residual: Vec<&str> = out.0["residual"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .map(|v| v["name"].as_str().unwrap())
+                .collect();
+            assert_eq!(residual, ["web_data", "web_stopped"]);
+            assert!(out.0.get("changelog").is_some(), "{:?}", out.0);
+            let calls = h.calls_of(Method::DockerVolumeRemove);
+            assert_eq!(calls[0].params["name"], "web_old");
+            assert_eq!(calls[0].params["expect_project"], "web");
+            assert_eq!(calls[0].params["role"], "admin");
+            assert!(calls[0].params.get("force").is_none());
+        }
+
+        #[tokio::test]
+        async fn docker_volume_remove_refuses_in_use_and_bad_input_without_removing() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            for name in ["web_data", "web_stopped"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_remove_params(name, None)))
+                    .await;
+                assert_eq!(out.0["error"], "helper", "{name}: {:?}", out.0);
+                assert_eq!(out.0["kind"], "conflict");
+                assert_eq!(out.0["data"]["reason"], "in_use");
+            }
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "api_old",
+                    Some("web"),
+                )))
+                .await;
+            assert_eq!(out.0["data"]["reason"], "project_mismatch", "{:?}", out.0);
+            let Json(out) = server
+                .homelab_docker_volume_remove(Parameters(volume_remove_params("gone", None)))
+                .await;
+            assert_eq!(out.0["error"], "not_found", "{:?}", out.0);
+            let sent = h.calls_of(Method::DockerVolumeRemove).len();
+            for bad in ["web_*", "-x", "", "a/b"] {
+                let Json(out) = server
+                    .homelab_docker_volume_remove(Parameters(volume_remove_params(bad, None)))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{bad}: {:?}", out.0);
+            }
+            assert_eq!(h.calls_of(Method::DockerVolumeRemove).len(), sent);
+            // The volumes are all still listed.
+            let Json(out) = server
+                .homelab_docker_volumes(Parameters(volumes_params(false, None)))
+                .await;
+            assert_eq!(out.0["volumes"].as_array().unwrap().len(), 4);
+        }
+
+        /// The volume tools are the operator's: a grant, whatever else it
+        /// holds on the node, is `forbidden_by_grant` and the helper is never
+        /// asked.
+        #[tokio::test]
+        async fn a_grant_cannot_list_or_remove_volumes() {
+            let h = volume_helper();
+            let (_dir, server) = zfs_server(&h);
+            let now = chrono::Utc::now();
+            let g = Principal::Grant(Arc::new(grants::Grant {
+                id: grants::GrantId::parse("grt_00000000000000af").unwrap(),
+                label: grants::GrantLabel::parse("test").unwrap(),
+                spec: serde_json::from_value(json!({"allow": [{"ops": ["docker.image_prune"],
+                    "target": {"type": "node", "node": "box4"}}]}))
+                .expect("spec"),
+                spec_hash: String::new(),
+                created_at: now,
+                created_by: "operator".into(),
+                expires_at: Some(now + chrono::Duration::hours(1)),
+                revoked: None,
+            }));
+            let Json(out) = principal::scope(
+                g.clone(),
+                server.homelab_docker_volumes(Parameters(volumes_params(false, None))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_ls");
+            let Json(out) = principal::scope(
+                g,
+                server.homelab_docker_volume_remove(Parameters(volume_remove_params(
+                    "web_old",
+                    Some("web"),
+                ))),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{:?}", out.0);
+            assert_eq!(out.0["op"], "docker.volume_remove");
+            assert!(h.calls_of(Method::DockerVolumeLs).is_empty());
+            assert!(h.calls_of(Method::DockerVolumeRemove).is_empty());
+        }
+
         fn update_result(
             platform: hlctrl_priv::proto::ops::Platform,
             action: hlctrl_priv::proto::ops::UpdateAction,
@@ -17882,6 +18981,7 @@ nodes:
                 .homelab_compose(Parameters(ComposeLifecycleParams {
                     signal: None,
                     no_cache: false,
+                    force_recreate: false,
                     pull: false,
                     changelog: true,
                     service: "web".into(),
@@ -17918,6 +19018,7 @@ nodes:
             let call = |services: &[&str]| ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: "web".into(),
@@ -19568,6 +20669,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -19584,6 +20686,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -19600,6 +20703,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: Some("box1".into()),
+                    detail: None,
                 }))
                 .await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
@@ -20990,6 +22094,7 @@ nodes:
             Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: service.to_string(),
@@ -21445,6 +22550,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "jellyfin2".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -21990,6 +23096,7 @@ nodes:
             Parameters(ComposeLifecycleParams {
                 signal: None,
                 no_cache: false,
+                force_recreate: false,
                 pull: false,
                 changelog: true,
                 service: service.into(),
@@ -22421,6 +23528,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -22492,6 +23600,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -23817,6 +24926,7 @@ nodes:
                         server.homelab_compose(Parameters(ComposeLifecycleParams {
                             signal: Some(ComposeSignal::Term),
                             no_cache: false,
+                            force_recreate: false,
                             pull: false,
                             changelog: true,
                             service: "authelia".into(),
@@ -24878,6 +25988,7 @@ nodes:
             const WITHOUT_REASON: &[&str] = &[
                 "homelab_drift",
                 "homelab_which",
+                "homelab_describe",
                 "homelab_status",
                 "homelab_nodes",
                 "homelab_check",
@@ -24888,6 +25999,8 @@ nodes:
                 "homelab_compose_baseline",
                 "homelab_compose_standards",
                 "homelab_dataset_list",
+                "homelab_service_list",
+                "homelab_dataset_for_path",
                 "homelab_dataset_destroy_preflight",
                 "homelab_dataset_diff",
                 "homelab_snapshot_list",
@@ -25966,7 +27079,16 @@ nodes:
                 "homelab_project_create" => {
                     json!({"node": "nodeA", "project": "newapp", "reason": "r"})
                 }
+                "homelab_service_create" => json!({
+                    "node": "nodeA", "project": "jellyfin", "reason": "r",
+                    "service": {"name": "x", "image": "nginx", "no_healthcheck": "r"}
+                }),
+                "homelab_service_list" => json!({"node": "nodeA", "project": "jellyfin"}),
+                "homelab_service_remove" => {
+                    json!({"node": "nodeA", "project": "jellyfin", "service": "x", "reason": "r"})
+                }
                 "homelab_drift" => json!({"node": "nodeA"}),
+                "homelab_describe" => json!({"kind": "project", "project": "jellyfin"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
                 "homelab_sanoid_get" => ds.clone(),
                 "homelab_sanoid_set" => {
@@ -25981,6 +27103,7 @@ nodes:
                 "homelab_docker_image_prune" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_update" => json!({"node": "nodeA", "reason": "r"}),
                 "homelab_helper_status" => json!({"node": "nodeA"}),
+                "homelab_dataset_for_path" => json!({"node": "nodeA", "path": "/pool3/test/x"}),
                 "homelab_docker_exec" => with(json!({"argv": ["id"]})),
                 "homelab_compose_run" => {
                     with(json!({"compose_service": "jellyfin", "argv": ["id"]}))
@@ -26002,6 +27125,7 @@ nodes:
             }
             let Json(out) = match tool {
                 "homelab_which" => server.homelab_which(p(args)).await,
+                "homelab_describe" => server.homelab_describe(p(args)).await,
                 "homelab_status" => server.homelab_status(p(args)).await,
                 "homelab_nodes" => server.homelab_nodes(p(args)).await,
                 "homelab_check" => server.homelab_check(p(args)).await,
@@ -26024,6 +27148,9 @@ nodes:
                 "homelab_secret_delete" => server.homelab_secret_delete(p(args)).await,
                 "homelab_secret_wire" => server.homelab_secret_wire(p(args)).await,
                 "homelab_project_create" => server.homelab_project_create(p(args)).await,
+                "homelab_service_create" => server.homelab_service_create(p(args)).await,
+                "homelab_service_list" => server.homelab_service_list(p(args)).await,
+                "homelab_service_remove" => server.homelab_service_remove(p(args)).await,
                 "homelab_drift" => server.homelab_drift(p(args)).await,
                 "homelab_dataset_list" => server.homelab_dataset_list(p(args)).await,
                 "homelab_dataset_destroy_preflight" => {
@@ -26045,6 +27172,7 @@ nodes:
                 "homelab_docker_image_prune" => server.homelab_docker_image_prune(p(args)).await,
                 "homelab_helper_update" => server.homelab_helper_update(p(args)).await,
                 "homelab_helper_status" => server.homelab_helper_status(p(args)).await,
+                "homelab_dataset_for_path" => server.homelab_dataset_for_path(p(args)).await,
                 "homelab_docker_exec" => server.homelab_docker_exec(p(args)).await,
                 "homelab_compose_run" => server.homelab_compose_run(p(args)).await,
                 "homelab_lock_status" => server.homelab_lock_status(p(args)).await,
@@ -26102,8 +27230,7 @@ nodes:
                 // Each op on a rule of the kind it resolves to (an op may
                 // narrow its tool's kinds, `ops::ToolOps::op_kinds`).
                 let rules: Vec<Value> = e
-                    .ops
-                    .iter()
+                    .grantable_ops()
                     .filter_map(|op| {
                         on_node_z(e.kinds_of(op)[0]).map(|t| json!({"ops": [op], "target": t}))
                     })
@@ -26467,6 +27594,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 }))
                 .await;
             let datasets = &out.0["pools"][0]["datasets"];
@@ -26491,6 +27619,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 })),
             )
             .await;
@@ -26500,11 +27629,53 @@ nodes:
             assert_eq!(pools.len(), 1);
             let mut keys: Vec<&String> = pools[0].as_object().unwrap().keys().collect();
             keys.sort();
-            assert_eq!(keys, ["datasets", "name"], "{}", out.0);
+            assert_eq!(keys, ["datasets", "name", "truncated"], "{}", out.0);
             let mut top: Vec<&String> = out.0.as_object().unwrap().keys().collect();
             top.sort();
             assert_eq!(top, ["backend", "node", "pools", "status"], "{}", out.0);
             assert!(!out.0.to_string().contains("hidden"), "{}", out.0);
+        }
+
+        /// A grant's listing reads `sharenfs` only for the rows it is shown:
+        /// a pool of many datasets outside its prefix costs no `zfs.get` for
+        /// them.
+        #[tokio::test]
+        async fn a_granted_listing_reads_sharenfs_only_for_its_rows() {
+            use hlctrl_priv::proto::zfs_ops::{DatasetRow, DatasetType, ZfsList, ZfsListResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsList, _>(|_| {
+                let rows = DEVBOX_DATASETS
+                    .iter()
+                    .map(|n| n.to_string())
+                    .chain((0..500).map(|i| format!("pool3/other/d{i}")))
+                    .map(|name| DatasetRow {
+                        mountpoint: Some(format!("/{name}")),
+                        name,
+                        kind: Some(DatasetType::Filesystem),
+                        used: Some(1),
+                        refer: Some(1),
+                        mounted: Some(true),
+                        ..DatasetRow::default()
+                    })
+                    .collect();
+                Ok(ZfsListResult { rows, hidden: 0 })
+            });
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.list"])),
+                server.homelab_dataset_list(Parameters(DatasetListParams {
+                    node: Some("box4".into()),
+                    recursive: true,
+                    ..Default::default()
+                })),
+            )
+            .await;
+            let shown = out.0["pools"][0]["datasets"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{}", out.0))
+                .len();
+            assert_eq!(shown, 3, "{}", out.0);
+            assert_eq!(out.0["pools"][0]["truncated"], false, "{}", out.0);
+            assert_eq!(h.calls_of(Method::ZfsGet).len(), shown);
         }
 
         /// The sidecar endpoints sit where the agent-sandbox sidecar looks
@@ -27789,6 +28960,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth: Some(5),
+                    ..Default::default()
                 })
             };
             let names = |out: &Value| -> Vec<String> {
@@ -27849,6 +29021,7 @@ nodes:
                     node: Some("box4".into()),
                     pool: None,
                     depth,
+                    ..Default::default()
                 })
             };
             let names = |out: &Value| -> Vec<String> {
@@ -27881,7 +29054,7 @@ nodes:
                     .keys()
                     .map(String::as_str)
                     .collect::<std::collections::BTreeSet<_>>(),
-                std::collections::BTreeSet::from(["datasets", "name"]),
+                std::collections::BTreeSet::from(["datasets", "name", "truncated"]),
                 "{}",
                 out.0
             );
@@ -27902,25 +29075,209 @@ nodes:
                 out.0
             );
 
-            // The pool was listed deep enough to reach the prefix's level
-            // plus the requested depth.
+            // The pool is always read whole (so `child_count` counts what is
+            // below a row); the depth is applied to the rows afterwards.
             let depths: Vec<_> = h
                 .calls_of(Method::ZfsList)
                 .iter()
                 .map(|c| c.params["depth"].clone())
                 .collect();
-            assert_eq!(
-                depths,
-                [
-                    json!({"exact": 3}),
-                    json!({"exact": 2}),
-                    json!({"exact": 4})
-                ]
-            );
+            assert_eq!(depths, vec![json!("recursive"); 3]);
 
             // An operator's depth still counts from the pool.
             let Json(out) = server.homelab_dataset_list(list(None)).await;
             assert_eq!(names(&out.0), ["pool3/test"], "{}", out.0);
+        }
+
+        fn list_params(
+            depth: Option<u32>,
+            recursive: bool,
+            parent: Option<&str>,
+        ) -> Parameters<DatasetListParams> {
+            Parameters(DatasetListParams {
+                node: Some("box4".into()),
+                depth,
+                recursive,
+                parent: parent.map(str::to_string),
+                ..Default::default()
+            })
+        }
+
+        fn listed(out: &Value) -> Vec<(String, u64)> {
+            out["pools"]
+                .as_array()
+                .unwrap_or_else(|| panic!("{out}"))
+                .iter()
+                .flat_map(|p| p["datasets"].as_array().unwrap().clone())
+                .map(|d| {
+                    (
+                        d["name"].as_str().unwrap().to_string(),
+                        d["child_count"].as_u64().unwrap(),
+                    )
+                })
+                .collect()
+        }
+
+        /// The default listing names its children and counts what lies
+        /// below; `recursive` and `parent` list the rest. The operator sees
+        /// the whole pool.
+        #[tokio::test]
+        async fn dataset_list_reports_child_counts_and_lists_recursively() {
+            let (_d, server, _h) = devbox_node();
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, false, None))
+                .await;
+            assert_eq!(listed(&out.0), [("pool3/test".to_string(), 4)], "{}", out.0);
+            assert_eq!(out.0["pools"][0]["truncated"], false);
+
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, true, None))
+                .await;
+            assert_eq!(listed(&out.0).len(), 5, "{}", out.0);
+
+            let Json(out) = server
+                .homelab_dataset_list(list_params(Some(1), false, Some("pool3/test/devbox-a")))
+                .await;
+            assert_eq!(
+                listed(&out.0),
+                [
+                    ("pool3/test/devbox-a".to_string(), 2),
+                    ("pool3/test/devbox-a/data".to_string(), 1)
+                ],
+                "{}",
+                out.0
+            );
+        }
+
+        /// `recursive` with `depth`, a wildcard or foreign-pool `parent` are
+        /// refused as input before any node is asked; an unknown parent is
+        /// not an empty listing.
+        #[tokio::test]
+        async fn dataset_list_refuses_conflicting_or_malformed_scope() {
+            let (_d, server, h) = devbox_node();
+            for (depth, recursive, parent, pool) in [
+                (Some(2), true, None, None),
+                (None, false, Some("pool3/*"), None),
+                (None, false, Some("pool3/a"), Some("other")),
+                (None, false, Some("/pool3"), None),
+            ] {
+                let Json(out) = server
+                    .homelab_dataset_list(Parameters(DatasetListParams {
+                        node: Some("box4".into()),
+                        pool: pool.map(str::to_string),
+                        depth,
+                        recursive,
+                        parent: parent.map(str::to_string),
+                    }))
+                    .await;
+                assert_eq!(out.0["error"], "invalid_input", "{parent:?}: {}", out.0);
+            }
+            assert!(h.calls().is_empty(), "nothing was asked");
+            let Json(out) = server
+                .homelab_dataset_list(list_params(None, false, Some("pool3/missing")))
+                .await;
+            assert!(out.0.get("error").is_some(), "{}", out.0);
+        }
+
+        /// A grant's recursive listing is its prefix's subtree and nothing
+        /// else, child counts included; a parent must be inside a prefix.
+        #[tokio::test]
+        async fn a_grants_recursive_and_parent_listings_stay_inside_its_prefix() {
+            let (_d, server, _h) = devbox_node();
+            let g = || grant(devbox_a(&["dataset.list"]));
+
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_dataset_list(list_params(None, true, None)),
+            )
+            .await;
+            assert_eq!(
+                listed(&out.0),
+                [
+                    ("pool3/test/devbox-a".to_string(), 2),
+                    ("pool3/test/devbox-a/data".to_string(), 1),
+                    ("pool3/test/devbox-a/data/cache".to_string(), 0)
+                ],
+                "{}",
+                out.0
+            );
+
+            let Json(out) = principal::scope(
+                g(),
+                server.homelab_dataset_list(list_params(
+                    Some(0),
+                    false,
+                    Some("pool3/test/devbox-a/data"),
+                )),
+            )
+            .await;
+            assert_eq!(
+                listed(&out.0),
+                [("pool3/test/devbox-a/data".to_string(), 1)],
+                "{}",
+                out.0
+            );
+
+            for outside in ["pool3/test", "pool3/test/devbox-a2"] {
+                let Json(out) = principal::scope(
+                    g(),
+                    server.homelab_dataset_list(list_params(None, false, Some(outside))),
+                )
+                .await;
+                assert_eq!(out.0["error"], "forbidden_by_grant", "{outside}: {}", out.0);
+                assert!(!out.0.to_string().contains(outside), "{}", out.0);
+            }
+        }
+
+        /// `homelab_dataset_for_path` answers for the operator and a grant
+        /// with a node rule, as that role, and a dataset-only grant is
+        /// refused.
+        #[tokio::test]
+        async fn dataset_for_path_names_the_owner_for_the_roles_that_may_ask() {
+            use hlctrl_priv::proto::zfs_ops::{Dataset, ZfsResolvePath, ZfsResolvePathResult};
+            let (_d, server, h) = devbox_node();
+            h.on::<ZfsResolvePath, _>(|_| {
+                Ok(ZfsResolvePathResult {
+                    dataset: Some(Dataset::parse("pool3/test/devbox-a").unwrap()),
+                    snapshot: None,
+                    mountpoint: Some("/pool3/docker/devbox-a".into()),
+                })
+            });
+            let params = || {
+                Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: "/pool3/docker/devbox-a/conf/x.yml".into(),
+                })
+            };
+            let Json(out) = server.homelab_dataset_for_path(params()).await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+            assert_eq!(out.0["relative_path"], "conf/x.yml");
+            assert_eq!(out.0["mountpoint"], "/pool3/docker/devbox-a");
+            let operator_call = &h.calls_of(Method::ZfsResolvePath)[0];
+            assert_eq!(operator_call.params["role"], "admin");
+
+            let node_rule = json!({"allow": [{"ops": ["node.dataset_for_path"],
+                "target": {"type": "node", "node": "box4"}}]});
+            let Json(out) =
+                principal::scope(grant(node_rule), server.homelab_dataset_for_path(params())).await;
+            assert_eq!(out.0["dataset"], "pool3/test/devbox-a", "{}", out.0);
+            let tenant_call = &h.calls_of(Method::ZfsResolvePath)[1];
+            assert_ne!(tenant_call.params["role"], "admin");
+
+            let Json(out) = principal::scope(
+                grant(devbox_a(&["dataset.list"])),
+                server.homelab_dataset_for_path(params()),
+            )
+            .await;
+            assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
+
+            let Json(out) = server
+                .homelab_dataset_for_path(Parameters(DatasetForPathParams {
+                    node: "box4".into(),
+                    path: "relative/x".into(),
+                }))
+                .await;
+            assert_eq!(out.0["error"], "invalid_input", "{}", out.0);
         }
 
         /// A dataset rule's prefix must name a dataset the node lists, exactly.
@@ -29452,6 +30809,65 @@ nodes:
                 client.cancel().await.unwrap();
             }
 
+            /// A service removal through approve_tool: the preflight is
+            /// answered unasked with its plan and digest; the apply with
+            /// that digest is held (approval_required, its summary listing
+            /// the steps), removes nothing, and homelab_approve runs it.
+            #[tokio::test]
+            async fn a_service_removal_is_held_and_homelab_approve_runs_it() {
+                use hlctrl_core::lifecycle::lab::Lab;
+                let Some(lab) = Lab::new() else { return };
+                let tmp = tempfile::tempdir().unwrap();
+                let state = lab.state_repo(tmp.path());
+                let mut server = test_server(&state, Arc::new(lab.h.clone()));
+                server.policy = policy::SharedPolicy::new(
+                    policy::PolicyConfig::from_yaml(Lab::STANDARDS_YAML).unwrap(),
+                );
+                server.store = Some(Arc::new(
+                    store::Store::open(&tmp.path().join("store"))
+                        .await
+                        .expect("store"),
+                ));
+                let compose = || std::fs::read_to_string(lab.apps().join("media/compose.yaml"));
+                let client = connect(&server, oauth("me"), Client::new("claude-code", false)).await;
+                let made = call(
+                    &client,
+                    "homelab_service_create",
+                    json!({"node": "box4", "project": "media", "reason": "r",
+                           "service": {"name": "api", "image": "nginx:latest",
+                                       "healthcheck": "true"}}),
+                )
+                .await;
+                assert!(made.get("error").is_none(), "{made}");
+                let args = json!({"node": "box4", "project": "media", "service": "api",
+                                  "reason": "drop it"});
+                let mut pre_args = args.clone();
+                pre_args["preflight"] = json!(true);
+                let pre = call(&client, "homelab_service_remove", pre_args).await;
+                assert!(pre.get("error").is_none(), "{pre}");
+                let mut apply = args.clone();
+                apply["plan_digest"] = pre["plan_digest"].clone();
+                let held = call(&client, "homelab_service_remove", apply).await;
+                assert_eq!(held["error"], "approval_required", "{held}");
+                let summary = held["data"]["summary"].as_str().unwrap().to_string();
+                assert!(
+                    summary.contains("Remove service api from project media"),
+                    "{summary}"
+                );
+                assert!(summary.contains("compose stop media api"), "{summary}");
+                assert!(compose().unwrap().contains("  api:"), "nothing ran");
+                let ran = call(
+                    &client,
+                    approval::APPROVE_TOOL,
+                    json!({"approval_id": held["data"]["approval_id"], "summary": summary}),
+                )
+                .await;
+                assert!(ran.get("error").is_none(), "{ran}");
+                assert_eq!(ran["lifecycle"], "service_remove", "{ran}");
+                assert!(!compose().unwrap().contains("  api:"));
+                client.cancel().await.unwrap();
+            }
+
             /// Another session of the same caller cannot run the held call.
             #[tokio::test]
             async fn a_held_call_is_bound_to_its_session() {
@@ -29963,7 +31379,10 @@ nodes:
                     // The self-network guard finds the server's container,
                     // and a project that declares no network of its.
                     h.on::<hlctrl_priv::proto::docker_ops::DockerPs, _>(|_| {
-                        Ok(vec![compose_row("mcp-hl-ctrl", "mcp")])
+                        Ok(vec![
+                            compose_row("mcp-hl-ctrl", "mcp"),
+                            compose_row("mcp-hl-ctrl", "web"),
+                        ])
                     });
                     h.on::<hlctrl_priv::proto::docker_ops::DockerContainerDetail, _>(|p| {
                         Ok(self_detail(
@@ -30865,7 +32284,9 @@ nodes:
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
     mod baseline_edge;
+    mod explore_edge;
     mod lifecycle_edge;
+    mod service_edge;
 
     mod protocol_pin {
         use super::*;

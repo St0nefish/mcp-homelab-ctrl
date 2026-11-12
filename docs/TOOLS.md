@@ -35,7 +35,8 @@ listed to no one, operators included, when no enabled inventory node's
 `filesystem` has it: `homelab_dataset_list` needs `storage_report` (zfs or
 btrfs), dataset create, destroy and destroy preflight `datasets` and the
 snapshot tools `snapshots` (zfs or btrfs), and the rest a ZFS-only capability
-(`properties`, `rollback`, `diff`, `share`, `retention`). So an
+(`properties`, `rollback`, `diff`, `share`, `retention`, and `owning_dataset`
+for `homelab_dataset_for_path`). So an
 all-`directory` fleet is served none of them, and a btrfs-only one the
 listing, dataset create, destroy and destroy preflight, and snapshot list,
 create and destroy (§btrfs subvolumes). The
@@ -47,8 +48,8 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
-| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift`, `homelab_service_list` |
+| write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\*, `homelab_service_create`, `homelab_service_remove`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
 Several tools perform more than one operation, each under its own op key
@@ -57,7 +58,8 @@ which one before anything is authorized: `homelab_compose_remove` by
 `operation` (`compose.down`, `compose.rm`, `compose.rmi`),
 `homelab_file_read` by whether it names a directory (`file.read`,
 `file.list`), `homelab_file_write` and `homelab_file_remove` by `kind`
-(`file.write` / `dir.create`, `file.remove` / `dir.remove`),
+(`file.write` / `dir.create`, `file.remove` / `dir.remove`, and
+`dir.remove_tree` for `homelab_file_remove`'s `recursive`),
 `homelab_dataset_set` by `inherit` (`dataset.set`,
 `dataset.inherit`), `homelab_docker_usage` by `view` (`docker.image_ls`,
 `docker.df`), `homelab_snapshot_create` by whether it names an existing
@@ -146,6 +148,7 @@ and disagree resolve to `required`.
     `homelab_compose_remove`, `homelab_secret_set`,
     `homelab_dataset_destroy`, `homelab_dataset_rollback`,
     `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+    `homelab_docker_volume_remove`,
     `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
     `homelab_dataset_share`, `homelab_sanoid_set` and `homelab_sanoid_remove`
     are `always` tools by default (the `*` rows of the write table), and so are the admin tools
@@ -664,11 +667,13 @@ and disagree resolve to `required`.
   - `unsupported` (+`node`, `filesystem`, `capability`) — the node's
     inventory `filesystem` cannot serve the storage `capability` the call
     needs (`datasets`, `properties`, `snapshots`, `rollback`, `diff`,
-    `share`, `retention`, `storage_report`; see
+    `share`, `retention`, `storage_report`, `owning_dataset`; see
     `docs/decisions/filesystem-capabilities.md`): a dataset, snapshot or
     sanoid call naming a `directory` node, a ZFS-only call (set, share,
     rollback, diff, sanoid) naming a btrfs node or given a btrfs path, or
-    `homelab_dataset_list` on a `directory` node. With `node` and `filesystem` null, no enabled
+    `homelab_dataset_list` on a `directory` node, or `homelab_dataset_for_path`
+    (capability `owning_dataset`, ZFS only) on a btrfs or `directory` node.
+    With `node` and `filesystem` null, no enabled
     node of the inventory serves it at all. Raised before the node's helper
     is asked; nothing ran. Not retryable: only an inventory change alters it.
   - `schema` (+`field`) — changelog frontmatter/body validation failure (see
@@ -1041,12 +1046,28 @@ and disagree resolve to `required`.
   a command, a forge or a file said. Paths by tool:
   `homelab_which` `/matches/*/project`, `/matches/*/service`,
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
-  `/skipped/*/error`; `homelab_status` `/nodes/*/containers/*/name`,
+  `/skipped/*/error`, and of its detail `/projects/*/project`,
+  `/projects/*/project_dir`, `/projects/*/compose_files`, `/projects/*/env_file`,
+  `/projects/*/dataset`, `/projects/*/render_error`, `/projects/*/services`,
+  `/projects/*/networks`, `/projects/*/volumes`, `/projects/*/next/*/args`,
+  `/detail_errors`, `/paths/*/path`, `/paths/*/project`, `/paths/*/project_dir`,
+  `/paths/*/relative_path`, `/paths/*/bindings`, `/paths/*/dataset`,
+  `/paths/*/notes`, `/paths/*/next/*/args`; `homelab_describe` `/name`,
+  `/project`, `/service`, `/project_dir`, `/compose_files`, `/env_file`,
+  `/env_keys`, `/env_keys_error`, `/dataset`, `/render_error`, `/services`,
+  `/networks`, `/volumes`, `/summary`, `/definition`, `/definition_withheld`,
+  `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/labels`, `/containers`,
+  `/declared`, `/driver`, `/subnets`, `/compose_volume`, `/mountpoint`,
+  `/properties`, `/projects`, `/baseline_error`, `/next/*/args`; `homelab_status` `/nodes/*/containers/*/name`,
   `/nodes/*/containers/*/image`, `/nodes/*/error`;
   `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
+  `homelab_docker_volumes` `/volumes/*/name`, `/volumes/*/driver`, `/volumes/*/size`,
+  `/volumes/*/project`, `/volumes/*/compose_volume`, `/volumes/*/containers/*/container`;
+  `homelab_docker_volume_remove` `/name`, `/project` and the same fields under `/residual/*`;
   `homelab_dataset_list` `/pools/*/name`, `/pools/*/datasets/*/name`,
   `/pools/*/datasets/*/mountpoint`, `/filesystems/*/label`, `/mount/mount`,
-  `/mount/subvolumes/*/path`; `homelab_dataset_destroy_preflight`
+  `/mount/subvolumes/*/path`; `homelab_dataset_for_path` `/dataset`,
+  `/mountpoint`, `/relative_path`, `/snapshot`; `homelab_dataset_destroy_preflight`
   `/holders/holders/*/comm`, `/holders/holders/*/container/name`,
   `/holders/overlays/*/containers/*/name`, `/holds/*/tag`,
   `/blockers/*/comm`, `/blockers/*/container`,
@@ -1093,15 +1114,21 @@ and disagree resolve to `required`.
 
 ### `homelab_which`
 
-Locate a service across nodes.
+Locate a service across nodes, with enough detail to make the next call; or
+say what an absolute path is. The first call of a session, and the call to
+make before any destructive operation on a path.
 
 - **Args:** `service` (string, required — a compose project name, a compose
   service name or a container name, tried exactly in that order; when none
   matches exactly, an operator also gets a case-insensitive substring match on
   image and container names, a grant never does. 1 to 64 characters of
-  `[A-Za-z0-9._-]`, not starting with `-`), `node` (string, optional —
+  `[A-Za-z0-9._-]`, not starting with `-`. A value starting with `/` is a
+  **path query**, below), `node` (string, optional —
   restrict to one node; a name the inventory lacks is `unknown_node`, a
-  disabled node contributes no matches).
+  disabled node contributes no matches), `detail` (bool, optional — fill
+  `projects`; the default is `true` when the matches are one project on one
+  node and `false` for a broader search, which stays small; a path query is
+  always detailed).
 - **Returns one match per container.** Querying a project name on a
   multi-service compose project returns every container in it:
 
@@ -1170,8 +1197,141 @@ Locate a service across nodes.
   (the service may be on that node), never `not_found` or an empty result. A
   node outside a grant's scope is never asked and never listed in `skipped`.
   The CLI prints a warning per skipped node on stderr.
-- **CLI.** `hlctrl which <service> [--node N]`: the same core function,
-  argument rules and `-o json` body.
+- **Detail.** With `detail`, the result also has `"detail": true` and
+  `projects`, one per distinct project of `matches` (at most ten; past that
+  `detail_truncated: true`, and the rest are in `matches` only):
+
+  ```json
+  { "kind": "project", "node": "box4", "project": "media",
+    "project_dir": "/tank/apps/media",
+    "compose_files": ["/tank/apps/media/compose.yaml"],
+    "env_file": "/tank/apps/media/.env",
+    "storage": "dataset",
+    "dataset": {"name": "tank/apps/media", "mountpoint": "/tank/apps/media",
+                "relative_path": "", "is_root": true},
+    "services": [
+      {"name": "web", "state": "running", "containers": ["media-web"],
+       "image": "nginx:latest", "ports": ["8080:80/tcp"],
+       "networks": ["net-media"],
+       "mounts": [{"type": "bind", "source": "/tank/apps/media/data",
+                   "target": "/data", "read_only": false}],
+       "healthcheck": true, "drift": "current"}],
+    "networks": [{"name": "net-media", "key": "net-media", "external": false}],
+    "volumes": [],
+    "next": [{"tool": "homelab_compose",
+              "args": {"service": "media", "node": "box4", "operation": "up"},
+              "why": "run the project (...)"}] }
+  ```
+
+  `storage` is `dataset` (a ZFS dataset is mounted at the directory),
+  `subvolume` (a btrfs subvolume) or `directory`; `dataset` is the dataset the
+  directory lives in (ZFS nodes; `null` elsewhere). A service's `state` is
+  its container's, or `absent`; `drift` is `current`, `stale` (an `up` would
+  recreate it), `not_created` or `null` when it could not be read;
+  `healthcheck` is `null` when the project did not render (`render_error`
+  says why, and the services are then those with a container). `next` names
+  the calls that apply, with their arguments; a grant is shown only the
+  calls of tools it may call. No environment value is ever returned. A
+  project whose detail cannot be read is listed in `detail_errors`
+  (`{node, project, error}`) and its matches stand. A grant gets the detail
+  of a project only when it may see the whole project (a `container` rule
+  gets `forbidden_by_grant` in `detail_errors`).
+- **Path query.** A `service` starting with `/` is an absolute path, asked
+  on `node` or on every node (`..` and wildcards are `invalid_input`). The
+  result has `"matches": []` and `paths`, one per node where something is at
+  the path or a project or bind owns it (one `none` entry when nothing is):
+
+  ```json
+  { "kind": "service_dir", "node": "box4", "path": "/tank/apps/media/data",
+    "exists": true, "project": "media", "project_dir": "/tank/apps/media",
+    "relative_path": "data",
+    "bindings": [{"project": "media", "service": "web",
+                  "source": "/tank/apps/media/data", "target": "/data",
+                  "read_only": false, "relation": "same"}],
+    "dataset": {"name": "tank/apps/media", "mountpoint": "/tank/apps/media",
+                "relative_path": "data", "is_root": false},
+    "notes": [], "next": [...] }
+  ```
+
+  `kind` is `project` (a project's directory), `service_dir` (a directory a
+  service binds, or inside one), `dataset` (a dataset's mountpoint),
+  `directory`, `file` or `none` (nothing there, or nothing the caller may
+  see). `bindings` are the service binds the path is (`same`), lies inside
+  (`inside`) or contains (`contains`: removing the path removes that
+  service's data); `notes` say so in words. `exists` is `null` when the path
+  could not be read. A path beneath none of the node's policy roots is
+  stat'ed for an operator and has no dataset. A grant classifies a path only
+  within the projects it covers on each node (a `project` or `root` rule);
+  anything else is `none` with no project, bind or dataset, and nothing is
+  asked about it.
+- **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
+  same core functions, default rule, argument rules and `-o json` body. The
+  table form prints the container rows (none for a path), then each project
+  or path as indented lines.
+
+### `homelab_describe`
+
+The full definition of one thing, secrets redacted. **Read-only**, approval
+mode `never`, no `reason`. Find names with `homelab_which` first.
+
+- **Args:** `kind` (`project`, `service`, `network`, `volume` or `dataset`),
+  `project` (optional), `name` (optional), `node` (optional). Wildcards in any
+  of them are `invalid_input`.
+  - `project`: `project` or `name`; resolved as `homelab_which` resolves a
+    name (`node` when it is on more than one).
+  - `service`: `name`; resolved through `project` when given, else through the
+    name itself.
+  - `network`, `volume`: `name`; with `project`, that project's (it must
+    declare or use it, or have created it); without, on `node` (needed when
+    the inventory has more than one helper node).
+  - `dataset`: `name`, on `node` (needed when there is more than one ZFS
+    node); ZFS nodes only (`unsupported` elsewhere).
+- **Returns** (every kind has `kind`, `node` and `next`):
+  - `project`: the `homelab_which` detail of the project, plus `env_keys`
+    (the keys the `.env` assigns, never a value; `env_keys_error` when it
+    could not be read) and `baseline` (`{exists, project_items, services:
+    {<service>: {items, elevated}}}`, or `null` with `baseline_error`).
+  - `service`: `project`, `service`, `project_dir`, `compose_files`, `summary`
+    (its `homelab_which` service row), `definition` (the rendered service,
+    without `environment`, redacted as below), `env_keys` (its environment
+    keys as written in the compose files), `env_files`, `secrets` (`name`,
+    `file`), `networks`, `mounts`, each of those four with `shared_with` (the
+    other services that reference the same item), `depends_on`, `dataset`
+    and `render_error`.
+  - `network`: for an operator, the live network: `id`, `driver`,
+    `internal`, `subnets`, `project` (its compose label; `external: true`
+    without one), `labels`, `containers` (`container`, `ipv4`),
+    `containers_truncated`, plus `declared` and `services` from the
+    project's compose when `project` is given; `live: true`. For a grant
+    (`project` required): `live: false`, `declared` and `services` only.
+  - `volume`: for an operator, from the node's volume list: `driver`,
+    `project`, `compose_volume`, `containers` (`container`, `running`),
+    `orphan`, `exists`, plus `declared` and `services`. For a grant
+    (`project` required): `exists`, `driver`, `declared` and `services`.
+  - `dataset`: `mountpoint`, `properties` (`{<prop>: {value, source}}` for
+    the readable properties), `snapshots` (a count) and `projects` (each
+    project whose directory is in it).
+- **Secrets.** No environment value and no `.env` value is returned: keys
+  only. In `definition`, a value under a key that names a credential
+  (`PASSWORD`, `SECRET`, `TOKEN`, `API_KEY`, ...), a `KEY=value` string
+  whose key does, and a value in a label, command, entrypoint or
+  healthcheck that is shaped like one (high entropy) is `<redacted>`; the
+  definition then goes through the node's `secret.scrub` (every known
+  secret value of the project replaced), and when that scrub cannot be made
+  `definition` is `null` and `definition_withheld` says why.
+- **Errors:** `invalid_input` (a missing or bad name, a wildcard, a missing
+  `node`), `not_found` (no such thing, or not the named project's),
+  `unknown_node`, `unsupported` (a dataset off ZFS), `forbidden_by_grant` (a
+  grant: anything outside its projects, and every `dataset`), plus
+  `unreachable`.
+- **Op keys:** `describe.read` (a project target; a network or volume named
+  without `project` and a dataset are node targets) and `describe.dataset`
+  (operators only). A grant's `project` rule listing `describe.read` covers
+  the project, its services and its networks and volumes named with
+  `project`; a network or volume without `project` is refused it.
+- **CLI.** `hlctrl describe <kind> [<name>] [--project P] [--node N]`: the
+  same core function and resolution, and the same `-o json` body; the table
+  form prints that body indented.
 
 ### `homelab_status`
 
@@ -1220,7 +1380,7 @@ Static inventory from `nodes.yaml`. No node access required (pure data).
         "filesystem": "zfs",
         "capabilities": ["pre_write_snapshot", "storage_report", "datasets",
                          "properties", "snapshots", "rollback", "diff",
-                         "quotas", "share", "retention"],
+                         "quotas", "share", "retention", "owning_dataset"],
         "roles": ["media", "ai-inference", "..."], "enabled": true }
     ]
   }
@@ -1934,20 +2094,25 @@ Change owner, group or mode of an existing file. At least one must be given.
 
 ### `homelab_file_remove`
 
-Remove one regular file or one **empty** directory under a service's
-directory or a policy root. **IRREVERSIBLE**, except through the pre-removal
-snapshot the response names (restoring from it is manual).
+Remove one regular file, one **empty** directory, or (the admin's `rm -r`)
+one directory and everything in it, under a service's directory or a policy
+root. **IRREVERSIBLE**, except through the pre-removal snapshot the response
+names (restoring from it is manual).
 
 - **Args:** `service` and `node?`, or `root` and `node` (see
   **Addressing**), `path` (relative to the service directory or root),
-  `kind?` (`file` | `dir`, default `file`), `read_sha256?`, `reason?`,
-  `changelog?` (as for `homelab_file_edit`).
-- `kind` decides the op: `file` is `file.remove`, `dir` is `dir.remove`
-  (`read_sha256` with `dir` is `invalid_input`, before anything is resolved).
-  Both are `always` calls, the tool's (§Conventions, *Approval*), never
-  flagged: the server asks once, with any `self_target` or
+  `kind?` (`file` | `dir`, default `file`), `recursive?` (default `false`;
+  with `kind: dir` only), `read_sha256?`, `reason?`, `changelog?` (as for
+  `homelab_file_edit`).
+- `kind` and `recursive` decide the op: `file` is `file.remove`, `dir` is
+  `dir.remove`, `dir` with `recursive` is `dir.remove_tree`. `read_sha256`
+  with `dir`, and `recursive` with `file`, are `invalid_input`, before
+  anything is resolved. Each is an `always` call, the tool's (§Conventions,
+  *Approval*), never flagged: the server asks once, with any `self_target` or
   `write_unlisted_path` reason of the call in the same prompt.
-  Tier: write. A grant needs the op of the kind it asks for.
+  Tier: write. A grant needs the op of the kind it asks for;
+  `dir.remove_tree` is never grantable (a grant's call is
+  `forbidden_by_grant`).
 
 **Removing a file** (kind `file`, op `file.remove`):
 
@@ -1982,10 +2147,52 @@ snapshot the response names (restoring from it is manual).
   refusal are as for a file.
 - **Returns:** as for a file, with `before` the directory's stat.
 - **Errors:** as for a file, without `stale_read`.
+
+**Removing a directory and everything in it** (kind `dir` with `recursive`,
+op `dir.remove_tree`; admin only: an operator's call, never a grant's, and
+the helper refuses a tenant role too, `denied` rule `admin_only`):
+
+- The server first asks the helper for a dry run, which judges the tree as
+  the removal would and removes nothing; the approval prompt shows its count
+  (`removes N entries beneath it, <size>`), beside the target. Then the
+  removal runs as a write does: the project's lock, the `pre-` snapshot (on a
+  node with no snapshot backend, `snapshot` is `null` with the
+  `no_snapshot_backend` warning: nothing can undo it), and the helper's
+  `dir.remove_tree` inside that session.
+- The helper judges every entry before it removes any, and one refused entry
+  refuses the whole removal with nothing removed: the error is the first
+  refusal's own (`denied` with its `rule`, or `helper` with `kind: conflict`
+  and its `reason`), with `data.refused` (how many) and `data.refusals` (the
+  first `DIR_REMOVE_TREE_REFUSALS_SHOWN`, each `{target, kind, rule | reason,
+  message}`; the bounds are constants in `hlctrl_priv::proto::fs_ops`). Refused for every
+  caller, the admin included: an entry `fs.block_paths` or a floor rule
+  covers, the write-only ones too (a secret is deleted with
+  `homelab_secret_delete`; `secret_dir`, `secret_name`), the helper's own
+  files; a nested mount, dataset or subvolume (`mountpoint`: another `st_dev`
+  or mount id than the directory's); a regular file with more than one hard
+  link (`hardlinked`); a policy root inside the tree (`root_itself`); a name
+  that is not UTF-8. The target itself is refused as for an empty directory
+  (`project_dir`, `mountpoint`, a symlink, not a directory) and when it is a
+  policy root (`root_itself`). A tree of more entries than
+  `DIR_REMOVE_TREE_MAX_ENTRIES`, or deeper below the directory than
+  `DIR_REMOVE_TREE_MAX_DEPTH` levels, is `limit_exceeded`, nothing removed.
+- A symlink in the tree is removed as the link; what it points at is never
+  reached.
+- The helper holds the project's lock across both of its phases and removes
+  only entries it judged (same inode, same mount): one that appeared since
+  stops the removal (`conflict`, reason `changed`), leaving what was not yet
+  removed.
+- **Returns:** as for an empty directory, plus `"entries"` (the entries
+  removed beneath the directory, itself not counted) and `"bytes"` (the size
+  of the non-directories among them).
+- **Errors:** as for an empty directory, plus `forbidden_by_grant` and
+  `limit_exceeded`.
 - **CLI.** One command per kind, over the same functions: `hlctrl file-remove
   (<service> | --root R) [--node N] --path P [--read-sha256 H] [--reason R]
   [--yes]` and `hlctrl dir-remove (<service> | --root R) [--node N] --path P
-  [--reason R] [--yes]`; neither asks for a confirmation (the `pre-`
+  [--recursive | -r] [--reason R] [--yes]` (`--recursive` is
+  `dir.remove_tree`, with the same refusals; the CLI is the admin and does no
+  dry run first, as nothing asks). Neither asks for a confirmation (the `pre-`
   snapshot makes the removal recoverable), and `--yes` is accepted and
   ignored.
 
@@ -2546,13 +2753,24 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
     discovers via `zpool list` — never spliced into a command — and a
     wildcard (`*`, `?`, `[`) is rejected before any SSH call is made, never
     expanded.
-  - `depth` (int, optional, default `1`) — `zfs list -d <depth>` recursion
-    depth, counted from each pool root. For a grant whose rules on the node
+  - `depth` (int, optional, default `1`) — `zfs list -d <depth>` depth,
+    counted from each pool root (or from `parent`). For a grant whose rules on the node
     are `dataset` rules it counts from each covered prefix instead
-    (§Routes and principals, *Grant enforcement*). Ignored on a btrfs-backed node, which has no
+    (§Routes and principals, *Grant enforcement*). Rows below the depth are
+    not returned, but each row's `child_count` says whether datasets lie
+    below it. ZFS only: ignored on a btrfs-backed node, which has no
     depth-limited subvolume listing.
+  - `recursive` (bool, default `false`) — list the whole subtree (`zfs list
+    -r`). It replaces `depth`: giving both is `invalid_input`. The listing
+    is capped (see `truncated`). ZFS only.
+  - `parent` (string, optional) — a dataset name: list that dataset (as the
+    first row) and its descendants instead of the pool's children, `depth`
+    counting from it. A validated dataset name; a wildcard or a malformed
+    name is `invalid_input`; with `pool` it must be inside that pool; a
+    dataset the node does not list is a node-level failure naming it. ZFS
+    only: a btrfs node refuses it.
   - At least one of `node`/`pool` is required (`invalid_input` if both are
-    omitted).
+    omitted); a `parent` names its pool, so it also suffices.
 - **Backend dispatch:** the target node's backend is read from inventory
   (`filesystem: zfs | btrfs | directory`). A `directory` node has no storage
   report: naming one is `unsupported`, before its helper is asked.
@@ -2573,16 +2791,28 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
       { "name": "tank", "size": 4000787030016, "alloc": 1000196757504,
         "free": 3000590272512, "capacity": 25, "health": "ONLINE",
         "datasets": [
-          { "name": "tank/docker", "used": 1073741824, "avail": 500000000,
-            "mountpoint": "/tank/docker",
+          { "name": "tank/docker", "child_count": 12, "used": 1073741824,
+            "avail": 500000000, "mountpoint": "/tank/docker",
             "sharenfs": { "value": "off", "source": "default" },
             "sharenfs_error": null }
         ],
-        "hidden_datasets": 0 }
+        "masked_by_policy": 0, "truncated": false }
     ],
     "hidden_pools": 0
   }
   ```
+
+  **Read `child_count`, not the row count.** The default lists only the
+  pool's immediate children, so a pool shows a handful of rows however many
+  datasets it has. `child_count` is the number of datasets below a row that
+  the listing can see (policy-masked ones are not counted); children below
+  the listed depth exist whenever it is above 0. List them with `parent` (one
+  level at a time) or `recursive`. It is computed from one whole-subtree read
+  of the pool or `parent`, so it does not depend on `depth`.
+
+  `truncated` is `true` when the pool matched more datasets than the row cap
+  allowed and `datasets` holds the first rows only; narrow with `parent` or
+  `depth`. `recursive` does not lift the cap.
 
   `pools` lists every pool on the node, unless `pool` was supplied — then it
   is narrowed to that single entry. `capacity`/`avail` are `null` (never `0`)
@@ -2601,11 +2831,13 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   reads fails that node's entry, as a failed listing would. Set it with
   `homelab_dataset_set`.
 
-  `hidden_pools` (per node) and `hidden_datasets` (per pool) are the ZFS
+  `hidden_pools` (per node) and `masked_by_policy` (per pool) are the ZFS
   counterparts of btrfs's `hidden_subvolumes` below: a pool or dataset the
   node policy blocks is dropped from the rows and **counted** here, so a
   partial listing never reads as a complete one. They are always present and
-  are `0` when nothing was withheld. They are counts and nothing more — the
+  are `0` when nothing was withheld. `masked_by_policy` counts what the node
+  policy masked in the listed subtree only: `0` does not mean nothing lies
+  below the listed depth (that is `child_count`). They are counts and nothing more — the
   identities of hidden entries are deliberately not disclosed (the node
   policy's block lists are never returned by any tool). `hidden_pools` describes the
   node's full pool listing and is **not** rewritten when `pool` narrows the
@@ -2653,17 +2885,23 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
 
   `hidden_subvolumes` counts the subvolumes the node's policy hid from
   `subvolumes`, on the same count-not-identities policy as
-  ZFS's `hidden_pools`/`hidden_datasets` above.
-- **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, or
-  `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
+  ZFS's `hidden_pools`/`masked_by_policy` above.
+- **Errors:** `invalid_input` (missing `node`+`pool`, a wildcard in either, a
+  malformed or wildcard `parent` or one outside `pool`, `recursive` together
+  with `depth`, or `pool` on a btrfs node), `unknown_node` (`node` absent from inventory or
   disabled), `not_found` (a `pool`-only lookup matches no node, or a `pool`
   given alongside `node` doesn't exist on that node), `ambiguous`
   (+`candidates`, each `{"node": ..., "pool": ...}` — a `pool`-only lookup
   matches two or more nodes), plus `unreachable`, or `helper`/`fs` for a
   failed node-helper op, on the resolved node.
 - **Op key:** `dataset.list`.
-- **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n>]`
-  builds the same per-node report (`fs::report::build_storage_report`).
+- **CLI.** `hlctrl storage [--node <name>] [--pool <pool>] [--depth <n> |
+  --recursive] [--parent <dataset>]` builds the same per-node report
+  (`fs::report::build_storage_report_scoped`); the scope is parsed by the
+  tool's own `ListScope`, so `--recursive` with `--depth`, a wildcard
+  `--parent` or one outside `--pool` is refused identically. The table shows
+  `(N below)` after a row with `child_count` above 0 and a line when a pool
+  is truncated.
   `--pool` follows the tool's `pool` rules: it resolves the pool to its node,
   a wildcard is refused, it is `invalid_input` on a btrfs node, and `--node`
   given alongside it filters that node's pools (`not_found` when that node
@@ -2672,6 +2910,37 @@ same `fs::report::build_storage_report` builder `hlctrl storage` uses, and — i
   neither `--node` nor `--pool` is given), each shaped as the tool's answer,
   and a node that fails is carried as that entry's `{"status": "error",
   "message"}`; the tool answers for one node and fails the call instead.
+
+### `homelab_dataset_for_path`
+
+Which ZFS dataset owns an absolute path on a node: the inverse of a
+dataset's mountpoint. **Read-only**, no approval flag, no `reason`. One
+`zfs.resolve_path` helper call (the path's device in the node's mount
+table), asked as the caller's role: a path that role could not read is
+refused as reading it would be. Use it before a destructive path or dataset
+operation to learn what the path belongs to.
+
+- **Args:** `node` (string), `path` (string, absolute, at or under one of the
+  node's policy roots; `..` and wildcards are `invalid_input`).
+- **Returns:**
+
+  ```json
+  { "node": "box4", "path": "/tank/docker/web/conf/x.yml",
+    "dataset": "tank/docker/web", "mountpoint": "/tank/docker/web",
+    "relative_path": "conf/x.yml", "snapshot": null }
+  ```
+
+  `dataset` is `null` (and `mountpoint`, `relative_path` too) when the path
+  is not on a ZFS dataset. `relative_path` is empty at the mountpoint.
+  `snapshot` is `<dataset>@<s>` for a path under `.zfs/snapshot/<s>`.
+- **Errors:** `invalid_input` (path), `unknown_node`, `denied` (the path is
+  beneath none of the node's roots, or its owning dataset is masked by the
+  node policy; the dataset is not named), `unsupported` (+`capability`
+  `owning_dataset`) on a btrfs or `directory` node, plus `unreachable` or
+  `helper`/`fs` for a failed helper op.
+- **Op key:** `node.dataset_for_path` (a `node` target; a grant needs a `node`
+  rule, and the helper judges the path as a tenant). Approval mode `never`.
+- **CLI.** `hlctrl dataset-for-path <node> <path>` answers with the same JSON.
 
 ### `homelab_dataset_destroy_preflight`
 
@@ -3800,6 +4069,15 @@ digest.
     USR2 | STOP | CONT`, default `KILL`. No number, `SIG` prefix or other name
     is accepted. Given with any other operation it is `invalid_input`. The
     response echoes it for a kill.
+  - `force_recreate` (bool, optional, default `false`, `up` and `rebuild`
+    only) — adds `--force-recreate` to `docker compose up -d`, recreating the
+    targeted containers (the named `services`, or the project's) even when
+    their configuration and image are unchanged. It travels as the optional
+    `force_recreate` field of the helper's `compose.run`, which the helper
+    refuses for any other verb. Given with any other operation it is
+    `invalid_input`, before any node is asked. The response echoes it when
+    set. Applies to the operator and to a grant alike (a grant's
+    `compose.up` / `compose.rebuild` covers it; it adds no new reach).
   - `no_cache`, `pull` (bool, optional, default `false`, `rebuild` only) —
     build without the layer cache (`--no-cache`) and always attempt to pull
     newer base images (`--pull`) before the containers are recreated. They are
@@ -3939,8 +4217,21 @@ digest.
 
   The success body also carries `dropped_lines` (when non-zero),
   `image_status` (`pull`), `stage` (`up`, for a `rebuild` with build options),
-  and the request's `services`, `signal`, `no_cache` and `pull` when given.
+  and the request's `services`, `signal`, `no_cache`, `pull` and
+  `force_recreate` when given.
 
+- **No matching containers.** For `start`, `stop`, `restart`, `kill` and `rm`
+  (the last through `homelab_compose_remove`) that name `services`, a run in
+  which compose reports no container activity and none of the named services
+  has a container in the project is not a success: the body is
+  `{"ok": false, "error": "no_matching_containers", "reason":
+  "no_matching_containers", "services": [...], "message": ...}` (`HlError::NoMatchingContainers`),
+  nothing was acted on and no changelog entry is written. A named service that
+  has a container (a `stop` of one already stopped reports nothing and stays ok)
+  and every run that names no services (a whole-project `rm` or `down` of a
+  project whose containers are already gone) stay ok; `up`, `rebuild`, `pull`,
+  `down` and `rmi` are never judged this way. Applies to the operator and to a
+  grant alike.
 - **Gate errors** (standard `{ "error": "<code>", ... }` envelope, before the
   op ever runs): `reason_required`.
 - **Target-resolution errors** (same envelope, before the op runs):
@@ -3977,8 +4268,9 @@ digest.
   runs; an operator's body (success or compose failure) carries `standards`.
 - **CLI.** `hlctrl compose <up|start|stop|restart|pull|rebuild|kill> <service>
   [--node <name>] [--services <a,b>] [--signal <SIG>] [--no-cache] [--pull]
-  [--reason <text>] [--no-changelog]`. It takes the same `operation`,
-  `services`, `signal`, `no_cache` and `pull` rules and refusals as the tool;
+  [--force-recreate] [--reason <text>] [--no-changelog]`. It takes the same `operation`,
+  `services`, `signal`, `no_cache`, `pull` and `force_recreate` rules and refusals as the tool,
+  and reports `no_matching_containers` as a failed target with a non-zero exit;
   `--node` with no service, `--all-nodes`, `--include` / `--exclude` (an invalid
   glob in either is refused before any node is asked, never skipped),
   `--concurrency`, `--node-concurrency`, `--no-tui` and `--json` (NDJSON
@@ -4323,7 +4615,9 @@ compose files and runs `docker compose`.
       containers and networks; images and volumes are kept.
     - `rm` runs `docker compose rm -f`: it removes **stopped** containers
       (every service's, or only the named `services`'); running containers are
-      left alone, and volumes are kept.
+      left alone, and volumes are kept. Naming `services` of which none has a
+      container is `ok: false`, `no_matching_containers` (see *No matching
+      containers* above); a whole-project `rm` is never judged this way.
     - `rmi` runs `docker compose down --rmi all`: it removes the project's
       containers, its networks **and all images of its services**; named
       volumes are kept. It is a superset of `down`. The
@@ -5392,6 +5686,71 @@ volumes or networks.
   [--reason R] [--yes]`; nothing is asked (the images can be pulled again);
   `--yes` is accepted and ignored.
 
+### `homelab_docker_volumes`
+
+Every docker volume on a node (op `docker.volume_ls`), for finding what a
+removed project or service left behind. Read-only, tier: base. **Operator
+only** (admin): the op is ungrantable, so a grant is `forbidden_by_grant`; a
+tenant role is `denied` (`tenant_scope`) by the helper, which reads every
+project's volumes. The containers come from the containers' own mounts
+(`docker ps -a`), so a stopped container counts as a reference.
+
+- **Args:** `node` (required), `orphans_only?` (default false: only volumes
+  no container references), `project?` (only volumes whose
+  `com.docker.compose.project` label is exactly this; a wildcard or a
+  non-project name is `invalid_input`), `include_size?` (default false: also
+  docker's size per volume, which walks every volume and can be slow).
+- **Returns:** `{ "node", "volumes": [{ "name", "driver", "size"?, "project"?,
+  "compose_volume"?, "containers": [{ "container", "running" }],
+  "containers_truncated", "orphan" }], "truncated" }`. `size` is docker's
+  text and is absent when not asked for or not reported; the mountpoint is
+  never shown. `project` and `compose_volume` are the `com.docker.compose.*`
+  labels. `orphan` is true when no container, running or stopped, mounts the
+  volume. The filters apply to the listing; `truncated` says the node has more
+  volumes than the helper's cap.
+- **Errors:** `invalid_input`, `unknown_node`, `not_found` (`no_helper`),
+  `unreachable`, `forbidden_by_grant`, `helper`.
+- **CLI.** `hlctrl docker-volumes NODE [--orphans-only] [--project P]
+  [--include-size]`; the table marks stopped containers and orphans.
+
+### `homelab_docker_volume_remove`
+
+Remove one docker volume on a node (`docker volume rm`, op
+`docker.volume_remove`). **IRREVERSIBLE**: the volume's data is gone and no
+snapshot covers it. **Operator only** (admin): the op is ungrantable. `name`
+is a lookup key into the node's own `docker volume ls`, never a pattern: an
+unlisted name is `not_found`, and the helper removes by the name docker
+listed.
+
+- **Args:** `node` (required), `name` (required; a wildcard or a name docker
+  would not accept is `invalid_input`), `expect_project?` (the volume's
+  compose project label must be this, else `conflict`, reason
+  `project_mismatch`), `reason?` (required where the policy table says so).
+- **In use.** A volume that any container mounts, running or stopped, is
+  refused: `conflict`, reason `in_use`, `data.containers` naming them and
+  `data.running` the ones running. There is no force: docker itself keeps a
+  volume while any container references it, and this op never removes a
+  container. Remove the containers first (`homelab_compose_remove` `rm`),
+  then the volume.
+- An `always` tool (§Conventions, *Approval*). Tier: write. Policy key
+  `docker.volume_remove`.
+- **Returns:** `{ "node", "name", "project"?, "exists", "residual": [volume
+  rows as in `homelab_docker_volumes`], "changelog" }`. The post-state is read
+  back after the removal: `exists` is false once the node no longer lists the
+  volume (null when the listing could not be read), `residual` the volumes
+  still labelled with the same project, so a leftover is seen at once.
+- **Errors:** `reason_required`, `invalid_input`, `unknown_node`, `not_found`
+  (the volume, or `no_helper`), `conflict` (`in_use`, `project_mismatch`,
+  `changed`), `unreachable`, `forbidden_by_grant`, `locked`, `helper`.
+- **Helper (all callers).** Under the labelled project's exclusive lock the
+  volume is inspected again before the removal. The helper's own tenant
+  containment (a tenant may remove only a volume labelled with one of its own
+  projects, `denied` `tenant_scope`; an unlabelled volume is the admin's) is
+  not reachable through this tool, which is not grantable.
+- **CLI.** `hlctrl docker-volume-remove NODE NAME [--expect-project P]
+  [--reason R] [--yes]`; nothing is asked (the CLI has no approval gate);
+  `--yes` is accepted and ignored.
+
 ### `homelab_helper_update`
 
 Update a node's `hlctrl-priv` helper to a release (`helper.update`, `docs/decisions/node-privileged-helper.md`
@@ -5893,7 +6252,7 @@ lock.
 **CLI.** `hlctrl file-edit`, `file-write`, `file-attrs`, `file-remove`, `dir-create`, `dir-remove`, `file-rename`, `secret-list`, `secret-set`, `secret-generate`, `secret-copy`, `secret-delete`, `secret-wire`, `dataset-create`,
 `dataset-set`, `dataset-inherit`, `dataset-share`, `sanoid get`, `sanoid set`, `sanoid remove`, `dataset-rollback`,
 `snapshot-list`, `dataset-diff`, `snapshot-create`, `snapshot-destroy`, `docker-image-ls`,
-`docker-df`, `docker-image-prune`, `docker-exec`, `compose-run`,
+`docker-df`, `docker-image-prune`, `docker-volumes`, `docker-volume-remove`, `docker-exec`, `compose-run`,
 `lock-status`, `infra-issue-file` and `infra-issue-search` run the same operations with the same argument rules (`hlctrl
 <command> --help`). The irreversible ones (`dataset-destroy`,
 `dataset-rollback`, `snapshot-destroy`) need the target retyped, or `--yes`;
@@ -5936,6 +6295,7 @@ operation to those services, as `homelab_compose`'s `services`.
 required, and `--signal` refused for any other operation.
 `hlctrl compose rebuild <service> [--no-cache] [--pull]` is `homelab_compose`'s
 `rebuild` with `no_cache` and `pull`; both are refused for any other operation.
+`hlctrl compose up|rebuild --force-recreate` is `force_recreate`, refused the same way.
 With either, the helper's `compose.build` runs first on the same event stream;
 a failed build ends the run with `FAILED in the build step`, and the
 `--json` `Completed` event's result carries `stage` (`build` or `up`) and
@@ -5953,9 +6313,9 @@ change the exit status. `check` ignores `--reason`. The SSH user is
 
 ## Project lifecycle tools — tier: write (operators)
 
-Create, tear down, rename and route compose projects, as one call each.
-The logic is `hlctrl_core::lifecycle`, shared with the `hlctrl project-*`
-commands.
+Create, tear down, rename and route compose projects, and add a service to
+one, as one call each. The logic is `hlctrl_core::lifecycle`, shared with
+the `hlctrl project-*` and `hlctrl service-*` commands.
 
 **Plan, then execute.** A call first plans: every read and dry run, and
 every check that could stop it. A refusal at plan time changes nothing. The
@@ -5979,15 +6339,20 @@ step's own error in `cause`.
 
 **Approval.** One prompt per call, listing every step (reason kind
 `lifecycle_steps`), together with whatever the plan fires: `rp_change`,
-`write_unlisted_dataset`, `dataset_props`, `self_target`. A `dynamic`
-lifecycle tool whose plan fires none runs unasked.
+`write_unlisted_dataset`, `dataset_props`, `self_target`, and for a
+service create `new_items`. A `dynamic`
+lifecycle tool whose plan fires none runs unasked; an `always` one
+(`homelab_project_teardown`, `homelab_project_rename`,
+`homelab_service_remove`) asks every operator call.
 
 **Changelog.** Each call that ran writes one entry, tags `[project,
 <op>]`, with the run id, a step table and what is left; even without a
 `reason`. `changelog: false` suppresses it. The sub-steps write none.
 
 **Grants.** The lifecycle ops that reach beyond one project
-(`project.route`, `project.teardown*`, `project.rename*`) are not grantable.
+(`project.route`, `project.teardown*`, `project.rename*`) are not grantable;
+`service.create*` and `service.remove*` are, on a rule covering the
+project.
 
 **Storage, per node filesystem.** Create, teardown and rename work on every
 filesystem the inventory supports. The node's inventory `filesystem` decides
@@ -6105,7 +6470,10 @@ as the comment on its line; `publish` ports as
 `"<lan_ip>:<host>:<container>"` (the node needs an inventory `lan_ip`); an
 image tag other than `latest` with `pin_reason` as the comment on its
 line (required for such a tag; a digest is refused); no relative path; it
-passes `homelab_compose_standards` with no error finding). The scaffold is rendered for the caller once
+passes `homelab_compose_standards` with no error finding). A scaffold
+service's `environment`, `labels`, `command` and healthcheck values are literal to
+compose: each `$` is written as `$$`, so nothing in them is interpolated
+(`pa$$word` and `${X}` reach the container as given). The scaffold is rendered for the caller once
 written; a grant's render with a refusal fails the step.
 
 **Refused before anything runs:** a bad name, slug or scaffold
@@ -6130,6 +6498,247 @@ contents and the first `up`, DNS and authentication rules.
 [,egress][,probe][,port=N][,publish=H:C]...]... [--pin service=reason]...
 [--health service=command]... [--health-exec 'service=["argv",...]']...
 [--no-health service=reason]... [--preflight] [--reason R] [--no-changelog]`.
+
+### `homelab_service_create`
+
+Add one service to an existing compose project, with its data
+directories, in one call. Ops `service.create` and (with `preflight: true`)
+`service.create_preflight`; mode `dynamic`. Grantable on a rule whose target
+covers the project; never on a node rule. Applies to both
+callers: the admin is asked only for new risky compose content; a grant is
+never asked and is contained to its projects.
+
+**Arguments:** `project` (see `homelab_which`); `node?` (needed only when
+the project exists on more than one node); `service` (the scaffold service
+of `homelab_project_create`, plus `command?` (a string, run by the shell, or
+an argv array), `environment?: {NAME: value}`, `networks?: [name]` (each
+declared in the file or in `networks` below), `restart?` (`no`, `always`, `on-failure`,
+`unless-stopped`, default `unless-stopped`), `depends_on?: [service]`,
+`mounts?: [{source, target, read_only?}]` (a named volume, or an absolute
+bind source; a relative path or one written with `${PROJECT_BASE_PATH}` is
+`invalid_input`: a directory of the project is a `data` entry), `labels?: {k: v}` and
+`temporary?` (labels the service `hlctrl.temporary: "true"`));
+`networks?: [{name, internal?, external?}]` and `volumes?: [{name,
+external?}]` (top-level declarations to add); `data?: [{name, storage?,
+mount, read_only?, props?, owner?, group?, mode?, files?: [{path,
+content}]}]`; `start?` (default false); `preflight?`; `reason?`;
+`changelog?`. The values of `environment`, `labels`, `command` and the
+healthcheck are literal: each `$` is written as `$$`, so compose
+interpolates nothing in them (`pa$$word`, `$apr1$...` and `${X}` reach the
+container as given); a mount or data bind's `${PROJECT_BASE_PATH}` is
+interpolated. A `data` entry's `owner`, `group` (a name or a numeric id)
+and `mode` (three or four octal digits) are set on the directory,
+dataset or subvolume it makes, as `homelab_project_create` sets them on
+the project's (`invalid_input` for a bad one, before anything runs). A
+`data` entry is
+`<project dir>/<name>`, bound at `mount` as
+`${PROJECT_BASE_PATH}/<name>` in long syntax (the standards refuse a
+relative path); `storage` `dir` (default) is a plain directory, `dataset` a
+child dataset of the project's on ZFS (it inherits the project's
+properties; `props` adds ZFS properties) or a subvolume on btrfs. On a
+directory node, or a ZFS project that is not a dataset's mountpoint, a
+`dataset` entry is a plain directory and `warnings` says so. `files` seeds
+the directory (relative paths, through the validated file write path).
+The limits are `service::DATA_MAX`, `SEED_FILES_MAX` and
+`SEED_BYTES_MAX`.
+
+**Plan.** The project is located and its compose file read as the caller
+resolves it for a write. The service is rendered by the scaffold's
+renderer (image tag policy: `:latest`, or another tag with `pin_reason`; a
+digest is refused; a healthcheck or `no_healthcheck` required; published
+ports on the node's `lan_ip`) and appended to the file textually: comments,
+key order and the other services stay; only block style is edited; the
+result must parse to the original plus exactly the service and the
+declarations asked for. The candidate file is then rendered by the node's
+compose as the caller. `preflight: true` returns the journal with every
+step `not_run` and a `plan_digest` (`sha256:...` over the steps and the
+writes; the same plan gives the same digest), and changes nothing.
+
+**Steps:** `data:<name>` per entry (`zfs.create`, `btrfs.subvolume_create`
+or `dir.create`), `sanoid:<name>` for a dataset entry (a section from the
+node's `sanoid_template`; skipped as `homelab_project_create`'s is),
+`seed:<name>` for its files, `compose` (the gated compose write: project
+lock, `pre-` snapshot, compare-and-swap on what the plan read, the
+standards), `up` (with `start`: `compose up` of the service), `verify` (the
+project renders the service; a started one has a running container). The
+result's `post_state` holds the service, its containers with their state,
+and its data entries with their paths and storage. Each step checks its
+own end state first, so the same call again finishes a run that stopped
+part-way: a service the file already defines exactly as asked is skipped,
+and a data directory that exists as asked, empty or holding only the files
+this call seeds, is skipped.
+
+**Refused before anything runs:** a bad name, path, mount, limit or
+declaration (`invalid_input`); a service with neither `healthcheck` nor
+`no_healthcheck` (`denied`, `lifecycle:healthcheck_required`); another
+definition under the service's name (`lifecycle:service_exists`); a data
+directory holding anything else, or of another kind
+(`lifecycle:data_exists`); a seeded file that exists with other content
+(`lifecycle:file_differs`); a joined network declared nowhere
+(`lifecycle:unknown_network`); a compose file the textual editor does not
+handle (flow style or anchors at the edit point, tabs, several documents:
+`lifecycle:edit_by_hand`). For a **tenant**: what its role may not run
+(`bind_denied`, as for `homelab_compose` `up`), an error finding of the
+compose standards in the file as it would be written (`denied`, rule
+`standards`), and a `dataset` entry kept as a dataset or subvolume that no
+`dataset.create` rule of the grant covers (`forbidden_by_grant`). This
+server's own project: a grant is refused (`self_target`); the admin is asked
+(reason `self_target`).
+
+**Approval:** the admin is asked once, every step listed, only when the
+candidate render holds items no baseline holds that the server's content
+triggers ask about (reason `new_items`, as for `homelab_compose`), or a
+dataset is outside `fs.allow_datasets` (`write_unlisted_dataset`); once
+approved, the items join the project's baseline. Otherwise it runs unasked.
+The admin gets the standards findings the service adds as `warnings`. A
+grant is never asked.
+
+**CLI:** `hlctrl service-create <project> [--node N] (--service
+name=image[,routed][,egress][,probe][,port=N][,publish=H:C]... | --file
+<yaml|json>) [--pin REASON] [--health CMD | --health-exec '["argv",...]' |
+--no-health REASON] [--env NAME=VALUE]... [--network NAME]...
+[--mount SOURCE:TARGET[:ro]]...
+[--data NAME=MOUNT[,dataset][,ro][,owner=U][,group=G][,mode=M]]...
+[--temporary] [--start] [--preflight] [--reason R] [--no-changelog]`.
+`--file` holds the tool's `service`, `networks`, `volumes`, `data` and
+`start` (`lifecycle::service::ServiceDef`); the service's flags are refused
+beside it. `-o json` prints the journal.
+
+### `homelab_service_list`
+
+The services of one compose project. Op `service.list`; mode `never`;
+read-only. Grantable on a project rule; a grant reads its own projects.
+
+**Arguments:** `project`; `node?`.
+
+**Result:** `node`, `project`, `project_dir`, `storage` (the project's:
+`dataset`, `subvolume`, `directory`), `render_error` (when the project does
+not render), `services: [{name, state (running, exited, ... or absent
+without a container), containers, image, ports, networks, mounts,
+healthcheck, drift (current, stale, not_created), temporary, data: [{source,
+relative_path, target, read_only, storage, dataset}]}]` (a service's
+`data` are its binds beneath the project directory, each with its storage
+and the dataset mounted there) and `next` (suggested calls, those of tools
+the caller may call).
+
+**CLI:** `hlctrl service-list <project> [--node N]`; `-o json` prints the
+result.
+
+### `homelab_service_remove`
+
+Take one service out of a compose project, with everything only it used,
+in one call. Ops `service.remove` and (with `preflight: true`)
+`service.remove_preflight`; mode `always`. Grantable on a rule whose target
+covers the project; never on a node rule. Applies to both callers: the
+admin is asked every call, with every step listed; a grant is never asked,
+is contained to its projects, and leaves to the owner what it may not
+remove.
+
+**Arguments:** `project` (see `homelab_which`); `node?` (needed only when
+the project exists on more than one node); `service` (as the compose file
+names it; no wildcard); `remove_data?` (default `true`: a clean removal;
+`false` keeps the service's bound data directories and files, datasets,
+subvolumes and named volumes); `preflight?`; `plan_digest?` (the preflight's: the call
+runs only that plan); `reason?`; `changelog?`.
+
+**Plan.** The project is located and rendered as the caller, and what the
+service references is traced (`lifecycle::service::references`: its
+networks, named volumes, binds, secrets, configs, `env_file`s and the
+variables it interpolates), each with the other services that use it too.
+The result lists `removed` (what the call takes; in a preflight, what it
+would), `kept` and `left_for_you`, each item `{kind, name, detail?,
+irreversible?, why?, shared_with?}`:
+
+- **removed:** its containers; each project network only it joins (not
+  external; kept when a container outside the service is attached to it,
+  or docker labels it with another project); each named volume only it
+  mounts (not external); each bind beneath the project directory only it
+  uses (`bind_dir`, `bind_file`), and each `env_file` and config file
+  beneath it only it reads; a bind directory that is a child dataset of the
+  project's (ZFS) or a subvolume (btrfs) is that `dataset` or `subvolume`;
+  the top-level declarations only it used (networks and volumes it alone
+  used, secrets, configs; a section left empty goes too); an included
+  fragment its removal leaves empty (`fragment`, with its `include`
+  entry); and the `.env` keys only it interpolates (`env_key`).
+- **kept:** what another service uses (`shared_with`; a top-level use is
+  `(project)`), `PROJECT_BASE_PATH`, every `.env` key when another service
+  reads `.env` whole (`env_file: .env`), a `COMPOSE_*` or `DOCKER_*` key
+  (compose reads it), an `.env` key another `.env` entry interpolates, a
+  path that is or holds a compose file, `.env` or another service's file,
+  and with `remove_data: false` the data (bound directories and files,
+  datasets, subvolumes, named volumes).
+- **left for you** (never touched): a bind, file or dataset outside the
+  project directory or not a child of the project's dataset, external
+  networks and volumes, files under `secrets/` (remove them with
+  `homelab_secret_delete`), `.env` keys in an `.env` that holds a secret
+  value the file tools do not rewrite, each anonymous volume of the service
+  (`anonymous_volume`, named by its container path: it stays until its
+  container is removed, then shows as an orphan in
+  `homelab_docker_volumes`), and for a **tenant** the volumes, the
+  non-empty directories and the datasets and subvolumes.
+
+`preflight: true` returns the journal with every step `not_run`, those
+lists and a `plan_digest` (`sha256:...` over the steps and the writes),
+and changes nothing. An apply that passes `plan_digest` is refused when
+the plan made now differs (`denied`, rule `lifecycle:plan_changed`, with
+`data.plan_digest` and `data.expected`), nothing changed.
+
+**Steps,** in an order that lets the same call again finish a run that
+stopped (the compose files still name the service until the end, so a
+re-run traces it again): `stop` and `rm` (`compose stop`, `compose rm` of
+the service; skipped when it has no container, or none running, and when
+compose answers `no_matching_containers`: the call knows the service from
+its compose file); `path:<rel>` per path (a directory with everything in
+it through `dir.remove_tree` for the admin, an empty directory or a file
+for a tenant; each removal takes the project lock and a `pre-` snapshot,
+none on a directory node: no undo); `volume:<name>` (`docker.volume_remove`,
+IRREVERSIBLE: no snapshot holds a volume); `network:<name>`
+(`docker.network_remove`, the project's own); `dataset:<name>` (`zfs
+destroy` of the child dataset with its snapshots, IRREVERSIBLE: the
+project's `pre-` snapshot does not hold a child dataset) and
+`sanoid:<name>` (its sections); `subvolume:<path>` (deleted with its `pre-`
+snapshots, IRREVERSIBLE); `compose` (each compose file written through the
+gated compose write: project lock, `pre-` snapshot, compare-and-swap on
+what the plan read, comments kept; the files that define the service
+first, then those that only declare what it used, then an emptied fragment
+deleted after the file that includes it stops including it); `env` (the
+`.env` keys, after the compose files stop interpolating them); `verify`.
+Each step checks its own end state first: what is gone is `skipped`.
+
+**Result:** the journal with `removed`, `kept`, `left_for_you` and
+`post_state: {service, service_exists: false, containers: [], residual,
+ok}`, read back from the node: the render has no such service, no
+container of it is left (else `verify` fails), and `residual` lists what
+the plan named that the node still has (each also in `left_for_you`;
+`ok` is `false`).
+
+**Refused before anything runs:** a service the project does not render
+(`not_found`); the project's only service (`denied`, rule
+`lifecycle:last_service`: use `homelab_project_teardown`); a service other
+services `depends_on`, take the network of (`network_mode: service:...`)
+or the volumes of (`volumes_from`) (`lifecycle:service_has_dependents`,
+`data.dependents`); a compose file the textual editor does not handle
+(flow style at an edited key, anchors, tabs, several documents, an
+`include` not one plain path per line, a file to edit outside the project
+directory: `lifecycle:edit_by_hand`); a child dataset with a blocker (a
+hold, a clone, a mount or holder outside the service, a nested dataset) or
+a subvolume with one (`lifecycle:destroy_blocked`, `data.blockers`); a
+directory tree `dir.remove_tree` would refuse (the helper's refusal). For a
+**tenant** also what its role's render refuses (`bind_denied`) and, at the
+write, an error finding of the compose standards (`standards`). This
+server's own project: a grant is refused (`self_target`); the admin is
+asked (reason `self_target`).
+
+**Approval:** every operator call asks once, every step listed with the
+irreversible ones flagged (IRREVERSIBLE, "no undo"), the service named in
+the prompt's target. With elicitation the prompt is shown; through the
+approve_tool gate the apply answers `approval_required` and
+`homelab_approve` runs it. A grant is never asked.
+
+**CLI:** `hlctrl service-remove <project> <service> [--node N]
+[--keep-data] [--preflight] [--plan-digest DIGEST] [--reason R]
+[--no-changelog]`. The same core function; asks nothing (the owner at a
+terminal). `-o json` prints the journal.
 
 ### `homelab_project_teardown`
 
@@ -6319,14 +6928,25 @@ What on a node no longer matches what it should be. Op `drift.read`, mode
 `never`, read-only; grantable on project or root rules.
 
 **Arguments:** `node?` (default every enabled node); `checks?` (default
-all): `policy_paths`, `orphan_networks`, `rp_networks`, `routed_labels`,
-`container_config`, `standards`.
+all): `policy_paths`, `orphan_networks`, `orphan_containers`,
+`rp_networks`, `routed_labels`, `container_config`, `standards`.
 
 **Result:** `{nodes: [{node, checks: {<check>: [...]}, skipped: [{check,
 why}]}]}`. `policy_paths`: each policy root and literal `fs.allow_paths`
 / `fs.block_paths` entry `path.stat` does not find (`{entry, path,
 exists: false}`); `orphan_networks`: networks labelled with a compose
-project that no discovered project and no container has; `rp_networks`:
+project that no discovered project and no container has;
+`orphan_containers`: containers (running and stopped, from `docker.ps`)
+carrying `com.docker.compose.project` and `com.docker.compose.service`
+labels whose service is not one of the project's rendered services
+(`compose.config`), the check's value being `{orphans: [{node, project,
+service, container, state, image}], unverifiable: [{project, error}]}`. A
+project whose render fails, or that has no compose files left, is listed
+in `unverifiable` and none of its containers is called an orphan; a
+container without both labels is never looked at. Compose cannot name an
+orphan (a `homelab_compose_remove` `rm` takes rendered services), and no tool removes a container by name:
+the owner removes it on the node (`docker rm`) or puts the service back in
+the file. This check is node-wide (admin only); `rp_networks`:
 each `net-rp-*` only the traefik project's containers are on;
 `routed_labels`: a `traefik.enable=true` container without
 `traefik.docker.network`, or naming a network it is not on;
@@ -6343,7 +6963,8 @@ unreachable node, or a check that could not be read, is in `skipped`.
 **Grants:** `container_config` and `standards` for the grant's own
 projects; the node-wide checks are skipped (`why: tenant_scope`).
 
-**CLI:** `hlctrl drift [--node N] [--check C]...`; `-o json` prints the
+**CLI:** `hlctrl drift [--node N] [--check C]...` (`--check` takes the
+check names with dashes, e.g. `orphan-containers`); `-o json` prints the
 result.
 
 ## Configuration
@@ -6367,7 +6988,7 @@ grant's changes are always recorded*).
   `dataset.destroy_preflight`), sanoid (except `sanoid.get`), snapshot (except
   `snapshot.list`), docker, helper, lock, `changelog.add` and infra-issue
   operation, and on the reads `file.read`, `file.list`, `secret.list`,
-  `docker.image_ls`, `docker.df`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
+  `docker.image_ls`, `docker.df`, `docker.volume_ls`, `helper.status` and `lock.status`: `server.yaml` in the state clone can
   set `require_reason` on any of those ops, including `file.read`. The
   remaining read tools (`service.which`, `service.status`, `node.list`,
   `compose.check`, `logs.read`, `logs.host_read`, `container.inspect`,
@@ -7210,6 +7831,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
+  | `homelab_describe` (`describe.read`) | the project, its services, and the networks and volumes it declares or uses (named with `project`) | never |
   | `homelab_secret_generate` | the project | never |
   | `homelab_secret_delete` | the project | never |
   | `homelab_secret_wire` | the project's compose file | never |
@@ -7268,11 +7890,15 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   counted from each covered prefix rather than from the pool: the prefix
   is level 0, so the default `1` shows the prefix and its direct children
   (a dataset covered by several prefixes counts from the one nearest the
-  pool). The pool is listed as deep as the deepest prefix plus `depth`, at
-  most 16 levels unless `depth` itself asks for more. They are grouped by
+  pool). They are grouped by
   pool under the pool's name alone:
-  `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets"}]}`,
-  without pool sizes, health, capacity or the guard's `hidden_*` counts. A
+  `{"node", "backend", "status": "zfs", "pools": [{"name", "datasets",
+  "truncated"}]}`, without pool sizes, health, capacity or the guard's
+  `masked_by_policy` / `hidden_pools` counts. `recursive` lists every covered
+  dataset; a `parent` must be covered by one of the grant's prefixes (any
+  other is `forbidden_by_grant`, not named) and `depth` then counts from it.
+  The row cap applies after the grant's filter, and `child_count` counts
+  datasets under the row, all of which the same prefix covers. A
   btrfs node, or a node or pool no rule could cover, is
   `forbidden_by_grant`.
 - **Infrastructure issues.** A grant may label an issue (`node`) only with a
@@ -7484,6 +8110,7 @@ registered tool has no entry or an entry names no tool.
 | tool | operation keys | target | grantable |
 | --- | --- | --- | --- |
 | `homelab_which` | `service.which` | container | yes |
+| `homelab_describe` | `describe.read` (project, service, network, volume), `describe.dataset` (dataset) | project (also node, for a network or volume named without its project, and for a dataset) | yes (`describe.dataset`: **no**, operators) |
 | `homelab_status` | `service.status` | container | yes |
 | `homelab_nodes` | `node.list` | node | yes |
 | `homelab_check` | `compose.check` | project | yes |
@@ -7498,7 +8125,7 @@ registered tool has no entry or an entry names no tool.
 | `homelab_compose_standards` | `compose.standards` | project | yes |
 | `homelab_file_read` | `file.read`, `file.list` | path | yes |
 | `homelab_file_write` | `file.write`, `dir.create` | path | yes |
-| `homelab_file_remove` | `file.remove`, `dir.remove` | path | yes |
+| `homelab_file_remove` | `file.remove`, `dir.remove`, `dir.remove_tree` | path | yes (`dir.remove_tree`: **no**, operators) |
 | `homelab_file_edit`, `_attrs`, `_rename` | `file.edit`, `file.attrs`, `file.rename` | path | yes |
 | `homelab_secret_list` | `secret.list` | project | yes |
 | `homelab_secret_set` | `secret.set` | project | **no** |
@@ -7518,8 +8145,11 @@ registered tool has no entry or an entry names no tool.
 | `homelab_dataset_diff` | `dataset.diff` | dataset | yes |
 | `homelab_snapshot_create` | `snapshot.create`, `snapshot.hold` | dataset | yes |
 | `homelab_snapshot_destroy` | `snapshot.destroy`, `snapshot.release` | dataset | yes |
+| `homelab_dataset_for_path` | `node.dataset_for_path` | node | yes (a `node` rule only) |
 | `homelab_docker_usage` | `docker.image_ls`, `docker.df` | node | yes |
 | `homelab_docker_image_prune` | `docker.image_prune` | node | yes |
+| `homelab_docker_volumes` | `docker.volume_ls` | node | no (operator only) |
+| `homelab_docker_volume_remove` | `docker.volume_remove` | node | no (operator only) |
 | `homelab_helper_status` | `helper.status` | node | yes |
 | `homelab_helper_update` | `helper.update` | node | yes |
 | `homelab_docker_exec` | `docker.exec` | container (also project) | yes |

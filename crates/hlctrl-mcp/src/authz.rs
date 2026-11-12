@@ -309,6 +309,31 @@ fn container_of(m: &ServiceMatch) -> OpTarget {
     }
 }
 
+/// Drop, from every `next` list in `v`, the calls of tools a grant may not
+/// make (an operator keeps them all).
+fn keep_next(principal: &Principal, v: &mut Value) {
+    fn walk(spec: &grants::GrantSpec, v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Array(calls)) = m.get_mut("next") {
+                    calls.retain(|c| {
+                        c.get("tool")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| crate::ops::grant_sees(t, spec))
+                    });
+                }
+                for x in m.values_mut() {
+                    walk(spec, x);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(spec, x)),
+            _ => {}
+        }
+    }
+    if let Principal::Grant(g) = principal {
+        walk(&g.spec, v);
+    }
+}
 /// The policy root of each compose project, by node and then project name,
 /// as the nodes' helpers enumerate them ([`discovery::project_roots`]).
 type RootIndex = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
@@ -931,6 +956,36 @@ impl HomelabServer {
         self.self_identity.as_ref().filter(|id| id.matches(m))
     }
 
+    /// Whether `m` is this server's own compose project.
+    pub(crate) fn is_own_project(&self, m: &ServiceMatch) -> bool {
+        self.own_project(m).is_some()
+    }
+
+    /// A grant's storage created inside one of its projects (a service's
+    /// `data` entry kept as a dataset or subvolume): `dataset.create` on
+    /// `name` (a dataset, or a subvolume's absolute path) of `node` must be
+    /// covered by one of its rules, as for `homelab_dataset_create`. An
+    /// operator is never refused here.
+    pub(crate) fn grant_covers_storage_create(
+        &self,
+        principal: &Principal,
+        node: &str,
+        name: &str,
+    ) -> Result<(), HlError> {
+        const OP: &str = "dataset.create";
+        let Principal::Grant(g) = principal else {
+            return Ok(());
+        };
+        if g.spec.dataset_nodes(OP, Some(node), name).contains(node) {
+            return Ok(());
+        }
+        Err(self.refuse(
+            OP,
+            json!({"type": "dataset", "dataset": name, "node": node}),
+            "no rule covers the dataset name",
+        ))
+    }
+
     /// The `self_target` refusal of `service`, whose matches include this
     /// server's own project; `why` says what acting on it would do.
     fn self_target_error(&self, service: &str, why: &str) -> HlError {
@@ -973,7 +1028,7 @@ impl HomelabServer {
     /// root-addressed form names no service, so the check is on the project
     /// the path resolved into). A mutating op (`file.edit`, `file.write`,
     /// `file.attrs`, `file.remove`, `file.rename`, `dir.create`,
-    /// `dir.remove`) there is refused for a grant (`self_target`) and asks an
+    /// `dir.remove`, `dir.remove_tree`) there is refused for a grant (`self_target`) and asks an
     /// admin's approval (trigger `self_target`): the project's compose file,
     /// `.env` and `secrets/` decide what this server runs with. A read
     /// (`file.read`, `file.list`) is refused, for every caller, only inside
@@ -2392,8 +2447,15 @@ impl HomelabServer {
         auth: &Authorized<Compose>,
         signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
         build: hlctrl_compose::model::BuildOpts,
+        force_recreate: bool,
     ) -> Result<ComposeRun, HlError> {
         use hlctrl_compose::model::ComposeCmd;
+        if force_recreate && !matches!(auth.op(), "compose.up" | "compose.rebuild") {
+            return Err(HlError::denied(format!(
+                "internal: force_recreate cannot run with {}",
+                auth.op()
+            )));
+        }
         if build.any() && auth.op() != "compose.rebuild" {
             return Err(HlError::denied(format!(
                 "internal: build options cannot run with {}",
@@ -2428,7 +2490,8 @@ impl HomelabServer {
             &m.compose_path,
             auth.caller(),
         )
-        .with_services(services);
+        .with_services(services)
+        .with_force_recreate(force_recreate);
         let (node, key) = (target.node.clone(), target.key.clone());
         let graph = crate::single_target_graph(&key);
         let (tx, rx) = tokio::sync::mpsc::channel::<hlctrl_compose::event::RunEvent>(256);
@@ -2763,6 +2826,27 @@ impl HomelabServer {
         auth.require("dir.remove")?;
         let entry = node_entry(inv, &auth.node)?;
         file_remove::remove_dir(self.runner.as_ref(), entry, auth, holder).await
+    }
+
+    /// What `dir.remove_tree` of `auth` would take: the helper's dry run,
+    /// which removes nothing.
+    pub(crate) async fn preview_dir_tree_of(
+        &self,
+        auth: &Authorized<ResolvedFile>,
+    ) -> Result<file_remove::TreeSize, HlError> {
+        auth.require("dir.remove_tree")?;
+        file_remove::preview_dir_tree(self.runner.as_ref(), auth).await
+    }
+
+    pub(crate) async fn remove_dir_tree_of(
+        &self,
+        inv: &Inventory,
+        auth: &Authorized<ResolvedFile>,
+        holder: Holder,
+    ) -> Result<(file_remove::Change, file_remove::TreeSize), HlError> {
+        auth.require("dir.remove_tree")?;
+        let entry = node_entry(inv, &auth.node)?;
+        file_remove::remove_dir_tree(self.runner.as_ref(), entry, auth, holder).await
     }
 
     pub(crate) async fn create_dir_of(
@@ -3350,6 +3434,26 @@ impl HomelabServer {
         node_ops::docker_image_ls(self.runner.as_ref(), &inv, &self.cfg.deploy_user, &auth.0).await
     }
 
+    /// `node.dataset_for_path` on the authorized node: the dataset that owns
+    /// `path`, judged as the principal's role would read the path.
+    pub(crate) async fn dataset_for_path_on(
+        &self,
+        auth: &Authorized<Node>,
+        path: &str,
+    ) -> Result<hlctrl_core::fs::dataset_owner::DatasetOwner, HlError> {
+        auth.require("node.dataset_for_path")?;
+        let inv = self.load_inventory().await?;
+        hlctrl_core::fs::dataset_owner::dataset_for_path(
+            std::sync::Arc::clone(&self.runner),
+            &inv,
+            &self.cfg,
+            auth.caller(),
+            &auth.0,
+            path,
+        )
+        .await
+    }
+
     pub(crate) async fn docker_df_on(
         &self,
         auth: &Authorized<Node>,
@@ -3372,6 +3476,50 @@ impl HomelabServer {
             &self.cfg.deploy_user,
             &auth.0,
             mode,
+        )
+        .await
+    }
+
+    /// `docker.volume_ls` on the authorized node. The operator's: the op is
+    /// ungrantable, so the helper is asked as the admin.
+    pub(crate) async fn docker_volume_ls_on(
+        &self,
+        auth: &Authorized<Node>,
+        include_size: bool,
+        filter: &node_ops::VolumeFilter,
+    ) -> Result<hlctrl_core::priv_client::proto::docker_ops::VolumeLsResult, HlError> {
+        auth.require("docker.volume_ls")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_ls(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            include_size,
+            filter,
+        )
+        .await
+    }
+
+    /// `docker.volume_remove` on the authorized node. The operator's: the
+    /// op is ungrantable, so the helper is asked as the admin.
+    pub(crate) async fn docker_volume_remove_on(
+        &self,
+        auth: &Authorized<Node>,
+        name: &str,
+        expect_project: Option<&str>,
+    ) -> Result<node_ops::VolumeRemoval, HlError> {
+        auth.require("docker.volume_remove")?;
+        let inv = self.load_inventory().await?;
+        node_ops::docker_volume_remove(
+            self.runner.as_ref(),
+            &inv,
+            &self.cfg.deploy_user,
+            &auth.0,
+            hlctrl_core::caller::CallerRole::Admin,
+            name,
+            expect_project,
         )
         .await
     }
@@ -3877,6 +4025,237 @@ impl HomelabServer {
         Ok(found)
     }
 
+    /// `homelab_service_list`: the services of the project `auth` names,
+    /// read as its caller. A grant is shown only the `next` calls of tools
+    /// it may call.
+    pub(crate) async fn service_list(
+        &self,
+        principal: &Principal,
+        inv: &Inventory,
+        auth: &Authorized<Project>,
+    ) -> Result<Value, HlError> {
+        let m = auth.project();
+        let list = self
+            .explore(inv, auth.caller())
+            .service_list(&m.node, &m.project)
+            .await?;
+        let mut v = serde_json::to_value(list).unwrap_or_default();
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// The explore reads for `caller`.
+    fn explore<'a>(
+        &'a self,
+        inv: &'a Inventory,
+        caller: CallerRole,
+    ) -> hlctrl_core::explore::Explore<'a> {
+        hlctrl_core::explore::Explore {
+            runner: Arc::clone(&self.runner),
+            inv,
+            cfg: &self.cfg,
+            caller,
+        }
+    }
+
+    /// `homelab_which`'s detailed part over `found` (the matches the gate
+    /// kept): each project in detail when `detail` says so, or by default
+    /// when the matches are one project on one node
+    /// ([`hlctrl_core::explore::detail_default`]). A grant gets the detail of
+    /// a project only when it may see the whole project; the `next` calls
+    /// it is shown are those of tools it may call.
+    pub(crate) async fn which_detailed(
+        &self,
+        gate: &ListGate,
+        found: hlctrl_core::types::WhichResult,
+        detail: Option<bool>,
+    ) -> Result<Value, HlError> {
+        use hlctrl_core::explore::{WhichDetail, WhichReply, detail_default};
+        let principal = gate.principal();
+        let want = detail.unwrap_or_else(|| detail_default(&found.matches));
+        let mut out = WhichDetail::default();
+        if want {
+            let inv = self.load_inventory().await?;
+            let (covered, partial): (Vec<ServiceMatch>, Vec<ServiceMatch>) = found
+                .matches
+                .iter()
+                .cloned()
+                .partition(|m| permits(principal, gate.op, &project_of(m)));
+            out = self
+                .explore(&inv, principal.caller_role())
+                .which_detail(&covered)
+                .await;
+            let mut seen = BTreeSet::new();
+            for m in partial {
+                if seen.insert((m.node.clone(), m.project.clone())) {
+                    out.detail_errors.push(json!({
+                        "node": m.node,
+                        "project": m.project,
+                        "error": {"error": "forbidden_by_grant",
+                                  "message": "the grant does not cover the whole project"},
+                    }));
+                }
+            }
+        }
+        let mut v = serde_json::to_value(WhichReply {
+            which: found,
+            detail: out,
+        })
+        .unwrap_or_else(|_| json!({}));
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// `homelab_which` with an absolute path: what the path is on `node` (or
+    /// every node the caller may ask). A grant classifies only within the
+    /// projects it covers on each node; anything else is `none`, unasked.
+    pub(crate) async fn which_path_listed(
+        &self,
+        gate: &ListGate,
+        path: &str,
+        node: Option<&str>,
+    ) -> Result<Value, HlError> {
+        let principal = gate.principal();
+        let named = json!({"type": "path", "path": path, "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        let names: Vec<String> = match node {
+            Some(n) => vec![n.to_string()],
+            None => inv
+                .helper_nodes()
+                .map(|(n, _)| n.to_string())
+                .filter(|n| scope.as_ref().is_none_or(|s| s.contains(n)))
+                .collect(),
+        };
+        let mut nodes = Vec::with_capacity(names.len());
+        for n in names {
+            let projects = match gate.grant() {
+                None => None,
+                Some(_) => Some(
+                    discovery::project_roots(self.runner.as_ref(), &inv, &self.cfg, &n)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(p, root)| {
+                            permits(
+                                principal,
+                                gate.op,
+                                &OpTarget::Project {
+                                    node: n.clone(),
+                                    project: p.clone(),
+                                    root: Some(root.clone()),
+                                },
+                            )
+                        })
+                        .map(|(p, _)| p)
+                        .collect(),
+                ),
+            };
+            nodes.push((n, projects));
+        }
+        let r = self
+            .explore(&inv, principal.caller_role())
+            .which_path(path, &nodes)
+            .await;
+        let r = self.conceal(principal, gate.op, &named, r)?;
+        let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// `homelab_describe`: authorize what the call names, then describe it.
+    /// A project or service (op `describe.read`) is resolved and authorized
+    /// as a project; a network or volume naming its `project` likewise, and
+    /// one naming none on its node (a grant is then refused by the read: it
+    /// must name its project); a dataset (op `describe.dataset`, operator
+    /// only) on its node.
+    pub(crate) async fn describe_for(
+        &self,
+        principal: &Principal,
+        kind: hlctrl_core::explore::DescribeKind,
+        project: Option<&str>,
+        name: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<Value, HlError> {
+        use hlctrl_core::explore::{DescribeKind, DescribeReq, default_node};
+        const READ: &str = "describe.read";
+        const DATASET: &str = "describe.dataset";
+        for (k, v) in [("project", project), ("name", name), ("node", node)] {
+            if let Some(v) = v {
+                resolve::reject_wildcard(k, v)?;
+            }
+        }
+        let named = json!({"type": "describe", "kind": kind.as_str(), "project": project,
+                           "name": name, "node": node});
+        let (target_node, target_project, caller) = match kind {
+            DescribeKind::Project | DescribeKind::Service => {
+                let locator = project.or(name).ok_or_else(|| HlError::InvalidInput {
+                    message: format!("kind {} needs `project` or `name`", kind.as_str()),
+                })?;
+                self.describe_project_target(principal, locator, node)
+                    .await?
+            }
+            DescribeKind::Network | DescribeKind::Volume => match project {
+                Some(pj) => self.describe_project_target(principal, pj, node).await?,
+                None => {
+                    let inv = self.load_inventory().await?;
+                    let n = match node {
+                        Some(n) => n.to_string(),
+                        None => default_node(&inv, kind)?,
+                    };
+                    let auth = self.node_target(principal, READ, &n)?;
+                    self.enforce_policy(READ, None, None)?;
+                    (n, None, auth.caller())
+                }
+            },
+            DescribeKind::Dataset => {
+                let inv = self.load_inventory().await?;
+                let n = match node {
+                    Some(n) => n.to_string(),
+                    None => default_node(&inv, kind)?,
+                };
+                let auth = self.node_target(principal, DATASET, &n)?;
+                self.enforce_policy(DATASET, None, None)?;
+                (n, None, auth.caller())
+            }
+        };
+        let inv = self.load_inventory().await?;
+        let req = DescribeReq {
+            kind,
+            node: target_node,
+            project: target_project,
+            name: match kind {
+                // A service located through its own name keeps it.
+                DescribeKind::Service => name.or(project).map(str::to_string),
+                _ => name.map(str::to_string),
+            },
+        };
+        let op = if kind == DescribeKind::Dataset {
+            DATASET
+        } else {
+            READ
+        };
+        let r = self.explore(&inv, caller).describe(&req).await;
+        let mut v = self.conceal(principal, op, &named, r)?;
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// The project `locator` names, authorized for `describe.read`: its
+    /// node, its name and the caller to read it as.
+    async fn describe_project_target(
+        &self,
+        principal: &Principal,
+        locator: &str,
+        node: Option<&str>,
+    ) -> Result<(String, Option<String>, CallerRole), HlError> {
+        const READ: &str = "describe.read";
+        let (_, auth) = self.project_target(principal, READ, locator, node).await?;
+        let m = auth.project();
+        self.enforce_policy(READ, Some(&m.project), None)?;
+        Ok((m.node.clone(), Some(m.project.clone()), auth.caller()))
+    }
+
     /// `homelab_status`, with the containers the gate keeps.
     pub(crate) async fn status_listed(
         &self,
@@ -4012,14 +4391,21 @@ impl HomelabServer {
     /// dataset rules there sees only the datasets they cover, grouped by
     /// pool with the pool's name alone: no pool sizes, health or hidden
     /// counts. For such a grant `depth` counts from each covered prefix
-    /// (the prefix is level 0), not from the pool.
+    /// (the prefix is level 0), not from the pool; with a `parent` it counts
+    /// from the parent, which a prefix must cover. `recursive` lists every
+    /// covered dataset. The row cap applies after the grant's filter, so a
+    /// grant is never shown a truncation caused by datasets it cannot see.
     pub(crate) async fn dataset_listing(
         &self,
         gate: &ListGate,
         node: Option<&str>,
         pool: Option<&str>,
-        depth: u32,
+        scope: report::ListScope,
     ) -> Result<Value, HlError> {
+        // A `parent` names its pool.
+        let pool_of_parent = scope.parent().map(|p| p.pool().to_string());
+        let pool = pool.or(pool_of_parent.as_deref());
+        let depth = scope.depth();
         let principal = gate.principal();
         let op = gate.op;
         let named = json!({"type": "dataset_list", "node": node, "pool": pool});
@@ -4081,15 +4467,58 @@ impl HomelabServer {
                 .collect(),
             _ => Vec::new(),
         };
-        let list_depth = grant_list_depth(&prefixes, depth);
+        // A grant with only dataset rules may name only a parent a prefix
+        // covers; any other is refused like a dataset outside its scope.
+        if !node_wide
+            && let Some(parent) = scope.parent()
+            && !prefixes.iter().any(|p| p.covers(&parent.to_string()))
+        {
+            return Err(self.refuse(
+                op,
+                json!({"type": "dataset", "node": target_node, "dataset": parent.to_string()}),
+                "no dataset rule covers the parent",
+            ));
+        }
+        let cap = scope.max_rows();
+        let list_scope = if node_wide {
+            scope.clone()
+        } else {
+            // Read deep and wide enough to reach the covered datasets, then
+            // filter and cap below.
+            let widened = scope.clone().with_max_rows(report::FILTER_SCAN_ROWS);
+            if scope.parent().is_some() {
+                widened
+            } else {
+                let list_depth = grant_list_depth(&prefixes, depth);
+                widened.with_depth(list_depth)
+            }
+        };
 
-        let report = report::build_storage_report(
+        // The grant's filter runs in the listing, before each kept row's
+        // `sharenfs` read: a row out of scope, or past the cap, costs no
+        // `zfs get`. Depth below a prefix applies to a pool listing only; a
+        // `parent` or `recursive` listing is bounded by the core scope, then
+        // by the prefixes. A row of another pool than `pool` (dropped below)
+        // is neither kept nor counted.
+        let by_prefix_depth = scope.parent().is_none() && !scope.recursive();
+        let keep = |name: &str| {
+            if pool.is_some_and(|pool| name.split('/').next() != Some(pool)) {
+                return false;
+            }
+            match depth_below_prefix(&prefixes, name) {
+                Some(below) if by_prefix_depth && below > depth => false,
+                _ => gate.keep(&dataset_of(&target_node, name)),
+            }
+        };
+        let filter = (!node_wide).then_some(report::RowFilter { keep: &keep, cap });
+        let report = report::build_storage_report_filtered(
             std::sync::Arc::clone(&self.runner),
             &inv,
             &self.cfg,
             principal.caller_role(),
             Some(&target_node),
-            list_depth,
+            &list_scope,
+            filter,
         )
         .await;
         let mut volume = self
@@ -4128,17 +4557,14 @@ impl HomelabServer {
             report::NodeVolumesResult::Zfs { pools, .. } => {
                 let pools: Vec<Value> = pools
                     .iter()
-                    .filter_map(|p| {
-                        let datasets: Vec<&report::ZfsDatasetReport> = p
-                            .datasets
-                            .iter()
-                            .filter(|d| match depth_below_prefix(&prefixes, &d.name) {
-                                Some(below) if below > depth => false,
-                                _ => gate.keep(&dataset_of(&target_node, &d.name)),
-                            })
-                            .collect();
-                        (!datasets.is_empty())
-                            .then(|| json!({"name": p.name, "datasets": datasets}))
+                    // The rows are the filter's (above), capped.
+                    .filter(|p| !p.datasets.is_empty())
+                    .map(|p| {
+                        json!({
+                            "name": p.name,
+                            "datasets": p.datasets,
+                            "truncated": p.truncated,
+                        })
                     })
                     .collect();
                 Ok(json!({

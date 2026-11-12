@@ -15,6 +15,7 @@
 mod baseline_history;
 mod compose_ops;
 mod dataset_destroy;
+mod explore_cmds;
 mod lifecycle_cmds;
 mod node_cmds;
 mod privileges;
@@ -50,7 +51,7 @@ use hlctrl_core::files::list::list_dir;
 use hlctrl_core::files::read::read_served;
 use hlctrl_core::files::target::{FileSelector, dir_selector, resolve_addressed};
 use hlctrl_core::fs::guard::Operation;
-use hlctrl_core::fs::report::{build_storage_report, narrow_to_pool};
+use hlctrl_core::fs::report::{build_storage_report_scoped, narrow_to_pool};
 use hlctrl_core::fs::resolve::resolve_node_for_pool;
 use hlctrl_core::git::GitRepo;
 use hlctrl_core::inventory::Inventory;
@@ -176,14 +177,26 @@ enum Cmd {
         enabled_only: bool,
     },
 
-    /// Discover where a service runs.
+    /// Discover where a service runs, or what an absolute path is.
     Which {
-        /// Service name to look up.
+        /// Service name to look up, or an absolute path (starting `/`) to
+        /// classify: project, service_dir, dataset, directory, file or none.
         service: String,
         /// Limit search to a single node.
         #[arg(long)]
         node: Option<String>,
+        /// Show each matched project in detail (the default when the
+        /// matches are one project on one node).
+        #[arg(long, conflicts_with = "no_detail")]
+        detail: bool,
+        /// Show the container rows only.
+        #[arg(long)]
+        no_detail: bool,
     },
+
+    /// `describe`: the CLI twin of `homelab_describe`.
+    #[command(flatten)]
+    Explore(explore_cmds::ExploreCmd),
 
     /// Query container status across nodes.
     Status {
@@ -316,10 +329,20 @@ enum Cmd {
         /// must be one of that node's pools. Refused on a btrfs node.
         #[arg(long)]
         pool: Option<String>,
-        /// Dataset enumeration depth (ZFS only — btrfs lists every
-        /// subvolume below `docker_root`, at any depth).
-        #[arg(long, default_value = "1")]
-        depth: u32,
+        /// Dataset depth below each pool, or below --parent (default 1;
+        /// ZFS only — btrfs lists every subvolume below `docker_root`, at
+        /// any depth). Datasets below the depth exist whenever a row's
+        /// `child_count` is above 0. Not with --recursive.
+        #[arg(long)]
+        depth: Option<u32>,
+        /// List the whole dataset subtree (`zfs list -r`; ZFS only). Not
+        /// with --depth. Capped: a pool past the cap reports `truncated`.
+        #[arg(long)]
+        recursive: bool,
+        /// List this dataset and its descendants (ZFS only; inside --pool
+        /// when both are given).
+        #[arg(long)]
+        parent: Option<String>,
     },
 
     /// Destroy a ZFS dataset with its snapshots and descendants
@@ -534,6 +557,12 @@ enum Cmd {
         /// Refused for any other operation.
         #[arg(long)]
         pull: bool,
+
+        /// `up` and `rebuild` only: recreate the containers of the targeted
+        /// services even when nothing changed (`docker compose up -d
+        /// --force-recreate`). Refused for any other operation.
+        #[arg(long)]
+        force_recreate: bool,
 
         /// Why; recorded in the changelog for every project the operation
         /// succeeded on (one entry per successful project, naming its node).
@@ -759,18 +788,44 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             emit(out, &result);
         }
 
-        Cmd::Which { service, node } => {
-            let result = discovery::which(&runner, &inv, &cfg, &service, node.as_deref()).await?;
-            if !matches!(out, OutputFormat::Json) {
-                for s in &result.skipped {
-                    eprintln!(
-                        "warning: node {} skipped: {}",
-                        escape_line(&s.node),
-                        escape_line(&s.error.to_string())
-                    );
-                }
-            }
-            emit(out, &result);
+        Cmd::Which {
+            service,
+            node,
+            detail,
+            no_detail,
+        } => {
+            let runner: Arc<dyn SshRunner> = Arc::new(runner);
+            let detail = match (detail, no_detail) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            explore_cmds::which(
+                &explore_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    json: matches!(out, OutputFormat::Json),
+                },
+                &service,
+                node.as_deref(),
+                detail,
+            )
+            .await?;
+        }
+
+        Cmd::Explore(cmd) => {
+            let runner: Arc<dyn SshRunner> = Arc::new(runner);
+            explore_cmds::run(
+                &explore_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    json: matches!(out, OutputFormat::Json),
+                },
+                cmd,
+            )
+            .await?;
         }
 
         Cmd::Status {
@@ -919,14 +974,26 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             emit(out, &result);
         }
 
-        Cmd::Storage { node, pool, depth } => {
+        Cmd::Storage {
+            node,
+            pool,
+            depth,
+            recursive,
+            parent,
+        } => {
+            let scope = hlctrl_core::fs::report::ListScope::new(
+                depth,
+                recursive,
+                parent.as_deref(),
+                pool.as_deref(),
+            )?;
             // build_storage_report constructs ZfsManager/BtrfsManager per
             // node, which store `Arc<dyn SshRunner>` long-term — a fresh
             // Arc-wrapped runner, same as the Compose arm below.
             let runner: Arc<dyn SshRunner> = Arc::new(OpenSshRunner::new(
                 SessionPool::new(cfg.ssh_opts()).context("cannot set up the SSH session pool")?,
             ));
-            let result = run_storage(runner, &inv, &cfg, node, pool.as_deref(), depth).await?;
+            let result = run_storage(runner, &inv, &cfg, node, pool.as_deref(), &scope).await?;
             emit(out, &result);
         }
 
@@ -1235,11 +1302,14 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             signal,
             no_cache,
             pull,
+            force_recreate,
             reason,
             no_changelog,
         } => {
             let signal = hlctrl_compose::model::signal_for(op_name(op), signal)?;
             let build = hlctrl_compose::model::build_opts_for(op_name(op), no_cache, pull)?;
+            let force_recreate =
+                hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate)?;
             let selection = TargetSelection::validate(service, node, all_nodes, include, exclude)
                 .and_then(|s| s.with_services(op, services))
                 .context("invalid target selection")?;
@@ -1256,6 +1326,7 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
                 op,
                 signal,
                 build,
+                force_recreate,
                 selection,
                 concurrency,
                 node_concurrency,
@@ -1424,11 +1495,14 @@ async fn run_storage(
     cfg: &Config,
     node: Option<String>,
     pool: Option<&str>,
-    depth: u32,
+    scope: &hlctrl_core::fs::report::ListScope,
 ) -> Result<hlctrl_core::fs::report::StorageReport> {
     if let Some(pool) = pool {
         hlctrl_core::fs::resolve::reject_wildcard("pool", pool)?;
     }
+    // A `parent` names its pool.
+    let parent_pool = scope.parent().map(|p| p.pool().to_string());
+    let pool = pool.or(parent_pool.as_deref());
     let node = match (node, pool) {
         (Some(n), _) => Some(n),
         (None, Some(pool)) => {
@@ -1437,7 +1511,8 @@ async fn run_storage(
         (None, None) => None,
     };
     let mut result =
-        build_storage_report(runner, inv, cfg, crate::CLI_CALLER, node.as_deref(), depth).await?;
+        build_storage_report_scoped(runner, inv, cfg, crate::CLI_CALLER, node.as_deref(), scope)
+            .await?;
     if let Some(pool) = pool {
         for volume in &mut result.volumes {
             narrow_to_pool(volume, pool)?;
@@ -1454,6 +1529,7 @@ async fn run_compose_cmd(
     op: ComposeOp,
     signal: Option<hlctrl_core::priv_client::proto::docker_ops::Signal>,
     build: hlctrl_compose::model::BuildOpts,
+    force_recreate: bool,
     selection: TargetSelection,
     concurrency: usize,
     node_concurrency: usize,
@@ -1470,6 +1546,10 @@ async fn run_compose_cmd(
     let targets = build_targets(runner.as_ref(), inv, cfg, &selection)
         .await
         .context("failed to build compose targets")?;
+    let targets: Vec<_> = targets
+        .into_iter()
+        .map(|t| t.with_force_recreate(force_recreate))
+        .collect();
 
     // ------------------------------------------------------------------
     // Step 2: check op — no scheduler, no TUI
@@ -2200,6 +2280,93 @@ fn format_baseline_change(out: &mut String, v: &serde_json::Value, changes: &[se
     }
 }
 
+/// The `docker-volumes` table: one row per volume, its project, the
+/// containers that mount it (a stopped one marked `(stopped)`) and whether it
+/// is an orphan.
+fn format_docker_volumes(out: &mut String, v: &serde_json::Value, rows: &[serde_json::Value]) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    if rows.is_empty() {
+        let _ = writeln!(out, "{node}: (no volumes)");
+        return;
+    }
+    let _ = writeln!(
+        out,
+        "{node}\n  {:<32} {:<16} {:<8} {:<9} CONTAINERS",
+        "NAME", "PROJECT", "SIZE", "STATE"
+    );
+    for r in rows {
+        let users: Vec<String> = r
+            .get("containers")
+            .and_then(|c| c.as_array())
+            .map(|a| a.as_slice())
+            .unwrap_or(&[])
+            .iter()
+            .map(|c| {
+                let name = str_field(c, "container");
+                if c.get("running").and_then(|x| x.as_bool()).unwrap_or(false) {
+                    name.to_string()
+                } else {
+                    format!("{name} (stopped)")
+                }
+            })
+            .collect();
+        let state = if r.get("orphan").and_then(|o| o.as_bool()).unwrap_or(false) {
+            "orphan"
+        } else {
+            "in use"
+        };
+        let opt = |key: &str| {
+            r.get(key)
+                .and_then(|p| p.as_str())
+                .filter(|p| !p.is_empty())
+                .unwrap_or("-")
+        };
+        let _ = writeln!(
+            out,
+            "  {:<32} {:<16} {:<8} {state:<9} {}",
+            str_field(r, "name"),
+            opt("project"),
+            opt("size"),
+            if users.is_empty() {
+                "-".to_string()
+            } else {
+                users.join(", ")
+            }
+        );
+    }
+    if v.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+        out.push_str("  (more volumes exist than were listed)\n");
+    }
+}
+
+/// The `docker-volume-remove` report: what was removed, whether it is gone,
+/// and the volumes its project still has.
+fn format_docker_volume_removal(
+    out: &mut String,
+    v: &serde_json::Value,
+    name: &str,
+    residual: &[serde_json::Value],
+) {
+    use std::fmt::Write as FmtWrite;
+    let node = str_field(v, "node");
+    let project = v
+        .get("project")
+        .and_then(|p| p.as_str())
+        .map(|p| format!(" (project {p})"))
+        .unwrap_or_default();
+    let _ = writeln!(out, "removed volume {name}{project} on {node}");
+    match v.get("exists").and_then(|e| e.as_bool()) {
+        Some(false) => out.push_str("  gone: the node no longer lists it\n"),
+        Some(true) => out.push_str("  WARNING: the node still lists it\n"),
+        None => out.push_str("  (the node's volume list could not be read back)\n"),
+    }
+    if !residual.is_empty() {
+        let names: Vec<&str> = residual.iter().map(|r| str_field(r, "name")).collect();
+        let _ = writeln!(out, "  still in the project: {}", names.join(", "));
+    }
+}
+
 /// Format a JSON value as a human-readable table string.
 ///
 /// This is the testable core of the table rendering logic. `format_table_value`
@@ -2225,6 +2392,28 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
         v.get("changed").and_then(|c| c.as_bool()),
     ) {
         format_baseline_change(&mut out, v, changes);
+        return out;
+    }
+
+    // A docker volume listing (`hlctrl docker-volumes`): `volumes` rows that
+    // carry `orphan`, or none beside the listing's top-level `truncated`
+    // (which a storage report has not); checked ahead of the storage report
+    // below, which is keyed `volumes` too.
+    if let Some(rows) = v.get("volumes").and_then(|n| n.as_array())
+        && (rows.iter().any(|r| r.get("orphan").is_some())
+            || (rows.is_empty() && v.get("truncated").and_then(|t| t.as_bool()).is_some()))
+    {
+        format_docker_volumes(&mut out, v, rows);
+        return out;
+    }
+
+    // A docker volume removal (`hlctrl docker-volume-remove`): `residual`
+    // beside the removed `name`.
+    if let (Some(name), Some(residual)) = (
+        v.get("name").and_then(|n| n.as_str()),
+        v.get("residual").and_then(|r| r.as_array()),
+    ) {
+        format_docker_volume_removal(&mut out, v, name, residual);
         return out;
     }
 
@@ -2264,9 +2453,20 @@ fn format_table_value_raw(v: &serde_json::Value) -> String {
                         for ds in datasets {
                             let dname = str_field(ds, "name");
                             let mp = str_field(ds, "mountpoint");
-                            let _ = writeln!(out, "    {dname:<24} {mp}");
+                            // Datasets below this row exist whether or not
+                            // the listed depth reached them.
+                            let below = match ds.get("child_count").and_then(|c| c.as_u64()) {
+                                Some(n) if n > 0 => format!("  ({n} below)"),
+                                _ => String::new(),
+                            };
+                            let _ = writeln!(out, "    {dname:<24} {mp}{below}");
                         }
-                        write_hidden_note(&mut out, pool, "hidden_datasets", 4, "dataset");
+                        if pool.get("truncated").and_then(|t| t.as_bool()) == Some(true) {
+                            out.push_str(
+                                "    (listing truncated at the row cap; narrow with --parent)\n",
+                            );
+                        }
+                        write_hidden_note(&mut out, pool, "masked_by_policy", 4, "dataset");
                     }
                     write_hidden_note(&mut out, nv, "hidden_pools", 2, "pool");
                 }
@@ -2775,10 +2975,18 @@ mod tests {
     fn storage_parses_pool_with_and_without_node() {
         let cli = Cli::try_parse_from(["hlctrl", "storage", "--pool", "tank"]).expect("parses");
         match cli.command {
-            Cmd::Storage { node, pool, depth } => {
+            Cmd::Storage {
+                node,
+                pool,
+                depth,
+                recursive,
+                parent,
+            } => {
                 assert_eq!(node, None);
                 assert_eq!(pool.as_deref(), Some("tank"));
-                assert_eq!(depth, 1);
+                assert_eq!(depth, None);
+                assert!(!recursive);
+                assert_eq!(parent, None);
             }
             other => panic!("wrong command: {other:?}"),
         }
@@ -2787,10 +2995,12 @@ mod tests {
         ])
         .expect("parses");
         match cli.command {
-            Cmd::Storage { node, pool, depth } => {
+            Cmd::Storage {
+                node, pool, depth, ..
+            } => {
                 assert_eq!(node.as_deref(), Some("box4"));
                 assert_eq!(pool.as_deref(), Some("tank"));
-                assert_eq!(depth, 3);
+                assert_eq!(depth, Some(3));
             }
             other => panic!("wrong command: {other:?}"),
         }
@@ -3675,7 +3885,7 @@ mod tests {
                                 {"name": "pool1/docker", "used": 1, "avail": 2,
                                  "mountpoint": "/pool1/docker"}
                             ],
-                            "hidden_datasets": 2
+                            "masked_by_policy": 2
                         }
                     ]
                 }
@@ -3697,6 +3907,72 @@ mod tests {
         );
     }
 
+    /// A row with datasets below it says so, and a capped pool says it was
+    /// capped: a depth-1 listing must not read as the whole pool.
+    #[test]
+    fn storage_result_renders_child_counts_and_truncation() {
+        let v = serde_json::json!({
+            "volumes": [{
+                "node": "box4", "backend": "zfs", "status": "zfs", "hidden_pools": 0,
+                "pools": [{
+                    "name": "fast", "size": 1000, "alloc": 100, "free": 900,
+                    "capacity": 10, "health": "ONLINE",
+                    "datasets": [
+                        {"name": "fast/docker", "child_count": 12, "used": 1,
+                         "avail": 2, "mountpoint": "/fast/docker"},
+                        {"name": "fast/empty", "child_count": 0, "used": 1,
+                         "avail": 2, "mountpoint": "/fast/empty"}
+                    ],
+                    "masked_by_policy": 0,
+                    "truncated": true
+                }]
+            }]
+        });
+        let rendered = format_table_value(&v);
+        assert!(
+            rendered.contains("/fast/docker  (12 below)"),
+            "{rendered:?}"
+        );
+        assert!(!rendered.contains("/fast/empty  ("), "{rendered:?}");
+        assert!(rendered.contains("truncated"), "{rendered:?}");
+    }
+
+    #[test]
+    fn storage_parses_recursive_and_parent() {
+        let cli = Cli::try_parse_from([
+            "hlctrl",
+            "storage",
+            "--recursive",
+            "--parent",
+            "fast/docker",
+        ])
+        .expect("parses");
+        match cli.command {
+            Cmd::Storage {
+                depth,
+                recursive,
+                parent,
+                ..
+            } => {
+                assert_eq!(depth, None);
+                assert!(recursive);
+                assert_eq!(parent.as_deref(), Some("fast/docker"));
+            }
+            other => panic!("wrong command: {other:?}"),
+        }
+    }
+
+    /// The scope the command builds is the tool's: the same input is refused
+    /// for the same reason.
+    #[test]
+    fn storage_scope_refuses_what_the_tool_refuses() {
+        use hlctrl_core::fs::report::ListScope;
+        assert!(ListScope::new(Some(2), true, None, None).is_err());
+        assert!(ListScope::new(None, false, Some("tank/*"), None).is_err());
+        assert!(ListScope::new(None, false, Some("tank/a"), Some("other")).is_err());
+        assert!(ListScope::new(None, true, Some("tank/a"), Some("tank")).is_ok());
+    }
+
     /// Zero hidden entries must add no line at all — the common case must not
     /// grow noise.
     #[test]
@@ -3713,7 +3989,7 @@ mod tests {
                             "name": "pool1", "size": 1000, "alloc": 100,
                             "free": 900, "capacity": 10, "health": "ONLINE",
                             "datasets": [],
-                            "hidden_datasets": 0
+                            "masked_by_policy": 0
                         }
                     ]
                 }
@@ -4531,6 +4807,37 @@ mod tests {
         assert!(sel.with_services(ComposeOp::Kill, vec![]).is_err());
     }
 
+    /// `compose up --force-recreate` parses; the shared rule refuses it on
+    /// any operation but `up` and `rebuild`.
+    #[test]
+    fn compose_up_parses_force_recreate_and_refuses_it_elsewhere() {
+        for (op_word, ok) in [
+            ("up", true),
+            ("rebuild", true),
+            ("stop", false),
+            ("rm", false),
+        ] {
+            let cli =
+                Cli::try_parse_from(["hlctrl", "compose", op_word, "myapp", "--force-recreate"])
+                    .expect("parses");
+            match cli.command {
+                Cmd::Compose {
+                    op, force_recreate, ..
+                } => {
+                    assert!(force_recreate);
+                    let r = hlctrl_compose::model::force_recreate_for(op_name(op), force_recreate);
+                    assert_eq!(r.is_ok(), ok, "{op_word}");
+                }
+                other => panic!("expected Compose, got {other:?}"),
+            }
+        }
+        let cli = Cli::try_parse_from(["hlctrl", "compose", "up", "myapp"]).unwrap();
+        match cli.command {
+            Cmd::Compose { force_recreate, .. } => assert!(!force_recreate),
+            other => panic!("expected Compose, got {other:?}"),
+        }
+    }
+
     /// #176: `compose rebuild` takes `--no-cache` and `--pull`; the shared
     /// rule refuses them on any other operation.
     #[test]
@@ -4788,6 +5095,33 @@ mod tests {
         let r = render_failure(&f);
         assert!(!r.chars().any(|c| c.is_control() && c != '\n'), "{r:?}");
         assert!(r.contains("\\u{1b}]0;pwned"), "{r:?}");
+    }
+
+    /// A docker volume listing is not a storage report although both are
+    /// keyed `volumes`; node-sourced names are escaped.
+    #[test]
+    fn docker_volume_tables_render_and_escape() {
+        let v = serde_json::json!({"node": "box4", "truncated": false, "volumes": [
+            {"name": "web_data", "project": "web", "orphan": false,
+             "containers": [{"container": "web-1", "running": true},
+                            {"container": "old\u{1b}[31m", "running": false}]},
+            {"name": "web_old", "orphan": true, "containers": []},
+        ]});
+        let t = format_table_value(&v);
+        assert!(t.contains("web_data") && t.contains("in use"), "{t}");
+        assert!(t.contains("web_old") && t.contains("orphan"), "{t}");
+        assert!(t.contains("(stopped)"), "{t}");
+        assert!(!t.chars().any(|c| c.is_control() && c != '\n'), "{t:?}");
+        let gone = serde_json::json!({"node": "box4", "name": "web_old", "project": "web",
+            "exists": false, "residual": [{"name": "web_data"}]});
+        let t = format_table_value(&gone);
+        assert!(t.contains("removed volume web_old (project web)"), "{t}");
+        assert!(t.contains("gone") && t.contains("web_data"), "{t}");
+        let empty = serde_json::json!({"node": "box4", "volumes": []});
+        assert!(format_table_value(&empty).contains("(no volumes found)"));
+        // An empty docker listing (it carries `truncated`) says so per node.
+        let none = serde_json::json!({"node": "box4", "truncated": false, "volumes": []});
+        assert_eq!(format_table_value(&none), "box4: (no volumes)\n");
     }
 
     #[test]
@@ -5174,7 +5508,7 @@ mod tests {
                 &cfg,
                 node.map(str::to_string),
                 pool,
-                1,
+                &hlctrl_core::fs::report::ListScope::from_depth(1),
             )
             .await
         }

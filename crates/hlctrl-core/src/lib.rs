@@ -26,6 +26,7 @@ pub mod changelog;
 pub mod compose_baseline;
 pub mod compose_read;
 pub mod discovery;
+pub mod explore;
 pub mod files;
 pub mod fs;
 pub mod helper_update;

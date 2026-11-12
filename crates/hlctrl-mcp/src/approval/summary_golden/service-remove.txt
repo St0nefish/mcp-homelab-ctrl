@@ -1,0 +1,20 @@
+Remove service sonarr from project media on box1
+Why it asks: 9 steps, listed
+
+Steps:
+  1. compose stop media sonarr on box1
+  2. compose rm media sonarr on box1 (its containers)
+  3. remove directory /tank/apps/media/sonarr-cache and everything in it (restorable from its pre- snapshot)
+  4. remove docker volume media_downloads (IRREVERSIBLE, no undo: no snapshot holds a volume)
+  5. destroy dataset tank/apps/media/sonarr-config at /tank/apps/media/sonarr-config with its snapshots (IRREVERSIBLE, no undo: the project's pre- snapshot does not hold a child dataset)
+  6. remove the sanoid sections at or under tank/apps/media/sonarr-config
+  7. remove service sonarr from /tank/apps/media/compose.yaml; drop the declarations it alone used (volumes downloads)
+  8. remove SONARR_API_KEY from /tank/apps/media/.env
+  9. check media renders no service sonarr and no container of it is left
+Reasons:
+  - service.remove runs the steps listed above, in order; a failed step stops it, and re-running the same call finishes it
+Target (as the server resolved it):
+  node: box1
+  project: media
+  service: sonarr
+Tool: homelab_service_remove (service.remove)

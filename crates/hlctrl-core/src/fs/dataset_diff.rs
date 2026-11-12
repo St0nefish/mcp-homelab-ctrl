@@ -161,6 +161,7 @@ impl ZfsManager {
                 from: from.name.clone(),
                 to: to.name.clone(),
                 limit: Some(req.limit),
+                role: self.role(),
             })
             .await?;
         Ok(DatasetDiff {

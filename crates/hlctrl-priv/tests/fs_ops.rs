@@ -499,6 +499,64 @@ fn an_admin_reads_past_the_allow_fallthrough_but_not_a_block() {
     assert_eq!(result(&r)["hidden"], 1, "{r}");
 }
 
+/// The calls of an admin's write, edit, remove and rename in a root no
+/// `fs.allow_paths` entry covers, as the controller makes them: the
+/// pre-op lookup of the owning dataset (`zfs.resolve_path`, judged as the
+/// request's role) and the change itself. Each succeeds; the same lookup
+/// for a tenant is refused (closed fallthrough), and a block refuses it
+/// for an admin. The tempdir is on no ZFS dataset, so the lookup answers
+/// that there is none to snapshot (the snapshot itself is the `zfs` unit
+/// tests' `an_admin_resolves_and_snapshots_a_path_no_allow_entry_covers`).
+#[test]
+fn an_admin_changes_a_path_no_allow_entry_covers() {
+    let Some(fx) = Fx::new() else { return };
+    let resolve = |rel: &str| json!({"path": {"root": "other", "rel": rel}});
+    // The lookup is not refused for want of an allow entry. Where the
+    // tempdir sits on dockerd's own dataset (a CI runner on the ZFS storage
+    // driver) the owning dataset is refused by the `docker_system` floor,
+    // which binds every caller; that is the only other answer accepted.
+    let answered = |r: &serde_json::Value| {
+        r.get("result").is_some() || (kind(r) == "denied" && data(r, "rule") == "docker_system")
+    };
+
+    let r = fx.call("zfs.resolve_path", as_tenant(resolve(".")));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "allow_paths");
+    let r = fx.call(
+        "zfs.resolve_path",
+        json!({"path": {"root": "data", "rel": "blocked/x"}}),
+    );
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+
+    // Write.
+    let r = fx.call("zfs.resolve_path", resolve("."));
+    assert!(answered(&r), "{r}");
+    let r = fx.write("other", "f", b"one", json!({"absent": true}));
+    assert!(r.get("result").is_some(), "{r}");
+    // Edit.
+    let r = fx.call("zfs.resolve_path", resolve("f"));
+    assert!(answered(&r), "{r}");
+    let r = fx.write("other", "f", b"two", json!({"sha256": sha(b"one")}));
+    assert!(r.get("result").is_some(), "{r}");
+    assert_eq!(std::fs::read(fx.path("other/f")).unwrap(), b"two");
+    // Rename.
+    let r = fx.call(
+        "file.rename",
+        json!({"from": {"root": "other", "rel": "f"}, "to": {"root": "other", "rel": "g"}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(fx.path("other/g").exists() && !fx.path("other/f").exists());
+    // Remove.
+    let r = fx.call("zfs.resolve_path", resolve("g"));
+    assert!(answered(&r), "{r}");
+    let r = fx.call(
+        "file.remove",
+        json!({"path": {"root": "other", "rel": "g"}, "expect": {"any": true}}),
+    );
+    assert!(r.get("result").is_some(), "{r}");
+    assert!(!fx.path("other/g").exists());
+}
+
 #[test]
 fn snapshot_directories_are_refused_to_a_tenant() {
     let Some(fx) = Fx::new() else { return };
@@ -902,6 +960,252 @@ fn remove_dir_takes_only_an_empty_non_project_directory() {
     assert!(!fx.path("data/empty").exists());
     let r = fx.call("dir.remove", pref("data", "empty"));
     assert_eq!(kind(&r), "not_found");
+}
+
+// ---------------------------------------------------------------------------
+// dir.remove_tree
+// ---------------------------------------------------------------------------
+
+fn tree(path: &str, dry_run: bool) -> Value {
+    json!({"path": {"root": "data", "rel": path}, "dry_run": dry_run})
+}
+
+/// A dry run counts and removes nothing; the removal then takes every entry,
+/// a symlink as the link: what it points at, file or directory, is untouched.
+#[test]
+fn remove_tree_counts_then_removes_and_unlinks_symlinks_as_links() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/keep"), 0o755);
+    std::fs::write(fx.path("data/keep/k"), b"kept").unwrap();
+    mkdir(&fx.path("data/t"), 0o755);
+    mkdir(&fx.path("data/t/a"), 0o755);
+    mkdir(&fx.path("data/t/a/b"), 0o755);
+    std::fs::write(fx.path("data/t/a/b/f"), b"abc").unwrap();
+    std::fs::write(fx.path("data/t/g"), b"de").unwrap();
+    std::os::unix::fs::symlink("../keep/k", fx.path("data/t/lf")).unwrap();
+    std::os::unix::fs::symlink("../keep", fx.path("data/t/a/ld")).unwrap();
+    let links = ("../keep/k".len() + "../keep".len()) as u64;
+
+    let r = fx.call("dir.remove_tree", tree("t", true));
+    let r = result(&r);
+    assert_eq!(r["entries"], 6, "{r}");
+    assert_eq!(r["bytes"], 5 + links, "{r}");
+    assert_eq!(r["removed"], false);
+    assert_eq!(r["before"]["kind"], "dir");
+    assert!(
+        fx.path("data/t/a/b/f").exists(),
+        "a dry run removes nothing"
+    );
+
+    let r = fx.call("dir.remove_tree", tree("t", false));
+    let r = result(&r);
+    assert_eq!(r["entries"], 6, "{r}");
+    assert_eq!(r["removed"], true);
+    assert!(!fx.path("data/t").exists());
+    assert_eq!(std::fs::read(fx.path("data/keep/k")).unwrap(), b"kept");
+
+    let r = fx.call("dir.remove_tree", tree("t", false));
+    assert_eq!(kind(&r), "not_found", "{r}");
+}
+
+/// One refused entry anywhere refuses the whole removal before anything is
+/// removed, and the refusals are listed.
+#[test]
+fn remove_tree_with_a_refused_entry_removes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/t"), 0o755);
+    std::fs::write(fx.path("data/t/a"), b"a").unwrap();
+    mkdir(&fx.path("data/t/d"), 0o755);
+    std::fs::write(fx.path("data/t/d/id_rsa"), b"key").unwrap();
+    std::fs::write(fx.path("data/t/h"), b"h").unwrap();
+    std::fs::hard_link(fx.path("data/t/h"), fx.path("data/h2")).unwrap();
+    for dry_run in [true, false] {
+        let r = fx.call("dir.remove_tree", tree("t", dry_run));
+        assert_eq!(data(&r, "refused"), 2, "{r}");
+        let refusals = data(&r, "refusals");
+        let rules: Vec<&str> = refusals
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|x| x["rule"].as_str().or_else(|| x["reason"].as_str()).unwrap())
+            .collect();
+        assert!(rules.contains(&"secret_name"), "{rules:?}");
+        assert!(rules.contains(&"hardlinked"), "{rules:?}");
+        assert!(fx.path("data/t/a").exists(), "nothing removed: {r}");
+        assert!(fx.path("data/t/d/id_rsa").exists());
+        assert!(fx.path("data/t/h").exists());
+    }
+}
+
+/// `fs.block_paths` binds the admin's recursive removal on every entry.
+#[test]
+fn remove_tree_honours_block_paths_beneath_the_target() {
+    let Some(fx) = Fx::new() else { return };
+    let o = fx.outside();
+    mkdir(&o.join("blocked"), 0o755);
+    std::fs::write(o.join("blocked/x"), b"x").unwrap();
+    std::fs::write(o.join("y"), b"y").unwrap();
+    let r = fx.call("dir.remove_tree", aref(&o));
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "block_paths", "{r}");
+    assert!(o.join("y").exists() && o.join("blocked/x").exists());
+}
+
+/// A policy root is never removed: neither as the target nor inside a tree.
+#[test]
+fn remove_tree_refuses_a_policy_root_itself_and_one_beneath_it() {
+    let Some(fx) = Fx::new() else { return };
+    let r = fx.call("dir.remove_tree", tree(".", false));
+    assert_eq!(data(&r, "rule"), "root_itself", "{r}");
+    let r = fx.call("dir.remove_tree", aref(&fx.path("data")));
+    assert_eq!(data(&r, "rule"), "root_itself", "{r}");
+    // The tempdir holds the roots `data`, `apps` and `other`.
+    let r = fx.call("dir.remove_tree", aref(fx.root.path()));
+    assert_eq!(kind(&r), "denied", "{r}");
+    let shown = data(&r, "refusals");
+    let roots = shown
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|x| x["rule"] == "root_itself")
+        .count();
+    assert_eq!(roots, 3, "{r}");
+    assert!(fx.path("apps/web/compose.yml").exists());
+}
+
+/// A directory holding a compose file is a project directory, refused as
+/// `dir.remove` refuses it.
+#[test]
+fn remove_tree_refuses_a_project_directory() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("data/proj"), 0o755);
+    std::fs::write(fx.path("data/proj/compose.yaml"), b"").unwrap();
+    let r = fx.call("dir.remove_tree", tree("proj", false));
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "project_dir");
+    assert!(fx.path("data/proj/compose.yaml").exists());
+    if fx.locks_ok {
+        let r = fx.call("dir.remove_tree", pref("apps", "web"));
+        assert_eq!(data(&r, "reason"), "project_dir", "{r}");
+        assert!(fx.path("apps/web/compose.yml").exists());
+    }
+}
+
+/// The admin's only: a tenant is refused, even inside its own project.
+#[test]
+fn remove_tree_is_refused_to_a_tenant() {
+    let Some(fx) = Fx::new() else { return };
+    mkdir(&fx.path("apps/web/data"), 0o755);
+    std::fs::write(fx.path("apps/web/data/x"), b"x").unwrap();
+    let mut p = pref("apps", "web/data");
+    p["role"] = tenant(&["web"]);
+    let r = fx.call("dir.remove_tree", p);
+    assert_eq!(kind(&r), "denied", "{r}");
+    assert_eq!(data(&r, "rule"), "admin_only");
+    assert!(fx.path("apps/web/data/x").exists());
+}
+
+/// A file or a symlink as the target is refused: the op removes a directory.
+#[test]
+fn remove_tree_refuses_a_target_that_is_not_a_directory() {
+    let Some(fx) = Fx::new() else { return };
+    std::fs::write(fx.path("data/f"), b"").unwrap();
+    mkdir(&fx.path("data/d"), 0o755);
+    std::os::unix::fs::symlink("d", fx.path("data/l")).unwrap();
+    let r = fx.call("dir.remove_tree", tree("f", false));
+    assert_eq!(data(&r, "reason"), "kind", "{r}");
+    let r = fx.call("dir.remove_tree", tree("l", false));
+    assert_eq!(data(&r, "rule"), "symlink", "{r}");
+    assert!(fx.path("data/d").exists() && fx.path("data/l").exists());
+}
+
+/// Past the depth bound the removal is `limit_exceeded` and removes nothing.
+#[test]
+fn remove_tree_past_the_depth_bound_removes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    let mut p = fx.path("data/deep");
+    mkdir(&p, 0o755);
+    let depth = hlctrl_priv::proto::fs_ops::DIR_REMOVE_TREE_MAX_DEPTH + 1;
+    for _ in 0..depth {
+        p.push("d");
+        mkdir(&p, 0o755);
+    }
+    std::fs::write(p.join("f"), b"").unwrap();
+    let r = fx.call("dir.remove_tree", tree("deep", false));
+    assert_eq!(kind(&r), "limit_exceeded", "{r}");
+    assert!(p.join("f").exists());
+}
+
+/// Past the entry bound the removal is `limit_exceeded` and removes nothing.
+#[test]
+fn remove_tree_past_the_entry_bound_removes_nothing() {
+    let Some(fx) = Fx::new() else { return };
+    let max = hlctrl_priv::proto::fs_ops::DIR_REMOVE_TREE_MAX_ENTRIES;
+    mkdir(&fx.path("data/many"), 0o755);
+    // Spread over subdirectories, so no one directory is huge.
+    let per = 1000;
+    let mut made = 0u64;
+    let mut sub = 0;
+    while made <= max {
+        let d = fx.path(&format!("data/many/s{sub}"));
+        mkdir(&d, 0o755);
+        made += 1;
+        for i in 0..per {
+            if made > max {
+                break;
+            }
+            std::fs::File::create(d.join(i.to_string())).unwrap();
+            made += 1;
+        }
+        sub += 1;
+    }
+    let r = fx.call("dir.remove_tree", tree("many", false));
+    assert_eq!(kind(&r), "limit_exceeded", "{r}");
+    assert!(fx.path("data/many/s0/0").exists());
+}
+
+/// A mount inside the tree (another filesystem, a dataset, a subvolume, a
+/// bind) is refused: the removal never crosses into it.
+#[test]
+#[ignore = "needs root and the right to mount (CAP_SYS_ADMIN); .gitea/scripts/cargo-test.sh skips it, run it with sudo"]
+fn remove_tree_refuses_a_nested_mount() {
+    let Some(fx) = Fx::new_as_root() else { return };
+    mkdir(&fx.path("data/t"), 0o755);
+    std::fs::write(fx.path("data/t/a"), b"a").unwrap();
+    mkdir(&fx.path("data/t/m"), 0o755);
+    let m = fx.path("data/t/m");
+    let mounted = std::process::Command::new("mount")
+        .args(["-t", "tmpfs", "hlctrl-test", m.to_str().unwrap()])
+        .status()
+        .is_ok_and(|s| s.success());
+    if !mounted {
+        require::skip("mount -t tmpfs failed");
+        return;
+    }
+    std::fs::write(m.join("inside"), b"i").unwrap();
+    let r = fx.call("dir.remove_tree", tree("t", false));
+    let _ = std::process::Command::new("umount").arg(&m).status();
+    assert_eq!(kind(&r), "conflict", "{r}");
+    assert_eq!(data(&r, "reason"), "mountpoint", "{r}");
+    assert!(fx.path("data/t/a").exists());
+
+    // A bind mount of the same filesystem: one `st_dev`, another mount.
+    mkdir(&fx.path("data/keep"), 0o755);
+    std::fs::write(fx.path("data/keep/k"), b"kept").unwrap();
+    let bound = std::process::Command::new("mount")
+        .args(["--bind", fx.path("data/keep").to_str().unwrap()])
+        .arg(&m)
+        .status()
+        .is_ok_and(|s| s.success());
+    if !bound {
+        require::skip("mount --bind failed");
+        return;
+    }
+    let r = fx.call("dir.remove_tree", tree("t", false));
+    let _ = std::process::Command::new("umount").arg(&m).status();
+    assert_eq!(data(&r, "reason"), "mountpoint", "{r}");
+    assert!(fx.path("data/keep/k").exists());
+    assert!(fx.path("data/t/a").exists());
 }
 
 // ---------------------------------------------------------------------------

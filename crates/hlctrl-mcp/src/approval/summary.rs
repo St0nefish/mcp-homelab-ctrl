@@ -81,6 +81,35 @@ pub const RULE_CHANGES: &str = "rule_changes";
 /// (`{owner?, group?, mode?}`; absent when the write sets none).
 pub const ATTRS: &str = "attrs";
 
+/// The target keys of a recursive removal's count (`homelab_file_remove`
+/// with `recursive`): the entries beneath the directory and their size in
+/// bytes, from the helper's dry run. Shown in the gist.
+pub const TREE_ENTRIES: &str = "entries";
+pub const TREE_BYTES: &str = "bytes";
+
+/// `bytes` for a reader: the exact count, with a binary-unit size beside it
+/// from 1 KiB up.
+fn size_text(bytes: u64) -> String {
+    const UNITS: [&str; 5] = ["KiB", "MiB", "GiB", "TiB", "PiB"];
+    if bytes < 1024 {
+        return format!("{bytes} bytes");
+    }
+    #[allow(
+        clippy::cast_precision_loss,
+        reason = "a size shown to one decimal place"
+    )]
+    let mut v = bytes as f64 / 1024.0;
+    let mut unit = UNITS[0];
+    for u in &UNITS[1..] {
+        if v < 1024.0 {
+            break;
+        }
+        v /= 1024.0;
+        unit = u;
+    }
+    format!("{v:.1} {unit} ({bytes} bytes)")
+}
+
 /// Target keys a section of their own shows.
 /// The target key of the compose standards lines an admin's prompt shows
 /// (`hlctrl_core::standards::prompt_lines`): shown, never a reason to ask.
@@ -588,6 +617,12 @@ fn headline(req: &ApprovalRequest) -> String {
             gs("project")
         )),
         "homelab_project_create" => at(format!("Create project {}", gs("project"))),
+        "homelab_service_create" => at(format!("Add a service to project {}", gs("project"))),
+        "homelab_service_remove" => at(format!(
+            "Remove service {} from project {}",
+            gs("service"),
+            gs("project")
+        )),
         "homelab_project_teardown" => at(format!("Tear down project {}", gs("project"))),
         "homelab_project_rename" => at(format!("Rename project {}", gs("project"))),
         "homelab_compose_baseline_set" => at(format!(
@@ -625,6 +660,10 @@ fn headline(req: &ApprovalRequest) -> String {
             g("version").map(|v| format!(" to {v}")).unwrap_or_default()
         )),
         "homelab_docker_image_prune" => at("Prune unused images".to_string()),
+        "homelab_docker_volume_remove" => at(format!(
+            "Remove docker volume {}",
+            g("name").unwrap_or_else(|| "?".to_string())
+        )),
         "homelab_compose_remove" | "homelab_compose" => at(format!(
             "Compose {} {}",
             verb(),
@@ -640,6 +679,11 @@ fn headline(req: &ApprovalRequest) -> String {
         "homelab_docker_exec" => at(format!("Run a command in container {}", gs("container"))),
         "homelab_file_write" => at(format!("Write {}{}", path(), of())),
         "homelab_file_edit" => at(format!("Edit {}{}", path(), of())),
+        "homelab_file_remove" if t.get("recursive") == Some(&Value::Bool(true)) => at(format!(
+            "Remove directory {} and everything in it{}",
+            path(),
+            of()
+        )),
         "homelab_file_remove" => at(format!(
             "Remove {} {}{}",
             g("kind").unwrap_or_else(|| "file".to_string()),
@@ -693,6 +737,15 @@ fn gist(req: &ApprovalRequest) -> Option<String> {
         .collect();
     if !removed.is_empty() {
         parts.push(format!("REMOVES: {}", removed.join(", ")));
+    }
+    if let (Some(entries), Some(bytes)) = (
+        t.get(TREE_ENTRIES).and_then(Value::as_u64),
+        t.get(TREE_BYTES).and_then(Value::as_u64),
+    ) {
+        parts.push(format!(
+            "removes {entries} entries beneath it, {}",
+            size_text(bytes)
+        ));
     }
     if let Some(cmd) = t.get("argv").and_then(command_line) {
         parts.push(format!("command: {cmd}"));

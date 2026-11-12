@@ -63,7 +63,9 @@
 //! `homelab_secret_wire`, which edits a project's compose file.
 //!
 //! An ungrantable op is reserved to operator principals: `secret.set` (a value
-//! from the server's 1Password account) and `secret.check` (its dry run), and
+//! from the server's 1Password account) and `secret.check` (its dry run),
+//! `dir.remove_tree` (`homelab_file_remove` with `recursive`, a grantable
+//! tool whose other ops a grant may list: [`ToolOps::operator_ops`]), and
 //! (as `grants.rs` also refuses whole categories) the administration of
 //! grants and the audit log. An administration tool is further reserved to an
 //! operator signed in with OAuth, whatever its scopes ([`ToolOps::admin`]).
@@ -138,6 +140,11 @@ pub struct ToolOps {
     /// with the kinds it resolves to. An op not listed resolves to every
     /// kind of the tool ([`Self::kinds_of`]).
     pub op_kinds: &'static [(&'static str, &'static [TargetKind])],
+    /// Ops of a grantable tool that only an operator performs (each an
+    /// ungrantable key, `grants.rs` `UNGRANTABLE_OPS`): a grant may list the
+    /// tool's other ops, and a call its arguments make one of these is
+    /// `forbidden_by_grant` ([`Self::grantable_ops`]).
+    pub operator_ops: &'static [&'static str],
     /// The storage capability every call of this tool needs on its node:
     /// the tool is served only when some enabled node of the inventory has
     /// it ([`hlctrl_core::fs::capability::FleetCaps`]), and a call on a node
@@ -173,6 +180,7 @@ const fn entry(
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        operator_ops: &[],
         fs_need: None,
     }
 }
@@ -191,6 +199,7 @@ const fn admin(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        operator_ops: &[],
         fs_need: None,
     }
 }
@@ -209,6 +218,7 @@ const fn infra(tool: &'static str, ops: &'static [&'static str]) -> ToolOps {
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        operator_ops: &[],
         fs_need: None,
     }
 }
@@ -228,6 +238,7 @@ const fn own_grant(tool: &'static str, ops: &'static [&'static str]) -> ToolOps 
         node_rule: true,
         every_grant: false,
         op_kinds: &[],
+        operator_ops: &[],
         fs_need: None,
     }
 }
@@ -252,6 +263,14 @@ const fn no_node_rule(e: ToolOps) -> ToolOps {
 /// ([`ToolOps::op_kinds`]).
 const fn per_op(e: ToolOps, op_kinds: &'static [(&'static str, &'static [TargetKind])]) -> ToolOps {
     ToolOps { op_kinds, ..e }
+}
+
+/// `e`, whose `ops` only an operator performs ([`ToolOps::operator_ops`]).
+const fn operator_only(e: ToolOps, ops: &'static [&'static str]) -> ToolOps {
+    ToolOps {
+        operator_ops: ops,
+        ..e
+    }
 }
 
 /// `e`, whose calls may also resolve to `kind`.
@@ -287,6 +306,15 @@ impl ToolOps {
         std::iter::once(self.target).chain(self.also)
     }
 
+    /// The ops a grant may list: [`Self::ops`] without
+    /// [`Self::operator_ops`], or none for a tool that is not grantable.
+    pub fn grantable_ops(&self) -> impl Iterator<Item = &'static str> + '_ {
+        self.ops
+            .iter()
+            .copied()
+            .filter(|op| self.grantable && !self.operator_ops.contains(op))
+    }
+
     /// Every kind a call performing `op` may resolve to: its
     /// [`Self::op_kinds`] row, else [`Self::kinds`].
     pub fn kinds_of(&self, op: &str) -> Vec<TargetKind> {
@@ -303,6 +331,21 @@ use TargetKind::{Container, Dataset, Global, Mountpoint, Node, Path, Project};
 pub const TOOL_OPS: &[ToolOps] = &[
     // Discovery and inventory reads.
     entry("homelab_which", &["service.which"], Container, true),
+    // The full definition of a project, a service, a network or a volume
+    // (`describe.read`: a project, or a node for a network or volume named
+    // without one) or of a dataset (`describe.dataset`, operator only).
+    operator_only(
+        also(
+            entry(
+                hlctrl_core::explore::DESCRIBE_TOOL,
+                &["describe.read", "describe.dataset"],
+                Project,
+                true,
+            ),
+            Node,
+        ),
+        &["describe.dataset"],
+    ),
     entry("homelab_status", &["service.status"], Container, true),
     entry("homelab_nodes", &["node.list"], Node, true),
     entry("homelab_check", &["compose.check"], Project, true),
@@ -399,6 +442,33 @@ pub const TOOL_OPS: &[ToolOps] = &[
         Project,
         true,
     )),
+    // A service added to a project: a grant adds one to a project it is
+    // granted (its compose write is judged as the grant's file writes are),
+    // never on a whole node. A dataset `data` entry is further authorized
+    // as `dataset.create` on the child dataset.
+    no_node_rule(entry(
+        hlctrl_core::explore::SERVICE_CREATE_TOOL,
+        &["service.create", "service.create_preflight"],
+        Project,
+        true,
+    )),
+    // A service taken out of a project: a grant removes one of a project it
+    // is granted (its compose writes judged as the grant's file writes are;
+    // volumes, trees and datasets left for the operator), never on a whole
+    // node.
+    no_node_rule(entry(
+        hlctrl_core::explore::SERVICE_REMOVE_TOOL,
+        &["service.remove", "service.remove_preflight"],
+        Project,
+        true,
+    )),
+    // A read: the project's services, their state, drift and data.
+    entry(
+        hlctrl_core::explore::SERVICE_LIST_TOOL,
+        &["service.list"],
+        Project,
+        true,
+    ),
     // A read: the project's compose standards findings.
     entry(
         "homelab_compose_standards",
@@ -417,11 +487,15 @@ pub const TOOL_OPS: &[ToolOps] = &[
         true,
     ),
     entry("homelab_file_attrs", &["file.attrs"], Path, true),
-    entry(
-        "homelab_file_remove",
-        &["file.remove", "dir.remove"],
-        Path,
-        true,
+    // A recursive removal (`recursive`) is the operator's `rm -r` alone.
+    operator_only(
+        entry(
+            "homelab_file_remove",
+            &["file.remove", "dir.remove", "dir.remove_tree"],
+            Path,
+            true,
+        ),
+        &["dir.remove_tree"],
     ),
     entry("homelab_file_rename", &["file.rename"], Path, true),
     // Secrets: listing names is grantable, and so are generating a value
@@ -467,6 +541,17 @@ pub const TOOL_OPS: &[ToolOps] = &[
     needs(
         entry("homelab_dataset_list", &["dataset.list"], Dataset, true),
         Capability::StorageReport,
+    ),
+    // Which dataset owns a path: a node-level read, since the path is not
+    // yet a dataset when it is asked.
+    needs(
+        entry(
+            "homelab_dataset_for_path",
+            &["node.dataset_for_path"],
+            Node,
+            true,
+        ),
+        Capability::OwningDataset,
     ),
     needs(
         entry(
@@ -571,6 +656,16 @@ pub const TOOL_OPS: &[ToolOps] = &[
         &["docker.image_prune"],
         Node,
         true,
+    ),
+    // Docker volumes: the node-wide listing and a removal. Operator only
+    // (ungrantable ops): the helper serves the listing to the admin alone, and
+    // a volume is removed on the operator's say-so.
+    entry("homelab_docker_volumes", &["docker.volume_ls"], Node, false),
+    entry(
+        "homelab_docker_volume_remove",
+        &["docker.volume_remove"],
+        Node,
+        false,
     ),
     // The node helper's own binary: its version and update state (read), and
     // the update itself.
@@ -785,7 +880,8 @@ mod tests {
                 if let Some(other) = owner.insert(op, e.tool) {
                     panic!("op {op} is claimed by both {other} and {}", e.tool);
                 }
-                match (OpKey::parse(op), e.grantable) {
+                let grantable = e.grantable && !e.operator_ops.contains(op);
+                match (OpKey::parse(op), grantable) {
                     (Ok(_), true) | (Err(InvalidGrant::Ungrantable { .. }), false) => {}
                     (got, grantable) => {
                         panic!(
@@ -865,7 +961,10 @@ mod tests {
                 &["snapshot.destroy", "snapshot.release"],
             ),
             ("homelab_file_write", &["file.write", "dir.create"]),
-            ("homelab_file_remove", &["file.remove", "dir.remove"]),
+            (
+                "homelab_file_remove",
+                &["file.remove", "dir.remove", "dir.remove_tree"],
+            ),
             (
                 "homelab_compose_remove",
                 &["compose.down", "compose.rm", "compose.rmi"],
@@ -1043,8 +1142,9 @@ mod tests {
     }
 
     /// `homelab_docker_exec`, `homelab_compose_run`, `homelab_secret_copy`,
-    /// `homelab_secret_wire`, `homelab_secret_delete` and
-    /// `homelab_project_create` are the tools a node rule may not carry.
+    /// `homelab_secret_wire`, `homelab_secret_delete`,
+    /// `homelab_project_create`, `homelab_service_create` and
+    /// `homelab_service_remove` are the tools a node rule may not carry.
     #[test]
     fn only_command_tools_and_secret_copy_and_delete_refuse_a_node_rule() {
         let refused: Vec<&str> = TOOL_OPS
@@ -1056,6 +1156,8 @@ mod tests {
             refused,
             [
                 "homelab_project_create",
+                "homelab_service_create",
+                "homelab_service_remove",
                 "homelab_secret_copy",
                 "homelab_secret_wire",
                 "homelab_secret_delete",
@@ -1095,6 +1197,7 @@ mod tests {
                 op.starts_with("dataset.")
                     || op.starts_with("snapshot.")
                     || op.starts_with("sanoid.")
+                    || *op == "node.dataset_for_path"
             });
             assert_eq!(e.fs_need.is_some(), storage_op, "{}", e.tool);
             for op in e.ops {

@@ -593,3 +593,47 @@ async fn a_grants_drift_reads_only_its_own_projects() {
     .await;
     assert_eq!(out.0["error"], "forbidden_by_grant", "{}", out.0);
 }
+
+#[tokio::test]
+async fn drift_orphan_containers_names_a_removed_services_container_for_the_operator() {
+    let Some(lab) = Lab::new() else { return };
+    let tmp = tempfile::tempdir().unwrap();
+    let server = lab_server(&lab, tmp.path());
+    lab.st().containers.push(hlctrl_core::lifecycle::lab::Ctr {
+        name: "media-old-1".into(),
+        project: "media".into(),
+        service: "old".into(),
+        running: false,
+        labels: Default::default(),
+    });
+    let Json(out) = server
+        .homelab_drift(args(
+            json!({"node": "box4", "checks": ["orphan_containers"]}),
+        ))
+        .await;
+    let out = out.0;
+    assert!(out.get("error").is_none(), "{out}");
+    let orphans = &out["nodes"][0]["checks"]["orphan_containers"]["orphans"];
+    assert_eq!(orphans.as_array().unwrap().len(), 1, "{out}");
+    assert_eq!(orphans[0]["container"], "media-old-1", "{out}");
+    assert_eq!(orphans[0]["service"], "old", "{out}");
+    assert_eq!(orphans[0]["state"], "exited", "{out}");
+    // A grant gets the check skipped, like every node-wide one.
+    let tenant = grant_with(json!({"allow": [{
+        "ops": ["drift.read"],
+        "target": {"type": "project", "node": "box4", "project": "media"}}]}));
+    let Json(out) = principal::scope(
+        tenant,
+        server.homelab_drift(args(
+            json!({"node": "box4", "checks": ["orphan_containers"]}),
+        )),
+    )
+    .await;
+    assert!(
+        out.0["nodes"][0]["skipped"]
+            .to_string()
+            .contains("tenant_scope"),
+        "{}",
+        out.0
+    );
+}

@@ -30,7 +30,7 @@
 mod parse;
 mod scan;
 
-use super::caller::Caller;
+use super::caller::{Caller, CallerKind};
 use std::borrow::Cow;
 use std::ffi::{OsStr, OsString};
 use std::os::fd::{AsFd, BorrowedFd, OwnedFd};
@@ -314,7 +314,7 @@ pub fn filesystems(rt: &Runtime) -> Result<Vec<BtrfsFilesystem>, HelperError> {
 /// per-subvolume usage, which btrfs cannot report without qgroups.
 pub fn usage(rt: &Runtime, p: &BtrfsUsageParams) -> Result<BtrfsUsageResult, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.mount, Operation::Read, &Caller::unasserted())?;
+    let c = check(rt, &p.mount, Operation::Read, &Caller::of(&p.role))?;
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &c.target())?;
     let out = run(&usage_cmd(prog, fd.as_fd()).map_err(argv)?)?.success()?;
@@ -351,7 +351,7 @@ pub fn subvolume_show(
     p: &BtrfsSubvolumeShowParams,
 ) -> Result<Option<BtrfsSubvolumeInfo>, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let (root, target) = match check(rt, &p.path, Operation::Read, &Caller::unasserted()) {
+    let (root, target) = match check(rt, &p.path, Operation::Read, &Caller::of(&p.role)) {
         Ok(c) => (c.root, c.target()),
         // A pre-op snapshot lives under `.snapshots`, which the floor refuses
         // for path ops. Inspecting one is allowed: allow/block and the hard
@@ -364,7 +364,7 @@ pub fn subvolume_show(
             let abs = root
                 .abs(&p.path.rel)
                 .map_err(|e| helper_error(e, p.path.root.as_str()))?;
-            policy_check(rt, &abs, Operation::Read)?;
+            policy_check(rt, &abs, Operation::Read, p.role.kind())?;
             (root, abs.to_string())
         }
         Err(e) => return Err(e),
@@ -395,7 +395,7 @@ pub fn subvolumes(
     p: &BtrfsSubvolumesParams,
 ) -> Result<BtrfsSubvolumesResult, HelperError> {
     let prog = rt.programs.get(Program::Btrfs)?;
-    let c = check(rt, &p.mount, Operation::Read, &Caller::unasserted())?;
+    let c = check(rt, &p.mount, Operation::Read, &Caller::of(&p.role))?;
     let target = c.target();
     let (fd, kind) = open_target(&c, &p.mount.rel)?;
     require_dir(kind, "the mount", &target)?;
@@ -423,7 +423,7 @@ pub fn subvolumes(
     };
     for row in parse::descendants(&listed, id) {
         let tail = row.path.as_str();
-        if visible(rt, &c, &p.mount, tail) {
+        if visible(rt, &c, &p.mount, tail, p.role.kind()) {
             result
                 .subvolumes
                 .push(parse::to_subvolume(row, tail.to_string()));
@@ -434,32 +434,35 @@ pub fn subvolumes(
     Ok(result)
 }
 
-/// Whether the policy lets `<mount>/<tail>` appear in a listing. A name the
+/// Whether the policy lets `<mount>/<tail>` appear in `caller`'s listing. A name the
 /// path grammar refuses is hidden: nothing is concluded from it.
 ///
-/// Only `allow_paths`, `block_paths` and the compiled-in hard blocks apply,
+/// Only the path rules ([`policy_check`]) apply,
 /// not the `snapshot_dir` floor: a listing is names and ids, and listing the
 /// snapshots in `.snapshots` is what `btrfs.subvolumes` is for. The floor
 /// stays on every path an op opens.
-fn visible(rt: &Runtime, c: &Checked<'_>, mount: &PathRef, tail: &str) -> bool {
+fn visible(rt: &Runtime, c: &Checked<'_>, mount: &PathRef, tail: &str, caller: CallerKind) -> bool {
     let Ok(rel) = mount.rel.join_rel(tail) else {
         return false;
     };
     let Ok(abs) = c.root.abs(&rel) else {
         return false;
     };
-    policy_check(rt, &abs, Operation::Enumerate).is_ok()
+    policy_check(rt, &abs, Operation::Enumerate, caller).is_ok()
 }
 
-/// `allow_paths` minus `block_paths` (closed fallthrough, §5.3) and the hard
-/// blocks, for a path this op derives from one it already checked. The floor
-/// is not applied; see [`visible`] and [`snapshot`].
-fn policy_check(rt: &Runtime, abs: &NormPath, op: Operation) -> Result<(), HelperError> {
-    match rt
-        .policy
-        .path_rules()
-        .evaluate_closed(Target::Path(abs), op)
-    {
+/// The path rules as `caller` is judged by them ([`super::path_decision`]:
+/// for a tenant `allow_paths` minus `block_paths` with the closed
+/// fallthrough, §5.3; for an admin every block, no allow entry needed) and
+/// the hard blocks, for a path this op derives from one it already checked.
+/// The floor is not applied; see [`visible`] and [`snapshot`].
+fn policy_check(
+    rt: &Runtime,
+    abs: &NormPath,
+    op: Operation,
+    caller: CallerKind,
+) -> Result<(), HelperError> {
+    match super::path_decision(rt, abs, op, caller) {
         Decision::Allow => Ok(()),
         Decision::Deny(reason) => {
             let rule = match (reason.source, reason.pattern.as_deref()) {
@@ -515,7 +518,7 @@ pub fn snapshot(
         .root
         .abs(&snap_rel)
         .map_err(|e| helper_error(e, &target))?;
-    policy_check(rt, &snap_abs, Operation::Snapshot)?;
+    policy_check(rt, &snap_abs, Operation::Snapshot, p.role.kind())?;
     let dest_target = snap_abs.to_string();
 
     // Without `O_DIRECTORY`, so a symlink or a file is seen for what it is
@@ -1024,11 +1027,10 @@ pub fn snapshots(
             bump(&mut out.unreadable);
             continue;
         };
-        let visible = c
-            .root
-            .abs(&rel)
-            .ok()
-            .is_some_and(|abs| policy_check(rt, &abs, Operation::Enumerate).is_ok());
+        let visible =
+            c.root.abs(&rel).ok().is_some_and(|abs| {
+                policy_check(rt, &abs, Operation::Enumerate, p.role.kind()).is_ok()
+            });
         if !visible {
             bump(&mut out.hidden);
             continue;
@@ -1129,7 +1131,7 @@ pub fn snapshot_delete(
         .abs(&p.snapshot.rel)
         .map_err(|e| helper_error(e, &c.target()))?;
     let target = snap_abs.to_string();
-    policy_check(rt, &snap_abs, Operation::Destroy)?;
+    policy_check(rt, &snap_abs, Operation::Destroy, p.role.kind())?;
     btrfs_allowed(rt, &snap_abs, Operation::Destroy)?;
 
     let (sub_fd, sub_kind) = open_target(&c, &place.subvolume.rel)?;

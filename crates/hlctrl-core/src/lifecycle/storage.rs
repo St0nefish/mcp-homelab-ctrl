@@ -145,9 +145,27 @@ pub async fn subvolume_uuid(
 ) -> Result<Option<String>> {
     Ok(ctx
         .client(node)?
-        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams { path: dir.clone() })
+        .call::<BtrfsSubvolumeShow>(&BtrfsSubvolumeShowParams {
+            path: dir.clone(),
+            role: ctx.caller.role_outside_projects(),
+        })
         .await?
         .map(|i| i.uuid))
+}
+
+/// Whether `dir` is a subvolume. A refused or failed read is `false` (the
+/// caller treats the path as a plain directory); a node that cannot be
+/// reached is the error, so the plan is not made on a guess.
+///
+/// # Errors
+///
+/// [`HlError::Unreachable`](crate::error::HlError::Unreachable).
+pub async fn is_subvolume(ctx: &LifecycleCtx<'_>, node: &str, dir: &PathRef) -> Result<bool> {
+    match subvolume_uuid(ctx, node, dir).await {
+        Ok(u) => Ok(u.is_some()),
+        Err(e @ crate::error::HlError::Unreachable { .. }) => Err(e),
+        Err(_) => Ok(false),
+    }
 }
 
 /// Create the project's subvolume or directory at `dir` (`at` beneath the

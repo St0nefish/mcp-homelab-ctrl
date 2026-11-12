@@ -432,6 +432,84 @@ impl FakeHelper {
         })
     }
 
+    /// Answer `docker.volume_ls` and `docker.volume_remove` from `volumes`,
+    /// as the helper judges: the list is the admin's (`tenant_scope` for a
+    /// tenant); a removal of an unknown name is `not_found`, of a label other
+    /// than `expect_project` `conflict` (`project_mismatch`), by a tenant
+    /// outside the label's project `denied` (`tenant_scope`), of a volume
+    /// with containers `conflict` (`in_use`, with `containers` and
+    /// `running`). A removal takes the volume out of the list, so a later
+    /// listing shows the post-state.
+    pub fn with_volume_store(
+        &self,
+        volumes: Vec<hlctrl_priv::proto::docker_ops::VolumeDetail>,
+    ) -> &Self {
+        use hlctrl_priv::proto::ErrorKind;
+        use hlctrl_priv::proto::docker_ops::{
+            DockerVolumeLs, DockerVolumeRemove, VolumeLsResult, VolumeRemoveResult,
+        };
+        use hlctrl_priv::proto::role::Role;
+        use hlctrl_priv::proto::types::ProjectName;
+        let store = std::sync::Arc::new(std::sync::Mutex::new(volumes));
+        let list = store.clone();
+        self.on::<DockerVolumeLs, _>(move |p| match p.role {
+            Role::Admin => Ok(VolumeLsResult {
+                volumes: list.lock().unwrap().clone(),
+                truncated: false,
+            }),
+            Role::Tenant(_) => Err(tenant_scope("docker.volume_ls")),
+        });
+        self.on::<DockerVolumeRemove, _>(move |p| {
+            let name = p.name.as_str();
+            let mut store = store.lock().unwrap();
+            let row = store.iter().find(|v| v.name == name).ok_or_else(|| {
+                HelperError::new(
+                    ErrorKind::NotFound,
+                    format!("volume {name:?} does not exist"),
+                )
+                .with("target", name)
+            })?;
+            let project = row.project.clone();
+            if let Some(expect) = &p.expect_project
+                && project.as_deref() != Some(expect.as_str())
+            {
+                return Err(HelperError::new(ErrorKind::Conflict, "project mismatch")
+                    .with("reason", "project_mismatch")
+                    .with("target", name));
+            }
+            let held = project
+                .as_deref()
+                .and_then(|l| ProjectName::parse(l).ok())
+                .is_some_and(|l| role_holds(&p.role, &l));
+            if !held && !matches!(p.role, Role::Admin) {
+                return Err(tenant_scope(name));
+            }
+            if !row.containers.is_empty() {
+                let containers: Vec<&str> = row
+                    .containers
+                    .iter()
+                    .map(|c| c.container.as_str())
+                    .collect();
+                let running: Vec<&str> = row
+                    .containers
+                    .iter()
+                    .filter(|c| c.running)
+                    .map(|c| c.container.as_str())
+                    .collect();
+                return Err(HelperError::new(ErrorKind::Conflict, "in use")
+                    .with("reason", "in_use")
+                    .with("target", name)
+                    .with("containers", containers)
+                    .with("running", running));
+            }
+            store.retain(|v| v.name != name);
+            Ok(VolumeRemoveResult {
+                name: name.to_string(),
+                project,
+            })
+        })
+    }
+
     /// Answer `zfs.rename_keys` and `zfs.rename` for the admin: the keys are
     /// EX on `from` and `to` with SH on their ancestors, and the rename
     /// (recorded) succeeds inside any session, its mountpoints `None`, and

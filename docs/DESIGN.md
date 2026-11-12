@@ -71,8 +71,12 @@ controller (hlctrl-mcp / hlctrl)                         node
   compose standards, the project lifecycles (`lifecycle`), the changelog,
   `HlError`. The single source of truth for shared behaviour.
   `lifecycle` plans each project lifecycle (create, route, rename,
-  teardown) whole, then runs its steps through a `Run` that keeps the
-  journal; what core cannot do itself comes in through traits:
+  teardown) and the service lifecycles (`lifecycle::service`: one service
+  added to a project's compose file textually, with its data directories,
+  datasets or subvolumes; or taken out with what only it used, traced by
+  `references`: its containers, data, volumes, networks, declarations,
+  emptied include fragments and `.env` keys) whole, then runs its steps
+  through a `Run` that keeps the journal; what core cannot do itself comes in through traits:
   `ComposeStep` (compose verbs, implemented by `hlctrl-compose`'s
   `DispatchCompose`) and `LifecycleJudge` (approval and the self-target
   checks: the MCP server's `McpJudge`, the CLI's `AdminCli`). `drift`
@@ -626,6 +630,12 @@ Gated only by base server auth (§6.1). No approval prompt.
 
 - `homelab_which` / `homelab_status` — locate a service across nodes /
   multi-node container listing (fixed read; **no generic docker passthrough**).
+  `homelab_which` also details each matched project (directory, storage,
+  dataset, services, mounts, networks, drift, the next calls) and classifies an
+  absolute path (project, service bind, dataset, directory, file or none).
+- `homelab_describe` — the full definition of a project, service, network,
+  volume or dataset, with no environment or `.env` value and every secret
+  redacted.
 - `homelab_nodes` — static inventory (from `nodes.yaml`).
 - `homelab_check` — image-staleness check (container vs local vs registry digest)
   for one service. Read-only, and deliberately its own tool rather than a
@@ -650,7 +660,8 @@ Gated only by base server auth (§6.1). No approval prompt.
   helper (counted in `env_withheld`), every known secret value in the rest
   is scrubbed, and the controller masks what remains by name and shape. No
   exec.
-- `homelab_dataset_list` — enumerate ZFS datasets or btrfs subvolumes on one node.
+- `homelab_dataset_list` — enumerate ZFS datasets (with `child_count`, `recursive`, `parent`) or btrfs subvolumes on one node.
+- `homelab_dataset_for_path` — the ZFS dataset that owns an absolute path.
 - `homelab_dataset_destroy_preflight` — the read-only facts a dataset destroy
   re-verifies.
 - `homelab_snapshot_list` — a dataset's snapshots (optionally its descendants')
@@ -671,6 +682,7 @@ Gated only by base server auth (§6.1). No approval prompt.
   owner, group, mode and value length; for an env file the key names and each
   value's length. Never content, a hash or a fingerprint.
 - `homelab_docker_usage` — a node's docker images or docker disk usage.
+- `homelab_docker_volumes` — a node's docker volumes with their compose labels, referencing containers and `orphan` (operator only).
 - `homelab_lock_status` — who holds the helper's locks on a node.
 - `homelab_helper_status` — a node helper's version against the server's, and its update state.
 - `homelab_changelog_list` — list the changelog, or show one entry.
@@ -764,6 +776,7 @@ the target (and the call then runs, confined by §6.3) or does not see the tool.
   quotas, rollback, diff, share and sanoid are ZFS-only
   (`docs/decisions/filesystem-capabilities.md`).
 - `homelab_docker_image_prune` — images only.
+- `homelab_docker_volume_remove` — one volume no container mounts; irreversible (operator only).
 - `homelab_helper_update` — update a node's helper to a release (§2.3, *Helper updates*); the
   signed binary is verified on the node, the previous one kept as `.prev`.
 - `homelab_docker_exec` — an argv array (never a shell string) run inside one
@@ -1182,7 +1195,7 @@ over the compiled-in table (`approval::DEFAULT_MODES`):
 
 - `always` asks on every call: `homelab_compose_remove`, `homelab_secret_set`,
   `homelab_dataset_destroy`, `homelab_dataset_rollback`,
-  `homelab_snapshot_destroy`, `homelab_docker_image_prune`,
+  `homelab_snapshot_destroy`, `homelab_docker_image_prune`, `homelab_docker_volume_remove`,
   `homelab_helper_update`, `homelab_file_remove`, `homelab_dataset_set`,
   `homelab_dataset_share`, `homelab_sanoid_set`, `homelab_sanoid_remove`,
   `homelab_compose_baseline_set`, `_add` and `_remove`, `homelab_project_teardown`
@@ -1579,8 +1592,10 @@ shrinks, so an agent that ignores its instructions stays inside its grant. See
   plus its allowance: a grant carrying `file.write` and `compose.up` on a
   project can start a privileged container from it only when its allowance
   admits `privileged` (§6.3). Destructive ops (`dataset.destroy`, `dataset.rollback`,
-  `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only
-  `secret.set`, its dry run `secret.check` and the grant, sandbox, audit and approval categories are not. Every
+  `snapshot.destroy`, `file.remove`, `dir.remove`) are grantable; only the ops
+  `grants.rs` `UNGRANTABLE_OPS` names (`secret.set`, its dry run `secret.check`, the
+  recursive `dir.remove_tree`, the project lifecycles that reach beyond a project, the
+  baseline changes) and the grant, sandbox, audit and approval categories are not. Every
   grantable op can be scoped to the narrowest thing it acts on: the dataset
   and snapshot ops by a `dataset` rule (a dataset and its descendants, e.g.
   `pool3/test/devbox-a`), the file ops by a `path` rule, the compose ops by a
