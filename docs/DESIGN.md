@@ -626,6 +626,12 @@ Gated only by base server auth (§6.1). No approval prompt.
 
 - `homelab_which` / `homelab_status` — locate a service across nodes /
   multi-node container listing (fixed read; **no generic docker passthrough**).
+  `homelab_which` also details each matched project (directory, storage,
+  dataset, services, mounts, networks, drift, the next calls) and classifies an
+  absolute path (project, service bind, dataset, directory, file or none).
+- `homelab_describe` — the full definition of a project, service, network,
+  volume or dataset, with no environment or `.env` value and every secret
+  redacted.
 - `homelab_nodes` — static inventory (from `nodes.yaml`).
 - `homelab_check` — image-staleness check (container vs local vs registry digest)
   for one service. Read-only, and deliberately its own tool rather than a

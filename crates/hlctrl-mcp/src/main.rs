@@ -748,7 +748,7 @@ A `reason` you pass to a tool is recorded in the changelog; call homelab_changel
 for a change no tool made.
 
 A call needing approval asks the user, or answers approval_required: call homelab_approve \
-to run it once approved. Destructive operations are irreversible: run the matching preflight (for example homelab_dataset_destroy_preflight) before destroying anything.";
+to run it once approved. Destructive operations are irreversible: first call homelab_which on the path and the matching preflight (for example homelab_dataset_destroy_preflight).";
 
 // ---------------------------------------------------------------------------
 // Input parameter structs
@@ -756,9 +756,35 @@ to run it once approved. Destructive operations are irreversible: run the matchi
 
 #[derive(Debug, Deserialize, schemars::JsonSchema)]
 struct WhichParams {
-    /// Service name to locate.
+    /// Service name to locate, or an absolute path (starting `/`) to
+    /// classify: what it is and what owns it.
     service: String,
     /// Needed only when the service exists on more than one node (optional).
+    /// With a path, the node to look on (default: every node).
+    #[serde(default)]
+    node: Option<String>,
+    /// Return each matched project in detail (`projects`). Default: true
+    /// when the matches are one project on one node, false for a broader
+    /// search. A path query is always detailed.
+    #[serde(default)]
+    detail: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, schemars::JsonSchema)]
+struct DescribeParams {
+    /// What to describe.
+    kind: hlctrl_core::explore::DescribeKind,
+    /// The compose project: for `project` (or give it as `name`), for
+    /// `service` when its name is not unique, and for a `network` or
+    /// `volume` of a project (a grant must give it).
+    #[serde(default)]
+    project: Option<String>,
+    /// The service, network, volume or dataset name; for `project`, the
+    /// project when `project` is not given.
+    #[serde(default)]
+    name: Option<String>,
+    /// The node. Needed for `network`, `volume` and `dataset` when there is
+    /// more than one node, and for a project on more than one node.
     #[serde(default)]
     node: Option<String>,
 }
@@ -2576,17 +2602,67 @@ impl HomelabServer {
                        container name (matched exactly, in that order). An operator also gets a \
                        substring match on image and container names when none matches \
                        exactly; a grant matches exactly only. A project with several \
-                       containers returns all of them. Unreachable nodes do not fail a search \
-                       over several nodes: they are listed in `skipped`. Start here before any \
-                       other tool that takes a service."
+                       containers returns all of them (`matches`). With `detail` (default \
+                       when the matches are one project on one node) `projects` gives each \
+                       project's directory, compose files, .env, storage (dataset, subvolume \
+                       or directory) and dataset, its services (state, image, ports, \
+                       networks, mounts, healthcheck, drift), networks and volumes, and \
+                       `next`: the calls that apply, with their arguments. `service` may \
+                       instead be an absolute path (starting `/`): `paths` then says what it \
+                       is (`kind`: project, service_dir, dataset, directory, file or none), \
+                       the project and service binds that own or use it, and its dataset; \
+                       call this before any destructive operation on a path. Unreachable \
+                       nodes do not fail a search over several nodes: they are listed in \
+                       `skipped`. Start here before any other tool that takes a service."
     )]
     async fn homelab_which(&self, Parameters(p): Parameters<WhichParams>) -> Json<ToolOutput> {
         const OP: &str = "service.which";
         let result = async {
             let principal = Self::caller()?;
             let gate = self.list_gate(&principal, OP, json!({"service": p.service}))?;
-            self.which_listed(&gate, &p.service, p.node.as_deref())
-                .await
+            if hlctrl_core::explore::is_path_query(&p.service) {
+                return self
+                    .which_path_listed(&gate, &p.service, p.node.as_deref())
+                    .await;
+            }
+            let found = self
+                .which_listed(&gate, &p.service, p.node.as_deref())
+                .await?;
+            self.which_detailed(&gate, found, p.detail).await
+        }
+        .await;
+        reply(result)
+    }
+
+    #[tool(
+        name = "homelab_describe",
+        description = "The full definition of one thing (read-only). `kind` project \
+                       (`project` or `name`): its services, mounts, networks, volumes, \
+                       storage and dataset, the KEYS of its .env (never values) and a \
+                       baseline summary. `kind` service (`name`, and `project` when the name \
+                       is not unique): its rendered definition with every secret redacted, \
+                       its environment KEYS, env files, secrets, networks, mounts and \
+                       dependencies, which other services share each, and its dataset. \
+                       `kind` network or volume (`name`, `node`; a project's with \
+                       `project`): driver, project, attached or mounting containers, \
+                       subnets, orphan. `kind` dataset (`name`, `node`; operator only): its \
+                       properties, snapshot count and the projects in it. Every result has \
+                       `next`: the calls that apply. Find names with homelab_which first."
+    )]
+    async fn homelab_describe(
+        &self,
+        Parameters(p): Parameters<DescribeParams>,
+    ) -> Json<ToolOutput> {
+        let result = async {
+            let principal = Self::caller()?;
+            self.describe_for(
+                &principal,
+                p.kind,
+                p.project.as_deref(),
+                p.name.as_deref(),
+                p.node.as_deref(),
+            )
+            .await
         }
         .await;
         reply(result)
@@ -20272,6 +20348,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -20288,6 +20365,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 }))
                 .await;
             assert!(out.0.get("error").is_none(), "{}", out.0);
@@ -20304,6 +20382,7 @@ nodes:
                 .homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: Some("box1".into()),
+                    detail: None,
                 }))
                 .await;
             assert_eq!(out.0["error"], "unreachable", "{}", out.0);
@@ -22150,6 +22229,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "jellyfin2".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -23127,6 +23207,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -23198,6 +23279,7 @@ nodes:
                 server.homelab_which(Parameters(WhichParams {
                     service: "authelia".into(),
                     node: None,
+                    detail: None,
                 })),
             )
             .await;
@@ -25585,6 +25667,7 @@ nodes:
             const WITHOUT_REASON: &[&str] = &[
                 "homelab_drift",
                 "homelab_which",
+                "homelab_describe",
                 "homelab_status",
                 "homelab_nodes",
                 "homelab_check",
@@ -26675,6 +26758,7 @@ nodes:
                     json!({"node": "nodeA", "project": "newapp", "reason": "r"})
                 }
                 "homelab_drift" => json!({"node": "nodeA"}),
+                "homelab_describe" => json!({"kind": "project", "project": "jellyfin"}),
                 "homelab_dataset_set" => ds_with(json!({"prop": "atime", "value": "off"})),
                 "homelab_sanoid_get" => ds.clone(),
                 "homelab_sanoid_set" => {
@@ -26711,6 +26795,7 @@ nodes:
             }
             let Json(out) = match tool {
                 "homelab_which" => server.homelab_which(p(args)).await,
+                "homelab_describe" => server.homelab_describe(p(args)).await,
                 "homelab_status" => server.homelab_status(p(args)).await,
                 "homelab_nodes" => server.homelab_nodes(p(args)).await,
                 "homelab_check" => server.homelab_check(p(args)).await,
@@ -31765,6 +31850,7 @@ nodes:
     /// `server/discover` probe is refused and the client falls back to a
     /// session, where approvals live.
     mod baseline_edge;
+    mod explore_edge;
     mod lifecycle_edge;
 
     mod protocol_pin {

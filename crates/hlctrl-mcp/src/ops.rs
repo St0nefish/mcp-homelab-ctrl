@@ -331,6 +331,21 @@ use TargetKind::{Container, Dataset, Global, Mountpoint, Node, Path, Project};
 pub const TOOL_OPS: &[ToolOps] = &[
     // Discovery and inventory reads.
     entry("homelab_which", &["service.which"], Container, true),
+    // The full definition of a project, a service, a network or a volume
+    // (`describe.read`: a project, or a node for a network or volume named
+    // without one) or of a dataset (`describe.dataset`, operator only).
+    operator_only(
+        also(
+            entry(
+                hlctrl_core::explore::DESCRIBE_TOOL,
+                &["describe.read", "describe.dataset"],
+                Project,
+                true,
+            ),
+            Node,
+        ),
+        &["describe.dataset"],
+    ),
     entry("homelab_status", &["service.status"], Container, true),
     entry("homelab_nodes", &["node.list"], Node, true),
     entry("homelab_check", &["compose.check"], Project, true),

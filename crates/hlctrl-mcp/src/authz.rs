@@ -309,6 +309,31 @@ fn container_of(m: &ServiceMatch) -> OpTarget {
     }
 }
 
+/// Drop, from every `next` list in `v`, the calls of tools a grant may not
+/// make (an operator keeps them all).
+fn keep_next(principal: &Principal, v: &mut Value) {
+    fn walk(spec: &grants::GrantSpec, v: &mut Value) {
+        match v {
+            Value::Object(m) => {
+                if let Some(Value::Array(calls)) = m.get_mut("next") {
+                    calls.retain(|c| {
+                        c.get("tool")
+                            .and_then(Value::as_str)
+                            .is_some_and(|t| crate::ops::grant_sees(t, spec))
+                    });
+                }
+                for x in m.values_mut() {
+                    walk(spec, x);
+                }
+            }
+            Value::Array(a) => a.iter_mut().for_each(|x| walk(spec, x)),
+            _ => {}
+        }
+    }
+    if let Principal::Grant(g) = principal {
+        walk(&g.spec, v);
+    }
+}
 /// The policy root of each compose project, by node and then project name,
 /// as the nodes' helpers enumerate them ([`discovery::project_roots`]).
 type RootIndex = std::collections::BTreeMap<String, std::collections::BTreeMap<String, String>>;
@@ -3968,6 +3993,218 @@ impl HomelabServer {
             .skipped
             .retain(|s| scope.as_ref().is_none_or(|nodes| nodes.contains(&s.node)));
         Ok(found)
+    }
+
+    /// The explore reads for `caller`.
+    fn explore<'a>(
+        &'a self,
+        inv: &'a Inventory,
+        caller: CallerRole,
+    ) -> hlctrl_core::explore::Explore<'a> {
+        hlctrl_core::explore::Explore {
+            runner: Arc::clone(&self.runner),
+            inv,
+            cfg: &self.cfg,
+            caller,
+        }
+    }
+
+    /// `homelab_which`'s detailed part over `found` (the matches the gate
+    /// kept): each project in detail when `detail` says so, or by default
+    /// when the matches are one project on one node
+    /// ([`hlctrl_core::explore::detail_default`]). A grant gets the detail of
+    /// a project only when it may see the whole project; the `next` calls
+    /// it is shown are those of tools it may call.
+    pub(crate) async fn which_detailed(
+        &self,
+        gate: &ListGate,
+        found: hlctrl_core::types::WhichResult,
+        detail: Option<bool>,
+    ) -> Result<Value, HlError> {
+        use hlctrl_core::explore::{WhichDetail, WhichReply, detail_default};
+        let principal = gate.principal();
+        let want = detail.unwrap_or_else(|| detail_default(&found.matches));
+        let mut out = WhichDetail::default();
+        if want {
+            let inv = self.load_inventory().await?;
+            let (covered, partial): (Vec<ServiceMatch>, Vec<ServiceMatch>) = found
+                .matches
+                .iter()
+                .cloned()
+                .partition(|m| permits(principal, gate.op, &project_of(m)));
+            out = self
+                .explore(&inv, principal.caller_role())
+                .which_detail(&covered)
+                .await;
+            let mut seen = BTreeSet::new();
+            for m in partial {
+                if seen.insert((m.node.clone(), m.project.clone())) {
+                    out.detail_errors.push(json!({
+                        "node": m.node,
+                        "project": m.project,
+                        "error": {"error": "forbidden_by_grant",
+                                  "message": "the grant does not cover the whole project"},
+                    }));
+                }
+            }
+        }
+        let mut v = serde_json::to_value(WhichReply {
+            which: found,
+            detail: out,
+        })
+        .unwrap_or_else(|_| json!({}));
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// `homelab_which` with an absolute path: what the path is on `node` (or
+    /// every node the caller may ask). A grant classifies only within the
+    /// projects it covers on each node; anything else is `none`, unasked.
+    pub(crate) async fn which_path_listed(
+        &self,
+        gate: &ListGate,
+        path: &str,
+        node: Option<&str>,
+    ) -> Result<Value, HlError> {
+        let principal = gate.principal();
+        let named = json!({"type": "path", "path": path, "node": node});
+        let scope = self.list_scope(gate, node, &named)?;
+        let inv = self.load_inventory().await?;
+        let names: Vec<String> = match node {
+            Some(n) => vec![n.to_string()],
+            None => inv
+                .helper_nodes()
+                .map(|(n, _)| n.to_string())
+                .filter(|n| scope.as_ref().is_none_or(|s| s.contains(n)))
+                .collect(),
+        };
+        let mut nodes = Vec::with_capacity(names.len());
+        for n in names {
+            let projects = match gate.grant() {
+                None => None,
+                Some(_) => Some(
+                    discovery::project_roots(self.runner.as_ref(), &inv, &self.cfg, &n)
+                        .await
+                        .unwrap_or_default()
+                        .into_iter()
+                        .filter(|(p, root)| {
+                            permits(
+                                principal,
+                                gate.op,
+                                &OpTarget::Project {
+                                    node: n.clone(),
+                                    project: p.clone(),
+                                    root: Some(root.clone()),
+                                },
+                            )
+                        })
+                        .map(|(p, _)| p)
+                        .collect(),
+                ),
+            };
+            nodes.push((n, projects));
+        }
+        let r = self
+            .explore(&inv, principal.caller_role())
+            .which_path(path, &nodes)
+            .await;
+        let r = self.conceal(principal, gate.op, &named, r)?;
+        let mut v = serde_json::to_value(r).unwrap_or_else(|_| json!({}));
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// `homelab_describe`: authorize what the call names, then describe it.
+    /// A project or service (op `describe.read`) is resolved and authorized
+    /// as a project; a network or volume naming its `project` likewise, and
+    /// one naming none on its node (a grant is then refused by the read: it
+    /// must name its project); a dataset (op `describe.dataset`, operator
+    /// only) on its node.
+    pub(crate) async fn describe_for(
+        &self,
+        principal: &Principal,
+        kind: hlctrl_core::explore::DescribeKind,
+        project: Option<&str>,
+        name: Option<&str>,
+        node: Option<&str>,
+    ) -> Result<Value, HlError> {
+        use hlctrl_core::explore::{DescribeKind, DescribeReq, default_node};
+        const READ: &str = "describe.read";
+        const DATASET: &str = "describe.dataset";
+        for (k, v) in [("project", project), ("name", name), ("node", node)] {
+            if let Some(v) = v {
+                resolve::reject_wildcard(k, v)?;
+            }
+        }
+        let named = json!({"type": "describe", "kind": kind.as_str(), "project": project,
+                           "name": name, "node": node});
+        let (target_node, target_project, caller) = match kind {
+            DescribeKind::Project | DescribeKind::Service => {
+                let locator = project.or(name).ok_or_else(|| HlError::InvalidInput {
+                    message: format!("kind {} needs `project` or `name`", kind.as_str()),
+                })?;
+                self.describe_project_target(principal, locator, node)
+                    .await?
+            }
+            DescribeKind::Network | DescribeKind::Volume => match project {
+                Some(pj) => self.describe_project_target(principal, pj, node).await?,
+                None => {
+                    let inv = self.load_inventory().await?;
+                    let n = match node {
+                        Some(n) => n.to_string(),
+                        None => default_node(&inv, kind)?,
+                    };
+                    let auth = self.node_target(principal, READ, &n)?;
+                    self.enforce_policy(READ, None, None)?;
+                    (n, None, auth.caller())
+                }
+            },
+            DescribeKind::Dataset => {
+                let inv = self.load_inventory().await?;
+                let n = match node {
+                    Some(n) => n.to_string(),
+                    None => default_node(&inv, kind)?,
+                };
+                let auth = self.node_target(principal, DATASET, &n)?;
+                self.enforce_policy(DATASET, None, None)?;
+                (n, None, auth.caller())
+            }
+        };
+        let inv = self.load_inventory().await?;
+        let req = DescribeReq {
+            kind,
+            node: target_node,
+            project: target_project,
+            name: match kind {
+                // A service located through its own name keeps it.
+                DescribeKind::Service => name.or(project).map(str::to_string),
+                _ => name.map(str::to_string),
+            },
+        };
+        let op = if kind == DescribeKind::Dataset {
+            DATASET
+        } else {
+            READ
+        };
+        let r = self.explore(&inv, caller).describe(&req).await;
+        let mut v = self.conceal(principal, op, &named, r)?;
+        keep_next(principal, &mut v);
+        Ok(v)
+    }
+
+    /// The project `locator` names, authorized for `describe.read`: its
+    /// node, its name and the caller to read it as.
+    async fn describe_project_target(
+        &self,
+        principal: &Principal,
+        locator: &str,
+        node: Option<&str>,
+    ) -> Result<(String, Option<String>, CallerRole), HlError> {
+        const READ: &str = "describe.read";
+        let (_, auth) = self.project_target(principal, READ, locator, node).await?;
+        let m = auth.project();
+        self.enforce_policy(READ, Some(&m.project), None)?;
+        Ok((m.node.clone(), Some(m.project.clone()), auth.caller()))
     }
 
     /// `homelab_status`, with the containers the gate keeps.

@@ -15,6 +15,7 @@
 mod baseline_history;
 mod compose_ops;
 mod dataset_destroy;
+mod explore_cmds;
 mod lifecycle_cmds;
 mod node_cmds;
 mod privileges;
@@ -176,14 +177,26 @@ enum Cmd {
         enabled_only: bool,
     },
 
-    /// Discover where a service runs.
+    /// Discover where a service runs, or what an absolute path is.
     Which {
-        /// Service name to look up.
+        /// Service name to look up, or an absolute path (starting `/`) to
+        /// classify: project, service_dir, dataset, directory, file or none.
         service: String,
         /// Limit search to a single node.
         #[arg(long)]
         node: Option<String>,
+        /// Show each matched project in detail (the default when the
+        /// matches are one project on one node).
+        #[arg(long, conflicts_with = "no_detail")]
+        detail: bool,
+        /// Show the container rows only.
+        #[arg(long)]
+        no_detail: bool,
     },
+
+    /// `describe`: the CLI twin of `homelab_describe`.
+    #[command(flatten)]
+    Explore(explore_cmds::ExploreCmd),
 
     /// Query container status across nodes.
     Status {
@@ -775,18 +788,44 @@ async fn run_cli(cli: Cli) -> Result<(), Failure> {
             emit(out, &result);
         }
 
-        Cmd::Which { service, node } => {
-            let result = discovery::which(&runner, &inv, &cfg, &service, node.as_deref()).await?;
-            if !matches!(out, OutputFormat::Json) {
-                for s in &result.skipped {
-                    eprintln!(
-                        "warning: node {} skipped: {}",
-                        escape_line(&s.node),
-                        escape_line(&s.error.to_string())
-                    );
-                }
-            }
-            emit(out, &result);
+        Cmd::Which {
+            service,
+            node,
+            detail,
+            no_detail,
+        } => {
+            let runner: Arc<dyn SshRunner> = Arc::new(runner);
+            let detail = match (detail, no_detail) {
+                (true, _) => Some(true),
+                (_, true) => Some(false),
+                _ => None,
+            };
+            explore_cmds::which(
+                &explore_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    json: matches!(out, OutputFormat::Json),
+                },
+                &service,
+                node.as_deref(),
+                detail,
+            )
+            .await?;
+        }
+
+        Cmd::Explore(cmd) => {
+            let runner: Arc<dyn SshRunner> = Arc::new(runner);
+            explore_cmds::run(
+                &explore_cmds::Env {
+                    inv: &inv,
+                    cfg: &cfg,
+                    runner,
+                    json: matches!(out, OutputFormat::Json),
+                },
+                cmd,
+            )
+            .await?;
         }
 
         Cmd::Status {

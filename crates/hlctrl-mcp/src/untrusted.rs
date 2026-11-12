@@ -55,6 +55,65 @@ pub const UNTRUSTED: &[(&str, &[&str])] = &[
             "/matches/*/image",
             "/matches/*/compose_path",
             "/skipped/*/error",
+            // `detail`: what the nodes report of each project, and the
+            // classification of a path (its names, binds and dataset).
+            "/projects/*/project",
+            "/projects/*/project_dir",
+            "/projects/*/compose_files",
+            "/projects/*/env_file",
+            "/projects/*/dataset",
+            "/projects/*/render_error",
+            "/projects/*/services",
+            "/projects/*/networks",
+            "/projects/*/volumes",
+            "/projects/*/next/*/args",
+            "/detail_errors",
+            "/paths/*/path",
+            "/paths/*/project",
+            "/paths/*/project_dir",
+            "/paths/*/relative_path",
+            "/paths/*/bindings",
+            "/paths/*/dataset",
+            "/paths/*/notes",
+            "/paths/*/next/*/args",
+        ],
+    ),
+    // Everything a describe reads from the node: names, the redacted
+    // definition, keys, mounts, labels, properties.
+    (
+        hlctrl_core::explore::DESCRIBE_TOOL,
+        &[
+            "/name",
+            "/project",
+            "/service",
+            "/project_dir",
+            "/compose_files",
+            "/env_file",
+            "/env_keys",
+            "/env_keys_error",
+            "/dataset",
+            "/render_error",
+            "/services",
+            "/networks",
+            "/volumes",
+            "/summary",
+            "/definition",
+            "/definition_withheld",
+            "/env_files",
+            "/secrets",
+            "/mounts",
+            "/depends_on",
+            "/labels",
+            "/containers",
+            "/declared",
+            "/driver",
+            "/subnets",
+            "/compose_volume",
+            "/mountpoint",
+            "/properties",
+            "/projects",
+            "/baseline_error",
+            "/next/*/args",
         ],
     ),
     (
@@ -631,7 +690,49 @@ mod tests {
                 error: s("timeout"),
             }],
         };
-        assert_paths_resolve("homelab_which", &serde_json::to_value(which).unwrap());
+        // The detailed shapes: a project's detail and a path's.
+        let detailed = json!({
+            "query": "web", "matches": [], "detail": true,
+            "projects": [{"kind": "project", "node": "n1", "project": "web",
+                "project_dir": "/srv/web", "compose_files": ["/srv/web/compose.yaml"],
+                "env_file": "/srv/web/.env", "dataset": {"name": "tank/web"},
+                "render_error": "x", "services": [{"name": "app"}],
+                "networks": [{"name": "web_default"}], "volumes": [{"name": "web_data"}],
+                "next": [{"tool": "homelab_logs", "args": {"service": "web"}, "why": "w"}]}],
+            "detail_errors": [{"project": "other"}],
+            "paths": [{"kind": "directory", "path": "/srv/web/data", "project": "web",
+                "project_dir": "/srv/web", "relative_path": "data",
+                "bindings": [{"service": "app"}], "dataset": {"name": "tank/web"},
+                "notes": ["n"],
+                "next": [{"tool": "homelab_file_read", "args": {"path": "data/"}, "why": "w"}]}],
+        });
+        assert_paths_resolve_in(
+            "homelab_which",
+            &[serde_json::to_value(which).unwrap(), detailed],
+        );
+        // `homelab_describe`'s shapes, one per kind.
+        let next = json!([{"tool": "homelab_logs", "args": {"service": "app"}, "why": "w"}]);
+        assert_paths_resolve_in(
+            hlctrl_core::explore::DESCRIBE_TOOL,
+            &[
+                json!({"kind": "project", "project": "web", "project_dir": "/srv/web",
+                    "compose_files": ["/srv/web/compose.yaml"], "env_file": "/srv/web/.env",
+                    "env_keys": ["A"], "env_keys_error": "e", "dataset": {"name": "tank/web"},
+                    "render_error": "r", "services": [{"name": "app"}],
+                    "networks": [{"name": "n"}], "volumes": [{"name": "v"}],
+                    "baseline_error": "b", "next": next}),
+                json!({"kind": "service", "service": "app", "summary": {"name": "app"},
+                    "definition": {"image": "x"}, "definition_withheld": "w",
+                    "env_files": [{"path": "/p"}], "secrets": [{"name": "db"}],
+                    "mounts": [{"source": "/d"}], "depends_on": ["db"]}),
+                json!({"kind": "network", "name": "net", "labels": {"a": "b"},
+                    "containers": [{"container": "c"}], "declared": {"name": "net"},
+                    "driver": "bridge", "subnets": ["10.0.0.0/24"]}),
+                json!({"kind": "volume", "name": "v", "compose_volume": "data"}),
+                json!({"kind": "dataset", "name": "tank/web", "mountpoint": "/srv/web",
+                    "properties": {"used": {"value": "1"}}, "projects": [{"project": "web"}]}),
+            ],
+        );
         let status = StatusResult {
             nodes: vec![
                 NodeStatus {

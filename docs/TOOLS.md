@@ -48,7 +48,7 @@ which capability is `docs/decisions/filesystem-capabilities.md`.
 
 | Tier | Tools |
 | --- | --- |
-| base | `homelab_which`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
+| base | `homelab_which`, `homelab_describe`, `homelab_status`, `homelab_nodes`, `homelab_logs`, `homelab_inspect`, `homelab_check`, `homelab_dataset_list`, `homelab_dataset_for_path`, `homelab_dataset_destroy_preflight`, `homelab_snapshot_list`, `homelab_dataset_diff`, `homelab_sanoid_get`, `homelab_file_read`, `homelab_secret_list`, `homelab_compose_baseline`, `homelab_compose_standards`, `homelab_secret_check`, `homelab_docker_usage`, `homelab_docker_volumes`, `homelab_helper_status`, `homelab_lock_status`, `homelab_changelog_list`, `homelab_infra_issue_search`, `homelab_usage`, `homelab_drift` |
 | write | `homelab_compose`, `homelab_compose_remove`\*, `homelab_compose_baseline_set`\*, `homelab_compose_baseline_add`\*, `homelab_compose_baseline_remove`\*, `homelab_file_edit`, `homelab_file_write`, `homelab_file_attrs`, `homelab_file_remove`\*, `homelab_file_rename`, `homelab_secret_set`\*, `homelab_secret_generate`, `homelab_secret_copy`, `homelab_secret_delete`, `homelab_secret_wire`, `homelab_dataset_create`, `homelab_dataset_set`\*, `homelab_dataset_share`\*, `homelab_sanoid_set`\*, `homelab_sanoid_remove`\*, `homelab_dataset_rollback`\*, `homelab_snapshot_create`, `homelab_snapshot_destroy`\*, `homelab_dataset_destroy`\*, `homelab_docker_image_prune`\*, `homelab_docker_volume_remove`\*, `homelab_helper_update`\*, `homelab_docker_exec`, `homelab_compose_run`, `homelab_changelog_add`, `homelab_infra_issue_file`, `homelab_report_status`, `homelab_approve`, `homelab_project_route`, `homelab_project_create`, `homelab_project_teardown`\*, `homelab_project_rename`\* |
 | admin | `homelab_grant_create`\*, `homelab_grant_list`, `homelab_grant_show`, `homelab_grant_revoke`\*, `homelab_grant_extend`\*, `homelab_grant_update`\*, `homelab_grant_schema`, `homelab_grant_validate`, `homelab_audit_list` |
 
@@ -1046,7 +1046,19 @@ and disagree resolve to `required`.
   a command, a forge or a file said. Paths by tool:
   `homelab_which` `/matches/*/project`, `/matches/*/service`,
   `/matches/*/container`, `/matches/*/image`, `/matches/*/compose_path`,
-  `/skipped/*/error`; `homelab_status` `/nodes/*/containers/*/name`,
+  `/skipped/*/error`, and of its detail `/projects/*/project`,
+  `/projects/*/project_dir`, `/projects/*/compose_files`, `/projects/*/env_file`,
+  `/projects/*/dataset`, `/projects/*/render_error`, `/projects/*/services`,
+  `/projects/*/networks`, `/projects/*/volumes`, `/projects/*/next/*/args`,
+  `/detail_errors`, `/paths/*/path`, `/paths/*/project`, `/paths/*/project_dir`,
+  `/paths/*/relative_path`, `/paths/*/bindings`, `/paths/*/dataset`,
+  `/paths/*/notes`, `/paths/*/next/*/args`; `homelab_describe` `/name`,
+  `/project`, `/service`, `/project_dir`, `/compose_files`, `/env_file`,
+  `/env_keys`, `/env_keys_error`, `/dataset`, `/render_error`, `/services`,
+  `/networks`, `/volumes`, `/summary`, `/definition`, `/definition_withheld`,
+  `/env_files`, `/secrets`, `/mounts`, `/depends_on`, `/labels`, `/containers`,
+  `/declared`, `/driver`, `/subnets`, `/compose_volume`, `/mountpoint`,
+  `/properties`, `/projects`, `/baseline_error`, `/next/*/args`; `homelab_status` `/nodes/*/containers/*/name`,
   `/nodes/*/containers/*/image`, `/nodes/*/error`;
   `homelab_docker_usage` `/images/*/repository`, `/images/*/tag`;
   `homelab_docker_volumes` `/volumes/*/name`, `/volumes/*/driver`, `/volumes/*/size`,
@@ -1102,15 +1114,21 @@ and disagree resolve to `required`.
 
 ### `homelab_which`
 
-Locate a service across nodes.
+Locate a service across nodes, with enough detail to make the next call; or
+say what an absolute path is. The first call of a session, and the call to
+make before any destructive operation on a path.
 
 - **Args:** `service` (string, required — a compose project name, a compose
   service name or a container name, tried exactly in that order; when none
   matches exactly, an operator also gets a case-insensitive substring match on
   image and container names, a grant never does. 1 to 64 characters of
-  `[A-Za-z0-9._-]`, not starting with `-`), `node` (string, optional —
+  `[A-Za-z0-9._-]`, not starting with `-`. A value starting with `/` is a
+  **path query**, below), `node` (string, optional —
   restrict to one node; a name the inventory lacks is `unknown_node`, a
-  disabled node contributes no matches).
+  disabled node contributes no matches), `detail` (bool, optional — fill
+  `projects`; the default is `true` when the matches are one project on one
+  node and `false` for a broader search, which stays small; a path query is
+  always detailed).
 - **Returns one match per container.** Querying a project name on a
   multi-service compose project returns every container in it:
 
@@ -1179,8 +1197,141 @@ Locate a service across nodes.
   (the service may be on that node), never `not_found` or an empty result. A
   node outside a grant's scope is never asked and never listed in `skipped`.
   The CLI prints a warning per skipped node on stderr.
-- **CLI.** `hlctrl which <service> [--node N]`: the same core function,
-  argument rules and `-o json` body.
+- **Detail.** With `detail`, the result also has `"detail": true` and
+  `projects`, one per distinct project of `matches` (at most ten; past that
+  `detail_truncated: true`, and the rest are in `matches` only):
+
+  ```json
+  { "kind": "project", "node": "box4", "project": "media",
+    "project_dir": "/tank/apps/media",
+    "compose_files": ["/tank/apps/media/compose.yaml"],
+    "env_file": "/tank/apps/media/.env",
+    "storage": "dataset",
+    "dataset": {"name": "tank/apps/media", "mountpoint": "/tank/apps/media",
+                "relative_path": "", "is_root": true},
+    "services": [
+      {"name": "web", "state": "running", "containers": ["media-web"],
+       "image": "nginx:latest", "ports": ["8080:80/tcp"],
+       "networks": ["net-media"],
+       "mounts": [{"type": "bind", "source": "/tank/apps/media/data",
+                   "target": "/data", "read_only": false}],
+       "healthcheck": true, "drift": "current"}],
+    "networks": [{"name": "net-media", "key": "net-media", "external": false}],
+    "volumes": [],
+    "next": [{"tool": "homelab_compose",
+              "args": {"service": "media", "node": "box4", "operation": "up"},
+              "why": "run the project (...)"}] }
+  ```
+
+  `storage` is `dataset` (a ZFS dataset is mounted at the directory),
+  `subvolume` (a btrfs subvolume) or `directory`; `dataset` is the dataset the
+  directory lives in (ZFS nodes; `null` elsewhere). A service's `state` is
+  its container's, or `absent`; `drift` is `current`, `stale` (an `up` would
+  recreate it), `not_created` or `null` when it could not be read;
+  `healthcheck` is `null` when the project did not render (`render_error`
+  says why, and the services are then those with a container). `next` names
+  the calls that apply, with their arguments; a grant is shown only the
+  calls of tools it may call. No environment value is ever returned. A
+  project whose detail cannot be read is listed in `detail_errors`
+  (`{node, project, error}`) and its matches stand. A grant gets the detail
+  of a project only when it may see the whole project (a `container` rule
+  gets `forbidden_by_grant` in `detail_errors`).
+- **Path query.** A `service` starting with `/` is an absolute path, asked
+  on `node` or on every node (`..` and wildcards are `invalid_input`). The
+  result has `"matches": []` and `paths`, one per node where something is at
+  the path or a project or bind owns it (one `none` entry when nothing is):
+
+  ```json
+  { "kind": "service_dir", "node": "box4", "path": "/tank/apps/media/data",
+    "exists": true, "project": "media", "project_dir": "/tank/apps/media",
+    "relative_path": "data",
+    "bindings": [{"project": "media", "service": "web",
+                  "source": "/tank/apps/media/data", "target": "/data",
+                  "read_only": false, "relation": "same"}],
+    "dataset": {"name": "tank/apps/media", "mountpoint": "/tank/apps/media",
+                "relative_path": "data", "is_root": false},
+    "notes": [], "next": [...] }
+  ```
+
+  `kind` is `project` (a project's directory), `service_dir` (a directory a
+  service binds, or inside one), `dataset` (a dataset's mountpoint),
+  `directory`, `file` or `none` (nothing there, or nothing the caller may
+  see). `bindings` are the service binds the path is (`same`), lies inside
+  (`inside`) or contains (`contains`: removing the path removes that
+  service's data); `notes` say so in words. `exists` is `null` when the path
+  could not be read. A path beneath none of the node's policy roots is
+  stat'ed for an operator and has no dataset. A grant classifies a path only
+  within the projects it covers on each node (a `project` or `root` rule);
+  anything else is `none` with no project, bind or dataset, and nothing is
+  asked about it.
+- **CLI.** `hlctrl which <service> [--node N] [--detail | --no-detail]`: the
+  same core functions, default rule, argument rules and `-o json` body. The
+  table form prints the container rows (none for a path), then each project
+  or path as indented lines.
+
+### `homelab_describe`
+
+The full definition of one thing, secrets redacted. **Read-only**, approval
+mode `never`, no `reason`. Find names with `homelab_which` first.
+
+- **Args:** `kind` (`project`, `service`, `network`, `volume` or `dataset`),
+  `project` (optional), `name` (optional), `node` (optional). Wildcards in any
+  of them are `invalid_input`.
+  - `project`: `project` or `name`; resolved as `homelab_which` resolves a
+    name (`node` when it is on more than one).
+  - `service`: `name`; resolved through `project` when given, else through the
+    name itself.
+  - `network`, `volume`: `name`; with `project`, that project's (it must
+    declare or use it, or have created it); without, on `node` (needed when
+    the inventory has more than one helper node).
+  - `dataset`: `name`, on `node` (needed when there is more than one ZFS
+    node); ZFS nodes only (`unsupported` elsewhere).
+- **Returns** (every kind has `kind`, `node` and `next`):
+  - `project`: the `homelab_which` detail of the project, plus `env_keys`
+    (the keys the `.env` assigns, never a value; `env_keys_error` when it
+    could not be read) and `baseline` (`{exists, project_items, services:
+    {<service>: {items, elevated}}}`, or `null` with `baseline_error`).
+  - `service`: `project`, `service`, `project_dir`, `compose_files`, `summary`
+    (its `homelab_which` service row), `definition` (the rendered service,
+    without `environment`, redacted as below), `env_keys` (its environment
+    keys as written in the compose files), `env_files`, `secrets` (`name`,
+    `file`), `networks`, `mounts`, each of those four with `shared_with` (the
+    other services that reference the same item), `depends_on`, `dataset`
+    and `render_error`.
+  - `network`: for an operator, the live network: `id`, `driver`,
+    `internal`, `subnets`, `project` (its compose label; `external: true`
+    without one), `labels`, `containers` (`container`, `ipv4`),
+    `containers_truncated`, plus `declared` and `services` from the
+    project's compose when `project` is given; `live: true`. For a grant
+    (`project` required): `live: false`, `declared` and `services` only.
+  - `volume`: for an operator, from the node's volume list: `driver`,
+    `project`, `compose_volume`, `containers` (`container`, `running`),
+    `orphan`, `exists`, plus `declared` and `services`. For a grant
+    (`project` required): `exists`, `driver`, `declared` and `services`.
+  - `dataset`: `mountpoint`, `properties` (`{<prop>: {value, source}}` for
+    the readable properties), `snapshots` (a count) and `projects` (each
+    project whose directory is in it).
+- **Secrets.** No environment value and no `.env` value is returned: keys
+  only. In `definition`, a value under a key that names a credential
+  (`PASSWORD`, `SECRET`, `TOKEN`, `API_KEY`, ...), a `KEY=value` string
+  whose key does, and a value in a label, command, entrypoint or
+  healthcheck that is shaped like one (high entropy) is `<redacted>`; the
+  definition then goes through the node's `secret.scrub` (every known
+  secret value of the project replaced), and when that scrub cannot be made
+  `definition` is `null` and `definition_withheld` says why.
+- **Errors:** `invalid_input` (a missing or bad name, a wildcard, a missing
+  `node`), `not_found` (no such thing, or not the named project's),
+  `unknown_node`, `unsupported` (a dataset off ZFS), `forbidden_by_grant` (a
+  grant: anything outside its projects, and every `dataset`), plus
+  `unreachable`.
+- **Op keys:** `describe.read` (a project target; a network or volume named
+  without `project` and a dataset are node targets) and `describe.dataset`
+  (operators only). A grant's `project` rule listing `describe.read` covers
+  the project, its services and its networks and volumes named with
+  `project`; a network or volume without `project` is refused it.
+- **CLI.** `hlctrl describe <kind> [<name>] [--project P] [--node N]`: the
+  same core function and resolution, and the same `-o json` body; the table
+  form prints that body indented.
 
 ### `homelab_status`
 
@@ -7431,6 +7582,7 @@ authorization (`crates/hlctrl-mcp/src/authz.rs`):
   | `homelab_compose` | the whole project, or any of its `services` | only calls naming, in `services`, services whose containers (and for `up`/`start`/`rebuild` their dependencies' containers) such rules cover |
   | `homelab_compose_remove` | the whole project | never (refused when the grant is created) |
   | `homelab_check`, `homelab_secret_list` | the project | never |
+  | `homelab_describe` (`describe.read`) | the project, its services, and the networks and volumes it declares or uses (named with `project`) | never |
   | `homelab_secret_generate` | the project | never |
   | `homelab_secret_delete` | the project | never |
   | `homelab_secret_wire` | the project's compose file | never |
@@ -7709,6 +7861,7 @@ registered tool has no entry or an entry names no tool.
 | tool | operation keys | target | grantable |
 | --- | --- | --- | --- |
 | `homelab_which` | `service.which` | container | yes |
+| `homelab_describe` | `describe.read` (project, service, network, volume), `describe.dataset` (dataset) | project (also node, for a network or volume named without its project, and for a dataset) | yes (`describe.dataset`: **no**, operators) |
 | `homelab_status` | `service.status` | container | yes |
 | `homelab_nodes` | `node.list` | node | yes |
 | `homelab_check` | `compose.check` | project | yes |

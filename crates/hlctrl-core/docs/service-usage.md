@@ -30,7 +30,15 @@ server's `shared` set (`server.yaml`); the owner changes both.
 ## principles
 
 - A **service** is a compose project name. `homelab_which` resolves it to a node and a
-  project directory; pass `node` only when the project exists on more than one.
+  project directory; pass `node` only when the project exists on more than one. Call it
+  first: for one project it also returns the project in detail (`projects`), and each
+  result's `next` names the calls that apply, with their arguments, so copy those rather
+  than guessing a tool or an argument (see **discovery**).
+- Before any destructive operation on a path (a file or directory remove or rename, a
+  dataset destroy or rollback, a teardown), call `homelab_which` with the absolute path as
+  `service`, and read its `kind`, `bindings` and `notes`: they say whether the path is a
+  project directory, a directory a service binds, a dataset's mountpoint or something
+  else, and what removing it would take with it.
 - Everything on a node is done by the node helper as typed operations. There is no
   shell, no `docker` CLI and no way to run an arbitrary command on a host. Files are
   read and written with the file tools, compose is run with the compose tools, and
@@ -1124,6 +1132,24 @@ than by hand: each is one call that plans every step first and then runs them in
 ## discovery
 
 - `homelab_which` resolves a service to its node, project directory and containers.
+  When the matches are one project on one node it also returns `projects` (pass
+  `detail: true` for a broader search, `false` to skip it): the directory, compose
+  files, `.env`, storage (`dataset`, `subvolume` or `directory`) and dataset, and each
+  service's state, image, ports, networks, mounts, healthcheck and drift. With that, the
+  usual next calls need no further exploration; they are listed in `next`.
+- **Path queries.** `homelab_which` with an absolute path (starting `/`) says what the
+  path is: `kind` `project`, `service_dir` (a directory a service binds, or inside one),
+  `dataset` (a dataset's mountpoint), `directory`, `file` or `none`; the project whose
+  directory holds it and the path relative to it; every service bind it is, lies inside
+  or contains (`relation` `same`, `inside`, `contains`: removing it removes that
+  service's data); and its dataset. A tenant gets an answer only for paths of its own
+  projects; anything else is `none`.
+- `homelab_describe` gives the full definition of one thing: `kind` `project`, `service`
+  (its rendered definition, environment keys, env files, secrets, networks and mounts,
+  each with the other services that share it), `network`, `volume` or `dataset` (admin
+  only). It never returns an environment or `.env` value, only keys; anything in the
+  definition that is or looks like a secret is `<redacted>`. A tenant names the
+  `project` of a network or volume, and sees what its compose declares.
 - A directory with no compose file is still a project, so the first compose file can be
   written into it; compose operations there return `not_found` (`no_compose_file`).
 - A project that is not found is usually in a hidden directory, in `archive` or

@@ -102,6 +102,8 @@ const UNGRANTABLE_OPS: &[&str] = &[
     // alone, and a removal destroys data no snapshot covers.
     "docker.volume_ls",
     "docker.volume_remove",
+    // A dataset's properties are read as the admin, across the node.
+    "describe.dataset",
     // The baseline is the ceiling a grant works up to; only the admin moves it.
     "compose.baseline_set",
     "compose.baseline_add",

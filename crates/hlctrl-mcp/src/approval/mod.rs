@@ -129,6 +129,7 @@ pub const DEFAULT_MODES: &[(&str, ToolMode)] = {
     use ToolMode::{Always, Dynamic, Never};
     &[
         ("homelab_which", Never),
+        ("homelab_describe", Never),
         ("homelab_status", Never),
         ("homelab_nodes", Never),
         ("homelab_check", Never),
